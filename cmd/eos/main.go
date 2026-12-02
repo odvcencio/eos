@@ -177,6 +177,60 @@ func run(args []string) error {
 		return runExportMLL(args[1:])
 	case "import-pretrained-bert":
 		return runImportPretrainedBERT(args[1:])
+	case "import-static-embedder":
+		return runImportStaticEmbedder(args[1:])
+	case "embed-static":
+		return runEmbedStatic(args[1:])
+	case "eval-retrieval-static":
+		return runEvalRetrievalStatic(args[1:])
+	case "pull":
+		return runPull(args[1:])
+	case "models":
+		return runModels(args[1:])
+	case "embed":
+		return runEmbed(args[1:])
+	case "serve":
+		return runServe(args[1:])
+	case "search-code":
+		return runSearchCode(args[1:])
+	case "import-lm":
+		return runImportLM(args[1:])
+	case "generate-lm":
+		return runGenerateLM(args[1:])
+	case "train-byte-bpe":
+		return runTrainByteBPE(args[1:])
+	case "tokenize-corpus":
+		return runTokenizeCorpus(args[1:])
+	case "train-lm":
+		return runTrainLM(args[1:])
+	case "train-mlm":
+		return runTrainMLM(args[1:])
+	case "train-embed-fast":
+		return runTrainEmbedFast(args[1:])
+	case "eval-lm":
+		return runEvalLM(args[1:])
+	case "export-hf":
+		return runExportHF(args[1:])
+	case "distill-collect":
+		return runDistillCollect(args[1:])
+	case "train-needle":
+		return runTrainNeedle(args[1:])
+	case "needle-index":
+		return runNeedleIndex(args[1:])
+	case "route-needle":
+		return runRouteNeedle(args[1:])
+	case "delegate":
+		return runDelegate(args[1:])
+	case "foundry-mint":
+		return runFoundryMint(args[1:])
+	case "foundry-watch":
+		return runFoundryWatch(args[1:])
+	case "export-needle-hf":
+		return runExportNeedleHF(args[1:])
+	case "mcp":
+		return runMCP(args[1:])
+	case "arbiter-plugin":
+		return runArbiterPlugin(args[1:])
 	case "init-model":
 		return runInitModel(args[1:])
 	case "init-mirage":
@@ -9302,6 +9356,33 @@ func printUsage() {
 	fmt.Println("  eos inspect-pretrained-bert-package [--json] <package.mll>")
 	fmt.Println("  eos export-mll <artifact.mll> [output.mll]")
 	fmt.Println("  eos import-pretrained-bert --source <hf-snapshot-dir> [--model-name name] [--plan-json plan.json] [--verify-weights] [--weights-out weights.mll] [--module-out artifact.mll]")
+	fmt.Println("  eos pull [--models-dir dir] [--force] [--json] <alias>")
+	fmt.Println("  eos models [--models-dir dir] [--catalog] [--json]")
+	fmt.Println("  eos embed --model <alias|path.mll> [--role raw|query|document] [--dim N] [--stdin|--jsonl] [--json] [text...]")
+	fmt.Println("  eos serve [--model alias|name=path.mll]... [--lm alias|name=path.mll]... [--models-dir dir] [--default-model alias] [--host-only] [--listen 127.0.0.1:8080] [--unix /tmp/eos.sock]")
+	fmt.Println("  eos search-code [--model arctic-xs-q8] [--dir .] [--top-k 10] [--mode hybrid|dense|bm25] [--tq 5|4|8|0] [--json] <query>")
+	fmt.Println("  eos import-static-embedder --source <dir> --out <static.mll> [--model-name name] [--weight-dtype f32|q8|q4] [--output-dim N] [--pooling mean|sum] [--json]")
+	fmt.Println("  eos embed-static [--dim N] [--json] <static.mll> <text...>")
+	fmt.Println("  eos eval-retrieval-static [--dim N] [--split test] [--top-k 100] [--turboquant-bits 0|4|5|8] [--hybrid] [--hybrid-alpha 0.5] [--max-docs N] [--max-queries N] [--batch-size 256] [--json] <static.mll> <beir-dataset-dir>")
+	fmt.Println("  eos import-lm --source <hf-snapshot-dir> --out <model.mll> [--quant f32|q8|q4] [--group-size 64] [--model-name name] [--json]")
+	fmt.Println("  eos generate-lm --model <model.mll> [--prompt text | --prompt-file path] [--suffix text] [--lang go|python] [--ast-lookahead K] [--max-tokens 64] [--temperature 0] [--kv-mode dense|turboquant] [--kv-bits 4|8] [--host-only] [--json]")
+	fmt.Println("  eos train-byte-bpe --corpus <path[,path2]> --out <tokenizer.json> [--vocab-size 8192] [--min-freq 2] [--workers N] [--json]")
+	fmt.Println("  eos tokenize-corpus --corpus <path[,path2]> --tokenizer <tokenizer.json> --out-dir <shards-dir> [--shard-tokens 100000000] [--mask-prompt] [--workers N] [--json]")
+	fmt.Println("  eos train-lm --corpus <path[,path2]> --out <model.mll> [--tokenizer tokenizer.json] [--quant q8|q4|f32] [--out-q4 model-q4.mll] [--steps N] [--loop-start S --loop-end E --loop-passes P] [--swa W --global-stride G] [--bf16] [--cuda-graph] [--resume-schedule] [--json]")
+	fmt.Println("  eos train-mlm --corpus <path[,path2]> --out-ckpt <mlm.ckpt> [--weights-out weights.json] [--hf-out dir] [--tokenizer tokenizer.json] [--steps N] [--mask-prob 0.15] [--loop-passes P] [--swa W] [--bf16] [--json]")
+	fmt.Println("  eos train-embed-fast --pairs <pairs.jsonl> [--init-mlm mlm.ckpt] [--tokenizer tokenizer.json] [--steps N] [--matryoshka 384,256,128] [--tq-bits 4] [--out weights.json] [--json]")
+	fmt.Println("  eos eval-lm --model <model.mll> --corpus <eval.jsonl> [--max-samples 32] [--lang go] [--ast-lookahead 0] [--host-only] [--json]")
+	fmt.Println("  eos export-hf --model <in.mll> --out <hf-dir> [--dtype bf16|f32] [--repo-name org/model] [--teacher model] [--license apache-2.0] [--eval-json eval.json] [--json]")
+	fmt.Println("  eos distill-collect --prompts <prompts.jsonl> --out <distill.jsonl> [--endpoint http://127.0.0.1:8000/v1/completions] [--model thinkingmachines/Inkling-2-Mini] [--mode fim|instruct|edit] [--workers 4] [--top-logprobs 0] [--max-tokens 512] [--temperature 0] [--verify-ast] [--resume] [--json]")
+	fmt.Println("  eos train-needle --base <model.mll> --corpus <data.jsonl> --id <id> --out <id.needle> [--rank 8] [--alpha 16] [--targets slim|attn|all] [--steps 50] [--out-peft dir] [--bf16] [--json]")
+	fmt.Println("  eos needle-index --needles <dir> --out <needle.idx> [--embedder <embed.mll>] [--json]")
+	fmt.Println("  eos route-needle --index <needle.idx> --task <text> [--lang go] [--top-k 3] [--embedder <embed.mll>] [--json]")
+	fmt.Println("  eos delegate --model <base.mll> [--index <needle.idx>] --task <text> --lang <lang> --prefix <str|--prefix-file> [--suffix <str|--suffix-file>] [--candidates 4] [--verify-cmd cmd] [--json]")
+	fmt.Println("  eos foundry-mint --base <model.mll> --blueprint <foundry.json> --out <pack-dir> [--quant q4|q8|f32] [--embed-format f32|q8|tq4|tq3|tq_mrl] [--endpoint <v1-url>] [--teacher <model>] [--embedder <embed.mll>] [--json]")
+	fmt.Println("  eos foundry-watch --base <model.mll> [--foundry-dir .eos-foundry] [--embedder <embed.mll>] [--quant q4] [--embed-format tq_mrl] [--once] [--json]")
+	fmt.Println("  eos export-needle-hf --needle <file.needle|dir> --out <peft-dir> [--dtype bf16|f32] [--json]")
+	fmt.Println("  eos mcp --model <base.mll> [--index <needle.idx>] [--embedder <embed.mll>] [--host-only]")
+	fmt.Println("  eos arbiter-plugin [--listen :9090] [--model <base.mll>] [--index <needle.idx>] [--embedder <embed.mll>] [--frontier-endpoint <url>] [--foundry-dir .eos-foundry]")
 	fmt.Println("  eos fit-pretrained-bert-projection-head --weights-json weights.json --out head.mll [metadata flags]")
 	fmt.Println("  eos embed-text <artifact.mll> <text...>")
 	fmt.Println("  eos embed-pretrained-bert-package [--role raw|query|document] [--json] [--max-length N] <package.mll> <text...>")
@@ -9374,6 +9455,11 @@ func printUsage() {
 	fmt.Println("inspect summarizes an artifact and verifies its sibling package manifest when present.")
 	fmt.Println("export-mll seals an artifact package into a weight-carrying .mll container while preserving Eos metadata in XMTA.")
 	fmt.Println("import-pretrained-bert writes a BERT-family HF config/tensor plan and optional WordPiece tokenizer smoke check; --verify-weights validates safetensors headers, --weights-out writes role-named decoded weights, and --module-out writes the host-reference executable BERT embedder module artifact.")
+	fmt.Println("import-static-embedder imports a Model2Vec or Colab static embedder snapshot into a sealed deterministic .mll container.")
+	fmt.Println("embed-static embeds text directly using a sealed static embedder .mll container.")
+	fmt.Println("eval-retrieval-static evaluates a sealed static embedder .mll on a BEIR dataset (dense, TurboQuant IP, and BM25 hybrid).")
+	fmt.Println("import-lm imports a Llama/Qwen2/Qwen3 SafeTensors snapshot and tokenizer.json into a quantized sealed .mll LM package.")
+	fmt.Println("generate-lm runs autoregressive generation on a sealed LM .mll package with optional TurboQuant KV compression and gotreesitter AST-guided stopping.")
 	fmt.Println("fit-pretrained-bert-projection-head packages a learned imported-BERT compact projection matrix as a validated MLL sidecar.")
 	fmt.Println("embed-text loads a packaged or sealed embedding .mll and embeds text with its tokenizer.")
 	fmt.Println("embed-pretrained-bert-package directly embeds text from a source-free imported BERT package; --role defaults to raw, query/document use the package retrieval role contract, and JSON keeps quality_claim=false.")

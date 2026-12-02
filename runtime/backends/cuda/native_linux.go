@@ -3399,6 +3399,7 @@ func (rt *deviceRuntime) close() {
 	rt.geluBackwardKernel = nil
 	rt.releaseAllAttentionResidentTrainHandles()
 	rt.releaseAllFFNResidentTrainHandles()
+	cleanupFastBERTInferenceState(rt)
 	for sig, g := range rt.graphCache {
 		g.destroy()
 		delete(rt.graphCache, sig)

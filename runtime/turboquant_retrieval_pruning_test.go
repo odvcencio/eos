@@ -11,7 +11,7 @@ import (
 )
 
 func TestTopTurboQuantRetrievalScoresPrunesQ2Q3AndQ5WithExactParity(t *testing.T) {
-	for _, bitWidth := range []int{2, 3, 5} {
+	for _, bitWidth := range []int{2, 3, 4, 5} {
 		t.Run(fmt.Sprintf("bits%d", bitWidth), func(t *testing.T) {
 			q, prepared, docs := turboQuantPruningFixture(t, bitWidth, 2, 12)
 
@@ -35,8 +35,8 @@ func TestTopTurboQuantRetrievalScoresPrunesQ2Q3AndQ5WithExactParity(t *testing.T
 	}
 }
 
-func TestTopTurboQuantRetrievalScoresQ4UnsupportedScoresAllCandidates(t *testing.T) {
-	q, prepared, docs := turboQuantPruningFixture(t, 4, 2, 12)
+func TestTopTurboQuantRetrievalScoresQ6UnsupportedScoresAllCandidates(t *testing.T) {
+	q, prepared, docs := turboQuantPruningFixture(t, 6, 2, 12)
 
 	got, stats := topTurboQuantRetrievalScoresWithStats(q, prepared, docs, 2)
 	want := topTurboQuantRetrievalScoresExhaustive(q, prepared, docs, 2)
@@ -101,7 +101,7 @@ func TestTopTurboQuantRetrievalScoresRandomParityAgainstExhaustive(t *testing.T)
 	// here would change the returned ranking relative to the exhaustive path.
 	rng := rand.New(rand.NewSource(0xA0C7))
 	for _, dim := range []int{8, 32, 128, 384} {
-		for _, bitWidth := range []int{2, 3, 5} {
+		for _, bitWidth := range []int{2, 3, 4, 5} {
 			q := turboquant.NewIPWithSeed(dim, bitWidth, int64(9000+dim+bitWidth))
 			docs := make([]turboQuantRetrievalDoc, 256)
 			for i := range docs {

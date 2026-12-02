@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
-	"github.com/odvcencio/gotreesitter/grammars"
+	cppgrammar "github.com/odvcencio/gotreesitter/grammars/cpp"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
 )
@@ -35,14 +35,14 @@ func extractKernelABI(backend eosartifact.BackendKind, entry, source string) (*e
 	}
 
 	normalized := maskKernelExtensions(backend, []byte(source))
-	parser := gotreesitter.NewParser(grammars.CppLanguage())
+	parser := gotreesitter.NewParser(cppgrammar.Language())
 	tree, err := parser.Parse(normalized)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s kernel %q: %w", backend, entry, err)
 	}
 	root := tree.RootNode()
 	parserMode := kernelABIParserFull
-	function := findKernelFunction(root, grammars.CppLanguage(), normalized, entry)
+	function := findKernelFunction(root, cppgrammar.Language(), normalized, entry)
 	if root == nil || root.HasError() || function == nil {
 		// Generated bodies may contain backend builtins that are valid for the
 		// target compiler but not represented by the C++ grammar. Reparse a
@@ -54,22 +54,22 @@ func extractKernelABI(backend eosartifact.BackendKind, entry, source string) (*e
 			return nil, fmt.Errorf("parse %s kernel %q signature: %w", backend, entry, signatureErr)
 		}
 		signatureRoot := signatureTree.RootNode()
-		function = findKernelFunction(signatureRoot, grammars.CppLanguage(), signatureSource, entry)
+		function = findKernelFunction(signatureRoot, cppgrammar.Language(), signatureSource, entry)
 		if signatureRoot == nil || signatureRoot.HasError() || function == nil {
 			if signatureRoot == nil {
 				return nil, fmt.Errorf("parse %s kernel %q signature produced no syntax tree", backend, entry)
 			}
-			return nil, fmt.Errorf("parse %s kernel %q signature has syntax errors: %s", backend, entry, signatureRoot.SExpr(grammars.CppLanguage()))
+			return nil, fmt.Errorf("parse %s kernel %q signature has syntax errors: %s", backend, entry, signatureRoot.SExpr(cppgrammar.Language()))
 		}
 		parserMode = kernelABIParserSignature
 	}
 
-	declarator := function.ChildByFieldName("declarator", grammars.CppLanguage())
-	functionDeclarator := findFunctionDeclarator(declarator, grammars.CppLanguage())
+	declarator := function.ChildByFieldName("declarator", cppgrammar.Language())
+	functionDeclarator := findFunctionDeclarator(declarator, cppgrammar.Language())
 	if functionDeclarator == nil {
 		return nil, fmt.Errorf("kernel %q has no function declarator", entry)
 	}
-	parameters := functionDeclarator.ChildByFieldName("parameters", grammars.CppLanguage())
+	parameters := functionDeclarator.ChildByFieldName("parameters", cppgrammar.Language())
 	if parameters == nil {
 		return nil, fmt.Errorf("kernel %q has no parameter list", entry)
 	}
@@ -84,7 +84,7 @@ func extractKernelABI(backend eosartifact.BackendKind, entry, source string) (*e
 	argIndex := 0
 	for i := 0; i < parameters.NamedChildCount(); i++ {
 		parameter := parameters.NamedChild(i)
-		if parameter == nil || parameter.Type(grammars.CppLanguage()) != "parameter_declaration" {
+		if parameter == nil || parameter.Type(cppgrammar.Language()) != "parameter_declaration" {
 			continue
 		}
 		arg, err := kernelABIArg(backend, argIndex, parameter, parameters, source, normalized)
@@ -98,7 +98,7 @@ func extractKernelABI(backend eosartifact.BackendKind, entry, source string) (*e
 }
 
 func kernelABIArg(backend eosartifact.BackendKind, index int, parameter, parameters *gotreesitter.Node, source string, normalized []byte) (eosartifact.KernelABIArg, error) {
-	lang := grammars.CppLanguage()
+	lang := cppgrammar.Language()
 	declarator := parameter.ChildByFieldName("declarator", lang)
 	nameNode := findDeclaratorIdentifier(declarator, lang)
 	if nameNode == nil {

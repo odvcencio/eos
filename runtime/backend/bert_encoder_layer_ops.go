@@ -425,38 +425,113 @@ func denseHF(input []float32, rows, in int, weight, bias *Tensor) []float32 {
 	result := make([]float32, rows*out)
 	workItems := rows * in * out
 	workers := runtime.GOMAXPROCS(0)
-	if workers <= 1 || rows < 16 || workItems < 1<<20 {
-		denseHFRange(input, result, 0, rows, in, out, weight.F32, bias.F32)
+	if workers <= 1 || workItems < 1<<17 {
+		denseHFRangeCols(input, result, 0, rows, 0, out, in, out, weight.F32, bias.F32)
 		return result
 	}
-	if workers > rows {
-		workers = rows
-	}
-	chunk := (rows + workers - 1) / workers
-	var wg sync.WaitGroup
-	for rowStart := 0; rowStart < rows; rowStart += chunk {
-		rowEnd := rowStart + chunk
-		if rowEnd > rows {
-			rowEnd = rows
+	if rows >= 4 {
+		w := workers
+		if w > rows {
+			w = rows
 		}
-		wg.Add(1)
-		go func(start, end int) {
-			defer wg.Done()
-			denseHFRange(input, result, start, end, in, out, weight.F32, bias.F32)
-		}(rowStart, rowEnd)
+		chunk := (rows + w - 1) / w
+		var wg sync.WaitGroup
+		for rowStart := 0; rowStart < rows; rowStart += chunk {
+			rowEnd := rowStart + chunk
+			if rowEnd > rows {
+				rowEnd = rows
+			}
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				denseHFRangeCols(input, result, start, end, 0, out, in, out, weight.F32, bias.F32)
+			}(rowStart, rowEnd)
+		}
+		wg.Wait()
+		return result
 	}
-	wg.Wait()
+	// Small batch (e.g. B=1 single-query CPU inference): parallelize across output-row blocks.
+	if out >= 64 {
+		colChunk := ((out + workers - 1) / workers)
+		colChunk = ((colChunk + 3) / 4) * 4
+		if colChunk < 16 {
+			colChunk = 16
+		}
+		var wg sync.WaitGroup
+		for colStart := 0; colStart < out; colStart += colChunk {
+			colEnd := colStart + colChunk
+			if colEnd > out {
+				colEnd = out
+			}
+			wg.Add(1)
+			go func(cStart, cEnd int) {
+				defer wg.Done()
+				denseHFRangeCols(input, result, 0, rows, cStart, cEnd, in, out, weight.F32, bias.F32)
+			}(colStart, colEnd)
+		}
+		wg.Wait()
+		return result
+	}
+	denseHFRangeCols(input, result, 0, rows, 0, out, in, out, weight.F32, bias.F32)
 	return result
 }
 
 func denseHFRange(input, result []float32, rowStart, rowEnd, in, out int, weight, bias []float32) {
+	denseHFRangeCols(input, result, rowStart, rowEnd, 0, out, in, out, weight, bias)
+}
+
+func denseHFRangeCols(input, result []float32, rowStart, rowEnd, outStart, outEnd, in, out int, weight, bias []float32) {
+	if useSIMD() && in >= 8 {
+		denseHFRangeColsSIMD(input, result, rowStart, rowEnd, outStart, outEnd, in, out, weight, bias)
+		return
+	}
 	for r := rowStart; r < rowEnd; r++ {
-		for o := 0; o < out; o++ {
-			sum := float64(bias[o])
-			for c := 0; c < in; c++ {
-				sum += float64(input[r*in+c]) * float64(weight[o*in+c])
+		x := input[r*in : r*in+in]
+		res := result[r*out : r*out+out]
+		o := outStart
+		for ; o+3 < outEnd; o += 4 {
+			sum0 := bias[o]
+			sum1 := bias[o+1]
+			sum2 := bias[o+2]
+			sum3 := bias[o+3]
+			w0 := weight[o*in : o*in+in]
+			w1 := weight[(o+1)*in : (o+1)*in+in]
+			w2 := weight[(o+2)*in : (o+2)*in+in]
+			w3 := weight[(o+3)*in : (o+3)*in+in]
+			c := 0
+			for ; c+3 < in; c += 4 {
+				x0 := x[c]
+				x1 := x[c+1]
+				x2 := x[c+2]
+				x3 := x[c+3]
+				sum0 += x0*w0[c] + x1*w0[c+1] + x2*w0[c+2] + x3*w0[c+3]
+				sum1 += x0*w1[c] + x1*w1[c+1] + x2*w1[c+2] + x3*w1[c+3]
+				sum2 += x0*w2[c] + x1*w2[c+1] + x2*w2[c+2] + x3*w2[c+3]
+				sum3 += x0*w3[c] + x1*w3[c+1] + x2*w3[c+2] + x3*w3[c+3]
 			}
-			result[r*out+o] = float32(sum)
+			for ; c < in; c++ {
+				xc := x[c]
+				sum0 += xc * w0[c]
+				sum1 += xc * w1[c]
+				sum2 += xc * w2[c]
+				sum3 += xc * w3[c]
+			}
+			res[o] = sum0
+			res[o+1] = sum1
+			res[o+2] = sum2
+			res[o+3] = sum3
+		}
+		for ; o < outEnd; o++ {
+			sum := bias[o]
+			w := weight[o*in : o*in+in]
+			c := 0
+			for ; c+3 < in; c += 4 {
+				sum += x[c]*w[c] + x[c+1]*w[c+1] + x[c+2]*w[c+2] + x[c+3]*w[c+3]
+			}
+			for ; c < in; c++ {
+				sum += x[c] * w[c]
+			}
+			res[o] = sum
 		}
 	}
 }

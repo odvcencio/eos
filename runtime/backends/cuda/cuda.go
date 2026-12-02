@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,6 +14,30 @@ import (
 	"m31labs.dev/eos/runtime/backend"
 	turboquant "m31labs.dev/turboquant"
 )
+
+func init() {
+	backend.RegisterDefaultBackend(eosartifact.BackendCUDA, defaultCUDABackend)
+}
+
+var (
+	defaultCUDAProbeOnce  sync.Once
+	defaultCUDAAvailable  bool
+)
+
+func defaultCUDABackend() backend.Backend {
+	defaultCUDAProbeOnce.Do(func() {
+		dev, err := newDeviceRuntime()
+		if err != nil || dev == nil {
+			return
+		}
+		dev.close()
+		defaultCUDAAvailable = true
+	})
+	if !defaultCUDAAvailable {
+		return nil
+	}
+	return New()
+}
 
 type cachedLoad struct {
 	compiled             map[string]backend.CompiledKernel
@@ -392,6 +418,28 @@ func (e *executor) dispatchKernel(_ context.Context, kernel eosartifact.Kernel, 
 func (e *executor) dispatchStep(_ context.Context, step eosartifact.Step, outputType eosartifact.ValueType, inputs []*backend.Tensor) (backend.StepDispatchResult, bool, error) {
 	switch step.Kind {
 	case eosartifact.StepBERTEmbedder:
+		genericMode := bertCUDAGenericGateMode()
+		if genericMode == bertGenericGateForced || (genericMode == bertGenericGateAuto && e.device != nil && !bertCUDA12LayerHiddenGateEnabled()) {
+			if e.device == nil {
+				return backend.StepDispatchResult{}, true, fmt.Errorf("cuda generic BERT executor requested but device runtime is unavailable")
+			}
+			e.device.bgeFullEncoderMu.Lock()
+			defer e.device.bgeFullEncoderMu.Unlock()
+			out, precision, err := runGenericBERTCUDAWithMeta(e.device, e.module, step, inputs)
+			if err != nil {
+				return backend.StepDispatchResult{}, true, err
+			}
+			return backend.StepDispatchResult{
+				Outputs:      []*backend.Tensor{out},
+				VariantEntry: "bert_generic_cuda",
+				Metadata: map[string]any{
+					"execution_mode": "device",
+					"dispatch_mode":  "device",
+					"launch_api":     "cuda_generic_bert",
+					"bert_precision": precision,
+				},
+			}, true, nil
+		}
 		if !bertCUDA12LayerHiddenGateEnabled() {
 			return backend.StepDispatchResult{}, false, nil
 		}
@@ -1493,4 +1541,23 @@ func cloneLaunchConfig(in map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+type bertGenericGateMode int
+
+const (
+	bertGenericGateAuto bertGenericGateMode = iota
+	bertGenericGateForced
+	bertGenericGateDisabled
+)
+
+func bertCUDAGenericGateMode() bertGenericGateMode {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("EOS_BERT_CUDA_GENERIC"))) {
+	case "1", "true", "yes", "on":
+		return bertGenericGateForced
+	case "0", "false", "no", "off":
+		return bertGenericGateDisabled
+	default:
+		return bertGenericGateAuto
+	}
 }

@@ -23,6 +23,30 @@ type Backend struct {
 	cacheMisses int
 }
 
+func init() {
+	backend.RegisterDefaultBackend(eosartifact.BackendMetal, defaultMetalBackend)
+}
+
+var (
+	defaultMetalProbeOnce sync.Once
+	defaultMetalAvailable bool
+)
+
+func defaultMetalBackend() backend.Backend {
+	defaultMetalProbeOnce.Do(func() {
+		dev, err := newDeviceRuntime()
+		if err != nil || dev == nil {
+			return
+		}
+		dev.close()
+		defaultMetalAvailable = true
+	})
+	if !defaultMetalAvailable {
+		return nil
+	}
+	return New()
+}
+
 // New returns a Metal backend.
 func New() *Backend {
 	return &Backend{loadCache: map[string]cachedLoad{}}

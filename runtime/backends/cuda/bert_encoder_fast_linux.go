@@ -1,0 +1,1129 @@
+//go:build linux && cgo
+
+package cuda
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"strings"
+	"sync"
+	"unsafe"
+
+	/*
+	#cgo CFLAGS: -I/usr/local/cuda/include
+	#include <cuda.h>
+	*/
+	"C"
+
+	eosartifact "m31labs.dev/eos/artifact/eos"
+	"m31labs.dev/eos/runtime/backend"
+)
+
+const bertFastInferKernelSource = `
+typedef unsigned short eos_bf16;
+
+__device__ __forceinline__ float bf16_to_f32(eos_bf16 v) {
+    unsigned int u = ((unsigned int)v) << 16;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ eos_bf16 f32_to_bf16(float f) {
+    unsigned int bits = __float_as_uint(f);
+    unsigned int lsb = (bits >> 16) & 1u;
+    unsigned int rounding_bias = 0x7FFFu + lsb;
+    bits += rounding_bias;
+    return (eos_bf16)(bits >> 16);
+}
+
+__device__ __forceinline__ float load_f32(const float* p, int idx) { return p[idx]; }
+__device__ __forceinline__ float load_f32(const eos_bf16* p, int idx) { return bf16_to_f32(p[idx]); }
+__device__ __forceinline__ void store_f32(float* p, int idx, float v) { p[idx] = v; }
+__device__ __forceinline__ void store_f32(eos_bf16* p, int idx, float v) { p[idx] = f32_to_bf16(v); }
+
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
+    int tid = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    v = warp_reduce_sum(v);
+    if (lane == 0) {
+        smem[warp] = v;
+    }
+    __syncthreads();
+    float out = 0.0f;
+    if (warp == 0) {
+        int numWarps = (int)(blockDim.x >> 5);
+        out = (lane < numWarps) ? smem[lane] : 0.0f;
+        out = warp_reduce_sum(out);
+        if (lane == 0) {
+            smem[0] = out;
+        }
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+template<typename OutT>
+__device__ __forceinline__ void bert_fast_embed_ln_impl(
+    const int* inputIDs,
+    const int* typeIDs,
+    const float* tokEmb,
+    const float* posEmb,
+    const float* typeEmb,
+    const float* lnW,
+    const float* lnB,
+    OutT* out,
+    int rows,
+    int tokens,
+    int hidden,
+    float eps
+) {
+    int r = (int)blockIdx.x;
+    if (r >= rows) return;
+    int tid = (int)threadIdx.x;
+    int t = r % tokens;
+    int tokBase = inputIDs[r] * hidden;
+    int posBase = t * hidden;
+    int typeBase = typeIDs[r] * hidden;
+    int outBase = r * hidden;
+
+    __shared__ float smem[8];
+    float localSum = 0.0f;
+
+    if (hidden <= 4096) {
+        float regs[16];
+        int it = 0;
+        for (int d = tid; d < hidden; d += (int)blockDim.x, ++it) {
+            float v = tokEmb[tokBase + d] + posEmb[posBase + d] + typeEmb[typeBase + d];
+            regs[it] = v;
+            localSum += v;
+        }
+        float mean = block_reduce_sum(localSum, smem) / (float)hidden;
+        float varSum = 0.0f;
+        it = 0;
+        for (int d = tid; d < hidden; d += (int)blockDim.x, ++it) {
+            float diff = regs[it] - mean;
+            regs[it] = diff;
+            varSum += diff * diff;
+        }
+        float invStd = rsqrtf(block_reduce_sum(varSum, smem) / (float)hidden + eps);
+        it = 0;
+        for (int d = tid; d < hidden; d += (int)blockDim.x, ++it) {
+            store_f32(out, outBase + d, regs[it] * invStd * lnW[d] + lnB[d]);
+        }
+        return;
+    }
+
+    for (int d = tid; d < hidden; d += (int)blockDim.x) {
+        localSum += tokEmb[tokBase + d] + posEmb[posBase + d] + typeEmb[typeBase + d];
+    }
+    float mean = block_reduce_sum(localSum, smem) / (float)hidden;
+    float varSum = 0.0f;
+    for (int d = tid; d < hidden; d += (int)blockDim.x) {
+        float diff = (tokEmb[tokBase + d] + posEmb[posBase + d] + typeEmb[typeBase + d]) - mean;
+        varSum += diff * diff;
+    }
+    float invStd = rsqrtf(block_reduce_sum(varSum, smem) / (float)hidden + eps);
+    for (int d = tid; d < hidden; d += (int)blockDim.x) {
+        float diff = (tokEmb[tokBase + d] + posEmb[posBase + d] + typeEmb[typeBase + d]) - mean;
+        store_f32(out, outBase + d, diff * invStd * lnW[d] + lnB[d]);
+    }
+}
+
+extern "C" __global__ void eos_bert_fast_embed_ln_bf16(
+    const int* inputIDs, const int* typeIDs,
+    const float* tokEmb, const float* posEmb, const float* typeEmb,
+    const float* lnW, const float* lnB, eos_bf16* out,
+    int rows, int tokens, int hidden, float eps
+) {
+    bert_fast_embed_ln_impl(inputIDs, typeIDs, tokEmb, posEmb, typeEmb, lnW, lnB, out, rows, tokens, hidden, eps);
+}
+
+extern "C" __global__ void eos_bert_fast_embed_ln_f32(
+    const int* inputIDs, const int* typeIDs,
+    const float* tokEmb, const float* posEmb, const float* typeEmb,
+    const float* lnW, const float* lnB, float* out,
+    int rows, int tokens, int hidden, float eps
+) {
+    bert_fast_embed_ln_impl(inputIDs, typeIDs, tokEmb, posEmb, typeEmb, lnW, lnB, out, rows, tokens, hidden, eps);
+}
+
+template<typename ScalarT>
+__device__ __forceinline__ void bert_fast_qkv_split_bias_impl(
+    const ScalarT* qkv,
+    const float* bQKV,
+    ScalarT* Q,
+    ScalarT* K,
+    ScalarT* V,
+    int rows,
+    int hidden
+) {
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = rows * hidden;
+    if (idx >= total) return;
+    int r = idx / hidden;
+    int c = idx - r * hidden;
+    int srcBase = r * (3 * hidden) + c;
+    store_f32(Q, idx, load_f32(qkv, srcBase) + bQKV[c]);
+    store_f32(K, idx, load_f32(qkv, srcBase + hidden) + bQKV[hidden + c]);
+    store_f32(V, idx, load_f32(qkv, srcBase + 2 * hidden) + bQKV[2 * hidden + c]);
+}
+
+extern "C" __global__ void eos_bert_fast_qkv_split_bias_bf16(
+    const eos_bf16* qkv, const float* bQKV, eos_bf16* Q, eos_bf16* K, eos_bf16* V, int rows, int hidden
+) {
+    bert_fast_qkv_split_bias_impl(qkv, bQKV, Q, K, V, rows, hidden);
+}
+
+extern "C" __global__ void eos_bert_fast_qkv_split_bias_f32(
+    const float* qkv, const float* bQKV, float* Q, float* K, float* V, int rows, int hidden
+) {
+    bert_fast_qkv_split_bias_impl(qkv, bQKV, Q, K, V, rows, hidden);
+}
+
+template<typename ScalarT>
+__device__ __forceinline__ void bert_fast_bias_res_ln_impl(
+    const ScalarT* proj,
+    const float* bias,
+    const ScalarT* residual,
+    const float* lnW,
+    const float* lnB,
+    ScalarT* out,
+    int rows,
+    int hidden,
+    float eps
+) {
+    int r = (int)blockIdx.x;
+    if (r >= rows) return;
+    int tid = (int)threadIdx.x;
+    int base = r * hidden;
+
+    __shared__ float smem[8];
+    float localSum = 0.0f;
+
+    if (hidden <= 4096) {
+        float regs[16];
+        int it = 0;
+        for (int d = tid; d < hidden; d += (int)blockDim.x, ++it) {
+            float v = load_f32(proj, base + d) + bias[d] + load_f32(residual, base + d);
+            regs[it] = v;
+            localSum += v;
+        }
+        float mean = block_reduce_sum(localSum, smem) / (float)hidden;
+        float varSum = 0.0f;
+        it = 0;
+        for (int d = tid; d < hidden; d += (int)blockDim.x, ++it) {
+            float diff = regs[it] - mean;
+            regs[it] = diff;
+            varSum += diff * diff;
+        }
+        float invStd = rsqrtf(block_reduce_sum(varSum, smem) / (float)hidden + eps);
+        it = 0;
+        for (int d = tid; d < hidden; d += (int)blockDim.x, ++it) {
+            store_f32(out, base + d, regs[it] * invStd * lnW[d] + lnB[d]);
+        }
+        return;
+    }
+
+    for (int d = tid; d < hidden; d += (int)blockDim.x) {
+        localSum += load_f32(proj, base + d) + bias[d] + load_f32(residual, base + d);
+    }
+    float mean = block_reduce_sum(localSum, smem) / (float)hidden;
+    float varSum = 0.0f;
+    for (int d = tid; d < hidden; d += (int)blockDim.x) {
+        float diff = (load_f32(proj, base + d) + bias[d] + load_f32(residual, base + d)) - mean;
+        varSum += diff * diff;
+    }
+    float invStd = rsqrtf(block_reduce_sum(varSum, smem) / (float)hidden + eps);
+    for (int d = tid; d < hidden; d += (int)blockDim.x) {
+        float diff = (load_f32(proj, base + d) + bias[d] + load_f32(residual, base + d)) - mean;
+        store_f32(out, base + d, diff * invStd * lnW[d] + lnB[d]);
+    }
+}
+
+extern "C" __global__ void eos_bert_fast_bias_res_ln_bf16(
+    const eos_bf16* proj, const float* bias, const eos_bf16* residual,
+    const float* lnW, const float* lnB, eos_bf16* out,
+    int rows, int hidden, float eps
+) {
+    bert_fast_bias_res_ln_impl(proj, bias, residual, lnW, lnB, out, rows, hidden, eps);
+}
+
+extern "C" __global__ void eos_bert_fast_bias_res_ln_f32(
+    const float* proj, const float* bias, const float* residual,
+    const float* lnW, const float* lnB, float* out,
+    int rows, int hidden, float eps
+) {
+    bert_fast_bias_res_ln_impl(proj, bias, residual, lnW, lnB, out, rows, hidden, eps);
+}
+
+template<typename ScalarT>
+__device__ __forceinline__ void bert_fast_bias_gelu_impl(
+    ScalarT* buf,
+    const float* bias,
+    int total,
+    int dim
+) {
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= total) return;
+    int c = idx % dim;
+    float x = load_f32(buf, idx) + bias[c];
+    float y = 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
+    store_f32(buf, idx, y);
+}
+
+extern "C" __global__ void eos_bert_fast_bias_gelu_bf16(eos_bf16* buf, const float* bias, int total, int dim) {
+    bert_fast_bias_gelu_impl(buf, bias, total, dim);
+}
+
+extern "C" __global__ void eos_bert_fast_bias_gelu_f32(float* buf, const float* bias, int total, int dim) {
+    bert_fast_bias_gelu_impl(buf, bias, total, dim);
+}
+
+template<typename InT>
+__device__ __forceinline__ void bert_fast_pool_l2_impl(
+    const InT* hiddenStates,
+    const int* mask,
+    float* out,
+    int batch,
+    int tokens,
+    int hidden,
+    int isCLS
+) {
+    int b = (int)blockIdx.x;
+    if (b >= batch) return;
+    int tid = (int)threadIdx.x;
+    __shared__ float smem[8];
+
+    int count = 1;
+    if (!isCLS) {
+        int c = 0;
+        int mBase = b * tokens;
+        for (int t = 0; t < tokens; ++t) {
+            if (mask[mBase + t] != 0) c++;
+        }
+        count = c > 0 ? c : 1;
+    }
+
+    float localNormSq = 0.0f;
+    if (hidden <= 4096) {
+        float regs[16];
+        int it = 0;
+        for (int d = tid; d < hidden; d += (int)blockDim.x, ++it) {
+            float v = 0.0f;
+            if (isCLS) {
+                v = load_f32(hiddenStates, b * tokens * hidden + d);
+            } else {
+                float acc = 0.0f;
+                int mBase = b * tokens;
+                int hBase = b * tokens * hidden + d;
+                for (int t = 0; t < tokens; ++t) {
+                    if (mask[mBase + t] != 0) {
+                        acc += load_f32(hiddenStates, hBase + t * hidden);
+                    }
+                }
+                v = acc / (float)count;
+            }
+            regs[it] = v;
+            localNormSq += v * v;
+        }
+        float norm = sqrtf(block_reduce_sum(localNormSq, smem));
+        float scale = (norm > 0.0f) ? (1.0f / norm) : 0.0f;
+        it = 0;
+        int outBase = b * hidden;
+        for (int d = tid; d < hidden; d += (int)blockDim.x, ++it) {
+            out[outBase + d] = regs[it] * scale;
+        }
+        return;
+    }
+
+    int outBase = b * hidden;
+    for (int d = tid; d < hidden; d += (int)blockDim.x) {
+        float v = 0.0f;
+        if (isCLS) {
+            v = load_f32(hiddenStates, b * tokens * hidden + d);
+        } else {
+            float acc = 0.0f;
+            int mBase = b * tokens;
+            int hBase = b * tokens * hidden + d;
+            for (int t = 0; t < tokens; ++t) {
+                if (mask[mBase + t] != 0) {
+                    acc += load_f32(hiddenStates, hBase + t * hidden);
+                }
+            }
+            v = acc / (float)count;
+        }
+        out[outBase + d] = v;
+        localNormSq += v * v;
+    }
+    float norm = sqrtf(block_reduce_sum(localNormSq, smem));
+    float scale = (norm > 0.0f) ? (1.0f / norm) : 0.0f;
+    for (int d = tid; d < hidden; d += (int)blockDim.x) {
+        out[outBase + d] *= scale;
+    }
+}
+
+extern "C" __global__ void eos_bert_fast_pool_l2_bf16_to_f32(
+    const eos_bf16* hiddenStates, const int* mask, float* out,
+    int batch, int tokens, int hidden, int isCLS
+) {
+    bert_fast_pool_l2_impl(hiddenStates, mask, out, batch, tokens, hidden, isCLS);
+}
+
+extern "C" __global__ void eos_bert_fast_pool_l2_f32_to_f32(
+    const float* hiddenStates, const int* mask, float* out,
+    int batch, int tokens, int hidden, int isCLS
+) {
+    bert_fast_pool_l2_impl(hiddenStates, mask, out, batch, tokens, hidden, isCLS);
+}
+`
+
+type bertFastInferKernelKind int
+
+const (
+	bfkEmbedLNBF16 bertFastInferKernelKind = iota
+	bfkEmbedLNF32
+	bfkQKVSplitBiasBF16
+	bfkQKVSplitBiasF32
+	bfkBiasResLNBF16
+	bfkBiasResLNF32
+	bfkBiasGELUBF16
+	bfkBiasGELUF32
+	bfkPoolL2BF16
+	bfkPoolL2F32
+	bfkCount
+)
+
+var bertFastInferKernelNames = [bfkCount]string{
+	bfkEmbedLNBF16:      "eos_bert_fast_embed_ln_bf16",
+	bfkEmbedLNF32:       "eos_bert_fast_embed_ln_f32",
+	bfkQKVSplitBiasBF16: "eos_bert_fast_qkv_split_bias_bf16",
+	bfkQKVSplitBiasF32:  "eos_bert_fast_qkv_split_bias_f32",
+	bfkBiasResLNBF16:    "eos_bert_fast_bias_res_ln_bf16",
+	bfkBiasResLNF32:     "eos_bert_fast_bias_res_ln_f32",
+	bfkBiasGELUBF16:     "eos_bert_fast_bias_gelu_bf16",
+	bfkBiasGELUF32:      "eos_bert_fast_bias_gelu_f32",
+	bfkPoolL2BF16:       "eos_bert_fast_pool_l2_bf16_to_f32",
+	bfkPoolL2F32:        "eos_bert_fast_pool_l2_f32_to_f32",
+}
+
+type fastBERTLayerResident struct {
+	wQKV   uint64 // BF16 or FP32: [3*H, H]
+	bQKV   uint64 // FP32: [3*H]
+	wO     uint64 // BF16 or FP32: [H, H]
+	bO     uint64 // FP32: [H]
+	ln1W   uint64 // FP32: [H]
+	ln1B   uint64 // FP32: [H]
+	wFF1   uint64 // BF16 or FP32: [inter, H]
+	bFF1   uint64 // FP32: [inter]
+	wFF2   uint64 // BF16 or FP32: [H, inter]
+	bFF2   uint64 // FP32: [H]
+	ln2W   uint64 // FP32: [H]
+	ln2B   uint64 // FP32: [H]
+}
+
+type fastBERTModelKey struct {
+	generation string
+	precision  string
+	layers     int
+	hidden     int
+	heads      int
+	inter      int
+	vocab      int
+	maxPos     int
+	typeVocab  int
+	tokPtr     uintptr
+	q0Ptr      uintptr
+}
+
+type fastBERTModelResident struct {
+	key      fastBERTModelKey
+	ptrs     []uint64
+	lastUsed uint64
+	tokEmb   uint64
+	posEmb   uint64
+	typeEmb  uint64
+	embLNW   uint64
+	embLNB   uint64
+	layers   []fastBERTLayerResident
+}
+
+type fastBERTScratchSlot struct {
+	ptr      uint64
+	capacity int // in bytes
+}
+
+type fastBERTInferenceState struct {
+	rt       *deviceRuntime
+	lt       *FastCublasLt
+	fk       *FastKernels
+	inferMod *fastCustomModule
+
+	useClock uint64
+	models   map[fastBERTModelKey]*fastBERTModelResident
+	scratch  map[string]fastBERTScratchSlot
+}
+
+const fastBERTMaxResidentModels = 8
+
+var (
+	fastBERTStateMu    sync.Mutex
+	fastBERTStateCache = map[*deviceRuntime]*fastBERTInferenceState{}
+)
+
+func resolveFastBERTPrecision(rt *deviceRuntime) string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("EOS_BERT_CUDA_PRECISION"))) {
+	case "fp32", "f32":
+		return "fp32"
+	case "bf16":
+		if rt != nil && rt.ptr != nil && int(rt.ptr.major) >= 8 {
+			return "bf16"
+		}
+		return "fp32"
+	case "tf32":
+		if rt != nil && rt.ptr != nil && int(rt.ptr.major) >= 8 {
+			return "tf32"
+		}
+		return "fp32"
+	default:
+		if rt != nil && rt.ptr != nil && int(rt.ptr.major) >= 8 {
+			return "tf32"
+		}
+		return "fp32"
+	}
+}
+
+func cleanupFastBERTInferenceState(rt *deviceRuntime) {
+	if rt == nil {
+		return
+	}
+	fastBERTStateMu.Lock()
+	st := fastBERTStateCache[rt]
+	delete(fastBERTStateCache, rt)
+	fastBERTStateMu.Unlock()
+	if st != nil {
+		st.close()
+	}
+}
+
+func getFastBERTInferenceState(rt *deviceRuntime) (*fastBERTInferenceState, error) {
+	fastBERTStateMu.Lock()
+	st := fastBERTStateCache[rt]
+	fastBERTStateMu.Unlock()
+	if st != nil {
+		return st, nil
+	}
+
+	lt, err := NewFastCublasLt(rt)
+	if err != nil {
+		return nil, err
+	}
+	fk, err := NewFastKernels(rt)
+	if err != nil {
+		lt.Close()
+		return nil, err
+	}
+
+	mod, err := compileFastCustomModule(rt, bertFastInferKernelSource, bertFastInferKernelNames[:])
+	if err != nil {
+		fk.Close()
+		lt.Close()
+		return nil, err
+	}
+
+	created := &fastBERTInferenceState{
+		rt:       rt,
+		lt:       lt,
+		fk:       fk,
+		inferMod: mod,
+		models:   map[fastBERTModelKey]*fastBERTModelResident{},
+		scratch:  map[string]fastBERTScratchSlot{},
+	}
+	fastBERTStateMu.Lock()
+	if existing := fastBERTStateCache[rt]; existing != nil {
+		fastBERTStateMu.Unlock()
+		created.close()
+		return existing, nil
+	}
+	fastBERTStateCache[rt] = created
+	fastBERTStateMu.Unlock()
+	return created, nil
+}
+
+func (st *fastBERTInferenceState) close() {
+	if st == nil {
+		return
+	}
+	if st.fk != nil {
+		for k, slot := range st.scratch {
+			st.fk.Free(slot.ptr)
+			delete(st.scratch, k)
+		}
+		for k, model := range st.models {
+			for _, p := range model.ptrs {
+				st.fk.Free(p)
+			}
+			delete(st.models, k)
+		}
+	}
+	if st.inferMod != nil {
+		st.inferMod.Close()
+		st.inferMod = nil
+	}
+	if st.fk != nil {
+		st.fk.Close()
+		st.fk = nil
+	}
+	if st.lt != nil {
+		st.lt.Close()
+		st.lt = nil
+	}
+}
+
+func (st *fastBERTInferenceState) ensureScratchBytes(name string, neededBytes int) (uint64, error) {
+	if neededBytes <= 0 {
+		neededBytes = 4
+	}
+	slot := st.scratch[name]
+	if slot.ptr != 0 && slot.capacity >= neededBytes {
+		return slot.ptr, nil
+	}
+	if slot.ptr != 0 {
+		st.fk.Free(slot.ptr)
+	}
+	elems := (neededBytes + 3) / 4
+	p, err := st.fk.AllocF32(elems)
+	if err != nil {
+		delete(st.scratch, name)
+		return 0, err
+	}
+	st.scratch[name] = fastBERTScratchSlot{ptr: p, capacity: elems * 4}
+	return p, nil
+}
+
+func (st *fastBERTInferenceState) uploadTensorAsF32(data []float32, track *[]uint64) (uint64, error) {
+	ptr, err := st.fk.UploadF32(data)
+	if err != nil {
+		return 0, err
+	}
+	*track = append(*track, ptr)
+	return ptr, nil
+}
+
+func (st *fastBERTInferenceState) uploadTensorAsWeights(data []float32, bf16 bool, track *[]uint64) (uint64, error) {
+	if !bf16 {
+		return st.uploadTensorAsF32(data, track)
+	}
+	tmpF32, err := st.fk.UploadF32(data)
+	if err != nil {
+		return 0, err
+	}
+	defer st.fk.Free(tmpF32)
+	dst, err := st.fk.AllocBF16(len(data))
+	if err != nil {
+		return 0, err
+	}
+	if err := st.fk.F32ToBF16(st.fk.Stream(), tmpF32, dst, len(data)); err != nil {
+		st.fk.Free(dst)
+		return 0, err
+	}
+	if err := st.fk.Sync(); err != nil {
+		st.fk.Free(dst)
+		return 0, err
+	}
+	*track = append(*track, dst)
+	return dst, nil
+}
+
+func (st *fastBERTInferenceState) getOrBindModel(cfg genericBERTConfig, inputs []*backend.Tensor, generation, precision string) (*fastBERTModelResident, error) {
+	tokT := inputs[3]
+	q0T := inputs[8]
+	var tokPtr, q0Ptr uintptr
+	if len(tokT.F32) > 0 {
+		tokPtr = uintptr(unsafe.Pointer(&tokT.F32[0]))
+	}
+	if len(q0T.F32) > 0 {
+		q0Ptr = uintptr(unsafe.Pointer(&q0T.F32[0]))
+	}
+	key := fastBERTModelKey{
+		generation: generation,
+		precision:  precision,
+		layers:     cfg.layers,
+		hidden:     cfg.hidden,
+		heads:      cfg.heads,
+		inter:      cfg.intermediate,
+		vocab:      cfg.vocab,
+		maxPos:     cfg.maxPositions,
+		typeVocab:  cfg.typeVocab,
+		tokPtr:     tokPtr,
+		q0Ptr:      q0Ptr,
+	}
+	st.useClock++
+	if m, ok := st.models[key]; ok {
+		m.lastUsed = st.useClock
+		return m, nil
+	}
+
+	if len(st.models) >= fastBERTMaxResidentModels {
+		var oldestKey fastBERTModelKey
+		var oldest *fastBERTModelResident
+		for k, m := range st.models {
+			if oldest == nil || m.lastUsed < oldest.lastUsed {
+				oldest = m
+				oldestKey = k
+			}
+		}
+		if oldest != nil {
+			for _, p := range oldest.ptrs {
+				st.fk.Free(p)
+			}
+			delete(st.models, oldestKey)
+		}
+	}
+
+	var ptrs []uint64
+	freeAll := func() {
+		for _, p := range ptrs {
+			st.fk.Free(p)
+		}
+	}
+
+	tokEmb, err := st.uploadTensorAsF32(inputs[3].F32, &ptrs)
+	if err != nil {
+		freeAll()
+		return nil, err
+	}
+	posEmb, err := st.uploadTensorAsF32(inputs[4].F32, &ptrs)
+	if err != nil {
+		freeAll()
+		return nil, err
+	}
+	typeEmb, err := st.uploadTensorAsF32(inputs[5].F32, &ptrs)
+	if err != nil {
+		freeAll()
+		return nil, err
+	}
+	embLNW, err := st.uploadTensorAsF32(inputs[6].F32, &ptrs)
+	if err != nil {
+		freeAll()
+		return nil, err
+	}
+	embLNB, err := st.uploadTensorAsF32(inputs[7].F32, &ptrs)
+	if err != nil {
+		freeAll()
+		return nil, err
+	}
+
+	bf16 := precision == "bf16"
+	layers := make([]fastBERTLayerResident, cfg.layers)
+	qkvMatScratch := make([]float32, 3*cfg.hidden*cfg.hidden)
+	qkvBiasScratch := make([]float32, 3*cfg.hidden)
+	hhSize := cfg.hidden * cfg.hidden
+
+	for layer := 0; layer < cfg.layers; layer++ {
+		base := 8 + layer*16
+		copy(qkvMatScratch[0:hhSize], inputs[base+0].F32)
+		copy(qkvMatScratch[hhSize:2*hhSize], inputs[base+2].F32)
+		copy(qkvMatScratch[2*hhSize:3*hhSize], inputs[base+4].F32)
+		wQKV, err := st.uploadTensorAsWeights(qkvMatScratch, bf16, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+
+		copy(qkvBiasScratch[0:cfg.hidden], inputs[base+1].F32)
+		copy(qkvBiasScratch[cfg.hidden:2*cfg.hidden], inputs[base+3].F32)
+		copy(qkvBiasScratch[2*cfg.hidden:3*cfg.hidden], inputs[base+5].F32)
+		bQKV, err := st.uploadTensorAsF32(qkvBiasScratch, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+
+		wO, err := st.uploadTensorAsWeights(inputs[base+6].F32, bf16, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+		bO, err := st.uploadTensorAsF32(inputs[base+7].F32, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+		ln1W, err := st.uploadTensorAsF32(inputs[base+8].F32, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+		ln1B, err := st.uploadTensorAsF32(inputs[base+9].F32, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+		wFF1, err := st.uploadTensorAsWeights(inputs[base+10].F32, bf16, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+		bFF1, err := st.uploadTensorAsF32(inputs[base+11].F32, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+		wFF2, err := st.uploadTensorAsWeights(inputs[base+12].F32, bf16, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+		bFF2, err := st.uploadTensorAsF32(inputs[base+13].F32, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+		ln2W, err := st.uploadTensorAsF32(inputs[base+14].F32, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+		ln2B, err := st.uploadTensorAsF32(inputs[base+15].F32, &ptrs)
+		if err != nil {
+			freeAll()
+			return nil, err
+		}
+
+		layers[layer] = fastBERTLayerResident{
+			wQKV: wQKV,
+			bQKV: bQKV,
+			wO:   wO,
+			bO:   bO,
+			ln1W: ln1W,
+			ln1B: ln1B,
+			wFF1: wFF1,
+			bFF1: bFF1,
+			wFF2: wFF2,
+			bFF2: bFF2,
+			ln2W: ln2W,
+			ln2B: ln2B,
+		}
+	}
+
+	resident := &fastBERTModelResident{
+		key:      key,
+		ptrs:     ptrs,
+		lastUsed: st.useClock,
+		tokEmb:   tokEmb,
+		posEmb:   posEmb,
+		typeEmb:  typeEmb,
+		embLNW:   embLNW,
+		embLNB:   embLNB,
+		layers:   layers,
+	}
+	st.models[key] = resident
+	return resident, nil
+}
+
+func extractRightPaddedSeqLens(mask []int32, batch, tokens int) ([]int32, bool) {
+	seqLens := make([]int32, batch)
+	for b := 0; b < batch; b++ {
+		base := b * tokens
+		seenZero := false
+		active := int32(0)
+		for t := 0; t < tokens; t++ {
+			v := mask[base+t]
+			if v == 1 {
+				if seenZero {
+					return nil, false
+				}
+				active++
+			} else {
+				seenZero = true
+			}
+		}
+		seqLens[b] = active
+	}
+	return seqLens, true
+}
+
+	// Kernel launches use fastCustomModule.LaunchTyped1D with flat C args (zero Go pointers passed to cgo).
+
+func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERTConfig, inputs []*backend.Tensor, precision string) (*backend.Tensor, bool, error) {
+	if rt == nil || rt.ptr == nil {
+		return nil, false, fmt.Errorf("cuda fast BERT executor: runtime is not initialized")
+	}
+	if cfg.headDim > 256 || cfg.hidden%8 != 0 || cfg.intermediate%8 != 0 {
+		return nil, false, nil
+	}
+
+	inputIDs, attentionMask, tokenTypeIDs := inputs[0], inputs[1], inputs[2]
+	batch, tokens := inputIDs.Shape[0], inputIDs.Shape[1]
+	seqLens, rightPadded := extractRightPaddedSeqLens(attentionMask.I32, batch, tokens)
+	if !rightPadded {
+		return nil, false, nil
+	}
+
+	st, err := getFastBERTInferenceState(rt)
+	if err != nil {
+		return nil, false, err
+	}
+
+	generation := "generic"
+	if mod != nil {
+		if gen := moduleStringMetadata(mod, "pretrained_bert_package_weight_set_generation"); gen != "" {
+			generation = gen
+		}
+	}
+	modelRes, err := st.getOrBindModel(cfg, inputs, generation, precision)
+	if err != nil {
+		return nil, true, err
+	}
+
+	rows, err := checkedProduct("cuda fast BERT rows", batch, tokens)
+	if err != nil {
+		return nil, true, err
+	}
+	hiddenElements, err := checkedProduct("cuda fast BERT hidden elements", rows, cfg.hidden)
+	if err != nil {
+		return nil, true, err
+	}
+	qkvElements, err := checkedProduct("cuda fast BERT qkv elements", rows, 3*cfg.hidden)
+	if err != nil {
+		return nil, true, err
+	}
+	intermediateElements, err := checkedProduct("cuda fast BERT intermediate elements", rows, cfg.intermediate)
+	if err != nil {
+		return nil, true, err
+	}
+	finalElements, err := checkedProduct("cuda fast BERT final elements", batch, cfg.hidden)
+	if err != nil {
+		return nil, true, err
+	}
+
+	bf16 := precision == "bf16"
+	elemBytes := 4
+	if bf16 {
+		elemBytes = 2
+	}
+
+	inputPtr, err := st.ensureScratchBytes("input_ids", rows*4)
+	if err != nil {
+		return nil, true, err
+	}
+	maskPtr, err := st.ensureScratchBytes("mask", rows*4)
+	if err != nil {
+		return nil, true, err
+	}
+	typePtr, err := st.ensureScratchBytes("type_ids", rows*4)
+	if err != nil {
+		return nil, true, err
+	}
+	seqLensPtr, err := st.ensureScratchBytes("seqlens", batch*4)
+	if err != nil {
+		return nil, true, err
+	}
+	hiddenA, err := st.ensureScratchBytes("hidden_a", hiddenElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	hiddenB, err := st.ensureScratchBytes("hidden_b", hiddenElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	qkvBuf, err := st.ensureScratchBytes("qkv", qkvElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	qBuf, err := st.ensureScratchBytes("q", hiddenElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	kBuf, err := st.ensureScratchBytes("k", hiddenElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	vBuf, err := st.ensureScratchBytes("v", hiddenElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	contextBuf, err := st.ensureScratchBytes("context", hiddenElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	attnProjBuf, err := st.ensureScratchBytes("attn_proj", hiddenElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	attnLayerBuf, err := st.ensureScratchBytes("attn_layer", hiddenElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	interBuf, err := st.ensureScratchBytes("inter", intermediateElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	outProjBuf, err := st.ensureScratchBytes("out_proj", hiddenElements*elemBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	finalBuf, err := st.ensureScratchBytes("final_f32", finalElements*4)
+	if err != nil {
+		return nil, true, err
+	}
+
+	if err := rt.copyInt32ToBuffer(C.CUdeviceptr(inputPtr), inputIDs.I32); err != nil {
+		return nil, true, err
+	}
+	if err := rt.copyInt32ToBuffer(C.CUdeviceptr(maskPtr), attentionMask.I32); err != nil {
+		return nil, true, err
+	}
+	if err := rt.copyInt32ToBuffer(C.CUdeviceptr(typePtr), tokenTypeIDs.I32); err != nil {
+		return nil, true, err
+	}
+	if err := rt.copyInt32ToBuffer(C.CUdeviceptr(seqLensPtr), seqLens); err != nil {
+		return nil, true, err
+	}
+
+	stream := st.fk.Stream()
+	matmul := func(a, b, c uint64, m, n, k int) error {
+		if bf16 {
+			return st.lt.MatMulBF16(stream, a, b, c, m, n, k, false, true, 1, 0)
+		}
+		return st.lt.MatMulTF32(stream, a, b, c, m, n, k, false, true, 1, 0)
+	}
+
+	embedFn := bfkEmbedLNF32
+	splitFn := bfkQKVSplitBiasF32
+	resLnFn := bfkBiasResLNF32
+	geluFn := bfkBiasGELUF32
+	poolFn := bfkPoolL2F32
+	if bf16 {
+		embedFn = bfkEmbedLNBF16
+		splitFn = bfkQKVSplitBiasBF16
+		resLnFn = bfkBiasResLNBF16
+		geluFn = bfkBiasGELUBF16
+		poolFn = bfkPoolL2BF16
+	}
+
+	isCLSInt := 0
+	if cfg.pooling == "cls" {
+		isCLSInt = 1
+	}
+	epsF32 := float32(cfg.epsilon)
+
+	if err := st.inferMod.LaunchTyped1D(stream, int(embedFn), uint32(rows), 256, []fastTypedArg{
+		fastPtrArg(inputPtr),
+		fastPtrArg(typePtr),
+		fastPtrArg(modelRes.tokEmb),
+		fastPtrArg(modelRes.posEmb),
+		fastPtrArg(modelRes.typeEmb),
+		fastPtrArg(modelRes.embLNW),
+		fastPtrArg(modelRes.embLNB),
+		fastPtrArg(hiddenA),
+		fastIntArg(rows),
+		fastIntArg(tokens),
+		fastIntArg(cfg.hidden),
+		fastFloatArg(epsF32),
+	}); err != nil {
+		return nil, true, err
+	}
+
+	cur, next := hiddenA, hiddenB
+	scale := float32(1.0 / math.Sqrt(float64(cfg.headDim)))
+	splitGrid := uint32((hiddenElements + 255) / 256)
+	geluGrid := uint32((intermediateElements + 255) / 256)
+
+	for i := 0; i < cfg.layers; i++ {
+		lr := modelRes.layers[i]
+		if err := matmul(cur, lr.wQKV, qkvBuf, rows, 3*cfg.hidden, cfg.hidden); err != nil {
+			return nil, true, err
+		}
+		if err := st.inferMod.LaunchTyped1D(stream, int(splitFn), splitGrid, 256, []fastTypedArg{
+			fastPtrArg(qkvBuf),
+			fastPtrArg(lr.bQKV),
+			fastPtrArg(qBuf),
+			fastPtrArg(kBuf),
+			fastPtrArg(vBuf),
+			fastIntArg(rows),
+			fastIntArg(cfg.hidden),
+		}); err != nil {
+			return nil, true, err
+		}
+		if err := st.fk.FlashAttnFwd(
+			stream,
+			qBuf, kBuf, vBuf, contextBuf, 0, seqLensPtr,
+			batch, tokens, cfg.heads, cfg.heads, cfg.headDim,
+			scale, false, bf16,
+		); err != nil {
+			return nil, true, err
+		}
+		if err := matmul(contextBuf, lr.wO, attnProjBuf, rows, cfg.hidden, cfg.hidden); err != nil {
+			return nil, true, err
+		}
+		if err := st.inferMod.LaunchTyped1D(stream, int(resLnFn), uint32(rows), 256, []fastTypedArg{
+			fastPtrArg(attnProjBuf),
+			fastPtrArg(lr.bO),
+			fastPtrArg(cur),
+			fastPtrArg(lr.ln1W),
+			fastPtrArg(lr.ln1B),
+			fastPtrArg(attnLayerBuf),
+			fastIntArg(rows),
+			fastIntArg(cfg.hidden),
+			fastFloatArg(epsF32),
+		}); err != nil {
+			return nil, true, err
+		}
+		if err := matmul(attnLayerBuf, lr.wFF1, interBuf, rows, cfg.intermediate, cfg.hidden); err != nil {
+			return nil, true, err
+		}
+		if err := st.inferMod.LaunchTyped1D(stream, int(geluFn), geluGrid, 256, []fastTypedArg{
+			fastPtrArg(interBuf),
+			fastPtrArg(lr.bFF1),
+			fastIntArg(intermediateElements),
+			fastIntArg(cfg.intermediate),
+		}); err != nil {
+			return nil, true, err
+		}
+		if err := matmul(interBuf, lr.wFF2, outProjBuf, rows, cfg.hidden, cfg.intermediate); err != nil {
+			return nil, true, err
+		}
+		if err := st.inferMod.LaunchTyped1D(stream, int(resLnFn), uint32(rows), 256, []fastTypedArg{
+			fastPtrArg(outProjBuf),
+			fastPtrArg(lr.bFF2),
+			fastPtrArg(attnLayerBuf),
+			fastPtrArg(lr.ln2W),
+			fastPtrArg(lr.ln2B),
+			fastPtrArg(next),
+			fastIntArg(rows),
+			fastIntArg(cfg.hidden),
+			fastFloatArg(epsF32),
+		}); err != nil {
+			return nil, true, err
+		}
+		cur, next = next, cur
+	}
+
+	if err := st.inferMod.LaunchTyped1D(stream, int(poolFn), uint32(batch), 256, []fastTypedArg{
+		fastPtrArg(cur),
+		fastPtrArg(maskPtr),
+		fastPtrArg(finalBuf),
+		fastIntArg(batch),
+		fastIntArg(tokens),
+		fastIntArg(cfg.hidden),
+		fastIntArg(isCLSInt),
+	}); err != nil {
+		return nil, true, err
+	}
+
+	out := make([]float32, finalElements)
+	if err := st.fk.DownloadF32(out, finalBuf); err != nil {
+		return nil, true, err
+	}
+	return backend.NewTensorF32([]int{batch, cfg.hidden}, out), true, nil
+}

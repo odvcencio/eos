@@ -1,0 +1,634 @@
+package eosruntime
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// HFBPETokenizer implements Hugging Face byte-level BPE tokenization
+// compatible with GPT-2, Qwen2, Qwen3, Llama-3, and StarCoder2 tokenizer.json.
+type HFBPETokenizer struct {
+	vocab         map[string]int32
+	idToToken     map[int32]string
+	mergeRanks    map[bpePair]int
+	addedTokens   []hfBPEAddedToken
+	addedByID     map[int32]hfBPEAddedToken
+	byteToUnicode [256]rune
+	unicodeToByte map[rune]byte
+	unkTokenID    *int32
+	bosTokenID    *int32
+	eosTokenID    *int32
+	maxVocabID    int32
+}
+
+type bpePair struct {
+	left  string
+	right string
+}
+
+type hfBPEAddedToken struct {
+	ID         int32 `json:"id"`
+	Content    string `json:"content"`
+	SingleWord bool   `json:"single_word"`
+	LStrip     bool   `json:"lstrip"`
+	RStrip     bool   `json:"rstrip"`
+	Normalized bool   `json:"normalized"`
+	Special    bool   `json:"special"`
+}
+
+type hfTokenizerJSON struct {
+	Version     string            `json:"version"`
+	AddedTokens []hfBPEAddedToken `json:"added_tokens"`
+	Model       struct {
+		Type         string            `json:"type"`
+		UnkToken     *string           `json:"unk_token"`
+		ByteFallback bool              `json:"byte_fallback"`
+		Vocab        map[string]int32  `json:"vocab"`
+		Merges       []json.RawMessage `json:"merges"`
+	} `json:"model"`
+	PostProcessor json.RawMessage `json:"post_processor"`
+}
+
+// LoadHFBPETokenizerFromDir loads tokenizer.json from a Hugging Face snapshot directory.
+func LoadHFBPETokenizerFromDir(dir string) (*HFBPETokenizer, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("tokenizer directory is required")
+	}
+	return LoadHFBPETokenizerFromFile(filepath.Join(dir, "tokenizer.json"))
+}
+
+// LoadHFBPETokenizerFromFile loads a byte-level BPE tokenizer from a tokenizer.json path.
+func LoadHFBPETokenizerFromFile(path string) (*HFBPETokenizer, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return LoadHFBPETokenizerFromBytes(data)
+}
+
+// LoadHFBPETokenizerFromBytes parses a Hugging Face tokenizer.json payload.
+func LoadHFBPETokenizerFromBytes(data []byte) (*HFBPETokenizer, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("tokenizer.json is empty")
+	}
+	var raw hfTokenizerJSON
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("parse tokenizer.json: %w", err)
+	}
+	if len(raw.Model.Vocab) == 0 {
+		return nil, fmt.Errorf("tokenizer.json missing model.vocab")
+	}
+	if raw.Model.Type != "" && !strings.EqualFold(raw.Model.Type, "BPE") {
+		return nil, fmt.Errorf("unsupported tokenizer.json model.type %q, want BPE", raw.Model.Type)
+	}
+
+	b2u, u2b := buildGPT2ByteToUnicode()
+	tok := &HFBPETokenizer{
+		vocab:         make(map[string]int32, len(raw.Model.Vocab)+len(raw.AddedTokens)),
+		idToToken:     make(map[int32]string, len(raw.Model.Vocab)+len(raw.AddedTokens)),
+		mergeRanks:    make(map[bpePair]int, len(raw.Model.Merges)),
+		addedByID:     make(map[int32]hfBPEAddedToken, len(raw.AddedTokens)),
+		byteToUnicode: b2u,
+		unicodeToByte: u2b,
+	}
+
+	for piece, id := range raw.Model.Vocab {
+		if id < 0 {
+			return nil, fmt.Errorf("tokenizer.json token %q has negative id %d", piece, id)
+		}
+		tok.vocab[piece] = id
+		tok.idToToken[id] = piece
+		if id > tok.maxVocabID {
+			tok.maxVocabID = id
+		}
+	}
+
+	for rank, entry := range raw.Model.Merges {
+		left, right, err := parseHFBPEMergeEntry(entry)
+		if err != nil {
+			return nil, fmt.Errorf("tokenizer.json merge[%d]: %w", rank, err)
+		}
+		pair := bpePair{left: left, right: right}
+		if _, exists := tok.mergeRanks[pair]; !exists {
+			tok.mergeRanks[pair] = rank
+		}
+	}
+
+	for _, at := range raw.AddedTokens {
+		if at.Content == "" {
+			continue
+		}
+		if at.ID < 0 {
+			return nil, fmt.Errorf("tokenizer.json added token %q has negative id %d", at.Content, at.ID)
+		}
+		tok.addedTokens = append(tok.addedTokens, at)
+		tok.addedByID[at.ID] = at
+		tok.vocab[at.Content] = at.ID
+		tok.idToToken[at.ID] = at.Content
+		if at.ID > tok.maxVocabID {
+			tok.maxVocabID = at.ID
+		}
+	}
+
+	// Longest added tokens first so prefixes like <|fim_prefix|> win cleanly.
+	sort.Slice(tok.addedTokens, func(i, j int) bool {
+		if len(tok.addedTokens[i].Content) != len(tok.addedTokens[j].Content) {
+			return len(tok.addedTokens[i].Content) > len(tok.addedTokens[j].Content)
+		}
+		return tok.addedTokens[i].ID < tok.addedTokens[j].ID
+	})
+
+	if raw.Model.UnkToken != nil && *raw.Model.UnkToken != "" {
+		if id, ok := tok.vocab[*raw.Model.UnkToken]; ok {
+			tok.unkTokenID = &id
+		}
+	}
+	for _, candidate := range []string{"<|endoftext|>", "<|im_end|>", "</s>", "<eos>"} {
+		if id, ok := tok.vocab[candidate]; ok {
+			idCopy := id
+			tok.eosTokenID = &idCopy
+			break
+		}
+	}
+	for _, candidate := range []string{"<|begin_of_text|>", "<s>", "<bos>"} {
+		if id, ok := tok.vocab[candidate]; ok {
+			idCopy := id
+			tok.bosTokenID = &idCopy
+			break
+		}
+	}
+
+	return tok, nil
+}
+
+func parseHFBPEMergeEntry(raw json.RawMessage) (string, string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", "", fmt.Errorf("empty merge entry")
+	}
+	if trimmed[0] == '[' {
+		var pair []string
+		if err := json.Unmarshal(trimmed, &pair); err != nil {
+			return "", "", err
+		}
+		if len(pair) != 2 {
+			return "", "", fmt.Errorf("array merge entry must have 2 elements, got %d", len(pair))
+		}
+		return pair[0], pair[1], nil
+	}
+	var line string
+	if err := json.Unmarshal(trimmed, &line); err != nil {
+		return "", "", err
+	}
+	parts := strings.SplitN(line, " ", 2)
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("string merge entry %q missing space separator", line)
+	}
+	return parts[0], parts[1], nil
+}
+
+func buildGPT2ByteToUnicode() ([256]rune, map[rune]byte) {
+	var b2u [256]rune
+	u2b := make(map[rune]byte, 256)
+	isDirect := func(b int) bool {
+		return (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF)
+	}
+	nextExtra := rune(256)
+	for b := 0; b < 256; b++ {
+		var r rune
+		if isDirect(b) {
+			r = rune(b)
+		} else {
+			r = nextExtra
+			nextExtra++
+		}
+		b2u[b] = r
+		u2b[r] = byte(b)
+	}
+	return b2u, u2b
+}
+
+// VocabSize returns the number of token entries in the vocabulary.
+func (t *HFBPETokenizer) VocabSize() int {
+	if t == nil {
+		return 0
+	}
+	return max(len(t.vocab), int(t.maxVocabID)+1)
+}
+
+// TokenID returns the vocabulary ID for an exact token string.
+func (t *HFBPETokenizer) TokenID(token string) (int32, bool) {
+	if t == nil {
+		return 0, false
+	}
+	id, ok := t.vocab[token]
+	return id, ok
+}
+
+// TokenString returns the raw vocabulary string for an ID.
+func (t *HFBPETokenizer) TokenString(id int32) (string, bool) {
+	if t == nil {
+		return "", false
+	}
+	s, ok := t.idToToken[id]
+	return s, ok
+}
+
+// EOSTokenID returns the inferred EOS token ID if present in the vocabulary.
+func (t *HFBPETokenizer) EOSTokenID() (int32, bool) {
+	if t == nil || t.eosTokenID == nil {
+		return 0, false
+	}
+	return *t.eosTokenID, true
+}
+
+// BOSTokenID returns the inferred BOS token ID if present in the vocabulary.
+func (t *HFBPETokenizer) BOSTokenID() (int32, bool) {
+	if t == nil || t.bosTokenID == nil {
+		return 0, false
+	}
+	return *t.bosTokenID, true
+}
+
+// Encode encodes text into token IDs, matching added/special tokens first and
+// applying GPT-2/Qwen2/Llama-3 pre-tokenization + byte-level BPE merges.
+func (t *HFBPETokenizer) Encode(text string) []int32 {
+	if t == nil || text == "" {
+		return nil
+	}
+	segments := t.splitAddedTokens(text)
+	var ids []int32
+	for _, seg := range segments {
+		if seg.isAdded {
+			ids = append(ids, seg.id)
+			continue
+		}
+		pieces := pretokenizeByteLevel(seg.text)
+		for _, piece := range pieces {
+			bpeTokens := t.bpeEncodePiece(piece)
+			for _, tok := range bpeTokens {
+				if id, ok := t.vocab[tok]; ok {
+					ids = append(ids, id)
+					continue
+				}
+				// Fallback to single byte-unicode tokens if a merged token is absent,
+				// or unk_token if configured.
+				for _, r := range tok {
+					rs := string(r)
+					if id, ok := t.vocab[rs]; ok {
+						ids = append(ids, id)
+					} else if t.unkTokenID != nil {
+						ids = append(ids, *t.unkTokenID)
+					}
+				}
+			}
+		}
+	}
+	return ids
+}
+
+// Decode converts token IDs back into a UTF-8 string, keeping added/special tokens intact.
+func (t *HFBPETokenizer) Decode(ids []int32) string {
+	return t.DecodeWithOptions(ids, false)
+}
+
+// DecodeWithOptions converts token IDs back into a UTF-8 string, optionally
+// omitting special added tokens.
+func (t *HFBPETokenizer) DecodeWithOptions(ids []int32, skipSpecialTokens bool) string {
+	if t == nil || len(ids) == 0 {
+		return ""
+	}
+	var out strings.Builder
+	var pendingBytes []byte
+	flushBytes := func() {
+		if len(pendingBytes) > 0 {
+			out.Write(pendingBytes)
+			pendingBytes = pendingBytes[:0]
+		}
+	}
+
+	for _, id := range ids {
+		if at, ok := t.addedByID[id]; ok {
+			if skipSpecialTokens && at.Special {
+				continue
+			}
+			flushBytes()
+			out.WriteString(at.Content)
+			continue
+		}
+		tok, ok := t.idToToken[id]
+		if !ok {
+			continue
+		}
+		for _, r := range tok {
+			if b, ok := t.unicodeToByte[r]; ok {
+				pendingBytes = append(pendingBytes, b)
+			} else {
+				flushBytes()
+				out.WriteRune(r)
+			}
+		}
+	}
+	flushBytes()
+	return out.String()
+}
+
+type textOrAddedSegment struct {
+	text    string
+	id      int32
+	isAdded bool
+}
+
+func (t *HFBPETokenizer) splitAddedTokens(text string) []textOrAddedSegment {
+	if len(t.addedTokens) == 0 {
+		return []textOrAddedSegment{{text: text}}
+	}
+	var segments []textOrAddedSegment
+	pos := 0
+	plainStart := 0
+	for pos < len(text) {
+		var matched *hfBPEAddedToken
+		for i := range t.addedTokens {
+			cand := &t.addedTokens[i]
+			if strings.HasPrefix(text[pos:], cand.Content) {
+				if cand.SingleWord {
+					leftOK := pos == 0 || !isAddedWordBoundary(prevRuneAt(text, pos))
+					rightPos := pos + len(cand.Content)
+					rightOK := rightPos == len(text) || !isAddedWordBoundary(nextRuneAt(text, rightPos))
+					if !leftOK || !rightOK {
+						continue
+					}
+				}
+				matched = cand
+				break
+			}
+		}
+		if matched == nil {
+			_, size := utf8.DecodeRuneInString(text[pos:])
+			if size <= 0 {
+				size = 1
+			}
+			pos += size
+			continue
+		}
+		plainEnd := pos
+		if matched.LStrip {
+			for plainEnd > plainStart {
+				r, size := utf8.DecodeLastRuneInString(text[plainStart:plainEnd])
+				if !unicode.IsSpace(r) {
+					break
+				}
+				plainEnd -= size
+			}
+		}
+		if plainEnd > plainStart {
+			segments = append(segments, textOrAddedSegment{text: text[plainStart:plainEnd]})
+		}
+		segments = append(segments, textOrAddedSegment{
+			text:    matched.Content,
+			id:      matched.ID,
+			isAdded: true,
+		})
+		pos += len(matched.Content)
+		if matched.RStrip {
+			for pos < len(text) {
+				r, size := utf8.DecodeRuneInString(text[pos:])
+				if !unicode.IsSpace(r) {
+					break
+				}
+				pos += size
+			}
+		}
+		plainStart = pos
+	}
+	if plainStart < len(text) {
+		segments = append(segments, textOrAddedSegment{text: text[plainStart:]})
+	}
+	return segments
+}
+
+func isAddedWordBoundary(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func prevRuneAt(s string, pos int) rune {
+	r, _ := utf8.DecodeLastRuneInString(s[:pos])
+	return r
+}
+
+func nextRuneAt(s string, pos int) rune {
+	r, _ := utf8.DecodeRuneInString(s[pos:])
+	return r
+}
+
+// pretokenizeByteLevel splits text into GPT-2/Qwen2/Llama-3 pre-tokens without
+// losing or altering any byte of the original string.
+func pretokenizeByteLevel(text string) []string {
+	if text == "" {
+		return nil
+	}
+	var pieces []string
+	i := 0
+	for i < len(text) {
+		// 1. English contractions: 's, 't, 're, 've, 'm, 'll, 'd (case-insensitive)
+		if n := matchContraction(text[i:]); n > 0 {
+			pieces = append(pieces, text[i:i+n])
+			i += n
+			continue
+		}
+
+		r, rSize := utf8.DecodeRuneInString(text[i:])
+
+		// 2. Single optional space followed by letters: " ?\p{L}+"
+		if unicode.IsLetter(r) {
+			j := i + rSize
+			for j < len(text) {
+				nr, ns := utf8.DecodeRuneInString(text[j:])
+				if !unicode.IsLetter(nr) {
+					break
+				}
+				j += ns
+			}
+			pieces = append(pieces, text[i:j])
+			i = j
+			continue
+		}
+		if r == ' ' && i+rSize < len(text) {
+			nr, ns := utf8.DecodeRuneInString(text[i+rSize:])
+			if unicode.IsLetter(nr) {
+				j := i + rSize + ns
+				for j < len(text) {
+					lr, ls := utf8.DecodeRuneInString(text[j:])
+					if !unicode.IsLetter(lr) {
+						break
+					}
+					j += ls
+				}
+				pieces = append(pieces, text[i:j])
+				i = j
+				continue
+			}
+		}
+
+		// 3. Digits in chunks of up to 3: "\p{N}{1,3}"
+		if unicode.IsNumber(r) {
+			j := i + rSize
+			count := 1
+			for j < len(text) && count < 3 {
+				nr, ns := utf8.DecodeRuneInString(text[j:])
+				if !unicode.IsNumber(nr) {
+					break
+				}
+				j += ns
+				count++
+			}
+			pieces = append(pieces, text[i:j])
+			i = j
+			continue
+		}
+
+		// 4. Optional single space followed by punctuation/symbol run: " ?[^\s\p{L}\p{N}]+"
+		if !unicode.IsSpace(r) && !unicode.IsLetter(r) && !unicode.IsNumber(r) {
+			j := i + rSize
+			for j < len(text) {
+				nr, ns := utf8.DecodeRuneInString(text[j:])
+				if unicode.IsSpace(nr) || unicode.IsLetter(nr) || unicode.IsNumber(nr) {
+					break
+				}
+				j += ns
+			}
+			pieces = append(pieces, text[i:j])
+			i = j
+			continue
+		}
+		if r == ' ' && i+rSize < len(text) {
+			nr, ns := utf8.DecodeRuneInString(text[i+rSize:])
+			if !unicode.IsSpace(nr) && !unicode.IsLetter(nr) && !unicode.IsNumber(nr) {
+				j := i + rSize + ns
+				for j < len(text) {
+					pr, ps := utf8.DecodeRuneInString(text[j:])
+					if unicode.IsSpace(pr) || unicode.IsLetter(pr) || unicode.IsNumber(pr) {
+						break
+					}
+					j += ps
+				}
+				pieces = append(pieces, text[i:j])
+				i = j
+				continue
+			}
+		}
+
+		// 5. Newline sequences: [\r\n]+
+		if r == '\r' || r == '\n' {
+			j := i + rSize
+			for j < len(text) {
+				nr, ns := utf8.DecodeRuneInString(text[j:])
+				if nr != '\r' && nr != '\n' {
+					break
+				}
+				j += ns
+			}
+			pieces = append(pieces, text[i:j])
+			i = j
+			continue
+		}
+
+		// 6. Horizontal whitespace run. If followed by non-whitespace (except digits)
+		// and ending with a single ASCII space ' ', leave that trailing ' ' for the next piece.
+		j := i + rSize
+		lastStart := i
+		lastRune := r
+		for j < len(text) {
+			nr, ns := utf8.DecodeRuneInString(text[j:])
+			if !unicode.IsSpace(nr) || nr == '\r' || nr == '\n' {
+				break
+			}
+			lastStart = j
+			lastRune = nr
+			j += ns
+		}
+		if j < len(text) && lastRune == ' ' && lastStart > i {
+			nr, _ := utf8.DecodeRuneInString(text[j:])
+			if nr != '\r' && nr != '\n' && !unicode.IsNumber(nr) {
+				j = lastStart
+			}
+		}
+		pieces = append(pieces, text[i:j])
+		i = j
+	}
+	return pieces
+}
+
+func matchContraction(s string) int {
+	if len(s) < 2 || s[0] != '\'' {
+		return 0
+	}
+	c1 := toLowerASCII(s[1])
+	if c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' {
+		return 2
+	}
+	if len(s) >= 3 {
+		c2 := toLowerASCII(s[2])
+		if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+			return 3
+		}
+	}
+	return 0
+}
+
+func toLowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func (t *HFBPETokenizer) bpeEncodePiece(piece string) []string {
+	if piece == "" {
+		return nil
+	}
+	symbols := make([]string, len(piece))
+	for i := 0; i < len(piece); i++ {
+		symbols[i] = string(t.byteToUnicode[piece[i]])
+	}
+	if len(symbols) <= 1 || len(t.mergeRanks) == 0 {
+		return symbols
+	}
+
+	for len(symbols) > 1 {
+		bestRank := -1
+		var bestPair bpePair
+		for i := 0; i+1 < len(symbols); i++ {
+			pair := bpePair{left: symbols[i], right: symbols[i+1]}
+			if rank, ok := t.mergeRanks[pair]; ok {
+				if bestRank == -1 || rank < bestRank {
+					bestRank = rank
+					bestPair = pair
+				}
+			}
+		}
+		if bestRank == -1 {
+			break
+		}
+		merged := bestPair.left + bestPair.right
+		next := symbols[:0]
+		for i := 0; i < len(symbols); {
+			if i+1 < len(symbols) && symbols[i] == bestPair.left && symbols[i+1] == bestPair.right {
+				next = append(next, merged)
+				i += 2
+			} else {
+				next = append(next, symbols[i])
+				i++
+			}
+		}
+		symbols = next
+	}
+	return symbols
+}

@@ -22,11 +22,17 @@ func runImportPretrainedBERT(args []string) error {
 	weightsOut := fs.String("weights-out", "", "write decoded planned BERT weights to an Eos MLL weights-only file; this is not an executable BERT artifact")
 	moduleOut := fs.String("module-out", "", "write the host-reference executable BERT embedder module to an Eos MLL artifact")
 	packageOut := fs.String("package-out", "", "write a source-free imported BERT package containing module, weights, tokenizer/config/ST metadata, and provenance")
+	weightDType := fs.String("weight-dtype", "f32", "weight quantization dtype for BERT export (f32|q8|q4)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *source == "" {
-		return fmt.Errorf("usage: eos import-pretrained-bert --source <hf-snapshot-dir> [--model-name name] [--plan-json plan.json] [--tokenizer-smoke text] [--verify-weights] [--load-weights-smoke] [--decode-weights-smoke] [--weights-out weights.mll] [--module-out artifact.mll] [--package-out imported.mll]")
+		return fmt.Errorf("usage: eos import-pretrained-bert --source <hf-snapshot-dir> [--model-name name] [--plan-json plan.json] [--tokenizer-smoke text] [--verify-weights] [--load-weights-smoke] [--decode-weights-smoke] [--weights-out weights.mll] [--module-out artifact.mll] [--package-out imported.mll] [--weight-dtype f32|q8|q4]")
+	}
+	switch *weightDType {
+	case "", "f32", "q8", "q4":
+	default:
+		return fmt.Errorf("invalid --weight-dtype %q: want f32, q8, or q4", *weightDType)
 	}
 	plan, err := eosruntime.PlanPretrainedBERTImportFromDir(*source, *modelName)
 	if err != nil {
@@ -54,7 +60,7 @@ func runImportPretrainedBERT(args []string) error {
 		plan.WeightDecodeSmoke = &report
 	}
 	if *weightsOut != "" {
-		report, err := eosruntime.ExportPretrainedBERTWeightFileFromDir(*source, plan, *weightsOut)
+		report, err := eosruntime.ExportPretrainedBERTWeightFileFromDirWithOptions(*source, plan, *weightsOut, *weightDType)
 		if err != nil {
 			return fmt.Errorf("export weights-only file: %w", err)
 		}
@@ -71,7 +77,9 @@ func runImportPretrainedBERT(args []string) error {
 		}
 	}
 	if *packageOut != "" {
-		report, err := eosruntime.ExportPretrainedBERTPackageFromDir(*source, plan, *packageOut)
+		report, err := eosruntime.ExportPretrainedBERTPackageFromDirWithOptions(*source, plan, *packageOut, eosruntime.PretrainedBERTPackageExportOptions{
+			WeightDType: *weightDType,
+		})
 		if err != nil {
 			return fmt.Errorf("export package: %w", err)
 		}

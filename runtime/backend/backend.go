@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
 )
@@ -1323,6 +1324,34 @@ var activationAcceleratorFactories []activationAcceleratorFactory
 var contrastiveAcceleratorFactories []contrastiveAcceleratorFactory
 var compactForwardAcceleratorFactories []compactForwardAcceleratorFactory
 var compactTrainAcceleratorFactories []compactTrainAcceleratorFactory
+
+var (
+	defaultBackendMu        sync.RWMutex
+	defaultBackendFactories = map[eosartifact.BackendKind]func() Backend{}
+)
+
+// RegisterDefaultBackend registers a factory for constructing the default native
+// Backend for kind when callers open models without specifying an explicit Runtime.
+func RegisterDefaultBackend(kind eosartifact.BackendKind, factory func() Backend) {
+	if factory == nil {
+		return
+	}
+	defaultBackendMu.Lock()
+	defaultBackendFactories[kind] = factory
+	defaultBackendMu.Unlock()
+}
+
+// DefaultBackend returns a native Backend for kind if one is registered and
+// available on the current host, or nil otherwise.
+func DefaultBackend(kind eosartifact.BackendKind) Backend {
+	defaultBackendMu.RLock()
+	factory := defaultBackendFactories[kind]
+	defaultBackendMu.RUnlock()
+	if factory == nil {
+		return nil
+	}
+	return factory()
+}
 
 type matMulAcceleratorFactory struct {
 	kind    eosartifact.BackendKind

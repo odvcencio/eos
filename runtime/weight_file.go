@@ -25,9 +25,21 @@ type WeightFile struct {
 }
 
 type weightFileMLLMetadata struct {
-	Version            string             `json:"version"`
-	LogicalTensorDType map[string]string  `json:"logical_tensor_dtypes,omitempty"`
-	TensorScales       map[string]float32 `json:"tensor_scales,omitempty"`
+	Version            string               `json:"version"`
+	LogicalTensorDType map[string]string    `json:"logical_tensor_dtypes,omitempty"`
+	TensorScales       map[string]float32   `json:"tensor_scales,omitempty"`
+	TensorRowScales    map[string][]float32 `json:"tensor_row_scales,omitempty"`
+}
+
+// WeightFileWriteOptions configures how WeightFile MLL containers are encoded.
+type WeightFileWriteOptions struct {
+	// PackQuantizedWeights encodes q8/q4 tensors as packed 1-byte/4-bit MLL
+	// storage payloads paired with per-tensor (or per-row) dequantization
+	// scales in XWGT.
+	PackQuantizedWeights bool
+	// PerRowScales encodes 2D q8/q4 tensors with independent per-row absmax
+	// scales in XWGT when PackQuantizedWeights is enabled.
+	PerRowScales bool
 }
 
 // DefaultWeightFilePath returns the conventional sibling weight path for an artifact.
@@ -80,10 +92,16 @@ func (w WeightFile) Validate() error {
 
 // WriteFile writes the weight file as an MLL weights-only container.
 func (w WeightFile) WriteFile(path string) error {
+	return w.WriteFileWithOptions(path, WeightFileWriteOptions{})
+}
+
+// WriteFileWithOptions writes the weight file as an MLL weights-only container
+// using the supplied encoding options.
+func (w WeightFile) WriteFileWithOptions(path string, opts WeightFileWriteOptions) error {
 	if err := w.Validate(); err != nil {
 		return err
 	}
-	data, err := encodeWeightFileMLL(w)
+	data, err := encodeWeightFileMLLWithOptions(w, opts)
 	if err != nil {
 		return err
 	}
@@ -120,12 +138,18 @@ func (w WeightFile) LoadOptions() []LoadOption {
 }
 
 func encodeWeightFileMLL(weights WeightFile) ([]byte, error) {
+	return encodeWeightFileMLLWithOptions(weights, WeightFileWriteOptions{})
+}
+
+func encodeWeightFileMLLWithOptions(weights WeightFile, opts WeightFileWriteOptions) ([]byte, error) {
 	strg := mll.NewStringTableBuilder()
 	strg.Intern("")
 	typeBuilder := mll.NewTypeBuilder()
 	parmBuilder := mll.NewParmBuilder()
 	tnsrBuilder := mll.NewTnsrBuilder()
 	logicalDTypes := map[string]string{}
+	tensorScales := map[string]float32{}
+	var tensorRowScales map[string][]float32
 
 	names := make([]string, 0, len(weights.Weights))
 	for name := range weights.Weights {
@@ -142,12 +166,38 @@ func encodeWeightFileMLL(weights WeightFile) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("weight %q shape: %w", name, err)
 		}
-		storageDType, raw, widened, err := encodeTensorStorage(tensor)
-		if err != nil {
-			return nil, fmt.Errorf("weight %q encode: %w", name, err)
-		}
-		if widened {
-			logicalDTypes[name] = tensor.DType
+		var storageDType mll.DType
+		var raw []byte
+		if opts.PackQuantizedWeights && (tensor.DType == "q8" || tensor.DType == "q4") {
+			if opts.PerRowScales && len(tensor.Shape) == 2 && tensor.Shape[0] > 1 && tensor.Shape[1] > 0 {
+				var rowScales []float32
+				storageDType, raw, rowScales, err = packQuantizedTensorStoragePerRow(tensor)
+				if err != nil {
+					return nil, fmt.Errorf("weight %q pack per-row: %w", name, err)
+				}
+				if tensorRowScales == nil {
+					tensorRowScales = map[string][]float32{}
+				}
+				logicalDTypes[name] = tensor.DType
+				tensorRowScales[name] = rowScales
+			} else {
+				var scale float32
+				storageDType, raw, scale, err = packQuantizedTensorStorage(tensor)
+				if err != nil {
+					return nil, fmt.Errorf("weight %q pack: %w", name, err)
+				}
+				logicalDTypes[name] = tensor.DType
+				tensorScales[name] = scale
+			}
+		} else {
+			var widened bool
+			storageDType, raw, widened, err = encodeTensorStorage(tensor)
+			if err != nil {
+				return nil, fmt.Errorf("weight %q encode: %w", name, err)
+			}
+			if widened {
+				logicalDTypes[name] = tensor.DType
+			}
 		}
 		nameIdx := strg.Intern(name)
 		typeIndex := typeBuilder.AddTensorType(nameIdx, storageDType, shape)
@@ -181,6 +231,8 @@ func encodeWeightFileMLL(weights WeightFile) ([]byte, error) {
 	metaBody, err := json.Marshal(weightFileMLLMetadata{
 		Version:            weights.Version,
 		LogicalTensorDType: logicalDTypes,
+		TensorScales:       tensorScales,
+		TensorRowScales:    tensorRowScales,
 	})
 	if err != nil {
 		return nil, err
@@ -242,12 +294,16 @@ func decodeWeightFileMLL(data []byte) (WeightFile, error) {
 			return WeightFile{}, err
 		}
 	}
-	return decodeWeightFileFromMLLReader(reader, meta.Version, meta.LogicalTensorDType, meta.TensorScales)
+	return decodeWeightFileFromMLLReader(reader, meta.Version, meta.LogicalTensorDType, meta.TensorScales, meta.TensorRowScales)
 }
 
-func decodeWeightFileFromMLLReader(reader *mll.Reader, version string, logicalTensorDTypes map[string]string, tensorScales map[string]float32) (WeightFile, error) {
+func decodeWeightFileFromMLLReader(reader *mll.Reader, version string, logicalTensorDTypes map[string]string, tensorScales map[string]float32, tensorRowScales ...map[string][]float32) (WeightFile, error) {
 	if reader == nil {
 		return WeightFile{}, fmt.Errorf("nil MLL reader")
+	}
+	var rowScalesMap map[string][]float32
+	if len(tensorRowScales) > 0 {
+		rowScalesMap = tensorRowScales[0]
 	}
 	strgBody, ok := reader.Section(mll.TagSTRG)
 	if !ok {
@@ -278,7 +334,7 @@ func decodeWeightFileFromMLLReader(reader *mll.Reader, version string, logicalTe
 			return WeightFile{}, fmt.Errorf("weight tensor missing name for index %d", entry.NameIdx)
 		}
 		logical := logicalTensorDTypes[name]
-		tensor, err := decodeTensorEntry(entry, logical, tensorScales[name])
+		tensor, err := decodeTensorEntry(entry, logical, tensorScales[name], rowScalesMap[name])
 		if err != nil {
 			return WeightFile{}, fmt.Errorf("decode weight %q: %w", name, err)
 		}
@@ -302,7 +358,7 @@ func intShapeToMLLShape(strg *mll.StringTable, shape []int) ([]mll.Dimension, er
 	return out, nil
 }
 
-func decodeTensorEntry(entry mll.TensorEntry, logicalDType string, scale float32) (*backend.Tensor, error) {
+func decodeTensorEntry(entry mll.TensorEntry, logicalDType string, scale float32, rowScalesOpt ...[]float32) (*backend.Tensor, error) {
 	shape := make([]int, len(entry.Shape))
 	for i, dim := range entry.Shape {
 		if dim > math.MaxInt {
@@ -310,49 +366,14 @@ func decodeTensorEntry(entry mll.TensorEntry, logicalDType string, scale float32
 		}
 		shape[i] = int(dim)
 	}
+	var rowScales []float32
+	if len(rowScalesOpt) > 0 && len(rowScalesOpt[0]) > 0 {
+		rowScales = rowScalesOpt[0]
+	}
 	// Packed quantized payloads are identified by their storage dtype and
 	// dequantized to float32 on the fake-quant grid they were packed from.
-	switch entry.DType {
-	case mll.DTypeQ8:
-		elements := 1
-		for _, dim := range shape {
-			elements *= dim
-		}
-		if len(entry.Data) != elements {
-			return nil, fmt.Errorf("q8 tensor data length %d does not match %d elements", len(entry.Data), elements)
-		}
-		data := make([]float32, elements)
-		if scale > 0 {
-			for i := range data {
-				data[i] = float32(int8(entry.Data[i])) * scale
-			}
-		} else if err := requireAllZeroPackedPayload(entry.Data); err != nil {
-			return nil, fmt.Errorf("q8 tensor: %w", err)
-		}
-		return backend.NewTensorQ8(shape, data), nil
-	case mll.DTypeQ4:
-		elements := 1
-		for _, dim := range shape {
-			elements *= dim
-		}
-		if len(entry.Data) != (elements+1)/2 {
-			return nil, fmt.Errorf("q4 tensor data length %d does not match %d elements", len(entry.Data), elements)
-		}
-		data := make([]float32, elements)
-		if scale > 0 {
-			for i := range data {
-				nibble := entry.Data[i/2]
-				if i%2 == 0 {
-					nibble &= 0x0f
-				} else {
-					nibble >>= 4
-				}
-				data[i] = float32(int(nibble)-8) * scale
-			}
-		} else if err := requireAllZeroPackedPayloadQ4(entry.Data, elements); err != nil {
-			return nil, fmt.Errorf("q4 tensor: %w", err)
-		}
-		return backend.NewTensorQ4(shape, data), nil
+	if entry.DType == mll.DTypeQ8 || entry.DType == mll.DTypeQ4 {
+		return decodePackedQuantizedTensorEntry(entry.DType, shape, entry.Data, scale, rowScales)
 	}
 	dtype := logicalDType
 	if dtype == "" {
@@ -424,19 +445,172 @@ func requireAllZeroPackedPayload(data []byte) error {
 }
 
 func requireAllZeroPackedPayloadQ4(data []byte, elements int) error {
-	for i := 0; i < elements; i++ {
-		nibble := data[i/2]
-		if i%2 == 0 {
-			nibble &= 0x0f
-		} else {
-			nibble >>= 4
-		}
+	return requireAllZeroPackedPayloadQ4Range(data, 0, elements)
+}
+
+func requireAllZeroPackedPayloadQ4Range(data []byte, startElem, count int) error {
+	for offset := 0; offset < count; offset++ {
+		i := startElem + offset
+		nibble := unpackQ4Nibble(data, i)
 		// Offset-binary zero is 8.
 		if nibble != 8 {
 			return fmt.Errorf("packed payload has non-zero codes but no dequantization scale (missing tensor_scales metadata)")
 		}
 	}
 	return nil
+}
+
+func unpackQ4Nibble(data []byte, elemIdx int) byte {
+	nibble := data[elemIdx/2]
+	if elemIdx%2 == 0 {
+		return nibble & 0x0f
+	}
+	return nibble >> 4
+}
+
+func decodePackedQuantizedTensorEntry(storage mll.DType, shape []int, raw []byte, scale float32, rowScales []float32) (*backend.Tensor, error) {
+	elements := 1
+	for _, dim := range shape {
+		elements *= dim
+	}
+	label := "q8"
+	wantLen := elements
+	if storage == mll.DTypeQ4 {
+		label = "q4"
+		wantLen = (elements + 1) / 2
+	}
+	if len(raw) != wantLen {
+		return nil, fmt.Errorf("%s tensor data length %d does not match %d elements", label, len(raw), elements)
+	}
+	data := make([]float32, elements)
+	if len(rowScales) > 0 {
+		if len(shape) != 2 || shape[0] <= 0 || shape[1] <= 0 {
+			return nil, fmt.Errorf("%s tensor row_scales requires 2D shape, got %v", label, shape)
+		}
+		rows, cols := shape[0], shape[1]
+		if len(rowScales) != rows {
+			return nil, fmt.Errorf("%s tensor row_scales length %d does not match rows %d", label, len(rowScales), rows)
+		}
+		for r, rowScale := range rowScales {
+			if math.IsNaN(float64(rowScale)) || math.IsInf(float64(rowScale), 0) || rowScale < 0 {
+				return nil, fmt.Errorf("%s tensor row %d has invalid scale %v", label, r, rowScale)
+			}
+			rowStart := r * cols
+			if rowScale > 0 {
+				for c := 0; c < cols; c++ {
+					idx := rowStart + c
+					if storage == mll.DTypeQ8 {
+						data[idx] = float32(int8(raw[idx])) * rowScale
+					} else {
+						data[idx] = float32(int(unpackQ4Nibble(raw, idx))-8) * rowScale
+					}
+				}
+				continue
+			}
+			if storage == mll.DTypeQ8 {
+				if err := requireAllZeroPackedPayload(raw[rowStart : rowStart+cols]); err != nil {
+					return nil, fmt.Errorf("%s tensor row %d: %w", label, r, err)
+				}
+			} else if err := requireAllZeroPackedPayloadQ4Range(raw, rowStart, cols); err != nil {
+				return nil, fmt.Errorf("%s tensor row %d: %w", label, r, err)
+			}
+		}
+	} else if scale > 0 {
+		for i := range data {
+			if storage == mll.DTypeQ8 {
+				data[i] = float32(int8(raw[i])) * scale
+			} else {
+				data[i] = float32(int(unpackQ4Nibble(raw, i))-8) * scale
+			}
+		}
+	} else {
+		if storage == mll.DTypeQ8 {
+			if err := requireAllZeroPackedPayload(raw); err != nil {
+				return nil, fmt.Errorf("q8 tensor: %w", err)
+			}
+		} else if err := requireAllZeroPackedPayloadQ4(raw, elements); err != nil {
+			return nil, fmt.Errorf("q4 tensor: %w", err)
+		}
+	}
+	if storage == mll.DTypeQ8 {
+		return backend.NewTensorQ8(shape, data), nil
+	}
+	return backend.NewTensorQ4(shape, data), nil
+}
+
+// packQuantizedTensorStoragePerRow encodes a 2D q8/q4 tensor as a packed
+// payload with an independent symmetric absmax scale per row.
+func packQuantizedTensorStoragePerRow(t *backend.Tensor) (mll.DType, []byte, []float32, error) {
+	if t == nil {
+		return mll.DTypeInvalid, nil, nil, fmt.Errorf("nil tensor")
+	}
+	if len(t.Shape) != 2 || t.Shape[0] <= 0 || t.Shape[1] <= 0 {
+		return mll.DTypeInvalid, nil, nil, fmt.Errorf("per-row quantization requires positive 2D shape, got %v", t.Shape)
+	}
+	rows, cols := t.Shape[0], t.Shape[1]
+	if len(t.F32) != rows*cols {
+		return mll.DTypeInvalid, nil, nil, fmt.Errorf("tensor element count %d does not match shape %v", len(t.F32), t.Shape)
+	}
+	var bits int
+	var storage mll.DType
+	switch t.DType {
+	case "q8":
+		bits = 8
+		storage = mll.DTypeQ8
+	case "q4":
+		bits = 4
+		storage = mll.DTypeQ4
+	default:
+		return mll.DTypeInvalid, nil, nil, fmt.Errorf("tensor dtype %q is not packable", t.DType)
+	}
+	levels := float32(int(1)<<uint(bits-1) - 1)
+	rowScales := make([]float32, rows)
+	outLen := rows * cols
+	if storage == mll.DTypeQ4 {
+		outLen = (outLen + 1) / 2
+	}
+	data := make([]byte, outLen)
+	for r := 0; r < rows; r++ {
+		rowStart := r * cols
+		row := t.F32[rowStart : rowStart+cols]
+		maxAbs := float32(0)
+		for _, value := range row {
+			abs := float32(math.Abs(float64(value)))
+			if abs > maxAbs {
+				maxAbs = abs
+			}
+		}
+		scale := float32(0)
+		if maxAbs > 0 {
+			scale = maxAbs / levels
+		}
+		rowScales[r] = scale
+		for c, value := range row {
+			idx := rowStart + c
+			var code int8
+			if scale > 0 {
+				q := float32(math.Round(float64(value / scale)))
+				if q > levels {
+					q = levels
+				}
+				if q < -levels {
+					q = -levels
+				}
+				code = int8(q)
+			}
+			if storage == mll.DTypeQ8 {
+				data[idx] = byte(code)
+			} else {
+				nibble := byte(code+8) & 0x0f
+				if idx%2 == 0 {
+					data[idx/2] = nibble
+				} else {
+					data[idx/2] |= nibble << 4
+				}
+			}
+		}
+	}
+	return storage, data, rowScales, nil
 }
 
 func mllDTypeToEos(dtype mll.DType) (string, error) {

@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,6 +110,8 @@ type pretrainedBERTEncoderExecutionStats struct {
 	cudaDenseMatMulRuns          int64
 	cudaDenseMatMulUploadedBytes int64
 	hostReferenceExecutionStatus string
+	genericCUDADeviceRuns        int64
+	hostReferenceRuns            int64
 }
 
 type PretrainedBERTRetrievalVectorExportSummary struct {
@@ -426,6 +429,16 @@ func (e *PretrainedBERTTextEmbedder) EncoderExecutionProvenance() PretrainedBERT
 		provenance.CUDADenseAccelerationObserved = stats.cudaDenseMatMulRuns > 0 || stats.cudaDenseMatMulUploadedBytes > 0
 		provenance.OpportunisticDeviceOpsUsed = provenance.CUDADenseAccelerationObserved
 		provenance.HostReferenceExecutionStatus = stats.hostReferenceExecutionStatus
+		if stats.genericCUDADeviceRuns > 0 && stats.hostReferenceRuns == 0 {
+			provenance.ExecutionMode = "pretrained_bert_cuda_device"
+			provenance.FullDeviceExecution = true
+			provenance.ValidatedDeviceEncoder = true
+			provenance.HostReference = false
+			provenance.OpportunisticDeviceOpsIgnored = false
+			provenance.DeviceEncoderContractSatisfied = true
+			provenance.DeviceEncoderContractMissingReason = ""
+			provenance.DeviceEncoderValidationFailureHint = ""
+		}
 	}
 	return provenance
 }
@@ -507,25 +520,75 @@ func resolvePretrainedBERTMaxLength(explicit int, config PretrainedBERTConfig, s
 	return config.MaxPositionEmbeddings, "config.max_position_embeddings"
 }
 
-func (e *PretrainedBERTTextEmbedder) EmbedTextBatch(ctx context.Context, texts []string, prefix string) ([][]float32, error) {
+func (e *PretrainedBERTTextEmbedder) encodeTextsParallel(prefix string, texts []string) ([]HFWordPieceEncoding, error) {
+	if e == nil || e.tokenizer == nil {
+		return nil, fmt.Errorf("pretrained BERT text embedder is not loaded")
+	}
+	encodedRows := make([]HFWordPieceEncoding, len(texts))
+	if len(texts) == 0 {
+		return encodedRows, nil
+	}
+	workers := goruntime.GOMAXPROCS(0)
+	if workers <= 1 || len(texts) < 16 {
+		for i, text := range texts {
+			encoded, err := e.tokenizer.Encode(prefix+text, HFWordPieceEncodeOptions{
+				MaxLength: e.maxLength,
+			})
+			if err != nil {
+				return nil, err
+			}
+			encodedRows[i] = encoded
+		}
+		return encodedRows, nil
+	}
+	if workers > len(texts) {
+		workers = len(texts)
+	}
+	chunk := (len(texts) + workers - 1) / workers
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	for start := 0; start < len(texts); start += chunk {
+		end := start + chunk
+		if end > len(texts) {
+			end = len(texts)
+		}
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			opts := HFWordPieceEncodeOptions{MaxLength: e.maxLength}
+			for i := lo; i < hi; i++ {
+				encoded, err := e.tokenizer.Encode(prefix+texts[i], opts)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+					return
+				}
+				encodedRows[i] = encoded
+			}
+		}(start, end)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return encodedRows, nil
+}
+
+func (e *PretrainedBERTTextEmbedder) embedPreEncodedBatch(ctx context.Context, encodedRows []HFWordPieceEncoding) ([][]float32, error) {
 	if e == nil || e.program == nil || e.tokenizer == nil {
 		return nil, fmt.Errorf("pretrained BERT text embedder is not loaded")
 	}
-	if len(texts) == 0 {
+	if len(encodedRows) == 0 {
 		return nil, nil
 	}
-	encodedRows := make([]HFWordPieceEncoding, len(texts))
 	effectiveLength := 1
-	for i, text := range texts {
-		encoded, err := e.tokenizer.Encode(prefix+text, HFWordPieceEncodeOptions{
-			MaxLength: e.maxLength,
-		})
-		if err != nil {
-			return nil, err
-		}
-		encodedRows[i] = encoded
-		if len(encoded.IDs) > effectiveLength {
-			effectiveLength = len(encoded.IDs)
+	for i := range encodedRows {
+		if len(encodedRows[i].IDs) > effectiveLength {
+			effectiveLength = len(encodedRows[i].IDs)
 		}
 	}
 	if !e.dynamicTokens {
@@ -541,9 +604,9 @@ func (e *PretrainedBERTTextEmbedder) EmbedTextBatch(ctx context.Context, texts [
 	result, err := e.program.Run(ctx, backend.Request{
 		Entry: "bert_embed",
 		Inputs: map[string]any{
-			"input_ids":      backend.NewTensorI32([]int{len(texts), effectiveLength}, inputIDs),
-			"attention_mask": backend.NewTensorI32([]int{len(texts), effectiveLength}, attentionMask),
-			"token_type_ids": backend.NewTensorI32([]int{len(texts), effectiveLength}, tokenTypeIDs),
+			"input_ids":      backend.NewTensorI32([]int{len(encodedRows), effectiveLength}, inputIDs),
+			"attention_mask": backend.NewTensorI32([]int{len(encodedRows), effectiveLength}, attentionMask),
+			"token_type_ids": backend.NewTensorI32([]int{len(encodedRows), effectiveLength}, tokenTypeIDs),
 		},
 	})
 	if err != nil {
@@ -558,15 +621,15 @@ func (e *PretrainedBERTTextEmbedder) EmbedTextBatch(ctx context.Context, texts [
 	if !ok {
 		return nil, fmt.Errorf("bert_embed embeddings output has data type %T, want *backend.Tensor", value.Data)
 	}
-	if len(tensor.Shape) != 2 || tensor.Shape[0] != len(texts) {
-		return nil, fmt.Errorf("bert_embed embeddings shape = %v, want [%d,D]", tensor.Shape, len(texts))
+	if len(tensor.Shape) != 2 || tensor.Shape[0] != len(encodedRows) {
+		return nil, fmt.Errorf("bert_embed embeddings shape = %v, want [%d,D]", tensor.Shape, len(encodedRows))
 	}
 	dim := tensor.Shape[1]
-	if dim <= 0 || len(tensor.F32) != len(texts)*dim {
+	if dim <= 0 || len(tensor.F32) != len(encodedRows)*dim {
 		return nil, fmt.Errorf("bert_embed embeddings backing data length %d does not match shape %v", len(tensor.F32), tensor.Shape)
 	}
-	out := make([][]float32, len(texts))
-	for row := range texts {
+	out := make([][]float32, len(encodedRows))
+	for row := range encodedRows {
 		start := row * dim
 		vec := append([]float32(nil), tensor.F32[start:start+dim]...)
 		for i, value := range vec {
@@ -577,6 +640,92 @@ func (e *PretrainedBERTTextEmbedder) EmbedTextBatch(ctx context.Context, texts [
 		out[row] = vec
 	}
 	return out, nil
+}
+
+func (e *PretrainedBERTTextEmbedder) EmbedTextBatch(ctx context.Context, texts []string, prefix string) ([][]float32, error) {
+	if e == nil || e.program == nil || e.tokenizer == nil {
+		return nil, fmt.Errorf("pretrained BERT text embedder is not loaded")
+	}
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	encodedRows, err := e.encodeTextsParallel(prefix, texts)
+	if err != nil {
+		return nil, err
+	}
+	return e.embedPreEncodedBatch(ctx, encodedRows)
+}
+
+// EmbedTextBatchBucketed tokenizes texts in parallel once, sorts by sequence
+// length to minimize padding waste, runs microbatches of up to microBatchSize,
+// and restores the exact original input ordering.
+func (e *PretrainedBERTTextEmbedder) EmbedTextBatchBucketed(ctx context.Context, texts []string, prefix string, microBatchSize int) ([][]float32, error) {
+	if e == nil || e.program == nil || e.tokenizer == nil {
+		return nil, fmt.Errorf("pretrained BERT text embedder is not loaded")
+	}
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	if microBatchSize <= 0 {
+		microBatchSize = 64
+	}
+	encodedRows, err := e.encodeTextsParallel(prefix, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(texts) <= microBatchSize && (!e.dynamicTokens || len(texts) <= 1) {
+		return e.embedPreEncodedBatch(ctx, encodedRows)
+	}
+	type orderItem struct {
+		origIdx int
+		length  int
+	}
+	order := make([]orderItem, len(encodedRows))
+	for i := range encodedRows {
+		l := len(encodedRows[i].IDs)
+		if l <= 0 {
+			l = 1
+		}
+		order[i] = orderItem{origIdx: i, length: l}
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		if order[i].length != order[j].length {
+			return order[i].length < order[j].length
+		}
+		return order[i].origIdx < order[j].origIdx
+	})
+	out := make([][]float32, len(texts))
+	batchEnc := make([]HFWordPieceEncoding, 0, microBatchSize)
+	for start := 0; start < len(order); start += microBatchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := start + microBatchSize
+		if end > len(order) {
+			end = len(order)
+		}
+		batchEnc = batchEnc[:0]
+		for _, item := range order[start:end] {
+			batchEnc = append(batchEnc, encodedRows[item.origIdx])
+		}
+		vecs, err := e.embedPreEncodedBatch(ctx, batchEnc)
+		if err != nil {
+			return nil, err
+		}
+		for i, item := range order[start:end] {
+			out[item.origIdx] = vecs[i]
+		}
+	}
+	return out, nil
+}
+
+func (e *PretrainedBERTTextEmbedder) hasRecordedExecution() bool {
+	if e == nil {
+		return false
+	}
+	e.executionMu.Lock()
+	defer e.executionMu.Unlock()
+	return e.executionStats.genericCUDADeviceRuns > 0 || e.executionStats.hostReferenceRuns > 0
 }
 
 func (e *PretrainedBERTTextEmbedder) recordEncoderExecutionResult(result backend.Result) {
@@ -592,13 +741,39 @@ func (e *PretrainedBERTTextEmbedder) recordEncoderExecutionResult(result backend
 			stats.hostReferenceExecutionStatus = status
 		}
 	}
+	isGenericCUDA := isGenericCUDABERTEncoderResult(result)
 	e.executionMu.Lock()
 	e.executionStats.cudaDenseMatMulRuns += stats.cudaDenseMatMulRuns
 	e.executionStats.cudaDenseMatMulUploadedBytes += stats.cudaDenseMatMulUploadedBytes
 	if stats.hostReferenceExecutionStatus != "" {
 		e.executionStats.hostReferenceExecutionStatus = stats.hostReferenceExecutionStatus
 	}
+	if isGenericCUDA {
+		e.executionStats.genericCUDADeviceRuns++
+	} else {
+		e.executionStats.hostReferenceRuns++
+	}
 	e.executionMu.Unlock()
+}
+
+func isGenericCUDABERTEncoderResult(result backend.Result) bool {
+	var metaLaunchAPI, metaExecMode string
+	if value, ok := result.Outputs["embeddings"]; ok && value.Metadata != nil {
+		metaLaunchAPI, _ = value.Metadata["launch_api"].(string)
+		metaExecMode, _ = value.Metadata["execution_mode"].(string)
+		if metaLaunchAPI == "cuda_generic_bert" && metaExecMode == "device" {
+			return true
+		}
+	}
+	if metaExecMode != "" && metaExecMode != "device" {
+		return false
+	}
+	for _, step := range result.Trace {
+		if step.Kind == eosartifact.StepBERTEmbedder && step.Variant == "bert_generic_cuda" {
+			return true
+		}
+	}
+	return false
 }
 
 func parsePretrainedBERTMetadataInt64(value string) int64 {
@@ -702,6 +877,11 @@ func ExportPretrainedBERTRetrievalVectors(ctx context.Context, cfg PretrainedBER
 	if err != nil {
 		return PretrainedBERTRetrievalVectorExportSummary{}, err
 	}
+	if cfg.RequireDeviceEncoder && !embedder.hasRecordedExecution() {
+		if _, err := embedder.EmbedTextBatch(ctx, []string{""}, ""); err != nil {
+			return PretrainedBERTRetrievalVectorExportSummary{}, err
+		}
+	}
 	encoderExecution := embedder.EncoderExecutionProvenance()
 	if cfg.RequireDeviceEncoder {
 		if err := validatePretrainedBERTDeviceEncoderRequired(encoderExecution); err != nil {
@@ -800,6 +980,11 @@ func ExportPretrainedBERTRetrievalVectors(ctx context.Context, cfg PretrainedBER
 		return PretrainedBERTRetrievalVectorExportSummary{}, fmt.Errorf("document vectors have dimension %d but query vectors have dimension %d", docDim, queryDim)
 	}
 	encoderExecution = embedder.EncoderExecutionProvenance()
+	if cfg.RequireDeviceEncoder {
+		if err := validatePretrainedBERTDeviceEncoderRequired(encoderExecution); err != nil {
+			return PretrainedBERTRetrievalVectorExportSummary{}, err
+		}
+	}
 	summary := PretrainedBERTRetrievalVectorExportSummary{
 		Schema:                            PretrainedBERTRetrievalVectorExportManifestSchema,
 		Dataset:                           cfg.DatasetName,
@@ -1243,7 +1428,7 @@ func writePretrainedBERTVectorCache(ctx context.Context, embedder *PretrainedBER
 
 type pretrainedBERTVectorCacheBatchItem struct {
 	Ordinal int
-	Text    string
+	Encoded HFWordPieceEncoding
 	Length  int
 }
 
@@ -1267,12 +1452,20 @@ func embedPretrainedBERTVectorCacheWindow(ctx context.Context, embedder *Pretrai
 		TotalItems:    len(records),
 		ComputedItems: len(records),
 	}
+	texts := make([]string, len(records))
 	for i, record := range records {
-		length, err := embedder.pretrainedBERTEncodedLength(prefix, record.Text)
-		if err != nil {
-			return nil, PretrainedBERTVectorBatchingSummary{}, fmt.Errorf("tokenize %q for length bucket: %w", record.ID, err)
+		texts[i] = record.Text
+	}
+	encodedRows, err := embedder.encodeTextsParallel(prefix, texts)
+	if err != nil {
+		return nil, PretrainedBERTVectorBatchingSummary{}, fmt.Errorf("tokenize window for length bucket: %w", err)
+	}
+	for i, encoded := range encodedRows {
+		length := len(encoded.IDs)
+		if length <= 0 {
+			length = 1
 		}
-		items[i] = pretrainedBERTVectorCacheBatchItem{Ordinal: i, Text: record.Text, Length: length}
+		items[i] = pretrainedBERTVectorCacheBatchItem{Ordinal: i, Encoded: encoded, Length: length}
 		stats.ActualTokens += int64(length)
 		stats.FixedMaxTokens += int64(embedder.MaxLength())
 	}
@@ -1289,10 +1482,10 @@ func embedPretrainedBERTVectorCacheWindow(ctx context.Context, embedder *Pretrai
 			end = len(items)
 		}
 		batch := items[start:end]
-		texts := make([]string, len(batch))
+		encodedBatch := make([]HFWordPieceEncoding, len(batch))
 		effectiveLength := 1
 		for i, item := range batch {
-			texts[i] = item.Text
+			encodedBatch[i] = item.Encoded
 			if item.Length > effectiveLength {
 				effectiveLength = item.Length
 			}
@@ -1302,7 +1495,7 @@ func embedPretrainedBERTVectorCacheWindow(ctx context.Context, embedder *Pretrai
 		if effectiveLength > stats.MaxEffectiveLength {
 			stats.MaxEffectiveLength = effectiveLength
 		}
-		vectors, err := embedder.EmbedTextBatch(ctx, texts, prefix)
+		vectors, err := embedder.embedPreEncodedBatch(ctx, encodedBatch)
 		if err != nil {
 			return nil, PretrainedBERTVectorBatchingSummary{}, err
 		}

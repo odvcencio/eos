@@ -19,6 +19,7 @@ import (
 )
 
 func TestPretrainedBERTRetrievalVectorExportWritesEvaluatorCompatibleCaches(t *testing.T) {
+	t.Setenv("EOS_BERT_CUDA_GENERIC", "0")
 	sourceDir, modulePath, weightsPath := writeTinyPretrainedBERTExportFixture(t)
 	datasetDir := writeTinyPretrainedBERTBEIRFixture(t)
 	outputDir := filepath.Join(t.TempDir(), "vectors")
@@ -225,6 +226,7 @@ func TestPretrainedBERTEncoderExecutionProvenanceRecordsObservedCUDACounters(t *
 }
 
 func TestPretrainedBERTRetrievalVectorExportRequireDeviceEncoderFailsClosedForHostReference(t *testing.T) {
+	t.Setenv("EOS_BERT_CUDA_GENERIC", "0")
 	sourceDir, modulePath, weightsPath := writeTinyPretrainedBERTExportFixture(t)
 	datasetDir := writeTinyPretrainedBERTBEIRFixture(t)
 	outputDir := filepath.Join(t.TempDir(), "vectors")
@@ -2084,5 +2086,163 @@ func assertFiniteUnitishVector(t *testing.T, vector []float32, dim int) {
 	}
 	if math.Sqrt(norm) < 0.9 || math.Sqrt(norm) > 1.1 {
 		t.Fatalf("vector norm = %g, want near 1", math.Sqrt(norm))
+	}
+}
+
+func TestPretrainedBERTEncoderExecutionProvenanceGenericCUDADevice(t *testing.T) {
+	embedder := &PretrainedBERTTextEmbedder{
+		program: &Program{executor: stubExecutor{kind: eosartifact.BackendCUDA}},
+	}
+	embedder.recordEncoderExecutionResult(backend.Result{
+		Trace: []backend.TraceStep{
+			{
+				Entry:   "bert_embed",
+				Kind:    eosartifact.StepBERTEmbedder,
+				Name:    "bert_embedder",
+				Variant: "bert_generic_cuda",
+			},
+		},
+		Outputs: map[string]backend.Value{
+			"embeddings": {
+				Metadata: map[string]any{
+					"execution_mode": "device",
+					"dispatch_mode":  "device",
+					"launch_api":     "cuda_generic_bert",
+				},
+			},
+		},
+	})
+
+	provenance := embedder.EncoderExecutionProvenance()
+	if provenance.ExecutionMode != "pretrained_bert_cuda_device" {
+		t.Fatalf("ExecutionMode = %q, want pretrained_bert_cuda_device", provenance.ExecutionMode)
+	}
+	if !provenance.FullDeviceExecution || !provenance.ValidatedDeviceEncoder || provenance.HostReference ||
+		provenance.OpportunisticDeviceOpsIgnored || !provenance.DeviceEncoderContractSatisfied ||
+		provenance.DeviceEncoderContractMissingReason != "" {
+		t.Fatalf("generic CUDA device provenance = %+v", provenance)
+	}
+	if err := validatePretrainedBERTDeviceEncoderRequired(provenance); err != nil {
+		t.Fatalf("validatePretrainedBERTDeviceEncoderRequired err = %v, want nil", err)
+	}
+
+	// Any subsequent host-reference run must fail closed rather than claiming full device execution.
+	embedder.recordEncoderExecutionResult(backend.Result{
+		Outputs: map[string]backend.Value{
+			"embeddings": {
+				Metadata: map[string]any{
+					"execution_mode":   "host_reference",
+					"launch_api":       "host_reference",
+					"execution_status": "host_reference_full_stack",
+				},
+			},
+		},
+	})
+	mixed := embedder.EncoderExecutionProvenance()
+	if mixed.ExecutionMode != "pretrained_bert_host_reference" || mixed.FullDeviceExecution || mixed.DeviceEncoderContractSatisfied || !mixed.HostReference {
+		t.Fatalf("mixed execution should fail closed to host_reference, got %+v", mixed)
+	}
+}
+
+type genericCUDABERTTestBackend struct{}
+
+func (genericCUDABERTTestBackend) Kind() eosartifact.BackendKind { return eosartifact.BackendCUDA }
+
+func (genericCUDABERTTestBackend) Capabilities() []string { return []string{"host_fallback"} }
+
+func (genericCUDABERTTestBackend) CanLoad(mod *eosartifact.Module) bool {
+	return mod != nil && mod.SupportsBackend(eosartifact.BackendCUDA)
+}
+
+func (genericCUDABERTTestBackend) Load(_ context.Context, mod *eosartifact.Module, _ map[string]backend.WeightBinding) (backend.Executor, error) {
+	dim := 2
+	if raw, ok := mod.Metadata["hidden_size"]; ok {
+		if parsed, ok := raw.(int); ok && parsed > 0 {
+			dim = parsed
+		}
+	}
+	return genericCUDABERTTestExecutor{dim: dim}, nil
+}
+
+type genericCUDABERTTestExecutor struct {
+	dim int
+}
+
+func (e genericCUDABERTTestExecutor) Backend() eosartifact.BackendKind {
+	return eosartifact.BackendCUDA
+}
+
+func (e genericCUDABERTTestExecutor) Run(_ context.Context, req backend.Request) (backend.Result, error) {
+	ids, ok := req.Inputs["input_ids"].(*backend.Tensor)
+	if !ok || len(ids.Shape) != 2 {
+		return backend.Result{}, fmt.Errorf("unexpected input_ids %T", req.Inputs["input_ids"])
+	}
+	rows := ids.Shape[0]
+	data := make([]float32, rows*e.dim)
+	inv := float32(1.0 / math.Sqrt(float64(e.dim)))
+	for i := range data {
+		data[i] = inv
+	}
+	return backend.Result{
+		Trace: []backend.TraceStep{
+			{
+				Entry:   "bert_embed",
+				Kind:    eosartifact.StepBERTEmbedder,
+				Name:    "bert_embedder",
+				Variant: "bert_generic_cuda",
+			},
+		},
+		Outputs: map[string]backend.Value{
+			"embeddings": {
+				Data: backend.NewTensorF32([]int{rows, e.dim}, data),
+				Metadata: map[string]any{
+					"execution_mode": "device",
+					"dispatch_mode":  "device",
+					"launch_api":     "cuda_generic_bert",
+				},
+			},
+		},
+	}, nil
+}
+
+func TestPretrainedBERTRetrievalVectorExportRequireDeviceEncoderSucceedsForGenericCUDA(t *testing.T) {
+	sourceDir, modulePath, weightsPath := writeTinyPretrainedBERTExportFixture(t)
+	datasetDir := writeTinyPretrainedBERTBEIRFixture(t)
+	outputDir := filepath.Join(t.TempDir(), "vectors")
+
+	summary, err := ExportPretrainedBERTRetrievalVectors(context.Background(), PretrainedBERTRetrievalVectorExportConfig{
+		DatasetName:          "tiny-bert",
+		DatasetDir:           datasetDir,
+		OutputDir:            outputDir,
+		SourceDir:            sourceDir,
+		ModulePath:           modulePath,
+		WeightsPath:          weightsPath,
+		BatchSize:            1,
+		MaxLength:            4,
+		Runtime:              New(genericCUDABERTTestBackend{}),
+		RequireDeviceEncoder: true,
+	})
+	if err != nil {
+		t.Fatalf("export with RequireDeviceEncoder=true on generic CUDA: %v", err)
+	}
+	if summary.ExecutionMode != "pretrained_bert_cuda_device" {
+		t.Fatalf("summary.ExecutionMode = %q, want pretrained_bert_cuda_device", summary.ExecutionMode)
+	}
+	if !summary.EncoderExecution.FullDeviceExecution || !summary.EncoderExecution.ValidatedDeviceEncoder ||
+		summary.EncoderExecution.HostReference || summary.EncoderExecution.OpportunisticDeviceOpsIgnored ||
+		!summary.EncoderExecution.DeviceEncoderContractSatisfied || summary.EncoderExecution.DeviceEncoderContractMissingReason != "" {
+		t.Fatalf("summary.EncoderExecution = %+v", summary.EncoderExecution)
+	}
+
+	data, err := os.ReadFile(filepath.Join(outputDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var manifest PretrainedBERTRetrievalVectorExportSummary
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if manifest.ExecutionMode != "pretrained_bert_cuda_device" || !manifest.EncoderExecution.FullDeviceExecution || !manifest.EncoderExecution.DeviceEncoderContractSatisfied {
+		t.Fatalf("manifest device provenance = %+v", manifest.EncoderExecution)
 	}
 }

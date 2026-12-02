@@ -951,6 +951,81 @@ func TestBuildPretrainedBERTWeightFileFromDecodedRejectsInvalidTensors(t *testin
 	}
 }
 
+func TestBuildPretrainedBERTWeightFileFromDecodedWithOptionsQuantizes2DOnly(t *testing.T) {
+	set := PretrainedBERTDecodedWeightSet{Tensors: []PretrainedBERTDecodedWeightTensor{
+		{
+			Name:        "embeddings.word_embeddings.weight",
+			Role:        "token_embeddings",
+			SourceDType: "F32",
+			Shape:       []int64{4, 8},
+			SourceFile:  "model.safetensors",
+			Values:      make([]float32, 32),
+		},
+		{
+			Name:        "embeddings.LayerNorm.weight",
+			Role:        "embedding_layernorm_weight",
+			SourceDType: "F32",
+			Shape:       []int64{8},
+			SourceFile:  "model.safetensors",
+			Values:      []float32{1, 1, 1, 1, 1, 1, 1, 1},
+		},
+		{
+			Name:        "encoder.layer.0.attention.self.query.weight",
+			Role:        "encoder_layer_0_attention_query_weight",
+			SourceDType: "F32",
+			Shape:       []int64{8, 8},
+			SourceFile:  "model.safetensors",
+			Values:      make([]float32, 64),
+		},
+		{
+			Name:        "encoder.layer.0.attention.self.query.bias",
+			Role:        "encoder_layer_0_attention_query_bias",
+			SourceDType: "F32",
+			Shape:       []int64{8},
+			SourceFile:  "model.safetensors",
+			Values:      []float32{0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8},
+		},
+	}}
+	for i := range set.Tensors[0].Values {
+		set.Tensors[0].Values[i] = float32(i-16) * 0.05
+	}
+	for i := range set.Tensors[2].Values {
+		set.Tensors[2].Values[i] = float32((i%19)-9) * 0.07
+	}
+
+	for _, tc := range []struct {
+		dtype string
+	}{
+		{dtype: "q8"},
+		{dtype: "q4"},
+	} {
+		t.Run(tc.dtype, func(t *testing.T) {
+			wf, report, err := BuildPretrainedBERTWeightFileFromDecodedWithOptions(set, tc.dtype)
+			if err != nil {
+				t.Fatalf("build quantized weight file (%s): %v", tc.dtype, err)
+			}
+			if report.StorageDTypes[tc.dtype] != 2 || report.StorageDTypes["f32"] != 2 {
+				t.Fatalf("storage dtypes = %+v, want 2 %s and 2 f32", report.StorageDTypes, tc.dtype)
+			}
+			if wf.Weights["token_embeddings"].DType != tc.dtype {
+				t.Fatalf("token_embeddings dtype = %q, want %q", wf.Weights["token_embeddings"].DType, tc.dtype)
+			}
+			if wf.Weights["encoder_layer_0_attention_query_weight"].DType != tc.dtype {
+				t.Fatalf("query weight dtype = %q, want %q", wf.Weights["encoder_layer_0_attention_query_weight"].DType, tc.dtype)
+			}
+			if wf.Weights["embedding_layernorm_weight"].DType != "f32" {
+				t.Fatalf("embedding_layernorm_weight dtype = %q, want f32", wf.Weights["embedding_layernorm_weight"].DType)
+			}
+			if wf.Weights["encoder_layer_0_attention_query_bias"].DType != "f32" {
+				t.Fatalf("query bias dtype = %q, want f32", wf.Weights["encoder_layer_0_attention_query_bias"].DType)
+			}
+		})
+	}
+	if _, _, err := BuildPretrainedBERTWeightFileFromDecodedWithOptions(set, "q2"); err == nil {
+		t.Fatal("expected unsupported dtype error")
+	}
+}
+
 func assertBERTTensorPlan(t *testing.T, plan PretrainedBERTImportPlan, name string, shape []int, required bool) {
 	t.Helper()
 	for _, tensor := range plan.Tensors {
@@ -1174,4 +1249,92 @@ func assertBERTDTypeMismatch(t *testing.T, report PretrainedBERTWeightVerificati
 		return
 	}
 	t.Fatalf("dtype mismatch %q not found in %+v", name, report.DTypeMismatches)
+}
+
+func TestVerifyAndLoadPretrainedBERTWeightsSupportsBertPrefixFallback(t *testing.T) {
+	dir := t.TempDir()
+	cfg := PretrainedBERTConfig{
+		ModelType:             "bert",
+		VocabSize:             3,
+		HiddenSize:            2,
+		NumHiddenLayers:       1,
+		NumAttentionHeads:     1,
+		IntermediateSize:      4,
+		MaxPositionEmbeddings: 4,
+		TypeVocabSize:         2,
+	}
+	plan, err := PlanPretrainedBERTImport(cfg, "fixture")
+	if err != nil {
+		t.Fatalf("plan import: %v", err)
+	}
+	unprefixed := safeTensorsHeaderForBERTPlan(plan)
+	prefixed := make(map[string]any, len(unprefixed)+3)
+	for name, spec := range unprefixed {
+		prefixed["bert."+name] = spec
+	}
+	prefixed["bert.pooler.dense.weight"] = map[string]any{"dtype": "F32", "shape": []int64{2, 2}, "data_offsets": []int64{0, 16}}
+	prefixed["bert.pooler.dense.bias"] = map[string]any{"dtype": "F32", "shape": []int64{2}, "data_offsets": []int64{0, 8}}
+	prefixed["cls.predictions.decoder.weight"] = map[string]any{"dtype": "F32", "shape": []int64{3, 2}, "data_offsets": []int64{0, 24}}
+	payloadSize := renumberSafeTensorFixtureOffsets(prefixed)
+	payload := make([]byte, payloadSize)
+	putF32Payload(t, prefixed, payload, "bert.embeddings.word_embeddings.weight", []float32{1, 2, 3, 4, 5, 6})
+	if err := writeSafeTensorsFixture(filepath.Join(dir, "model.safetensors"), prefixed, payload); err != nil {
+		t.Fatalf("write safetensors: %v", err)
+	}
+
+	verify, err := VerifyPretrainedBERTWeightsFromDir(dir, plan)
+	if err != nil {
+		t.Fatalf("verify bert.-prefixed weights: %v", err)
+	}
+	if len(verify.Missing) != 0 || len(verify.ShapeMismatches) != 0 || len(verify.DTypeMismatches) != 0 {
+		t.Fatalf("verify = %+v, want zero missing/shape/dtype mismatches", verify)
+	}
+	if verify.Status != "mismatch" || !slices.Equal(verify.Unexpected, []string{"cls.predictions.decoder.weight"}) {
+		t.Fatalf("verify unexpected = %+v, want [cls.predictions.decoder.weight]", verify)
+	}
+
+	loadedRaw, loadReport, err := LoadPretrainedBERTWeightsFromDir(dir, plan)
+	if err != nil {
+		t.Fatalf("load bert.-prefixed raw weights: %v", err)
+	}
+	if loadReport.Status != "ok" || !slices.Contains(loadReport.Loaded, "pooler.dense.weight") {
+		t.Fatalf("load report = %+v", loadReport)
+	}
+	if !slices.Equal(loadReport.SkippedExtra, []string{"cls.predictions.decoder.weight"}) {
+		t.Fatalf("load skipped_extra = %v", loadReport.SkippedExtra)
+	}
+	if len(loadedRaw.Tensors) != len(plan.Tensors) {
+		t.Fatalf("raw tensor count = %d, want %d", len(loadedRaw.Tensors), len(plan.Tensors))
+	}
+
+	decoded, decodeReport, err := LoadPretrainedBERTDecodedWeightsFromDir(dir, plan)
+	if err != nil {
+		t.Fatalf("load bert.-prefixed decoded weights: %v", err)
+	}
+	if decodeReport.Status != "ok" || !slices.Contains(decodeReport.Loaded, "pooler.dense.bias") {
+		t.Fatalf("decode report = %+v", decodeReport)
+	}
+	if !slices.Equal(decodeReport.SkippedExtra, []string{"cls.predictions.decoder.weight"}) {
+		t.Fatalf("decode skipped_extra = %v", decodeReport.SkippedExtra)
+	}
+	assertFloat32Values(t, decoded.Tensors[0].Values, []float32{1, 2, 3, 4, 5, 6})
+
+	// Exact unprefixed tensor must take precedence if both unprefixed and bert.-prefixed exist.
+	prefixed["embeddings.word_embeddings.weight"] = map[string]any{"dtype": "F32", "shape": []int64{3, 2}, "data_offsets": []int64{0, 24}}
+	bothDir := t.TempDir()
+	bothSize := renumberSafeTensorFixtureOffsets(prefixed)
+	bothPayload := make([]byte, bothSize)
+	putF32Payload(t, prefixed, bothPayload, "embeddings.word_embeddings.weight", []float32{-1, -2, -3, -4, -5, -6})
+	putF32Payload(t, prefixed, bothPayload, "bert.embeddings.word_embeddings.weight", []float32{9, 9, 9, 9, 9, 9})
+	if err := writeSafeTensorsFixture(filepath.Join(bothDir, "model.safetensors"), prefixed, bothPayload); err != nil {
+		t.Fatalf("write both safetensors: %v", err)
+	}
+	bothDecoded, bothReport, err := LoadPretrainedBERTDecodedWeightsFromDir(bothDir, plan)
+	if err != nil {
+		t.Fatalf("load decoded with exact+prefixed: %v", err)
+	}
+	assertFloat32Values(t, bothDecoded.Tensors[0].Values, []float32{-1, -2, -3, -4, -5, -6})
+	if !slices.Contains(bothReport.SkippedExtra, "bert.embeddings.word_embeddings.weight") {
+		t.Fatalf("expected shadowed bert.embeddings.word_embeddings.weight in skipped_extra, got %v", bothReport.SkippedExtra)
+	}
 }

@@ -15,6 +15,29 @@ import (
 
 const PretrainedBERTImporterPlanVersion = "manta/pretrained-bert-import-plan/v0alpha1"
 
+// PretrainedBERTWeightQuantization selects storage/quantization precision for
+// exported 2D BERT weights and embedding tables (1D norms/biases stay f32).
+type PretrainedBERTWeightQuantization string
+
+const (
+	PretrainedBERTWeightDTypeF32 PretrainedBERTWeightQuantization = "f32"
+	PretrainedBERTWeightDTypeQ8  PretrainedBERTWeightQuantization = "q8"
+	PretrainedBERTWeightDTypeQ4  PretrainedBERTWeightQuantization = "q4"
+)
+
+func normalizePretrainedBERTWeightDType(weightDType string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(weightDType)) {
+	case "", string(PretrainedBERTWeightDTypeF32):
+		return string(PretrainedBERTWeightDTypeF32), nil
+	case string(PretrainedBERTWeightDTypeQ8):
+		return string(PretrainedBERTWeightDTypeQ8), nil
+	case string(PretrainedBERTWeightDTypeQ4):
+		return string(PretrainedBERTWeightDTypeQ4), nil
+	default:
+		return "", fmt.Errorf("unsupported pretrained BERT weight dtype %q; want f32, q8, or q4", weightDType)
+	}
+}
+
 type PretrainedBERTConfig struct {
 	Architectures          []string `json:"architectures,omitempty"`
 	ModelType              string   `json:"model_type,omitempty"`
@@ -351,15 +374,16 @@ func VerifyPretrainedBERTWeightsFromDir(dir string, plan PretrainedBERTImportPla
 }
 
 func VerifyPretrainedBERTWeights(plan PretrainedBERTImportPlan, metadata SafeTensorsCollection) PretrainedBERTWeightVerification {
+	normalized := canonicalizeBERTSafeTensorsCollectionForPlan(plan, metadata)
 	report := PretrainedBERTWeightVerification{
 		Status:      "ok",
-		TensorCount: len(metadata.Tensors),
-		Files:       append([]string(nil), metadata.Files...),
+		TensorCount: len(normalized.Tensors),
+		Files:       append([]string(nil), normalized.Files...),
 	}
 	planned := make(map[string]PretrainedBERTTensorPlan, len(plan.Tensors))
 	for _, tensor := range plan.Tensors {
 		planned[tensor.Name] = tensor
-		actual, ok := metadata.Tensors[tensor.Name]
+		actual, ok := normalized.Tensors[tensor.Name]
 		if !ok {
 			if tensor.Required {
 				report.Missing = append(report.Missing, tensor.Name)
@@ -381,7 +405,7 @@ func VerifyPretrainedBERTWeights(plan PretrainedBERTImportPlan, metadata SafeTen
 			})
 		}
 	}
-	for name := range metadata.Tensors {
+	for name := range normalized.Tensors {
 		if _, ok := planned[name]; !ok {
 			report.Unexpected = append(report.Unexpected, name)
 		}
@@ -397,10 +421,11 @@ func VerifyPretrainedBERTWeights(plan PretrainedBERTImportPlan, metadata SafeTen
 }
 
 func LoadPretrainedBERTWeightsFromDir(dir string, plan PretrainedBERTImportPlan) (PretrainedBERTWeightSet, PretrainedBERTWeightLoadReport, error) {
-	collection, err := ReadSafeTensorsCollectionFromDir(dir)
+	rawCollection, err := ReadSafeTensorsCollectionFromDir(dir)
 	if err != nil {
 		return PretrainedBERTWeightSet{}, PretrainedBERTWeightLoadReport{}, err
 	}
+	collection := canonicalizeBERTSafeTensorsCollectionForPlan(plan, rawCollection)
 	requestedPlans, plannedNames, err := requestedPretrainedBERTWeightPlans(plan, collection, "byte ingestion")
 	if err != nil {
 		return PretrainedBERTWeightSet{}, PretrainedBERTWeightLoadReport{}, err
@@ -442,10 +467,11 @@ func LoadPretrainedBERTWeightsFromDir(dir string, plan PretrainedBERTImportPlan)
 }
 
 func LoadPretrainedBERTDecodedWeightsFromDir(dir string, plan PretrainedBERTImportPlan) (PretrainedBERTDecodedWeightSet, PretrainedBERTWeightDecodeReport, error) {
-	collection, err := ReadSafeTensorsCollectionFromDir(dir)
+	rawCollection, err := ReadSafeTensorsCollectionFromDir(dir)
 	if err != nil {
 		return PretrainedBERTDecodedWeightSet{}, PretrainedBERTWeightDecodeReport{}, err
 	}
+	collection := canonicalizeBERTSafeTensorsCollectionForPlan(plan, rawCollection)
 	requestedPlans, plannedNames, err := requestedPretrainedBERTWeightPlans(plan, collection, "float32 decode")
 	if err != nil {
 		return PretrainedBERTDecodedWeightSet{}, PretrainedBERTWeightDecodeReport{}, err
@@ -490,6 +516,14 @@ func LoadPretrainedBERTDecodedWeightsFromDir(dir string, plan PretrainedBERTImpo
 }
 
 func BuildPretrainedBERTWeightFileFromDecoded(set PretrainedBERTDecodedWeightSet) (WeightFile, PretrainedBERTWeightFileReport, error) {
+	return BuildPretrainedBERTWeightFileFromDecodedWithOptions(set, string(PretrainedBERTWeightDTypeF32))
+}
+
+func BuildPretrainedBERTWeightFileFromDecodedWithOptions(set PretrainedBERTDecodedWeightSet, weightDType string) (WeightFile, PretrainedBERTWeightFileReport, error) {
+	normalizedDType, err := normalizePretrainedBERTWeightDType(weightDType)
+	if err != nil {
+		return WeightFile{}, PretrainedBERTWeightFileReport{}, err
+	}
 	if len(set.Tensors) == 0 {
 		return WeightFile{}, PretrainedBERTWeightFileReport{}, fmt.Errorf("pretrained BERT decoded tensor set is empty")
 	}
@@ -518,10 +552,34 @@ func BuildPretrainedBERTWeightFileFromDecoded(set PretrainedBERTDecodedWeightSet
 		if int64(len(tensor.Values)) != elements {
 			return WeightFile{}, PretrainedBERTWeightFileReport{}, fmt.Errorf("pretrained BERT tensor %q values=%d does not match shape elements=%d", tensor.Name, len(tensor.Values), elements)
 		}
-		weights[tensor.Role] = backend.NewTensorF32(shape, tensor.Values)
+		// Keep 1D norm/bias tensors in f32 for accuracy; quantize 2D weight
+		// matrices and embedding tables to q8/q4 when requested.
+		storageDType := "f32"
+		if len(shape) == 1 || normalizedDType == string(PretrainedBERTWeightDTypeF32) {
+			weights[tensor.Role] = backend.NewTensorF32(shape, tensor.Values)
+		} else {
+			quantized := append([]float32(nil), tensor.Values...)
+			bits := 8
+			if normalizedDType == string(PretrainedBERTWeightDTypeQ4) {
+				bits = 4
+			}
+			if len(shape) == 2 && shape[0] > 1 && shape[1] > 0 {
+				fakeQuantizeDataPerRowInPlace(quantized, shape[0], shape[1], bits)
+			} else {
+				fakeQuantizeDataInPlace(quantized, bits)
+			}
+			switch normalizedDType {
+			case string(PretrainedBERTWeightDTypeQ8):
+				weights[tensor.Role] = backend.NewTensorQ8(shape, quantized)
+				storageDType = "q8"
+			case string(PretrainedBERTWeightDTypeQ4):
+				weights[tensor.Role] = backend.NewTensorQ4(shape, quantized)
+				storageDType = "q4"
+			}
+		}
 		report.TensorCount++
 		report.TotalElements += elements
-		report.StorageDTypes["f32"]++
+		report.StorageDTypes[storageDType]++
 		report.SourceDTypes[tensor.SourceDType]++
 		if tensor.SourceFile != "" {
 			seenFiles[tensor.SourceFile] = struct{}{}
@@ -531,7 +589,7 @@ func BuildPretrainedBERTWeightFileFromDecoded(set PretrainedBERTDecodedWeightSet
 			Name:         tensor.Name,
 			Shape:        append([]int64(nil), tensor.Shape...),
 			SourceDType:  tensor.SourceDType,
-			StorageDType: "f32",
+			StorageDType: storageDType,
 		})
 	}
 	for file := range seenFiles {
@@ -548,21 +606,32 @@ func BuildPretrainedBERTWeightFileFromDecoded(set PretrainedBERTDecodedWeightSet
 }
 
 func ExportPretrainedBERTWeightFileFromDir(dir string, plan PretrainedBERTImportPlan, outPath string) (PretrainedBERTWeightFileReport, error) {
+	return ExportPretrainedBERTWeightFileFromDirWithOptions(dir, plan, outPath, string(PretrainedBERTWeightDTypeF32))
+}
+
+func ExportPretrainedBERTWeightFileFromDirWithOptions(dir string, plan PretrainedBERTImportPlan, outPath string, weightDType string) (PretrainedBERTWeightFileReport, error) {
 	if outPath == "" {
 		return PretrainedBERTWeightFileReport{}, fmt.Errorf("weights output path is required")
+	}
+	normalizedDType, err := normalizePretrainedBERTWeightDType(weightDType)
+	if err != nil {
+		return PretrainedBERTWeightFileReport{}, err
 	}
 	set, decodeReport, err := LoadPretrainedBERTDecodedWeightsFromDir(dir, plan)
 	if err != nil {
 		return PretrainedBERTWeightFileReport{}, err
 	}
-	weightFile, report, err := BuildPretrainedBERTWeightFileFromDecoded(set)
+	weightFile, report, err := BuildPretrainedBERTWeightFileFromDecodedWithOptions(set, normalizedDType)
 	if err != nil {
 		return PretrainedBERTWeightFileReport{}, err
 	}
 	report.OutputPath = outPath
 	report.Files = append([]string(nil), decodeReport.Files...)
 	report.SkippedExtra = append([]string(nil), decodeReport.SkippedExtra...)
-	if err := weightFile.WriteFile(outPath); err != nil {
+	if err := weightFile.WriteFileWithOptions(outPath, WeightFileWriteOptions{
+		PackQuantizedWeights: normalizedDType != string(PretrainedBERTWeightDTypeF32),
+		PerRowScales:         normalizedDType != string(PretrainedBERTWeightDTypeF32),
+	}); err != nil {
 		return PretrainedBERTWeightFileReport{}, err
 	}
 	return report, nil
@@ -1065,6 +1134,41 @@ func backendShapeFromBERTDecodedTensor(tensor PretrainedBERTDecodedWeightTensor)
 		shape[i] = int(dim)
 	}
 	return shape, elements, nil
+}
+
+// canonicalizeBERTSafeTensorsCollectionForPlan maps "bert."-prefixed tensor
+// keys (e.g. bert.embeddings.*) to unprefixed planned names only when the
+// exact unprefixed tensor is absent, preserving exact matches first.
+func canonicalizeBERTSafeTensorsCollectionForPlan(plan PretrainedBERTImportPlan, metadata SafeTensorsCollection) SafeTensorsCollection {
+	if len(metadata.Tensors) == 0 {
+		return metadata
+	}
+	tensors := make(map[string]SafeTensorInfo, len(metadata.Tensors))
+	for name, info := range metadata.Tensors {
+		tensors[name] = info
+	}
+	for _, tensor := range plan.Tensors {
+		if _, exact := tensors[tensor.Name]; exact {
+			continue
+		}
+		prefixed := "bert." + tensor.Name
+		if info, ok := tensors[prefixed]; ok {
+			tensors[tensor.Name] = info
+			delete(tensors, prefixed)
+		}
+	}
+	out := metadata
+	out.Tensors = tensors
+	return out
+}
+
+func fakeQuantizeDataPerRowInPlace(data []float32, rows, cols, bits int) {
+	if rows <= 0 || cols <= 0 || len(data) != rows*cols {
+		return
+	}
+	for r := 0; r < rows; r++ {
+		fakeQuantizeDataInPlace(data[r*cols:(r+1)*cols], bits)
+	}
 }
 
 func requestedPretrainedBERTWeightPlans(plan PretrainedBERTImportPlan, collection SafeTensorsCollection, action string) ([]PretrainedBERTTensorPlan, map[string]struct{}, error) {

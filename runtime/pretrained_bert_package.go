@@ -39,6 +39,7 @@ const (
 )
 
 var tagXPBT = [4]byte{'X', 'P', 'B', 'T'}
+var tagXPBW = [4]byte{'X', 'P', 'B', 'W'}
 
 type PretrainedBERTPackageFile struct {
 	Role   string `json:"role"`
@@ -95,6 +96,11 @@ type PretrainedBERTPackageRuntimeArtifacts struct {
 	WeightSetGeneration string
 }
 
+type PretrainedBERTPackageExportOptions struct {
+	WeightDType          string `json:"weight_dtype,omitempty"`
+	CompactBinaryWeights bool   `json:"compact_binary_weights,omitempty"`
+}
+
 type PretrainedBERTPackageExportReport struct {
 	Status                string                               `json:"status"`
 	OutputPath            string                               `json:"output_path,omitempty"`
@@ -103,6 +109,7 @@ type PretrainedBERTPackageExportReport struct {
 	ModelName             string                               `json:"model_name,omitempty"`
 	ModuleSHA256          string                               `json:"module_sha256,omitempty"`
 	WeightsSHA256         string                               `json:"weights_sha256,omitempty"`
+	WeightDType           string                               `json:"weight_dtype,omitempty"`
 	ConfigSHA256          string                               `json:"config_sha256,omitempty"`
 	VocabSHA256           string                               `json:"vocab_sha256,omitempty"`
 	Pooling               string                               `json:"pooling,omitempty"`
@@ -115,14 +122,23 @@ type PretrainedBERTPackageExportReport struct {
 }
 
 func ExportPretrainedBERTPackageFromDir(dir string, plan PretrainedBERTImportPlan, outPath string) (PretrainedBERTPackageExportReport, error) {
+	return ExportPretrainedBERTPackageFromDirWithOptions(dir, plan, outPath, PretrainedBERTPackageExportOptions{})
+}
+
+func ExportPretrainedBERTPackageFromDirWithOptions(dir string, plan PretrainedBERTImportPlan, outPath string, opts PretrainedBERTPackageExportOptions) (PretrainedBERTPackageExportReport, error) {
 	if outPath == "" {
 		return PretrainedBERTPackageExportReport{}, fmt.Errorf("package output path is required")
 	}
-	pkg, err := BuildPretrainedBERTPackageFromDir(dir, plan)
+	normalizedDType, err := normalizePretrainedBERTWeightDType(opts.WeightDType)
 	if err != nil {
 		return PretrainedBERTPackageExportReport{}, err
 	}
-	data, err := encodePretrainedBERTPackageMLL(pkg)
+	pkg, err := BuildPretrainedBERTPackageFromDirWithOptions(dir, plan, opts)
+	if err != nil {
+		return PretrainedBERTPackageExportReport{}, err
+	}
+	compactBinary := opts.CompactBinaryWeights || (normalizedDType != string(PretrainedBERTWeightDTypeF32))
+	data, err := encodePretrainedBERTPackageMLLWithOptions(pkg, compactBinary)
 	if err != nil {
 		return PretrainedBERTPackageExportReport{}, err
 	}
@@ -140,6 +156,7 @@ func ExportPretrainedBERTPackageFromDir(dir string, plan PretrainedBERTImportPla
 		ModelName:             pkg.ModelName,
 		ModuleSHA256:          pkg.ModuleSHA256,
 		WeightsSHA256:         pkg.WeightsSHA256,
+		WeightDType:           normalizedDType,
 		ConfigSHA256:          packageFileHash(pkg.Files, "config"),
 		VocabSHA256:           packageFileHash(pkg.Files, "vocab"),
 		Pooling:               pkg.Pooling,
@@ -157,8 +174,16 @@ func pretrainedBERTPackageExecutionStatus() string {
 }
 
 func BuildPretrainedBERTPackageFromDir(dir string, plan PretrainedBERTImportPlan) (PretrainedBERTPackage, error) {
+	return BuildPretrainedBERTPackageFromDirWithOptions(dir, plan, PretrainedBERTPackageExportOptions{})
+}
+
+func BuildPretrainedBERTPackageFromDirWithOptions(dir string, plan PretrainedBERTImportPlan, opts PretrainedBERTPackageExportOptions) (PretrainedBERTPackage, error) {
 	if dir == "" {
 		return PretrainedBERTPackage{}, fmt.Errorf("source dir is required")
+	}
+	normalizedDType, err := normalizePretrainedBERTWeightDType(opts.WeightDType)
+	if err != nil {
+		return PretrainedBERTPackage{}, err
 	}
 	if err := plan.Config.Validate(); err != nil {
 		return PretrainedBERTPackage{}, err
@@ -175,11 +200,14 @@ func BuildPretrainedBERTPackageFromDir(dir string, plan PretrainedBERTImportPlan
 	if err != nil {
 		return PretrainedBERTPackage{}, err
 	}
-	weightFile, _, err := BuildPretrainedBERTWeightFileFromDecoded(decoded)
+	weightFile, _, err := BuildPretrainedBERTWeightFileFromDecodedWithOptions(decoded, normalizedDType)
 	if err != nil {
 		return PretrainedBERTPackage{}, err
 	}
-	weightsBytes, err := encodeWeightFileMLL(weightFile)
+	weightsBytes, err := encodeWeightFileMLLWithOptions(weightFile, WeightFileWriteOptions{
+		PackQuantizedWeights: normalizedDType != string(PretrainedBERTWeightDTypeF32),
+		PerRowScales:         normalizedDType != string(PretrainedBERTWeightDTypeF32),
+	})
 	if err != nil {
 		return PretrainedBERTPackage{}, err
 	}
@@ -218,6 +246,13 @@ func BuildPretrainedBERTPackageFromDir(dir string, plan PretrainedBERTImportPlan
 	pooling, _ := module.Metadata["pooling"].(string)
 	normalization, _ := module.Metadata["normalization"].(string)
 	maxLength, _ := resolvePretrainedBERTMaxLength(0, plan.Config, stMetadata)
+	retrievalRoleContract := InferPretrainedBERTRetrievalRoleContract(plan.ModelName, pooling, maxLength)
+	if retrievalRoleContract == nil {
+		retrievalRoleContract, err = inferPretrainedBERTRetrievalRoleContractFromDir(dir, pooling, maxLength)
+		if err != nil {
+			return PretrainedBERTPackage{}, err
+		}
+	}
 	pkg := PretrainedBERTPackage{
 		Version:                PretrainedBERTPackageVersion,
 		ModelName:              plan.ModelName,
@@ -228,7 +263,7 @@ func BuildPretrainedBERTPackageFromDir(dir string, plan PretrainedBERTImportPlan
 		Normalization:          normalization,
 		MaxLength:              maxLength,
 		NativeDim:              plan.Config.HiddenSize,
-		RetrievalRoleContract:  InferPretrainedBERTRetrievalRoleContract(plan.ModelName, pooling, maxLength),
+		RetrievalRoleContract:  retrievalRoleContract,
 		ModuleSHA256:           sha256BytesHex(moduleBytes),
 		WeightsSHA256:          sha256BytesHex(weightsBytes),
 		ModuleBytes:            moduleBytes,
@@ -296,8 +331,21 @@ func readPretrainedBERTPackageFileWithSHA256(path string) (PretrainedBERTPackage
 	if err := json.Unmarshal(body, &pkg); err != nil {
 		return PretrainedBERTPackage{}, "", err
 	}
+	if len(pkg.WeightsBytes) == 0 {
+		if xpbwBody, ok := reader.Section(tagXPBW); ok {
+			pkg.WeightsBytes = append([]byte(nil), xpbwBody...)
+		}
+	}
 	if err := pkg.Validate(); err != nil {
 		return PretrainedBERTPackage{}, "", err
+	}
+	if pkg.RetrievalRoleContract == nil && isSymmetricEosEmbedModelName(pkg.ModelName) {
+		pkg.RetrievalRoleContract = newSymmetricPretrainedBERTRetrievalRoleContract(
+			"symmetric_eos_embed_runtime_fallback",
+			strings.TrimSpace(pkg.ModelName),
+			pkg.Pooling,
+			pkg.MaxLength,
+		)
 	}
 	return pkg, sha256BytesHex(data), nil
 }
@@ -408,6 +456,22 @@ func (p PretrainedBERTPackage) weightSetGeneration(packageSHA string) (string, e
 }
 
 func (p PretrainedBERTPackage) Weights() (WeightFile, error) {
+	weights, err := p.RawWeights()
+	if err != nil {
+		return WeightFile{}, err
+	}
+	// Pretrained BERT modules declare f32 tensor params and run f32 ops.
+	// Packed q8/q4 weights are already dequantized to float32 on the fake-quant
+	// grid by decodeWeightFileMLL, so expose them as f32 for runtime binding.
+	for _, tensor := range weights.Weights {
+		if tensor != nil && (tensor.DType == "q8" || tensor.DType == "q4") {
+			tensor.DType = "f32"
+		}
+	}
+	return weights, nil
+}
+
+func (p PretrainedBERTPackage) RawWeights() (WeightFile, error) {
 	if len(p.WeightsBytes) == 0 {
 		return WeightFile{}, fmt.Errorf("pretrained BERT package missing weights bytes")
 	}
@@ -464,7 +528,15 @@ func (p PretrainedBERTPackage) Validate() error {
 		return fmt.Errorf("pretrained BERT package file table does not match embedded bytes")
 	}
 	if p.IdentitySHA256 != p.IdentityHash() {
-		return fmt.Errorf("pretrained BERT package identity sha256 mismatch")
+		if p.RetrievalRoleContract != nil && p.RetrievalRoleContract.Source == "symmetric_eos_embed_runtime_fallback" {
+			orig := p
+			orig.RetrievalRoleContract = nil
+			if p.IdentitySHA256 != orig.IdentityHash() {
+				return fmt.Errorf("pretrained BERT package identity sha256 mismatch")
+			}
+		} else {
+			return fmt.Errorf("pretrained BERT package identity sha256 mismatch")
+		}
 	}
 	if _, err := p.Module(); err != nil {
 		return fmt.Errorf("decode package module: %w", err)
@@ -479,36 +551,128 @@ func (p PretrainedBERTPackage) Validate() error {
 }
 
 func InferPretrainedBERTRetrievalRoleContract(modelName, pooling string, maxLength int) *PretrainedBERTRetrievalRoleContract {
+	const stRecipe = "apply query_prefix to queries, document_prefix to documents, then run imported BERT with package pooling/max_length and L2-normalized output"
+	newQueryPrefixedContract := func(source, preset, queryPrefix, documentPrefix string) *PretrainedBERTRetrievalRoleContract {
+		return &PretrainedBERTRetrievalRoleContract{
+			Schema:               PretrainedBERTRetrievalRoleContractSchema,
+			Source:               source,
+			Preset:               preset,
+			QueryRole:            "query",
+			DocumentRole:         "document",
+			QueryPrefix:          queryPrefix,
+			DocumentPrefix:       documentPrefix,
+			Pooling:              pooling,
+			MaxLength:            maxLength,
+			EmbeddingSpaceRecipe: stRecipe,
+		}
+	}
 	switch strings.ToLower(strings.TrimSpace(modelName)) {
 	case "baai/bge-small-en-v1.5":
-		return &PretrainedBERTRetrievalRoleContract{
-			Schema:               PretrainedBERTRetrievalRoleContractSchema,
-			Source:               "known_sentence_transformers_model_name",
-			Preset:               "BAAI/bge-small-en-v1.5",
-			QueryRole:            "query",
-			DocumentRole:         "document",
-			QueryPrefix:          "Represent this sentence for searching relevant passages: ",
-			DocumentPrefix:       "",
-			Pooling:              pooling,
-			MaxLength:            maxLength,
-			EmbeddingSpaceRecipe: "apply query_prefix to queries, document_prefix to documents, then run imported BERT with package pooling/max_length and L2-normalized output",
-		}
+		return newQueryPrefixedContract("known_sentence_transformers_model_name", "BAAI/bge-small-en-v1.5", "Represent this sentence for searching relevant passages: ", "")
+	case "baai/bge-base-en-v1.5":
+		return newQueryPrefixedContract("known_sentence_transformers_model_name", "BAAI/bge-base-en-v1.5", "Represent this sentence for searching relevant passages: ", "")
+	case "snowflake/snowflake-arctic-embed-xs":
+		return newQueryPrefixedContract("known_sentence_transformers_model_name", "Snowflake/snowflake-arctic-embed-xs", "Represent this sentence for searching relevant passages: ", "")
+	case "snowflake/snowflake-arctic-embed-s":
+		return newQueryPrefixedContract("known_sentence_transformers_model_name", "Snowflake/snowflake-arctic-embed-s", "Represent this sentence for searching relevant passages: ", "")
+	case "snowflake/snowflake-arctic-embed-m-v1.5":
+		return newQueryPrefixedContract("known_sentence_transformers_model_name", "Snowflake/snowflake-arctic-embed-m-v1.5", "Represent this sentence for searching relevant passages: ", "")
+	case "taylorai/bge-micro-v2":
+		return newQueryPrefixedContract("known_sentence_transformers_model_name", "TaylorAI/bge-micro-v2", "Represent this sentence for searching relevant passages: ", "")
 	case "intfloat/e5-small-v2":
-		return &PretrainedBERTRetrievalRoleContract{
-			Schema:               PretrainedBERTRetrievalRoleContractSchema,
-			Source:               "known_sentence_transformers_model_name",
-			Preset:               "intfloat/e5-small-v2",
-			QueryRole:            "query",
-			DocumentRole:         "document",
-			QueryPrefix:          "query: ",
-			DocumentPrefix:       "passage: ",
-			Pooling:              pooling,
-			MaxLength:            maxLength,
-			EmbeddingSpaceRecipe: "apply query_prefix to queries, document_prefix to documents, then run imported BERT with package pooling/max_length and L2-normalized output",
-		}
+		return newQueryPrefixedContract("known_sentence_transformers_model_name", "intfloat/e5-small-v2", "query: ", "passage: ")
+	case "intfloat/e5-base-v2":
+		return newQueryPrefixedContract("known_sentence_transformers_model_name", "intfloat/e5-base-v2", "query: ", "passage: ")
 	default:
+		if isSymmetricEosEmbedModelName(modelName) {
+			return newSymmetricPretrainedBERTRetrievalRoleContract(
+				"known_symmetric_eos_embed_model_name",
+				strings.TrimSpace(modelName),
+				pooling,
+				maxLength,
+			)
+		}
 		return nil
 	}
+}
+
+func isSymmetricEosEmbedModelName(modelName string) bool {
+	norm := strings.ToLower(strings.TrimSpace(modelName))
+	if norm == "" {
+		return false
+	}
+	if idx := strings.LastIndex(norm, "/"); idx >= 0 {
+		norm = norm[idx+1:]
+	}
+	return strings.HasPrefix(norm, "eos-embed")
+}
+
+func newSymmetricPretrainedBERTRetrievalRoleContract(source, preset, pooling string, maxLength int) *PretrainedBERTRetrievalRoleContract {
+	return &PretrainedBERTRetrievalRoleContract{
+		Schema:               PretrainedBERTRetrievalRoleContractSchema,
+		Source:               source,
+		Preset:               preset,
+		QueryRole:            "query",
+		DocumentRole:         "document",
+		QueryPrefix:          "",
+		DocumentPrefix:       "",
+		Pooling:              pooling,
+		MaxLength:            maxLength,
+		EmbeddingSpaceRecipe: "symmetric embedding space: query_prefix=\"\", document_prefix=\"\", then run imported BERT with package pooling/max_length and L2-normalized output",
+	}
+}
+
+func isSymmetricRetrievalRoleContractSource(source string) bool {
+	switch strings.TrimSpace(source) {
+	case "known_symmetric_eos_embed_model_name",
+		"config_sentence_transformers.json",
+		"turboquant_rotation_meta.json",
+		"symmetric_eos_embed_runtime_fallback",
+		"symmetric":
+		return true
+	default:
+		return false
+	}
+}
+
+func inferPretrainedBERTRetrievalRoleContractFromDir(dir, pooling string, maxLength int) (*PretrainedBERTRetrievalRoleContract, error) {
+	data, err := readOptionalPretrainedBERTPackageFile(dir, "config_sentence_transformers.json")
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > 0 {
+		var raw struct {
+			Prompts map[string]string `json:"prompts"`
+		}
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return nil, fmt.Errorf("parse config_sentence_transformers.json: %w", err)
+		}
+		queryPrefix := raw.Prompts["query"]
+		documentPrefix := raw.Prompts["document"]
+		if queryPrefix == "" && documentPrefix == "" {
+			return newSymmetricPretrainedBERTRetrievalRoleContract("config_sentence_transformers.json", "", pooling, maxLength), nil
+		}
+		return &PretrainedBERTRetrievalRoleContract{
+			Schema:               PretrainedBERTRetrievalRoleContractSchema,
+			Source:               "config_sentence_transformers.json",
+			QueryRole:            "query",
+			DocumentRole:         "document",
+			QueryPrefix:          queryPrefix,
+			DocumentPrefix:       documentPrefix,
+			Pooling:              pooling,
+			MaxLength:            maxLength,
+			EmbeddingSpaceRecipe: "apply query_prefix to queries, document_prefix to documents, then run imported BERT with package pooling/max_length and L2-normalized output",
+		}, nil
+	}
+
+	tqMeta, err := readOptionalPretrainedBERTPackageFile(dir, "turboquant_rotation_meta.json")
+	if err != nil {
+		return nil, err
+	}
+	if len(tqMeta) > 0 {
+		return newSymmetricPretrainedBERTRetrievalRoleContract("turboquant_rotation_meta.json", "", pooling, maxLength), nil
+	}
+	return nil, nil
 }
 
 func clonePretrainedBERTRetrievalRoleContract(contract *PretrainedBERTRetrievalRoleContract) *PretrainedBERTRetrievalRoleContract {
@@ -533,7 +697,7 @@ func (p PretrainedBERTPackage) validateRetrievalRoleContract() error {
 	if c.DocumentRole == "" {
 		return fmt.Errorf("pretrained BERT retrieval role contract document_role is required")
 	}
-	if c.QueryPrefix == "" && c.DocumentPrefix == "" {
+	if c.QueryPrefix == "" && c.DocumentPrefix == "" && !isSymmetricRetrievalRoleContractSource(c.Source) {
 		return fmt.Errorf("pretrained BERT retrieval role contract requires at least one role prefix")
 	}
 	if c.Pooling != "" && p.Pooling != "" && c.Pooling != p.Pooling {
@@ -668,10 +832,20 @@ func (p PretrainedBERTPackage) IdentityHash() string {
 }
 
 func encodePretrainedBERTPackageMLL(pkg PretrainedBERTPackage) ([]byte, error) {
+	return encodePretrainedBERTPackageMLLWithOptions(pkg, false)
+}
+
+func encodePretrainedBERTPackageMLLWithOptions(pkg PretrainedBERTPackage, compactBinaryWeights bool) ([]byte, error) {
 	if err := pkg.Validate(); err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(pkg)
+	jsonPkg := pkg
+	var xpbwBody []byte
+	if compactBinaryWeights {
+		xpbwBody = pkg.WeightsBytes
+		jsonPkg.WeightsBytes = nil
+	}
+	body, err := json.Marshal(jsonPkg)
 	if err != nil {
 		return nil, err
 	}
@@ -696,7 +870,11 @@ func encodePretrainedBERTPackageMLL(pkg PretrainedBERTPackage) ([]byte, error) {
 			headIntMeta(strg, "max_length", int64(pkg.MaxLength)),
 		},
 	}
-	sections := make([]mll.SectionInput, 0, 7)
+	sectionCap := 7
+	if compactBinaryWeights {
+		sectionCap = 8
+	}
+	sections := make([]mll.SectionInput, 0, sectionCap)
 	if headBody, digestBody, err := encodeHeadSection(head, mll.ProfileSealed); err != nil {
 		return nil, err
 	} else {
@@ -733,6 +911,14 @@ func encodePretrainedBERTPackageMLL(pkg PretrainedBERTPackage) ([]byte, error) {
 		Flags:         mll.SectionFlagSkippable | mll.SectionFlagSchemaless,
 		SchemaVersion: 1,
 	})
+	if compactBinaryWeights {
+		sections = append(sections, mll.SectionInput{
+			Tag:           tagXPBW,
+			Body:          xpbwBody,
+			Flags:         mll.SectionFlagSkippable | mll.SectionFlagSchemaless,
+			SchemaVersion: 1,
+		})
+	}
 	return mll.WriteToBytes(mll.ProfileSealed, mll.V1_0, sections)
 }
 

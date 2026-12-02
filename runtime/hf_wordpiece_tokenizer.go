@@ -468,10 +468,10 @@ func applyHFTokenizerConfig(path string, cfg *HFWordPieceTokenizerConfig) error 
 
 func applyHFTokenizerConfigBytes(source string, data []byte, cfg *HFWordPieceTokenizerConfig) error {
 	var raw struct {
-		DoLowerCase          *bool `json:"do_lower_case"`
-		StripAccents         *bool `json:"strip_accents"`
-		TokenizeChineseChars *bool `json:"tokenize_chinese_chars"`
-		ModelMaxLength       int   `json:"model_max_length"`
+		DoLowerCase          *bool    `json:"do_lower_case"`
+		StripAccents         *bool    `json:"strip_accents"`
+		TokenizeChineseChars *bool    `json:"tokenize_chinese_chars"`
+		ModelMaxLength       *float64 `json:"model_max_length"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("parse %s: %w", source, err)
@@ -485,8 +485,8 @@ func applyHFTokenizerConfigBytes(source string, data []byte, cfg *HFWordPieceTok
 	if raw.TokenizeChineseChars != nil {
 		cfg.TokenizeChineseChar = *raw.TokenizeChineseChars
 	}
-	if raw.ModelMaxLength > 0 && raw.ModelMaxLength < 1_000_000_000 {
-		cfg.ModelMaxLength = raw.ModelMaxLength
+	if raw.ModelMaxLength != nil && *raw.ModelMaxLength > 0 && *raw.ModelMaxLength < 1_000_000_000 {
+		cfg.ModelMaxLength = int(*raw.ModelMaxLength)
 	}
 	return nil
 }
