@@ -451,6 +451,11 @@ type deviceKernel struct {
 	shapeKind metalShapeKind
 }
 
+func (k *deviceKernel) close() {
+	C.eosMetalKernelDestroy(k.ptr)
+	k.ptr = nil
+}
+
 type metalShapeKind int
 
 const (

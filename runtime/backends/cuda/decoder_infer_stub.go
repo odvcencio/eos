@@ -173,6 +173,10 @@ func (d *FastDecoderCUDA) Forward(tokens []int32, cache *FastDecoderKVCache) ([]
 	return nil, fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
 }
 
+func (d *FastDecoderCUDA) ForwardLastHidden(tokens []int32, cache *FastDecoderKVCache) ([]float32, error) {
+	return nil, fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
+}
+
 func (d *FastDecoderCUDA) SetLoRA(adapters []FastDecoderLoRAAdapter) error {
 	return fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
 }

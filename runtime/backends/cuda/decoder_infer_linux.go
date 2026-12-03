@@ -11,6 +11,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"m31labs.dev/eos/runtime/backend"
 	"m31labs.dev/turboquant"
 
 	/*
@@ -2380,7 +2381,6 @@ type FastDecoderCUDA struct {
 	dLogits        uint64
 	dWScratch      uint64
 	dWScratchElems int
-	logitsHost     []float32
 	tokI32Buf      []int32
 
 	activeLoRAs   []fastDecoderLoRAAdapterGPU
@@ -2556,16 +2556,15 @@ func NewFastDecoderCUDA(
 	}
 
 	d := &FastDecoderCUDA{
-		cfg:        cfg,
-		qDim:       cfg.NumAttentionHeads * cfg.HeadDim,
-		kvDim:      cfg.NumKeyValueHeads * cfg.HeadDim,
-		rt:         rt,
-		lt:         lt,
-		kernels:    kernels,
-		mod:        mod,
-		layers:     make([]fastDecoderLayerGPU, cfg.NumHiddenLayers),
-		logitsHost: make([]float32, cfg.VocabSize),
-		tokI32Buf:  make([]int32, 1),
+		cfg:       cfg,
+		qDim:      cfg.NumAttentionHeads * cfg.HeadDim,
+		kvDim:     cfg.NumKeyValueHeads * cfg.HeadDim,
+		rt:        rt,
+		lt:        lt,
+		kernels:   kernels,
+		mod:       mod,
+		layers:    make([]fastDecoderLayerGPU, cfg.NumHiddenLayers),
+		tokI32Buf: make([]int32, 1),
 	}
 
 	cleanupOnErr := func(err error) (*FastDecoderCUDA, error) {
@@ -2685,10 +2684,6 @@ func NewFastDecoderCUDA(
 	if d.dLastNorm, err = kernels.AllocF32(cfg.HiddenSize); err != nil {
 		return cleanupOnErr(err)
 	}
-	if d.dLogits, err = kernels.AllocF32(cfg.VocabSize); err != nil {
-		return cleanupOnErr(err)
-	}
-
 	return d, nil
 }
 
@@ -3054,6 +3049,24 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 // Forward runs batched prefill or single-token decode on GPU and returns the
 // next-token logits [VocabSize] for the last token in tokens.
 func (d *FastDecoderCUDA) Forward(tokens []int32, cache *FastDecoderKVCache) ([]float32, error) {
+	return d.forward(tokens, cache, true)
+}
+
+// ForwardLastHidden returns the final RMS-normalized hidden state of the last
+// token without projecting it through the LM head.
+func (d *FastDecoderCUDA) ForwardLastHidden(tokens []int32, cache *FastDecoderKVCache) ([]float32, error) {
+	return d.forward(tokens, cache, false)
+}
+
+func (a *fastDecoderCUDAAdapter) ForwardLastHidden(tokens []int32, cache backend.FastDecoderKVCache) ([]float32, error) {
+	c, ok := cache.(*FastDecoderKVCache)
+	if !ok || c == nil {
+		return nil, fmt.Errorf("invalid CUDA decoder KV cache type %T", cache)
+	}
+	return a.inner.ForwardLastHidden(tokens, c)
+}
+
+func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, computeLogits bool) ([]float32, error) {
 	if d == nil {
 		return nil, fmt.Errorf("nil FastDecoderCUDA")
 	}
@@ -3101,6 +3114,13 @@ func (d *FastDecoderCUDA) Forward(tokens []int32, cache *FastDecoderKVCache) ([]
 	}
 	if err := d.ensureRoPETables(startPos + T); err != nil {
 		return nil, err
+	}
+
+	if computeLogits && d.dLogits == 0 {
+		var err error
+		if d.dLogits, err = d.kernels.AllocF32(d.cfg.VocabSize); err != nil {
+			return nil, err
+		}
 	}
 
 	if d.maxActiveRank > 0 {
@@ -3441,30 +3461,35 @@ func (d *FastDecoderCUDA) Forward(tokens []int32, cache *FastDecoderKVCache) ([]
 	if err := d.kernels.RMSNormFwd(stream, lastRowX, d.finalNormW, d.dLastNorm, 0, 1, hidden, eps, false); err != nil {
 		return nil, err
 	}
-	if err := d.linearProject(stream, d.dLastNorm, d.lmHead, 0, d.dLogits, 1, d.cfg.VocabSize, hidden); err != nil {
-		return nil, err
-	}
-	if d.cfg.FinalLogitSoftcap > 0 {
-		gx := uint32((d.cfg.VocabSize + 255) / 256)
-		if err := d.mod.LaunchTyped1D(stream, int(dikSoftcapF32), gx, 256, []fastTypedArg{
-			fastPtrArg(d.dLogits),
-			fastIntArg(d.cfg.VocabSize),
-			fastFloatArg(float32(d.cfg.FinalLogitSoftcap)),
-		}); err != nil {
+	outPtr, outWidth := d.dLastNorm, hidden
+	if computeLogits {
+		outPtr, outWidth = d.dLogits, d.cfg.VocabSize
+		if err := d.linearProject(stream, d.dLastNorm, d.lmHead, 0, outPtr, 1, outWidth, hidden); err != nil {
 			return nil, err
+		}
+		if d.cfg.FinalLogitSoftcap > 0 {
+			gx := uint32((outWidth + 255) / 256)
+			if err := d.mod.LaunchTyped1D(stream, int(dikSoftcapF32), gx, 256, []fastTypedArg{
+				fastPtrArg(outPtr),
+				fastIntArg(outWidth),
+				fastFloatArg(float32(d.cfg.FinalLogitSoftcap)),
+			}); err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	if err := d.kernels.Sync(); err != nil {
 		return nil, err
 	}
-	if err := d.kernels.DownloadF32(d.logitsHost, d.dLogits); err != nil {
+	out := make([]float32, outWidth)
+	if err := d.kernels.DownloadF32(out, outPtr); err != nil {
 		return nil, err
 	}
 	for l := 0; l < logical; l++ {
 		cache.seqLens[l] += T
 	}
-	return append([]float32(nil), d.logitsHost...), nil
+	return out, nil
 }
 
 func (d *FastDecoderCUDA) freeActiveLoRALocked() {

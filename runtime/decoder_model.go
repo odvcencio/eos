@@ -855,6 +855,39 @@ func (m *DecoderModel) NewKVCache(mode KVCacheMode, tqBits int, maxSeqLen int) (
 	})
 }
 
+// ForwardLastHidden returns the last token's final RMS-normalized hidden state
+// using CUDA when enabled. It does not require an LM head.
+func (m *DecoderModel) ForwardLastHidden(tokenIDs []int) ([]float32, error) {
+	if m == nil {
+		return nil, fmt.Errorf("nil decoder model")
+	}
+	if len(tokenIDs) == 0 || len(tokenIDs) > m.Config.MaxPositionEmbeddings {
+		return nil, fmt.Errorf("decoder hidden forward requires 1 to %d tokens, got %d", m.Config.MaxPositionEmbeddings, len(tokenIDs))
+	}
+	for i, id := range tokenIDs {
+		if id < 0 || id >= m.Config.VocabSize || id > math.MaxInt32 {
+			return nil, fmt.Errorf("decoder token[%d] has invalid ID %d", i, id)
+		}
+	}
+	if hidden, usedCUDA, err := m.tryForwardLastHiddenCUDA(tokenIDs); usedCUDA {
+		return hidden, err
+	}
+	cache, err := m.NewKVCache(KVCacheModeDense, 0, len(tokenIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer cache.Close()
+	var hidden []float32
+	for i, id := range tokenIDs {
+		hidden, err = m.forwardToken(int32(id), cache, false)
+		if err != nil {
+			return nil, fmt.Errorf("decoder token[%d]=%d: %w", i, id, err)
+		}
+	}
+	rmsNormInto(hidden, hidden, m.Norm, float32(m.Config.RMSNormEps))
+	return hidden, nil
+}
+
 // Prefill processes prompt tokens through all layers, populating cache, and
 // returns the next-token logits [VocabSize] for the final prompt token.
 func (m *DecoderModel) Prefill(tokens []int32, cache *DecoderKVCache) ([]float32, error) {
@@ -1037,7 +1070,7 @@ func (m *DecoderModel) forwardToken(token int32, cache *DecoderKVCache, computeL
 	}
 
 	if !computeLogits {
-		return nil, nil
+		return x, nil
 	}
 
 	rmsNormInto(xNorm, x, m.Norm, eps)

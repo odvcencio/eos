@@ -583,8 +583,29 @@ func bertDenseAccelerationEnabled() bool {
 	return value != "0" && value != "false" && value != "off" && value != "disabled"
 }
 
+// ProbeMatMulAccelerator opens the registered implementation for one backend.
+// Unlike preference selection, diagnostic probes need its initialization error.
+// A missing factory or platform stub returns (nil, nil).
+func ProbeMatMulAccelerator(kind eosartifact.BackendKind) (MatMulAccelerator, error) {
+	for _, candidate := range matMulAcceleratorFactories {
+		if candidate.kind == kind {
+			return candidate.factory()
+		}
+	}
+	return nil, nil
+}
+
+// FastDecoderRegistered reports whether the executable linked a decoder provider.
+func FastDecoderRegistered() bool {
+	lmProvidersMu.RLock()
+	defer lmProvidersMu.RUnlock()
+	return fastDecoderNewFn != nil
+}
+
 func newAcceleratedBERTDenseProjector() bertDenseProjector {
-	accel, kind, err := NewPreferredMatMulAccelerator(eosartifact.BackendCUDA)
+	accel, kind, err := NewPreferredMatMulAccelerator(
+		eosartifact.BackendCUDA, eosartifact.BackendMetal, eosartifact.BackendVulkan, eosartifact.BackendWebGPU,
+	)
 	if err != nil || accel == nil {
 		return nil
 	}

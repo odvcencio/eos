@@ -103,6 +103,8 @@ func run(args []string) error {
 		return runKernels(args[1:])
 	case "doctor":
 		return runDoctor(args[1:])
+	case "backends":
+		return runBackends(args[1:])
 	case "run":
 		return runArtifact(args[1:])
 	case "embed-text":
@@ -189,6 +191,10 @@ func run(args []string) error {
 		return runModels(args[1:])
 	case "embed":
 		return runEmbed(args[1:])
+	case "import-reranker":
+		return runImportReranker(args[1:])
+	case "rerank":
+		return runRerank(args[1:])
 	case "serve":
 		return runServe(args[1:])
 	case "search-code":
@@ -9352,6 +9358,7 @@ func printUsage() {
 	fmt.Println("  eos graph [--format json|dot] <source.eos|artifact.mll>")
 	fmt.Println("  eos kernels [--backend backend] [--out dir] <source.eos|artifact.mll>")
 	fmt.Println("  eos doctor")
+	fmt.Println("  " + backendsUsage)
 	fmt.Println("  eos inspect <artifact.mll>")
 	fmt.Println("  eos inspect-pretrained-bert-package [--json] <package.mll>")
 	fmt.Println("  eos export-mll <artifact.mll> [output.mll]")
@@ -9359,6 +9366,8 @@ func printUsage() {
 	fmt.Println("  eos pull [--models-dir dir] [--force] [--json] <alias>")
 	fmt.Println("  eos models [--models-dir dir] [--catalog] [--json]")
 	fmt.Println("  eos embed --model <alias|path.mll> [--role raw|query|document] [--dim N] [--stdin|--jsonl] [--json] [text...]")
+	fmt.Println("  " + importRerankerUsage)
+	fmt.Println("  " + rerankUsage)
 	fmt.Println("  eos serve [--model alias|name=path.mll]... [--lm alias|name=path.mll]... [--models-dir dir] [--default-model alias] [--host-only] [--listen 127.0.0.1:8080] [--unix /tmp/eos.sock]")
 	fmt.Println("  eos search-code [--model arctic-xs-q8] [--dir .] [--top-k 10] [--mode hybrid|dense|bm25] [--tq 5|4|8|0] [--json] <query>")
 	fmt.Println("  eos import-static-embedder --source <dir> --out <static.mll> [--model-name name] [--weight-dtype f32|q8|q4] [--output-dim N] [--pooling mean|sum] [--json]")
@@ -9452,6 +9461,7 @@ func printUsage() {
 	fmt.Println("graph prints compiler or artifact graph structure as JSON or DOT.")
 	fmt.Println("kernels extracts backend kernel sources and a manifest for inspection.")
 	fmt.Println("doctor reports Eos runtime, backend, tool, and relevant environment facts.")
+	fmt.Println("backends reports native backend availability, acceleration, and host fallback.")
 	fmt.Println("inspect summarizes an artifact and verifies its sibling package manifest when present.")
 	fmt.Println("export-mll seals an artifact package into a weight-carrying .mll container while preserving Eos metadata in XMTA.")
 	fmt.Println("import-pretrained-bert writes a BERT-family HF config/tensor plan and optional WordPiece tokenizer smoke check; --verify-weights validates safetensors headers, --weights-out writes role-named decoded weights, and --module-out writes the host-reference executable BERT embedder module artifact.")

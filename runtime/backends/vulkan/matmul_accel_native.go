@@ -1,0 +1,333 @@
+//go:build (linux || windows) && cgo
+
+package vulkan
+
+/*
+#cgo linux LDFLAGS: -ldl
+#include "matmul.h"
+*/
+import "C"
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"sync"
+	"time"
+	"unsafe"
+
+	eosartifact "m31labs.dev/eos/artifact/eos"
+	"m31labs.dev/eos/runtime/backend"
+)
+
+// MatMulCompiled reports whether this build includes the Vulkan compute implementation.
+const MatMulCompiled = true
+
+type matMulAccelerator struct {
+	mu     sync.Mutex
+	device *C.vkmm_device
+	limits C.vkmm_limits
+	bound  map[string]matrix
+	stats  backend.MatMulAcceleratorStats
+}
+
+type matrix struct {
+	shape  []int
+	data   []float32
+	buffer *C.vkmm_buffer
+}
+
+// NewMatMulAccelerator opens a Vulkan 1.1 compute queue. A nil accelerator
+// with a nil error means the loader or a compatible device is unavailable.
+func NewMatMulAccelerator() (backend.MatMulAccelerator, error) {
+	var device *C.vkmm_device
+	var limits C.vkmm_limits
+	var failure C.vkmm_error
+	if C.vkmm_open((*C.uint32_t)(&matmulSPIRV[0]), C.size_t(len(matmulSPIRV)*4), &device, &limits, &failure) != 0 {
+		return nil, vkError(&failure)
+	}
+	if device == nil {
+		return nil, nil
+	}
+	return &matMulAccelerator{device: device, limits: limits, bound: make(map[string]matrix)}, nil
+}
+
+func vkError(f *C.vkmm_error) error { return fmt.Errorf("vulkan: %s", C.GoString(&f.message[0])) }
+
+func (a *matMulAccelerator) Backend() eosartifact.BackendKind { return eosartifact.BackendVulkan }
+func (a *matMulAccelerator) DeviceName() string               { return C.GoString(&a.limits.name[0]) }
+
+func (a *matMulAccelerator) Stats() backend.MatMulAcceleratorStats {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stats
+}
+
+func (a *matMulAccelerator) Close() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, m := range a.bound {
+		C.vkmm_free(a.device, m.buffer)
+	}
+	a.bound = nil
+	a.stats.BoundMatrices = 0
+	C.vkmm_close(a.device)
+	a.device = nil
+}
+
+// Check against the device's byte range before multiplying dimensions or
+// allocating Go memory. This also bounds every shader index to uint32.
+func (a *matMulAccelerator) elements(shape []int) (int, error) {
+	limit := int(a.limits.max_buffer_bytes / 4)
+	n := 1
+	for _, dim := range shape {
+		if dim <= 0 || dim > limit/n {
+			return 0, fmt.Errorf("vulkan: invalid or oversized matrix shape %v", shape)
+		}
+		n *= dim
+	}
+	return n, nil
+}
+
+func (a *matMulAccelerator) operand(t *backend.Tensor, binding bool) (matrix, error) {
+	if t == nil || (len(t.Shape) != 2 && len(t.Shape) != 3) {
+		return matrix{}, fmt.Errorf("vulkan matmul expects a rank-2 or rank-3 tensor")
+	}
+	n, err := a.elements(t.Shape)
+	if err != nil {
+		return matrix{}, err
+	}
+	if len(t.F32) != n {
+		return matrix{}, fmt.Errorf("vulkan matmul expects %d floating-point values for %s %v", n, t.DType, t.Shape)
+	}
+	switch t.DType {
+	case "f32", "f16":
+		return matrix{shape: t.Shape, data: t.F32}, nil
+	case "q4", "q8":
+		if binding {
+			levels := float32(127)
+			if t.DType == "q4" {
+				levels = 7
+			}
+			return matrix{shape: t.Shape, data: fakeQuantizedWeights(t.F32, levels)}, nil
+		}
+	}
+	return matrix{}, fmt.Errorf("vulkan matmul: unsupported operand dtype %q", t.DType)
+}
+
+// Like Metal bindings, Vulkan uploads floats rounded to a symmetric grid
+// with one scale for the entire matrix. The caller retains its original data.
+func fakeQuantizedWeights(data []float32, levels float32) []float32 {
+	var peak float32
+	for _, v := range data {
+		if magnitude := float32(math.Abs(float64(v))); magnitude > peak {
+			peak = magnitude
+		}
+	}
+	scale := peak / levels
+	if scale == 0 {
+		return data
+	}
+	weights := make([]float32, len(data))
+	for i, v := range data {
+		q := float32(math.Round(float64(v / scale)))
+		weights[i] = max(-levels, min(levels, q)) * scale
+	}
+	return weights
+}
+
+func (a *matMulAccelerator) alloc(elements int, data []float32) (*C.vkmm_buffer, error) {
+	var buf *C.vkmm_buffer
+	var failure C.vkmm_error
+	if C.vkmm_alloc(a.device, C.size_t(elements)*4, (*C.float)(unsafe.Pointer(unsafe.SliceData(data))), &buf, &failure) != 0 {
+		return nil, vkError(&failure)
+	}
+	return buf, nil
+}
+
+func (a *matMulAccelerator) BindMatrix(name string, t *backend.Tensor) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
+		return fmt.Errorf("vulkan matmul accelerator is closed")
+	}
+	if name == "" || t == nil || len(t.Shape) != 2 {
+		return fmt.Errorf("vulkan: binding requires a name and a rank-2 tensor")
+	}
+	start := time.Now()
+	m, err := a.operand(t, true)
+	if err != nil {
+		return err
+	}
+	buf, err := a.alloc(len(m.data), m.data)
+	if err != nil {
+		return err
+	}
+	C.vkmm_free(a.device, a.bound[name].buffer)
+	a.bound[name] = matrix{shape: slices.Clone(m.shape), buffer: buf}
+	a.stats.BindCalls++
+	if t.DType == "q8" || t.DType == "q4" {
+		a.stats.QuantizePasses++
+		a.stats.QuantizedBytes += int64(len(m.data)) * 4
+	}
+	a.stats.UploadedBytes += int64(len(m.data)) * 4
+	a.stats.BindNanos += time.Since(start).Nanoseconds()
+	a.stats.BoundMatrices = int64(len(a.bound))
+	return nil
+}
+
+func (a *matMulAccelerator) UnbindMatrix(name string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
+		return fmt.Errorf("vulkan matmul accelerator is closed")
+	}
+	C.vkmm_free(a.device, a.bound[name].buffer)
+	delete(a.bound, name)
+	a.stats.BoundMatrices = int64(len(a.bound))
+	return nil
+}
+
+func (a *matMulAccelerator) RunMatMul(inputs []*backend.Tensor, out eosartifact.ValueType) (backend.StepDispatchResult, error) {
+	return a.RunMatMulWithTranspose(inputs, out, false, false)
+}
+
+func (a *matMulAccelerator) RunMatMulWithTranspose(inputs []*backend.Tensor, out eosartifact.ValueType, tl, tr bool) (backend.StepDispatchResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(inputs) != 2 {
+		return backend.StepDispatchResult{}, fmt.Errorf("vulkan matmul expects two inputs")
+	}
+	left, err := a.operand(inputs[0], false)
+	if err != nil {
+		return backend.StepDispatchResult{}, err
+	}
+	right, err := a.operand(inputs[1], false)
+	if err != nil {
+		return backend.StepDispatchResult{}, err
+	}
+	return a.run(left, right, out, tl, tr)
+}
+
+func (a *matMulAccelerator) RunMatMulWithBoundLeft(name string, rhs *backend.Tensor, out eosartifact.ValueType, tl, tr bool) (backend.StepDispatchResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	left, ok := a.bound[name]
+	if !ok {
+		return backend.StepDispatchResult{}, fmt.Errorf("vulkan: missing left binding %q", name)
+	}
+	right, err := a.operand(rhs, false)
+	if err != nil {
+		return backend.StepDispatchResult{}, err
+	}
+	result, err := a.run(left, right, out, tl, tr)
+	if err == nil {
+		result.Metadata["lhs_binding"] = name
+		result.Metadata["lhs_residency"] = "device_resident"
+	}
+	return result, err
+}
+
+func (a *matMulAccelerator) RunMatMulWithBoundRight(lhs *backend.Tensor, name string, out eosartifact.ValueType, tl, tr bool) (backend.StepDispatchResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	right, ok := a.bound[name]
+	if !ok {
+		return backend.StepDispatchResult{}, fmt.Errorf("vulkan: missing right binding %q", name)
+	}
+	left, err := a.operand(lhs, false)
+	if err != nil {
+		return backend.StepDispatchResult{}, err
+	}
+	result, err := a.run(left, right, out, tl, tr)
+	if err == nil {
+		result.Metadata["rhs_binding"] = name
+		result.Metadata["rhs_residency"] = "device_resident"
+	}
+	return result, err
+}
+
+func matrixDims(shape []int, transpose bool) (int, int) {
+	rows, cols := shape[len(shape)-2], shape[len(shape)-1]
+	if transpose {
+		return cols, rows
+	}
+	return rows, cols
+}
+
+// The caller holds mu for the entire submission and readback. Bindings,
+// descriptors and the command buffer can then be reused or freed immediately.
+func (a *matMulAccelerator) run(left, right matrix, out eosartifact.ValueType, tl, tr bool) (backend.StepDispatchResult, error) {
+	if a.device == nil {
+		return backend.StepDispatchResult{}, fmt.Errorf("vulkan matmul accelerator is closed")
+	}
+	start := time.Now()
+	rows, inner := matrixDims(left.shape, tl)
+	rightInner, cols := matrixDims(right.shape, tr)
+	batches := 1
+	shape := []int{rows, cols}
+	if len(left.shape) == 3 {
+		batches = left.shape[0]
+		shape = []int{batches, rows, cols}
+	}
+	batchedRight := len(right.shape) == 3
+	if inner != rightInner || (batchedRight && (len(left.shape) != 3 || right.shape[0] != batches)) ||
+		((tl || tr) && len(left.shape) != len(right.shape)) {
+		return backend.StepDispatchResult{}, fmt.Errorf("vulkan: incompatible matrix shapes %v x %v (transpose %t, %t)", left.shape, right.shape, tl, tr)
+	}
+	n, err := a.elements(shape)
+	if err != nil {
+		return backend.StepDispatchResult{}, err
+	}
+	if uint32((cols+7)/8) > uint32(a.limits.max_groups[0]) || uint32((rows+7)/8) > uint32(a.limits.max_groups[1]) || uint32(batches) > uint32(a.limits.max_groups[2]) {
+		return backend.StepDispatchResult{}, fmt.Errorf("vulkan: output %v exceeds compute dispatch limits", shape)
+	}
+	for _, m := range []*matrix{&left, &right} {
+		if m.buffer == nil {
+			m.buffer, err = a.alloc(len(m.data), m.data)
+			if err != nil {
+				return backend.StepDispatchResult{}, err
+			}
+			defer C.vkmm_free(a.device, m.buffer)
+		}
+	}
+	output, err := a.alloc(n, nil)
+	if err != nil {
+		return backend.StepDispatchResult{}, err
+	}
+	defer C.vkmm_free(a.device, output)
+	layout := C.vkmm_layout{rows: C.uint32_t(rows), inner: C.uint32_t(inner), cols: C.uint32_t(cols)}
+	if batchedRight {
+		layout.rhs_batch_stride = C.uint32_t(inner * cols)
+	}
+	if tl {
+		layout.transpose_left = 1
+	}
+	if tr {
+		layout.transpose_right = 1
+	}
+	data := make([]float32, n)
+	var failure C.vkmm_error
+	if C.vkmm_run(a.device, left.buffer, right.buffer, output, layout, C.uint32_t(batches), (*C.float)(unsafe.Pointer(&data[0])), &failure) != 0 {
+		return backend.StepDispatchResult{}, vkError(&failure)
+	}
+	a.stats.RunCalls++
+	if left.data == nil {
+		a.stats.BoundLeftCalls++
+	}
+	if right.data == nil {
+		a.stats.BoundRightCalls++
+	}
+	a.stats.RunUploadedBytes += (int64(len(left.data)) + int64(len(right.data))) * 4
+	a.stats.RunDownloadedBytes += int64(n) * 4
+	a.stats.RunNanos += time.Since(start).Nanoseconds()
+	dtype := "f16"
+	if out.Tensor != nil && out.Tensor.DType == "f32" {
+		dtype = "f32"
+	}
+	return backend.StepDispatchResult{
+		Outputs: []*backend.Tensor{{DType: dtype, Shape: shape, F32: data}}, VariantEntry: "main",
+		Metadata: map[string]any{"dispatch_mode": "backend_native", "execution_mode": "vulkan_device", "device_execution": true,
+			"device_name": a.DeviceName(), "launch_api": "vkCmdDispatch", "transpose_left": tl, "transpose_right": tr},
+	}, nil
+}

@@ -15,6 +15,10 @@ type cudaTurboQuantKVCache interface {
 	EnableTurboQuant(bits int, seed int64, layerWindows []int) error
 }
 
+type cudaDecoderHiddenForwarder interface {
+	ForwardLastHidden(tokens []int32, cache backend.FastDecoderKVCache) ([]float32, error)
+}
+
 type cudaQuantizedLoRABridge interface {
 	SetParentLoRAQuantized(
 		ids []string,
@@ -60,7 +64,7 @@ func toBackendLinearWeight(w *LinearWeight) (backend.FastDecoderLinearWeight, er
 }
 
 // EnableCUDA uploads the decoder weights to the GPU and enables CUDA execution
-// for Prefill, DecodeStep, and Generate.
+// for ForwardLastHidden, Prefill, DecodeStep, and Generate.
 func (m *DecoderModel) EnableCUDA() error {
 	if m == nil {
 		return fmt.Errorf("nil decoder model")
@@ -558,6 +562,30 @@ func (m *DecoderModel) prefillCUDA(tokens []int32, cache *DecoderKVCache) ([]flo
 
 func (m *DecoderModel) decodeStepCUDA(token int32, cache *DecoderKVCache) ([]float32, error) {
 	return m.prefillCUDA([]int32{token}, cache)
+}
+
+func (m *DecoderModel) tryForwardLastHiddenCUDA(tokenIDs []int) ([]float32, bool, error) {
+	m.cudaMu.RLock()
+	defer m.cudaMu.RUnlock()
+	if m.cuda == nil {
+		return nil, false, nil
+	}
+	forwarder, ok := m.cuda.engine.(cudaDecoderHiddenForwarder)
+	if !ok {
+		return nil, false, nil
+	}
+
+	cache, err := m.cuda.engine.NewKVCache(len(tokenIDs))
+	if err != nil {
+		return nil, true, err
+	}
+	defer cache.Close()
+	tokens := make([]int32, len(tokenIDs))
+	for i, id := range tokenIDs {
+		tokens[i] = int32(id)
+	}
+	hidden, err := forwarder.ForwardLastHidden(tokens, cache)
+	return hidden, true, err
 }
 
 func (c *DecoderKVCache) resetCUDA() {

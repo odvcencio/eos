@@ -54,6 +54,10 @@ func (m *DecoderModel) decodeStepCUDA(token int32, cache *DecoderKVCache) ([]flo
 	return m.forwardToken(token, cache, true)
 }
 
+func (m *DecoderModel) tryForwardLastHiddenCUDA(_ []int) ([]float32, bool, error) {
+	return nil, false, nil
+}
+
 func (c *DecoderKVCache) resetCUDA()            {}
 func (c *DecoderKVCache) closeCUDA()            {}
 func (c *DecoderKVCache) cudaStorageBytes() uint64 { return 0 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab A100/L4 distillation trainer for Eos Embed v2 (--mode static | --mode mini).
+"""Colab A100/L4 distillation trainer for Eos Embed v2 (--mode static | --mode mini | --mode qwen3).
 
 Modes:
   static:
@@ -9,16 +9,25 @@ Modes:
     JSON ready for Eos `StaticEmbedder`.
 
   mini:
-    Pretrained 3L-6L BERT/MiniLM/Arctic-XS student distilled with MarginMSE +
-    listwise KL teacher distillation + Matryoshka ([64, 128, 256, 384]) +
-    final-20% differentiable TurboQuant random-rotation + q4/q5 STE noise
-    injection on L2-normalized embeddings. Exports HF `safetensors` +
-    `config.json` + `vocab.txt` directly ingestible by `eos import-pretrained-bert`.
+    Pretrained BERT/MiniLM/Arctic/BGE/MXBAI encoder student distilled with
+    MarginMSE + listwise KL teacher distillation + Matryoshka + optional
+    pure-PyTorch LoRA + self-distillation anchor loss + final-20% differentiable
+    TurboQuant random-rotation + q4/q5 STE noise injection on L2-normalized
+    embeddings. Exports HF `safetensors` + `config.json` + `vocab.txt` directly
+    ingestible by `eos import-pretrained-bert`.
+
+  qwen3:
+    Pretrained decoder-style embedding model (e.g. Qwen3-Embedding-0.6B with
+    `last_token` pooling) fine-tuned with Matryoshka + TQ-QAT + pure-PyTorch
+    LoRA + self-distillation anchor loss + native prompt preservation. Exports
+    standard HF `model.safetensors` (without `lm_head`) + `config.json` +
+    tokenizer + `config_sentence_transformers.json` + `turboquant_rotation_meta.json`.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -35,6 +44,14 @@ import torch.nn.functional as F
 from safetensors.torch import save_file as save_safetensors
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoConfig, AutoModel, AutoTokenizer
+
+try:
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import EntryNotFoundError
+
+    HAS_HF_HUB = True
+except ImportError:
+    HAS_HF_HUB = False
 
 try:
     import pyarrow.parquet as pq
@@ -310,6 +327,27 @@ def turboquant_ste_noise(
     return F.normalize(reconstructed, p=2, dim=-1)
 
 
+def build_warmup_cosine_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_steps: int,
+    warmup_ratio: float,
+    min_lr_ratio: float = 0.1,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Linear warmup followed by cosine decay down to min_lr_ratio."""
+    total_steps = max(1, int(total_steps))
+    warmup_steps = max(0, int(round(total_steps * max(0.0, float(warmup_ratio)))))
+
+    def lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        decay_steps = max(1, total_steps - warmup_steps)
+        progress = min(1.0, float(max(0, step - warmup_steps)) / float(decay_steps))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
 def compute_distill_losses(
     q_emb: torch.Tensor,
     p_emb: torch.Tensor,
@@ -320,6 +358,7 @@ def compute_distill_losses(
     temperature: float,
     margin_weight: float,
     kl_weight: float,
+    isotropy_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     bsz, k_negs, dim = n_emb.shape
     total_loss = q_emb.new_zeros(())
@@ -331,11 +370,11 @@ def compute_distill_losses(
 
     t_scores = torch.cat([teacher_pos.unsqueeze(1), teacher_negs], dim=1)  # [B, 1+K]
     # Reranker logits span roughly [-10, +10]; map to [0, 1] probability margins to match cosine similarity scale
-    # and compute teacher listwise probabilities at unit logit temperature instead of dividing logits by 0.05.
+    # and soften teacher listwise distribution at temperature=2.0 without vanishing T^2 scaling.
     t_pos_prob = torch.sigmoid(teacher_pos)
     t_neg_prob = torch.sigmoid(teacher_negs)
     t_margins = t_pos_prob.unsqueeze(1) - t_neg_prob  # [B, K]
-    t_probs = F.softmax(t_scores, dim=-1)
+    t_probs = F.softmax(t_scores / 2.0, dim=-1)
 
     for d in valid_dims:
         qd = F.normalize(q_emb[:, :d], p=2, dim=-1)
@@ -356,12 +395,15 @@ def compute_distill_losses(
 
         s_scores = torch.cat([pos_sim.unsqueeze(1), neg_sim], dim=1)
         s_log_probs = F.log_softmax(s_scores / max(temperature, 1e-4), dim=-1)
-        loss_kl = F.kl_div(s_log_probs, t_probs, reduction="batchmean") * (temperature**2)
+        loss_kl = F.kl_div(s_log_probs, t_probs, reduction="batchmean")
+
+        dim_loss = loss_nce + margin_weight * loss_margin + kl_weight * loss_kl
+        if isotropy_weight > 0.0:
+            all_d = torch.cat([qd, pd], dim=0)
+            dim_loss = dim_loss + isotropy_weight * all_d.mean(dim=0).pow(2).sum()
 
         weight = 1.0 / len(valid_dims)
-        total_loss = total_loss + weight * (
-            loss_nce + margin_weight * loss_margin + kl_weight * loss_kl
-        )
+        total_loss = total_loss + weight * dim_loss
         stats["infonce"] += weight * float(loss_nce.detach())
         stats["margin_mse"] += weight * float(loss_margin.detach())
         stats["kl_listwise"] += weight * float(loss_kl.detach())
@@ -386,14 +428,52 @@ class StaticEmbedderStudent(nn.Module):
 
 
 def build_model2vec_svd_init(
-    teacher_model_id: str, output_dim: int, sif_a: float = 1e-3
+    teacher_model_id: str,
+    output_dim: int,
+    sif_a: float = 1e-3,
+    device: torch.device | str = "cpu",
+    batch_size: int = 512,
 ) -> tuple[Any, torch.Tensor, torch.Tensor]:
-    print(f"[static] loading teacher token matrix from {teacher_model_id}...", file=sys.stderr)
+    print(f"[static] loading teacher model from {teacher_model_id} for Model2Vec SVD init...", file=sys.stderr)
     tok = AutoTokenizer.from_pretrained(teacher_model_id)
-    teacher = AutoModel.from_pretrained(teacher_model_id, torch_dtype=torch.float32)
-    with torch.no_grad():
-        emb_weight = teacher.get_input_embeddings().weight.detach().float().clone()
-    del teacher
+    teacher = AutoModel.from_pretrained(teacher_model_id, torch_dtype=torch.float32).to(device).eval()
+
+    vocab_size = int(len(tok))
+    teacher_dim = int(getattr(teacher.config, "hidden_size", 0) or teacher.get_input_embeddings().weight.shape[1])
+    cls_id = getattr(tok, "cls_token_id", None)
+    sep_id = getattr(tok, "sep_token_id", None)
+    use_wrap = cls_id is not None and sep_id is not None
+    dev = torch.device(device)
+    amp_ok = dev.type == "cuda"
+    amp_dtype = torch.bfloat16 if (amp_ok and torch.cuda.get_device_capability(dev)[0] >= 8) else (torch.float16 if amp_ok else torch.float32)
+
+    try:
+        rows_out: list[torch.Tensor] = []
+        with torch.no_grad():
+            for start in range(0, vocab_size, batch_size):
+                end = min(vocab_size, start + batch_size)
+                ids = torch.arange(start, end, dtype=torch.long, device=dev)
+                if use_wrap:
+                    cls_col = torch.full((end - start, 1), int(cls_id), dtype=torch.long, device=dev)
+                    sep_col = torch.full((end - start, 1), int(sep_id), dtype=torch.long, device=dev)
+                    input_ids = torch.cat([cls_col, ids.unsqueeze(1), sep_col], dim=1)
+                else:
+                    input_ids = ids.unsqueeze(1)
+                attn_mask = torch.ones_like(input_ids)
+                with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=amp_ok):
+                    out = teacher(input_ids=input_ids, attention_mask=attn_mask)
+                pooled = out.last_hidden_state.float().mean(dim=1).cpu()
+                rows_out.append(pooled)
+        emb_weight = torch.cat(rows_out, dim=0)
+        print(f"[static] encoded {vocab_size} tokens through {teacher_model_id} (shape={tuple(emb_weight.shape)})", file=sys.stderr)
+    except Exception as exc:
+        print(f"[static warn] full teacher Model2Vec pass failed ({exc}); falling back to input embeddings", file=sys.stderr)
+        with torch.no_grad():
+            emb_weight = teacher.get_input_embeddings().weight.detach().float().cpu().clone()
+    finally:
+        del teacher
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
     vocab_size, teacher_dim = emb_weight.shape
     emb_centered = emb_weight - emb_weight.mean(dim=0, keepdim=True)
@@ -422,7 +502,7 @@ def run_static_mode(args: argparse.Namespace) -> None:
     dataset = TeacherDistillDataset(rows)
 
     tokenizer, init_emb, init_w = build_model2vec_svd_init(
-        args.teacher_model, output_dim=args.static_dim
+        args.teacher_model, output_dim=args.static_dim, device=device
     )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token or "[PAD]"
@@ -476,7 +556,7 @@ def run_static_mode(args: argparse.Namespace) -> None:
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
     total_steps = max(1, len(loader) * args.epochs)
     qat_start_step = int(0.80 * total_steps)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=args.lr * 0.1)
+    scheduler = build_warmup_cosine_scheduler(optimizer, total_steps=total_steps, warmup_ratio=args.warmup_ratio)
 
     ckpt_path = args.output_dir / "checkpoint_static.pt"
     start_epoch = 0
@@ -527,6 +607,7 @@ def run_static_mode(args: argparse.Namespace) -> None:
                 temperature=args.temperature,
                 margin_weight=args.margin_weight,
                 kl_weight=args.kl_weight,
+                isotropy_weight=args.isotropy_weight,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
@@ -611,21 +692,137 @@ def mean_pool(last_hidden: torch.Tensor, attention_mask: torch.Tensor) -> torch.
     return F.normalize(summed / counts, p=2, dim=-1)
 
 
-def export_eos_bert_snapshot(
+def last_token_pool(last_hidden: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+    """Gather the last unmasked token for either left or right padding."""
+    positions = torch.arange(attention_mask.size(1), device=attention_mask.device)
+    last_index = positions.masked_fill(attention_mask == 0, -1).amax(dim=1)
+    rows = torch.arange(last_hidden.size(0), device=last_hidden.device)
+    pooled = last_hidden[rows, last_index.clamp_min(0)]
+    return pooled.masked_fill(last_index.unsqueeze(1) < 0, 0)
+
+
+def resolve_prompts(
+    model_id: str,
+    auto_prompts: bool,
+    query_prefix: str | None,
+    document_prefix: str | None,
+) -> dict[str, str]:
+    native = {}
+    if auto_prompts or query_prefix is not None or document_prefix is not None:
+        filename = "config_sentence_transformers.json"
+        model_dir = Path(model_id)
+        path = None
+        if model_dir.is_dir():
+            candidate = model_dir / filename
+            if candidate.is_file():
+                path = candidate
+        elif HAS_HF_HUB:
+            try:
+                path = Path(hf_hub_download(repo_id=model_id, filename=filename))
+            except EntryNotFoundError:
+                pass
+        if path is not None:
+            native = json.loads(path.read_text(encoding="utf-8")).get("prompts") or {}
+
+    prompts = {}
+    for role, override, aliases in (
+        ("query", query_prefix, ("query", "retrieval.query")),
+        ("document", document_prefix, ("document", "passage", "corpus", "retrieval.passage")),
+    ):
+        if override is None:
+            override = next(
+                (native[key] for key in aliases if isinstance(native.get(key), str)), ""
+            )
+        prompts[role] = override
+    return prompts
+
+
+class LoRALinear(nn.Module):
+    """A frozen linear layer plus a trainable low-rank update."""
+
+    def __init__(self, base: nn.Linear, rank: int, alpha: float) -> None:
+        super().__init__()
+        self.base = base.requires_grad_(False)
+        self.scale = alpha / rank
+        self.lora_a = nn.Parameter(base.weight.new_empty((rank, base.in_features)))
+        self.lora_b = nn.Parameter(base.weight.new_zeros((base.out_features, rank)))
+        nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5))
+        self.enabled = True
+        self.merged = False
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        output = self.base(inputs)
+        if self.enabled and not self.merged:
+            output = output + self.scale * F.linear(F.linear(inputs, self.lora_a), self.lora_b)
+        return output
+
+    @torch.no_grad()
+    def merge(self) -> nn.Linear:
+        if not self.merged:
+            dtype = torch.promote_types(self.base.weight.dtype, torch.float32)
+            delta = self.lora_b.to(dtype) @ self.lora_a.to(dtype)
+            self.base.weight.add_(delta.mul_(self.scale))
+            self.merged = True
+        return self.base
+
+
+def inject_lora(
+    model: nn.Module, rank: int, alpha: float, targets: list[str]
+) -> dict[str, LoRALinear]:
+    matches = [
+        (name, module)
+        for name, module in model.named_modules()
+        if isinstance(module, nn.Linear)
+        and any(name == target or name.endswith("." + target) for target in targets)
+    ]
+    if not matches:
+        raise ValueError(f"--lora-targets matched no linear layers: {targets}")
+
+    model.requires_grad_(False)
+    adapters = {}
+    for name, base in matches:
+        parent, _, child = name.rpartition(".")
+        adapter = LoRALinear(base, rank, alpha)
+        setattr(model.get_submodule(parent), child, adapter)
+        adapters[name] = adapter
+    return adapters
+
+
+def encode_embeddings(
+    model: nn.Module, inputs: dict[str, torch.Tensor], pooling: str
+) -> torch.Tensor:
+    hidden = model(**inputs).last_hidden_state
+    if pooling == "masked_mean":
+        return mean_pool(hidden.float(), inputs["attention_mask"])
+    if pooling == "last_token":
+        pooled = last_token_pool(hidden, inputs["attention_mask"])
+    else:
+        pooled = hidden[:, 0]
+    return F.normalize(pooled.float(), p=2, dim=-1)
+
+
+@torch.no_grad()
+def encode_anchor(
     model: nn.Module,
-    tokenizer: Any,
-    export_dir: Path,
+    token_batches: list[dict[str, torch.Tensor]],
     pooling: str,
-    max_length: int,
-    tq_bits: int,
-    tq_seed: int,
-    tq_block_dims: list[int] | None = None,
-    tq_band_bits: list[int] | None = None,
-    tq_fwht_rounds: int = 3,
-    mrl_dims: list[int] | None = None,
-) -> None:
-    """Export HF BERT snapshot directly ingestible by `eos import-pretrained-bert`."""
-    export_dir.mkdir(parents=True, exist_ok=True)
+    adapters: dict[str, LoRALinear],
+) -> torch.Tensor:
+    was_training = model.training
+    enabled = [adapter.enabled for adapter in adapters.values()]
+    try:
+        model.eval()
+        for adapter in adapters.values():
+            adapter.enabled = False
+        return torch.cat([encode_embeddings(model, batch, pooling) for batch in token_batches])
+    finally:
+        for adapter, was_enabled in zip(adapters.values(), enabled):
+            adapter.enabled = was_enabled
+        model.train(was_training)
+
+
+def save_eos_bert_model(model: nn.Module, export_dir: Path) -> None:
+    """Write weights and config for the Eos BERT importer."""
     cfg = model.config
     cfg_dict = {
         "architectures": ["BertModel"],
@@ -656,39 +853,68 @@ def export_eos_bert_snapshot(
             continue
         state[clean_name] = tensor.detach().cpu().float().contiguous()
 
-    st_path = export_dir / "model.safetensors"
-    save_safetensors(state, str(st_path))
+    save_safetensors(state, str(export_dir / "model.safetensors"))
 
-    # Write WordPiece vocab.txt + tokenizer_config.json for LoadHFWordPieceTokenizerFromDir.
+
+def export_transformer_snapshot(
+    model: nn.Module,
+    tokenizer: Any,
+    export_dir: Path,
+    pooling: str,
+    max_length: int,
+    tq_bits: int,
+    tq_seed: int,
+    tq_block_dims: list[int] | None = None,
+    tq_band_bits: list[int] | None = None,
+    tq_fwht_rounds: int = 3,
+    mrl_dims: list[int] | None = None,
+    *,
+    export_format: str,
+    prompts: dict[str, str],
+) -> None:
+    export_dir.mkdir(parents=True, exist_ok=True)
+    if export_format == "hf_decoder":
+        model.base_model.save_pretrained(export_dir, safe_serialization=True)
+        modules = [
+            {"idx": ix, "name": str(ix), "path": path, "type": f"sentence_transformers.models.{kind}"}
+            for ix, (path, kind) in enumerate(
+                (("", "Transformer"), ("1_Pooling", "Pooling"), ("2_Normalize", "Normalize"))
+            )
+        ]
+        (export_dir / "modules.json").write_text(
+            json.dumps(modules, indent=2) + "\n", encoding="utf-8"
+        )
+    else:
+        save_eos_bert_model(model, export_dir)
+
+    st_path = export_dir / "model.safetensors"
     tokenizer.save_pretrained(str(export_dir))
-    if not (export_dir / "vocab.txt").exists():
+    if export_format == "hf_bert" and not (export_dir / "vocab.txt").exists():
         vocab = tokenizer.get_vocab()
         ordered = [tok for tok, _ in sorted(vocab.items(), key=lambda kv: kv[1])]
         (export_dir / "vocab.txt").write_text("\n".join(ordered) + "\n", encoding="utf-8")
 
-    # SentenceTransformers pooling & sequence length metadata read by Eos BERT importer.
+    # SentenceTransformers pooling and sequence length metadata.
     pool_dir = export_dir / "1_Pooling"
     pool_dir.mkdir(parents=True, exist_ok=True)
+    pool_config = {
+        "word_embedding_dimension": int(model.config.hidden_size),
+        "pooling_mode_cls_token": pooling == "cls",
+        "pooling_mode_mean_tokens": pooling == "masked_mean",
+        "pooling_mode_max_tokens": False,
+        "pooling_mode_mean_sqrt_len_tokens": False,
+    }
+    if pooling == "last_token":
+        pool_config["pooling_mode_lasttoken"] = True
     (pool_dir / "config.json").write_text(
-        json.dumps(
-            {
-                "word_embedding_dimension": int(cfg.hidden_size),
-                "pooling_mode_cls_token": pooling == "cls",
-                "pooling_mode_mean_tokens": pooling == "masked_mean",
-                "pooling_mode_max_tokens": False,
-                "pooling_mode_mean_sqrt_len_tokens": False,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+        json.dumps(pool_config, indent=2) + "\n", encoding="utf-8"
     )
     (export_dir / "sentence_bert_config.json").write_text(
         json.dumps({"max_seq_length": int(max_length)}, indent=2) + "\n",
         encoding="utf-8",
     )
     (export_dir / "config_sentence_transformers.json").write_text(
-        json.dumps({"prompts": {"query": "", "document": ""}}, indent=2) + "\n",
+        json.dumps({"prompts": prompts}, indent=2) + "\n",
         encoding="utf-8",
     )
     (export_dir / "turboquant_rotation_meta.json").write_text(
@@ -718,12 +944,39 @@ def run_mini_mode(args: argparse.Namespace) -> None:
 
     tokenizer = AutoTokenizer.from_pretrained(args.student_model)
     config = AutoConfig.from_pretrained(args.student_model)
+    is_qwen3 = config.model_type == "qwen3"
+    if is_qwen3 or args.export_format == "hf_decoder":
+        config.use_cache = False
     if args.num_layers > 0 and args.num_layers < config.num_hidden_layers:
         config.num_hidden_layers = args.num_layers
     model = AutoModel.from_pretrained(args.student_model, config=config)
-    if args.gradient_checkpointing:
-        model.gradient_checkpointing_enable()
+    prompts = resolve_prompts(
+        args.student_model, args.auto_prompts, args.query_prefix, args.document_prefix
+    )
+    if args.lora_r > 0:
+        model.float()
     model.to(device)
+
+    adapters: dict[str, LoRALinear] = {}
+    if args.lora_r > 0:
+        target_spec = args.lora_targets
+        if target_spec is None:
+            target_spec = (
+                "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj"
+                if is_qwen3
+                else "query,key,value,dense"
+            )
+        targets = [name.strip() for name in target_spec.split(",") if name.strip()]
+        adapters = inject_lora(model, args.lora_r, args.lora_alpha, targets)
+
+    anchor_model = None
+    if args.anchor_weight > 0:
+        anchor_model = model if adapters else copy.deepcopy(model).requires_grad_(False).eval()
+
+    if is_qwen3 or (args.gradient_checkpointing and adapters):
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    elif args.gradient_checkpointing:
+        model.gradient_checkpointing_enable()
 
     hidden_dim = int(model.config.hidden_size)
     block_dims = resolve_tq_block_dims(args.tq_block_dims, hidden_dim)
@@ -747,13 +1000,14 @@ def run_mini_mode(args: argparse.Namespace) -> None:
             mrl_dims.append(hidden_dim)
         tq_rot = make_ortho_rotation(hidden_dim, seed=args.tq_seed, device=device)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    trainable_params = [param for param in model.parameters() if param.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
 
     def collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
-        queries = [b["query"] for b in batch]
-        positives = [b["positive"] for b in batch]
+        queries = [prompts["query"] + b["query"] for b in batch]
+        positives = [prompts["document"] + b["positive"] for b in batch]
         k = min(len(b["negatives"]) for b in batch)
-        negs = [n for b in batch for n in b["negatives"][:k]]
+        negs = [prompts["document"] + n for b in batch for n in b["negatives"][:k]]
         q_tok = tokenizer(queries, padding=True, truncation=True, max_length=args.max_length, return_tensors="pt")
         p_tok = tokenizer(positives, padding=True, truncation=True, max_length=args.max_length, return_tensors="pt")
         n_tok = tokenizer(negs, padding=True, truncation=True, max_length=args.max_length, return_tensors="pt")
@@ -771,20 +1025,21 @@ def run_mini_mode(args: argparse.Namespace) -> None:
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
     total_steps = max(1, len(loader) * args.epochs)
     qat_start_step = int(0.80 * total_steps)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=args.lr * 0.1)
+    scheduler = build_warmup_cosine_scheduler(optimizer, total_steps=total_steps, warmup_ratio=args.warmup_ratio)
 
-    ckpt_path = args.output_dir / "checkpoint_mini.pt"
+    ckpt_path = args.output_dir / f"checkpoint_{args.mode}.pt"
     start_epoch = 0
     global_step = 0
     if args.resume and ckpt_path.exists():
-        ckpt = torch.load(ckpt_path, map_location=device)
+        ckpt = torch.load(ckpt_path, map_location="cpu")
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         if "scheduler" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler"])
         start_epoch = int(ckpt["epoch"]) + 1
         global_step = int(ckpt.get("global_step", start_epoch * len(loader)))
-        print(f"[mini resume] epoch={start_epoch} global_step={global_step}", file=sys.stderr)
+        del ckpt
+        print(f"[{args.mode} resume] epoch={start_epoch} global_step={global_step}", file=sys.stderr)
 
     use_amp = device.type == "cuda"
     amp_dtype = (
@@ -800,33 +1055,22 @@ def run_mini_mode(args: argparse.Namespace) -> None:
         total_loss = 0.0
         for step, batch in enumerate(loader):
             optimizer.zero_grad(set_to_none=True)
+            token_batches = [
+                {key: batch[group][key].to(device) for key in ("input_ids", "attention_mask")}
+                for group in ("q_tok", "p_tok", "n_tok")
+            ]
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                q_out = model(
-                    input_ids=batch["q_tok"]["input_ids"].to(device),
-                    attention_mask=batch["q_tok"]["attention_mask"].to(device),
-                )
-                p_out = model(
-                    input_ids=batch["p_tok"]["input_ids"].to(device),
-                    attention_mask=batch["p_tok"]["attention_mask"].to(device),
-                )
-                n_out = model(
-                    input_ids=batch["n_tok"]["input_ids"].to(device),
-                    attention_mask=batch["n_tok"]["attention_mask"].to(device),
-                )
-            if args.pooling == "cls":
-                q_emb = F.normalize(q_out.last_hidden_state[:, 0].float(), p=2, dim=-1)
-                p_emb = F.normalize(p_out.last_hidden_state[:, 0].float(), p=2, dim=-1)
-                n_flat = F.normalize(n_out.last_hidden_state[:, 0].float(), p=2, dim=-1)
-            else:
-                q_emb = mean_pool(
-                    q_out.last_hidden_state.float(), batch["q_tok"]["attention_mask"].to(device)
-                )
-                p_emb = mean_pool(
-                    p_out.last_hidden_state.float(), batch["p_tok"]["attention_mask"].to(device)
-                )
-                n_flat = mean_pool(
-                    n_out.last_hidden_state.float(), batch["n_tok"]["attention_mask"].to(device)
-                )
+                base_full = None
+                if anchor_model is not None:
+                    base_full = encode_anchor(anchor_model, token_batches, args.pooling, adapters)
+                q_emb, p_emb, n_flat = [
+                    encode_embeddings(model, inputs, args.pooling) for inputs in token_batches
+                ]
+
+            anchor_loss = None
+            if base_full is not None:
+                student_full = torch.cat((q_emb, p_emb, n_flat))
+                anchor_loss = (1 - F.cosine_similarity(student_full, base_full)).mean()
 
             # Final 20%: differentiable TurboQuant block-FWHT (or dense) rotation + STE noise injection.
             in_tq_qat = global_step >= qat_start_step
@@ -846,25 +1090,30 @@ def run_mini_mode(args: argparse.Namespace) -> None:
                 temperature=args.temperature,
                 margin_weight=args.margin_weight,
                 kl_weight=args.kl_weight,
+                isotropy_weight=args.isotropy_weight,
             )
+            if anchor_loss is not None:
+                loss = loss + args.anchor_weight * anchor_loss
             if use_scaler:
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 optimizer.step()
             scheduler.step()
 
             global_step += 1
             total_loss += float(loss.detach())
             if (step + 1) % 25 == 0:
+                anchor_log = f" anchor={anchor_loss.item():.4f}" if anchor_loss is not None else ""
                 print(
-                    f"[mini epoch {epoch+1}/{args.epochs} step {step+1} tq_qat={in_tq_qat}] "
-                    f"loss={loss.item():.4f} nce={stats['infonce']:.4f} kl={stats['kl_listwise']:.4f}",
+                    f"[{args.mode} epoch {epoch+1}/{args.epochs} step {step+1} tq_qat={in_tq_qat}] "
+                    f"loss={loss.item():.4f} nce={stats['infonce']:.4f} kl={stats['kl_listwise']:.4f}"
+                    f"{anchor_log}",
                     file=sys.stderr,
                 )
 
@@ -878,10 +1127,14 @@ def run_mini_mode(args: argparse.Namespace) -> None:
             },
             ckpt_path,
         )
-        print(f"[mini] epoch {epoch+1} avg_loss={total_loss/max(1, len(loader)):.4f}", file=sys.stderr)
+        print(f"[{args.mode}] epoch {epoch+1} avg_loss={total_loss/max(1, len(loader)):.4f}", file=sys.stderr)
 
-    export_dir = args.output_dir / "hf_bert_export"
-    export_eos_bert_snapshot(
+    for name, adapter in adapters.items():
+        parent, _, child = name.rpartition(".")
+        setattr(model.get_submodule(parent), child, adapter.merge())
+
+    export_dir = args.output_dir / f"{args.export_format}_export"
+    export_transformer_snapshot(
         model,
         tokenizer,
         export_dir,
@@ -893,24 +1146,43 @@ def run_mini_mode(args: argparse.Namespace) -> None:
         tq_band_bits=band_bits,
         tq_fwht_rounds=args.tq_fwht_rounds,
         mrl_dims=mrl_dims,
+        export_format=args.export_format,
+        prompts=prompts,
     )
-    print(f"[mini] exported Eos-ready HF BERT snapshot -> {export_dir}", file=sys.stderr)
+    export_label = "Eos-ready HF BERT" if args.export_format == "hf_bert" else "HF decoder"
+    print(f"[{args.mode}] exported {export_label} snapshot -> {export_dir}", file=sys.stderr)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("static", "mini"), required=True)
+    parser.add_argument("--mode", choices=("static", "mini", "qwen3"), required=True)
     parser.add_argument("--teacher-cache", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--teacher-model", default="Qwen/Qwen3-Embedding-0.6B")
     parser.add_argument(
         "--student-model",
-        default="Snowflake/snowflake-arctic-embed-xs",
-        help="3L-6L BERT/MiniLM/Arctic-XS checkpoint for --mode mini.",
+        help="Warm-start HF model ID or directory. Defaults to Arctic-XS for mini and Qwen3-Embedding-0.6B for qwen3.",
     )
-    parser.add_argument("--num-layers", type=int, default=6, help="Optional layer cap (3-6) for mini BERT.")
+    parser.add_argument(
+        "--num-layers", type=int,
+        help="Layer cap. Defaults to 6 in legacy mini mode and full depth for LoRA or decoder export. Use 0 for full depth.",
+    )
     parser.add_argument("--static-dim", type=int, default=256)
-    parser.add_argument("--pooling", choices=("masked_mean", "cls"), default="masked_mean")
+    parser.add_argument(
+        "--pooling", choices=("masked_mean", "cls", "last_token"),
+        help="Defaults to masked_mean for mini and last_token for qwen3.",
+    )
+    parser.add_argument(
+        "--export-format", choices=("hf_bert", "hf_decoder"),
+        help="Defaults to hf_bert for mini and hf_decoder for qwen3.",
+    )
+    parser.add_argument("--query-prefix", help="Override the warm-start query prefix.")
+    parser.add_argument("--document-prefix", help="Override the warm-start document prefix.")
+    parser.add_argument("--auto-prompts", action="store_true", help="Use prompts from the warm-start HF model.")
+    parser.add_argument("--lora-r", type=int, default=0, help="Train only LoRA adapters at this rank. Zero disables LoRA.")
+    parser.add_argument("--lora-alpha", type=float, default=16.0, help="Scale the LoRA update by alpha divided by rank.")
+    parser.add_argument("--lora-targets", help="Comma-separated linear layer names or suffixes. Defaults depend on the model.")
+    parser.add_argument("--anchor-weight", type=float, default=0.0, help="Weight of the frozen warm-start embedding loss.")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--max-length", type=int, default=256)
@@ -919,6 +1191,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--temperature", type=float, default=0.05)
     parser.add_argument("--margin-weight", type=float, default=0.5)
     parser.add_argument("--kl-weight", type=float, default=0.5)
+    parser.add_argument("--warmup-ratio", type=float, default=0.08)
+    parser.add_argument("--isotropy-weight", type=float, default=0.0)
     parser.add_argument("--tq-bits", type=int, choices=(2, 3, 4, 5), default=4)
     parser.add_argument(
         "--tq-block-dims",
@@ -936,7 +1210,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gradient-checkpointing", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.lora_r < 0:
+        parser.error("--lora-r must be non-negative")
+    qwen3 = args.mode == "qwen3"
+    if args.student_model is None:
+        args.student_model = "Qwen/Qwen3-Embedding-0.6B" if qwen3 else "Snowflake/snowflake-arctic-embed-xs"
+    if args.pooling is None:
+        args.pooling = "last_token" if qwen3 else "masked_mean"
+    if args.export_format is None:
+        args.export_format = "hf_decoder" if qwen3 else "hf_bert"
+    if args.num_layers is None:
+        full_depth = qwen3 or args.lora_r > 0 or args.export_format == "hf_decoder"
+        args.num_layers = 0 if full_depth else 6
+    return args
 
 
 def main() -> int:

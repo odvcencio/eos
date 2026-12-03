@@ -1,0 +1,35 @@
+#version 450
+
+// Eight by eight fits Vulkan 1.1's minimum compute workgroup limits.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer Left { float lhs[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Right { float rhs[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float result[]; };
+layout(push_constant) uniform Layout {
+    uint rows, inner, cols, rhsBatchStride, transposeLeft, transposeRight;
+} p;
+
+shared float leftTile[8][8];
+shared float rightTile[8][8];
+
+void main() {
+    uint x = gl_LocalInvocationID.x, y = gl_LocalInvocationID.y;
+    uint row = gl_GlobalInvocationID.y, col = gl_GlobalInvocationID.x;
+    uint batch = gl_WorkGroupID.z;
+    uint leftBase = batch * p.rows * p.inner;
+    uint rightBase = batch * p.rhsBatchStride;
+    precise float sum = 0.0;
+    for (uint k = 0; k < p.inner; k += 8) {
+        uint a = k + x, b = k + y;
+        leftTile[y][x] = (row < p.rows && a < p.inner)
+            ? lhs[leftBase + (p.transposeLeft != 0 ? a * p.rows + row : row * p.inner + a)] : 0.0;
+        rightTile[y][x] = (col < p.cols && b < p.inner)
+            ? rhs[rightBase + (p.transposeRight != 0 ? col * p.inner + b : b * p.cols + col)] : 0.0;
+        barrier();
+        for (uint i = 0; i < 8; ++i)
+            sum += leftTile[y][i] * rightTile[i][x];
+        barrier();
+    }
+    if (row < p.rows && col < p.cols)
+        result[(batch * p.rows + row) * p.cols + col] = sum;
+}
