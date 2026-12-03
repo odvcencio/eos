@@ -1029,17 +1029,43 @@ def run_mini_mode(args: argparse.Namespace) -> None:
 
     ckpt_path = args.output_dir / f"checkpoint_{args.mode}.pt"
     start_epoch = 0
+    start_step = 0
     global_step = 0
+
+    def save_checkpoint(ep: int, step_in_ep: int, done_ep: bool) -> None:
+        tmp_path = ckpt_path.with_suffix(".pt.tmp")
+        torch.save(
+            {
+                "epoch": ep,
+                "step_in_epoch": step_in_ep,
+                "done_epoch": done_ep,
+                "global_step": global_step,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+            },
+            tmp_path,
+        )
+        tmp_path.replace(ckpt_path)
+
     if args.resume and ckpt_path.exists():
         ckpt = torch.load(ckpt_path, map_location="cpu")
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         if "scheduler" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler"])
-        start_epoch = int(ckpt["epoch"]) + 1
-        global_step = int(ckpt.get("global_step", start_epoch * len(loader)))
+        if ckpt.get("done_epoch", True):
+            start_epoch = int(ckpt["epoch"]) + 1
+            start_step = 0
+        else:
+            start_epoch = int(ckpt["epoch"])
+            start_step = int(ckpt.get("step_in_epoch", 0))
+        global_step = int(ckpt.get("global_step", start_epoch * len(loader) + start_step))
         del ckpt
-        print(f"[{args.mode} resume] epoch={start_epoch} global_step={global_step}", file=sys.stderr)
+        print(
+            f"[{args.mode} resume] epoch={start_epoch} step_in_epoch={start_step} global_step={global_step}",
+            file=sys.stderr,
+        )
 
     use_amp = device.type == "cuda"
     amp_dtype = (
@@ -1054,6 +1080,8 @@ def run_mini_mode(args: argparse.Namespace) -> None:
     for epoch in range(start_epoch, args.epochs):
         total_loss = 0.0
         for step, batch in enumerate(loader):
+            if epoch == start_epoch and step < start_step:
+                continue
             optimizer.zero_grad(set_to_none=True)
             token_batches = [
                 {key: batch[group][key].to(device) for key in ("input_ids", "attention_mask")}
@@ -1116,17 +1144,14 @@ def run_mini_mode(args: argparse.Namespace) -> None:
                     f"{anchor_log}",
                     file=sys.stderr,
                 )
+            if args.save_every_steps > 0 and (step + 1) % args.save_every_steps == 0:
+                save_checkpoint(epoch, step + 1, done_ep=False)
+                print(
+                    f"[{args.mode} checkpoint] saved epoch={epoch+1} step={step+1} global_step={global_step}",
+                    file=sys.stderr,
+                )
 
-        torch.save(
-            {
-                "epoch": epoch,
-                "global_step": global_step,
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-            },
-            ckpt_path,
-        )
+        save_checkpoint(epoch, len(loader), done_ep=True)
         print(f"[{args.mode}] epoch {epoch+1} avg_loss={total_loss/max(1, len(loader)):.4f}", file=sys.stderr)
 
     for name, adapter in adapters.items():
@@ -1209,6 +1234,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-static-qat", action="store_true", help="Disable final-20%% Block-FWHT STE noise injection in --mode static.")
     parser.add_argument("--gradient-checkpointing", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--save-every-steps", type=int, default=500, help="Atomic mid-epoch checkpoint interval in steps (0 disables).")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     if args.lora_r < 0:
