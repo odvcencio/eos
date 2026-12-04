@@ -16,6 +16,7 @@ type cstLowerer struct {
 
 func parseWithTreeSitter(moduleName string, src []byte) (*File, []Diagnostic) {
 	tree, lang, err := ParseTree(src)
+	defer tree.Release()
 	file := &File{
 		ModuleName: moduleName,
 		Source:     append([]byte(nil), src...),
@@ -30,8 +31,16 @@ func parseWithTreeSitter(moduleName string, src []byte) (*File, []Diagnostic) {
 	}
 
 	root := tree.RootNode()
-	l := &cstLowerer{Walker: walk.NewWalker(lang, append([]byte(nil), src...))}
-	if root.HasError() {
+	if root == nil || tree.ParseStoppedEarly() {
+		file.Diagnostics = []Diagnostic{{
+			Severity: SeverityError,
+			Message:  "parser stopped before reading the complete Eos source",
+			Span:     spanOf(root),
+		}}
+		return file, file.Diagnostics
+	}
+	l := &cstLowerer{Walker: walk.NewWalker(lang, file.Source)}
+	if root.HasErrorOrMissing() {
 		if !l.collectParseErrors(root) {
 			l.diags = append(l.diags, Diagnostic{
 				Severity: SeverityError,
