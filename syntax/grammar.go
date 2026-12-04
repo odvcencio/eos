@@ -15,7 +15,7 @@ func Language() (*gotreesitter.Language, error) {
 	return walk.LanguageFromBlob("eos", grammarBlob)
 }
 
-// ParseTree parses Eos source and returns the tree-sitter tree and language.
+// ParseTree parses Eos source and returns a tree the caller must release.
 func ParseTree(src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
 	lang, err := Language()
 	if err != nil {
@@ -24,6 +24,7 @@ func ParseTree(src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
 	parser := gotreesitter.NewParser(lang)
 	tree, err := parser.Parse(src)
 	if err != nil {
+		tree.Release()
 		return nil, nil, fmt.Errorf("parse Eos source: %w", err)
 	}
 	return tree, lang, nil
