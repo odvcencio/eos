@@ -1,0 +1,425 @@
+//go:build linux && (amd64 || arm64)
+
+package cuda
+
+import (
+	"bytes"
+	"container/list"
+	_ "embed"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"sync"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"m31labs.dev/eos/runtime/backend"
+)
+
+// The kernel uses PTX 7.0 instructions and targets compute capability 7.5.
+//
+//go:embed routed_q4.ptx
+var q4ExpertPTX string
+
+type routedQ4Driver struct {
+	init     func(uint32) int32
+	device   func(*int32, int32) int32
+	name     func(*byte, int32, int32) int32
+	retain   func(*uintptr, int32) int32
+	release  func(int32) int32
+	push     func(uintptr) int32
+	pop      func(*uintptr) int32
+	alloc    func(*uint64, uintptr) int32
+	memInfo  func(*uintptr, *uintptr) int32
+	free     func(uint64) int32
+	upload   func(uint64, unsafe.Pointer, uintptr) int32
+	download func(unsafe.Pointer, uint64, uintptr) int32
+	load     func(*uintptr, string) int32
+	function func(*uintptr, uintptr, string) int32
+	unload   func(uintptr) int32
+	launch   func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, unsafe.Pointer, unsafe.Pointer) int32
+}
+
+// RoutedQ4 shares a device workspace across layers with the same expert geometry.
+// It uses the CUDA driver ABI and Eos's embedded kernels from a Go-only build.
+type RoutedQ4 struct {
+	mu                          sync.Mutex
+	d                           routedQ4Driver
+	lib, ctx, module            uintptr
+	device                      int32
+	matvec, swiglu, reduce      uintptr
+	hidden, width, topK         int
+	gateBytes, downBytes        int
+	gateUp, down, x, coef       uint64
+	gateOut, activated, partial uint64
+	out                         uint64
+	allocations                 []uint64
+	cache                       *routedQ4Cache
+	stats                       RoutedQ4Stats
+}
+
+type expertKey struct{ layer, expert int }
+
+type expertSlot struct {
+	key   expertKey
+	index int32
+}
+
+type routedQ4Cache struct {
+	entries map[expertKey]*list.Element
+	lru     list.List
+	free    []int32
+	ids     uint64  // Device array of slot indices in route order.
+	matvec  uintptr // eos_resident_expert_matvec in Q4 mode.
+}
+
+func NewRoutedQ4(device, hidden, width, topK int) (*RoutedQ4, error) {
+	return NewRoutedQ4WithCache(device, hidden, width, topK, 0)
+}
+
+// NewRoutedQ4WithCache retains whole expert pages in the given byte budget.
+// Zero or a budget below one top-K batch uses staging. A budget of -1 uses
+// 75% of free device memory, up to the 16.875 GiB Qwen4 Q4 expert bank.
+func NewRoutedQ4WithCache(device, hidden, width, topK int, cacheBytes int64) (*RoutedQ4, error) {
+	if cacheBytes < -1 {
+		return nil, fmt.Errorf("invalid CUDA expert cache budget %d", cacheBytes)
+	}
+	return newRoutedQ4(device, hidden, width, topK, true, cacheBytes)
+}
+
+func newRoutedWorkspace(device, hidden, width, topK int, stageWeights bool) (*RoutedQ4, error) {
+	return newRoutedQ4(device, hidden, width, topK, stageWeights, 0)
+}
+
+func newRoutedQ4(device, hidden, width, topK int, stageWeights bool, cacheBytes int64) (_ *RoutedQ4, setupErr error) {
+	if device < 0 || hidden <= 0 || width <= 0 || hidden%backend.RoutedQ4GroupSize != 0 || width%backend.RoutedQ4GroupSize != 0 ||
+		hidden > 16384 || width > 16384 || topK <= 0 || topK > 32 {
+		return nil, fmt.Errorf("invalid CUDA Q4 expert geometry")
+	}
+	lib, err := purego.Dlopen("libcuda.so.1", purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		return nil, fmt.Errorf("load CUDA driver: %w", err)
+	}
+	release := true
+	defer func() {
+		if release {
+			_ = purego.Dlclose(lib)
+		}
+	}()
+	r := &RoutedQ4{lib: lib, hidden: hidden, width: width, topK: topK,
+		gateBytes: backend.Q4PageMatrixBytes(2*width, hidden), downBytes: backend.Q4PageMatrixBytes(hidden, width)}
+	for _, s := range []struct {
+		name string
+		fn   any
+	}{
+		{"cuInit", &r.d.init}, {"cuDeviceGet", &r.d.device}, {"cuDeviceGetName", &r.d.name},
+		{"cuDevicePrimaryCtxRetain", &r.d.retain}, {"cuDevicePrimaryCtxRelease_v2", &r.d.release},
+		{"cuCtxPushCurrent_v2", &r.d.push}, {"cuCtxPopCurrent_v2", &r.d.pop},
+		{"cuMemAlloc_v2", &r.d.alloc}, {"cuMemFree_v2", &r.d.free},
+		{"cuMemGetInfo_v2", &r.d.memInfo},
+		{"cuMemcpyHtoD_v2", &r.d.upload}, {"cuMemcpyDtoH_v2", &r.d.download},
+		{"cuModuleLoadData", &r.d.load}, {"cuModuleGetFunction", &r.d.function}, {"cuModuleUnload", &r.d.unload},
+		{"cuLaunchKernel", &r.d.launch},
+	} {
+		addr, err := purego.Dlsym(lib, s.name)
+		if err != nil {
+			return nil, fmt.Errorf("load CUDA symbol %s: %w", s.name, err)
+		}
+		purego.RegisterFunc(s.fn, addr)
+	}
+	if err := routedCUDAError("cuInit", r.d.init(0)); err != nil {
+		return nil, err
+	}
+	if err := routedCUDAError("cuDeviceGet", r.d.device(&r.device, int32(device))); err != nil {
+		return nil, err
+	}
+	var name [256]byte
+	if err := routedCUDAError("cuDeviceGetName", r.d.name(&name[0], int32(len(name)), r.device)); err != nil {
+		return nil, err
+	}
+	r.stats.Device = string(bytes.TrimRight(name[:], "\x00"))
+	if err := routedCUDAError("cuDevicePrimaryCtxRetain", r.d.retain(&r.ctx, r.device)); err != nil {
+		return nil, err
+	}
+	release = false
+	defer func() {
+		if setupErr != nil {
+			_ = r.Close()
+		}
+	}()
+	if err := r.withContext(func() error {
+		if err := routedCUDAError("cuModuleLoadData", r.d.load(&r.module, q4ExpertPTX)); err != nil {
+			return err
+		}
+		for _, kernel := range []struct {
+			name string
+			fn   *uintptr
+		}{
+			{"eos_routed_q4_matvec", &r.matvec}, {"eos_routed_q4_swiglu", &r.swiglu}, {"eos_routed_q4_reduce", &r.reduce},
+		} {
+			if err := routedCUDAError(kernel.name, r.d.function(kernel.fn, r.module, kernel.name)); err != nil {
+				return err
+			}
+		}
+		allocations := []struct {
+			ptr   *uint64
+			bytes int
+		}{
+			{&r.x, hidden * 4}, {&r.coef, topK * 4},
+			{&r.gateOut, topK * 2 * width * 4}, {&r.activated, topK * width * 4}, {&r.partial, topK * hidden * 4}, {&r.out, hidden * 4},
+		}
+		for _, allocation := range allocations {
+			if err := r.allocate(allocation.ptr, allocation.bytes, true); err != nil {
+				return err
+			}
+		}
+		if stageWeights {
+			return r.allocateExpertPages(cacheBytes)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *RoutedQ4) allocateExpertPages(cacheBytes int64) error {
+	if cacheBytes == -1 {
+		var free, total uintptr
+		if err := routedCUDAError("query expert cache memory", r.d.memInfo(&free, &total)); err != nil {
+			return err
+		}
+		const bankBytes = 17280 << 20 // 16.875 GiB
+		cacheBytes = int64(min(free-free/4, bankBytes))
+	}
+	pageBytes := r.gateBytes + r.downBytes
+	slots := int(cacheBytes / int64(pageBytes))
+	if slots < r.topK {
+		r.stats.ExpertBufferBytes = uint64(r.topK * pageBytes)
+		if err := r.allocate(&r.gateUp, r.topK*r.gateBytes, true); err != nil {
+			return err
+		}
+		return r.allocate(&r.down, r.topK*r.downBytes, true)
+	}
+	if slots > math.MaxInt32 {
+		return fmt.Errorf("CUDA expert cache needs %d slots, exceeding the kernel index range", slots)
+	}
+	cache := &routedQ4Cache{}
+	if err := routedCUDAError("load cached Q4 matvec", r.d.function(&cache.matvec, r.module, "eos_resident_expert_matvec")); err != nil {
+		return err
+	}
+	if err := r.allocate(&cache.ids, r.topK*4, true); err != nil {
+		return err
+	}
+	// The slab has a gate/up bank followed by a down bank. The same slot
+	// index selects both matrices without a device-to-device gather.
+	if err := r.allocate(&r.gateUp, slots*pageBytes, true); err != nil {
+		return err
+	}
+	r.down = r.gateUp + uint64(slots*r.gateBytes)
+	cache.entries = make(map[expertKey]*list.Element)
+	cache.free = make([]int32, slots)
+	for i := range cache.free {
+		cache.free[i] = int32(slots - 1 - i)
+	}
+	r.cache = cache
+	r.stats.CacheSlots = slots
+	r.stats.CacheBytes = uint64(slots * pageBytes)
+	r.stats.ExpertBufferBytes = r.stats.CacheBytes
+	return nil
+}
+
+func (r *RoutedQ4) allocate(ptr *uint64, bytes int, workspace bool) error {
+	if err := routedCUDAError("cuMemAlloc", r.d.alloc(ptr, uintptr(bytes))); err != nil {
+		return err
+	}
+	r.allocations = append(r.allocations, *ptr)
+	if workspace {
+		r.stats.TotalDeviceBufferBytes += uint64(bytes)
+	}
+	return nil
+}
+
+func routedCUDAError(op string, code int32) error {
+	if code != 0 {
+		return fmt.Errorf("CUDA %s returned driver error %d", op, code)
+	}
+	return nil
+}
+
+func (r *RoutedQ4) withContext(fn func() error) (err error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := routedCUDAError("cuCtxPushCurrent", r.d.push(r.ctx)); err != nil {
+		return err
+	}
+	defer func() {
+		var popped uintptr
+		err = errors.Join(err, routedCUDAError("cuCtxPopCurrent", r.d.pop(&popped)))
+	}()
+	return fn()
+}
+
+func (r *RoutedQ4) gpuLaunch(kernel uintptr, gx, gy, threads int, params ...unsafe.Pointer) error {
+	return routedCUDAError("cuLaunchKernel", r.d.launch(kernel, uint32(gx), uint32(gy), 1,
+		uint32(threads), 1, 1, 0, 0, unsafe.Pointer(&params[0]), nil))
+}
+
+func (r *RoutedQ4) matVec(weights, input, output uint64, rows, cols, stride, inputStride, count int) error {
+	r32, c32, s32, i32 := int32(rows), int32(cols), int32(stride), int32(inputStride)
+	if r.cache != nil {
+		ids := r.cache.ids
+		var centroids uint64
+		var tq3 int32
+		return r.gpuLaunch(r.cache.matvec, (rows+3)/4, count, 128, unsafe.Pointer(&weights), unsafe.Pointer(&input), unsafe.Pointer(&output),
+			unsafe.Pointer(&ids), unsafe.Pointer(&centroids), unsafe.Pointer(&tq3),
+			unsafe.Pointer(&r32), unsafe.Pointer(&c32), unsafe.Pointer(&s32), unsafe.Pointer(&i32))
+	}
+	return r.gpuLaunch(r.matvec, (rows+3)/4, count, 128, unsafe.Pointer(&weights), unsafe.Pointer(&input), unsafe.Pointer(&output),
+		unsafe.Pointer(&r32), unsafe.Pointer(&c32), unsafe.Pointer(&s32), unsafe.Pointer(&i32))
+}
+
+func (r *RoutedQ4) uploadPage(slot int32, page backend.Q4ExpertPage) error {
+	if err := routedCUDAError("upload gate and up", r.d.upload(r.gateUp+uint64(slot)*uint64(r.gateBytes), unsafe.Pointer(&page.GateUp[0]), uintptr(r.gateBytes))); err != nil {
+		return err
+	}
+	r.stats.ExpertBytesUploaded += uint64(r.gateBytes)
+	if err := routedCUDAError("upload down", r.d.upload(r.down+uint64(slot)*uint64(r.downBytes), unsafe.Pointer(&page.Down[0]), uintptr(r.downBytes))); err != nil {
+		return err
+	}
+	r.stats.ExpertBytesUploaded += uint64(r.downBytes)
+	return nil
+}
+
+func (r *RoutedQ4) preparePages(pages []backend.Q4ExpertPage) error {
+	c := r.cache
+	if c == nil {
+		for i, page := range pages {
+			if err := r.uploadPage(int32(i), page); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Protect every resident member before processing the first miss.
+	// At least topK slots fit, so the LRU victim is always outside the batch.
+	for _, page := range pages {
+		if entry := c.entries[expertKey{page.Layer, page.Expert}]; entry != nil {
+			c.lru.MoveToFront(entry)
+		}
+	}
+	var ids [32]int32
+	for i, page := range pages {
+		key := expertKey{page.Layer, page.Expert}
+		if entry := c.entries[key]; entry != nil {
+			c.lru.MoveToFront(entry)
+			ids[i] = entry.Value.(expertSlot).index
+			r.stats.CacheHits++
+			continue
+		}
+		r.stats.CacheMisses++
+		var slot int32
+		if n := len(c.free); n > 0 {
+			slot = c.free[n-1]
+			c.free = c.free[:n-1]
+		} else {
+			victim := c.lru.Remove(c.lru.Back()).(expertSlot)
+			delete(c.entries, victim.key)
+			slot = victim.index
+			r.stats.CacheEvictions++
+		}
+		if err := r.uploadPage(slot, page); err != nil {
+			c.free = append(c.free, slot)
+			return err
+		}
+		c.entries[key] = c.lru.PushFront(expertSlot{key, slot})
+		ids[i] = slot
+	}
+	return routedCUDAError("upload expert cache slot indices", r.d.upload(c.ids, unsafe.Pointer(&ids[0]), uintptr(len(pages)*4)))
+}
+
+func (r *RoutedQ4) Forward(dst, input, weights []float32, pages []backend.Q4ExpertPage) error {
+	count := len(pages)
+	if len(dst) != r.hidden || len(input) != r.hidden || count == 0 || count > r.topK || len(weights) != count {
+		return fmt.Errorf("invalid selected Q4 expert inputs")
+	}
+	for _, page := range pages {
+		if len(page.GateUp) != r.gateBytes || len(page.Down) != r.downBytes {
+			return fmt.Errorf("invalid selected Q4 expert page size")
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lib == 0 {
+		return fmt.Errorf("CUDA expert workspace is closed")
+	}
+	return r.withContext(func() error {
+		if err := r.preparePages(pages); err != nil {
+			return err
+		}
+		if err := routedCUDAError("upload expert input", r.d.upload(r.x, unsafe.Pointer(&input[0]), uintptr(len(input)*4))); err != nil {
+			return err
+		}
+		if err := routedCUDAError("upload route weights", r.d.upload(r.coef, unsafe.Pointer(&weights[0]), uintptr(count*4))); err != nil {
+			return err
+		}
+		if err := r.matVec(r.gateUp, r.x, r.gateOut, 2*r.width, r.hidden, r.gateBytes, 0, count); err != nil {
+			return err
+		}
+		if err := r.activate(count); err != nil {
+			return err
+		}
+		if err := r.matVec(r.down, r.activated, r.partial, r.hidden, r.width, r.downBytes, r.width, count); err != nil {
+			return err
+		}
+		return r.finish(dst, count)
+	})
+}
+
+func (r *RoutedQ4) activate(count int) error {
+	gate, act, width := r.gateOut, r.activated, int32(r.width)
+	return r.gpuLaunch(r.swiglu, (r.width+127)/128, count, 128, unsafe.Pointer(&gate), unsafe.Pointer(&act), unsafe.Pointer(&width))
+}
+
+func (r *RoutedQ4) finish(dst []float32, count int) error {
+	partial, coeff, out, hidden, n := r.partial, r.coef, r.out, int32(r.hidden), int32(count)
+	if err := r.gpuLaunch(r.reduce, (r.hidden+127)/128, 1, 128, unsafe.Pointer(&partial), unsafe.Pointer(&coeff), unsafe.Pointer(&out), unsafe.Pointer(&hidden), unsafe.Pointer(&n)); err != nil {
+		return err
+	}
+	if err := routedCUDAError("download expert output", r.d.download(unsafe.Pointer(&dst[0]), r.out, uintptr(len(dst)*4))); err != nil {
+		return err
+	}
+	r.stats.ExpertBatches++
+	r.stats.ExpertEvaluations += uint64(count)
+	return nil
+}
+
+func (r *RoutedQ4) Stats() RoutedQ4Stats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats
+}
+
+func (r *RoutedQ4) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lib == 0 {
+		return nil
+	}
+	err := r.withContext(func() error {
+		var freeErr error
+		for _, ptr := range r.allocations {
+			freeErr = errors.Join(freeErr, routedCUDAError("cuMemFree", r.d.free(ptr)))
+		}
+		if r.module != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("cuModuleUnload", r.d.unload(r.module)))
+		}
+		return freeErr
+	})
+	err = errors.Join(err, routedCUDAError("cuDevicePrimaryCtxRelease", r.d.release(r.device)), purego.Dlclose(r.lib))
+	r.lib = 0
+	r.cache = nil
+	return err
+}
