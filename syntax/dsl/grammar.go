@@ -11,6 +11,12 @@ import (
 // EosGrammar returns the tree-sitter grammar for the Eos source language.
 func EosGrammar() *grammargen.Grammar {
 	g := grammargen.NewGrammar("eos")
+	delimitedItems := func(item string) *grammargen.Rule {
+		return grammargen.Seq(
+			grammargen.CommaSep1(grammargen.Sym(item)),
+			grammargen.Optional(grammargen.Str(",")),
+		)
+	}
 
 	g.Define("source_file", grammargen.Repeat(grammargen.Sym("_declaration")))
 
@@ -52,13 +58,13 @@ func EosGrammar() *grammargen.Grammar {
 
 	g.Define("parameter_list", grammargen.Seq(
 		grammargen.Str("("),
-		grammargen.Optional(grammargen.CommaSep1(grammargen.Sym("field"))),
+		grammargen.Optional(delimitedItems("field")),
 		grammargen.Str(")"),
 	))
 
 	g.Define("result_list", grammargen.Seq(
 		grammargen.Str("("),
-		grammargen.CommaSep1(grammargen.Sym("field")),
+		delimitedItems("field"),
 		grammargen.Str(")"),
 	))
 
@@ -173,7 +179,7 @@ func EosGrammar() *grammargen.Grammar {
 
 	g.Define("argument_list", grammargen.Seq(
 		grammargen.Str("("),
-		grammargen.Optional(grammargen.CommaSep1(grammargen.Sym("_expression"))),
+		grammargen.Optional(delimitedItems("_expression")),
 		grammargen.Str(")"),
 	))
 
