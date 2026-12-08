@@ -34,12 +34,11 @@ func TestRunExportPretrainedBERTRetrievalVectorsAcceptsResumeProgressFlags(t *te
 
 func TestRunExportPretrainedBERTRetrievalVectorsRequireDeviceEncoderFailsClosedThroughCLI(t *testing.T) {
 	packagePath := writeCommandPretrainedBERTPackageFixture(t, "intfloat/e5-small-v2", true)
-	if commandPretrainedBERTPackageCanLoadWithRequiredCUDA(t, packagePath) {
-		t.Setenv(eosruntime.EnvRequireBackend, "cuda")
-	} else {
-		t.Setenv(eosruntime.EnvRequireBackend, "")
-	}
 	datasetDir := writeCommandPretrainedBERTBEIRFixture(t)
+
+	// Force a host-fallback backend so the CLI export exercises host-reference
+	// execution even on hosts where CUDA full-device BERT execution is enabled.
+	t.Setenv(eosruntime.EnvRequireBackend, "webgpu")
 	outputDir := filepath.Join(t.TempDir(), "vectors")
 	manifestPath := filepath.Join(outputDir, "manifest.json")
 

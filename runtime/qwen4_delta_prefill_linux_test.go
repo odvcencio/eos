@@ -204,6 +204,7 @@ func TestQwen4CUDADeltaNetPrefill(t *testing.T) {
 	attnState := qwen4AttentionState{indexSum: make([]float32, attention.indexWidth)}
 	attention.prefill(make([]float32, prompt*hidden), vector(prompt*hidden, 0.9), &attnState)
 	indexed := decode.(backend.IndexedAttentionDecodeSession)
+	beforeIndexed := gpu.Stats()
 	kv := []backend.IndexedAttentionBoundary{{Layer: 0, Keys: attnState.keys, Values: attnState.values}}
 	ready, err := indexed.LoadIndexedAttentionContext(kv, prompt+decodeTokens)
 	if err != nil || !ready {
@@ -221,13 +222,14 @@ func TestQwen4CUDADeltaNetPrefill(t *testing.T) {
 	}
 	beforeClose := gpu.Stats()
 	kvBytes := uint64(8 * (prompt + decodeTokens) * attention.stride)
-	if beforeClose.IndexedDecodeKVCalls != decodeTokens || beforeClose.IndexedDecodeKVBytesUploaded != uint64(8*prompt*attention.stride) {
+	if beforeClose.IndexedDecodeKVCalls != decodeTokens || beforeClose.IndexedDecodeKVBytesUploaded != uint64(8*prompt*attention.stride) ||
+		beforeClose.TotalDeviceBufferBytes < beforeIndexed.TotalDeviceBufferBytes+kvBytes {
 		t.Fatalf("unexpected indexed decode counters %+v", beforeClose)
 	}
 	if err := decode.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if gpu.Stats().TotalDeviceBufferBytes != beforeClose.TotalDeviceBufferBytes-bytes-kvBytes {
-		t.Fatal("CUDA decode retained sequence state after close")
+	if afterClose := gpu.Stats().TotalDeviceBufferBytes; afterClose != beforeIndexed.TotalDeviceBufferBytes-bytes {
+		t.Fatalf("CUDA decode retained sequence state after close: got %d bytes, want %d", afterClose, beforeIndexed.TotalDeviceBufferBytes-bytes)
 	}
 }

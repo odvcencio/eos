@@ -165,21 +165,21 @@ func LoadQwen4DFlashDir(dir string, weightFormat WeightQuantFormat) (*Qwen4DFlas
 }
 
 // LoadQwen4DFlashDirMode reads a DFlash2 directory (config.json + model.safetensors)
-// with precision mode "bf16", "q4mlp", "q4", "nvfp4mlp", or "nvfp4".
+// with precision mode "bf16", "q4mlp", "q4", "nvfp4mlp", "nvfp4q4", or "nvfp4".
 func LoadQwen4DFlashDirMode(dir, mode string) (*Qwen4DFlashBundle, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode == "" {
 		mode = "bf16"
 	}
 	switch mode {
-	case "bf16", "q4mlp", "q4", "nvfp4mlp", "nvfp4":
+	case "bf16", "q4mlp", "q4", "nvfp4mlp", "nvfp4q4", "nvfp4":
 	default:
-		return nil, fmt.Errorf("unsupported DFlash2 weight mode %q (want bf16, q4mlp, q4, nvfp4mlp, or nvfp4)", mode)
+		return nil, fmt.Errorf("unsupported DFlash2 weight mode %q (want bf16, q4mlp, q4, nvfp4mlp, nvfp4q4, or nvfp4)", mode)
 	}
-	q4Attn := mode == "q4"
+	q4Attn := mode == "q4" || mode == "nvfp4q4"
 	q4MLP := mode == "q4" || mode == "q4mlp"
 	nvAttn := mode == "nvfp4"
-	nvMLP := mode == "nvfp4" || mode == "nvfp4mlp"
+	nvMLP := mode == "nvfp4" || mode == "nvfp4mlp" || mode == "nvfp4q4"
 	cfg, err := ParseQwen4DFlashConfig(filepath.Join(dir, "config.json"))
 	if err != nil {
 		return nil, err

@@ -3,6 +3,8 @@ package eosruntime
 import (
 	"fmt"
 	"math"
+	"runtime"
+	"sync"
 
 	"m31labs.dev/eos/runtime/backend"
 )
@@ -99,15 +101,50 @@ func EncodeUE4M3(v float32) byte {
 
 const nvfp4ScaleDenom = 448.0 * 6.0 // UE4M3 max (448) * E2M1 max (6) = 2688
 
+func parallelNVFP4Workers(elements, chunks int) int {
+	workers := min(runtime.GOMAXPROCS(0), chunks)
+	if workers < 2 || elements < 65536 {
+		return 1
+	}
+	return workers
+}
+
 // QuantizeF32ToNVFP4 quantizes row-major [rows, cols] float32 weights into Blackwell NVFP4 format.
 func QuantizeF32ToNVFP4(rows, cols int, src []float32) (backend.NVFP4Projection, error) {
 	if rows <= 0 || cols <= 0 || cols%64 != 0 || len(src) != rows*cols {
 		return backend.NVFP4Projection{}, fmt.Errorf("invalid NVFP4 geometry rows=%d cols=%d len=%d", rows, cols, len(src))
 	}
+	workers := parallelNVFP4Workers(len(src), rows)
 	var maxAbs float32
-	for _, v := range src {
-		if a := float32(math.Abs(float64(v))); a > maxAbs {
-			maxAbs = a
+	if workers == 1 {
+		for _, v := range src {
+			if a := float32(math.Abs(float64(v))); a > maxAbs {
+				maxAbs = a
+			}
+		}
+	} else {
+		localMax := make([]float32, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := range workers {
+			start := w * len(src) / workers
+			end := (w + 1) * len(src) / workers
+			go func(idx, s, e int) {
+				defer wg.Done()
+				var m float32
+				for _, v := range src[s:e] {
+					if a := float32(math.Abs(float64(v))); a > m {
+						m = a
+					}
+				}
+				localMax[idx] = m
+			}(w, start, end)
+		}
+		wg.Wait()
+		for _, m := range localMax {
+			if m > maxAbs {
+				maxAbs = m
+			}
 		}
 	}
 	globalScale := float32(1.0)
@@ -118,32 +155,50 @@ func QuantizeF32ToNVFP4(rows, cols int, src []float32) (backend.NVFP4Projection,
 	codes := make([]byte, rows*(cols/2))
 	scales := make([]byte, rows*groups)
 
-	for r := range rows {
-		rowSrc := src[r*cols : (r+1)*cols]
-		rowCodes := codes[r*(cols/2) : (r+1)*(cols/2)]
-		rowScales := scales[r*groups : (r+1)*groups]
-		for g := range groups {
-			base := g * backend.NVFP4GroupSize
-			var gMax float32
-			for i := range backend.NVFP4GroupSize {
-				if a := float32(math.Abs(float64(rowSrc[base+i]))); a > gMax {
-					gMax = a
+	quantizeRows := func(startRow, endRow int) {
+		for r := startRow; r < endRow; r++ {
+			rowSrc := src[r*cols : (r+1)*cols]
+			rowCodes := codes[r*(cols/2) : (r+1)*(cols/2)]
+			rowScales := scales[r*groups : (r+1)*groups]
+			for g := range groups {
+				base := g * backend.NVFP4GroupSize
+				var gMax float32
+				for i := range backend.NVFP4GroupSize {
+					if a := float32(math.Abs(float64(rowSrc[base+i]))); a > gMax {
+						gMax = a
+					}
+				}
+				sb := EncodeUE4M3(gMax / (6.0 * globalScale))
+				rowScales[g] = sb
+				effScale := globalScale * DecodeUE4M3(sb)
+				if effScale == 0 {
+					continue
+				}
+				inv := 1.0 / effScale
+				cBase := g * (backend.NVFP4GroupSize / 2)
+				for i := range backend.NVFP4GroupSize / 2 {
+					n0 := EncodeE2M1(rowSrc[base+2*i] * inv)
+					n1 := EncodeE2M1(rowSrc[base+2*i+1] * inv)
+					rowCodes[cBase+i] = n0 | (n1 << 4)
 				}
 			}
-			sb := EncodeUE4M3(gMax / (6.0 * globalScale))
-			rowScales[g] = sb
-			effScale := globalScale * DecodeUE4M3(sb)
-			if effScale == 0 {
-				continue
-			}
-			inv := 1.0 / effScale
-			cBase := g * (backend.NVFP4GroupSize / 2)
-			for i := range backend.NVFP4GroupSize / 2 {
-				n0 := EncodeE2M1(rowSrc[base+2*i] * inv)
-				n1 := EncodeE2M1(rowSrc[base+2*i+1] * inv)
-				rowCodes[cBase+i] = n0 | (n1 << 4)
-			}
 		}
+	}
+
+	if workers == 1 {
+		quantizeRows(0, rows)
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := range workers {
+			sr := w * rows / workers
+			er := (w + 1) * rows / workers
+			go func(s, e int) {
+				defer wg.Done()
+				quantizeRows(s, e)
+			}(sr, er)
+		}
+		wg.Wait()
 	}
 	return backend.NVFP4Projection{
 		Rows:        rows,
@@ -160,8 +215,25 @@ func QuantizeBF16ToNVFP4(rows, cols int, bf16 []byte) (backend.NVFP4Projection, 
 		return backend.NVFP4Projection{}, fmt.Errorf("invalid BF16 NVFP4 geometry rows=%d cols=%d bytes=%d", rows, cols, len(bf16))
 	}
 	f32 := make([]float32, rows*cols)
-	for i := range f32 {
-		f32[i] = dflashBF16ToF32(bf16[2*i:])
+	workers := parallelNVFP4Workers(len(f32), rows)
+	if workers == 1 {
+		for i := range f32 {
+			f32[i] = dflashBF16ToF32(bf16[2*i:])
+		}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := range workers {
+			start := w * len(f32) / workers
+			end := (w + 1) * len(f32) / workers
+			go func(s, e int) {
+				defer wg.Done()
+				for i := s; i < e; i++ {
+					f32[i] = dflashBF16ToF32(bf16[2*i:])
+				}
+			}(start, end)
+		}
+		wg.Wait()
 	}
 	return QuantizeF32ToNVFP4(rows, cols, f32)
 }

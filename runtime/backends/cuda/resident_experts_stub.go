@@ -35,6 +35,16 @@ func NewResidentExperts(context.Context, int, int, int, int, int, int,
 	return nil, fmt.Errorf("resident CUDA experts require Linux on amd64 or arm64")
 }
 
+func NewResidentExpertsWithUVALayers(context.Context, int, int, int, int, int, int,
+	backend.ExpertPacking, turboquant.QuantizerSpec, backend.ExpertBankReader, int, int) (*ResidentExperts, error) {
+	return nil, fmt.Errorf("resident CUDA experts require Linux on amd64 or arm64")
+}
+
+func NewResidentExpertsWithUVABanks(context.Context, int, int, int, int, int, int,
+	backend.ExpertPacking, turboquant.QuantizerSpec, backend.ExpertBankReader, int, int, int) (*ResidentExperts, error) {
+	return nil, fmt.Errorf("resident CUDA experts require Linux on amd64 or arm64")
+}
+
 func (*ResidentExperts) ForwardResident(int, []float32, []float32, []backend.ExpertRoute) error {
 	return fmt.Errorf("resident CUDA experts are unavailable")
 }

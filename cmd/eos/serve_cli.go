@@ -98,7 +98,7 @@ func runServe(args []string) error {
 	qwen4MTPCache := fs.String("qwen4-mtp-cache", "", "draft greedy completions with the stock Qwen4 MTP layer prepared in this cache")
 	qwen4MTPTokens := fs.Int("qwen4-mtp-tokens", 1, "maximum draft tokens per stock Qwen4 MTP verification block")
 	qwen4DFlashDir := fs.String("qwen4-dflash-dir", "", "draft greedy completions with a DFlash2 block-diffusion checkpoint directory (config.json + model.safetensors)")
-	qwen4DFlashFormat := fs.String("qwen4-dflash-format", "bf16", "DFlash2 backbone weight precision: bf16, q4mlp, q4, nvfp4, or nvfp4mlp")
+	qwen4DFlashFormat := fs.String("qwen4-dflash-format", "bf16", "DFlash2 backbone weight precision: bf16, q4mlp, q4, nvfp4, nvfp4mlp, or nvfp4q4")
 	qwen4DFlashBlock := fs.Int("qwen4-dflash-block", 0, "override DFlash2 verification block size (0 uses checkpoint block_size, e.g. 8)")
 	qwen4DFlashAdaptive := fs.String("qwen4-dflash-adaptive", "auto", "adaptive DFlash2 block width + confidence early-trim: auto (on when block=0), true, or false")
 	qwen4DFlashVocabLimit := fs.Int("qwen4-dflash-vocab-limit", 0, "shortlist top-N vocab rows for DFlash2 draft head (0 keeps full vocabulary)")
@@ -115,6 +115,8 @@ func runServe(args []string) error {
 	qwen4EmbeddingCache := fs.Int("qwen4-embedding-cache-mib", 0, "host MiB for immutable Qwen4 token and PLE embedding rows")
 	qwen4Device := fs.Int("qwen4-device", 0, "CUDA device ordinal for Qwen4 experts")
 	qwen4Norm := fs.Int("qwen4-tq3-norm-bytes", 0, "TQ3 norm storage: 0 chooses by free VRAM, 1 uses 8-bit log norms, 4 uses FP32")
+	qwen4ExpertUVALayers := fs.Int("qwen4-expert-uva-layers", -1, "CUDA routed expert layers to place in pinned-host UVA zero-copy memory (-1 = auto when free VRAM headroom < 3.875 GiB, 0 = all VRAM, N = last N layers)")
+	qwen4ExpertUVABanks := fs.Int("qwen4-expert-uva-banks", 0, "CUDA routed expert banks (102.8 MiB down / 205.5 MiB gate in TQ3) to spill down-first into pinned-host UVA memory (0 = use --qwen4-expert-uva-layers)")
 	qwen4Profile := fs.String("qwen4-profile", "auto", "Qwen4 GPU preset: auto, resident, or conservative")
 	qwen4DefaultTTC := fs.String("qwen4-default-ttc", "", "default Qwen4 TTC profile on base alias: off, auto, think, max, best_of_n:N[:verifier], tree_search:N[:verifier], or adaptive:N[:threshold]")
 	qwen4AdaptiveEntropy := fs.Float64("qwen4-adaptive-entropy", eosruntime.DefaultQwen4AdaptiveEntropyThreshold, "Shannon entropy threshold (nats) for adaptive TTC mid-stream D2D escalation")
@@ -250,8 +252,8 @@ func runServe(args []string) error {
 			return fmt.Errorf("--qwen4-dflash-block must be 0 or between 2 and %d", backend.Qwen4MaxDraftTokens+1)
 		}
 		dfFmt := strings.ToLower(strings.TrimSpace(*qwen4DFlashFormat))
-		if dfFmt != "q4" && dfFmt != "q4mlp" && dfFmt != "bf16" && dfFmt != "nvfp4" && dfFmt != "nvfp4mlp" {
-			return fmt.Errorf("--qwen4-dflash-format must be bf16, q4mlp, q4, nvfp4, or nvfp4mlp")
+		if dfFmt != "q4" && dfFmt != "q4mlp" && dfFmt != "bf16" && dfFmt != "nvfp4" && dfFmt != "nvfp4mlp" && dfFmt != "nvfp4q4" {
+			return fmt.Errorf("--qwen4-dflash-format must be bf16, q4mlp, q4, nvfp4, nvfp4mlp, or nvfp4q4")
 		}
 		dfAdapt := strings.ToLower(strings.TrimSpace(*qwen4DFlashAdaptive))
 		if dfAdapt != "" && dfAdapt != "auto" && dfAdapt != "true" && dfAdapt != "false" {
@@ -435,7 +437,7 @@ func runServe(args []string) error {
 				dflashBlock: *qwen4DFlashBlock, dflashAdaptive: strings.ToLower(strings.TrimSpace(*qwen4DFlashAdaptive)),
 				dflashVocabLimit: *qwen4DFlashVocabLimit, dflashTree: dfTreeMode, dflashPromptLookup: *qwen4DFlashPromptLookup, batchDFlash: *qwen4BatchDFlash,
 				hostOnly: qwen4HostOnly, gpuBackend: qwen4Backend, profile: qwen4ProfileMode, pleWorkers: *qwen4PLEWorkers,
-				embeddingCacheBytes: *qwen4EmbeddingCache << 20})
+				embeddingCacheBytes: *qwen4EmbeddingCache << 20, expertUVALayers: *qwen4ExpertUVALayers, expertUVABanks: *qwen4ExpertUVABanks})
 		if err != nil {
 			closeOpened()
 			return err

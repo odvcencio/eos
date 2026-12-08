@@ -177,7 +177,7 @@ func TestQwen4CUDARealDFlash2Modes(t *testing.T) {
 	if dir == "" {
 		t.Skip("set EOS_TEST_DFLASH2_DIR to a RadixArk DFlash2 checkpoint")
 	}
-	for _, mode := range []string{"q4mlp", "q4", "nvfp4mlp", "nvfp4"} {
+	for _, mode := range []string{"q4mlp", "q4", "nvfp4mlp", "nvfp4q4", "nvfp4"} {
 		t.Run(mode, func(t *testing.T) {
 			bundle, err := LoadQwen4DFlashDirMode(dir, mode)
 			if err != nil {
@@ -276,7 +276,11 @@ func TestQwen4CUDARealDFlash2Modes(t *testing.T) {
 			cos := dot / math.Sqrt(max(1e-12, refSq)*max(1e-12, gotSq))
 			t.Logf("REAL RadixArk 395M DFlash2 CUDA %s vs CPU: relDiff=%.4e cos=%.6f", mode, rel, cos)
 			maxRel, minCos := 1e-2, 0.9999
-			if mode == "nvfp4" {
+			switch mode {
+			case "nvfp4q4":
+				// Q4 attention DP4A + NVFP4 FC/MLP hardware cvt.rn vs software E2M1 ties diverge across 5 layers.
+				maxRel, minCos = 3e-2, 0.9995
+			case "nvfp4":
 				// Full 5-layer NVFP4 quantizes Q/K/V/O activations before QK-norm + softmax;
 				// hardware cvt.rn vs software E2M1 ties diverge ~1 ULP before softmax across 5 layers.
 				maxRel, minCos = 6e-2, 0.9985

@@ -42,7 +42,7 @@ func NewResidentExpertBankPool(device int, digests [][2][sha256.Size]byte) (*Res
 // Load opens a decoder's expert banks with the compact, one-byte TQ3 norms.
 func (p *ResidentExpertBankPool) Load(ctx context.Context, device, hidden, width, topK, layers, experts int,
 	spec turboquant.QuantizerSpec, read backend.ExpertBankReader) (*ResidentExperts, error) {
-	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, backend.ExpertTQ3, spec, read, 1, p)
+	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, backend.ExpertTQ3, spec, read, 1, 0, 0, p)
 }
 
 func (p *ResidentExpertBankPool) acquire(m *ResidentExperts) error {

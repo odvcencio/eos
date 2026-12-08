@@ -11,10 +11,13 @@ import (
 )
 
 type qwen4ResidentStats struct {
-	ResidentExpertBytes uint64
-	StartupExpertBytes  uint64
-	ReusedExpertBytes   uint64
-	TQ3NormBytes        int
+	ResidentExpertBytes     uint64
+	ResidentExpertUVABytes  uint64
+	ResidentExpertUVALayers int
+	ResidentExpertUVABanks  int
+	StartupExpertBytes      uint64
+	ReusedExpertBytes       uint64
+	TQ3NormBytes            int
 }
 
 type qwen4ResidentDevice interface {
@@ -96,7 +99,7 @@ func resolveQwen4Backend(requested string, hostOnly bool, hostOS string, reports
 }
 
 func openQwen4ResidentDevice(ctx context.Context, gpuBackend string, device int, cfg eos.Qwen4TextConfig,
-	packing backend.ExpertPacking, read backend.ExpertBankReader, normBytes int,
+	packing backend.ExpertPacking, read backend.ExpertBankReader, normBytes, uvaLayers, uvaBanks int,
 	bankPool *cuda.ResidentExpertBankPool) (openedQwen4Resident, error) {
 	switch gpuBackend {
 	case "", "cuda":
@@ -106,8 +109,8 @@ func openQwen4ResidentDevice(ctx context.Context, gpuBackend string, device int,
 			resident, err = bankPool.Load(ctx, device, cfg.HiddenSize, cfg.ExpertWidth, cfg.ExpertsPerToken,
 				cfg.NumLayers, cfg.NumExperts, eos.Qwen4TQ3Spec(), read)
 		} else {
-			resident, err = cuda.NewResidentExperts(ctx, device, cfg.HiddenSize, cfg.ExpertWidth, cfg.ExpertsPerToken,
-				cfg.NumLayers, cfg.NumExperts, packing, eos.Qwen4TQ3Spec(), read, normBytes)
+			resident, err = cuda.NewResidentExpertsWithUVABanks(ctx, device, cfg.HiddenSize, cfg.ExpertWidth, cfg.ExpertsPerToken,
+				cfg.NumLayers, cfg.NumExperts, packing, eos.Qwen4TQ3Spec(), read, normBytes, uvaLayers, uvaBanks)
 		}
 		if err != nil {
 			return openedQwen4Resident{}, err
@@ -117,10 +120,13 @@ func openQwen4ResidentDevice(ctx context.Context, gpuBackend string, device int,
 			device:        resident,
 			activeBackend: "cuda_resident",
 			stats: qwen4ResidentStats{
-				ResidentExpertBytes: s.ResidentExpertBytes,
-				StartupExpertBytes:  s.StartupExpertBytes,
-				ReusedExpertBytes:   s.ReusedExpertBytes,
-				TQ3NormBytes:        s.TQ3NormBytes,
+				ResidentExpertBytes:     s.ResidentExpertBytes,
+				ResidentExpertUVABytes:  s.ResidentExpertUVABytes,
+				ResidentExpertUVALayers: s.ResidentExpertUVALayers,
+				ResidentExpertUVABanks:  s.ResidentExpertUVABanks,
+				StartupExpertBytes:      s.StartupExpertBytes,
+				ReusedExpertBytes:       s.ReusedExpertBytes,
+				TQ3NormBytes:            s.TQ3NormBytes,
 			},
 			statsFn: func() any { return resident.Stats() },
 		}, nil

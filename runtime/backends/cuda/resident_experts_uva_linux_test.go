@@ -1,0 +1,180 @@
+//go:build linux && (amd64 || arm64)
+
+package cuda
+
+import (
+	"context"
+	"encoding/binary"
+	"math"
+	"math/rand"
+	"os"
+	"testing"
+
+	"m31labs.dev/eos/runtime/backend"
+	"m31labs.dev/turboquant"
+)
+
+func TestQwen4CUDAResidentExpertsUVASpillParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
+		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+	}
+	const (
+		hidden  = 256
+		width   = 128
+		topK    = 2
+		layers  = 4
+		experts = 4
+		block   = 4
+	)
+	spec := turboquant.NewHadamardRoundsWithSeed(backend.RoutedTQ3GroupSize, 3, 3, 42).Spec()
+	packing := backend.ExpertTQ3
+	gatePage := packing.MatrixBytes(2*width, hidden)
+	gateCodes := 2 * width * hidden * 3 / 8
+	downPage := packing.MatrixBytes(hidden, width)
+	downCodes := hidden * width * 3 / 8
+
+	rng := rand.New(rand.NewSource(90210))
+	makeBank := func(pages, codes int) []byte {
+		bank := make([]byte, experts*pages)
+		for e := range experts {
+			p := bank[e*pages : (e+1)*pages]
+			_, _ = rng.Read(p[:codes])
+			for i := codes; i < pages; i += 4 {
+				binary.LittleEndian.PutUint32(p[i:], math.Float32bits(0.02+0.03*rng.Float32()))
+			}
+		}
+		return bank
+	}
+
+	gateBanks := make([][]byte, layers)
+	downBanks := make([][]byte, layers)
+	for l := range layers {
+		gateBanks[l] = makeBank(gatePage, gateCodes)
+		downBanks[l] = makeBank(downPage, downCodes)
+	}
+	read := func(layer int, down bool) ([]byte, error) {
+		src := gateBanks[layer]
+		if down {
+			src = downBanks[layer]
+		}
+		out := make([]byte, len(src))
+		copy(out, src)
+		return out, nil
+	}
+
+	gpu, err := NewResidentExperts(context.Background(), 0, hidden, width, topK, layers, experts, packing, spec, read, 1)
+	if err != nil {
+		t.Fatalf("NewResidentExperts: %v", err)
+	}
+	defer func() {
+		if err := gpu.Close(); err != nil {
+			t.Errorf("gpu.Close: %v", err)
+		}
+	}()
+	if err := gpu.EnableTQ3Prefill(block); err != nil {
+		t.Fatalf("gpu.EnableTQ3Prefill: %v", err)
+	}
+
+	inputSingle := make([]float32, hidden)
+	for i := range inputSingle {
+		inputSingle[i] = rng.Float32()*2 - 1
+	}
+	routesSingle := []backend.ExpertRoute{
+		{Expert: 1, Weight: 0.65},
+		{Expert: 3, Weight: 0.35},
+	}
+	inputBlock := make([]float32, block*hidden)
+	for i := range inputBlock {
+		inputBlock[i] = rng.Float32()*2 - 1
+	}
+	routesBlock := make([]backend.ExpertRoute, block*topK)
+	for tok := range block {
+		routesBlock[tok*topK] = backend.ExpertRoute{Expert: tok % experts, Weight: 0.6}
+		routesBlock[tok*topK+1] = backend.ExpertRoute{Expert: (tok + 2) % experts, Weight: 0.4}
+	}
+
+	wantSingle := make([][]float32, layers)
+	wantBlock := make([][]float32, layers)
+	for layer := range layers {
+		wantSingle[layer] = make([]float32, hidden)
+		if err := gpu.ForwardResident(layer, wantSingle[layer], inputSingle, routesSingle); err != nil {
+			t.Fatalf("gpu.ForwardResident(layer=%d): %v", layer, err)
+		}
+		wantBlock[layer] = make([]float32, block*hidden)
+		if err := gpu.ForwardResidentBlock(layer, wantBlock[layer], inputBlock, routesBlock); err != nil {
+			t.Fatalf("gpu.ForwardResidentBlock(layer=%d): %v", layer, err)
+		}
+	}
+
+	checkParity := func(label string, candidate *ResidentExperts) {
+		t.Helper()
+		if err := candidate.EnableTQ3Prefill(block); err != nil {
+			t.Fatalf("%s EnableTQ3Prefill: %v", label, err)
+		}
+		gotSingle := make([]float32, hidden)
+		gotBlock := make([]float32, block*hidden)
+		for layer := range layers {
+			if err := candidate.ForwardResident(layer, gotSingle, inputSingle, routesSingle); err != nil {
+				t.Fatalf("%s ForwardResident(layer=%d): %v", label, layer, err)
+			}
+			for i := range gotSingle {
+				if d := math.Abs(float64(wantSingle[layer][i] - gotSingle[i])); d > 1e-6 {
+					t.Fatalf("%s ForwardResident layer %d diff=%e > 1e-6", label, layer, d)
+				}
+			}
+			if err := candidate.ForwardResidentBlock(layer, gotBlock, inputBlock, routesBlock); err != nil {
+				t.Fatalf("%s ForwardResidentBlock(layer=%d): %v", label, layer, err)
+			}
+			for i := range gotBlock {
+				if d := math.Abs(float64(wantBlock[layer][i] - gotBlock[i])); d > 1e-6 {
+					t.Fatalf("%s ForwardResidentBlock layer %d diff=%e > 1e-6", label, layer, d)
+				}
+			}
+		}
+	}
+
+	gs := gpu.Stats()
+
+	t.Run("full_layers", func(t *testing.T) {
+		uva, err := NewResidentExpertsWithUVALayers(context.Background(), 0, hidden, width, topK, layers, experts, packing, spec, read, 1, 2)
+		if err != nil {
+			t.Fatalf("NewResidentExpertsWithUVALayers: %v", err)
+		}
+		defer func() {
+			if err := uva.Close(); err != nil {
+				t.Errorf("uva.Close: %v", err)
+			}
+		}()
+		us := uva.Stats()
+		if us.ResidentExpertUVALayers != 2 || us.ResidentExpertUVABanks != 4 || us.ResidentExpertUVABytes == 0 {
+			t.Fatalf("unexpected full-layer UVA stats: %+v", us)
+		}
+		if us.ResidentExpertBytes+us.ResidentExpertUVABytes != gs.ResidentExpertBytes {
+			t.Fatalf("byte accounting mismatch: gpu=%d uva=(%d+%d)",
+				gs.ResidentExpertBytes, us.ResidentExpertBytes, us.ResidentExpertUVABytes)
+		}
+		checkParity("uvaLayers=2", uva)
+	})
+
+	t.Run("down_first_banks", func(t *testing.T) {
+		uva, err := NewResidentExpertsWithUVABanks(context.Background(), 0, hidden, width, topK, layers, experts, packing, spec, read, 1, 0, 2)
+		if err != nil {
+			t.Fatalf("NewResidentExpertsWithUVABanks: %v", err)
+		}
+		defer func() {
+			if err := uva.Close(); err != nil {
+				t.Errorf("uva.Close: %v", err)
+			}
+		}()
+		us := uva.Stats()
+		wantDownBytes := uint64(2 * experts * tq3CompactBytes(hidden, width))
+		if us.ResidentExpertUVABanks != 2 || us.ResidentExpertUVALayers != 2 || us.ResidentExpertUVABytes != wantDownBytes {
+			t.Fatalf("unexpected down-first bank UVA stats: got %+v want banks=2 layers=2 bytes=%d", us, wantDownBytes)
+		}
+		if us.ResidentExpertBytes+us.ResidentExpertUVABytes != gs.ResidentExpertBytes {
+			t.Fatalf("byte accounting mismatch: gpu=%d uva=(%d+%d)",
+				gs.ResidentExpertBytes, us.ResidentExpertBytes, us.ResidentExpertUVABytes)
+		}
+		checkParity("uvaBanks=2", uva)
+	})
+}

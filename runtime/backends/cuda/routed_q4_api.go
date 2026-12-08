@@ -10,6 +10,9 @@ type RoutedQ4Stats struct {
 	ExpertBufferBytes                uint64 `json:"expert_buffer_bytes"`
 	TotalDeviceBufferBytes           uint64 `json:"total_device_buffer_bytes"`
 	ResidentExpertBytes              uint64 `json:"resident_expert_bytes,omitempty"`
+	ResidentExpertUVABytes           uint64 `json:"resident_expert_uva_bytes,omitempty"`
+	ResidentExpertUVALayers          int    `json:"resident_expert_uva_layers,omitempty"`
+	ResidentExpertUVABanks           int    `json:"resident_expert_uva_banks,omitempty"`
 	StartupExpertBytes               uint64 `json:"startup_expert_bytes_uploaded,omitempty"`
 	ReusedExpertBytes                uint64 `json:"reused_expert_bytes,omitempty"`
 	ReusedExpertBanks                int    `json:"reused_expert_banks,omitempty"`

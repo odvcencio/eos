@@ -37,6 +37,8 @@ type qwen4PrefillConfig struct {
 	bankPool                                                       *cuda.ResidentExpertBankPool
 	pleWorkers                                                     int
 	embeddingCacheBytes                                            int
+	expertUVALayers                                                int
+	expertUVABanks                                                 int
 }
 
 func openQwen4ServeModel(ctx context.Context, checkpoint qwen4checkpoint.Checkpoint, cache, format, storage, denseName, head string, device, limit, normBytes int,
@@ -221,7 +223,7 @@ func openQwen4ServeModel(ctx context.Context, checkpoint qwen4checkpoint.Checkpo
 			return eos.Qwen4ServerModel{}, err
 		}
 		fmt.Fprintf(os.Stderr, "Loading %d bytes of prepared %s expert weights on %s\n", size, packing, gpuBackend)
-		opened, err := openQwen4ResidentDevice(ctx, gpuBackend, device, cfg, packing, read, normBytes, prefill.bankPool)
+		opened, err := openQwen4ResidentDevice(ctx, gpuBackend, device, cfg, packing, read, normBytes, prefill.expertUVALayers, prefill.expertUVABanks, prefill.bankPool)
 		if err != nil {
 			return eos.Qwen4ServerModel{}, err
 		}
@@ -233,7 +235,14 @@ func openQwen4ServeModel(ctx context.Context, checkpoint qwen4checkpoint.Checkpo
 			residentSize -= groups * 3
 			fmt.Fprintf(os.Stderr, "Using %d bytes for resident TQ3 expert weights with 8-bit norms\n", residentSize)
 		}
-		if stats.ResidentExpertBytes != uint64(residentSize) || stats.StartupExpertBytes+stats.ReusedExpertBytes != uint64(residentSize) {
+		if stats.ResidentExpertUVABanks > 0 || stats.ResidentExpertUVALayers > 0 {
+			fmt.Fprintf(os.Stderr, "Pinned UVA expert spill active: %d/%d banks across %d/%d layers (%.2f GiB GPU VRAM + %.2f GiB pinned host UVA)\n",
+				stats.ResidentExpertUVABanks, 2*cfg.NumLayers,
+				stats.ResidentExpertUVALayers, cfg.NumLayers,
+				float64(stats.ResidentExpertBytes)/(1<<30), float64(stats.ResidentExpertUVABytes)/(1<<30))
+		}
+		if stats.ResidentExpertBytes+stats.ResidentExpertUVABytes != uint64(residentSize) ||
+			stats.StartupExpertBytes+stats.ReusedExpertBytes+stats.ResidentExpertUVABytes != uint64(residentSize) {
 			_ = resident.Close()
 			return eos.Qwen4ServerModel{}, fmt.Errorf("resident GPU expert counters disagree with the checkpoint bank")
 		}

@@ -102,3 +102,66 @@ func TestNVFP4QuantizationAndMatVec(t *testing.T) {
 		}
 	}
 }
+
+func TestQuantizeF32ToNVFP4LargeParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(1337))
+	const rows, cols = 256, 512 // 131,072 elements -> exercises multi-worker path
+	wF32 := make([]float32, rows*cols)
+	xF32 := make([]float32, cols)
+	for i := range wF32 {
+		wF32[i] = float32(rng.NormFloat64()) * 0.12
+	}
+	for i := range xF32 {
+		xF32[i] = float32(rng.NormFloat64()) * 0.9
+	}
+	nv1, err := QuantizeF32ToNVFP4(rows, cols, wF32)
+	if err != nil {
+		t.Fatalf("QuantizeF32ToNVFP4(1): %v", err)
+	}
+	nv2, err := QuantizeF32ToNVFP4(rows, cols, wF32)
+	if err != nil {
+		t.Fatalf("QuantizeF32ToNVFP4(2): %v", err)
+	}
+	if nv1.GlobalScale != nv2.GlobalScale || string(nv1.Codes) != string(nv2.Codes) || string(nv1.Scales) != string(nv2.Scales) {
+		t.Fatalf("parallel NVFP4 quantization was not deterministic")
+	}
+	bf16 := make([]byte, 2*rows*cols)
+	wBF16 := make([]float32, rows*cols)
+	for i, v := range wF32 {
+		bits := math.Float32bits(v) & 0xffff0000
+		bf16[2*i] = byte(bits >> 16)
+		bf16[2*i+1] = byte(bits >> 24)
+		wBF16[i] = math.Float32frombits(bits)
+	}
+	nvBRef, err := QuantizeF32ToNVFP4(rows, cols, wBF16)
+	if err != nil {
+		t.Fatalf("QuantizeF32ToNVFP4(bf16-rounded): %v", err)
+	}
+	nvB, err := QuantizeBF16ToNVFP4(rows, cols, bf16)
+	if err != nil {
+		t.Fatalf("QuantizeBF16ToNVFP4: %v", err)
+	}
+	if nvB.GlobalScale != nvBRef.GlobalScale || string(nvB.Codes) != string(nvBRef.Codes) || string(nvB.Scales) != string(nvBRef.Scales) {
+		t.Fatalf("parallel QuantizeBF16ToNVFP4 diverged from QuantizeF32ToNVFP4")
+	}
+	want := make([]float32, rows)
+	for r := range rows {
+		var sum float64
+		for c := range cols {
+			sum += float64(wF32[r*cols+c]) * float64(xF32[c])
+		}
+		want[r] = float32(sum)
+	}
+	xc, xs, xg := QuantizeXToNVFP4(xF32)
+	got := make([]float32, rows)
+	MatVecNVFP4PreQuantized(got, nv1, xc, xs, xg)
+	var diffSq, refSq float64
+	for i := range rows {
+		d := float64(got[i] - want[i])
+		diffSq += d * d
+		refSq += float64(want[i]) * float64(want[i])
+	}
+	if rel := math.Sqrt(diffSq / max(1e-12, refSq)); rel > 0.18 {
+		t.Fatalf("large parallel NVFP4 MatVec relErr=%.4f too high", rel)
+	}
+}

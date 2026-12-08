@@ -183,11 +183,69 @@ func float32SliceToFP16(src []float32) []uint16 {
 
 func NewResidentExperts(ctx context.Context, device, hidden, width, topK, layers, experts int,
 	packing backend.ExpertPacking, spec turboquant.QuantizerSpec, read backend.ExpertBankReader, tqNormBytes int) (*ResidentExperts, error) {
-	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, nil)
+	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, 0, 0, nil)
+}
+
+// NewResidentExpertsWithUVALayers loads routed expert banks onto CUDA while
+// placing the trailing uvaLayers (or auto-computed deficit when uvaLayers < 0)
+// into zero-copy pinned host UVA memory instead of device VRAM.
+func NewResidentExpertsWithUVALayers(ctx context.Context, device, hidden, width, topK, layers, experts int,
+	packing backend.ExpertPacking, spec turboquant.QuantizerSpec, read backend.ExpertBankReader, tqNormBytes, uvaLayers int) (*ResidentExperts, error) {
+	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, uvaLayers, 0, nil)
+}
+
+// NewResidentExpertsWithUVABanks loads routed expert banks onto CUDA while
+// spilling uvaBanks in down-first order (trailing layers first, col=1 before
+// col=0) into zero-copy pinned host UVA memory when uvaBanks > 0, or falling
+// back to uvaLayers policy when uvaBanks <= 0.
+func NewResidentExpertsWithUVABanks(ctx context.Context, device, hidden, width, topK, layers, experts int,
+	packing backend.ExpertPacking, spec turboquant.QuantizerSpec, read backend.ExpertBankReader, tqNormBytes, uvaLayers, uvaBanks int) (*ResidentExperts, error) {
+	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, uvaLayers, uvaBanks, nil)
+}
+
+func planUVASpillBanks(layers, uvaLayers, uvaBanks int, gateBankBytes, downBankBytes, need, available uint64) ([][2]bool, uint64) {
+	spill := make([][2]bool, layers)
+	bankBytes := [2]uint64{gateBankBytes, downBankBytes}
+	var spilledBytes uint64
+	mark := func(layer, col int) {
+		if spill[layer][col] {
+			return
+		}
+		spill[layer][col] = true
+		spilledBytes += bankBytes[col]
+	}
+	switch {
+	case uvaBanks > 0:
+		rem := min(uvaBanks, 2*layers)
+		for col := 1; col >= 0 && rem > 0; col-- {
+			for layer := layers - 1; layer >= 0 && rem > 0; layer-- {
+				mark(layer, col)
+				rem--
+			}
+		}
+	case uvaLayers > 0:
+		n := min(uvaLayers, layers)
+		for layer := layers - n; layer < layers; layer++ {
+			mark(layer, 0)
+			mark(layer, 1)
+		}
+	case uvaLayers < 0:
+		const autoReserveBytes = uint64(3968) << 20
+		if layers >= 8 && gateBankBytes+downBankBytes > 0 && uint64(available) < need+autoReserveBytes {
+			gpuNeed := need
+			for col := 1; col >= 0 && gpuNeed+autoReserveBytes > available; col-- {
+				for layer := layers - 1; layer >= 0 && gpuNeed+autoReserveBytes > available; layer-- {
+					mark(layer, col)
+					gpuNeed -= bankBytes[col]
+				}
+			}
+		}
+	}
+	return spill, spilledBytes
 }
 
 func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers, experts int,
-	packing backend.ExpertPacking, spec turboquant.QuantizerSpec, read backend.ExpertBankReader, tqNormBytes int,
+	packing backend.ExpertPacking, spec turboquant.QuantizerSpec, read backend.ExpertBankReader, tqNormBytes, uvaLayers, uvaBanks int,
 	pool *ResidentExpertBankPool) (_ *ResidentExperts, setupErr error) {
 	if _, err := backend.ParseExpertPacking(string(packing)); err != nil {
 		return nil, err
@@ -242,11 +300,20 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 		if pool != nil {
 			need -= pool.residentBytes(m.gateBytes, m.downBytes, experts)
 		}
-		if need > uint64(available) {
+		var spillBank [][2]bool
+		var spilledBytes uint64
+		if pool == nil {
+			gateBankBytes := uint64(experts) * uint64(m.gateBytes)
+			downBankBytes := uint64(experts) * uint64(m.downBytes)
+			spillBank, spilledBytes = planUVASpillBanks(layers, uvaLayers, uvaBanks, gateBankBytes, downBankBytes, need, uint64(available))
+		}
+		gpuNeed := need - spilledBytes
+		if gpuNeed > uint64(available) {
 			return fmt.Errorf("%s expert bank needs %.2f GiB of free VRAM, CUDA reports %.2f GiB on %s", packing,
-				float64(need)/(1<<30), float64(available)/(1<<30), r.stats.Device)
+				float64(gpuNeed)/(1<<30), float64(available)/(1<<30), r.stats.Device)
 		}
 		for layer := range layers {
+			layerHasUVA := false
 			for col, stride := range []int{gateOriginal, downOriginal} {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -283,6 +350,21 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 					}
 				}
 				ptr := &m.banks[layer][col]
+				useUVA := !shared && spillBank != nil && spillBank[layer][col]
+				if useUVA {
+					var hPtr unsafe.Pointer
+					if err := r.allocatePinnedUVA(&hPtr, ptr, len(data)); err != nil {
+						return fmt.Errorf("allocate pinned UVA expert bank at layer %d: %w", layer, err)
+					}
+					copy(unsafe.Slice((*byte)(hPtr), len(data)), data)
+					r.stats.ResidentExpertUVABytes += uint64(len(data))
+					r.stats.ResidentExpertUVABanks++
+					if !layerHasUVA {
+						layerHasUVA = true
+						r.stats.ResidentExpertUVALayers++
+					}
+					continue
+				}
 				if shared {
 					*ptr, err = pool.upload(layer, col, data)
 					if err != nil {

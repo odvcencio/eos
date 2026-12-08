@@ -80,12 +80,13 @@ eos serve \
   --max-length 1048576
 ```
 
-- `--qwen4-dflash-format`: `bf16` (default; `relDiff=2.0568e-05` CUDA), `q4mlp` (group-64 Q4 FC+MLP with BF16 attention/convs), `q4` (INT8 TC8 Q4 backbone), `nvfp4mlp`, or `nvfp4` (Blackwell `sm_120a` FP4 tensor core backbone).
-- `--qwen4-dflash-vocab-limit N`: optional shortlisted draft-head vocabulary size (`0` keeps full `248,320` rows; e.g. `65536` reduces `q4`/`q4mlp` round latency to **`0.91–0.93 ms/round`**).
+- `--qwen4-dflash-format`: `bf16` (default; `relDiff=2.0568e-05` CUDA), `q4mlp` (group-64 Q4 FC+MLP with BF16 attention/convs), `q4` (INT8 TC8 Q4 backbone), `nvfp4mlp` (`BF16` attention + Blackwell `sm_120a` FP4 FC+MLP), `nvfp4q4` (`Q4` attention + `sm_120a` FP4 FC+MLP), or `nvfp4` (full Blackwell `sm_120a` FP4 tensor core backbone).
+- `--qwen4-dflash-vocab-limit N`: optional shortlisted draft-head vocabulary size (`0` keeps full `248,320` rows; e.g. `65536` reduces `q4`/`nvfp4mlp` round latency to **`0.85–0.93 ms/round`** on RTX 5070 Ti and **`0.65–0.71 ms/round`** on RTX PRO 6000).
 - `--qwen4-dflash-prompt-lookup` (`true` by default when DFlash2 is enabled): bypasses DFlash2 neural drafting at `0 ms` whenever `>= 4` trailing tokens match prompt/output history.
 - `--qwen4-dflash-tree off|auto|1fork` (`off` by default): enables 1-fork / 2-branch confidence-triggered speculative tree verification across shadow DeltaNet & sparse/sliding KV banks.
 - `--qwen4-batch-dflash`: enables round-robin DFlash2 speculation across concurrent active continuous-batching scheduler requests.
 - `--qwen4-shared-format bf16|q4|nvfp4` (`bf16` by default): selects the resident shared-expert weight format on GPU (`nvfp4` targets Blackwell `sm_120a` tensor cores).
+- `--qwen4-expert-uva-layers N` (`-1` auto by default) & `--qwen4-expert-uva-banks M` (`0` = use `--qwen4-expert-uva-layers`): on CUDA, places routed-expert banks into zero-copy pinned-host UVA memory instead of VRAM in **`down`-first** order (`102.8 MiB` `down` banks from trailing layers downward before `205.5 MiB` `gate_up` banks in TQ3-log8). `-1` automatically spills just enough banks when CUDA free VRAM at startup is below `need + 3.875 GiB` (no spill on 24–96 GiB cards; auto-spills `8` `down` banks = `0.77 GiB` on 16 GiB Windows WDDM so all `40` `gate_up` banks stay in GDDR7), while `uva-layers=0` forces all 80 banks into VRAM and `uva-banks=M` pins an explicit bank count.
 - Use `--qwen4-dflash-block 8` (default) for math, reasoning, and structured output (**129.5–155.1 tok/s** on Apple M4 Pro), or `--qwen4-dflash-block 6` for open-ended code/GLSL authoring (**74.4 tok/s** on Apple M4 Pro).
 
 ### 4. Serve with Stock Qwen4 MTP or Prompt Lookup Speculative Decoding
@@ -204,6 +205,57 @@ Metal 4 kernel microbenchmarks on Apple M4 Pro (`TestQwen4MetalBatchProfile`, `v
 | `8` (`blk=8` verify) | `11.95 ms` | `11.92 ms` | **`11.78 ms`** | `11.86 ms` | `7.83 ms` | `0.51 ms` | `0.55` / `0.38` / `0.46 ms` |
 
 - `TestQwen4ProductionProfile` prefill (`tokens=512`, `groups=354`, synthetic TQ3-log8): `131.90 ms` (`3,881.7 tok/s`).
+
+### NVIDIA RTX PRO 6000 Blackwell (96 GiB VRAM · Native Linux CUDA `sm_120`/`sm_120a`)
+
+Measured live via `/v1/chat/completions` on `g4-standard-48` (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `97,887 MiB`, `--qwen4-dflash-vocab-limit 65536 --qwen4-dflash-block 8 --max-length 16384`):
+
+| Workload | `bf16` Shared + `bf16` DFlash2 | `nvfp4` Shared + `nvfp4` DFlash2 |
+| --- | ---: | ---: |
+| Math proof (`180 tok`) | `338.04 tok/s` (`158.7 ms` TTFT) | **`395.18 tok/s`** (`157.9 ms` TTFT) |
+| GLSL shader (`260 tok`) | `233.13 tok/s` (`157.9 ms` TTFT) | **`270.96 tok/s`** (`157.6 ms` TTFT) |
+| Primes counting (`120 tok`) | **`467.23 tok/s`** (`150.8 ms` TTFT) | `443.48 tok/s` (`151.4 ms` TTFT) |
+| Verbatim JSON (`200`/`167 tok`) | `409.21 tok/s` (`286.8 ms` TTFT) | **`511.47 tok/s`** (`277.9 ms` TTFT) |
+| **GPU VRAM used** (`nvidia-smi`) | `14,943 MiB` | **`14,353 MiB`** (`590 MiB` lighter) |
+
+- Kernel microbenchmarks on RTX PRO 6000: fused TQ3 Gate+Up+SwiGLU+Rotate (`TestQwen4CUDATQ3FusedGateUpBench`) **`45.2 us`** (`maxDiff=0`), real DFlash2 `short65K` round latency **`0.65 ms`** (`q4`) / **`0.67 ms`** (`nvfp4`) / **`0.68 ms`** (`q4mlp`) / **`0.71 ms`** (`nvfp4mlp`), `bf16` `248K` **`1.31–1.35 ms/round`**.
+
+### Windows 11 WSL2 RTX 5070 Ti (16 GiB WDDM · Bank-Granular Pinned-UVA Sweep)
+
+On 16 GiB Windows GPUs where desktop WDDM reserves ~1.3–2.0 GiB of VRAM, leaving all 80 TQ3 banks (`11.48 GiB`) plus dense/KV/DFlash2 in VRAM causes silent WDDM thrashing (`29.57 tok/s`). Spilling only trailing **`down` banks** (`102.8 MiB` each) into pinned-host UVA keeps all 40 wide `gate_up` banks in GDDR7 and unlocks **3.55× higher throughput** on Windows (`shared=nvfp4`, `--qwen4-dflash-vocab-limit 65536 --qwen4-dflash-block 8`):
+
+| Config (`uva` / `dflash`) | Non-Warmup Avg | `math` | `glsl` | `counting` | `verbatim` | VRAM Used / Free |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `uva-layers=0` / `q4` (WDDM thrashing) | `29.57 tok/s` | `44.74` | `18.17` | `45.29` | `50.77` | `15,260` / `736 MiB` |
+| `uva-layers=3` (6 banks: 3G+3D) / `q4` | `66.35 tok/s` | `75.49` | `45.79` | `90.28` | `117.58` | `15,015` / `981 MiB` |
+| `uva-layers=-1` (**`auto` -> 8 `down` banks**) / `q4` | **`104.95 tok/s`** | **`101.98`** | `76.47` | **`242.64`** | `126.42` | `15,445` / `551 MiB` |
+| `uva-layers=-1` (`auto` -> 8 `down` banks) / `nvfp4q4` | `91.87 tok/s` | `74.87` | `77.12` | `116.10` | `136.69` | `15,411` / `585 MiB` |
+| **`uva-banks=6` (6 `down` banks, 0.57 GiB) / `nvfp4q4`** | **`105.14 tok/s`** | `87.13` | **`94.71`** | `115.59` | **`145.04`** | `15,516` / `480 MiB` |
+
+Recommended 16 GiB Windows WSL2 launch flags (`--qwen4-expert-uva-layers -1` auto-spills 8 `down` banks in `40–41s` startup):
+
+```bash
+eos serve \
+  --listen 127.0.0.1:8080 \
+  --qwen4-cache "$eos_cache" \
+  --qwen4-expert-format tq3 \
+  --qwen4-expert-storage gpu \
+  --qwen4-tq3-norm-bytes 1 \
+  --qwen4-profile resident \
+  --qwen4-kv-format q4 \
+  --qwen4-fp16-state delta \
+  --qwen4-prefix-cache-mib 2048 \
+  --qwen4-embedding-cache-mib 512 \
+  --qwen4-shared-format nvfp4 \
+  --qwen4-dflash-dir "$eos_dflash2" \
+  --qwen4-dflash-format q4 \
+  --qwen4-dflash-vocab-limit 65536 \
+  --qwen4-dflash-prompt-lookup \
+  --qwen4-dflash-block 8 \
+  --max-length 16384
+```
+
+*(Swap `--qwen4-dflash-format nvfp4q4 --qwen4-expert-uva-banks 6` if you prefer peak open-ended code/GLSL speed at `94.71 tok/s`.)*
 
 ## Reproducible Long-Context & MTP Benchmark (Ferrous Wheel)
 
