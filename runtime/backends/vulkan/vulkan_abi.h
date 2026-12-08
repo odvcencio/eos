@@ -565,6 +565,10 @@ typedef struct VkBufferCreateInfo {
     const uint32_t*        pQueueFamilyIndices;
 } VkBufferCreateInfo;
 
+typedef struct VkBufferCopy {
+    VkDeviceSize srcOffset, dstOffset, size;
+} VkBufferCopy;
+
 typedef struct VkMemoryRequirements {
     VkDeviceSize    size;
     VkDeviceSize    alignment;
@@ -595,18 +599,25 @@ typedef struct VkMappedMemoryRange {
 #define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x00000001
 
 #define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT 0x00000020
+#define VK_BUFFER_USAGE_TRANSFER_SRC_BIT 0x00000001
+#define VK_BUFFER_USAGE_TRANSFER_DST_BIT 0x00000002
 
+#define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x00000001
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x00000002
 
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x00000004
 
 #define VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT 0x00000800
+#define VK_PIPELINE_STAGE_TRANSFER_BIT 0x00001000
 
 #define VK_PIPELINE_STAGE_HOST_BIT 0x00004000
 
 #define VK_ACCESS_HOST_READ_BIT 0x00002000
 
+#define VK_ACCESS_SHADER_READ_BIT 0x00000020
 #define VK_ACCESS_SHADER_WRITE_BIT 0x00000040
+#define VK_ACCESS_TRANSFER_READ_BIT 0x00000800
+#define VK_ACCESS_TRANSFER_WRITE_BIT 0x00001000
 
 typedef VkResult (VKAPI_PTR *PFN_vkCreateInstance)(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance);
 typedef void (VKAPI_PTR *PFN_vkDestroyInstance)(VkInstance instance, const VkAllocationCallbacks* pAllocator);
@@ -639,6 +650,7 @@ typedef void (VKAPI_PTR *PFN_vkCmdBindPipeline)(VkCommandBuffer commandBuffer, V
 typedef void (VKAPI_PTR *PFN_vkCmdBindDescriptorSets)(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets, uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets);
 typedef void (VKAPI_PTR *PFN_vkCmdPushConstants)(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size, const void* pValues);
 typedef void (VKAPI_PTR *PFN_vkCmdDispatch)(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
+typedef void (VKAPI_PTR *PFN_vkCmdCopyBuffer)(VkCommandBuffer commandBuffer, VkBuffer src, VkBuffer dst, uint32_t regionCount, const VkBufferCopy *regions);
 typedef void (VKAPI_PTR *PFN_vkCmdPipelineBarrier)(VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask, VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers, uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers);
 typedef VkResult (VKAPI_PTR *PFN_vkQueueSubmit)(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence);
 typedef VkResult (VKAPI_PTR *PFN_vkQueueWaitIdle)(VkQueue queue);

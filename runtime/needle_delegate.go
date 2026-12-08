@@ -34,13 +34,16 @@ const (
 
 // DelegateEngineConfig configures a DelegateEngine for routed LoRA surgical code editing.
 type DelegateEngineConfig struct {
-	Model           *DecoderModel
-	Tokenizer       *HFBPETokenizer
-	Registry        *NeedleIndex
-	Embedder        Embedder
-	BaseModelPath   string
-	MaxCacheNeedles int
-	UseCUDA         bool
+	Model             *DecoderModel
+	Qwen4Model        *Qwen4TextModel
+	Qwen4Fingerprints Qwen4NeedleFingerprints
+	Backend           DelegateBackend
+	Tokenizer         *HFBPETokenizer
+	Registry          *NeedleIndex
+	Embedder          Embedder
+	BaseModelPath     string
+	MaxCacheNeedles   int
+	UseCUDA           bool
 }
 
 // DelegateRequest describes a surgical edit or completion request handled by DelegateEngine.
@@ -68,23 +71,26 @@ type DelegateRequest struct {
 
 // DelegateResponse reports the routed needles, generated patch, AST/verifier status, and diagnostics.
 type DelegateResponse struct {
-	Status          string          `json:"status"`
-	Patch           string          `json:"patch"`
-	SelectedNeedles []RoutedNeedle  `json:"selected_needles,omitempty"`
-	CandidateIndex  int             `json:"candidate_index"`
-	CandidatesTried int             `json:"candidates_tried"`
-	ASTValid        bool            `json:"ast_valid"`
-	VerifierPassed  bool            `json:"verifier_passed"`
-	VerifierOutput  string          `json:"verifier_output,omitempty"`
-	Reason          string          `json:"reason,omitempty"`
-	Diagnostics     []ASTDiagnostic `json:"diagnostics,omitempty"`
-	LatencyMs       float64         `json:"latency_ms"`
+	Status           string          `json:"status"`
+	Patch            string          `json:"patch"`
+	SelectedNeedles  []RoutedNeedle  `json:"selected_needles,omitempty"`
+	CandidateIndex   int             `json:"candidate_index"`
+	CandidatesTried  int             `json:"candidates_tried"`
+	ASTValid         bool            `json:"ast_valid"`
+	VerifierPassed   bool            `json:"verifier_passed"`
+	VerifierStatus   string          `json:"verifier_status,omitempty"` // "passed", "failed", or "not_run"
+	VerifierOutput   string          `json:"verifier_output,omitempty"`
+	WinningAdapterID string          `json:"winning_adapter_id,omitempty"`
+	Reason           string          `json:"reason,omitempty"`
+	Diagnostics      []ASTDiagnostic `json:"diagnostics,omitempty"`
+	LatencyMs        float64         `json:"latency_ms"`
 }
 
 // DelegateEngine routes surgical tasks to LoRA needles, decodes candidates with AST lookahead,
 // and runs AST + substring + command verification before returning or escalating.
 type DelegateEngine struct {
 	model           *DecoderModel
+	backend         DelegateBackend
 	ownsModel       bool
 	tokenizer       *HFBPETokenizer
 	registry        *NeedleIndex
@@ -100,13 +106,26 @@ type DelegateEngine struct {
 	cacheOrder []string
 }
 
-// NewDelegateEngine initializes a DelegateEngine from an opened DecoderModel or BaseModelPath.
+// NewDelegateEngine initializes a DelegateEngine from an opened DecoderModel, Qwen4TextModel, DelegateBackend, or BaseModelPath.
 func NewDelegateEngine(cfg DelegateEngineConfig) (*DelegateEngine, error) {
 	model := cfg.Model
 	tok := cfg.Tokenizer
 	ownsModel := false
+	backendImpl := cfg.Backend
 
-	if model == nil && strings.TrimSpace(cfg.BaseModelPath) != "" {
+	maxCache := cfg.MaxCacheNeedles
+	if maxCache <= 0 {
+		maxCache = defaultDelegateMaxCacheNeedles
+	}
+
+	if backendImpl == nil && cfg.Qwen4Model != nil {
+		if tok == nil {
+			return nil, fmt.Errorf("Qwen4 delegate engine requires Tokenizer")
+		}
+		backendImpl = NewQwen4DelegateBackend(cfg.Qwen4Model, tok, maxCache, cfg.Qwen4Fingerprints)
+	}
+
+	if backendImpl == nil && model == nil && strings.TrimSpace(cfg.BaseModelPath) != "" {
 		pkg, err := LoadPretrainedLMPackage(cfg.BaseModelPath)
 		if err != nil {
 			return nil, fmt.Errorf("load base model %q: %w", cfg.BaseModelPath, err)
@@ -117,26 +136,22 @@ func NewDelegateEngine(cfg DelegateEngineConfig) (*DelegateEngine, error) {
 			tok = pkg.Tokenizer
 		}
 	}
-	if model == nil {
-		return nil, fmt.Errorf("delegate engine requires Model or BaseModelPath")
+	if backendImpl == nil && model == nil {
+		return nil, fmt.Errorf("delegate engine requires Model, Qwen4Model, Backend, or BaseModelPath")
 	}
-	if tok == nil {
+	if tok == nil && model != nil {
 		tok = model.Tokenizer
 	}
 	if tok == nil {
-		if ownsModel {
+		if ownsModel && model != nil {
 			model.Close()
 		}
 		return nil, fmt.Errorf("delegate engine requires Tokenizer")
 	}
-	if cfg.UseCUDA {
+	if cfg.UseCUDA && model != nil {
 		_ = model.TryEnableCUDA()
 	}
 
-	maxCache := cfg.MaxCacheNeedles
-	if maxCache <= 0 {
-		maxCache = defaultDelegateMaxCacheNeedles
-	}
 	reg := cfg.Registry
 	if reg == nil {
 		reg = &NeedleIndex{Version: int(needleIndexVersion)}
@@ -145,6 +160,7 @@ func NewDelegateEngine(cfg DelegateEngineConfig) (*DelegateEngine, error) {
 
 	return &DelegateEngine{
 		model:           model,
+		backend:         backendImpl,
 		ownsModel:       ownsModel,
 		tokenizer:       tok,
 		registry:        reg,
@@ -166,12 +182,16 @@ func (e *DelegateEngine) Close() error {
 	e.cacheOrder = nil
 	e.cacheMu.Unlock()
 
+	var closeErr error
+	if e.backend != nil {
+		closeErr = e.backend.Close()
+	}
 	if e.ownsModel && e.model != nil {
 		e.mu.Lock()
 		e.model.Close()
 		e.mu.Unlock()
 	}
-	return nil
+	return closeErr
 }
 
 // Registry returns the underlying NeedleIndex used for routing.
@@ -198,6 +218,9 @@ func (e *DelegateEngine) ReloadRegistry(idx *NeedleIndex) {
 	e.cache = make(map[string]*NeedlePackage)
 	e.cacheOrder = nil
 	e.cacheMu.Unlock()
+	if e.backend != nil {
+		e.backend.ClearAdapterCache()
+	}
 }
 
 // BaseModelPath returns the configured base model path, if any.
@@ -329,7 +352,7 @@ func (e *DelegateEngine) Delegate(ctx context.Context, req DelegateRequest) (Del
 	if err := ctx.Err(); err != nil {
 		return DelegateResponse{}, err
 	}
-	if e == nil || e.model == nil || e.tokenizer == nil {
+	if e == nil || (e.model == nil && e.backend == nil) || e.tokenizer == nil {
 		return DelegateResponse{}, fmt.Errorf("delegate engine is not initialized")
 	}
 
@@ -373,6 +396,25 @@ func (e *DelegateEngine) Delegate(ctx context.Context, req DelegateRequest) (Del
 	repoCtx := req.RepoCtx
 	if repoCtx == "" {
 		repoCtx = buildCompactRepoContext(req.RepoRoot, req.FilePath, lang)
+	}
+
+	if e.backend != nil {
+		// Delegate routing to NeedleIndex (without touching dense DecoderLoRAAdapter conversion);
+		// Qwen4DelegateBackend owns per-session GPU adapter leases and runs B=8 Activated LoRA TTC.
+		qwenMaxNeedles := req.MaxNeedles
+		if qwenMaxNeedles <= 0 {
+			qwenMaxNeedles = 3 // Astra's B=8 ensemble: 2 samples each from top 3 compatible Needles
+		}
+		selected, err := e.selectNeedlesMetadataOnly(ctx, req, lang, repoCtx, qwenMaxNeedles)
+		if err != nil {
+			return DelegateResponse{}, err
+		}
+		prompt := formatSurgicalNeedlePrompt(e.tokenizer, req, repoCtx)
+		resp, err := e.backend.RunDelegate(ctx, req, prompt, selected, astEntry, verifyTimeoutSec, requireVerify)
+		if err != nil {
+			return DelegateResponse{}, err
+		}
+		return finish(resp), nil
 	}
 
 	selected, adapters, err := e.selectAndLoadNeedles(ctx, req, lang, repoCtx, maxNeedles)
@@ -461,10 +503,11 @@ func (e *DelegateEngine) Delegate(ctx context.Context, req DelegateRequest) (Del
 		queryOK, queryReason := verifyCandidateTreeSitterQueriesAndScope(astEntry, req.Prefix, req.Target, patch, req.Suffix, selected)
 
 		cmdOK := true
+		cmdStatus := "not_run"
 		var cmdOut string
 		var cmdReason string
 		if astOK && substrOK && queryOK {
-			cmdOK, cmdOut, cmdReason = runCandidateShellVerifier(ctx, req, patch, selected, verifyTimeoutSec)
+			cmdStatus, cmdOK, cmdOut, cmdReason = runCandidateShellVerifierStatus(ctx, req, patch, selected, verifyTimeoutSec)
 		}
 
 		allPassed := astOK && substrOK && queryOK && cmdOK
@@ -475,6 +518,7 @@ func (e *DelegateEngine) Delegate(ctx context.Context, req DelegateRequest) (Del
 			patch:          patch,
 			astValid:       astValid,
 			verifierPassed: allPassed,
+			verifierStatus: cmdStatus,
 			verifierOutput: cmdOut,
 			diagnostics:    diags,
 			reason:         reason,
@@ -489,6 +533,7 @@ func (e *DelegateEngine) Delegate(ctx context.Context, req DelegateRequest) (Del
 				CandidatesTried: i + 1,
 				ASTValid:        outcome.astValid,
 				VerifierPassed:  true,
+				VerifierStatus:  outcome.verifierStatus,
 				VerifierOutput:  outcome.verifierOutput,
 			}), nil
 		}
@@ -521,10 +566,61 @@ func (e *DelegateEngine) Delegate(ctx context.Context, req DelegateRequest) (Del
 		CandidatesTried: candidates,
 		ASTValid:        best.astValid,
 		VerifierPassed:  false,
+		VerifierStatus:  best.verifierStatus,
 		VerifierOutput:  best.verifierOutput,
 		Reason:          best.reason,
 		Diagnostics:     best.diagnostics,
 	}), nil
+}
+
+func (e *DelegateEngine) selectNeedlesMetadataOnly(
+	ctx context.Context,
+	req DelegateRequest,
+	lang string,
+	repoCtx string,
+	maxNeedles int,
+) ([]RoutedNeedle, error) {
+	var selected []RoutedNeedle
+	if len(req.NeedleIDs) > 0 {
+		for _, id := range req.NeedleIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed == "" {
+				continue
+			}
+			entry, found := e.lookupRegistryEntry(trimmed)
+			if !found {
+				if info, err := os.Stat(trimmed); err == nil && !info.IsDir() {
+					entry = NeedleIndexEntry{
+						Spec:      NeedleSpec{ID: trimmed},
+						Path:      trimmed,
+						FileBytes: info.Size(),
+					}
+					found = true
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("needle %q not found in registry", trimmed)
+			}
+			selected = append(selected, RoutedNeedle{Entry: entry, Score: 1.0})
+		}
+		if len(selected) > 0 {
+			w := float32(1.0 / float64(len(selected)))
+			for i := range selected {
+				selected[i].Weight = w
+			}
+		}
+		return selected, nil
+	}
+	if reg := e.Registry(); reg != nil {
+		return reg.Route(ctx, e.embedder, NeedleRouteQuery{
+			Task:     req.Task,
+			Language: lang,
+			RepoCtx:  repoCtx,
+			TopK:     maxNeedles,
+			MinScore: req.MinRouteScore,
+		})
+	}
+	return nil, nil
 }
 
 func (e *DelegateEngine) selectAndLoadNeedles(
@@ -1133,6 +1229,17 @@ func runCandidateShellVerifier(
 	selected []RoutedNeedle,
 	defaultTimeoutSec int,
 ) (passed bool, output string, reason string) {
+	_, passed, output, reason = runCandidateShellVerifierStatus(ctx, req, patch, selected, defaultTimeoutSec)
+	return passed, output, reason
+}
+
+func runCandidateShellVerifierStatus(
+	ctx context.Context,
+	req DelegateRequest,
+	patch string,
+	selected []RoutedNeedle,
+	defaultTimeoutSec int,
+) (status string, passed bool, output string, reason string) {
 	cmdStr := strings.TrimSpace(req.VerifyCommand)
 	timeoutSec := req.VerifyTimeoutSec
 	if cmdStr == "" {
@@ -1147,7 +1254,7 @@ func runCandidateShellVerifier(
 		}
 	}
 	if cmdStr == "" {
-		return true, "", ""
+		return "not_run", true, "", ""
 	}
 	if timeoutSec <= 0 {
 		timeoutSec = defaultTimeoutSec
@@ -1155,7 +1262,7 @@ func runCandidateShellVerifier(
 
 	tmpDir, err := os.MkdirTemp("", "eos-needle-verify-*")
 	if err != nil {
-		return false, "", fmt.Sprintf("create verifier workspace: %v", err)
+		return "failed", false, "", fmt.Sprintf("create verifier workspace: %v", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -1178,7 +1285,7 @@ func runCandidateShellVerifier(
 	if baseDir != "" {
 		absBase, absErr := filepath.Abs(baseDir)
 		if absErr != nil {
-			return false, "", fmt.Sprintf("resolve verifier workdir %q: %v", baseDir, absErr)
+			return "failed", false, "", fmt.Sprintf("resolve verifier workdir %q: %v", baseDir, absErr)
 		}
 		cmdDir = absBase
 		if fileReq != "" {
@@ -1195,7 +1302,7 @@ func runCandidateShellVerifier(
 			if insideBase {
 				matPath, matErr := materializeCandidateWorkspace(absBase, tmpDir, relPath, candidateBytes)
 				if matErr != nil {
-					return false, "", fmt.Sprintf("materialize candidate workspace: %v", matErr)
+					return "failed", false, "", fmt.Sprintf("materialize candidate workspace: %v", matErr)
 				}
 				materializedPath = matPath
 				cmdDir = tmpDir
@@ -1207,7 +1314,7 @@ func runCandidateShellVerifier(
 			} else {
 				matPath := filepath.Join(tmpDir, filepath.Base(fileReq))
 				if writeErr := os.WriteFile(matPath, candidateBytes, 0o644); writeErr != nil {
-					return false, "", fmt.Sprintf("write candidate file: %v", writeErr)
+					return "failed", false, "", fmt.Sprintf("write candidate file: %v", writeErr)
 				}
 				materializedPath = matPath
 				fileReplacement = matPath
@@ -1215,21 +1322,21 @@ func runCandidateShellVerifier(
 		} else {
 			matPath := filepath.Join(tmpDir, "candidate.patch")
 			if writeErr := os.WriteFile(matPath, candidateBytes, 0o644); writeErr != nil {
-				return false, "", fmt.Sprintf("write candidate patch: %v", writeErr)
+				return "failed", false, "", fmt.Sprintf("write candidate patch: %v", writeErr)
 			}
 			materializedPath = matPath
 		}
 	} else if fileReq != "" {
 		matPath := filepath.Join(tmpDir, filepath.Base(fileReq))
 		if writeErr := os.WriteFile(matPath, candidateBytes, 0o644); writeErr != nil {
-			return false, "", fmt.Sprintf("write candidate file: %v", writeErr)
+			return "failed", false, "", fmt.Sprintf("write candidate file: %v", writeErr)
 		}
 		materializedPath = matPath
 		fileReplacement = matPath
 	} else {
 		matPath := filepath.Join(tmpDir, "candidate.patch")
 		if writeErr := os.WriteFile(matPath, candidateBytes, 0o644); writeErr != nil {
-			return false, "", fmt.Sprintf("write candidate patch: %v", writeErr)
+			return "failed", false, "", fmt.Sprintf("write candidate patch: %v", writeErr)
 		}
 		materializedPath = matPath
 	}
@@ -1251,11 +1358,11 @@ func runCandidateShellVerifier(
 	out := strings.TrimSpace(string(outBytes))
 	if err != nil {
 		if cmdCtx.Err() == context.DeadlineExceeded {
-			return false, out, fmt.Sprintf("verifier command timed out after %ds", timeoutSec)
+			return "failed", false, out, fmt.Sprintf("verifier command timed out after %ds", timeoutSec)
 		}
-		return false, out, fmt.Sprintf("verifier command failed: %v", err)
+		return "failed", false, out, fmt.Sprintf("verifier command failed: %v", err)
 	}
-	return true, out, ""
+	return "passed", true, out, ""
 }
 
 type delegateCandidateOutcome struct {
@@ -1263,6 +1370,7 @@ type delegateCandidateOutcome struct {
 	patch          string
 	astValid       bool
 	verifierPassed bool
+	verifierStatus string
 	verifierOutput string
 	diagnostics    []ASTDiagnostic
 	reason         string

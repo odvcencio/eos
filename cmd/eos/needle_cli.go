@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"m31labs.dev/eos/internal/qwen4checkpoint"
 	eosruntime "m31labs.dev/eos/runtime"
 )
 
@@ -294,6 +295,7 @@ func runDelegate(args []string) error {
 	fs := flag.NewFlagSet("delegate", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	modelRef := fs.String("model", "", "sealed .mll causal LM path or alias")
+	bundlePath := fs.String("bundle", "", "optional attested consumer bundle directory (resolves --model, --index, --embedder, and hardware defaults)")
 	modelsDir := fs.String("models-dir", "", "local models directory override")
 	indexPath := fs.String("index", "", "optional .eosi needle index path")
 	embedderRef := fs.String("embedder", "", "optional embedder alias or .mll path for dense needle routing")
@@ -325,8 +327,29 @@ func runDelegate(args []string) error {
 		return err
 	}
 
+	if strings.TrimSpace(*bundlePath) != "" {
+		lb, err := eosruntime.LoadConsumerBundle(*bundlePath)
+		if err != nil {
+			return fmt.Errorf("load --bundle: %w", err)
+		}
+		if strings.TrimSpace(*modelRef) == "" {
+			*modelRef = lb.BaseModelPath
+		}
+		if strings.TrimSpace(*indexPath) == "" && lb.NeedleIndexPath != "" {
+			*indexPath = lb.NeedleIndexPath
+		}
+		if strings.TrimSpace(*embedderRef) == "" && lb.EmbedderPath != "" {
+			*embedderRef = lb.EmbedderPath
+		}
+		if !*hostOnly && lb.Manifest.Runtime.HostOnly {
+			*hostOnly = true
+		}
+		if lb.Manifest.Runtime.MaxCachedNeedles > 0 && *maxCacheNeedles == 64 {
+			*maxCacheNeedles = lb.Manifest.Runtime.MaxCachedNeedles
+		}
+	}
 	if strings.TrimSpace(*modelRef) == "" {
-		return fmt.Errorf("usage: eos delegate --model <model.mll> [--index index.eosi] [--embedder alias|path.mll] --task <desc> [--lang go] [--prefix text | --prefix-file path] [--suffix text | --suffix-file path] [--candidates 4] [--ast-lookahead 4] [--verify-cmd cmd] [--json]")
+		return fmt.Errorf("usage: eos delegate (--model <model.mll> | --bundle <dir>) [--index index.eosi] [--embedder alias|path.mll] --task <desc> [--lang go] [--prefix text | --prefix-file path] [--suffix text | --suffix-file path] [--candidates 4] [--ast-lookahead 4] [--verify-cmd cmd] [--json]")
 	}
 
 	prefixText := *prefix
@@ -730,4 +753,110 @@ func runFoundryWatch(args []string) error {
 		return nil
 	}
 	return watcher.Run(ctx)
+}
+
+func runPackQwen4Needle(args []string) error {
+	fs := flag.NewFlagSet("pack-qwen4-needle", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var langList csvStringFlag
+	var tagList csvStringFlag
+	fs.Var(&langList, "lang", "target language(s) for needle routing (repeatable or comma-separated)")
+	fs.Var(&tagList, "tags", "routing tag(s) for needle metadata (repeatable or comma-separated)")
+
+	adapterDir := fs.String("adapter", "", "Hugging Face PEFT LoRA adapter directory (adapter_config.json + adapter_model.safetensors)")
+	outPath := fs.String("out", "", "output .eosn v2 needle file path")
+	qwen4Cache := fs.String("qwen4-cache", "", "optional prepared Qwen4 checkpoint cache to derive live geometry config")
+	qwen4CheckpointName := fs.String("qwen4-checkpoint", "stock", "Qwen4 checkpoint variant when --qwen4-cache is set: stock or obliterated")
+	needleID := fs.String("id", "", "needle identifier (defaults to output filename stem or adapter dir name)")
+	needleName := fs.String("name", "", "human-readable needle name")
+	desc := fs.String("desc", "", "needle task description")
+	category := fs.String("category", "", "optional needle category")
+	baseModel := fs.String("base-model", "", "optional base model identifier override")
+	activationPolicy := fs.String("activation-policy", "alora", "Activated LoRA policy: alora or full")
+	activationSuffix := fs.String("activation-suffix", "", "optional invocation suffix tokens fed after base prefix clone")
+	verifyAST := fs.Bool("verify-ast", false, "enable AST verification in needle verifier metadata")
+	verifyCmd := fs.String("verify-cmd", "", "optional shell verification command for needle metadata")
+	jsonOut := fs.Bool("json", false, "write JSON packing report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*adapterDir) == "" || strings.TrimSpace(*outPath) == "" {
+		return fmt.Errorf("usage: eos pack-qwen4-needle --adapter <peft-dir> --out <name.eosn> [--qwen4-cache dir] [--id name] [--lang go] [--tags a,b] [--desc text] [--activation-policy alora|full] [--activation-suffix text] [--verify-ast] [--verify-cmd cmd] [--json]")
+	}
+	policy := strings.ToLower(strings.TrimSpace(*activationPolicy))
+	if policy != "alora" && policy != "full" {
+		return fmt.Errorf("--activation-policy must be alora or full")
+	}
+
+	cfg := eosruntime.DefaultQwen435BTextConfig()
+	if strings.TrimSpace(*qwen4Cache) != "" {
+		ckpt, err := qwen4checkpoint.Resolve(*qwen4CheckpointName)
+		if err != nil {
+			return err
+		}
+		src, err := qwen4checkpoint.OpenCheckpoint(context.Background(), *qwen4Cache, ckpt)
+		if err != nil {
+			return fmt.Errorf("open Qwen4 cache for geometry: %w", err)
+		}
+		cfg = src.Config
+	}
+
+	id := strings.TrimSpace(*needleID)
+	if id == "" {
+		id = strings.TrimSuffix(filepath.Base(*outPath), filepath.Ext(*outPath))
+	}
+	name := strings.TrimSpace(*needleName)
+	if name == "" {
+		name = id
+	}
+	override := eosruntime.Qwen4NeedleV2Spec{
+		NeedleSpec: eosruntime.NeedleSpec{
+			ID:          id,
+			Name:        name,
+			Description: strings.TrimSpace(*desc),
+			Category:    strings.TrimSpace(*category),
+			BaseModel:   strings.TrimSpace(*baseModel),
+			Languages:   langList,
+			Tags:        tagList,
+			Verifier: eosruntime.NeedleVerifierSpec{
+				VerifyAST: *verifyAST,
+				Command:   strings.TrimSpace(*verifyCmd),
+			},
+		},
+		ActivationPolicy: policy,
+		ActivationSuffix: *activationSuffix,
+	}
+
+	pkg, err := eosruntime.ImportQwen4NeedleV2FromPEFT(*adapterDir, cfg, override)
+	if err != nil {
+		return err
+	}
+	if err := eosruntime.SaveQwen4NeedleV2(*outPath, pkg); err != nil {
+		return err
+	}
+	st, statErr := os.Stat(*outPath)
+	fileBytes := int64(0)
+	if statErr == nil {
+		fileBytes = st.Size()
+	}
+
+	if *jsonOut {
+		return writeJSON(os.Stdout, map[string]any{
+			"status":            "ok",
+			"id":                pkg.Spec.ID,
+			"out":               *outPath,
+			"file_bytes":        fileBytes,
+			"projections":       len(pkg.Tensors),
+			"rank":              pkg.Spec.Rank,
+			"alpha":             pkg.Spec.Alpha,
+			"targets":           pkg.Spec.Targets,
+			"geometry_hash":     pkg.Spec.GeometryHash,
+			"operator_abi":      pkg.Spec.OperatorABI,
+			"activation_policy": pkg.Spec.ActivationPolicy,
+			"payload_sha256":    pkg.PayloadSHA256,
+		})
+	}
+	fmt.Printf("packed Qwen4 needle %q -> %s (%d bytes, projections=%d, rank=%d, alpha=%g, policy=%s, sha256=%s)\n",
+		pkg.Spec.ID, *outPath, fileBytes, len(pkg.Tensors), pkg.Spec.Rank, pkg.Spec.Alpha, pkg.Spec.ActivationPolicy, pkg.PayloadSHA256[:16])
+	return nil
 }

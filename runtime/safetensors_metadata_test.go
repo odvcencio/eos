@@ -270,6 +270,35 @@ func TestLoadSafeTensorDataCopiesExactBytes(t *testing.T) {
 	}
 }
 
+func TestLoadSafeTensorAxis0(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "model.safetensors")
+	payload := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
+	header := map[string]any{
+		"prefix": map[string]any{"dtype": "BF16", "shape": []int64{1}, "data_offsets": []int64{0, 2}},
+		"bank":   map[string]any{"dtype": "BF16", "shape": []int64{3, 1, 2}, "data_offsets": []int64{2, 14}},
+	}
+	if err := writeSafeTensorsFixture(path, header, payload); err != nil {
+		t.Fatal(err)
+	}
+	collection, err := ReadSafeTensorsCollectionFromDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := LoadSafeTensorAxis0(collection, dir, "bank", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data.Bytes, payload[6:10]) || !slices.Equal(data.Shape, []int64{1, 2}) || data.ByteLength != 4 {
+		t.Fatalf("unexpected leading-axis slice: %+v", data)
+	}
+	for _, index := range []int64{-1, 3} {
+		if _, err := LoadSafeTensorAxis0(collection, dir, "bank", index); err == nil {
+			t.Fatalf("leading-axis index %d should fail", index)
+		}
+	}
+}
+
 func TestLoadSafeTensorFloat32DataDecodesF32F16AndBF16(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "model.safetensors")

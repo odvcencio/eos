@@ -176,6 +176,16 @@ func (e *executor) dispatchKernel(_ context.Context, kernel eosartifact.Kernel, 
 	if err != nil {
 		return backend.KernelDispatchResult{}, err
 	}
+	if meta["device_execution"] == true {
+		var uploaded, downloaded int64
+		for _, input := range inputs {
+			uploaded += tensorFloat32Bytes(input)
+		}
+		for _, output := range out {
+			downloaded += tensorFloat32Bytes(output)
+		}
+		meta["upload_bytes"], meta["download_bytes"], meta["sync_count"] = uploaded, downloaded, 1
+	}
 	return backend.KernelDispatchResult{
 		Outputs:      out,
 		VariantEntry: prog.Compiled.Entry,
@@ -193,15 +203,12 @@ func (e *executor) dispatchStep(_ context.Context, step eosartifact.Step, output
 		if !supportsBuiltinMatMul(inputs) {
 			return backend.StepDispatchResult{}, false, nil
 		}
-		result, err := e.device.runMatMul(inputs, outputType)
+		scale, err := backend.MatMulOutputScale(inputs[1], step.Attributes)
 		if err != nil {
-			return backend.StepDispatchResult{}, false, err
+			return backend.StepDispatchResult{}, true, err
 		}
-		result, err = backend.ApplyMatMulAttributesToResult(inputs[0], inputs[1], step.Attributes, result)
-		if err != nil {
-			return backend.StepDispatchResult{}, false, err
-		}
-		return result, true, nil
+		result, err := e.device.runMatMulWithBuffers(inputs, outputType, false, false, nil, nil, scale)
+		return result, true, err
 	default:
 		return backend.StepDispatchResult{}, false, nil
 	}

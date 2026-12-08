@@ -246,17 +246,42 @@ func (w *LinearWeight) MatVec(dst, x, bias []float32) {
 	if w == nil || w.Rows <= 0 || w.Cols <= 0 {
 		return
 	}
+	w.MatVecRows(dst, x, bias, 0, w.Rows)
+}
+
+// MatVecRows computes dst = W[rowStart:rowStart+rowCount] * x (+ bias slice if non-nil).
+func (w *LinearWeight) MatVecRows(dst, x, bias []float32, rowStart, rowCount int) {
+	if w == nil || rowCount <= 0 || w.Cols <= 0 || rowStart < 0 || rowStart+rowCount > w.Rows {
+		return
+	}
 	gs := w.GroupSize
 	if gs <= 0 {
 		gs = defaultLinearWeightGroupSize
 	}
+	var biasSlice []float32
+	if bias != nil {
+		biasSlice = bias[rowStart : rowStart+rowCount]
+	}
 	switch w.Format {
 	case WeightFormatF32:
-		backend.MatVecF32(dst, w.F32, x, bias, w.Rows, w.Cols)
+		backend.MatVecF32(dst, w.F32[rowStart*w.Cols:(rowStart+rowCount)*w.Cols], x, biasSlice, rowCount, w.Cols)
 	case WeightFormatQ8:
-		backend.MatVecQ8(dst, w.Q8, w.Scales, x, bias, w.Rows, w.Cols, gs)
+		groupsPerRow := (w.Cols + gs - 1) / gs
+		backend.MatVecQ8(
+			dst,
+			w.Q8[rowStart*w.Cols:(rowStart+rowCount)*w.Cols],
+			w.Scales[rowStart*groupsPerRow:(rowStart+rowCount)*groupsPerRow],
+			x, biasSlice, rowCount, w.Cols, gs,
+		)
 	case WeightFormatQ4:
-		backend.MatVecQ4(dst, w.Q4, w.Scales, x, bias, w.Rows, w.Cols, gs)
+		bytesPerRow := (w.Cols + 1) / 2
+		groupsPerRow := (w.Cols + gs - 1) / gs
+		backend.MatVecQ4(
+			dst,
+			w.Q4[rowStart*bytesPerRow:(rowStart+rowCount)*bytesPerRow],
+			w.Scales[rowStart*groupsPerRow:(rowStart+rowCount)*groupsPerRow],
+			x, biasSlice, rowCount, w.Cols, gs,
+		)
 	}
 }
 
@@ -274,6 +299,7 @@ type DecoderConfig struct {
 	RMSNormEps            float64 `json:"rms_norm_eps"`
 	RopeTheta             float64 `json:"rope_theta"`
 	TieWordEmbeddings     bool    `json:"tie_word_embeddings"`
+	EmbeddingOnly         bool    `json:"embedding_only,omitempty"`
 	UseQKVBiases          bool    `json:"use_qkv_biases"`
 	UseQKNorm             bool    `json:"use_qk_norm"`
 	LoopStart             int     `json:"loop_start,omitempty"`
@@ -491,8 +517,11 @@ type DecoderModel struct {
 
 	invFreq []float64
 
-	cudaMu sync.RWMutex
-	cuda   *cudaDecoderState
+	deviceMu      sync.RWMutex
+	cuda          *cudaDecoderState
+	portable      *portableDecoderState
+	logitRowStart int
+	logitRowCount int
 
 	loraMu      sync.RWMutex
 	activeLoRAs []DecoderLoRAAdapter
@@ -513,10 +542,11 @@ func NewDecoderModel(cfg DecoderConfig, embed *LinearWeight, layers []DecoderLay
 		return nil, fmt.Errorf("final norm len = %d, want %d", len(norm), cfg.HiddenSize)
 	}
 	if lmHead == nil {
-		if !cfg.TieWordEmbeddings {
+		if cfg.TieWordEmbeddings {
+			lmHead = embed
+		} else if !cfg.EmbeddingOnly {
 			return nil, fmt.Errorf("lm_head is required when tie_word_embeddings is false")
 		}
-		lmHead = embed
 	} else if lmHead.Rows != cfg.VocabSize || lmHead.Cols != cfg.HiddenSize {
 		return nil, fmt.Errorf("lm_head shape mismatch: want [%d, %d]", cfg.VocabSize, cfg.HiddenSize)
 	}
@@ -795,8 +825,11 @@ func (m *DecoderModel) SetLoRA(adapters []DecoderLoRAAdapter) error {
 	}
 	cloned := cloneDecoderLoRAAdapters(adapters)
 
-	m.cudaMu.RLock()
-	defer m.cudaMu.RUnlock()
+	m.deviceMu.RLock()
+	defer m.deviceMu.RUnlock()
+	if m.portable != nil && len(cloned) != 0 {
+		return fmt.Errorf("%s decoder does not support LoRA adapters", m.portable.kind)
+	}
 	m.loraMu.Lock()
 	defer m.loraMu.Unlock()
 
@@ -812,8 +845,8 @@ func (m *DecoderModel) ClearLoRA() {
 	if m == nil {
 		return
 	}
-	m.cudaMu.RLock()
-	defer m.cudaMu.RUnlock()
+	m.deviceMu.RLock()
+	defer m.deviceMu.RUnlock()
 	m.loraMu.Lock()
 	defer m.loraMu.Unlock()
 
@@ -844,7 +877,10 @@ func (m *DecoderModel) NewKVCache(mode KVCacheMode, tqBits int, maxSeqLen int) (
 	for l := 0; l < logical; l++ {
 		windows[l] = m.Config.WindowForLayer(l)
 	}
-	return NewDecoderKVCache(DecoderKVCacheConfig{
+	m.deviceMu.RLock()
+	lazyDense := m.portable != nil
+	m.deviceMu.RUnlock()
+	return newDecoderKVCache(DecoderKVCacheConfig{
 		NumLayers:      logical,
 		NumKVHeads:     m.Config.NumKeyValueHeads,
 		HeadDim:        m.Config.HeadDim,
@@ -852,11 +888,11 @@ func (m *DecoderModel) NewKVCache(mode KVCacheMode, tqBits int, maxSeqLen int) (
 		Mode:           mode,
 		TurboQuantBits: tqBits,
 		LayerWindows:   windows,
-	})
+	}, lazyDense)
 }
 
 // ForwardLastHidden returns the last token's final RMS-normalized hidden state
-// using CUDA when enabled. It does not require an LM head.
+// using the active decoder backend. It does not require an LM head.
 func (m *DecoderModel) ForwardLastHidden(tokenIDs []int) ([]float32, error) {
 	if m == nil {
 		return nil, fmt.Errorf("nil decoder model")
@@ -868,6 +904,9 @@ func (m *DecoderModel) ForwardLastHidden(tokenIDs []int) ([]float32, error) {
 		if id < 0 || id >= m.Config.VocabSize || id > math.MaxInt32 {
 			return nil, fmt.Errorf("decoder token[%d] has invalid ID %d", i, id)
 		}
+	}
+	if hidden, usedDevice, err := m.tryPortableHidden(tokenIDs); usedDevice {
+		return hidden, err
 	}
 	if hidden, usedCUDA, err := m.tryForwardLastHiddenCUDA(tokenIDs); usedCUDA {
 		return hidden, err
@@ -903,17 +942,78 @@ func (m *DecoderModel) Prefill(tokens []int32, cache *DecoderKVCache) ([]float32
 	if err := m.validateCache(cache); err != nil {
 		return nil, err
 	}
-	if m.shouldUseCUDA(nil, cache) {
-		return m.prefillCUDA(tokens, cache)
+	return m.runDecoderTokens(tokens, cache, m.shouldUseCUDA(nil, cache))
+}
+
+// SetLogitRowRange restricts LM-head projection and returned logits to the
+// contiguous row slice [start, start+count). Passing count <= 0 resets to the
+// full vocabulary [0, Config.VocabSize).
+func (m *DecoderModel) SetLogitRowRange(start, count int) error {
+	if m == nil {
+		return fmt.Errorf("nil decoder model")
 	}
-	return m.prefillCPU(tokens, cache)
+	if count <= 0 {
+		start, count = 0, 0
+	} else {
+		if start < 0 || start+count > m.Config.VocabSize {
+			return fmt.Errorf("logit row range [%d, %d) out of vocab [0, %d)", start, start+count, m.Config.VocabSize)
+		}
+		if start == 0 && count == m.Config.VocabSize {
+			count = 0
+		}
+	}
+	m.deviceMu.Lock()
+	defer m.deviceMu.Unlock()
+	if err := m.setLogitRowRangeCUDALocked(start, count); err != nil {
+		return err
+	}
+	m.logitRowStart = start
+	m.logitRowCount = count
+	return nil
+}
+
+// LogitRowRange returns the active LM-head row slice [start, start+count).
+// When full-vocabulary output is active, returns (0, Config.VocabSize).
+func (m *DecoderModel) LogitRowRange() (start, count int) {
+	if m == nil {
+		return 0, 0
+	}
+	m.deviceMu.RLock()
+	start, count = m.logitRowStart, m.logitRowCount
+	m.deviceMu.RUnlock()
+	if count <= 0 {
+		return 0, m.Config.VocabSize
+	}
+	return start, count
+}
+
+func (m *DecoderModel) runDecoderTokens(tokens []int32, cache *DecoderKVCache, useCUDA bool) ([]float32, error) {
+	return m.runDecoderTokensInto(tokens, cache, useCUDA, nil)
+}
+
+func (m *DecoderModel) runDecoderTokensInto(tokens []int32, cache *DecoderKVCache, useCUDA bool, dst []float32) ([]float32, error) {
+	if logits, usedDevice, err := m.tryPortableForward(tokens, cache); usedDevice {
+		return logits, err
+	}
+	if useCUDA {
+		return m.prefillCUDAInto(tokens, cache, dst)
+	}
+	return m.prefillCPUInto(tokens, cache, dst)
 }
 
 func (m *DecoderModel) prefillCPU(tokens []int32, cache *DecoderKVCache) ([]float32, error) {
+	return m.prefillCPUInto(tokens, cache, nil)
+}
+
+func (m *DecoderModel) prefillCPUInto(tokens []int32, cache *DecoderKVCache, dst []float32) ([]float32, error) {
 	var logits []float32
 	for i, tok := range tokens {
 		computeLogits := i == len(tokens)-1
-		stepLogits, err := m.forwardToken(tok, cache, computeLogits)
+		var stepDst []float32
+		if computeLogits {
+			stepDst = dst
+		}
+		stepLogits, err := m.forwardTokenInto(tok, cache, computeLogits, stepDst)
 		if err != nil {
 			return nil, fmt.Errorf("prefill token[%d]=%d: %w", i, tok, err)
 		}
@@ -923,8 +1023,14 @@ func (m *DecoderModel) prefillCPU(tokens []int32, cache *DecoderKVCache) ([]floa
 }
 
 // DecodeStep advances the decoder by one token at the current cache position
-// and returns the next-token logits [VocabSize].
+// and returns the next-token logits [VocabSize] (or the active logit row slice).
 func (m *DecoderModel) DecodeStep(token int32, cache *DecoderKVCache) ([]float32, error) {
+	return m.DecodeStepInto(token, cache, nil)
+}
+
+// DecodeStepInto advances the decoder by one token and writes the next-token
+// logits into dst (reusing its backing array when cap(dst) suffices).
+func (m *DecoderModel) DecodeStepInto(token int32, cache *DecoderKVCache, dst []float32) ([]float32, error) {
 	if m == nil {
 		return nil, fmt.Errorf("nil decoder model")
 	}
@@ -934,10 +1040,7 @@ func (m *DecoderModel) DecodeStep(token int32, cache *DecoderKVCache) ([]float32
 	if err := m.validateCache(cache); err != nil {
 		return nil, err
 	}
-	if m.shouldUseCUDA(nil, cache) {
-		return m.decodeStepCUDA(token, cache)
-	}
-	return m.forwardToken(token, cache, true)
+	return m.runDecoderTokensInto([]int32{token}, cache, m.shouldUseCUDA(nil, cache), dst)
 }
 
 func (m *DecoderModel) validateCache(cache *DecoderKVCache) error {
@@ -954,7 +1057,39 @@ func (m *DecoderModel) validateCache(cache *DecoderKVCache) error {
 	return nil
 }
 
+// ForwardTokenMaxLayers runs a partial-depth forward pass over the first maxLayers
+// logical layers (appending KV entries only to layers [0, maxLayers)) and projects
+// the resulting hidden state through the final RMSNorm, LMHead, and optional logit softcap.
+func (m *DecoderModel) ForwardTokenMaxLayers(token int32, cache *DecoderKVCache, maxLayers int) ([]float32, error) {
+	if m == nil {
+		return nil, fmt.Errorf("nil decoder model")
+	}
+	if cache == nil {
+		return nil, fmt.Errorf("ForwardTokenMaxLayers requires non-nil DecoderKVCache")
+	}
+	if err := m.validateCache(cache); err != nil {
+		return nil, err
+	}
+	total := m.Config.LogicalLayers()
+	if maxLayers <= 0 || maxLayers > total {
+		return nil, fmt.Errorf("ForwardTokenMaxLayers: maxLayers=%d out of range [1, %d]", maxLayers, total)
+	}
+	layers := make([]int, maxLayers)
+	for i := 0; i < maxLayers; i++ {
+		layers[i] = i
+	}
+	return m.forwardTokenSubset(token, cache, layers, true, nil)
+}
+
 func (m *DecoderModel) forwardToken(token int32, cache *DecoderKVCache, computeLogits bool) ([]float32, error) {
+	return m.forwardTokenSubset(token, cache, nil, computeLogits, nil)
+}
+
+func (m *DecoderModel) forwardTokenInto(token int32, cache *DecoderKVCache, computeLogits bool, dst []float32) ([]float32, error) {
+	return m.forwardTokenSubset(token, cache, nil, computeLogits, dst)
+}
+
+func (m *DecoderModel) forwardTokenSubset(token int32, cache *DecoderKVCache, layerIndices []int, computeLogits bool, dst []float32) ([]float32, error) {
 	if token < 0 || int(token) >= m.Config.VocabSize {
 		return nil, fmt.Errorf("token ID %d out of vocab range [0, %d)", token, m.Config.VocabSize)
 	}
@@ -966,7 +1101,10 @@ func (m *DecoderModel) forwardToken(token int32, cache *DecoderKVCache, computeL
 	headsPerKV := m.Config.NumAttentionHeads / m.Config.NumKeyValueHeads
 	eps := float32(m.Config.RMSNormEps)
 	attnScale := float32(1.0 / math.Sqrt(float64(m.Config.HeadDim)))
-	logicalLayers := m.Config.LogicalLayers()
+	numSteps := m.Config.LogicalLayers()
+	if layerIndices != nil {
+		numSteps = len(layerIndices)
+	}
 
 	x := make([]float32, hidden)
 	if err := m.EmbedTokens.LookupRow(int(token), x); err != nil {
@@ -987,7 +1125,11 @@ func (m *DecoderModel) forwardToken(token int32, cache *DecoderKVCache, computeL
 	loras := m.activeLoRAs
 	m.loraMu.RUnlock()
 
-	for l := 0; l < logicalLayers; l++ {
+	for step := 0; step < numSteps; step++ {
+		l := step
+		if layerIndices != nil {
+			l = layerIndices[step]
+		}
 		physIdx := m.Config.LogicalPhysicalLayer(l)
 		layer := &m.Layers[physIdx]
 		pos := cache.SeqLen(l)
@@ -1074,8 +1216,14 @@ func (m *DecoderModel) forwardToken(token int32, cache *DecoderKVCache, computeL
 	}
 
 	rmsNormInto(xNorm, x, m.Norm, eps)
-	logits := make([]float32, m.Config.VocabSize)
-	m.LMHead.MatVec(logits, xNorm, nil)
+	rowStart, rowCount := m.LogitRowRange()
+	var logits []float32
+	if cap(dst) >= rowCount {
+		logits = dst[:rowCount]
+	} else {
+		logits = make([]float32, rowCount)
+	}
+	m.LMHead.MatVecRows(logits, xNorm, nil, rowStart, rowCount)
 	if m.Config.FinalLogitSoftcap > 0 {
 		capVal := m.Config.FinalLogitSoftcap
 		for i, v := range logits {
@@ -1223,8 +1371,9 @@ type GenerateOptions struct {
 	KVCacheMode      KVCacheMode
 	TurboQuantBits   int
 	ASTHook          ASTDecodeHook
-	ASTLookaheadTopK int
-	UseCUDA          *bool
+	ASTLookaheadTopK  int
+	UseCUDA           *bool
+	KeepSpecialTokens bool
 }
 
 // GenerateResult contains the generated token IDs, decoded text, and stopping metadata.
@@ -1302,13 +1451,7 @@ func (m *DecoderModel) Generate(promptTokens []int32, opts GenerateOptions) (Gen
 	}
 	rng := rand.New(rand.NewSource(seed))
 
-	var logits []float32
-	var err error
-	if useCUDA {
-		logits, err = m.prefillCUDA(promptTokens, cache)
-	} else {
-		logits, err = m.prefillCPU(promptTokens, cache)
-	}
+	logits, err := m.runDecoderTokens(promptTokens, cache, useCUDA)
 	if err != nil {
 		return GenerateResult{}, err
 	}
@@ -1368,11 +1511,7 @@ func (m *DecoderModel) Generate(promptTokens []int32, opts GenerateOptions) (Gen
 			stopReason = "max_seq_len"
 			break
 		}
-		if useCUDA {
-			logits, err = m.decodeStepCUDA(nextID, cache)
-		} else {
-			logits, err = m.forwardToken(nextID, cache, true)
-		}
+		logits, err = m.runDecoderTokens([]int32{nextID}, cache, useCUDA)
 		if err != nil {
 			return GenerateResult{}, err
 		}
@@ -1485,13 +1624,14 @@ type tokenProb struct {
 }
 
 func sampleLogits(logits []float32, temperature float64, topK int, topP float64, rng *rand.Rand) int32 {
-	if len(logits) == 0 {
+	n := len(logits)
+	if n == 0 {
 		return 0
 	}
 	if temperature <= 0 {
 		bestID := 0
 		bestVal := logits[0]
-		for i := 1; i < len(logits); i++ {
+		for i := 1; i < n; i++ {
 			if logits[i] > bestVal {
 				bestVal = logits[i]
 				bestID = i
@@ -1500,20 +1640,85 @@ func sampleLogits(logits []float32, temperature float64, topK int, topP float64,
 		return int32(bestID)
 	}
 
-	cands := make([]tokenProb, len(logits))
 	invTemp := 1.0 / temperature
-	for i, v := range logits {
-		cands[i] = tokenProb{id: int32(i), prob: float64(v) * invTemp}
-	}
+	var cands []tokenProb
 
-	if topK > 0 && topK < len(cands) {
+	if topK > 0 && topK < n {
+		// O(V log K) min-heap selection avoids allocating and sorting 248k entries on every token.
+		cands = make([]tokenProb, 0, topK)
+		worse := func(a, b tokenProb) bool {
+			if a.prob != b.prob {
+				return a.prob < b.prob
+			}
+			return a.id > b.id
+		}
+		siftUp := func(idx int) {
+			for idx > 0 {
+				parent := (idx - 1) >> 1
+				if !worse(cands[idx], cands[parent]) {
+					break
+				}
+				cands[idx], cands[parent] = cands[parent], cands[idx]
+				idx = parent
+			}
+		}
+		siftDown := func(idx int) {
+			for {
+				left := idx*2 + 1
+				if left >= len(cands) {
+					break
+				}
+				smallest := left
+				if right := left + 1; right < len(cands) && worse(cands[right], cands[left]) {
+					smallest = right
+				}
+				if !worse(cands[smallest], cands[idx]) {
+					break
+				}
+				cands[idx], cands[smallest] = cands[smallest], cands[idx]
+				idx = smallest
+			}
+		}
+		for i := 0; i < topK; i++ {
+			cands = append(cands, tokenProb{id: int32(i), prob: float64(logits[i])})
+			siftUp(i)
+		}
+		minProb := cands[0].prob
+		minID := cands[0].id
+		for i := topK; i < n; i++ {
+			v := float64(logits[i])
+			if v < minProb || (v == minProb && int32(i) > minID) {
+				continue
+			}
+			cands[0] = tokenProb{id: int32(i), prob: v}
+			siftDown(0)
+			minProb = cands[0].prob
+			minID = cands[0].id
+		}
+		for i := range cands {
+			cands[i].prob *= invTemp
+		}
 		sort.Slice(cands, func(i, j int) bool {
 			if cands[i].prob != cands[j].prob {
 				return cands[i].prob > cands[j].prob
 			}
 			return cands[i].id < cands[j].id
 		})
-		cands = cands[:topK]
+	} else {
+		maxRaw := float64(logits[0])
+		for i := 1; i < n; i++ {
+			if v := float64(logits[i]); v > maxRaw {
+				maxRaw = v
+			}
+		}
+		// Keep only entries within 30 nats of max scaled logit (exp(-30) < 1e-13).
+		rawCutoff := maxRaw - 30.0*temperature
+		cands = make([]tokenProb, 0, min(n, 256))
+		for i, v := range logits {
+			if float64(v) >= rawCutoff {
+				cands = append(cands, tokenProb{id: int32(i), prob: float64(v) * invTemp})
+			}
+		}
 	}
 
 	maxLogit := cands[0].prob
@@ -1534,7 +1739,7 @@ func sampleLogits(logits []float32, temperature float64, topK int, topP float64,
 	}
 
 	if topP > 0 && topP < 1.0 {
-		if topK <= 0 || topK >= len(logits) {
+		if topK <= 0 || topK >= n {
 			sort.Slice(cands, func(i, j int) bool {
 				if cands[i].prob != cands[j].prob {
 					return cands[i].prob > cands[j].prob

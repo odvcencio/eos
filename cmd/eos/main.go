@@ -203,6 +203,8 @@ func run(args []string) error {
 		return runImportLM(args[1:])
 	case "generate-lm":
 		return runGenerateLM(args[1:])
+	case "qwen4":
+		return runQwen4(args[1:])
 	case "train-byte-bpe":
 		return runTrainByteBPE(args[1:])
 	case "tokenize-corpus":
@@ -233,6 +235,8 @@ func run(args []string) error {
 		return runFoundryWatch(args[1:])
 	case "export-needle-hf":
 		return runExportNeedleHF(args[1:])
+	case "pack-qwen4-needle":
+		return runPackQwen4Needle(args[1:])
 	case "mcp":
 		return runMCP(args[1:])
 	case "arbiter-plugin":
@@ -9374,6 +9378,7 @@ func printUsage() {
 	fmt.Println("  eos embed-static [--dim N] [--json] <static.mll> <text...>")
 	fmt.Println("  eos eval-retrieval-static [--dim N] [--split test] [--top-k 100] [--turboquant-bits 0|4|5|8] [--hybrid] [--hybrid-alpha 0.5] [--max-docs N] [--max-queries N] [--batch-size 256] [--json] <static.mll> <beir-dataset-dir>")
 	fmt.Println("  eos import-lm --source <hf-snapshot-dir> --out <model.mll> [--quant f32|q8|q4] [--group-size 64] [--model-name name] [--json]")
+	fmt.Println("  eos qwen4 prepare|generate|gpu-check [options]")
 	fmt.Println("  eos generate-lm --model <model.mll> [--prompt text | --prompt-file path] [--suffix text] [--lang go|python] [--ast-lookahead K] [--max-tokens 64] [--temperature 0] [--kv-mode dense|turboquant] [--kv-bits 4|8] [--host-only] [--json]")
 	fmt.Println("  eos train-byte-bpe --corpus <path[,path2]> --out <tokenizer.json> [--vocab-size 8192] [--min-freq 2] [--workers N] [--json]")
 	fmt.Println("  eos tokenize-corpus --corpus <path[,path2]> --tokenizer <tokenizer.json> --out-dir <shards-dir> [--shard-tokens 100000000] [--mask-prompt] [--workers N] [--json]")
@@ -9390,6 +9395,7 @@ func printUsage() {
 	fmt.Println("  eos foundry-mint --base <model.mll> --blueprint <foundry.json> --out <pack-dir> [--quant q4|q8|f32] [--embed-format f32|q8|tq4|tq3|tq_mrl] [--endpoint <v1-url>] [--teacher <model>] [--embedder <embed.mll>] [--json]")
 	fmt.Println("  eos foundry-watch --base <model.mll> [--foundry-dir .eos-foundry] [--embedder <embed.mll>] [--quant q4] [--embed-format tq_mrl] [--once] [--json]")
 	fmt.Println("  eos export-needle-hf --needle <file.needle|dir> --out <peft-dir> [--dtype bf16|f32] [--json]")
+	fmt.Println("  eos pack-qwen4-needle --adapter <peft-dir> --out <name.eosn> [--qwen4-cache dir] [--id name] [--lang go] [--tags a,b] [--activation-policy alora|full] [--json]")
 	fmt.Println("  eos mcp --model <base.mll> [--index <needle.idx>] [--embedder <embed.mll>] [--host-only]")
 	fmt.Println("  eos arbiter-plugin [--listen :9090] [--model <base.mll>] [--index <needle.idx>] [--embedder <embed.mll>] [--frontier-endpoint <url>] [--foundry-dir .eos-foundry]")
 	fmt.Println("  eos fit-pretrained-bert-projection-head --weights-json weights.json --out head.mll [metadata flags]")

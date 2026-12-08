@@ -344,6 +344,34 @@ func matVecQ8Scalar(dst []float32, q8 []int8, scales, x, bias []float32, rows, c
 	}
 }
 
+// CopyQ4MatVecInput keeps the activation rounding used by the CPU Q4 matvec
+// when the same weights are evaluated by a device kernel taking float32 input.
+func CopyQ4MatVecInput(dst, x []float32, groupSize int) {
+	if groupSize <= 0 {
+		groupSize = 64
+	}
+	if !Q4MatVecQuantizesInput(len(x), groupSize) {
+		copy(dst, x)
+		return
+	}
+	scratch := q4ScratchPool.Get().(*q4QuantScratch)
+	quantizeXForQ4(x, groupSize, scratch)
+	for i, scale := range scratch.xScales {
+		start := i * (groupSize / 2)
+		for j := start; j < start+groupSize/2; j++ {
+			dst[2*j] = float32(scratch.xEven[j]) * scale
+			dst[2*j+1] = float32(scratch.xOdd[j]) * scale
+		}
+	}
+	q4ScratchPool.Put(scratch)
+}
+
+// Q4MatVecQuantizesInput reports whether the active CPU Q4 path rounds
+// activations to signed eight bits per group before projection.
+func Q4MatVecQuantizesInput(cols, groupSize int) bool {
+	return !forceScalar.Load() && simdAVX2FMA && groupSize == 64 && cols >= 64 && cols%64 == 0
+}
+
 // MatVecQ4 computes dst = dequant(q4, scales) * x (+ bias if non-nil).
 func MatVecQ4(dst []float32, q4 []byte, scales, x, bias []float32, rows, cols, groupSize int) {
 	if rows <= 0 || cols <= 0 {
@@ -352,7 +380,7 @@ func MatVecQ4(dst []float32, q4 []byte, scales, x, bias []float32, rows, cols, g
 	if groupSize <= 0 {
 		groupSize = 64
 	}
-	if forceScalar.Load() || !simdAVX2FMA || groupSize != 64 || cols < 64 || cols%64 != 0 {
+	if !Q4MatVecQuantizesInput(cols, groupSize) {
 		matVecQ4Scalar(dst, q4, scales, x, bias, rows, cols, groupSize)
 		return
 	}

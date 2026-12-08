@@ -22,6 +22,9 @@ func dotF32Rows4AVX2(w0, w1, w2, w3, x *float32, n int, dst *float32)
 func q4GroupDotRows2AVX2(w0, w1 *byte, scales0, scales1 *float32, xEven, xOdd *int8, xScales *float32, xSums *int32, groups int, dst *float32)
 
 //go:noescape
+func q4GroupDotRows4AVX2(w *byte, scales *float32, xEven, xOdd *int8, xScales *float32, xSums *int32, cols, groups int, dst *float32)
+
+//go:noescape
 func q8GroupDotRows2AVX2(w0, w1 *int8, scales0, scales1 *float32, xq *int8, xScales *float32, groups int, dst *float32)
 
 func dotF32RowArch(a, b []float32) float32 {
@@ -89,9 +92,18 @@ func matVecQ4SIMDRange(dst []float32, q4 []byte, scales []float32, xEven, xOdd [
 	xoPtr := unsafe.SliceData(xOdd)
 	xsPtr := unsafe.SliceData(xScales)
 	xsumPtr := unsafe.SliceData(xSums)
-	var tmp [2]float32
+	var tmp [4]float32
 
 	r := rStart
+	for ; r+3 < rEnd; r += 4 {
+		q4GroupDotRows4AVX2(&q4[r*bytesPerRow], &scales[r*groups], xePtr, xoPtr, xsPtr, xsumPtr, cols, groups, &tmp[0])
+		copy(dst[r:r+4], tmp[:])
+		if bias != nil {
+			for i := range 4 {
+				dst[r+i] += bias[r+i]
+			}
+		}
+	}
 	for ; r+1 < rEnd; r += 2 {
 		w0 := &q4[r*bytesPerRow]
 		w1 := &q4[(r+1)*bytesPerRow]

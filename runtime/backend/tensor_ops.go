@@ -1258,11 +1258,11 @@ func matmulTensorWithAttributes(lhs, rhs *Tensor, attrs map[string]string) (*Ten
 
 // ApplyMatMulAttributes applies StepMatMul output attributes to an already
 // computed matmul output tensor.
-func ApplyMatMulAttributes(lhs, rhs *Tensor, attrs map[string]string, out *Tensor) (*Tensor, error) {
+func ApplyMatMulAttributes(_ *Tensor, rhs *Tensor, attrs map[string]string, out *Tensor) (*Tensor, error) {
 	if out == nil {
 		return nil, fmt.Errorf("matmul output is nil")
 	}
-	scale, err := matmulScale(lhs, rhs, attrs)
+	scale, err := MatMulOutputScale(rhs, attrs)
 	if err != nil {
 		return nil, err
 	}
@@ -1288,7 +1288,8 @@ func ApplyMatMulAttributesToResult(lhs, rhs *Tensor, attrs map[string]string, re
 	return result, nil
 }
 
-func matmulScale(lhs, rhs *Tensor, attrs map[string]string) (float32, error) {
+// MatMulOutputScale resolves a plan's scaling attribute for native dispatch or reference execution.
+func MatMulOutputScale(rhs *Tensor, attrs map[string]string) (float32, error) {
 	if len(attrs) == 0 || attrs["scale"] == "" || attrs["scale"] == "none" {
 		return 1, nil
 	}

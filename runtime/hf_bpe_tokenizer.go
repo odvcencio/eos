@@ -22,10 +22,11 @@ type HFBPETokenizer struct {
 	addedByID     map[int32]hfBPEAddedToken
 	byteToUnicode [256]rune
 	unicodeToByte map[rune]byte
-	unkTokenID    *int32
-	bosTokenID    *int32
-	eosTokenID    *int32
-	maxVocabID    int32
+	unkTokenID         *int32
+	bosTokenID         *int32
+	eosTokenID         *int32
+	trailingSpecialIDs []int32
+	maxVocabID         int32
 }
 
 type bpePair struct {
@@ -164,8 +165,65 @@ func LoadHFBPETokenizerFromBytes(data []byte) (*HFBPETokenizer, error) {
 			break
 		}
 	}
+	tok.trailingSpecialIDs = tok.parsePostProcessorTrailingIDs(raw.PostProcessor)
 
 	return tok, nil
+}
+
+func (t *HFBPETokenizer) parsePostProcessorTrailingIDs(raw json.RawMessage) []int32 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	seenSeq := false
+	return t.collectPostProcessorTrailingIDs(trimmed, &seenSeq)
+}
+
+func (t *HFBPETokenizer) collectPostProcessorTrailingIDs(raw json.RawMessage, seenSeq *bool) []int32 {
+	var node struct {
+		Type          string            `json:"type"`
+		Processors    []json.RawMessage `json:"processors"`
+		Single        []json.RawMessage `json:"single"`
+		SpecialTokens map[string]struct {
+			IDs []int32 `json:"ids"`
+		} `json:"special_tokens"`
+	}
+	if err := json.Unmarshal(raw, &node); err != nil {
+		return nil
+	}
+	switch node.Type {
+	case "Sequence":
+		var out []int32
+		for _, p := range node.Processors {
+			out = append(out, t.collectPostProcessorTrailingIDs(p, seenSeq)...)
+		}
+		return out
+	case "TemplateProcessing":
+		var out []int32
+		for _, entry := range node.Single {
+			var item struct {
+				Sequence     *struct{ ID string `json:"id"` } `json:"Sequence"`
+				SpecialToken *struct{ ID string `json:"id"` } `json:"SpecialToken"`
+			}
+			if err := json.Unmarshal(entry, &item); err != nil {
+				continue
+			}
+			if item.Sequence != nil {
+				*seenSeq = true
+				continue
+			}
+			if item.SpecialToken != nil && *seenSeq {
+				if spec, ok := node.SpecialTokens[item.SpecialToken.ID]; ok && len(spec.IDs) > 0 {
+					out = append(out, spec.IDs...)
+				} else if id, ok := t.vocab[item.SpecialToken.ID]; ok {
+					out = append(out, id)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func parseHFBPEMergeEntry(raw json.RawMessage) (string, string, error) {
@@ -255,6 +313,16 @@ func (t *HFBPETokenizer) BOSTokenID() (int32, bool) {
 		return 0, false
 	}
 	return *t.bosTokenID, true
+}
+
+// TrailingSpecialTokenIDs returns any trailing special token IDs appended by tokenizer.json post_processor.
+func (t *HFBPETokenizer) TrailingSpecialTokenIDs() []int32 {
+	if t == nil || len(t.trailingSpecialIDs) == 0 {
+		return nil
+	}
+	out := make([]int32, len(t.trailingSpecialIDs))
+	copy(out, t.trailingSpecialIDs)
+	return out
 }
 
 // Encode encodes text into token IDs, matching added/special tokens first and

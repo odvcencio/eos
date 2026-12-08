@@ -976,10 +976,32 @@ func addInvertedTerms(inv map[string][]int32, docIdx int32, oldTerms, newTerms [
 	}
 }
 
-// BuildNeedleIndex walks pathsOrDirs for `.needle` files, loads each package manifest+spec,
+// BuildNeedleIndex walks pathsOrDirs for `.needle` and `.eosn` files, loads each package manifest+spec,
 // embeds canonical needle cards in batches of 64 if emb != nil, and returns a searchable NeedleIndex.
 func BuildNeedleIndex(ctx context.Context, pathsOrDirs []string, emb Embedder) (*NeedleIndex, error) {
 	return BuildNeedleIndexWithFormat(ctx, pathsOrDirs, emb, NeedleEmbedFormatF32)
+}
+
+func loadNeedleSpecAndBytes(path string) (NeedleSpec, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return NeedleSpec{}, 0, err
+	}
+	var hdr [8]byte
+	n, readErr := f.Read(hdr[:])
+	_ = f.Close()
+	if readErr == nil && n == 8 && string(hdr[0:4]) == needleFileMagic && binary.LittleEndian.Uint32(hdr[4:8]) == needleV2FileVersion {
+		v2, err := LoadQwen4NeedleV2(path)
+		if err != nil {
+			return NeedleSpec{}, 0, err
+		}
+		return v2.Spec.NeedleSpec, v2.FileBytes, nil
+	}
+	pkg, err := LoadNeedleFile(path)
+	if err != nil {
+		return NeedleSpec{}, 0, err
+	}
+	return pkg.Spec, pkg.FileBytes, nil
 }
 
 // BuildNeedleIndexWithFormat walks pathsOrDirs for `.needle` files and builds a searchable
@@ -1016,7 +1038,8 @@ func BuildNeedleIndexWithFormat(ctx context.Context, pathsOrDirs []string, emb E
 			if d.IsDir() {
 				return nil
 			}
-			if strings.EqualFold(filepath.Ext(p), ".needle") {
+			ext := strings.ToLower(filepath.Ext(p))
+			if ext == ".needle" || ext == ".eosn" {
 				cp := filepath.Clean(p)
 				if _, ok := seen[cp]; !ok {
 					seen[cp] = struct{}{}
@@ -1038,17 +1061,17 @@ func BuildNeedleIndexWithFormat(ctx context.Context, pathsOrDirs []string, emb E
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		pkg, err := LoadNeedleFile(p)
+		spec, fileBytes, err := loadNeedleSpecAndBytes(p)
 		if err != nil {
 			return nil, fmt.Errorf("load needle %q: %w", p, err)
 		}
 		entries = append(entries, NeedleIndexEntry{
-			Spec:         pkg.Spec,
+			Spec:         spec,
 			Path:         p,
-			FileBytes:    pkg.FileBytes,
-			LexicalTerms: extractNeedleLexicalTerms(pkg.Spec),
+			FileBytes:    fileBytes,
+			LexicalTerms: extractNeedleLexicalTerms(spec),
 		})
-		cards = append(cards, formatNeedleCardText(pkg.Spec))
+		cards = append(cards, formatNeedleCardText(spec))
 	}
 
 	idx := &NeedleIndex{

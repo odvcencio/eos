@@ -1,0 +1,430 @@
+#version 450
+
+// Complete Qwen4-35B-A3B Vulkan 1.1 Linear / ResidualMix / BF16 Shared & Router / Multi-LoRA Shader.
+// Pure core Vulkan 1.1 (no vendor extensions, 8 SSBO bindings, 64-byte push constants).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer Buf0 { uint b0[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer Buf1 { uint b1[]; };
+layout(set = 0, binding = 2, std430) readonly  buffer Buf2 { uint b2[]; };
+layout(set = 0, binding = 3, std430) readonly  buffer Buf3 { uint b3[]; };
+layout(set = 0, binding = 4, std430) coherent  buffer Buf4 { uint b4[]; };
+layout(set = 0, binding = 5, std430) coherent  buffer Buf5 { uint b5[]; };
+layout(set = 0, binding = 6, std430) readonly  buffer Buf6 { uint b6[]; };
+layout(set = 0, binding = 7, std430) coherent  buffer Buf7 { uint b7[]; };
+
+layout(push_constant) uniform Params {
+    uint op;
+    uint a, b, c, d, e, f, g;
+    uint h, i, j, k, l, m, n, o;
+} p;
+
+shared float shRed[128];
+shared float shScalar;
+
+float f0(uint idx) { return uintBitsToFloat(b0[idx]); }
+float f1(uint idx) { return uintBitsToFloat(b1[idx]); }
+float f2(uint idx) { return uintBitsToFloat(b2[idx]); }
+float f3(uint idx) { return uintBitsToFloat(b3[idx]); }
+float f4(uint idx) { return uintBitsToFloat(b4[idx]); }
+float f6(uint idx) { return uintBitsToFloat(b6[idx]); }
+void wf4(uint idx, float v) { b4[idx] = floatBitsToUint(v); }
+void wf5(uint idx, float v) { b5[idx] = floatBitsToUint(v); }
+void wf7(uint idx, float v) { b7[idx] = floatBitsToUint(v); }
+
+float q4_sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+float bf16_lo(uint word) { return uintBitsToFloat((word & 0xffffu) << 16); }
+float bf16_hi(uint word) { return uintBitsToFloat(word & 0xffff0000u); }
+
+float reduce_sum_128(float v, uint tid) {
+    shRed[tid] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) shRed[tid] += shRed[tid + s];
+        barrier();
+    }
+    return shRed[0];
+}
+
+float reduce_sum_32(float v, uint tid) {
+    uint base = tid & ~31u;
+    uint lane = tid & 31u;
+    shRed[tid] = v;
+    barrier();
+    if (lane < 16u) shRed[tid] += shRed[tid + 16u];
+    barrier();
+    if (lane < 8u)  shRed[tid] += shRed[tid + 8u];
+    barrier();
+    if (lane < 4u)  shRed[tid] += shRed[tid + 4u];
+    barrier();
+    if (lane < 2u)  shRed[tid] += shRed[tid + 2u];
+    barrier();
+    if (lane == 0u) shRed[tid] += shRed[tid + 1u];
+    barrier();
+    return shRed[base];
+}
+
+float q4_dot8_buf1(uint q, uint xOff) {
+    float v = 0.0;
+    v += float(int((q >>  0u) & 15u) - 8) * f1(xOff + 0u);
+    v += float(int((q >>  4u) & 15u) - 8) * f1(xOff + 1u);
+    v += float(int((q >>  8u) & 15u) - 8) * f1(xOff + 2u);
+    v += float(int((q >> 12u) & 15u) - 8) * f1(xOff + 3u);
+    v += float(int((q >> 16u) & 15u) - 8) * f1(xOff + 4u);
+    v += float(int((q >> 20u) & 15u) - 8) * f1(xOff + 5u);
+    v += float(int((q >> 24u) & 15u) - 8) * f1(xOff + 6u);
+    v += float(int((q >> 28u) & 15u) - 8) * f1(xOff + 7u);
+    return v;
+}
+
+float q4_post_act(float v, float invStreams) {
+    if (invStreams == 0.0) return v;
+    float x = v * invStreams;
+    return x * q4_sigmoid(x);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gx = gl_WorkGroupID.x;
+    uint gy = gl_WorkGroupID.y;
+
+    if (p.op == 0u) {
+        // op=0: seed_streams. b0=input, b4=streams. a=hidden, b=width
+        uint col = gx * 128u + tid;
+        if (col < p.b) {
+            wf4(gy * p.b + col, f0(gy * p.a + (col % p.a)));
+        }
+        return;
+    }
+
+    if (p.op == 1u) {
+        // op=1: inject_streams. b4=streams, b0=update, b1=gates. a=hidden, b=streams
+        uint width = p.a * p.b;
+        uint col = gx * 128u + tid;
+        if (col < width) {
+            uint s = col / p.a;
+            uint h = col % p.a;
+            float g = f1(gy * p.b + s);
+            wf4(gy * width + col, f4(gy * width + col) + g * f0(gy * p.a + h));
+        }
+        return;
+    }
+
+    if (p.op == 2u) {
+        // op=2: residual_add_norm. b4=streams, b0=pendingUpdate, b1=pendingGates, b2=normW, b5=normedOut
+        // a=hidden, b=streams, c=epsBits, d=hasPending. Grid=(streams, batch)
+        uint stream = gx;
+        uint tok = gy;
+        uint width = p.a * p.b;
+        uint base = tok * width + stream * p.a;
+        uint normBase = stream * p.a;
+        float g = (p.d != 0u) ? f1(tok * p.b + stream) : 0.0;
+        float sq = 0.0;
+        for (uint idx = tid; idx < p.a; idx += 128u) {
+            float v = f4(base + idx);
+            if (p.d != 0u) {
+                v += g * f0(tok * p.a + idx);
+                wf4(base + idx, v);
+            }
+            sq += v * v;
+        }
+        float total = reduce_sum_128(sq, tid);
+        if (tid == 0u) shScalar = inversesqrt(total / float(p.a) + uintBitsToFloat(p.c));
+        barrier();
+        float sc = shScalar;
+        for (uint idx = tid; idx < p.a; idx += 128u) {
+            wf5(base + idx, (f4(base + idx) * sc) * f2(normBase + idx));
+        }
+        return;
+    }
+
+    if (p.op == 3u) {
+        // op=3: residual_combine. b0=normed, b1=weights, b4=mixed. a=hidden, b=streams
+        uint h = gx * 128u + tid;
+        if (h >= p.a) return;
+        uint width = p.a * p.b;
+        uint base = gy * width;
+        float acc = 0.0;
+        for (uint s = 0u; s < p.b; ++s) {
+            uint off = base + s * p.a + h;
+            acc += q4_sigmoid(f1(off)) * f0(off);
+        }
+        wf4(gy * p.a + h, acc / float(p.b));
+        return;
+    }
+
+    if (p.op == 4u) {
+        // op=4: residual_inj_gate. b0=normed, b1=injWeight[streams,width], b4=gatesOut. a=hidden, b=streams
+        uint s = gx;
+        uint tok = gy;
+        uint width = p.a * p.b;
+        uint xBase = tok * width;
+        uint wBase = s * width;
+        float acc = 0.0;
+        for (uint idx = tid; idx < width; idx += 128u) {
+            acc += f1(wBase + idx) * f0(xBase + idx);
+        }
+        float total = reduce_sum_128(acc, tid);
+        if (tid == 0u) wf4(tok * p.b + s, 2.0 * q4_sigmoid(total / float(p.b)));
+        return;
+    }
+
+    if (p.op == 5u) {
+        // op=5: q4_matvec batched (4 rows/wg, 4 tokens/tile).
+        // b0=q4Weight, b1=input, b4=output.
+        // a=rows, b=cols, c=tokens, d=inOffWords, e=outOffWords, f=invStreamsBits
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+        uint row = gx * 4u + warp;
+        uint firstTok = gy * 4u;
+        uint valid = (firstTok < p.c) ? min(4u, p.c - firstTok) : 0u;
+        bool rowActive = (row < p.a) && (valid > 0u);
+        uint wordsPerRow = p.b >> 3u;
+        uint groupsPerRow = p.b >> 6u;
+        uint packedBase = rowActive ? (row * wordsPerRow) : 0u;
+        uint scalesBase = p.a * wordsPerRow + (rowActive ? (row * groupsPerRow) : 0u);
+        uint lastTok = (p.c > 0u) ? (p.c - 1u) : 0u;
+        uint x0 = p.d + firstTok * p.b;
+        uint x1 = p.d + min(firstTok + 1u, lastTok) * p.b;
+        uint x2 = p.d + min(firstTok + 2u, lastTok) * p.b;
+        uint x3 = p.d + min(firstTok + 3u, lastTok) * p.b;
+        float invS = uintBitsToFloat(p.f);
+
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        if (rowActive) {
+            if (valid == 1u) {
+                for (uint w = lane; w < wordsPerRow; w += 32u) {
+                    uint q = b0[packedBase + w];
+                    float sc = f0(scalesBase + (w >> 3u));
+                    s0 += q4_dot8_buf1(q, x0 + (w << 3u)) * sc;
+                }
+            } else {
+                for (uint w = lane; w < wordsPerRow; w += 32u) {
+                    uint q = b0[packedBase + w];
+                    float sc = f0(scalesBase + (w >> 3u));
+                    uint off = w << 3u;
+                    s0 += q4_dot8_buf1(q, x0 + off) * sc;
+                    if (valid > 1u) s1 += q4_dot8_buf1(q, x1 + off) * sc;
+                    if (valid > 2u) s2 += q4_dot8_buf1(q, x2 + off) * sc;
+                    if (valid > 3u) s3 += q4_dot8_buf1(q, x3 + off) * sc;
+                }
+            }
+        }
+        s0 = reduce_sum_32(s0, tid);
+        if (valid > 1u) s1 = reduce_sum_32(s1, tid);
+        if (valid > 2u) s2 = reduce_sum_32(s2, tid);
+        if (valid > 3u) s3 = reduce_sum_32(s3, tid);
+        if (rowActive && lane == 0u) {
+            wf4(p.e + (firstTok + 0u) * p.a + row, q4_post_act(s0, invS));
+            if (valid > 1u) wf4(p.e + (firstTok + 1u) * p.a + row, q4_post_act(s1, invS));
+            if (valid > 2u) wf4(p.e + (firstTok + 2u) * p.a + row, q4_post_act(s2, invS));
+            if (valid > 3u) wf4(p.e + (firstTok + 3u) * p.a + row, q4_post_act(s3, invS));
+        }
+        return;
+    }
+
+    if (p.op == 6u) {
+        // op=6: router_bf16 (4 rows/wg, 4 tokens/tile). b0=bf16W, b1=input, b4=scoresOut.
+        // a=hidden, b=numExperts, c=tokens
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+        uint row = gx * 4u + warp;
+        uint firstTok = gy * 4u;
+        uint valid = (firstTok < p.c) ? min(4u, p.c - firstTok) : 0u;
+        bool rowActive = (row < p.b) && (valid > 0u);
+        uint wordsPerRow = p.a >> 1u; // 2 bf16 per uint
+        uint wBase = rowActive ? (row * wordsPerRow) : 0u;
+        uint lastTok = (p.c > 0u) ? (p.c - 1u) : 0u;
+        uint x0 = firstTok * p.a;
+        uint x1 = min(firstTok + 1u, lastTok) * p.a;
+        uint x2 = min(firstTok + 2u, lastTok) * p.a;
+        uint x3 = min(firstTok + 3u, lastTok) * p.a;
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        if (rowActive) {
+            for (uint w = lane; w < wordsPerRow; w += 32u) {
+                uint bw = b0[wBase + w];
+                float a0 = bf16_lo(bw), a1 = bf16_hi(bw);
+                uint off = w << 1u;
+                s0 += a0 * f1(x0 + off) + a1 * f1(x0 + off + 1u);
+                if (valid > 1u) s1 += a0 * f1(x1 + off) + a1 * f1(x1 + off + 1u);
+                if (valid > 2u) s2 += a0 * f1(x2 + off) + a1 * f1(x2 + off + 1u);
+                if (valid > 3u) s3 += a0 * f1(x3 + off) + a1 * f1(x3 + off + 1u);
+            }
+        }
+        s0 = reduce_sum_32(s0, tid);
+        if (valid > 1u) s1 = reduce_sum_32(s1, tid);
+        if (valid > 2u) s2 = reduce_sum_32(s2, tid);
+        if (valid > 3u) s3 = reduce_sum_32(s3, tid);
+        if (rowActive && lane == 0u) {
+            wf4((firstTok + 0u) * p.b + row, s0);
+            if (valid > 1u) wf4((firstTok + 1u) * p.b + row, s1);
+            if (valid > 2u) wf4((firstTok + 2u) * p.b + row, s2);
+            if (valid > 3u) wf4((firstTok + 3u) * p.b + row, s3);
+        }
+        return;
+    }
+
+    if (p.op == 7u) {
+        // op=7: shared_gate_up_bf16. b0=gateW, b1=upW, b2=scoreW, b3=input, b4=actOut, b5=coeffOut
+        // a=hidden, b=width, c=tokens
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+        uint row = gx * 4u + warp;
+        uint firstTok = gy * 4u;
+        uint valid = (firstTok < p.c) ? min(4u, p.c - firstTok) : 0u;
+        bool isScore = (row == p.b) && (valid > 0u);
+        bool isGateUp = (row < p.b) && (valid > 0u);
+        uint wordsPerRow = p.a >> 1u;
+        uint lastTok = (p.c > 0u) ? (p.c - 1u) : 0u;
+        uint x0 = firstTok * p.a;
+        uint x1 = min(firstTok + 1u, lastTok) * p.a;
+        uint x2 = min(firstTok + 2u, lastTok) * p.a;
+        uint x3 = min(firstTok + 3u, lastTok) * p.a;
+        float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+        float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+        if (isScore) {
+            for (uint w = lane; w < wordsPerRow; w += 32u) {
+                uint bw = b2[w];
+                float a0 = bf16_lo(bw), a1 = bf16_hi(bw);
+                uint off = w << 1u;
+                g0 += a0 * f3(x0 + off) + a1 * f3(x0 + off + 1u);
+                if (valid > 1u) g1 += a0 * f3(x1 + off) + a1 * f3(x1 + off + 1u);
+                if (valid > 2u) g2 += a0 * f3(x2 + off) + a1 * f3(x2 + off + 1u);
+                if (valid > 3u) g3 += a0 * f3(x3 + off) + a1 * f3(x3 + off + 1u);
+            }
+        } else if (isGateUp) {
+            uint wBase = row * wordsPerRow;
+            for (uint w = lane; w < wordsPerRow; w += 32u) {
+                uint gw = b0[wBase + w];
+                uint uw = b1[wBase + w];
+                float ga0 = bf16_lo(gw), ga1 = bf16_hi(gw);
+                float ua0 = bf16_lo(uw), ua1 = bf16_hi(uw);
+                uint off = w << 1u;
+                float vx0 = f3(x0 + off), vx1 = f3(x0 + off + 1u);
+                g0 += ga0 * vx0 + ga1 * vx1; u0 += ua0 * vx0 + ua1 * vx1;
+                if (valid > 1u) { float vy0 = f3(x1 + off), vy1 = f3(x1 + off + 1u); g1 += ga0 * vy0 + ga1 * vy1; u1 += ua0 * vy0 + ua1 * vy1; }
+                if (valid > 2u) { float vz0 = f3(x2 + off), vz1 = f3(x2 + off + 1u); g2 += ga0 * vz0 + ga1 * vz1; u2 += ua0 * vz0 + ua1 * vz1; }
+                if (valid > 3u) { float vw0 = f3(x3 + off), vw1 = f3(x3 + off + 1u); g3 += ga0 * vw0 + ga1 * vw1; u3 += ua0 * vw0 + ua1 * vw1; }
+            }
+        }
+        g0 = reduce_sum_32(g0, tid); u0 = reduce_sum_32(u0, tid);
+        if (valid > 1u) { g1 = reduce_sum_32(g1, tid); u1 = reduce_sum_32(u1, tid); }
+        if (valid > 2u) { g2 = reduce_sum_32(g2, tid); u2 = reduce_sum_32(u2, tid); }
+        if (valid > 3u) { g3 = reduce_sum_32(g3, tid); u3 = reduce_sum_32(u3, tid); }
+        if (lane == 0u) {
+            if (isScore) {
+                wf5(firstTok + 0u, q4_sigmoid(g0));
+                if (valid > 1u) wf5(firstTok + 1u, q4_sigmoid(g1));
+                if (valid > 2u) wf5(firstTok + 2u, q4_sigmoid(g2));
+                if (valid > 3u) wf5(firstTok + 3u, q4_sigmoid(g3));
+            } else if (isGateUp) {
+                wf4((firstTok + 0u) * p.b + row, g0 * q4_sigmoid(g0) * u0);
+                if (valid > 1u) wf4((firstTok + 1u) * p.b + row, g1 * q4_sigmoid(g1) * u1);
+                if (valid > 2u) wf4((firstTok + 2u) * p.b + row, g2 * q4_sigmoid(g2) * u2);
+                if (valid > 3u) wf4((firstTok + 3u) * p.b + row, g3 * q4_sigmoid(g3) * u3);
+            }
+        }
+        return;
+    }
+
+    if (p.op == 8u) {
+        // op=8: shared_down_bf16. b0=downW, b1=actIn, b2=coeffIn, b4=out.
+        // a=hidden, b=width, c=tokens, d=overwrite
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+        uint row = gx * 4u + warp;
+        uint firstTok = gy * 4u;
+        uint valid = (firstTok < p.c) ? min(4u, p.c - firstTok) : 0u;
+        bool rowActive = (row < p.a) && (valid > 0u);
+        uint wordsPerRow = p.b >> 1u;
+        uint wBase = rowActive ? (row * wordsPerRow) : 0u;
+        uint lastTok = (p.c > 0u) ? (p.c - 1u) : 0u;
+        uint x0 = firstTok * p.b;
+        uint x1 = min(firstTok + 1u, lastTok) * p.b;
+        uint x2 = min(firstTok + 2u, lastTok) * p.b;
+        uint x3 = min(firstTok + 3u, lastTok) * p.b;
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        if (rowActive) {
+            for (uint w = lane; w < wordsPerRow; w += 32u) {
+                uint bw = b0[wBase + w];
+                float a0 = bf16_lo(bw), a1 = bf16_hi(bw);
+                uint off = w << 1u;
+                s0 += a0 * f1(x0 + off) + a1 * f1(x0 + off + 1u);
+                if (valid > 1u) s1 += a0 * f1(x1 + off) + a1 * f1(x1 + off + 1u);
+                if (valid > 2u) s2 += a0 * f1(x2 + off) + a1 * f1(x2 + off + 1u);
+                if (valid > 3u) s3 += a0 * f1(x3 + off) + a1 * f1(x3 + off + 1u);
+            }
+        }
+        s0 = reduce_sum_32(s0, tid);
+        if (valid > 1u) s1 = reduce_sum_32(s1, tid);
+        if (valid > 2u) s2 = reduce_sum_32(s2, tid);
+        if (valid > 3u) s3 = reduce_sum_32(s3, tid);
+        if (rowActive && lane == 0u) {
+            float v0 = s0 * f2(firstTok + 0u);
+            uint o0 = (firstTok + 0u) * p.a + row;
+            wf4(o0, (p.d != 0u) ? v0 : (f4(o0) + v0));
+            if (valid > 1u) { float v1 = s1 * f2(firstTok + 1u); uint o1 = (firstTok + 1u) * p.a + row; wf4(o1, (p.d != 0u) ? v1 : (f4(o1) + v1)); }
+            if (valid > 2u) { float v2 = s2 * f2(firstTok + 2u); uint o2 = (firstTok + 2u) * p.a + row; wf4(o2, (p.d != 0u) ? v2 : (f4(o2) + v2)); }
+            if (valid > 3u) { float v3 = s3 * f2(firstTok + 3u); uint o3 = (firstTok + 3u) * p.a + row; wf4(o3, (p.d != 0u) ? v3 : (f4(o3) + v3)); }
+        }
+        return;
+    }
+
+    if (p.op == 9u) {
+        // op=9: lora_down_f32 (single rowActive adapter slot).
+        // b0=x, b1=tokGate, b2=adapterBuf ([descTable: 4*totalSlots uints][packed BF16 weights]), b4=mid[16*batch]
+        // a=targetIdx, b=inDim, c=slot, d=hasGate. Grid=(16, 1, 1)
+        uint r = gx;
+        uint descBase = p.a * 4u;
+        uint aWordOff = b2[descBase + 0u];
+        uint bWordOff = b2[descBase + 1u];
+        float scale = uintBitsToFloat(b2[descBase + 2u]);
+        uint rank = b2[descBase + 3u];
+        if (r >= rank || aWordOff == 0u || bWordOff == 0u || scale == 0.0) return;
+
+        uint wordsPerRow = p.b >> 1u;
+        uint rowOff = aWordOff + r * wordsPerRow;
+        uint xOff = p.c * p.b;
+        float acc = 0.0;
+        for (uint w = tid; w < wordsPerRow; w += 128u) {
+            uint bw = b2[rowOff + w];
+            acc += bf16_lo(bw) * f0(xOff + (w << 1u)) + bf16_hi(bw) * f0(xOff + (w << 1u) + 1u);
+        }
+        float total = reduce_sum_128(acc, tid);
+        if (tid == 0u) {
+            float gate = (p.d != 0u) ? f1(p.c) : 1.0;
+            wf4(p.c * 16u + r, total * (scale * gate));
+        }
+        return;
+    }
+
+    if (p.op == 10u) {
+        // op=10: lora_up_bf16 (single rowActive adapter slot).
+        // b0=mid, b2=adapterBuf, b4=output. a=targetIdx, b=outDim, c=slot. Grid=((outDim+127)/128, 1, 1)
+        uint descBase = p.a * 4u;
+        uint aWordOff = b2[descBase + 0u];
+        uint bWordOff = b2[descBase + 1u];
+        float scale = uintBitsToFloat(b2[descBase + 2u]);
+        uint rank = b2[descBase + 3u];
+        if (rank == 0u || aWordOff == 0u || bWordOff == 0u || scale == 0.0) return;
+
+        if (tid < rank) shRed[tid] = f0(p.c * 16u + tid);
+        barrier();
+        uint o = gx * 128u + tid;
+        if (o >= p.b) return;
+        uint wordsPerRow = p.b >> 1u;
+        uint wIdx = o >> 1u;
+        bool hi = (o & 1u) != 0u;
+        float acc = 0.0;
+        for (uint r = 0u; r < rank; ++r) {
+            uint bw = b2[bWordOff + r * wordsPerRow + wIdx];
+            float wVal = hi ? bf16_hi(bw) : bf16_lo(bw);
+            acc += wVal * shRed[r];
+        }
+        uint outIdx = p.c * p.b + o;
+        wf4(outIdx, f4(outIdx) + acc);
+    }
+}

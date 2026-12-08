@@ -22,23 +22,33 @@ import (
 //go:embed routed_q4.ptx
 var q4ExpertPTX string
 
+//go:embed qwen4_nvfp4_sm120.ptx
+var nvfp4SM120PTX string
+
 type routedQ4Driver struct {
-	init     func(uint32) int32
-	device   func(*int32, int32) int32
-	name     func(*byte, int32, int32) int32
-	retain   func(*uintptr, int32) int32
-	release  func(int32) int32
-	push     func(uintptr) int32
-	pop      func(*uintptr) int32
-	alloc    func(*uint64, uintptr) int32
-	memInfo  func(*uintptr, *uintptr) int32
-	free     func(uint64) int32
-	upload   func(uint64, unsafe.Pointer, uintptr) int32
-	download func(unsafe.Pointer, uint64, uintptr) int32
-	load     func(*uintptr, string) int32
-	function func(*uintptr, uintptr, string) int32
-	unload   func(uintptr) int32
-	launch   func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, unsafe.Pointer, unsafe.Pointer) int32
+	init          func(uint32) int32
+	device        func(*int32, int32) int32
+	devAttr       func(*int32, int32, int32) int32
+	name          func(*byte, int32, int32) int32
+	retain        func(*uintptr, int32) int32
+	release       func(int32) int32
+	push          func(uintptr) int32
+	pop           func(*uintptr) int32
+	alloc         func(*uint64, uintptr) int32
+	memInfo       func(*uintptr, *uintptr) int32
+	free          func(uint64) int32
+	hostAlloc     func(*unsafe.Pointer, uintptr, uint32) int32
+	hostFree      func(unsafe.Pointer) int32
+	hostGetDevPtr func(*uint64, unsafe.Pointer, uint32) int32
+	memset32      func(uint64, uint32, uintptr) int32
+	upload        func(uint64, unsafe.Pointer, uintptr) int32
+	download      func(unsafe.Pointer, uint64, uintptr) int32
+	copy          func(uint64, uint64, uintptr) int32
+	copyAsync     func(uint64, uint64, uintptr, uintptr) int32
+	load          func(*uintptr, string) int32
+	function      func(*uintptr, uintptr, string) int32
+	unload        func(uintptr) int32
+	launch        func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, unsafe.Pointer, unsafe.Pointer) int32
 }
 
 // RoutedQ4 shares a device workspace across layers with the same expert geometry.
@@ -47,6 +57,18 @@ type RoutedQ4 struct {
 	mu                          sync.Mutex
 	d                           routedQ4Driver
 	lib, ctx, module            uintptr
+	prefillModule               uintptr
+	densePrefillModule          uintptr
+	dflashModule                uintptr
+	nvfp4Module                 uintptr
+	nvfp4Quantize               uintptr
+	nvfp4GEMM                   uintptr
+	nvfp4QKV                    uintptr
+	nvfp4GateUpSwiGLU           uintptr
+	nvfp4DownAdd                uintptr
+	smMajor, smMinor            int
+	launchStream                uintptr
+	decodeGraphs                *routedDecodeGraphs
 	device                      int32
 	matvec, swiglu, reduce      uintptr
 	hidden, width, topK         int
@@ -55,6 +77,7 @@ type RoutedQ4 struct {
 	gateOut, activated, partial uint64
 	out                         uint64
 	allocations                 []uint64
+	hostAllocations             []unsafe.Pointer
 	cache                       *routedQ4Cache
 	stats                       RoutedQ4Stats
 }
@@ -113,12 +136,14 @@ func newRoutedQ4(device, hidden, width, topK int, stageWeights bool, cacheBytes 
 		name string
 		fn   any
 	}{
-		{"cuInit", &r.d.init}, {"cuDeviceGet", &r.d.device}, {"cuDeviceGetName", &r.d.name},
+		{"cuInit", &r.d.init}, {"cuDeviceGet", &r.d.device}, {"cuDeviceGetAttribute", &r.d.devAttr}, {"cuDeviceGetName", &r.d.name},
 		{"cuDevicePrimaryCtxRetain", &r.d.retain}, {"cuDevicePrimaryCtxRelease_v2", &r.d.release},
 		{"cuCtxPushCurrent_v2", &r.d.push}, {"cuCtxPopCurrent_v2", &r.d.pop},
 		{"cuMemAlloc_v2", &r.d.alloc}, {"cuMemFree_v2", &r.d.free},
+		{"cuMemHostAlloc", &r.d.hostAlloc}, {"cuMemFreeHost", &r.d.hostFree}, {"cuMemHostGetDevicePointer_v2", &r.d.hostGetDevPtr},
 		{"cuMemGetInfo_v2", &r.d.memInfo},
-		{"cuMemcpyHtoD_v2", &r.d.upload}, {"cuMemcpyDtoH_v2", &r.d.download},
+		{"cuMemsetD32_v2", &r.d.memset32},
+		{"cuMemcpyHtoD_v2", &r.d.upload}, {"cuMemcpyDtoH_v2", &r.d.download}, {"cuMemcpyDtoD_v2", &r.d.copy}, {"cuMemcpyDtoDAsync_v2", &r.d.copyAsync},
 		{"cuModuleLoadData", &r.d.load}, {"cuModuleGetFunction", &r.d.function}, {"cuModuleUnload", &r.d.unload},
 		{"cuLaunchKernel", &r.d.launch},
 	} {
@@ -134,6 +159,18 @@ func newRoutedQ4(device, hidden, width, topK int, stageWeights bool, cacheBytes 
 	if err := routedCUDAError("cuDeviceGet", r.d.device(&r.device, int32(device))); err != nil {
 		return nil, err
 	}
+	const (
+		cuAttrComputeCapMajor = 75
+		cuAttrComputeCapMinor = 76
+	)
+	var maj, minAttr int32
+	if err := routedCUDAError("cuDeviceGetAttribute(SM major)", r.d.devAttr(&maj, cuAttrComputeCapMajor, r.device)); err != nil {
+		return nil, err
+	}
+	if err := routedCUDAError("cuDeviceGetAttribute(SM minor)", r.d.devAttr(&minAttr, cuAttrComputeCapMinor, r.device)); err != nil {
+		return nil, err
+	}
+	r.smMajor, r.smMinor = int(maj), int(minAttr)
 	var name [256]byte
 	if err := routedCUDAError("cuDeviceGetName", r.d.name(&name[0], int32(len(name)), r.device)); err != nil {
 		return nil, err
@@ -162,11 +199,18 @@ func newRoutedQ4(device, hidden, width, topK int, stageWeights bool, cacheBytes 
 				return err
 			}
 		}
+		inputWords := hidden + topK
+		if !stageWeights {
+			inputWords += topK // Resident mode also sends the expert IDs.
+		}
+		if err := r.allocate(&r.x, inputWords*4, true); err != nil {
+			return err
+		}
+		r.coef = r.x + uint64(hidden*4)
 		allocations := []struct {
 			ptr   *uint64
 			bytes int
 		}{
-			{&r.x, hidden * 4}, {&r.coef, topK * 4},
 			{&r.gateOut, topK * 2 * width * 4}, {&r.activated, topK * width * 4}, {&r.partial, topK * hidden * 4}, {&r.out, hidden * 4},
 		}
 		for _, allocation := range allocations {
@@ -241,6 +285,60 @@ func (r *RoutedQ4) allocate(ptr *uint64, bytes int, workspace bool) error {
 	return nil
 }
 
+func (r *RoutedQ4) allocatePinnedUVA(hostPtr *unsafe.Pointer, devPtr *uint64, bytes int) error {
+	const cuMemHostAllocDevicemap = 2
+	var h unsafe.Pointer
+	if err := routedCUDAError("cuMemHostAlloc", r.d.hostAlloc(&h, uintptr(bytes), cuMemHostAllocDevicemap)); err != nil {
+		return err
+	}
+	var dev uint64
+	if err := routedCUDAError("cuMemHostGetDevicePointer", r.d.hostGetDevPtr(&dev, h, 0)); err != nil {
+		_ = r.d.hostFree(h)
+		return err
+	}
+	r.hostAllocations = append(r.hostAllocations, h)
+	if hostPtr != nil {
+		*hostPtr = h
+	}
+	if devPtr != nil {
+		*devPtr = dev
+	}
+	return nil
+}
+
+func (r *RoutedQ4) hasNVFP4() bool {
+	return r.smMajor >= 12 && nvfp4SM120PTX != ""
+}
+
+func (r *RoutedQ4) ensureNVFP4Kernels() error {
+	if r.nvfp4Module != 0 {
+		return nil
+	}
+	if !r.hasNVFP4() {
+		return fmt.Errorf("Blackwell NVFP4 requires sm_120+ (device sm_%d%d)", r.smMajor, r.smMinor)
+	}
+	var mod uintptr
+	if err := routedCUDAError("load Blackwell NVFP4 PTX", r.d.load(&mod, nvfp4SM120PTX)); err != nil {
+		return err
+	}
+	r.nvfp4Module = mod
+	for _, spec := range []struct {
+		name string
+		fn   *uintptr
+	}{
+		{"eos_nvfp4_quantize_input", &r.nvfp4Quantize},
+		{"eos_nvfp4_gemm_b8", &r.nvfp4GEMM},
+		{"eos_nvfp4_qkv_b8", &r.nvfp4QKV},
+		{"eos_nvfp4_gate_up_swiglu_b8", &r.nvfp4GateUpSwiGLU},
+		{"eos_nvfp4_down_add_b8", &r.nvfp4DownAdd},
+	} {
+		if err := routedCUDAError(spec.name, r.d.function(spec.fn, r.nvfp4Module, spec.name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func routedCUDAError(op string, code int32) error {
 	if code != 0 {
 		return fmt.Errorf("CUDA %s returned driver error %d", op, code)
@@ -262,8 +360,12 @@ func (r *RoutedQ4) withContext(fn func() error) (err error) {
 }
 
 func (r *RoutedQ4) gpuLaunch(kernel uintptr, gx, gy, threads int, params ...unsafe.Pointer) error {
+	return r.gpuLaunchShared(kernel, gx, gy, threads, 0, params...)
+}
+
+func (r *RoutedQ4) gpuLaunchShared(kernel uintptr, gx, gy, threads, shared int, params ...unsafe.Pointer) error {
 	return routedCUDAError("cuLaunchKernel", r.d.launch(kernel, uint32(gx), uint32(gy), 1,
-		uint32(threads), 1, 1, 0, 0, unsafe.Pointer(&params[0]), nil))
+		uint32(threads), 1, 1, uint32(shared), r.launchStream, unsafe.Pointer(&params[0]), nil))
 }
 
 func (r *RoutedQ4) matVec(weights, input, output uint64, rows, cols, stride, inputStride, count int) error {
@@ -384,10 +486,26 @@ func (r *RoutedQ4) activate(count int) error {
 }
 
 func (r *RoutedQ4) finish(dst []float32, count int) error {
-	partial, coeff, out, hidden, n := r.partial, r.coef, r.out, int32(r.hidden), int32(count)
-	if err := r.gpuLaunch(r.reduce, (r.hidden+127)/128, 1, 128, unsafe.Pointer(&partial), unsafe.Pointer(&coeff), unsafe.Pointer(&out), unsafe.Pointer(&hidden), unsafe.Pointer(&n)); err != nil {
+	if err := r.reduceExperts(count); err != nil {
 		return err
 	}
+	return r.readExpertOutput(dst, count)
+}
+
+func (r *RoutedQ4) reduceExperts(count int) error {
+	return r.reduceExpertsWithBias(count, 0)
+}
+
+func (r *RoutedQ4) reduceExpertsWithBias(count int, bias uint64) error {
+	partial, coeff, out, hidden, n := r.partial, r.coef, r.out, int32(r.hidden), int32(count)
+	blocks, threads := (r.hidden+127)/128, 128
+	if r.hidden%4 == 0 {
+		blocks, threads = (r.hidden/4+31)/32, 32
+	}
+	return r.gpuLaunch(r.reduce, blocks, 1, threads, unsafe.Pointer(&partial), unsafe.Pointer(&coeff), unsafe.Pointer(&out), unsafe.Pointer(&bias), unsafe.Pointer(&hidden), unsafe.Pointer(&n))
+}
+
+func (r *RoutedQ4) readExpertOutput(dst []float32, count int) error {
 	if err := routedCUDAError("download expert output", r.d.download(unsafe.Pointer(&dst[0]), r.out, uintptr(len(dst)*4))); err != nil {
 		return err
 	}
@@ -410,11 +528,29 @@ func (r *RoutedQ4) Close() error {
 	}
 	err := r.withContext(func() error {
 		var freeErr error
+		if r.decodeGraphs != nil {
+			freeErr = r.decodeGraphs.close()
+		}
 		for _, ptr := range r.allocations {
 			freeErr = errors.Join(freeErr, routedCUDAError("cuMemFree", r.d.free(ptr)))
 		}
+		for _, hp := range r.hostAllocations {
+			freeErr = errors.Join(freeErr, routedCUDAError("cuMemFreeHost", r.d.hostFree(hp)))
+		}
+		if r.nvfp4Module != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload NVFP4 module", r.d.unload(r.nvfp4Module)))
+		}
 		if r.module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("cuModuleUnload", r.d.unload(r.module)))
+		}
+		if r.prefillModule != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload prefill module", r.d.unload(r.prefillModule)))
+		}
+		if r.densePrefillModule != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload dense prefill module", r.d.unload(r.densePrefillModule)))
+		}
+		if r.dflashModule != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload DFlash2 module", r.d.unload(r.dflashModule)))
 		}
 		return freeErr
 	})

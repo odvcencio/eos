@@ -1,0 +1,659 @@
+package eosruntime
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"m31labs.dev/eos/runtime/backend"
+)
+
+type fakeQwen4BatchBackend struct {
+	maxBatch         int
+	oomAtActive      int
+	stepDelay        time.Duration
+	vocabSize        int
+	eosToken         int32
+	mu               sync.Mutex
+	openSessions     int
+	maxObservedBatch int
+	stepCalls        int
+	lastAcc          int
+	lastPos          int
+}
+
+type fakeQwen4BatchSession struct {
+	parent *fakeQwen4BatchBackend
+	acc    int
+	pos    int
+	closed bool
+}
+
+func (b *fakeQwen4BatchBackend) MaxResidentBatch() int { return b.maxBatch }
+
+func (b *fakeQwen4BatchBackend) StartDeltaNetDecode(_ []backend.DeltaNetBoundary) (backend.DeltaNetDecodeSession, error) {
+	return b.openSession()
+}
+
+func (b *fakeQwen4BatchBackend) StartZeroDeltaNetDecode(_ []int) (backend.DeltaNetDecodeSession, error) {
+	return b.openSession()
+}
+
+func (b *fakeQwen4BatchBackend) openSession() (backend.DeltaNetDecodeSession, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.oomAtActive > 0 && b.openSessions >= b.oomAtActive {
+		return nil, fmt.Errorf("CUDA error 2: out of memory allocating session")
+	}
+	b.openSessions++
+	return &fakeQwen4BatchSession{parent: b}, nil
+}
+
+func (b *fakeQwen4BatchBackend) LoadDecodePLE(_ int, _ backend.Qwen4DecodePLEWeights) error {
+	return nil
+}
+
+func (b *fakeQwen4BatchBackend) nextLogits(acc, pos int) (int32, []float32) {
+	logits := make([]float32, b.vocabSize)
+	// Deterministic non-EOS cycle over tokens 0..vocabSize-2, with a deterministic EOS trigger on pos == 20.
+	var best int32
+	if pos == 20 {
+		best = b.eosToken
+	} else {
+		best = int32((acc + pos*3 + 1) % (b.vocabSize - 1))
+	}
+	for i := range logits {
+		logits[i] = -2.0 + 0.1*float32((i+pos)%5)
+	}
+	logits[best] = 10.0
+	return best, logits
+}
+
+func (b *fakeQwen4BatchBackend) StepResidentBatch(items []backend.Qwen4BatchStepItem) ([]backend.Qwen4BatchStepResult, error) {
+	if b.stepDelay > 0 {
+		time.Sleep(b.stepDelay)
+	}
+	b.mu.Lock()
+	b.stepCalls++
+	if len(items) > b.maxObservedBatch {
+		b.maxObservedBatch = len(items)
+	}
+	b.mu.Unlock()
+
+	results := make([]backend.Qwen4BatchStepResult, len(items))
+	for i, item := range items {
+		s, ok := item.Session.(*fakeQwen4BatchSession)
+		if !ok || s == nil || s.closed {
+			return nil, fmt.Errorf("invalid fake session at slot %d", i)
+		}
+		tokVal := int(math.Round(float64(item.Input[0])))
+		s.acc = (s.acc*7 + tokVal + 1) % 97
+		s.pos++
+		best, logits := b.nextLogits(s.acc, s.pos)
+		results[i].GreedyToken = best
+		if item.NeedLogits {
+			results[i].Logits = logits
+		}
+	}
+	return results, nil
+}
+
+func (s *fakeQwen4BatchSession) ForwardDeltaNetToken(_ int, _, _ []float32) error { return nil }
+
+func (s *fakeQwen4BatchSession) Close() error {
+	s.parent.mu.Lock()
+	defer s.parent.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		s.parent.openSessions--
+	}
+	return nil
+}
+
+func (s *fakeQwen4BatchSession) LoadIndexedAttentionContext(_ []backend.IndexedAttentionBoundary, _ int) (bool, error) {
+	return true, nil
+}
+
+func (s *fakeQwen4BatchSession) ForwardIndexedAttentionToken(_ int, _, _, _ []float32) error {
+	return nil
+}
+
+func (s *fakeQwen4BatchSession) StartRoutedDecode(_ []backend.Qwen4DecodePLEBoundary, _ bool) (bool, error) {
+	return true, nil
+}
+
+func (s *fakeQwen4BatchSession) ForwardRoutedDecodeToken(streams, _ []float32, _ [][]float32) error {
+	tokVal := int(math.Round(float64(streams[0])))
+	s.acc = (s.acc*7 + tokVal + 1) % 97
+	s.pos++
+	s.parent.mu.Lock()
+	s.parent.lastAcc = s.acc
+	s.parent.lastPos = s.pos
+	s.parent.mu.Unlock()
+	streams[0] = 1
+	return nil
+}
+
+func (s *fakeQwen4BatchSession) ForwardRoutedDecodeGreedy(streams, _ []float32, _ [][]float32) (int32, error) {
+	tokVal := int(math.Round(float64(streams[0])))
+	s.acc = (s.acc*7 + tokVal + 1) % 97
+	s.pos++
+	best, _ := s.parent.nextLogits(s.acc, s.pos)
+	return best, nil
+}
+
+func (s *fakeQwen4BatchSession) StartResidentPrefill() (bool, error) { return true, nil }
+
+func (s *fakeQwen4BatchSession) ForwardResidentPrefill(lastStreams, input, _ []float32, _ [][]float32) error {
+	for _, v := range input {
+		s.acc = (s.acc*7 + int(math.Round(float64(v))) + 1) % 97
+		s.pos++
+	}
+	s.parent.mu.Lock()
+	s.parent.lastAcc = s.acc
+	s.parent.lastPos = s.pos
+	s.parent.mu.Unlock()
+	if len(lastStreams) > 0 {
+		lastStreams[0] = 1
+	}
+	return nil
+}
+
+type fakeQwen4BatchVocabHead struct {
+	backend *fakeQwen4BatchBackend
+}
+
+func (h *fakeQwen4BatchVocabHead) LoadQ4VocabHead(_, _ int, _ []byte, _ []float32) error { return nil }
+
+func (h *fakeQwen4BatchVocabHead) ForwardVocabHead(logits, _ []float32) error {
+	h.backend.mu.Lock()
+	acc, pos := h.backend.lastAcc, h.backend.lastPos
+	h.backend.mu.Unlock()
+	_, src := h.backend.nextLogits(acc, pos)
+	copy(logits, src)
+	return nil
+}
+
+func (h *fakeQwen4BatchVocabHead) ForwardGreedyVocabHead(_ []float32) (int32, error) {
+	h.backend.mu.Lock()
+	acc, pos := h.backend.lastAcc, h.backend.lastPos
+	h.backend.mu.Unlock()
+	best, _ := h.backend.nextLogits(acc, pos)
+	return best, nil
+}
+
+func newFakeQwen4BatchTestModel(t *testing.T, fb *fakeQwen4BatchBackend) (*Qwen4TextModel, *HFBPETokenizer) {
+	t.Helper()
+	tok, err := LoadHFBPETokenizerFromBytes([]byte(`{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"<|im_end|>":5},"merges":[]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	linear := func(rows int, values ...float32) *LinearWeight {
+		return &LinearWeight{Rows: rows, Cols: 1, Format: WeightFormatF32, F32: values}
+	}
+	fb.vocabSize = 6
+	fb.eosToken = 5
+	// Identity mixer: norm=[1], mixDown=0, mixUp=0 -> rmsNorm scales single value to sign(x),
+	// wait: we want mixed[0] = streams[0] for ForwardVocabHead! Actually rmsNorm normalizes to 1.0,
+	// so use head-friendly encoding OR keep streams[0] in mixer? Look at qwen4Residual.mix:
+	// Wait: qwen4Residual.mix outputs sum(weight * stream) where weight = mixUp(mixDown(rmsNorm(streams)))!
+	// Even simpler: use streams=1 with norm=[1], mixDown=[0], mixUp=[0] -> wait: what does mix output?
+	// Check qwen4_residual.go: if mixDown=0, mixUp=0, then softmax/sigmoid of 0 gives constant weight c,
+	// so mixed = c * streams! Let's use norm=[1] and inspect or just use a tiny scale-preserving vocab head.
+	// Wait: let's check what TestQwen4ServeFlushesBeforeNextToken uses:
+	// mixer: qwen4Residual{norm: []float32{1}, mixDown: linear(1, 0), mixUp: linear(1, 0), streams: 1, eps: 1e-6}
+	// When streams=[x], mix outputs x * sigmoid(0) = 0.5*x (or 1.0*x)! Let's read back the exact ratio once.
+	decoder := &Qwen4TextModel{
+		cfg: Qwen4TextConfig{
+			HiddenSize:      1,
+			ResidualStreams: 1,
+			EndToken:        5,
+			VocabSize:       6,
+			MaxPositions:    64,
+		},
+		mixer:            qwen4Residual{norm: []float32{1}, mixDown: linear(1, 0), mixUp: linear(1, 0), streams: 1, eps: 1e-6},
+		vocabHead:        &fakeQwen4BatchVocabHead{backend: fb},
+		prefillBlockSize: 32,
+		denseDecode:      fb,
+		routedDecode:     fb,
+		residentPrefill:  true,
+		deviceReadout:    true,
+		read: func(_ string, index *int64) (SafeTensorData, error) {
+			val := float32(0)
+			if index != nil {
+				val = float32(*index)
+			}
+			return SafeTensorData{
+				Shape: []int64{1},
+				DType: "F32",
+				Bytes: binary.LittleEndian.AppendUint32(nil, math.Float32bits(val)),
+			}, nil
+		},
+	}
+	return decoder, tok
+}
+
+func readSSECompletion(t *testing.T, resp *http.Response) (string, string) {
+	t.Helper()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	var text strings.Builder
+	var finish string
+	sawDone := false
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if payload == "[DONE]" {
+			sawDone = true
+			continue
+		}
+		var ev struct {
+			Choices []struct {
+				Text         string `json:"text"`
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			t.Fatalf("unmarshal SSE chunk %q: %v", payload, err)
+		}
+		for _, ch := range ev.Choices {
+			text.WriteString(ch.Text)
+			text.WriteString(ch.Delta.Content)
+			if ch.FinishReason != "" {
+				finish = ch.FinishReason
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan SSE: %v", err)
+	}
+	if !sawDone {
+		t.Fatalf("missing [DONE] marker in SSE stream")
+	}
+	return text.String(), finish
+}
+
+func TestQwen4BatchSchedulerConcurrentStreamingParity(t *testing.T) {
+	type testReq struct {
+		prompt    string
+		maxTokens int
+		temp      float64
+		stop      string
+	}
+	reqs := []testReq{
+		{prompt: "a", maxTokens: 1},
+		{prompt: "ab", maxTokens: 6},
+		{prompt: "abc", maxTokens: 10},
+		{prompt: "bcda", maxTokens: 12},
+		{prompt: "deab", maxTokens: 8, stop: "bc"},
+		{prompt: "cde", maxTokens: 10, temp: 0.7},
+	}
+
+	// 1. Collect serial reference outputs (MaxBatch: 1).
+	refFB := &fakeQwen4BatchBackend{maxBatch: 8}
+	refDec, tok := newFakeQwen4BatchTestModel(t, refFB)
+	refSrv, err := NewEmbedServer(context.Background(), EmbedServerConfig{Qwen4LMs: map[string]Qwen4ServerModel{
+		"qwen4": {Decoder: refDec, Tokenizer: tok, ActiveBackend: "test_cuda_resident", MaxBatch: 1},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refSrv.Close()
+	refTS := httptest.NewServer(refSrv.Handler())
+	defer refTS.Close()
+
+	refText := make([]string, len(reqs))
+	refFinish := make([]string, len(reqs))
+	client := &http.Client{Timeout: 10 * time.Second}
+	for i, r := range reqs {
+		payload := map[string]any{"prompt": r.prompt, "max_tokens": r.maxTokens, "temperature": r.temp, "seed": 42, "stream": true}
+		if r.stop != "" {
+			payload["stop"] = r.stop
+		}
+		body, _ := json.Marshal(payload)
+		resp, err := client.Post(refTS.URL+"/v1/completions", "application/json", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		refText[i], refFinish[i] = readSSECompletion(t, resp)
+	}
+
+	// 2. Run all 6 requests concurrently through the continuous batching scheduler (MaxBatch: 8).
+	batchFB := &fakeQwen4BatchBackend{maxBatch: 8, stepDelay: 8 * time.Millisecond}
+	batchDec, tok2 := newFakeQwen4BatchTestModel(t, batchFB)
+	batchSrv, err := NewEmbedServer(context.Background(), EmbedServerConfig{Qwen4LMs: map[string]Qwen4ServerModel{
+		"qwen4": {Decoder: batchDec, Tokenizer: tok2, ActiveBackend: "test_cuda_resident", MaxBatch: 8},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer batchSrv.Close()
+	batchTS := httptest.NewServer(batchSrv.Handler())
+	defer batchTS.Close()
+
+	gotText := make([]string, len(reqs))
+	gotFinish := make([]string, len(reqs))
+	gotHeader := make([]string, len(reqs))
+	var wg sync.WaitGroup
+	for i, r := range reqs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			payload := map[string]any{"prompt": r.prompt, "max_tokens": r.maxTokens, "temperature": r.temp, "seed": 42, "stream": true}
+			if r.stop != "" {
+				payload["stop"] = r.stop
+			}
+			body, _ := json.Marshal(payload)
+			resp, err := client.Post(batchTS.URL+"/v1/completions", "application/json", strings.NewReader(string(body)))
+			if err != nil {
+				t.Errorf("req %d failed: %v", i, err)
+				return
+			}
+			gotHeader[i] = resp.Header.Get("X-Eos-Max-Batch")
+			gotText[i], gotFinish[i] = readSSECompletion(t, resp)
+		}()
+	}
+	wg.Wait()
+
+	for i := range reqs {
+		if gotHeader[i] != "8" {
+			t.Fatalf("req %d X-Eos-Max-Batch = %q, want 8", i, gotHeader[i])
+		}
+		if gotText[i] != refText[i] || gotFinish[i] != refFinish[i] {
+			t.Fatalf("req %d parity mismatch: batched=(%q,%q) serial=(%q,%q)", i, gotText[i], gotFinish[i], refText[i], refFinish[i])
+		}
+	}
+	if batchFB.maxObservedBatch < 2 {
+		t.Fatalf("expected concurrent lockstep batching (>=2), observed max batch = %d", batchFB.maxObservedBatch)
+	}
+	if batchFB.openSessions != 0 {
+		t.Fatalf("leaked %d device sessions", batchFB.openSessions)
+	}
+}
+
+func TestQwen4BatchSchedulerOOMBackpressure(t *testing.T) {
+	fb := &fakeQwen4BatchBackend{maxBatch: 4, oomAtActive: 2, stepDelay: 6 * time.Millisecond}
+	dec, tok := newFakeQwen4BatchTestModel(t, fb)
+	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{Qwen4LMs: map[string]Qwen4ServerModel{
+		"qwen4": {Decoder: dec, Tokenizer: tok, ActiveBackend: "test_cuda_resident", MaxBatch: 4},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	var wg sync.WaitGroup
+	var failed atomic.Int32
+	for i := range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"prompt":"%s","max_tokens":5,"stream":true}`, strings.Repeat("a", i+1))
+			resp, err := client.Post(ts.URL+"/v1/completions", "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Errorf("req %d post error: %v", i, err)
+				failed.Add(1)
+				return
+			}
+			text, finish := readSSECompletion(t, resp)
+			if len(text) != 5 || finish != "length" {
+				t.Errorf("req %d got (%q, %q)", i, text, finish)
+				failed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if failed.Load() != 0 {
+		t.Fatalf("%d requests failed under OOM backpressure", failed.Load())
+	}
+	if fb.maxObservedBatch != 2 {
+		t.Fatalf("expected OOM throttle cap at 2 active sessions, got max batch %d", fb.maxObservedBatch)
+	}
+	if fb.openSessions != 0 {
+		t.Fatalf("leaked %d sessions after OOM backpressure", fb.openSessions)
+	}
+}
+
+func TestQwen4BatchSchedulerCancelAndScore(t *testing.T) {
+	fb := &fakeQwen4BatchBackend{maxBatch: 4, stepDelay: 12 * time.Millisecond}
+	dec, tok := newFakeQwen4BatchTestModel(t, fb)
+	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{Qwen4LMs: map[string]Qwen4ServerModel{
+		"qwen4": {Decoder: dec, Tokenizer: tok, ActiveBackend: "test_cuda_resident", MaxBatch: 4},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	var wg sync.WaitGroup
+
+	// 1. Client that cancels mid-stream after reading its first SSE event.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/v1/completions",
+			strings.NewReader(`{"prompt":"ab","max_tokens":15,"stream":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Errorf("cancel client failed: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		rd := bufio.NewReader(resp.Body)
+		if _, err := rd.ReadString('\n'); err != nil {
+			t.Errorf("cancel client first chunk: %v", err)
+		}
+		cancel()
+	}()
+
+	// 2. Sibling completion clients that must finish completely unaffected.
+	for i := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.Post(ts.URL+"/v1/completions", "application/json",
+				strings.NewReader(fmt.Sprintf(`{"prompt":"%s","max_tokens":8,"stream":true}`, strings.Repeat("b", i+1))))
+			if err != nil {
+				t.Errorf("sibling %d failed: %v", i, err)
+				return
+			}
+			text, finish := readSSECompletion(t, resp)
+			if len(text) != 8 || finish != "length" {
+				t.Errorf("sibling %d got (%q,%q)", i, text, finish)
+			}
+		}()
+	}
+
+	// 3. Concurrent /v1/score call while batched decoding is active.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(15 * time.Millisecond)
+		resp, err := client.Post(ts.URL+"/v1/score", "application/json",
+			strings.NewReader(`{"input":"a","continuations":["a","b","c"]}`))
+		if err != nil {
+			t.Errorf("score failed: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("score status %d", resp.StatusCode)
+		}
+	}()
+
+	wg.Wait()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("close server: %v", err)
+	}
+	if fb.openSessions != 0 {
+		t.Fatalf("leaked %d sessions after cancel + score + close", fb.openSessions)
+	}
+}
+
+type fakeQwen4DFlashBatchSession struct {
+	*fakeQwen4BatchSession
+	verifyCalls int
+	dflashOpen  bool
+}
+
+func (s *fakeQwen4DFlashBatchSession) StartResidentDFlash() (bool, error) {
+	s.dflashOpen = true
+	return true, nil
+}
+
+func (s *fakeQwen4DFlashBatchSession) CommitDFlashPrefillTaps(_, _ int) error { return nil }
+
+func (s *fakeQwen4DFlashBatchSession) DraftResidentDFlash(_, _ []float32, count int) ([]int32, []float32, []float32, error) {
+	// Propose tokens predicting sequential fakeQwen4BatchBackend progression from (s.acc, s.pos).
+	candIDs := make([]int32, count)
+	candLogits := make([]float32, count)
+	predHid := make([]float32, count)
+	acc, pos := s.acc, s.pos
+	best, _ := s.parent.nextLogits(acc, pos)
+	for slot := range count {
+		acc = (acc*7 + int(best) + 1) % 97
+		pos++
+		nextTok, _ := s.parent.nextLogits(acc, pos)
+		candIDs[slot] = nextTok
+		candLogits[slot] = 5.0
+		best = nextTok
+	}
+	return candIDs, candLogits, predHid, nil
+}
+
+func (s *fakeQwen4DFlashBatchSession) VerifyResidentDraft(input, _ []float32, _ [][]float32, draft []int32) ([]int32, error) {
+	s.verifyCalls++
+	n := len(draft) + 1
+	accepted := make([]int32, 0, n)
+	for i := range n {
+		tokVal := int(math.Round(float64(input[i])))
+		s.acc = (s.acc*7 + tokVal + 1) % 97
+		s.pos++
+		pred, _ := s.parent.nextLogits(s.acc, s.pos)
+		accepted = append(accepted, pred)
+		if i == len(draft) || pred != draft[i] {
+			break
+		}
+	}
+	return accepted, nil
+}
+
+type fakeQwen4DFlashBatchBackend struct {
+	*fakeQwen4BatchBackend
+	sessionsMu sync.Mutex
+	sessions   []*fakeQwen4DFlashBatchSession
+}
+
+func (b *fakeQwen4DFlashBatchBackend) StartZeroDeltaNetDecode(layers []int) (backend.DeltaNetDecodeSession, error) {
+	raw, err := b.fakeQwen4BatchBackend.StartZeroDeltaNetDecode(layers)
+	if err != nil {
+		return nil, err
+	}
+	s := &fakeQwen4DFlashBatchSession{fakeQwen4BatchSession: raw.(*fakeQwen4BatchSession)}
+	b.sessionsMu.Lock()
+	b.sessions = append(b.sessions, s)
+	b.sessionsMu.Unlock()
+	return s, nil
+}
+
+func (b *fakeQwen4DFlashBatchBackend) StartDeltaNetDecode(boundaries []backend.DeltaNetBoundary) (backend.DeltaNetDecodeSession, error) {
+	return b.StartZeroDeltaNetDecode(make([]int, len(boundaries)))
+}
+
+func TestQwen4BatchSchedulerDFlashMultiReq(t *testing.T) {
+	fb := &fakeQwen4DFlashBatchBackend{fakeQwen4BatchBackend: &fakeQwen4BatchBackend{maxBatch: 4, stepDelay: 5 * time.Millisecond}}
+	dec, tok := newFakeQwen4BatchTestModel(t, fb.fakeQwen4BatchBackend)
+	dec.denseDecode = fb
+	dec.routedDecode = fb
+	dec.draftRead = dec.read
+	sel := &Qwen4DFlashSelector{
+		VocabSize: 6, Rank: 1, TopK: 1, OutputMult: 1.0,
+		HiddenProj: []float32{0}, PredCodebook: make([]byte, 12), SuccCodebook: make([]byte, 12),
+	}
+	dec.SetDFlash(sel, 4, 1)
+	dec.SetBatchDFlash(true)
+
+	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{Qwen4LMs: map[string]Qwen4ServerModel{
+		"qwen4": {Decoder: dec, Tokenizer: tok, ActiveBackend: "test_cuda_resident", MaxBatch: 4},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	runPrompt := func(prompt string) (string, string) {
+		resp, err := client.Post(ts.URL+"/v1/completions", "application/json",
+			strings.NewReader(fmt.Sprintf(`{"prompt":%q,"max_tokens":16,"stream":true,"temperature":0}`, prompt)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readSSECompletion(t, resp)
+	}
+	wantA, wantFinA := runPrompt("ab")
+	wantB, wantFinB := runPrompt("cd")
+
+	// Launch both concurrently so len(active) > 1 engages batchDFlash round-robin drafting.
+	var gotA, finA, gotB, finB string
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		gotA, finA = runPrompt("ab")
+	}()
+	go func() {
+		defer wg.Done()
+		gotB, finB = runPrompt("cd")
+	}()
+	wg.Wait()
+
+	if gotA != wantA || finA != wantFinA {
+		t.Fatalf("concurrent req A mismatch: got=(%q,%q) want=(%q,%q)", gotA, finA, wantA, wantFinA)
+	}
+	if gotB != wantB || finB != wantFinB {
+		t.Fatalf("concurrent req B mismatch: got=(%q,%q) want=(%q,%q)", gotB, finB, wantB, wantFinB)
+	}
+	totalVerify := 0
+	for _, s := range fb.sessions {
+		totalVerify += s.verifyCalls
+	}
+	if totalVerify == 0 {
+		t.Fatalf("expected concurrent DFlash2 VerifyResidentDraft calls, got 0")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("close server: %v", err)
+	}
+	if fb.openSessions != 0 {
+		t.Fatalf("leaked %d sessions after batch DFlash test", fb.openSessions)
+	}
+}

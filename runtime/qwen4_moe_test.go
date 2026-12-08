@@ -11,6 +11,25 @@ import (
 	"m31labs.dev/eos/runtime/backend"
 )
 
+func TestQwen4MoENormalizedTopKPrefersLowerIDsOnTies(t *testing.T) {
+	m := &Qwen4MoE{topK: 3, normalize: true}
+	logits := []float32{-3, 7, 4, 7, 8, 7, -1, 4}
+	routes, err := m.selectRoutes(logits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rank, id := range []int{4, 1, 3} {
+		want := float32(math.Exp(float64(logits[id]-8)) / (1 + math.Exp(-1) + math.Exp(-1)))
+		if routes[rank] != (Qwen4Route{Expert: id, Weight: want}) {
+			t.Fatalf("route %d = %+v, want expert %d with weight %g", rank, routes[rank], id, want)
+		}
+	}
+	logits[len(logits)-1] = float32(math.Inf(-1))
+	if _, err := m.selectRoutes(logits); err == nil {
+		t.Fatal("ignored a non-finite score outside the selected experts")
+	}
+}
+
 func TestQwen4MoEReadsAndCachesOnlySelectedExperts(t *testing.T) {
 	tensor := func(shape []int64, values ...float32) SafeTensorData {
 		raw := make([]byte, 4*len(values))

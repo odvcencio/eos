@@ -327,6 +327,18 @@ func (a *fastDecoderCUDAAdapter) Forward(tokens []int32, cache backend.FastDecod
 	return a.inner.Forward(tokens, c)
 }
 
+func (a *fastDecoderCUDAAdapter) ForwardInto(tokens []int32, cache backend.FastDecoderKVCache, dst []float32) ([]float32, error) {
+	c, ok := cache.(*FastDecoderKVCache)
+	if !ok || c == nil {
+		return nil, fmt.Errorf("invalid CUDA decoder KV cache type %T", cache)
+	}
+	return a.inner.ForwardInto(tokens, c, dst)
+}
+
+func (a *fastDecoderCUDAAdapter) SetLogitRowRange(start, count int) error {
+	return a.inner.SetLogitRowRange(start, count)
+}
+
 func (a *fastDecoderCUDAAdapter) SetLoRA(adapters []backend.FastDecoderLoRAAdapter) error {
 	return a.inner.SetLoRA(fromBackendFastDecoderLoRAAdapters(adapters))
 }

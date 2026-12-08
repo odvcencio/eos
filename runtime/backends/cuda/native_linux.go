@@ -943,12 +943,11 @@ static int eosCudaLaunch1D(EosCudaRuntime* rt, EosCudaKernel* kernel, unsigned i
 	return 0;
 }
 
-static int eosCudaLaunchTyped1D(EosCudaRuntime* rt, EosCudaKernel* kernel, unsigned int grid, unsigned int block, EosCudaTypedLaunchArg* typedArgs, int argCount, char** err) {
+static int eosCudaPackTypedArgs(EosCudaTypedLaunchArg* typedArgs, int argCount, void** args, char** err) {
 	if (typedArgs == NULL || argCount <= 0 || argCount > 64) {
 		*err = manta_dup_format("eosCudaLaunchTyped1D", "invalid typed argument vector");
 		return 1;
 	}
-	void* args[64];
 	for (int i = 0; i < argCount; i++) {
 		switch (typedArgs[i].kind) {
 		case 0:
@@ -962,7 +961,57 @@ static int eosCudaLaunchTyped1D(EosCudaRuntime* rt, EosCudaKernel* kernel, unsig
 			return 1;
 		}
 	}
+	return 0;
+}
+
+static int eosCudaLaunchTyped1D(EosCudaRuntime* rt, EosCudaKernel* kernel, unsigned int grid, unsigned int block, EosCudaTypedLaunchArg* typedArgs, int argCount, char** err) {
+	void* args[64];
+	if (eosCudaPackTypedArgs(typedArgs, argCount, args, err) != 0) {
+		return 1;
+	}
 	return eosCudaLaunch1D(rt, kernel, grid, block, args, err);
+}
+
+typedef struct {
+	EosCudaKernel* kernel;
+	unsigned int grid;
+	unsigned int block;
+	int offset;
+	int count;
+} EosCudaTypedLaunch;
+
+// Submit dependent kernels on one stream and wait once for the whole chain.
+static int eosCudaLaunchTypedBatch(EosCudaRuntime* rt, EosCudaTypedLaunch* launches, int count,
+	EosCudaTypedLaunchArg* typed, int typed_count, char** err) {
+	CUresult result = cuCtxSetCurrent(rt->ctx);
+	if (result != CUDA_SUCCESS) {
+		*err = manta_dup_cu_error("cuCtxSetCurrent", result);
+		return 1;
+	}
+	int submitted = 0;
+	for (; submitted < count; submitted++) {
+		EosCudaTypedLaunch* launch = &launches[submitted];
+		if (!launch->kernel || launch->offset < 0 || launch->count <= 0 || launch->offset > typed_count - launch->count) {
+			*err = manta_dup_format("eosCudaLaunchTypedBatch", "invalid launch descriptor");
+			break;
+		}
+		void* args[64];
+		if (eosCudaPackTypedArgs(typed + launch->offset, launch->count, args, err) != 0) break;
+		result = cuLaunchKernel(launch->kernel->function, launch->grid, 1, 1,
+			launch->block, 1, 1, 0, rt->stream, args, NULL);
+		if (result != CUDA_SUCCESS) {
+			*err = manta_dup_cu_error("cuLaunchKernel", result);
+			break;
+		}
+	}
+	if (submitted > 0) {
+		result = cuStreamSynchronize(rt->stream);
+		if (result != CUDA_SUCCESS && submitted == count) {
+			*err = manta_dup_cu_error("cuStreamSynchronize", result);
+			return 1;
+		}
+	}
+	return submitted != count;
 }
 
 static int eosCudaLaunchRowWise(EosCudaRuntime* rt, EosCudaKernel* kernel, unsigned int grid, unsigned int block, CUdeviceptr in0, CUdeviceptr out0, int rows, int cols, char** err) {
@@ -3097,6 +3146,20 @@ type cudaTypedLaunchArg struct {
 	value   C.int
 }
 
+// cudaTypedBatch holds the fixed descriptors for one dependent launch chain.
+type cudaTypedBatch struct {
+	launches []C.EosCudaTypedLaunch
+	args     []C.EosCudaTypedLaunchArg
+}
+
+func (b *cudaTypedBatch) add(kernel *auxKernel, grid, block int, args ...cudaTypedLaunchArg) {
+	b.launches = append(b.launches, C.EosCudaTypedLaunch{kernel: kernel.ptr, grid: C.uint(grid),
+		block: C.uint(block), offset: C.int(len(b.args)), count: C.int(len(args))})
+	for _, arg := range args {
+		b.args = append(b.args, C.EosCudaTypedLaunchArg{kind: arg.kind, pointer: arg.pointer, value: arg.value})
+	}
+}
+
 func cudaPointerLaunchArg(ptr C.CUdeviceptr) cudaTypedLaunchArg {
 	return cudaTypedLaunchArg{kind: 0, pointer: ptr}
 }
@@ -3957,6 +4020,30 @@ func validateCUDAF32CompatibleTensor(t *backend.Tensor, label string) error {
 	}
 	if t.Elements() != len(t.F32) {
 		return fmt.Errorf("%s tensor backing length mismatch", label)
+	}
+	return nil
+}
+
+func (rt *deviceRuntime) allocBytes(size int) (C.CUdeviceptr, error) {
+	bytes, err := checkedCUDABytes("cuda byte allocation", size, 1)
+	if err != nil {
+		return 0, err
+	}
+	var ptr C.CUdeviceptr
+	var errStr *C.char
+	if C.eosCudaMemAlloc(rt.ptr, &ptr, bytes, &errStr) != 0 {
+		return 0, cStringError(errStr)
+	}
+	return ptr, nil
+}
+
+func (rt *deviceRuntime) copyBytesToBuffer(ptr C.CUdeviceptr, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var errStr *C.char
+	if C.eosCudaMemcpyHtoD(rt.ptr, ptr, unsafe.Pointer(&data[0]), C.size_t(len(data)), &errStr) != 0 {
+		return cStringError(errStr)
 	}
 	return nil
 }
@@ -5545,6 +5632,18 @@ func (rt *deviceRuntime) launchTyped1D(kernel *C.EosCudaKernel, grid, block C.ui
 		C.int(len(cargs)),
 		&errStr,
 	) != 0 {
+		return cStringError(errStr)
+	}
+	return nil
+}
+
+func (rt *deviceRuntime) launchTypedBatch(batch *cudaTypedBatch) error {
+	if len(batch.launches) == 0 || len(batch.args) == 0 {
+		return fmt.Errorf("CUDA typed launch batch is empty")
+	}
+	var errStr *C.char
+	if C.eosCudaLaunchTypedBatch(rt.ptr, &batch.launches[0], C.int(len(batch.launches)),
+		&batch.args[0], C.int(len(batch.args)), &errStr) != 0 {
 		return cStringError(errStr)
 	}
 	return nil

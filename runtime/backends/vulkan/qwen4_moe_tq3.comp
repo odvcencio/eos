@@ -1,0 +1,291 @@
+#version 450
+
+// Complete Qwen4-35B-A3B Vulkan 1.1 TQ3 Hadamard MoE + Parallel Router Top-K Shader.
+// Pure core Vulkan 1.1 (local_size_x = 128, 8 SSBO bindings, 64-byte push constants).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer Buf0 { uint b0[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer Buf1 { uint b1[]; };
+layout(set = 0, binding = 2, std430) readonly  buffer Buf2 { uint b2[]; };
+layout(set = 0, binding = 3, std430) readonly  buffer Buf3 { uint b3[]; };
+layout(set = 0, binding = 4, std430) coherent  buffer Buf4 { uint b4[]; };
+layout(set = 0, binding = 5, std430) coherent  buffer Buf5 { uint b5[]; };
+layout(set = 0, binding = 6, std430) readonly  buffer Buf6 { uint b6[]; };
+layout(set = 0, binding = 7, std430) coherent  buffer Buf7 { int  statusBuf[]; };
+
+layout(push_constant) uniform Params {
+    uint op;
+    uint a, b, c, d, e, f, g;
+    uint h, i, j, k, l, m, n, o;
+} p;
+
+shared float shWork[128];
+shared float shRot[128];
+shared float shC[8];
+shared float shVal[256];
+shared float shMax;
+shared float shInvSum;
+shared int   shPicked;
+
+float f0(uint idx) { return uintBitsToFloat(b0[idx]); }
+float f1(uint idx) { return uintBitsToFloat(b1[idx]); }
+float f2(uint idx) { return uintBitsToFloat(b2[idx]); }
+float f3(uint idx) { return uintBitsToFloat(b3[idx]); }
+float f6(uint idx) { return uintBitsToFloat(b6[idx]); }
+void wf4(uint idx, float v) { b4[idx] = floatBitsToUint(v); }
+void wf5(uint idx, float v) { b5[idx] = floatBitsToUint(v); }
+
+float q4_sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+float fwht128(float v, uint lane) {
+    shWork[lane] = v;
+    barrier();
+    for (uint step = 1u; step < 128u; step <<= 1u) {
+        float other = shWork[lane ^ step];
+        float cur = shWork[lane];
+        float next = ((lane & step) != 0u) ? (other - cur) : (cur + other);
+        barrier();
+        shWork[lane] = next;
+        barrier();
+    }
+    return shWork[lane];
+}
+
+float reduce_sum_32(float v, uint tid) {
+    uint base = tid & ~31u;
+    uint lane = tid & 31u;
+    shWork[tid] = v;
+    barrier();
+    if (lane < 16u) shWork[tid] += shWork[tid + 16u];
+    barrier();
+    if (lane < 8u)  shWork[tid] += shWork[tid + 8u];
+    barrier();
+    if (lane < 4u)  shWork[tid] += shWork[tid + 4u];
+    barrier();
+    if (lane < 2u)  shWork[tid] += shWork[tid + 2u];
+    barrier();
+    if (lane == 0u) shWork[tid] += shWork[tid + 1u];
+    barrier();
+    return shWork[base];
+}
+
+float tq3_dot32(uint u0, uint u1, uint u2, uint xOff) {
+    uint c10 = (u0 >> 30u) | ((u1 & 1u) << 2u);
+    uint c21 = (u1 >> 31u) | ((u2 & 3u) << 1u);
+    float acc = 0.0;
+    acc += shC[(u0 >>  0u) & 7u] * f1(xOff +  0u);
+    acc += shC[(u0 >>  3u) & 7u] * f1(xOff +  1u);
+    acc += shC[(u0 >>  6u) & 7u] * f1(xOff +  2u);
+    acc += shC[(u0 >>  9u) & 7u] * f1(xOff +  3u);
+    acc += shC[(u0 >> 12u) & 7u] * f1(xOff +  4u);
+    acc += shC[(u0 >> 15u) & 7u] * f1(xOff +  5u);
+    acc += shC[(u0 >> 18u) & 7u] * f1(xOff +  6u);
+    acc += shC[(u0 >> 21u) & 7u] * f1(xOff +  7u);
+    acc += shC[(u0 >> 24u) & 7u] * f1(xOff +  8u);
+    acc += shC[(u0 >> 27u) & 7u] * f1(xOff +  9u);
+    acc += shC[c10]              * f1(xOff + 10u);
+    acc += shC[(u1 >>  1u) & 7u] * f1(xOff + 11u);
+    acc += shC[(u1 >>  4u) & 7u] * f1(xOff + 12u);
+    acc += shC[(u1 >>  7u) & 7u] * f1(xOff + 13u);
+    acc += shC[(u1 >> 10u) & 7u] * f1(xOff + 14u);
+    acc += shC[(u1 >> 13u) & 7u] * f1(xOff + 15u);
+    acc += shC[(u1 >> 16u) & 7u] * f1(xOff + 16u);
+    acc += shC[(u1 >> 19u) & 7u] * f1(xOff + 17u);
+    acc += shC[(u1 >> 22u) & 7u] * f1(xOff + 18u);
+    acc += shC[(u1 >> 25u) & 7u] * f1(xOff + 19u);
+    acc += shC[(u1 >> 28u) & 7u] * f1(xOff + 20u);
+    acc += shC[c21]              * f1(xOff + 21u);
+    acc += shC[(u2 >>  2u) & 7u] * f1(xOff + 22u);
+    acc += shC[(u2 >>  5u) & 7u] * f1(xOff + 23u);
+    acc += shC[(u2 >>  8u) & 7u] * f1(xOff + 24u);
+    acc += shC[(u2 >> 11u) & 7u] * f1(xOff + 25u);
+    acc += shC[(u2 >> 14u) & 7u] * f1(xOff + 26u);
+    acc += shC[(u2 >> 17u) & 7u] * f1(xOff + 27u);
+    acc += shC[(u2 >> 20u) & 7u] * f1(xOff + 28u);
+    acc += shC[(u2 >> 23u) & 7u] * f1(xOff + 29u);
+    acc += shC[(u2 >> 26u) & 7u] * f1(xOff + 30u);
+    acc += shC[(u2 >> 29u) & 7u] * f1(xOff + 31u);
+    return acc;
+}
+
+float load_tq3_norm(uint normWordBase, uint elemIdx, bool log8) {
+    if (!log8) {
+        return f0(normWordBase + elemIdx);
+    }
+    uint w = b0[normWordBase + (elemIdx >> 2u)];
+    uint byteVal = (w >> ((elemIdx & 3u) * 8u)) & 255u;
+    return f3(8u + byteVal);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gx = gl_WorkGroupID.x;
+    uint gy = gl_WorkGroupID.y;
+
+    if (p.op == 0u) {
+        // op=0: tq3_rotate. b0=input, b1=perm, b2=signs1, b3=signs2, b4=output. a=cols, b=rounds
+        uint base = gy * p.a + gx * 128u;
+        for (uint r = 0u; r < p.b; ++r) {
+            uint idx = r * 128u + tid;
+            uint src = b1[idx];
+            float v = ((r == 0u) ? f0(base + src) : shRot[src]) * f2(idx);
+            v = fwht128(v, tid);
+            float outVal = v * (f3(idx) * 0.08838834764831845);
+            if (r + 1u == p.b) {
+                wf4(base + src, outVal);
+            } else {
+                shRot[src] = outVal;
+                barrier();
+            }
+        }
+        return;
+    }
+
+    if (p.op == 1u) {
+        // op=1: swiglu_rotate. b0=gateUp[routes, 2*width], b1=perm, b2=signs1, b3=signs2, b4=output[routes, width]
+        // a=width, b=rounds
+        uint expBase = gy * (2u * p.a);
+        uint groupOff = gx * 128u;
+        uint dstBase = gy * p.a + groupOff;
+        for (uint r = 0u; r < p.b; ++r) {
+            uint idx = r * 128u + tid;
+            uint src = b1[idx];
+            float val;
+            if (r == 0u) {
+                float gv = f0(expBase + groupOff + src);
+                float uv = f0(expBase + p.a + groupOff + src);
+                val = (gv * q4_sigmoid(gv)) * uv;
+            } else {
+                val = shRot[src];
+            }
+            float v = fwht128(val * f2(idx), tid);
+            float outVal = v * (f3(idx) * 0.08838834764831845);
+            if (r + 1u == p.b) {
+                wf4(dstBase + src, outVal);
+            } else {
+                shRot[src] = outVal;
+                barrier();
+            }
+        }
+        return;
+    }
+
+    if (p.op == 2u) {
+        // op=2: tq3_expert_matvec (4 rows/wg, coalesced 4-lanes/group 3-uint unpack!).
+        // b0=bank (uint32 words), b1=x, b2=routeIDs, b3=centroids (8 + 256 log8), b4=out
+        // a=rows, b=cols, c=weightStrideWords, d=inputStride, e=topK, f=isTQ3 (1=f32, 2=log8), g=sharedInPerTok
+        if (tid < 8u) shC[tid] = f3(tid);
+        barrier();
+
+        uint slot = gy;
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+        uint row = gx * 4u + warp;
+        bool rowActive = row < p.a;
+
+        uint expertId = b2[slot];
+        uint wBase = expertId * p.c;
+        uint xIdx = (p.g != 0u) ? (slot / p.e) : slot;
+        uint xBase = xIdx * p.d;
+
+        uint groups = p.b >> 7u;
+        uint rowWords = (p.b * 3u) >> 5u; // (cols * 3 / 8) / 4 = groups * 12
+        uint normWordBase = wBase + p.a * rowWords;
+        bool log8 = (p.f == 2u);
+
+        uint gLocal = lane >> 2u; // 0..7
+        uint sub = lane & 3u;     // 0..3
+        float sum = 0.0;
+        if (rowActive) {
+            uint rp = wBase + row * rowWords;
+            for (uint gBase = 0u; gBase < groups; gBase += 8u) {
+                uint grp = gBase + gLocal;
+                if (grp < groups) {
+                    uint wo = rp + grp * 12u + sub * 3u;
+                    uint xo = xBase + grp * 128u + sub * 32u;
+                    float nrm = load_tq3_norm(normWordBase, row * groups + grp, log8);
+                    sum += tq3_dot32(b0[wo], b0[wo + 1u], b0[wo + 2u], xo) * nrm;
+                }
+            }
+        }
+        sum = reduce_sum_32(sum, tid);
+        if (rowActive && lane == 0u) {
+            wf4(slot * p.a + row, sum);
+        }
+        return;
+    }
+
+    if (p.op == 3u) {
+        // op=3: route_select (softmax + Top-K with deterministic tie-breaking).
+        // b0=scores[batch, numExperts], b4=idsOut, b5=weightsOut, b7=statusBuf
+        // a=numExperts, b=topK, c=normalize, d=layer. Grid=(batch, 1, 1)
+        uint tok = gx;
+        uint rowBase = tok * p.a;
+        for (uint e = tid; e < 256u; e += 128u) {
+            float v = uintBitsToFloat(0xff800000u); // -inf
+            if (e < p.a) {
+                v = f0(rowBase + e);
+                if (isnan(v) || isinf(v)) {
+                    atomicMin(statusBuf[0], int(p.d * p.a + e));
+                    v = uintBitsToFloat(0xff800000u);
+                }
+            }
+            shVal[e] = v;
+        }
+        barrier();
+        if (tid == 0u) {
+            float m = uintBitsToFloat(0xff800000u);
+            for (uint e = 0u; e < p.a; ++e) m = max(m, shVal[e]);
+            shMax = m;
+        }
+        barrier();
+        float mVal = shMax;
+        for (uint e = tid; e < p.a; e += 128u) {
+            shVal[e] = exp(shVal[e] - mVal);
+        }
+        barrier();
+        if (tid == 0u) {
+            float s = 0.0;
+            for (uint e = 0u; e < p.a; ++e) s += shVal[e];
+            float invSum = 1.0 / s;
+            float pickedSum = 0.0;
+            for (uint k = 0u; k < p.b; ++k) {
+                float best = -1.0;
+                int bestIdx = 0;
+                for (uint e = 0u; e < p.a; ++e) {
+                    if (shVal[e] > best) {
+                        best = shVal[e];
+                        bestIdx = int(e);
+                    }
+                }
+                shVal[bestIdx] = -2.0;
+                float prob = best * invSum;
+                b4[tok * p.b + k] = uint(bestIdx);
+                wf5(tok * p.b + k, prob);
+                pickedSum += prob;
+            }
+            if (p.c != 0u && pickedSum > 0.0) {
+                float invP = 1.0 / pickedSum;
+                for (uint k = 0u; k < p.b; ++k) {
+                    wf5(tok * p.b + k, uintBitsToFloat(b5[tok * p.b + k]) * invP);
+                }
+            }
+        }
+        return;
+    }
+
+    if (p.op == 4u) {
+        // op=4: expert_reduce. b0=partials[batch*topK, hidden], b1=weights, b2=bias(sharedOut), b4=out
+        // a=hidden, b=topK, c=hasBias
+        uint col = gx * 128u + tid;
+        if (col >= p.a) return;
+        float sum = (p.c != 0u) ? f2(gy * p.a + col) : 0.0;
+        uint base = gy * p.b;
+        for (uint k = 0u; k < p.b; ++k) {
+            sum += f0((base + k) * p.a + col) * f1(base + k);
+        }
+        wf4(gy * p.a + col, sum);
+    }
+}

@@ -1,0 +1,735 @@
+package eosruntime
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"slices"
+	"strings"
+	"sync"
+
+	"m31labs.dev/eos/runtime/backend"
+)
+
+const qwen4LanguageModel = "model.language_model."
+
+type Qwen4TextOptions struct {
+	MoE              Qwen4MoEOptions
+	DenseFormat      WeightQuantFormat
+	LayerLoaded      func(layer int)
+	VocabHead        Qwen4VocabHead
+	PrefillBlockSize int
+	DeltaNetPrefill  backend.DeltaNetPrefillExecutor
+	ResidualPrefill  backend.ResidualMixExecutor
+	IndexedPrefill   backend.IndexedAttentionExecutor
+	DenseDecode      backend.DeltaNetDecodeExecutor
+	RoutedDecode     backend.Qwen4RoutedDecodeExecutor
+	ResidentPrefill  bool
+	DeviceReadout    bool
+	// PrefetchPLE can stage independent embedding reads before prompt or decode work.
+	PrefetchPLE func([]Qwen4TensorRow) error
+	// PreparedPLERead reads local embedding rows concurrently when the tables
+	// are already prepared. A cache miss falls back to the regular reader.
+	PreparedPLERead Qwen4TensorReader
+	// PreparedPLEBatchRead reads multiple prepared local embedding rows in one
+	// batched asynchronous I/O pass (e.g. Linux io_uring).
+	PreparedPLEBatchRead Qwen4TensorBatchReader
+	// EmbeddingCacheBytes bounds the host cache of immutable token and PLE rows.
+	EmbeddingCacheBytes int
+	// DraftRead enables speculation with a local-only embedding reader.
+	DraftRead      Qwen4TensorReader
+	MTPDraftTokens int
+	// ResidentMaxContext optionally extends dense GPU-resident attention capacity
+	// beyond IndexerBudget (up to 12288 tokens) so long agentic tool-calling prompts
+	// stay on the GPU resident path without falling back to CPU prefill.
+	ResidentMaxContext int
+}
+
+// Qwen4VocabHead is an optional device projection with caller-owned lifetime.
+type Qwen4VocabHead interface {
+	LoadQ4VocabHead(rows, cols int, codes []byte, scales []float32) error
+	ForwardVocabHead(logits, input []float32) error
+}
+
+type qwen4GreedyVocabHead interface {
+	ForwardGreedyVocabHead(input []float32) (int32, error)
+}
+
+type qwen4TextLayer struct {
+	linear          *Qwen4LinearLayer
+	attention       *qwen4Attention
+	ple             *qwen4PLE
+	attnMix, moeMix qwen4Residual
+	moe             *Qwen4MoE
+}
+
+type qwen4TextLayerState struct {
+	linear    *Qwen4LinearState
+	attention qwen4AttentionState
+	ple       qwen4PLEState
+}
+
+// Qwen4TextModel is the text decoder and language head. Mutating sequence
+// state is independent of the shared dense weights and routed expert pages.
+type Qwen4TextModel struct {
+	cfg              Qwen4TextConfig
+	read             Qwen4TensorReader
+	layers           []qwen4TextLayer
+	mixer            qwen4Residual
+	head             *LinearWeight
+	vocabHead        Qwen4VocabHead
+	prefillBlockSize int
+	deltaNetPrefill  backend.DeltaNetPrefillExecutor
+	residualPrefill  backend.ResidualMixExecutor
+	indexedPrefill   backend.IndexedAttentionExecutor
+	denseDecode      backend.DeltaNetDecodeExecutor
+	routedDecode     backend.Qwen4RoutedDecodeExecutor
+	residentPrefill  bool
+	deviceReadout    bool
+	prefetchPLE      func([]Qwen4TensorRow) error
+	preparedPLERead  Qwen4TensorReader
+	preparedPLEBatch Qwen4TensorBatchReader
+	draftRead          Qwen4TensorReader
+	mtpDraftTokens     int
+	dflashSelector     *Qwen4DFlashSelector
+	dflashBlockSize    int
+	dflashMaskTokenID  int32
+	dflashAdaptive     bool
+	dflashPromptLookup bool
+	dflashTree         string
+	batchDFlash        bool
+	dflashMaskOnce     sync.Once
+	dflashMaskEmb      []float32
+	dflashMaskErr      error
+	residentMaxContext int
+	batch              *qwen4BatchScheduler
+}
+
+// SetDFlash attaches a loaded DFlash2 candidate selector and block configuration
+// to the model so greedy resident decode uses DFlash2 block speculation.
+func (m *Qwen4TextModel) SetDFlash(sel *Qwen4DFlashSelector, blockSize int, maskTokenID int32) {
+	if m == nil {
+		return
+	}
+	m.dflashSelector = sel
+	m.dflashBlockSize = blockSize
+	m.dflashMaskTokenID = maskTokenID
+	m.dflashPromptLookup = true
+}
+
+// SetDFlashAdaptive enables or disables online EMA block-width adaptation and
+// selector confidence early-trimming during DFlash2 generation.
+func (m *Qwen4TextModel) SetDFlashAdaptive(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.dflashAdaptive = enabled
+}
+
+// SetDFlashPromptLookup enables or disables hybrid prompt-lookup bypass (>= 4 tokens)
+// ahead of DFlash2 drafting.
+func (m *Qwen4TextModel) SetDFlashPromptLookup(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.dflashPromptLookup = enabled
+}
+
+// SetDFlashTree configures speculative tree verification mode ("off", "auto", or "1fork").
+func (m *Qwen4TextModel) SetDFlashTree(mode string) {
+	if m == nil {
+		return
+	}
+	m.dflashTree = strings.ToLower(strings.TrimSpace(mode))
+}
+
+// SetBatchDFlash enables or disables DFlash2 speculation across concurrent scheduler requests.
+func (m *Qwen4TextModel) SetBatchDFlash(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.batchDFlash = enabled
+}
+
+func (m *Qwen4TextModel) supportsGPUSparseIndexer() bool {
+	if s, ok := m.indexedPrefill.(backend.Qwen4SparseIndexerExecutor); ok && s.SupportsSparseIndexer() {
+		return true
+	}
+	if s, ok := m.routedDecode.(backend.Qwen4SparseIndexerExecutor); ok && s.SupportsSparseIndexer() {
+		return true
+	}
+	return false
+}
+
+func (m *Qwen4TextModel) gpuKVFormat() backend.Qwen4KVFormat {
+	if f, ok := m.indexedPrefill.(backend.Qwen4KVFormatExecutor); ok {
+		if kv := f.KVFormat(); kv != "" {
+			return kv
+		}
+	}
+	if f, ok := m.routedDecode.(backend.Qwen4KVFormatExecutor); ok {
+		if kv := f.KVFormat(); kv != "" {
+			return kv
+		}
+	}
+	return backend.Qwen4KVFP16
+}
+
+func (m *Qwen4TextModel) residentAttentionLimit(a *qwen4Attention) int {
+	base := a.budget + a.block - 1
+	if m.residentMaxContext > base {
+		capLimit := 12288
+		if m.supportsGPUSparseIndexer() {
+			capLimit = m.cfg.MaxPositions
+		}
+		return min(m.residentMaxContext, capLimit)
+	}
+	return base
+}
+
+func (m *Qwen4TextModel) residentMaxVisibleLimit() int {
+	limit := m.cfg.IndexerBudget
+	if m.residentMaxContext > limit {
+		capLimit := 12288
+		if m.supportsGPUSparseIndexer() {
+			capLimit = m.cfg.MaxPositions
+		}
+		limit = min(m.residentMaxContext, capLimit)
+	}
+	return limit
+}
+
+func (m *Qwen4TextModel) batchExecutor() backend.Qwen4BatchExecutor {
+	if !m.residentPrefill || !m.deviceReadout {
+		return nil
+	}
+	if exec, ok := m.routedDecode.(backend.Qwen4BatchExecutor); ok {
+		return exec
+	}
+	if exec, ok := m.denseDecode.(backend.Qwen4BatchExecutor); ok {
+		return exec
+	}
+	return nil
+}
+
+type qwen4FP16StateSetter interface {
+	SetFP16State(kv, delta bool)
+}
+
+// SetFP16State configures IEEE FP16 storage for KV caches and/or DeltaNet
+// recurrent states on the underlying resident GPU backend, when supported.
+func (m *Qwen4TextModel) SetFP16State(kv, delta bool) {
+	if m == nil {
+		return
+	}
+	if s, ok := m.routedDecode.(qwen4FP16StateSetter); ok {
+		s.SetFP16State(kv, delta)
+		return
+	}
+	if s, ok := m.denseDecode.(qwen4FP16StateSetter); ok {
+		s.SetFP16State(kv, delta)
+	}
+}
+
+// SetKVFormat selects the KV cache storage format (fp32, fp16, q8, or q4) on
+// the underlying resident GPU backend, when supported.
+func (m *Qwen4TextModel) SetKVFormat(format backend.Qwen4KVFormat) error {
+	if m == nil {
+		return nil
+	}
+	if s, ok := m.routedDecode.(backend.Qwen4KVFormatExecutor); ok {
+		return s.SetKVFormat(format)
+	}
+	if s, ok := m.indexedPrefill.(backend.Qwen4KVFormatExecutor); ok {
+		return s.SetKVFormat(format)
+	}
+	return fmt.Errorf("active Qwen4 backend does not support configurable KV format %q", format)
+}
+
+// KVFormat returns the active GPU KV cache format.
+func (m *Qwen4TextModel) KVFormat() backend.Qwen4KVFormat {
+	if m == nil {
+		return backend.Qwen4KVFP32
+	}
+	return m.gpuKVFormat()
+}
+
+// SupportsSparseIndexer reports whether the active GPU backend executes Qwen4's
+// learned block-sparse indexer natively on device.
+func (m *Qwen4TextModel) SupportsSparseIndexer() bool {
+	if m == nil {
+		return false
+	}
+	return m.supportsGPUSparseIndexer()
+}
+
+// MaxResidentContext returns the maximum context length supported by the active
+// resident GPU attention path.
+func (m *Qwen4TextModel) MaxResidentContext() int {
+	if m == nil {
+		return 0
+	}
+	return m.residentMaxAttnLimit()
+}
+
+type Qwen4TextState struct {
+	model    *Qwen4TextModel
+	layers   []qwen4TextLayerState
+	position int
+	failed   bool
+	draftPre *qwen4DraftPrefetch
+}
+
+func NewQwen4TextModel(cfg Qwen4TextConfig, read Qwen4TensorReader, opts Qwen4TextOptions) (*Qwen4TextModel, error) {
+	if read == nil || cfg.HiddenSize <= 0 || cfg.ResidualStreams <= 0 || cfg.ResidualRank <= 0 || cfg.RMSNormEpsilon <= 0 ||
+		cfg.NumLayers <= 0 || len(cfg.LayerTypes) != cfg.NumLayers || cfg.VocabSize <= 0 || cfg.EndToken < 0 || cfg.EndToken >= cfg.VocabSize || cfg.MaxPositions <= 0 {
+		return nil, fmt.Errorf("invalid Qwen4 text model geometry")
+	}
+	for _, layer := range cfg.PLELayers {
+		if layer < 1 || layer > cfg.NumLayers || cfg.LayerTypes[layer-1] != "linear_attention" {
+			return nil, fmt.Errorf("invalid Qwen4 PLE layer %d", layer)
+		}
+	}
+	dense, err := ParseWeightQuantFormat(string(opts.DenseFormat))
+	if err != nil {
+		return nil, err
+	}
+	if opts.PrefillBlockSize < 0 || opts.PrefillBlockSize > backend.MaxResidentExpertPrefillBlock {
+		return nil, fmt.Errorf("invalid Qwen4 prefill block size %d", opts.PrefillBlockSize)
+	}
+	if opts.EmbeddingCacheBytes < 0 {
+		return nil, fmt.Errorf("invalid Qwen4 embedding cache size")
+	}
+	if opts.ResidentPrefill && opts.EmbeddingCacheBytes == 0 {
+		opts.EmbeddingCacheBytes = 64 << 20
+	}
+	if opts.EmbeddingCacheBytes > 0 {
+		store := newQwen4EmbeddingCacheStore(opts.EmbeddingCacheBytes)
+		read = store.wrap(read)
+		opts.DraftRead = store.wrap(opts.DraftRead)
+		opts.PreparedPLERead = store.wrap(opts.PreparedPLERead)
+		opts.PreparedPLEBatchRead = store.wrapBatch(opts.PreparedPLEBatchRead)
+	}
+	if opts.PrefillBlockSize > 1 {
+		if _, ok := opts.MoE.Resident.(backend.ResidentExpertBlockExecutor); !ok {
+			return nil, fmt.Errorf("Qwen4 block prefill requires a resident expert block executor")
+		}
+	}
+	if (opts.DeltaNetPrefill != nil || opts.ResidualPrefill != nil || opts.IndexedPrefill != nil) &&
+		(opts.PrefillBlockSize < 2 || dense != WeightFormatQ4) {
+		return nil, fmt.Errorf("device dense prefill requires block prefill and Q4 dense weights")
+	}
+	if opts.DenseDecode != nil && (opts.DeltaNetPrefill == nil || opts.ResidualPrefill == nil || opts.IndexedPrefill == nil) {
+		return nil, fmt.Errorf("device dense decode requires all device dense prefill stages")
+	}
+	if opts.RoutedDecode != nil {
+		if opts.DenseDecode == nil || (!opts.MoE.SharedBF16 && opts.MoE.SharedFormat == "") {
+			return nil, fmt.Errorf("resident routed decode requires device dense decode and resident BF16 shared experts")
+		}
+		opts.MoE.routerDecodeBF16 = true
+	}
+	if opts.ResidentPrefill && opts.RoutedDecode == nil {
+		return nil, fmt.Errorf("resident prefill requires resident routed decode")
+	}
+	if opts.DeviceReadout && (opts.RoutedDecode == nil || opts.VocabHead == nil) {
+		return nil, fmt.Errorf("device greedy readout requires resident routed decode and vocabulary weights")
+	}
+	if opts.MTPDraftTokens < 0 || opts.MTPDraftTokens > backend.Qwen4MaxDraftTokens ||
+		(opts.MTPDraftTokens > 0 && (!opts.ResidentPrefill || !opts.DeviceReadout || opts.DraftRead == nil)) {
+		return nil, fmt.Errorf("MTP requires resident prefill, greedy device readout, and a local draft reader")
+	}
+	m := &Qwen4TextModel{cfg: cfg, read: read, layers: make([]qwen4TextLayer, cfg.NumLayers),
+		prefillBlockSize: opts.PrefillBlockSize, deltaNetPrefill: opts.DeltaNetPrefill, residualPrefill: opts.ResidualPrefill,
+		indexedPrefill: opts.IndexedPrefill, denseDecode: opts.DenseDecode, routedDecode: opts.RoutedDecode,
+		residentPrefill: opts.ResidentPrefill, prefetchPLE: opts.PrefetchPLE, preparedPLERead: opts.PreparedPLERead,
+		preparedPLEBatch: opts.PreparedPLEBatchRead, draftRead: opts.DraftRead, mtpDraftTokens: opts.MTPDraftTokens,
+		residentMaxContext: opts.ResidentMaxContext}
+	for i, kind := range cfg.LayerTypes {
+		layer := &m.layers[i]
+		prefix := fmt.Sprintf("%slayers.%d.", qwen4LanguageModel, i)
+		switch kind {
+		case "linear_attention":
+			layer.linear, err = newQwen4LinearLayer(cfg, i, read, opts.MoE, dense)
+		case "full_attention", "indexed_attention":
+			layer.attention, err = newQwen4Attention(cfg, read, prefix+"self_attn.", dense)
+			if err == nil {
+				layer.attnMix, err = newQwen4Residual(cfg, read, prefix+"attn_hyper_connection.", true, dense)
+			}
+			if err == nil {
+				layer.moeMix, err = newQwen4Residual(cfg, read, prefix+"mlp_hyper_connection.", true, dense)
+			}
+			if err == nil {
+				layer.moe, err = NewQwen4MoE(cfg, i, read, opts.MoE)
+			}
+		default:
+			err = fmt.Errorf("unsupported Qwen4 layer type %q", kind)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("initialize Qwen4 layer %d: %w", i, err)
+		}
+		if layer.linear != nil && m.deltaNetPrefill != nil {
+			if err := layer.linear.attention.loadPrefill(m.deltaNetPrefill, i); err != nil {
+				return nil, fmt.Errorf("initialize Qwen4 DeltaNet prefill layer %d: %w", i, err)
+			}
+		}
+		if m.residualPrefill != nil {
+			attnMix, mlpMix := layer.attnMix, layer.moeMix
+			if layer.linear != nil {
+				attnMix, mlpMix = layer.linear.attnMix, layer.linear.moeMix
+			}
+			if err := attnMix.loadPrefill(m.residualPrefill, i, false); err != nil {
+				return nil, fmt.Errorf("initialize Qwen4 attention residual mixer %d: %w", i, err)
+			}
+			if err := mlpMix.loadPrefill(m.residualPrefill, i, true); err != nil {
+				return nil, fmt.Errorf("initialize Qwen4 MLP residual mixer %d: %w", i, err)
+			}
+		}
+		if layer.attention != nil && m.indexedPrefill != nil {
+			if err := layer.attention.loadPrefillWithMaxVisible(m.indexedPrefill, i, m.residentAttentionLimit(layer.attention)); err != nil {
+				return nil, fmt.Errorf("initialize Qwen4 indexed attention prefill layer %d: %w", i, err)
+			}
+		}
+		if slices.Contains(cfg.PLELayers, i+1) {
+			layer.ple, err = newQwen4PLE(cfg, read, prefix+"ple.", dense)
+			if err != nil {
+				return nil, fmt.Errorf("initialize Qwen4 layer %d PLE: %w", i, err)
+			}
+			if m.routedDecode != nil {
+				if err := layer.ple.loadDecode(m.routedDecode, i); err != nil {
+					return nil, fmt.Errorf("initialize Qwen4 layer %d device PLE: %w", i, err)
+				}
+			}
+		}
+		if opts.LayerLoaded != nil {
+			opts.LayerLoaded(i)
+		}
+	}
+	m.mixer, err = newQwen4Residual(cfg, read, qwen4LanguageModel+"hyper_connection_mixer.", false, dense)
+	if err != nil {
+		return nil, err
+	}
+	head := "lm_head.weight"
+	if cfg.TieEmbeddings {
+		head = qwen4LanguageModel + "embed_tokens.weight"
+	}
+	weight, err := qwen4MatrixFormat(read, head, nil, cfg.VocabSize, cfg.HiddenSize, dense)
+	if err != nil {
+		return m, err
+	}
+	if opts.VocabHead == nil {
+		m.head = weight
+		return m, nil
+	}
+	if weight.Format != WeightFormatQ4 || weight.GroupSize != Qwen4Q4GroupSize {
+		return nil, fmt.Errorf("device vocabulary projection requires a group-64 Q4 head")
+	}
+	if err := opts.VocabHead.LoadQ4VocabHead(weight.Rows, weight.Cols, weight.Q4, weight.Scales); err != nil {
+		return nil, fmt.Errorf("load Qwen4 vocabulary projection: %w", err)
+	}
+	m.vocabHead = opts.VocabHead
+	if opts.DeviceReadout {
+		readout, ok := opts.RoutedDecode.(backend.Qwen4GreedyReadoutExecutor)
+		if !ok {
+			return nil, fmt.Errorf("Qwen4 routed backend does not support device greedy readout")
+		}
+		down, err := qwen4Q4Projection(m.mixer.mixDown)
+		if err != nil {
+			return nil, err
+		}
+		up, err := qwen4Q4Projection(m.mixer.mixUp)
+		if err != nil {
+			return nil, err
+		}
+		if err := readout.LoadGreedyReadout(backend.ResidualMixWeights{Down: down, Up: up, Norm: m.mixer.norm,
+			Streams: m.mixer.streams, Epsilon: m.mixer.eps}); err != nil {
+			return nil, fmt.Errorf("load Qwen4 greedy readout: %w", err)
+		}
+		m.deviceReadout = true
+	}
+	return m, nil
+}
+
+func (m *Qwen4TextModel) NewState() *Qwen4TextState {
+	return m.newTextState(false)
+}
+
+func (m *Qwen4TextModel) newTextState(deviceState bool) *Qwen4TextState {
+	state := &Qwen4TextState{model: m, layers: make([]qwen4TextLayerState, len(m.layers))}
+	for i, layer := range m.layers {
+		if layer.linear != nil {
+			if deviceState {
+				state.layers[i].linear = &Qwen4LinearState{layer: layer.linear}
+			} else {
+				state.layers[i].linear = layer.linear.NewState()
+			}
+		} else if !deviceState {
+			state.layers[i].attention.indexSum = make([]float32, layer.attention.indexWidth)
+		}
+		if layer.ple != nil {
+			state.layers[i].ple.conv = make([]float32, m.cfg.HiddenSize*m.cfg.ResidualStreams*layer.ple.history)
+		}
+	}
+	return state
+}
+
+func (s *Qwen4TextState) Position() int { return s.position }
+
+// ForwardToken advances the 40-layer text path. Pass nil for a prefill token
+// that does not need vocabulary logits. A failed step invalidates its sequence.
+func (m *Qwen4TextModel) ForwardToken(token int, state *Qwen4TextState, logits []float32) error {
+	return m.forwardToken(token, state, logits, nil, nil)
+}
+
+func (m *Qwen4TextModel) forwardToken(token int, state *Qwen4TextState, logits []float32, device *qwen4DeviceDecode, greedy *int32) error {
+	if state == nil || state.model != m || state.failed {
+		return fmt.Errorf("Qwen4 requires an active sequence from this model")
+	}
+	if token < 0 || token >= m.cfg.VocabSize || state.position >= m.cfg.MaxPositions || (logits != nil && len(logits) != m.cfg.VocabSize) {
+		return fmt.Errorf("invalid Qwen4 token, position, or logits buffer")
+	}
+	streams := make([]float32, m.cfg.HiddenSize*m.cfg.ResidualStreams)
+	if err := m.loadResiduals(streams, token); err != nil {
+		return err
+	}
+	if m.prefetchPLE != nil {
+		if err := m.stagePLE(token, state); err != nil {
+			return fmt.Errorf("prefetch Qwen4 n-gram rows: %w", err)
+		}
+	}
+	mixed, update := make([]float32, m.cfg.HiddenSize), make([]float32, m.cfg.HiddenSize)
+	injection := make([]float32, m.cfg.ResidualStreams)
+	state.failed = true
+	var deviceChoice *int32
+	if device != nil && device.routed != nil {
+		if device.greedyReadout != nil {
+			deviceChoice = greedy
+		}
+		if err := m.forwardRoutedLayers(token, state, streams, device, deviceChoice); err != nil {
+			return err
+		}
+	} else if err := m.forwardLayers(token, state, streams, mixed, update, injection, device); err != nil {
+		return err
+	}
+	if deviceChoice == nil {
+		if greedy != nil {
+			m.mixer.mix(streams, mixed, nil)
+			choice, err := m.vocabHead.(qwen4GreedyVocabHead).ForwardGreedyVocabHead(mixed)
+			if err != nil {
+				return fmt.Errorf("select Qwen4 vocabulary token: %w", err)
+			}
+			*greedy = choice
+		} else if err := m.projectLogits(logits, streams, mixed); err != nil {
+			return err
+		}
+	}
+	state.position++
+	state.failed = false
+	return nil
+}
+
+func (m *Qwen4TextModel) stagePLE(token int, state *Qwen4TextState) error {
+	var request []Qwen4TensorRow
+	for i, layer := range m.layers {
+		if layer.ple == nil {
+			continue
+		}
+		for _, row := range layer.ple.rows(token, state.layers[i].ple.tokens) {
+			request = append(request, layer.ple.embeddingRow(row))
+		}
+	}
+	return m.prefetchPLE(request)
+}
+
+func (m *Qwen4TextModel) forwardLayers(token int, state *Qwen4TextState, streams, mixed, update, injection []float32,
+	device *qwen4DeviceDecode) error {
+	for i, layer := range m.layers {
+		s := &state.layers[i]
+		if layer.ple != nil {
+			if err := layer.ple.step(streams, token, &s.ple); err != nil {
+				return fmt.Errorf("Qwen4 layer %d PLE: %w", i, err)
+			}
+		}
+		if device != nil {
+			if err := m.forwardDeviceLayer(i, &layer, s, streams, mixed, update, injection, device); err != nil {
+				return fmt.Errorf("Qwen4 layer %d: %w", i, err)
+			}
+			continue
+		}
+		if layer.linear != nil {
+			if _, err := layer.linear.ForwardToken(streams, streams, s.linear); err != nil {
+				return fmt.Errorf("Qwen4 layer %d: %w", i, err)
+			}
+			continue
+		}
+		layer.prepareFullAttentionMoE(streams, mixed, update, injection, s)
+		if _, err := layer.moe.Forward(update, mixed); err != nil {
+			return fmt.Errorf("Qwen4 layer %d: %w", i, err)
+		}
+		qwen4Inject(streams, update, injection)
+	}
+	return nil
+}
+
+func (m *Qwen4TextModel) forwardRoutedLayers(token int, state *Qwen4TextState, streams []float32, device *qwen4DeviceDecode, choice *int32) error {
+	var rotary []float32
+	if device.rotary != nil {
+		sine, cosine := device.rotary.rotary(state.position)
+		rotary = append(sine, cosine...)
+	}
+	if len(device.pleLayers) != 0 {
+		const maxWorkers = 4
+		workers := min(maxWorkers, len(device.pleLayers))
+		var failures [maxWorkers]error
+		var wg sync.WaitGroup
+		for worker := range workers {
+			wg.Go(func() {
+				for i := worker; i < len(device.pleLayers); i += workers {
+					layer := device.pleLayers[i]
+					p, previous := m.layers[layer].ple, state.layers[layer].ple.tokens
+					if m.preparedPLEBatch != nil {
+						err := p.readEmbeddingsBatch(m.preparedPLEBatch, device.pleInputs[i], token, previous)
+						if err == nil {
+							continue
+						}
+						if !errors.Is(err, fs.ErrNotExist) {
+							failures[worker] = fmt.Errorf("Qwen4 layer %d PLE: %w", layer, err)
+							return
+						}
+					}
+					if m.preparedPLERead != nil {
+						err := p.readEmbeddingsParallel(m.preparedPLERead, device.pleInputs[i], token, previous)
+						if err == nil {
+							continue
+						}
+						if !errors.Is(err, fs.ErrNotExist) {
+							failures[worker] = fmt.Errorf("Qwen4 layer %d PLE: %w", layer, err)
+							return
+						}
+					}
+					if err := p.readEmbeddingsParallel(p.read, device.pleInputs[i], token, previous); err != nil {
+						failures[worker] = fmt.Errorf("Qwen4 layer %d PLE: %w", layer, err)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		for _, err := range failures {
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if choice != nil {
+		id, err := device.greedyReadout.ForwardRoutedDecodeGreedy(streams, rotary, device.pleInputs)
+		if err != nil {
+			return err
+		}
+		*choice = id
+	} else if err := device.routed.ForwardRoutedDecodeToken(streams, rotary, device.pleInputs); err != nil {
+		return err
+	}
+	m.advanceRoutedTextState(state, device, []int32{int32(token)})
+	return nil
+}
+
+func (m *Qwen4TextModel) advanceRoutedTextState(state *Qwen4TextState, device *qwen4DeviceDecode, tokens []int32) {
+	for i, layer := range state.layers {
+		if layer.linear != nil {
+			layer.linear.position += len(tokens)
+		} else {
+			state.layers[i].attention.position += len(tokens)
+		}
+	}
+	for _, layer := range device.pleLayers {
+		for _, token := range tokens {
+			m.layers[layer].ple.recordToken(&state.layers[layer].ple, int(token))
+		}
+	}
+}
+
+func (m *Qwen4TextModel) forwardDeviceLayer(i int, layer *qwen4TextLayer, state *qwen4TextLayerState,
+	streams, mixed, update, injection []float32, device *qwen4DeviceDecode) error {
+	moe := layer.moe
+	prepared := false
+	if state.linear != nil {
+		moe = layer.linear.moe
+		if device.linear != nil {
+			var err error
+			prepared, err = device.linear.PrepareDeltaNetMoE(i, streams, mixed, injection)
+			if err != nil {
+				return fmt.Errorf("queued DeltaNet layer: %w", err)
+			}
+		}
+	}
+	if !prepared {
+		if err := m.prepareDeviceMoE(i, layer, state, streams, mixed, update, injection, device); err != nil {
+			return err
+		}
+	}
+	if state.linear != nil {
+		state.linear.position++
+	}
+	if _, err := moe.Forward(update, mixed); err != nil {
+		return fmt.Errorf("MoE: %w", err)
+	}
+	qwen4Inject(streams, update, injection)
+	return nil
+}
+
+func (m *Qwen4TextModel) prepareDeviceMoE(i int, layer *qwen4TextLayer, state *qwen4TextLayerState,
+	streams, mixed, update, injection []float32, device *qwen4DeviceDecode) error {
+	if err := m.residualPrefill.ForwardResidualMix(i, false, mixed, injection, streams); err != nil {
+		return fmt.Errorf("attention residual mixer: %w", err)
+	}
+	if state.linear != nil {
+		if err := device.delta.ForwardDeltaNetToken(i, update, mixed); err != nil {
+			return fmt.Errorf("DeltaNet: %w", err)
+		}
+	} else if device.indexed != nil {
+		sine, cosine := layer.attention.rotary(state.attention.position)
+		if err := device.indexed.ForwardIndexedAttentionToken(i, update, mixed, append(sine, cosine...)); err != nil {
+			return fmt.Errorf("indexed attention: %w", err)
+		}
+		state.attention.position++
+	} else if err := layer.attention.prefillDevice(m.indexedPrefill, i, update, mixed, &state.attention); err != nil {
+		return fmt.Errorf("indexed attention: %w", err)
+	}
+	qwen4Inject(streams, update, injection)
+	if err := m.residualPrefill.ForwardResidualMix(i, true, mixed, injection, streams); err != nil {
+		return fmt.Errorf("MLP residual mixer: %w", err)
+	}
+	return nil
+}
+
+func (m *Qwen4TextModel) loadResiduals(streams []float32, token int) error {
+	row := int64(token)
+	embedding, err := qwen4Tensor(m.read, qwen4LanguageModel+"embed_tokens.weight", &row, int64(m.cfg.HiddenSize))
+	if err != nil {
+		return err
+	}
+	for i := range m.cfg.ResidualStreams {
+		copy(streams[i*m.cfg.HiddenSize:], embedding)
+	}
+	return nil
+}
+
+func (layer *qwen4TextLayer) prepareFullAttentionMoE(streams, mixed, update, injection []float32, s *qwen4TextLayerState) {
+	layer.attnMix.mix(streams, mixed, injection)
+	layer.attention.step(update, mixed, &s.attention)
+	qwen4Inject(streams, update, injection)
+	layer.moeMix.mix(streams, mixed, injection)
+}
+
+func (m *Qwen4TextModel) projectLogits(logits, streams, mixed []float32) error {
+	if logits == nil {
+		return nil
+	}
+	m.mixer.mix(streams, mixed, nil)
+	if m.vocabHead == nil {
+		m.head.MatVec(logits, mixed, nil)
+	} else if err := m.vocabHead.ForwardVocabHead(logits, mixed); err != nil {
+		return fmt.Errorf("project Qwen4 vocabulary: %w", err)
+	}
+	return nil
+}

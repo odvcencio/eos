@@ -1,0 +1,508 @@
+// Build the Hugging Face release folder for the Eos Qwen4 TQ3 expert bank.
+//
+// Usage:
+//   ferrous-wheel run scripts/package_qwen4_tq3.fw -- \
+//     --cache /path/to/eos-qwen4-cache \
+//     --binary ./eos-linux-amd64 \
+//     --quantizer /path/to/quantizer.json \
+//     --output ./release-qwen4-tq3
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultRepoID  = "M31-Labs/Qwen4-35B-A3B-Eos-TQ3"
+	upstreamModel  = "Qwen/Qwen4-35B-A3B"
+	pinnedRevision = "c06f0c19d9411aba77f8d5948f69ae825c7161cb"
+	eosRelPath     = "runtime/eos-linux-amd64"
+	tq3Layout      = "tq3g128-v1"
+	tq3GateUpBytes = int64(218103808)
+	tq3DownBytes   = int64(109051904)
+	tq3VRAMBytes   = int64(12331253760)
+)
+
+var (
+	reUpper   = regexp.MustCompile(`[A-Z]`)
+	reLicense = regexp.MustCompile(`(?i)^(LICENSE|LICENCE|NOTICE|COPYING|PATENTS)(\.|$)`)
+)
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func copyFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	tmp := dst + ".part"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+func linkOrCopy(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if dInfo, err := os.Stat(dst); err == nil {
+		sInfo, sErr := os.Stat(src)
+		if sErr == nil && os.SameFile(sInfo, dInfo) {
+			return nil
+		}
+		h1, e1 := fileSHA256(src)
+		h2, e2 := fileSHA256(dst)
+		if e1 == nil && e2 == nil && h1 == h2 {
+			return nil
+		}
+		return fmt.Errorf("release already has different bytes for %s", filepath.Base(dst))
+	}
+	if err := os.Link(src, dst); err != nil {
+		if errors.Is(err, syscall.EXDEV) {
+			return copyFile(src, dst)
+		}
+		return err
+	}
+	return nil
+}
+
+func writeJSON(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+type manifestFile struct {
+	Name   string `json:"name"`
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
+}
+
+type tq3Manifest struct {
+	Format                 string         `json:"format"`
+	BaseModel              string         `json:"base_model"`
+	BaseRevision           string         `json:"base_revision"`
+	Layers                 int            `json:"layers"`
+	ExpertsPerLayer        int            `json:"experts_per_layer"`
+	ExpertsPerToken        int            `json:"experts_per_token"`
+	HiddenSize             int            `json:"hidden_size"`
+	ExpertWidth            int            `json:"expert_width"`
+	WeightBits             int            `json:"weight_bits"`
+	GroupSize              int            `json:"group_size"`
+	NormBytesOnDisk        int            `json:"norm_bytes_on_disk"`
+	CompactNormBytesInVRAM int            `json:"compact_norm_bytes_in_vram"`
+	RotationRounds         int            `json:"rotation_rounds"`
+	RotationSeed           int            `json:"rotation_seed"`
+	BytesOnDisk            int64          `json:"bytes_on_disk"`
+	CompactBytesInVRAM     int64          `json:"compact_bytes_in_vram"`
+	Files                  []manifestFile `json:"files"`
+}
+
+func buildTQ3Manifest(dir string) (tq3Manifest, error) {
+	var files []manifestFile
+	var total int64
+	specs := []struct {
+		matrix string
+		bytes  int64
+	}{
+		{"gate-up", tq3GateUpBytes},
+		{"down", tq3DownBytes},
+	}
+	for layer := range 40 {
+		for _, sp := range specs {
+			name := fmt.Sprintf("layer-%02d-%s.%s", layer, sp.matrix, tq3Layout)
+			p := filepath.Join(dir, name)
+			info, err := os.Stat(p)
+			if err != nil {
+				return tq3Manifest{}, err
+			}
+			if info.Size() != sp.bytes {
+				return tq3Manifest{}, fmt.Errorf("wrong size for %s: got %d want %d", name, info.Size(), sp.bytes)
+			}
+			sum, err := fileSHA256(p)
+			if err != nil {
+				return tq3Manifest{}, err
+			}
+			files = append(files, manifestFile{Name: name, Bytes: sp.bytes, SHA256: sum})
+			total += sp.bytes
+		}
+	}
+	return tq3Manifest{
+		Format:                 tq3Layout,
+		BaseModel:              upstreamModel,
+		BaseRevision:           pinnedRevision,
+		Layers:                 40,
+		ExpertsPerLayer:        256,
+		ExpertsPerToken:        8,
+		HiddenSize:             2048,
+		ExpertWidth:            512,
+		WeightBits:             3,
+		GroupSize:              128,
+		NormBytesOnDisk:        4,
+		CompactNormBytesInVRAM: 1,
+		RotationRounds:         3,
+		RotationSeed:           42,
+		BytesOnDisk:            total,
+		CompactBytesInVRAM:     tq3VRAMBytes,
+		Files:                  files,
+	}, nil
+}
+
+func includeLicenses(repoRoot, out, binaryPath string) error {
+	licPath := filepath.Join(out, "LICENSE")
+	if _, err := os.Stat(licPath); err != nil {
+		url := fmt.Sprintf("https://huggingface.co/%s/resolve/%s/LICENSE", upstreamModel, pinnedRevision)
+		client := &http.Client{Timeout: 60 * time.Second}
+		resp, err := client.Get(url)
+		if err != nil {
+			return fmt.Errorf("fetch upstream LICENSE: %w", err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(string(data), "Apache License") || !strings.Contains(string(data), "Version 2.0") {
+			return fmt.Errorf("pinned Qwen license download was unexpected")
+		}
+		if err := os.WriteFile(licPath, data, 0o644); err != nil {
+			return err
+		}
+	}
+	if err := copyFile(filepath.Join(repoRoot, "LICENSE"), filepath.Join(out, "runtime", "LICENSE")); err != nil {
+		return err
+	}
+	if err := copyFile(filepath.Join(repoRoot, "NOTICE"), filepath.Join(out, "runtime", "NOTICE")); err != nil {
+		return err
+	}
+	sum, err := fileSHA256(licPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Pinned Qwen license SHA-256 %s\n", sum)
+
+	buildInfoBytes, err := exec.Command("go", "version", "-m", binaryPath).Output()
+	if err != nil {
+		return fmt.Errorf("go version -m: %w", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(buildInfoBytes), "\n"), "\n")
+	headParts := strings.SplitN(lines[0], ": ", 2)
+	head := headParts[len(headParts)-1]
+	buildInfoText := fmt.Sprintf("%s: %s\n%s\n", eosRelPath, head, strings.Join(lines[1:], "\n"))
+	if err := os.WriteFile(filepath.Join(out, "runtime", "build-info.txt"), []byte(buildInfoText), 0o644); err != nil {
+		return err
+	}
+
+	gomodBytes, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		return err
+	}
+	gorootBytes, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		return err
+	}
+	gomodcache := strings.TrimSpace(string(gomodBytes))
+	goroot := strings.TrimSpace(string(gorootBytes))
+	licenseRoot := filepath.Join(out, "runtime", "third-party")
+	goLicDir := filepath.Join(licenseRoot, "Go")
+	if err := os.MkdirAll(goLicDir, 0o755); err != nil {
+		return err
+	}
+	for _, name := range []string{"LICENSE", "PATENTS"} {
+		src := filepath.Join(goroot, name)
+		if info, err := os.Stat(src); err == nil && !info.IsDir() {
+			if err := copyFile(src, filepath.Join(goLicDir, name)); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, line := range lines[1:] {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != "dep" {
+			continue
+		}
+		mod, ver := fields[1], fields[2]
+		escaped := reUpper.ReplaceAllStringFunc(mod, func(s string) string {
+			return "!" + strings.ToLower(s)
+		})
+		modDir := filepath.Join(gomodcache, escaped+"@"+ver)
+		entries, err := os.ReadDir(modDir)
+		if err != nil {
+			return fmt.Errorf("read module cache %s: %w", modDir, err)
+		}
+		target := filepath.Join(licenseRoot, mod)
+		copied := 0
+		for _, ent := range entries {
+			if !ent.IsDir() && reLicense.MatchString(ent.Name()) {
+				if err := copyFile(filepath.Join(modDir, ent.Name()), filepath.Join(target, ent.Name())); err != nil {
+					return err
+				}
+				copied++
+			}
+		}
+		if copied == 0 {
+			return fmt.Errorf("missing license file for Eos binary dependency %s@%s", mod, ver)
+		}
+	}
+	return nil
+}
+
+func sanitizeReceipt(v any) any {
+	switch x := v.(type) {
+	case []any:
+		out := make([]any, len(x))
+		for i, it := range x {
+			out[i] = sanitizeReceipt(it)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if k == "uuid" || k == "reports" || k == "path" {
+				continue
+			}
+			out[k] = sanitizeReceipt(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func median(vals []float64) float64 {
+	cp := append([]float64(nil), vals...)
+	sort.Float64s(cp)
+	n := len(cp)
+	if n == 0 {
+		return 0
+	}
+	if n%2 == 1 {
+		return cp[n/2]
+	}
+	return 0.5 * (cp[n/2-1] + cp[n/2])
+}
+
+func writeModelCard(out, repoID string, hasDarwin bool) error {
+	darwinNote := ""
+	if hasDarwin {
+		darwinNote = " and a macOS Apple Silicon (`runtime/eos-darwin-arm64`) executable"
+	}
+	card := fmt.Sprintf(`---
+license: apache-2.0
+base_model: %s
+base_model_relation: quantized
+pipeline_tag: text-generation
+tags:
+- eos
+- turboquant
+- moe
+- cuda
+- metal
+---
+
+# Qwen4-35B-A3B Eos TQ3
+
+Eos serves the 40-layer Qwen4-35B-A3B text decoder with its entire routed expert bank in GPU memory. This release contains the **12.19 GiB** TurboQuant bank, a Linux x86-64 Eos executable%s. With 8-bit log norms, Eos holds **11.48 GiB** of expert weights in GPU memory and uploads zero expert-weight bytes during generation.
+
+## Quick Start
+
+`+"```sh"+`
+eos_cache="$PWD/eos-qwen4-cache"
+eos_model="$eos_cache/%s"
+hf download %s --local-dir "$eos_model"
+(cd "$eos_model" && sha256sum -c SHA256SUMS)
+chmod +x "$eos_model/%s"
+"$eos_model/%s" qwen4 prepare --cache "$eos_cache" --dense-only --ngram-on-disk
+"$eos_model/%s" serve --listen 127.0.0.1:8080 --qwen4-cache "$eos_cache" \
+  --qwen4-expert-format tq3 --qwen4-expert-storage gpu --qwen4-tq3-norm-bytes 1 \
+  --qwen4-profile resident --qwen4-kv-format q4 --max-length 1048576
+`+"```"+`
+
+## File format and attribution
+
+[`+"`FORMAT.md`"+`](FORMAT.md) describes the expert layout. [`+"`quantizer.json`"+`](quantizer.json) contains the exact rotation and codebook parameters. [`+"`manifest.json`"+`](manifest.json) lists all 80 expert files and their checksums.
+
+M31 Labs quantized and repacked the routed expert weights from Qwen's Apache-2.0 checkpoint at `+"`%s`"+`. The upstream license and attribution are in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+`, upstreamModel, darwinNote, pinnedRevision, repoID, eosRelPath, eosRelPath, eosRelPath, pinnedRevision)
+	return os.WriteFile(filepath.Join(out, "README.md"), []byte(card), 0o644)
+}
+
+func main() {
+	cacheDir := flag.String("cache", "", "Qwen4 cache root directory")
+	binaryPath := flag.String("binary", "", "Linux x86-64 eos binary")
+	darwinBin := flag.String("darwin-binary", "", "optional macOS arm64 eos binary")
+	quantizerPath := flag.String("quantizer", "", "path to quantizer.json")
+	outDir := flag.String("output", "", "release output directory")
+	repoID := flag.String("repo-id", defaultRepoID, "Hugging Face repo ID")
+	repoRoot := flag.String("repo-root", ".", "Eos repository root")
+	flag.Parse()
+
+	if *cacheDir == "" || *binaryPath == "" || *quantizerPath == "" || *outDir == "" {
+		fmt.Fprintln(os.Stderr, "usage: package_qwen4_tq3.fw --cache DIR --binary BIN --quantizer FILE --output DIR [--darwin-binary BIN] [--repo-id ID]")
+		os.Exit(2)
+	}
+	_ = math.NaN() // keep math imported for any receipt math extensions
+	_ = median
+	_ = sanitizeReceipt
+
+	absRoot, err := filepath.Abs(*repoRoot)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "repo-root: %v\n", err)
+		os.Exit(1)
+	}
+	if err := os.MkdirAll(*outDir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "mkdir output: %v\n", err)
+		os.Exit(1)
+	}
+	if err := copyFile(filepath.Join(absRoot, "docs", "qwen4-tq3-format.md"), filepath.Join(*outDir, "FORMAT.md")); err != nil {
+		fmt.Fprintf(os.Stderr, "copy FORMAT.md: %v\n", err)
+		os.Exit(1)
+	}
+
+	source := filepath.Join(*cacheDir, pinnedRevision)
+	manifest, err := buildTQ3Manifest(source)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "manifest: %v\n", err)
+		os.Exit(1)
+	}
+
+	qRaw, err := os.ReadFile(*quantizerPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read quantizer: %v\n", err)
+		os.Exit(1)
+	}
+	var qSpec struct {
+		Dim       int   `json:"Dim"`
+		BitWidth  int   `json:"BitWidth"`
+		Seed      int   `json:"Seed"`
+		Rounds    []any `json:"Rounds"`
+		Centroids []any `json:"Centroids"`
+	}
+	if err := json.Unmarshal(qRaw, &qSpec); err != nil {
+		fmt.Fprintf(os.Stderr, "parse quantizer: %v\n", err)
+		os.Exit(1)
+	}
+	if qSpec.Dim != 128 || qSpec.BitWidth != 3 || qSpec.Seed != 42 || len(qSpec.Rounds) != 3 || len(qSpec.Centroids) != 8 {
+		fmt.Fprintln(os.Stderr, "unexpected TQ3 quantizer specification")
+		os.Exit(1)
+	}
+
+	for _, f := range manifest.Files {
+		if err := linkOrCopy(filepath.Join(source, f.Name), filepath.Join(*outDir, f.Name)); err != nil {
+			fmt.Fprintf(os.Stderr, "link %s: %v\n", f.Name, err)
+			os.Exit(1)
+		}
+	}
+	if err := linkOrCopy(*binaryPath, filepath.Join(*outDir, eosRelPath)); err != nil {
+		fmt.Fprintf(os.Stderr, "link binary: %v\n", err)
+		os.Exit(1)
+	}
+	hasDarwin := false
+	if *darwinBin != "" {
+		if err := linkOrCopy(*darwinBin, filepath.Join(*outDir, "runtime", "eos-darwin-arm64")); err != nil {
+			fmt.Fprintf(os.Stderr, "link darwin binary: %v\n", err)
+			os.Exit(1)
+		}
+		hasDarwin = true
+	}
+	if err := writeJSON(filepath.Join(*outDir, "manifest.json"), manifest); err != nil {
+		fmt.Fprintf(os.Stderr, "write manifest.json: %v\n", err)
+		os.Exit(1)
+	}
+	if err := os.WriteFile(filepath.Join(*outDir, "quantizer.json"), qRaw, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write quantizer.json: %v\n", err)
+		os.Exit(1)
+	}
+	if err := includeLicenses(absRoot, *outDir, *binaryPath); err != nil {
+		fmt.Fprintf(os.Stderr, "licenses: %v\n", err)
+		os.Exit(1)
+	}
+	notice := fmt.Sprintf("Qwen4-35B-A3B expert bank for Eos\n\nCopyright 2026 Alibaba Cloud\n"+
+		"Upstream checkpoint: https://huggingface.co/%s/tree/%s\n\n"+
+		"M31 Labs modified the routed expert weights by applying 3-bit TurboQuant and packing them into the Eos %s layout.\n"+
+		"The upstream Apache 2.0 license is included. See runtime/NOTICE for Eos attribution.\n",
+		upstreamModel, pinnedRevision, tq3Layout)
+	if err := os.WriteFile(filepath.Join(*outDir, "NOTICE"), []byte(notice), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write NOTICE: %v\n", err)
+		os.Exit(1)
+	}
+	if err := writeModelCard(*outDir, *repoID, hasDarwin); err != nil {
+		fmt.Fprintf(os.Stderr, "write README.md: %v\n", err)
+		os.Exit(1)
+	}
+
+	var sums []string
+	for _, f := range manifest.Files {
+		sums = append(sums, fmt.Sprintf("%s  %s", f.SHA256, f.Name))
+	}
+	extra := []string{eosRelPath, "LICENSE", "NOTICE", "manifest.json", "quantizer.json", "FORMAT.md"}
+	if hasDarwin {
+		extra = append(extra, "runtime/eos-darwin-arm64")
+	}
+	for _, name := range extra {
+		h, err := fileSHA256(filepath.Join(*outDir, name))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hash %s: %v\n", name, err)
+			os.Exit(1)
+		}
+		sums = append(sums, fmt.Sprintf("%s  %s", h, name))
+	}
+	if err := os.WriteFile(filepath.Join(*outDir, "SHA256SUMS"), []byte(strings.Join(sums, "\n")+"\n"), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write SHA256SUMS: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Packaged %d expert files and Eos binary into %s\n", len(manifest.Files), *outDir)
+}

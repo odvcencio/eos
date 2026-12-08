@@ -172,7 +172,7 @@ static void eosMetalKernelDestroy(EosMetalKernel* kernel) {
 	free(kernel);
 }
 
-static int eosMetalLaunchRowWise(EosMetalRuntime* rt, EosMetalKernel* kernel, const float* in0, float* out0, int rows, int cols, int threadgroupSize, char** err) {
+static int eosMetalLaunchRowWise(EosMetalRuntime* rt, EosMetalKernel* kernel, const float* in0, float* out0, int rows, int cols, int seqLen, int threadgroupSize, char** err) {
 	@autoreleasepool {
 		id<MTLDevice> device = (__bridge id<MTLDevice>)rt->device;
 		id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)rt->queue;
@@ -198,6 +198,7 @@ static int eosMetalLaunchRowWise(EosMetalRuntime* rt, EosMetalKernel* kernel, co
 		[encoder setBuffer:outBuf offset:0 atIndex:1];
 		[encoder setBuffer:rowsBuf offset:0 atIndex:2];
 		[encoder setBuffer:colsBuf offset:0 atIndex:3];
+		if (seqLen > 0) [encoder setBytes:&seqLen length:sizeof(int) atIndex:4];
 		NSUInteger tg = threadgroupSize > 0 ? (NSUInteger)threadgroupSize : 1;
 		if (tg > pipeline.maxTotalThreadsPerThreadgroup) {
 			tg = pipeline.maxTotalThreadsPerThreadgroup;
@@ -351,7 +352,19 @@ static int eosMetalLaunchScore(EosMetalRuntime* rt, EosMetalKernel* kernel, cons
 	}
 }
 
-static int eosMetalMatMulMPS(EosMetalRuntime* rt, const float* lhs, const float* rhs, float* out0, int lhsRows, int lhsCols, int rhsRows, int rhsCols, int transposeLeft, int transposeRight, char** err) {
+static void* eosMetalRetainBuffer(EosMetalRuntime* rt, const float* data, size_t bytes) {
+	@autoreleasepool {
+		id<MTLDevice> device = (__bridge id<MTLDevice>)rt->device;
+		id<MTLBuffer> buffer = [device newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared];
+		return buffer == nil ? NULL : (void*)CFBridgingRetain(buffer);
+	}
+}
+
+static void eosMetalReleaseBuffer(void* buffer) {
+	if (buffer != NULL) CFRelease(buffer);
+}
+
+static int eosMetalMatMulMPS(EosMetalRuntime* rt, const float* lhs, const float* rhs, void* residentLeft, void* residentRight, float* out0, int lhsRows, int lhsCols, int rhsRows, int rhsCols, int transposeLeft, int transposeRight, float alpha, char** err) {
 	@autoreleasepool {
 		id<MTLDevice> device = (__bridge id<MTLDevice>)rt->device;
 		id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)rt->queue;
@@ -366,8 +379,8 @@ static int eosMetalMatMulMPS(EosMetalRuntime* rt, const float* lhs, const float*
 			return 1;
 		}
 		NSUInteger outBytes = (NSUInteger)rows * (NSUInteger)cols * sizeof(float);
-		id<MTLBuffer> lhsBuf = [device newBufferWithBytes:lhs length:lhsBytes options:MTLResourceStorageModeShared];
-		id<MTLBuffer> rhsBuf = [device newBufferWithBytes:rhs length:rhsBytes options:MTLResourceStorageModeShared];
+		id<MTLBuffer> lhsBuf = residentLeft ? (__bridge id<MTLBuffer>)residentLeft : [device newBufferWithBytes:lhs length:lhsBytes options:MTLResourceStorageModeShared];
+		id<MTLBuffer> rhsBuf = residentRight ? (__bridge id<MTLBuffer>)residentRight : [device newBufferWithBytes:rhs length:rhsBytes options:MTLResourceStorageModeShared];
 		id<MTLBuffer> outBuf = [device newBufferWithLength:outBytes options:MTLResourceStorageModeShared];
 		if (lhsBuf == nil || rhsBuf == nil || outBuf == nil) {
 			*err = manta_dup_format("newBuffer", "failed");
@@ -407,7 +420,7 @@ static int eosMetalMatMulMPS(EosMetalRuntime* rt, const float* lhs, const float*
 		                                                                           resultRows:rows
 		                                                                        resultColumns:cols
 		                                                                      interiorColumns:inner
-		                                                                                  alpha:1.0
+		                                                                                  alpha:alpha
 		                                                                                   beta:0.0];
 		if (op == nil) {
 			*err = manta_dup_format("MPSMatrixMultiplication", "failed");
@@ -436,6 +449,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"unsafe"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
@@ -488,6 +502,12 @@ func (rt *deviceRuntime) attachDeviceExecution(prog *backend.NativeKernelProgram
 	if shapeKind == metalShapeUnsupported {
 		prog.LaunchConfig["device_execution"] = false
 		prog.LaunchConfig["execution_mode"] = "host_fallback"
+		return nil
+	}
+	if kernel.Body[0].Op == "rope" && !strings.Contains(prog.Compiled.Source, "seq_len [[buffer(4)]]") {
+		prog.LaunchConfig["device_execution"] = false
+		prog.LaunchConfig["execution_mode"] = "host_fallback"
+		prog.LaunchConfig["fallback_reason"] = "stale_rope_abi"
 		return nil
 	}
 	deviceKernel, err := rt.compileKernel(prog.Compiled, shapeKind)
@@ -571,8 +591,12 @@ func (rt *deviceRuntime) runRowWiseKernel(deviceKernel *deviceKernel, kernel eos
 	if len(outHost) > 0 {
 		outPtr = (*C.float)(unsafe.Pointer(&outHost[0]))
 	}
+	seqLen := 0
+	if kernel.Body[0].Op == "rope" {
+		seqLen = in.Shape[len(in.Shape)-2]
+	}
 	var errStr *C.char
-	if C.eosMetalLaunchRowWise(rt.ptr, deviceKernel.ptr, inPtr, outPtr, C.int(rows), C.int(cols), tg, &errStr) != 0 {
+	if C.eosMetalLaunchRowWise(rt.ptr, deviceKernel.ptr, inPtr, outPtr, C.int(rows), C.int(cols), C.int(seqLen), tg, &errStr) != 0 {
 		return nil, cStringError(errStr)
 	}
 	return []*backend.Tensor{newOutputTensor(kernel, outShape, outHost)}, nil
@@ -701,11 +725,27 @@ func cStringError(value *C.char) error {
 	return errors.New(C.GoString(value))
 }
 
-func (rt *deviceRuntime) runMatMul(inputs []*backend.Tensor, outputType eosartifact.ValueType) (backend.StepDispatchResult, error) {
-	return rt.runMatMulWithTranspose(inputs, outputType, false, false)
+func (rt *deviceRuntime) runMatMulWithTranspose(inputs []*backend.Tensor, outputType eosartifact.ValueType, transposeLeft, transposeRight bool) (backend.StepDispatchResult, error) {
+	return rt.runMatMulWithBuffers(inputs, outputType, transposeLeft, transposeRight, nil, nil, 1)
 }
 
-func (rt *deviceRuntime) runMatMulWithTranspose(inputs []*backend.Tensor, outputType eosartifact.ValueType, transposeLeft, transposeRight bool) (backend.StepDispatchResult, error) {
+type residentMatMulBuffer struct{ ptr unsafe.Pointer }
+
+func (rt *deviceRuntime) bindMatMulBuffer(data []float32) (*residentMatMulBuffer, error) {
+	ptr := C.eosMetalRetainBuffer(rt.ptr, (*C.float)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data))*4)
+	if ptr == nil {
+		return nil, fmt.Errorf("allocate resident Metal buffer of %d bytes", len(data)*4)
+	}
+	return &residentMatMulBuffer{ptr: ptr}, nil
+}
+
+func (b *residentMatMulBuffer) close() {
+	if b != nil {
+		C.eosMetalReleaseBuffer(b.ptr)
+	}
+}
+
+func (rt *deviceRuntime) runMatMulWithBuffers(inputs []*backend.Tensor, outputType eosartifact.ValueType, transposeLeft, transposeRight bool, boundLeft, boundRight *residentMatMulBuffer, scale float32) (backend.StepDispatchResult, error) {
 	if len(inputs) != 2 {
 		return backend.StepDispatchResult{}, fmt.Errorf("matmul expects 2 inputs, got %d", len(inputs))
 	}
@@ -716,8 +756,16 @@ func (rt *deviceRuntime) runMatMulWithTranspose(inputs []*backend.Tensor, output
 	if err != nil {
 		return backend.StepDispatchResult{}, err
 	}
+	for i, resident := range []*residentMatMulBuffer{boundLeft, boundRight} {
+		if resident == nil {
+			if err := validateMatrixData(inputs[i]); err != nil {
+				return backend.StepDispatchResult{}, err
+			}
+		}
+	}
 	compiled := metalBuiltinMatMulCompiledKernel()
 	outHost := make([]float32, batches*rows*cols)
+	submissions := 1
 	if !rhsBatched {
 		var lhsPtr, rhsPtr, outPtr *C.float
 		if len(inputs[0].F32) > 0 {
@@ -736,10 +784,18 @@ func (rt *deviceRuntime) runMatMulWithTranspose(inputs []*backend.Tensor, output
 			lhsRows, lhsCols = matrixShape(inputs[0])
 			rhsRows, rhsCols = matrixShape(inputs[1])
 		}
-		if C.eosMetalMatMulMPS(rt.ptr, lhsPtr, rhsPtr, outPtr, C.int(lhsRows), C.int(lhsCols), C.int(rhsRows), C.int(rhsCols), boolToCInt(transposeLeft), boolToCInt(transposeRight), &errStr) != 0 {
+		var residentLeft, residentRight unsafe.Pointer
+		if boundLeft != nil {
+			residentLeft = boundLeft.ptr
+		}
+		if boundRight != nil {
+			residentRight = boundRight.ptr
+		}
+		if C.eosMetalMatMulMPS(rt.ptr, lhsPtr, rhsPtr, residentLeft, residentRight, outPtr, C.int(lhsRows), C.int(lhsCols), C.int(rhsRows), C.int(rhsCols), boolToCInt(transposeLeft), boolToCInt(transposeRight), C.float(scale), &errStr) != 0 {
 			return backend.StepDispatchResult{}, cStringError(errStr)
 		}
 	} else {
+		submissions = batches
 		lhsRows, lhsCols := rows, inner
 		rhsRows, rhsCols := inner, cols
 		if transposeLeft || transposeRight {
@@ -764,7 +820,7 @@ func (rt *deviceRuntime) runMatMulWithTranspose(inputs []*backend.Tensor, output
 				outPtr = (*C.float)(unsafe.Pointer(&outSlice[0]))
 			}
 			var errStr *C.char
-			if C.eosMetalMatMulMPS(rt.ptr, lhsPtr, rhsPtr, outPtr, C.int(lhsRows), C.int(lhsCols), C.int(rhsRows), C.int(rhsCols), boolToCInt(transposeLeft), boolToCInt(transposeRight), &errStr) != 0 {
+			if C.eosMetalMatMulMPS(rt.ptr, lhsPtr, rhsPtr, nil, nil, outPtr, C.int(lhsRows), C.int(lhsCols), C.int(rhsRows), C.int(rhsCols), boolToCInt(transposeLeft), boolToCInt(transposeRight), C.float(scale), &errStr) != 0 {
 				return backend.StepDispatchResult{}, cStringError(errStr)
 			}
 		}
@@ -780,6 +836,10 @@ func (rt *deviceRuntime) runMatMulWithTranspose(inputs []*backend.Tensor, output
 			"launch_api":       "MPSMatrixMultiplication",
 			"launch_compiler":  "metal_performance_shaders",
 			"backend_library":  "MetalPerformanceShaders",
+			"output_scale":     scale,
+			"upload_bytes":     (int64(len(inputs[0].F32)) + int64(len(inputs[1].F32))) * 4,
+			"download_bytes":   int64(len(outHost)) * 4,
+			"sync_count":       submissions,
 			"transpose_left":   transposeLeft,
 			"transpose_right":  transposeRight,
 		},

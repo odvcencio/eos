@@ -1,0 +1,105 @@
+//go:build amd64
+
+#include "textflag.h"
+
+#define PROJECT_STATE(OFFSET, PRED, RESULT) \
+	VMULPS OFFSET(R15), Y8, Y11; \
+	VMULPS Y9, Y11, Y12; \
+	VMULPS Y10, Y11, Y13; \
+	VADDPS Y12, PRED, PRED; \
+	VADDPS Y13, RESULT, RESULT
+
+// Accumulate 32 value columns in registers. Each lane visits the key rows in
+// the same order as the scalar loop and uses separate multiplies and adds.
+TEXT ·qwen4DeltaProjectState128AVX(SB), NOSPLIT, $0-44
+	MOVQ prediction+0(FP), R8
+	MOVQ result+8(FP), R9
+	MOVQ matrix+16(FP), R10
+	MOVQ query+24(FP), R11
+	MOVQ key+32(FP), R12
+	VBROADCASTSS decay+40(FP), Y8
+	XORL DX, DX
+
+project_tile:
+	VMOVUPS 0(R8)(DX*1), Y0
+	VMOVUPS 32(R8)(DX*1), Y1
+	VMOVUPS 64(R8)(DX*1), Y2
+	VMOVUPS 96(R8)(DX*1), Y3
+	VMOVUPS 0(R9)(DX*1), Y4
+	VMOVUPS 32(R9)(DX*1), Y5
+	VMOVUPS 64(R9)(DX*1), Y6
+	VMOVUPS 96(R9)(DX*1), Y7
+	LEAQ (R10)(DX*1), R15
+	XORL AX, AX
+
+project_row:
+	VBROADCASTSS (R12)(AX*1), Y9
+	VBROADCASTSS (R11)(AX*1), Y10
+	PROJECT_STATE(0, Y0, Y4)
+	PROJECT_STATE(32, Y1, Y5)
+	PROJECT_STATE(64, Y2, Y6)
+	PROJECT_STATE(96, Y3, Y7)
+	ADDQ $512, R15
+	ADDQ $4, AX
+	CMPQ AX, $512
+	JB project_row
+
+	VMOVUPS Y0, 0(R8)(DX*1)
+	VMOVUPS Y1, 32(R8)(DX*1)
+	VMOVUPS Y2, 64(R8)(DX*1)
+	VMOVUPS Y3, 96(R8)(DX*1)
+	VMOVUPS Y4, 0(R9)(DX*1)
+	VMOVUPS Y5, 32(R9)(DX*1)
+	VMOVUPS Y6, 64(R9)(DX*1)
+	VMOVUPS Y7, 96(R9)(DX*1)
+	ADDQ $128, DX
+	CMPQ DX, $512
+	JB project_tile
+	VZEROUPPER
+	RET
+
+#define UPDATE_STATE(OFFSET, DELTA) \
+	VMULPS OFFSET(R15), Y8, Y10; \
+	VMULPS DELTA, Y9, Y11; \
+	VADDPS Y11, Y10, Y10; \
+	VMOVUPS Y10, OFFSET(R15)
+
+// Keep half of the delta vector in registers while updating the key rows.
+TEXT ·qwen4DeltaUpdateState128AVX(SB), NOSPLIT, $0-28
+	MOVQ matrix+0(FP), R8
+	MOVQ key+8(FP), R9
+	MOVQ delta+16(FP), R10
+	VBROADCASTSS decay+24(FP), Y8
+	XORL DX, DX
+
+update_tile:
+	VMOVUPS 0(R10)(DX*1), Y0
+	VMOVUPS 32(R10)(DX*1), Y1
+	VMOVUPS 64(R10)(DX*1), Y2
+	VMOVUPS 96(R10)(DX*1), Y3
+	VMOVUPS 128(R10)(DX*1), Y4
+	VMOVUPS 160(R10)(DX*1), Y5
+	VMOVUPS 192(R10)(DX*1), Y6
+	VMOVUPS 224(R10)(DX*1), Y7
+	LEAQ (R8)(DX*1), R15
+	XORL AX, AX
+
+update_row:
+	VBROADCASTSS (R9)(AX*1), Y9
+	UPDATE_STATE(0, Y0)
+	UPDATE_STATE(32, Y1)
+	UPDATE_STATE(64, Y2)
+	UPDATE_STATE(96, Y3)
+	UPDATE_STATE(128, Y4)
+	UPDATE_STATE(160, Y5)
+	UPDATE_STATE(192, Y6)
+	UPDATE_STATE(224, Y7)
+	ADDQ $512, R15
+	ADDQ $4, AX
+	CMPQ AX, $512
+	JB update_row
+	ADDQ $256, DX
+	CMPQ DX, $512
+	JB update_tile
+	VZEROUPPER
+	RET

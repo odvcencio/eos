@@ -1,0 +1,221 @@
+//go:build linux && (amd64 || arm64)
+
+package cuda
+
+import (
+	"errors"
+	"fmt"
+	"os"
+
+	"github.com/ebitengine/purego"
+)
+
+type routedDecodeGraphs struct {
+	stream          uintptr
+	auxStream       uintptr
+	forkEvent       uintptr
+	joinEvent       uintptr
+	commitStream    uintptr
+	commitForkEvent uintptr
+	commitJoinEvent uintptr
+	executables     map[uintptr]struct{}
+	createStream  func(*uintptr, uint32) int32
+	destroyStream func(uintptr) int32
+	createEvent   func(*uintptr, uint32) int32
+	destroyEvent  func(uintptr) int32
+	recordEvent   func(uintptr, uintptr) int32
+	waitEvent     func(uintptr, uintptr, uint32) int32
+	beginCapture  func(uintptr, int32) int32
+	endCapture    func(uintptr, *uintptr) int32
+	instantiate   func(*uintptr, uintptr, uint64) int32
+	destroyGraph  func(uintptr) int32
+	launch        func(uintptr, uintptr) int32
+	destroyExec   func(uintptr) int32
+}
+
+func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
+	r := m.r
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lib == 0 {
+		return fmt.Errorf("CUDA resident experts are closed")
+	}
+	if r.decodeGraphs != nil {
+		return nil
+	}
+	g := &routedDecodeGraphs{executables: make(map[uintptr]struct{})}
+	for _, symbol := range []struct {
+		name string
+		fn   any
+	}{
+		{"cuStreamCreate", &g.createStream}, {"cuStreamDestroy_v2", &g.destroyStream},
+		{"cuEventCreate", &g.createEvent}, {"cuEventDestroy_v2", &g.destroyEvent},
+		{"cuEventRecord", &g.recordEvent}, {"cuStreamWaitEvent", &g.waitEvent},
+		{"cuStreamBeginCapture_v2", &g.beginCapture}, {"cuStreamEndCapture", &g.endCapture},
+		{"cuGraphInstantiateWithFlags", &g.instantiate}, {"cuGraphDestroy", &g.destroyGraph},
+		{"cuGraphLaunch", &g.launch}, {"cuGraphExecDestroy", &g.destroyExec},
+	} {
+		addr, err := purego.Dlsym(r.lib, symbol.name)
+		if err != nil {
+			return fmt.Errorf("load routed CUDA graph symbol %s: %w", symbol.name, err)
+		}
+		purego.RegisterFunc(symbol.fn, addr)
+	}
+	if err := r.withContext(func() error {
+		const streamNonBlocking = 1
+		const eventDisableTiming = 2
+		// The blocking stream orders graph work with the synchronous copies
+		// on the legacy stream that supply and receive each token.
+		if err := routedCUDAError("create routed decode stream", g.createStream(&g.stream, 0)); err != nil {
+			return err
+		}
+		// Multi-stream MoE fork-join adds ~60 MiB of CUDA graph driver memory
+		// on 16 GB WDDM GPUs; opt-in via EOS_QWEN4_GRAPH_FORK=1 when VRAM headroom allows.
+		if os.Getenv("EOS_QWEN4_GRAPH_FORK") == "1" {
+			if err := routedCUDAError("create routed decode aux stream", g.createStream(&g.auxStream, streamNonBlocking)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("create routed decode fork event", g.createEvent(&g.forkEvent, eventDisableTiming)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("create routed decode join event", g.createEvent(&g.joinEvent, eventDisableTiming)); err != nil {
+				return err
+			}
+		}
+		if os.Getenv("EOS_QWEN4_DFLASH_NO_OVERLAP") != "1" {
+			if err := routedCUDAError("create DFlash2 commit stream", g.createStream(&g.commitStream, streamNonBlocking)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("create DFlash2 commit fork event", g.createEvent(&g.commitForkEvent, eventDisableTiming)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("create DFlash2 commit join event", g.createEvent(&g.commitJoinEvent, eventDisableTiming)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	r.decodeGraphs = g
+	return nil
+}
+
+func (g *routedDecodeGraphs) canFork(r *RoutedQ4) bool {
+	return g != nil && g.auxStream != 0 && r.launchStream == g.stream
+}
+
+// fork records a CUDA graph branch onto auxStream that executes concurrently with
+// subsequent main-stream work until join is called.
+func (g *routedDecodeGraphs) fork(r *RoutedQ4, work func() error) error {
+	if err := routedCUDAError("record graph fork event", g.recordEvent(g.forkEvent, g.stream)); err != nil {
+		return err
+	}
+	if err := routedCUDAError("wait graph fork event", g.waitEvent(g.auxStream, g.forkEvent, 0)); err != nil {
+		return err
+	}
+	prev := r.launchStream
+	r.launchStream = g.auxStream
+	err := work()
+	r.launchStream = prev
+	if err != nil {
+		return err
+	}
+	return routedCUDAError("record graph join event", g.recordEvent(g.joinEvent, g.auxStream))
+}
+
+func (g *routedDecodeGraphs) join() error {
+	return routedCUDAError("wait graph join event", g.waitEvent(g.stream, g.joinEvent, 0))
+}
+
+func (g *routedDecodeGraphs) canForkCommit(r *RoutedQ4) bool {
+	return g != nil && g.commitStream != 0 && r.launchStream == g.stream
+}
+
+// forkCommit records a concurrent DFlash2 context-commit branch onto commitStream
+// (for overlapping layers 36..39 + VocabHead with FC + K/V projection of verified tokens).
+func (g *routedDecodeGraphs) forkCommit(r *RoutedQ4, work func() error) error {
+	if err := routedCUDAError("record DFlash2 commit fork event", g.recordEvent(g.commitForkEvent, g.stream)); err != nil {
+		return err
+	}
+	if err := routedCUDAError("wait DFlash2 commit fork event", g.waitEvent(g.commitStream, g.commitForkEvent, 0)); err != nil {
+		return err
+	}
+	prev := r.launchStream
+	r.launchStream = g.commitStream
+	err := work()
+	r.launchStream = prev
+	if err != nil {
+		return err
+	}
+	return routedCUDAError("record DFlash2 commit join event", g.recordEvent(g.commitJoinEvent, g.commitStream))
+}
+
+func (g *routedDecodeGraphs) joinCommit() error {
+	return routedCUDAError("wait DFlash2 commit join event", g.waitEvent(g.stream, g.commitJoinEvent, 0))
+}
+
+// capture runs with an active CUDA context and the routed workspace locked.
+// Kernels use fixed buffer addresses owned by this decode session.
+func (g *routedDecodeGraphs) capture(r *RoutedQ4, enqueue func() error) (exec uintptr, err error) {
+	const threadLocalCapture = 1
+	if err := routedCUDAError("begin routed decode capture", g.beginCapture(g.stream, threadLocalCapture)); err != nil {
+		return 0, err
+	}
+	r.launchStream = g.stream
+	var graph uintptr
+	defer func() {
+		if r.launchStream != 0 {
+			r.launchStream = 0
+			_ = g.endCapture(g.stream, &graph)
+		}
+		if graph != 0 {
+			err = errors.Join(err, routedCUDAError("destroy routed decode graph", g.destroyGraph(graph)))
+		}
+	}()
+	enqueueErr := enqueue()
+	r.launchStream = 0
+	endErr := routedCUDAError("end routed decode capture", g.endCapture(g.stream, &graph))
+	if err := errors.Join(enqueueErr, endErr); err != nil {
+		return 0, err
+	}
+	if err := routedCUDAError("instantiate routed decode graph", g.instantiate(&exec, graph, 0)); err != nil {
+		return 0, err
+	}
+	g.executables[exec] = struct{}{}
+	return exec, nil
+}
+
+func (g *routedDecodeGraphs) release(exec uintptr) error {
+	if err := routedCUDAError("destroy routed decode executable", g.destroyExec(exec)); err != nil {
+		return err
+	}
+	delete(g.executables, exec)
+	return nil
+}
+
+func (g *routedDecodeGraphs) close() error {
+	var err error
+	for exec := range g.executables {
+		err = errors.Join(err, g.release(exec))
+	}
+	if g.commitJoinEvent != 0 {
+		err = errors.Join(err, routedCUDAError("destroy DFlash2 commit join event", g.destroyEvent(g.commitJoinEvent)))
+	}
+	if g.commitForkEvent != 0 {
+		err = errors.Join(err, routedCUDAError("destroy DFlash2 commit fork event", g.destroyEvent(g.commitForkEvent)))
+	}
+	if g.commitStream != 0 {
+		err = errors.Join(err, routedCUDAError("destroy DFlash2 commit stream", g.destroyStream(g.commitStream)))
+	}
+	if g.joinEvent != 0 {
+		err = errors.Join(err, routedCUDAError("destroy routed decode join event", g.destroyEvent(g.joinEvent)))
+	}
+	if g.forkEvent != 0 {
+		err = errors.Join(err, routedCUDAError("destroy routed decode fork event", g.destroyEvent(g.forkEvent)))
+	}
+	if g.auxStream != 0 {
+		err = errors.Join(err, routedCUDAError("destroy routed decode aux stream", g.destroyStream(g.auxStream)))
+	}
+	return errors.Join(err, routedCUDAError("destroy routed decode stream", g.destroyStream(g.stream)))
+}

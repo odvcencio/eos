@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
+	"m31labs.dev/eos/runtime/backend"
 	"m31labs.dev/eos/runtime/backends/vulkan"
 )
 
@@ -23,7 +24,7 @@ func TestBackendCapabilities(t *testing.T) {
 			((r.MatMulAccel || r.BERTFastAccel || r.DecoderAccel) && !r.Available) {
 			t.Fatalf("inconsistent report: %+v", r)
 		}
-		if kind != eosartifact.BackendCUDA && (r.BERTFastAccel || r.DecoderAccel) {
+		if kind != eosartifact.BackendCUDA && (r.BERTFastAccel || r.DecoderAccel != (r.HardwareGPU && backend.PortableDecoderRegistered(kind))) {
 			t.Fatalf("unexpected dedicated engine: %+v", r)
 		}
 		switch kind {

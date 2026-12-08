@@ -27,6 +27,8 @@ const (
 type EmbedServerConfig struct {
 	Models       map[string]Embedder
 	LMs          map[string]*PretrainedLMPackage
+	Qwen4LMs     map[string]Qwen4ServerModel
+	UpstreamLMs  map[string]string // Alias to loopback OpenAI-compatible HTTP origin.
 	Delegate     *DelegateEngine
 	Factory      *FactoryGateway
 	DefaultModel string
@@ -88,6 +90,10 @@ type EmbedServer struct {
 	ordered      []string
 	lms          map[string]*embedServerLMSlot
 	lmOrdered    []string
+	qwen4LMs      map[string]*qwen4LMSlot
+	qwen4Profiles map[string]qwen4ProfileBinding
+	upstreamLMs   map[string]*upstreamLMSlot
+	lmNames      []string
 	delegate     *DelegateEngine
 	factory      *FactoryGateway
 	reqSeq       atomic.Int64
@@ -101,7 +107,7 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(cfg.Models) == 0 && len(cfg.LMs) == 0 && cfg.Delegate == nil && cfg.Factory == nil {
+	if len(cfg.Models) == 0 && len(cfg.LMs) == 0 && len(cfg.Qwen4LMs) == 0 && len(cfg.UpstreamLMs) == 0 && cfg.Delegate == nil && cfg.Factory == nil {
 		return nil, fmt.Errorf("at least one embedder model, LM, delegate engine, or factory gateway is required")
 	}
 	maxBatchSize := cfg.MaxBatchSize
@@ -122,6 +128,60 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 		lmAliases = append(lmAliases, alias)
 	}
 	sort.Strings(lmAliases)
+	lmNames := append([]string{}, lmAliases...)
+	upstreams := make(map[string]*upstreamLMSlot, len(cfg.UpstreamLMs))
+	for alias, address := range cfg.UpstreamLMs {
+		if strings.TrimSpace(alias) == "" {
+			return nil, fmt.Errorf("upstream LM alias is required")
+		}
+		if _, dup := cfg.Models[alias]; dup {
+			return nil, fmt.Errorf("duplicate model alias %q across Models and UpstreamLMs", alias)
+		}
+		if _, dup := cfg.LMs[alias]; dup {
+			return nil, fmt.Errorf("duplicate model alias %q across LMs and UpstreamLMs", alias)
+		}
+		slot, err := newUpstreamLMSlot(address)
+		if err != nil {
+			return nil, fmt.Errorf("configure upstream LM %q: %w", alias, err)
+		}
+		upstreams[alias] = slot
+		lmNames = append(lmNames, alias)
+	}
+	qwen4Slots, err := openQwen4LMSlots(cfg.Qwen4LMs)
+	if err != nil {
+		return nil, err
+	}
+	qwen4Profiles := make(map[string]qwen4ProfileBinding)
+	for alias, slot := range qwen4Slots {
+		_, inModels := cfg.Models[alias]
+		_, inLMs := cfg.LMs[alias]
+		if inModels || inLMs || upstreams[alias] != nil {
+			return nil, fmt.Errorf("duplicate model alias %q for native Qwen4", alias)
+		}
+		lmNames = append(lmNames, alias)
+		if !slot.model.DisableProfiles {
+			if batchExec := slot.model.Decoder.batchExecutor(); batchExec != nil {
+				maxB := batchExec.MaxResidentBatch()
+				if slot.model.MaxBatch > 0 {
+					maxB = min(maxB, slot.model.MaxBatch)
+				}
+				for _, prof := range DefaultQwen4VirtualProfiles(maxB, slot.model.AdaptiveEntropyThreshold) {
+					vAlias := alias + prof.Suffix
+					if _, clashM := cfg.Models[vAlias]; clashM {
+						continue
+					}
+					if _, clashL := cfg.LMs[vAlias]; clashL {
+						continue
+					}
+					if upstreams[vAlias] != nil || qwen4Slots[vAlias] != nil {
+						continue
+					}
+					qwen4Profiles[vAlias] = qwen4ProfileBinding{slot: slot, baseAlias: alias, profile: prof}
+				}
+			}
+		}
+	}
+	sort.Strings(lmNames)
 
 	defaultAlias := strings.TrimSpace(cfg.DefaultModel)
 	if defaultAlias == "" {
@@ -129,13 +189,20 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 			defaultAlias = aliases[0]
 		} else if len(lmAliases) > 0 {
 			defaultAlias = lmAliases[0]
+		} else if len(lmNames) > 0 {
+			defaultAlias = lmNames[0]
 		}
 	}
-	if len(aliases) > 0 || len(lmAliases) > 0 {
+	for vAlias := range qwen4Profiles {
+		lmNames = append(lmNames, vAlias)
+	}
+	sort.Strings(lmNames)
+	if len(aliases) > 0 || len(lmNames) > 0 {
 		_, inModels := cfg.Models[defaultAlias]
 		_, inLMs := cfg.LMs[defaultAlias]
-		if !inModels && !inLMs {
-			return nil, fmt.Errorf("default model %q is not among configured models %v or LMs %v", defaultAlias, aliases, lmAliases)
+		_, inProfile := qwen4Profiles[defaultAlias]
+		if !inModels && !inLMs && !inProfile && upstreams[defaultAlias] == nil && qwen4Slots[defaultAlias] == nil {
+			return nil, fmt.Errorf("default model %q is not among configured models %v or LMs %v", defaultAlias, aliases, lmNames)
 		}
 	}
 
@@ -197,6 +264,8 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 		var tok *HFBPETokenizer
 		if slot, ok := lmSlots[defaultAlias]; ok {
 			tok = slot.pkg.Tokenizer
+		} else if slot := qwen4Slots[defaultAlias]; slot != nil {
+			tok = slot.model.Tokenizer
 		} else if len(lmAliases) > 0 {
 			tok = lmSlots[lmAliases[0]].pkg.Tokenizer
 		}
@@ -217,6 +286,10 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 		ordered:      aliases,
 		lms:          lmSlots,
 		lmOrdered:    lmAliases,
+		qwen4LMs:      qwen4Slots,
+		qwen4Profiles: qwen4Profiles,
+		upstreamLMs:   upstreams,
+		lmNames:      lmNames,
 		delegate:     cfg.Delegate,
 		factory:      factoryGW,
 	}
@@ -293,6 +366,14 @@ func (s *EmbedServer) Close() error {
 			slot.mu.Lock()
 			slot.pkg.Model.Close()
 			slot.mu.Unlock()
+		}
+		for _, slot := range s.upstreamLMs {
+			slot.transport.CloseIdleConnections()
+		}
+		for _, slot := range s.qwen4LMs {
+			if err := slot.close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	})
 	return firstErr
@@ -520,8 +601,12 @@ func (s *EmbedServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/models", s.handleOpenAIModels)
 	mux.HandleFunc("/v1/info", s.handleInfo)
 	mux.HandleFunc("/v1/embeddings", s.handleOpenAIEmbeddings)
-	mux.HandleFunc("/v1/completions", s.handleOpenAICompletions)
-	mux.HandleFunc("/v1/chat/completions", s.handleOpenAIChatCompletions)
+	mux.HandleFunc("/v1/completions", s.routeLMRequest(s.handleOpenAICompletions))
+	mux.HandleFunc("/v1/chat/completions", s.routeLMRequest(s.handleOpenAIChatCompletions))
+	if len(s.qwen4LMs) != 0 {
+		mux.HandleFunc("/v1/score", s.handleQwen4Score)
+		mux.HandleFunc("/v1/reason", s.handleQwen4Reason)
+	}
 	mux.HandleFunc("/v1/delegate", s.handleDelegate)
 	mux.HandleFunc("/v1/factory/decide", s.handleFactoryDecide)
 	mux.HandleFunc("/v1/needles", s.handleNeedles)
@@ -581,7 +666,7 @@ func (s *EmbedServer) resolveLMSlot(modelName string) (*embedServerLMSlot, error
 			return slot, nil
 		}
 	}
-	return nil, fmt.Errorf("unknown LM %q; loaded LMs: %v", name, s.lmOrdered)
+	return nil, fmt.Errorf("unknown LM %q; loaded LMs: %v", name, s.lmNames)
 }
 
 func (s *EmbedServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -593,7 +678,7 @@ func (s *EmbedServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"status":        "ok",
 		"default_model": s.defaultAlias,
 		"models":        s.ordered,
-		"lms":           s.lmOrdered,
+		"lms":           s.lmNames,
 	})
 }
 
@@ -610,7 +695,7 @@ func (s *EmbedServer) handleOpenAIModels(w http.ResponseWriter, r *http.Request)
 		Kind    string `json:"kind,omitempty"`
 	}
 	now := time.Now().Unix()
-	data := make([]openAIModelObj, 0, len(s.ordered)+len(s.lmOrdered))
+	data := make([]openAIModelObj, 0, len(s.ordered)+len(s.lmNames))
 	for _, alias := range s.ordered {
 		data = append(data, openAIModelObj{
 			ID:      alias,
@@ -620,7 +705,7 @@ func (s *EmbedServer) handleOpenAIModels(w http.ResponseWriter, r *http.Request)
 			Kind:    "embedder",
 		})
 	}
-	for _, alias := range s.lmOrdered {
+	for _, alias := range s.lmNames {
 		data = append(data, openAIModelObj{
 			ID:      alias,
 			Object:  "model",
@@ -633,7 +718,7 @@ func (s *EmbedServer) handleOpenAIModels(w http.ResponseWriter, r *http.Request)
 		"object": "list",
 		"data":   data,
 		"models": s.ordered,
-		"lms":    s.lmOrdered,
+		"lms":    s.lmNames,
 	})
 }
 
@@ -675,6 +760,8 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 		GeneratedTokens   int64             `json:"generated_tokens"`
 		Errors            int64             `json:"errors"`
 		MeanLatencyMS     float64           `json:"mean_latency_ms"`
+		ExpertStorage     string            `json:"expert_storage,omitempty"`
+		ExpertStats       any               `json:"expert_stats,omitempty"`
 	}
 	out := make([]modelInfoPayload, 0, len(s.ordered))
 	for _, alias := range s.ordered {
@@ -695,8 +782,54 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 			MeanLatencyMS: meanMS,
 		})
 	}
-	lmOut := make([]lmInfoPayload, 0, len(s.lmOrdered))
-	for _, alias := range s.lmOrdered {
+	lmOut := make([]lmInfoPayload, 0, len(s.lmNames))
+	for _, alias := range s.lmNames {
+		if binding, ok := s.qwen4Profiles[alias]; ok {
+			m := binding.slot.model
+			cfg := m.Decoder.cfg
+			lmOut = append(lmOut, lmInfoPayload{
+				Alias:           alias,
+				ModelName:       m.Name,
+				Architecture:    "qwen4",
+				ModelType:       fmt.Sprintf("%s (ttc:%s,samples=%d)", cfg.ModelType, binding.profile.Mode, binding.profile.Samples),
+				WeightFormat:    WeightQuantFormat(m.Packing),
+				VocabSize:       cfg.VocabSize,
+				HiddenSize:      cfg.HiddenSize,
+				NumHiddenLayers: cfg.NumLayers,
+				LogicalLayers:   cfg.NumLayers,
+				ActiveBackend:   m.ActiveBackend,
+				ExpertStorage:   m.Storage,
+			})
+			continue
+		}
+		if slot := s.qwen4LMs[alias]; slot != nil {
+			m := slot.model
+			cfg := m.Decoder.cfg
+			reqs := slot.requests.Load()
+			var meanMS float64
+			if reqs > 0 {
+				meanMS = float64(slot.totalNanos.Load()) / float64(reqs) / 1e6
+			}
+			info := lmInfoPayload{Alias: alias, ModelName: m.Name, Architecture: "qwen4", ModelType: cfg.ModelType,
+				WeightFormat: WeightQuantFormat(m.Packing), VocabSize: cfg.VocabSize, HiddenSize: cfg.HiddenSize,
+				NumHiddenLayers: cfg.NumLayers, LogicalLayers: cfg.NumLayers, ActiveBackend: m.ActiveBackend,
+				Requests: reqs, GeneratedTokens: slot.tokens.Load(), Errors: slot.errors.Load(), MeanLatencyMS: meanMS, ExpertStorage: m.Storage}
+			if m.ExpertStats != nil {
+				info.ExpertStats = m.ExpertStats()
+			}
+			lmOut = append(lmOut, info)
+			continue
+		}
+		if slot := s.upstreamLMs[alias]; slot != nil {
+			reqs := slot.requests.Load()
+			var meanMS float64
+			if reqs > 0 {
+				meanMS = float64(slot.totalNanos.Load()) / float64(reqs) / 1e6
+			}
+			lmOut = append(lmOut, lmInfoPayload{Alias: alias, ActiveBackend: upstreamOpenAIBackend,
+				Requests: reqs, Errors: slot.errors.Load(), MeanLatencyMS: meanMS})
+			continue
+		}
 		slot := s.lms[alias]
 		cfg := slot.pkg.Config
 		reqs := slot.requests.Load()

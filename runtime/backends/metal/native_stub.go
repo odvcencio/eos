@@ -3,6 +3,8 @@
 package metal
 
 import (
+	"fmt"
+
 	eosartifact "m31labs.dev/eos/artifact/eos"
 	"m31labs.dev/eos/runtime/backend"
 )
@@ -24,10 +26,16 @@ func (rt *deviceRuntime) attachDeviceExecution(prog *backend.NativeKernelProgram
 	return nil
 }
 
-func (rt *deviceRuntime) runMatMul(inputs []*backend.Tensor, outputType eosartifact.ValueType) (backend.StepDispatchResult, error) {
+func (rt *deviceRuntime) runMatMulWithTranspose(inputs []*backend.Tensor, outputType eosartifact.ValueType, transposeLeft, transposeRight bool) (backend.StepDispatchResult, error) {
 	return backend.StepDispatchResult{}, nil
 }
 
-func (rt *deviceRuntime) runMatMulWithTranspose(inputs []*backend.Tensor, outputType eosartifact.ValueType, transposeLeft, transposeRight bool) (backend.StepDispatchResult, error) {
-	return backend.StepDispatchResult{}, nil
+type residentMatMulBuffer struct{}
+
+func (b *residentMatMulBuffer) close() {}
+func (rt *deviceRuntime) bindMatMulBuffer(_ []float32) (*residentMatMulBuffer, error) {
+	return nil, fmt.Errorf("Metal device is unavailable")
+}
+func (rt *deviceRuntime) runMatMulWithBuffers(_ []*backend.Tensor, _ eosartifact.ValueType, _, _ bool, _, _ *residentMatMulBuffer, _ float32) (backend.StepDispatchResult, error) {
+	return backend.StepDispatchResult{}, fmt.Errorf("Metal device is unavailable")
 }

@@ -1,0 +1,89 @@
+//go:build amd64
+
+#include "textflag.h"
+
+DATA q4Rows4Mask<>+0(SB)/8, $0x0f0f0f0f0f0f0f0f
+DATA q4Rows4Mask<>+8(SB)/8, $0x0f0f0f0f0f0f0f0f
+DATA q4Rows4Mask<>+16(SB)/8, $0x0f0f0f0f0f0f0f0f
+DATA q4Rows4Mask<>+24(SB)/8, $0x0f0f0f0f0f0f0f0f
+GLOBL q4Rows4Mask<>(SB), RODATA|NOPTR, $32
+
+DATA q4Rows4Ones<>+0(SB)/8, $0x0001000100010001
+DATA q4Rows4Ones<>+8(SB)/8, $0x0001000100010001
+DATA q4Rows4Ones<>+16(SB)/8, $0x0001000100010001
+DATA q4Rows4Ones<>+24(SB)/8, $0x0001000100010001
+GLOBL q4Rows4Ones<>(SB), RODATA|NOPTR, $32
+
+#define Q4_ROW(PTR, ACCUM) \
+	VMOVDQU (PTR), Y4; \
+	VPSRLW $4, Y4, Y5; \
+	VPAND Y14, Y4, Y4; \
+	VPAND Y14, Y5, Y5; \
+	VPMADDUBSW Y10, Y4, Y4; \
+	VPMADDUBSW Y11, Y5, Y5; \
+	VPADDW Y5, Y4, Y4; \
+	VPMADDWD Y15, Y4, ACCUM
+
+// Compute four adjacent rows at once. Reduce the integer group dots into
+// four lanes, then preserve the original per-row floating point FMA order.
+TEXT ·q4GroupDotRows4AVX2(SB), NOSPLIT, $0-72
+	MOVQ w+0(FP), R8
+	MOVQ scales+8(FP), R12
+	MOVQ xEven+16(FP), SI
+	MOVQ xOdd+24(FP), DI
+	MOVQ xScales+32(FP), R15
+	MOVQ xSums+40(FP), DX
+	MOVQ cols+48(FP), AX
+	MOVQ groups+56(FP), CX
+	SHRQ $1, AX
+	LEAQ (R8)(AX*1), R9
+	LEAQ (R9)(AX*1), R10
+	LEAQ (R10)(AX*1), R11
+	LEAQ (CX*4), R13
+	LEAQ (R13)(R13*2), AX
+	VMOVDQU q4Rows4Mask<>(SB), Y14
+	VMOVDQU q4Rows4Ones<>(SB), Y15
+	VXORPS X8, X8, X8
+	TESTQ CX, CX
+	JLE done
+
+group:
+	VMOVDQU (SI), Y10
+	VMOVDQU (DI), Y11
+	Q4_ROW(R8, Y0)
+	Q4_ROW(R9, Y1)
+	Q4_ROW(R10, Y2)
+	Q4_ROW(R11, Y3)
+	VPHADDD Y1, Y0, Y0
+	VPHADDD Y3, Y2, Y2
+	VPHADDD Y2, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPBROADCASTD (DX), X1
+	VPSLLD $3, X1, X1
+	VPSUBD X1, X0, X0
+	VCVTDQ2PS X0, X0
+	VMOVSS (R12), X4
+	VINSERTPS $0x10, (R12)(R13*1), X4, X4
+	VINSERTPS $0x20, (R12)(R13*2), X4, X4
+	VINSERTPS $0x30, (R12)(AX*1), X4, X4
+	VBROADCASTSS (R15), X5
+	VMULPS X4, X5, X4
+	VFMADD231PS X4, X0, X8
+	ADDQ $32, R8
+	ADDQ $32, R9
+	ADDQ $32, R10
+	ADDQ $32, R11
+	ADDQ $32, SI
+	ADDQ $32, DI
+	ADDQ $4, R12
+	ADDQ $4, R15
+	ADDQ $4, DX
+	DECQ CX
+	JNZ group
+
+done:
+	MOVQ dst+64(FP), BX
+	VMOVUPS X8, (BX)
+	VZEROUPPER
+	RET

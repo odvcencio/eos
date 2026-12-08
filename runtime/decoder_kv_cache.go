@@ -1,10 +1,12 @@
 package eosruntime
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"strings"
 
+	"m31labs.dev/eos/runtime/backend"
 	"m31labs.dev/turboquant"
 )
 
@@ -16,7 +18,10 @@ const (
 	KVCacheModeTurboQuant KVCacheMode = "turboquant"
 )
 
-const defaultDecoderKVCacheSeed int64 = 0x454f535f4b5643
+const (
+	defaultDecoderKVCacheSeed   int64 = 0x454f535f4b5643
+	defaultTQRingRollbackWindow int   = 64
+)
 
 // DecoderKVCacheConfig configures a per-layer appendable KV cache.
 type DecoderKVCacheConfig struct {
@@ -97,14 +102,21 @@ type DecoderKVCache struct {
 	// TurboQuant sliding-window ring storage: [layer][kvHead]*tqWindowRing (SWA layers)
 	tqRings [][]*tqWindowRing
 
-	// Optional GPU KV cache state attached when running on CUDA.
-	cudaKV *cudaKVCacheState
+	// Optional GPU state attached by the active decoder.
+	cudaKV     *cudaKVCacheState
+	portableKV backend.PortableDecoderCache
 
 	// Reusable scratch buffers for single-threaded DecodeStep/Prefill attention.
 	scoresScratch  []float32
 	indicesScratch []uint32
 	scaledQScratch []float32
 	tmpValScratch  []float32
+}
+
+type tqUndoEntry struct {
+	key     turboquant.IPQuantized
+	val     []byte
+	valNorm float32
 }
 
 type tqWindowRing struct {
@@ -117,6 +129,11 @@ type tqWindowRing struct {
 	keys       []turboquant.IPQuantized
 	vals       [][]byte
 	valNorms   []float32
+
+	undoCap  int
+	undo     []tqUndoEntry
+	undoHead int
+	undoLen  int
 }
 
 func newTQWindowRing(headDim, bits, window int, seed int64) *tqWindowRing {
@@ -133,6 +150,10 @@ func newTQWindowRing(headDim, bits, window int, seed int64) *tqWindowRing {
 		}
 		vals[i] = make([]byte, valBytes)
 	}
+	undoCap := window
+	if undoCap > defaultTQRingRollbackWindow {
+		undoCap = defaultTQRingRollbackWindow
+	}
 	return &tqWindowRing{
 		keyQ:       keyQ,
 		valQ:       valQ,
@@ -143,11 +164,67 @@ func newTQWindowRing(headDim, bits, window int, seed int64) *tqWindowRing {
 		keys:       keys,
 		vals:       vals,
 		valNorms:   make([]float32, window),
+		undoCap:    undoCap,
 	}
+}
+
+func (r *tqWindowRing) ensureUndo() {
+	if len(r.undo) == r.undoCap || r.undoCap <= 0 {
+		return
+	}
+	r.undo = make([]tqUndoEntry, r.undoCap)
+	for i := 0; i < r.undoCap; i++ {
+		r.undo[i] = tqUndoEntry{
+			key: turboquant.IPQuantized{
+				MSE:   make([]byte, r.keyMSELen),
+				Signs: make([]byte, r.keySignLen),
+			},
+			val: make([]byte, r.valLen),
+		}
+	}
+}
+
+func (r *tqWindowRing) saveEvicted(slot int) {
+	if r.undoCap <= 0 {
+		return
+	}
+	r.ensureUndo()
+	dst := &r.undo[r.undoHead]
+	copy(dst.key.MSE, r.keys[slot].MSE)
+	copy(dst.key.Signs, r.keys[slot].Signs)
+	dst.key.ResNorm = r.keys[slot].ResNorm
+	dst.key.Norm = r.keys[slot].Norm
+	copy(dst.val, r.vals[slot])
+	dst.valNorm = r.valNorms[slot]
+	r.undoHead = (r.undoHead + 1) % r.undoCap
+	if r.undoLen < r.undoCap {
+		r.undoLen++
+	}
+}
+
+func (r *tqWindowRing) restoreEvicted(slot int) {
+	r.undoHead = (r.undoHead - 1 + r.undoCap) % r.undoCap
+	r.undoLen--
+	src := &r.undo[r.undoHead]
+	copy(r.keys[slot].MSE, src.key.MSE)
+	copy(r.keys[slot].Signs, src.key.Signs)
+	r.keys[slot].ResNorm = src.key.ResNorm
+	r.keys[slot].Norm = src.key.Norm
+	copy(r.vals[slot], src.val)
+	r.valNorms[slot] = src.valNorm
+}
+
+func (r *tqWindowRing) resetUndo() {
+	r.undoHead = 0
+	r.undoLen = 0
 }
 
 // NewDecoderKVCache creates a per-layer KV cache with the given configuration.
 func NewDecoderKVCache(cfg DecoderKVCacheConfig) (*DecoderKVCache, error) {
+	return newDecoderKVCache(cfg, false)
+}
+
+func newDecoderKVCache(cfg DecoderKVCacheConfig, lazyDense bool) (*DecoderKVCache, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -193,9 +270,11 @@ func NewDecoderKVCache(cfg DecoderKVCacheConfig) (*DecoderKVCache, error) {
 	case KVCacheModeDense:
 		c.denseKeys = make([][]float32, cfg.NumLayers)
 		c.denseValues = make([][]float32, cfg.NumLayers)
-		for l := 0; l < cfg.NumLayers; l++ {
-			c.denseKeys[l] = make([]float32, 0, initCap*stride)
-			c.denseValues[l] = make([]float32, 0, initCap*stride)
+		if !lazyDense {
+			for l := 0; l < cfg.NumLayers; l++ {
+				c.denseKeys[l] = make([]float32, 0, initCap*stride)
+				c.denseValues[l] = make([]float32, 0, initCap*stride)
+			}
 		}
 	case KVCacheModeTurboQuant:
 		c.tqPages = make([][]*turboquant.KVCachePage, cfg.NumLayers)
@@ -240,7 +319,7 @@ func ParseKVCacheMode(raw string) (KVCacheMode, error) {
 	}
 }
 
-func (c *DecoderKVCache) Mode() KVCacheMode  { return c.mode }
+func (c *DecoderKVCache) Mode() KVCacheMode   { return c.mode }
 func (c *DecoderKVCache) TurboQuantBits() int { return c.tqBits }
 func (c *DecoderKVCache) NumLayers() int      { return c.numLayers }
 func (c *DecoderKVCache) NumKVHeads() int     { return c.numKVHeads }
@@ -261,6 +340,9 @@ func (c *DecoderKVCache) Reset() {
 		return
 	}
 	c.resetCUDA()
+	if c.portableKV != nil {
+		c.portableKV.Reset()
+	}
 	for l := 0; l < c.numLayers; l++ {
 		c.seqLens[l] = 0
 		if c.mode == KVCacheModeDense {
@@ -272,8 +354,240 @@ func (c *DecoderKVCache) Reset() {
 					c.tqPages[l][h].Reset()
 				}
 			}
+			if len(c.tqRings) > l && c.tqRings[l] != nil {
+				for h := 0; h < c.numKVHeads; h++ {
+					c.tqRings[l][h].resetUndo()
+				}
+			}
 		}
 	}
+}
+
+// Truncate rolls back the cached sequence length across all layers to newSeqLen.
+// Layers already at newSeqLen are left unchanged; layers with seqLen < newSeqLen return an error.
+// Supports both KVCacheModeDense and KVCacheModeTurboQuant (4-bit and 8-bit).
+// For ring-wrapped TurboQuant SWA layers, Truncate restores evicted entries within the
+// retained rollback window and returns a clear error if newSeqLen would require
+// permanently evicted ring positions.
+func (c *DecoderKVCache) Truncate(newSeqLen int) error {
+	if c == nil {
+		return fmt.Errorf("nil decoder KV cache")
+	}
+	if newSeqLen < 0 {
+		return fmt.Errorf("kv cache Truncate: newSeqLen must be >= 0, got %d", newSeqLen)
+	}
+
+	anyChange := false
+	for l := 0; l < c.numLayers; l++ {
+		cur := c.seqLens[l]
+		if newSeqLen > cur {
+			return fmt.Errorf("kv cache Truncate: newSeqLen %d exceeds layer %d seqLen %d", newSeqLen, l, cur)
+		}
+		if newSeqLen < cur {
+			anyChange = true
+		}
+	}
+	if !anyChange {
+		return nil
+	}
+
+	if c.cudaKV != nil || c.portableKV != nil {
+		if newSeqLen == 0 {
+			c.Reset()
+			return nil
+		}
+		return fmt.Errorf("kv cache Truncate to %d is not supported on GPU-attached KV cache (use CPU cache or Reset)", newSeqLen)
+	}
+
+	// Validate ring-wrapped SWA layers before mutating any layer so Truncate is atomic.
+	if c.mode == KVCacheModeTurboQuant {
+		for l := 0; l < c.numLayers; l++ {
+			cur := c.seqLens[l]
+			if newSeqLen == cur || newSeqLen == 0 {
+				continue
+			}
+			if len(c.tqRings) > l && c.tqRings[l] != nil && len(c.tqRings[l]) > 0 {
+				ring := c.tqRings[l][0]
+				if cur > ring.window {
+					oldestRetained := cur - ring.window - ring.undoLen
+					if oldestRetained > 0 {
+						minSafe := oldestRetained + ring.window
+						if newSeqLen < minSafe {
+							neededPos := newSeqLen - ring.window
+							if neededPos < 0 {
+								neededPos = 0
+							}
+							return fmt.Errorf(
+								"kv cache Truncate: layer %d SWA ring (window=%d, seqLen=%d) cannot roll back to %d: position %d was evicted (minimum safe newSeqLen is %d)",
+								l, ring.window, cur, newSeqLen, neededPos, minSafe,
+							)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	stride := c.numKVHeads * c.headDim
+	switch c.mode {
+	case KVCacheModeDense:
+		for l := 0; l < c.numLayers; l++ {
+			if c.seqLens[l] == newSeqLen {
+				continue
+			}
+			c.denseKeys[l] = c.denseKeys[l][:newSeqLen*stride]
+			c.denseValues[l] = c.denseValues[l][:newSeqLen*stride]
+			c.seqLens[l] = newSeqLen
+		}
+
+	case KVCacheModeTurboQuant:
+		for l := 0; l < c.numLayers; l++ {
+			cur := c.seqLens[l]
+			if cur == newSeqLen {
+				continue
+			}
+			if len(c.tqRings) > l && c.tqRings[l] != nil {
+				for h := 0; h < c.numKVHeads; h++ {
+					ring := c.tqRings[l][h]
+					if newSeqLen == 0 {
+						ring.resetUndo()
+						continue
+					}
+					for pos := cur - 1; pos >= newSeqLen; pos-- {
+						if pos >= ring.window {
+							ring.restoreEvicted(pos % ring.window)
+						}
+					}
+				}
+				c.seqLens[l] = newSeqLen
+			} else if len(c.tqPages) > l && c.tqPages[l] != nil {
+				for h := 0; h < c.numKVHeads; h++ {
+					page, err := truncateTQPage(c.tqPages[l][h], newSeqLen)
+					if err != nil {
+						return fmt.Errorf("kv cache Truncate layer %d head %d: %w", l, h, err)
+					}
+					c.tqPages[l][h] = page
+				}
+				c.seqLens[l] = newSeqLen
+			} else {
+				c.seqLens[l] = newSeqLen
+			}
+		}
+
+	default:
+		return fmt.Errorf("unsupported kv cache mode %q", c.mode)
+	}
+	return nil
+}
+
+// maxSafeRollback returns the maximum number of newly appended tokens that can
+// always be rolled back safely across all layers via Truncate.
+func (c *DecoderKVCache) maxSafeRollback() int {
+	if c == nil || c.mode != KVCacheModeTurboQuant {
+		return math.MaxInt
+	}
+	limit := math.MaxInt
+	for l := 0; l < c.numLayers; l++ {
+		if len(c.tqRings) > l && c.tqRings[l] != nil && len(c.tqRings[l]) > 0 {
+			ring := c.tqRings[l][0]
+			if ring.undoCap < limit {
+				limit = ring.undoCap
+			}
+		}
+	}
+	return limit
+}
+
+func truncateTQPage(page *turboquant.KVCachePage, newSeqLen int) (*turboquant.KVCachePage, error) {
+	if page == nil {
+		return nil, fmt.Errorf("nil turboquant KV page")
+	}
+	if newSeqLen == 0 {
+		page.Reset()
+		return page, nil
+	}
+	origLen := page.Len()
+	if newSeqLen == origLen {
+		return page, nil
+	}
+	if newSeqLen < 0 || newSeqLen > origLen {
+		return nil, fmt.Errorf("turboquant page truncate %d out of range [0, %d]", newSeqLen, origLen)
+	}
+	raw, err := page.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < 24 || string(raw[:4]) != "TQKV" {
+		return nil, fmt.Errorf("invalid turboquant KV page payload")
+	}
+	version := binary.LittleEndian.Uint32(raw[4:8])
+	keyQLen := int(binary.LittleEndian.Uint32(raw[8:12]))
+	valQLen := int(binary.LittleEndian.Uint32(raw[12:16]))
+	serLen := int(binary.LittleEndian.Uint32(raw[16:20]))
+	origCap := int(binary.LittleEndian.Uint32(raw[20:24]))
+	if serLen != origLen {
+		return nil, fmt.Errorf("turboquant KV page length mismatch: header=%d page=%d", serLen, origLen)
+	}
+	keyMSEBytes, keySignBytes := turboquant.IPQuantizedSizes(page.KeyQuantizer().Dim(), page.KeyQuantizer().BitWidth())
+	valBytes := turboquant.PackedSize(page.ValueQuantizer().Dim(), page.ValueQuantizer().BitWidth())
+	hasKeyNorms := version == 2
+	perEntry := keyMSEBytes + keySignBytes + 4 + valBytes + 4
+	if hasKeyNorms {
+		perEntry += 4
+	}
+	headerAndQEnd := 24 + keyQLen + valQLen
+	if headerAndQEnd+origLen*perEntry != len(raw) {
+		return nil, fmt.Errorf("turboquant KV page size mismatch: got %d, want %d", len(raw), headerAndQEnd+origLen*perEntry)
+	}
+
+	trimmedLen := headerAndQEnd + newSeqLen*perEntry
+	newCap := origCap
+	if newCap > trimmedLen {
+		newCap = trimmedLen
+	}
+	if newCap < newSeqLen {
+		newCap = newSeqLen
+	}
+
+	out := make([]byte, trimmedLen)
+	copy(out[:headerAndQEnd], raw[:headerAndQEnd])
+	binary.LittleEndian.PutUint32(out[16:20], uint32(newSeqLen))
+	binary.LittleEndian.PutUint32(out[20:24], uint32(newCap))
+
+	srcOff := headerAndQEnd
+	dstOff := headerAndQEnd
+
+	// keyMSE
+	copy(out[dstOff:dstOff+newSeqLen*keyMSEBytes], raw[srcOff:srcOff+newSeqLen*keyMSEBytes])
+	srcOff += origLen * keyMSEBytes
+	dstOff += newSeqLen * keyMSEBytes
+
+	// keySigns
+	copy(out[dstOff:dstOff+newSeqLen*keySignBytes], raw[srcOff:srcOff+newSeqLen*keySignBytes])
+	srcOff += origLen * keySignBytes
+	dstOff += newSeqLen * keySignBytes
+
+	// keyResNorms
+	copy(out[dstOff:dstOff+newSeqLen*4], raw[srcOff:srcOff+newSeqLen*4])
+	srcOff += origLen * 4
+	dstOff += newSeqLen * 4
+
+	// keyNorms (version 2)
+	if hasKeyNorms {
+		copy(out[dstOff:dstOff+newSeqLen*4], raw[srcOff:srcOff+newSeqLen*4])
+		srcOff += origLen * 4
+		dstOff += newSeqLen * 4
+	}
+
+	// valuePacked
+	copy(out[dstOff:dstOff+newSeqLen*valBytes], raw[srcOff:srcOff+newSeqLen*valBytes])
+	srcOff += origLen * valBytes
+	dstOff += newSeqLen * valBytes
+
+	// valueNorms
+	copy(out[dstOff:dstOff+newSeqLen*4], raw[srcOff:srcOff+newSeqLen*4])
+
+	return turboquant.UnmarshalKVCachePage(out)
 }
 
 // Close releases any GPU KV cache resources attached to this cache.
@@ -282,6 +596,11 @@ func (c *DecoderKVCache) Close() {
 		return
 	}
 	c.closeCUDA()
+	if c.portableKV != nil {
+		c.portableKV.Close()
+		c.portableKV = nil
+		clear(c.seqLens)
+	}
 }
 
 // Append stores one sequence position of K and V for the given layer.
@@ -289,6 +608,9 @@ func (c *DecoderKVCache) Close() {
 func (c *DecoderKVCache) Append(layer int, k, v []float32) error {
 	if c == nil {
 		return fmt.Errorf("nil decoder KV cache")
+	}
+	if c.portableKV != nil {
+		return fmt.Errorf("append through the active portable GPU decoder")
 	}
 	if layer < 0 || layer >= c.numLayers {
 		return fmt.Errorf("kv cache layer %d out of range [0, %d)", layer, c.numLayers)
@@ -315,6 +637,9 @@ func (c *DecoderKVCache) Append(layer int, k, v []float32) error {
 				base := h * c.headDim
 				ring := c.tqRings[layer][h]
 				slot := pos % ring.window
+				if pos >= ring.window && ring.undoCap > 0 {
+					ring.saveEvicted(slot)
+				}
 				ring.keyQ.QuantizeTo(&ring.keys[slot], k[base:base+c.headDim])
 				ring.valNorms[slot] = ring.valQ.QuantizeTo(ring.vals[slot], v[base:base+c.headDim])
 			}
@@ -332,6 +657,9 @@ func (c *DecoderKVCache) Append(layer int, k, v []float32) error {
 // ReadLayer returns copies of the stored K and V tensors for a layer in dense mode
 // with layout [seqLen, numKVHeads, headDim].
 func (c *DecoderKVCache) ReadLayer(layer int) (keys []float32, values []float32, seqLen int, err error) {
+	if c != nil && c.portableKV != nil {
+		return nil, nil, 0, fmt.Errorf("portable GPU KV storage is only accessible on the device")
+	}
 	if c == nil {
 		return nil, nil, 0, fmt.Errorf("nil decoder KV cache")
 	}
@@ -371,6 +699,9 @@ func (c *DecoderKVCache) AttendInto(dst []float32, layer, kvHead int, qVec []flo
 // AttendIntoWindow writes scaled dot-product attention output for (layer, kvHead) into dst [headDim],
 // attending only over the most recent `window` cached positions (or all positions if window <= 0).
 func (c *DecoderKVCache) AttendIntoWindow(dst []float32, layer, kvHead int, qVec []float32, scale float32, window int) error {
+	if c != nil && c.portableKV != nil {
+		return fmt.Errorf("use the active portable GPU decoder for attention")
+	}
 	if c == nil {
 		return fmt.Errorf("nil decoder KV cache")
 	}
@@ -514,7 +845,7 @@ func (c *DecoderKVCache) LiveBytes() uint64 {
 	var total uint64
 	switch c.mode {
 	case KVCacheModeDense:
-		if c.cudaKV != nil {
+		if c.cudaKV != nil || c.portableKV != nil {
 			return c.DenseEquivalentBytes()
 		}
 		for l := 0; l < c.numLayers; l++ {
@@ -556,6 +887,9 @@ func (c *DecoderKVCache) LiveBytes() uint64 {
 func (c *DecoderKVCache) StorageBytes() uint64 {
 	if c == nil {
 		return 0
+	}
+	if c.portableKV != nil {
+		return c.portableKV.StorageBytes()
 	}
 	var total uint64
 	switch c.mode {

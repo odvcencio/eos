@@ -47,115 +47,27 @@ type cudaKVCacheState struct {
 	cache backend.FastDecoderKVCache
 }
 
-func toBackendLinearWeight(w *LinearWeight) (backend.FastDecoderLinearWeight, error) {
-	if w == nil {
-		return backend.FastDecoderLinearWeight{}, fmt.Errorf("nil linear weight")
-	}
-	return backend.FastDecoderLinearWeight{
-		Rows:      w.Rows,
-		Cols:      w.Cols,
-		Format:    string(w.Format),
-		GroupSize: w.GroupSize,
-		F32:       w.F32,
-		Q8:        w.Q8,
-		Q4:        w.Q4,
-		Scales:    w.Scales,
-	}, nil
-}
-
 // EnableCUDA uploads the decoder weights to the GPU and enables CUDA execution
 // for ForwardLastHidden, Prefill, DecodeStep, and Generate.
 func (m *DecoderModel) EnableCUDA() error {
 	if m == nil {
 		return fmt.Errorf("nil decoder model")
 	}
-	m.cudaMu.Lock()
-	defer m.cudaMu.Unlock()
+	m.deviceMu.Lock()
+	defer m.deviceMu.Unlock()
 	if m.cuda != nil {
 		return nil
 	}
 
-	embedW, err := toBackendLinearWeight(m.EmbedTokens)
-	if err != nil {
-		return fmt.Errorf("embed_tokens: %w", err)
+	if m.portable != nil {
+		return fmt.Errorf("close the decoder's current backend before enabling CUDA")
 	}
-	var lmHeadW backend.FastDecoderLinearWeight
 	tied := m.Config.TieWordEmbeddings || m.LMHead == nil || m.LMHead == m.EmbedTokens
-	if !tied {
-		lmHeadW, err = toBackendLinearWeight(m.LMHead)
-		if err != nil {
-			return fmt.Errorf("lm_head: %w", err)
-		}
+	w, err := m.deviceWeights(tied)
+	if err != nil {
+		return err
 	}
-
-	layersW := make([]backend.FastDecoderLayerWeights, len(m.Layers))
-	for i, l := range m.Layers {
-		wq, err := toBackendLinearWeight(l.QProj)
-		if err != nil {
-			return fmt.Errorf("layer %d q_proj: %w", i, err)
-		}
-		wk, err := toBackendLinearWeight(l.KProj)
-		if err != nil {
-			return fmt.Errorf("layer %d k_proj: %w", i, err)
-		}
-		wv, err := toBackendLinearWeight(l.VProj)
-		if err != nil {
-			return fmt.Errorf("layer %d v_proj: %w", i, err)
-		}
-		wo, err := toBackendLinearWeight(l.OProj)
-		if err != nil {
-			return fmt.Errorf("layer %d o_proj: %w", i, err)
-		}
-		wGate, err := toBackendLinearWeight(l.GateProj)
-		if err != nil {
-			return fmt.Errorf("layer %d gate_proj: %w", i, err)
-		}
-		wUp, err := toBackendLinearWeight(l.UpProj)
-		if err != nil {
-			return fmt.Errorf("layer %d up_proj: %w", i, err)
-		}
-		wDown, err := toBackendLinearWeight(l.DownProj)
-		if err != nil {
-			return fmt.Errorf("layer %d down_proj: %w", i, err)
-		}
-		layersW[i] = backend.FastDecoderLayerWeights{
-			InputLayernorm:         l.InputLayernorm,
-			QProj:                  wq,
-			QBias:                  l.QBias,
-			KProj:                  wk,
-			KBias:                  l.KBias,
-			VProj:                  wv,
-			VBias:                  l.VBias,
-			OProj:                  wo,
-			OBias:                  l.OBias,
-			QNorm:                  l.QNorm,
-			KNorm:                  l.KNorm,
-			PostAttentionLayernorm: l.PostAttentionLayernorm,
-			GateProj:               wGate,
-			UpProj:                 wUp,
-			DownProj:               wDown,
-		}
-	}
-
-	eng, err := backend.NewFastDecoderCUDA(backend.FastDecoderConfig{
-		VocabSize:             m.Config.VocabSize,
-		HiddenSize:            m.Config.HiddenSize,
-		IntermediateSize:      m.Config.IntermediateSize,
-		NumHiddenLayers:       m.Config.NumHiddenLayers,
-		NumAttentionHeads:     m.Config.NumAttentionHeads,
-		NumKeyValueHeads:      m.Config.NumKeyValueHeads,
-		HeadDim:               m.Config.HeadDim,
-		MaxPositionEmbeddings: m.Config.MaxPositionEmbeddings,
-		RMSNormEps:            float32(m.Config.RMSNormEps),
-		RopeTheta:             m.Config.RopeTheta,
-		TieWordEmbeddings:     tied,
-		LoopStart:             m.Config.LoopStart,
-		LoopEnd:               m.Config.LoopEnd,
-		LoopPasses:            m.Config.LoopPasses,
-		SlidingWindowSize:     m.Config.SlidingWindowSize,
-		GlobalLayerStride:     m.Config.GlobalLayerStride,
-		FinalLogitSoftcap:     m.Config.FinalLogitSoftcap,
-	}, embedW, layersW, m.Norm, lmHeadW)
+	eng, err := backend.NewFastDecoderCUDA(w.config, w.embed, w.layers, m.Norm, w.head)
 	if err != nil {
 		return err
 	}
@@ -178,6 +90,12 @@ func (m *DecoderModel) EnableCUDA() error {
 			return err
 		}
 	}
+	if m.logitRowCount > 0 {
+		if err := eng.SetLogitRowRange(m.logitRowStart, m.logitRowCount); err != nil {
+			eng.Close()
+			return err
+		}
+	}
 	m.cuda = st
 	return nil
 }
@@ -187,43 +105,15 @@ func (m *DecoderModel) TryEnableCUDA() bool {
 	return m.EnableCUDA() == nil
 }
 
-// Close releases any GPU resources held by this DecoderModel.
-func (m *DecoderModel) Close() {
-	if m == nil {
-		return
-	}
-	m.cudaMu.Lock()
-	st := m.cuda
-	m.cuda = nil
-	m.cudaMu.Unlock()
-	if st != nil && st.engine != nil {
-		st.engine.Close()
+func (m *DecoderModel) closeCUDALocked() {
+	if m.cuda != nil {
+		m.cuda.engine.Close()
+		m.cuda = nil
 	}
 }
 
-// BackendName returns "cuda" when CUDA acceleration is active, otherwise "cpu".
-func (m *DecoderModel) BackendName() string {
-	if m == nil {
-		return "cpu"
-	}
-	m.cudaMu.RLock()
-	active := m.cuda != nil && m.cuda.engine != nil
-	m.cudaMu.RUnlock()
-	if active {
-		return "cuda"
-	}
-	return "cpu"
-}
-
-// WeightVRAMBytes returns the GPU VRAM bytes allocated for decoder weights when
-// CUDA is active, or 0 otherwise.
-func (m *DecoderModel) WeightVRAMBytes() uint64 {
-	if m == nil {
-		return 0
-	}
-	m.cudaMu.RLock()
-	defer m.cudaMu.RUnlock()
-	if m.cuda != nil && m.cuda.engine != nil {
+func (m *DecoderModel) cudaWeightVRAMBytesLocked() uint64 {
+	if m.cuda != nil {
 		return m.cuda.engine.WeightVRAMBytes()
 	}
 	return 0
@@ -235,8 +125,8 @@ func (m *DecoderModel) LoRAVRAMBytes() uint64 {
 	if m == nil {
 		return 0
 	}
-	m.cudaMu.RLock()
-	defer m.cudaMu.RUnlock()
+	m.deviceMu.RLock()
+	defer m.deviceMu.RUnlock()
 	if m.cuda != nil && m.cuda.engine != nil {
 		return m.cuda.engine.LoRAVRAMBytes()
 	}
@@ -404,6 +294,13 @@ func (m *DecoderModel) clearLoRACUDALocked() {
 	}
 }
 
+func (m *DecoderModel) setLogitRowRangeCUDALocked(start, count int) error {
+	if m.cuda != nil && m.cuda.engine != nil {
+		return m.cuda.engine.SetLogitRowRange(start, count)
+	}
+	return nil
+}
+
 func (m *DecoderModel) shouldUseCUDA(override *bool, cache *DecoderKVCache) bool {
 	if m == nil {
 		return false
@@ -414,9 +311,9 @@ func (m *DecoderModel) shouldUseCUDA(override *bool, cache *DecoderKVCache) bool
 	if override != nil && !*override {
 		return false
 	}
-	m.cudaMu.RLock()
+	m.deviceMu.RLock()
 	active := m.cuda != nil && m.cuda.engine != nil
-	m.cudaMu.RUnlock()
+	m.deviceMu.RUnlock()
 	return active
 }
 
@@ -540,17 +437,21 @@ func (m *DecoderModel) ensureCUDAKVCache(eng backend.FastDecoderCUDA, cache *Dec
 }
 
 func (m *DecoderModel) prefillCUDA(tokens []int32, cache *DecoderKVCache) ([]float32, error) {
-	m.cudaMu.RLock()
+	return m.prefillCUDAInto(tokens, cache, nil)
+}
+
+func (m *DecoderModel) prefillCUDAInto(tokens []int32, cache *DecoderKVCache, dst []float32) ([]float32, error) {
+	m.deviceMu.RLock()
+	defer m.deviceMu.RUnlock()
 	st := m.cuda
-	m.cudaMu.RUnlock()
 	if st == nil || st.engine == nil {
-		return m.prefillCPU(tokens, cache)
+		return m.prefillCPUInto(tokens, cache, dst)
 	}
 	gpuKV, err := m.ensureCUDAKVCache(st.engine, cache)
 	if err != nil {
 		return nil, err
 	}
-	logits, err := st.engine.Forward(tokens, gpuKV)
+	logits, err := st.engine.ForwardInto(tokens, gpuKV, dst)
 	if err != nil {
 		return nil, err
 	}
@@ -560,13 +461,9 @@ func (m *DecoderModel) prefillCUDA(tokens []int32, cache *DecoderKVCache) ([]flo
 	return logits, nil
 }
 
-func (m *DecoderModel) decodeStepCUDA(token int32, cache *DecoderKVCache) ([]float32, error) {
-	return m.prefillCUDA([]int32{token}, cache)
-}
-
 func (m *DecoderModel) tryForwardLastHiddenCUDA(tokenIDs []int) ([]float32, bool, error) {
-	m.cudaMu.RLock()
-	defer m.cudaMu.RUnlock()
+	m.deviceMu.RLock()
+	defer m.deviceMu.RUnlock()
 	if m.cuda == nil {
 		return nil, false, nil
 	}

@@ -1,0 +1,269 @@
+// Native Ferrous Wheel long-context, prefix-cache, and speculative MTP benchmark
+// for an OpenAI-compatible `eos serve` Qwen4 endpoint.
+//
+// Usage:
+//   ferrous-wheel run scripts/bench_qwen4_long_context.fw -- \
+//     --url http://127.0.0.1:8080 --contexts 4k,16k,32k --multi-turn --max-tokens 200
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type benchResult struct {
+	Label       string
+	PromptToks  int
+	CompToks    int
+	TTFT        float64
+	DecodeSec   float64
+	PrefillTPS  float64
+	DecodeTPS   float64
+	Text        string
+	Passed      bool
+	CheckedPass bool
+}
+
+func streamChat(client *http.Client, baseURL, model string, msgs []chatMessage, maxTokens int) (benchResult, error) {
+	payload := map[string]any{
+		"model":          model,
+		"messages":       msgs,
+		"max_tokens":     maxTokens,
+		"temperature":    0.0,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return benchResult{}, err
+	}
+	req, err := http.NewRequest("POST", strings.TrimRight(baseURL, "/")+"/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return benchResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	t0 := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return benchResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return benchResult{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var (
+		firstTok time.Time
+		haveTok  bool
+		text     strings.Builder
+		pt, ct   int
+		chunks   int
+	)
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		raw := line[6:]
+		if raw == "[DONE]" {
+			break
+		}
+		var ev struct {
+			Usage *struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+			Choices []struct {
+				Delta struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+			continue
+		}
+		if ev.Usage != nil {
+			pt = ev.Usage.PromptTokens
+			ct = ev.Usage.CompletionTokens
+		}
+		if len(ev.Choices) > 0 {
+			piece := ev.Choices[0].Delta.ReasoningContent + ev.Choices[0].Delta.Content
+			if piece != "" {
+				if !haveTok {
+					firstTok = time.Now()
+					haveTok = true
+				}
+				text.WriteString(piece)
+				chunks++
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return benchResult{}, err
+	}
+	t1 := time.Now()
+	if ct == 0 {
+		ct = chunks
+	}
+	ttft := t1.Sub(t0).Seconds()
+	var decSec float64
+	if haveTok {
+		ttft = firstTok.Sub(t0).Seconds()
+		decSec = t1.Sub(firstTok).Seconds()
+	}
+	var decTPS, prefTPS float64
+	if decSec > 0.01 && ct > 1 {
+		decTPS = float64(ct-1) / decSec
+	}
+	if ttft > 0.01 && pt > 0 {
+		prefTPS = float64(pt) / ttft
+	}
+	return benchResult{
+		PromptToks: pt,
+		CompToks:   ct,
+		TTFT:       ttft,
+		DecodeSec:  decSec,
+		PrefillTPS: prefTPS,
+		DecodeTPS:  decTPS,
+		Text:       text.String(),
+	}, nil
+}
+
+func makeArchive(lines, needleIdx int, needleVal, tag string) string {
+	var b strings.Builder
+	b.Grow(lines * 96)
+	for i := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		if i == needleIdx {
+			fmt.Fprintf(&b, "LOG %06d [ARCHIVE]: RECORD_KEY_%s=%s", i, tag, needleVal)
+		} else {
+			fmt.Fprintf(&b, "LOG %06d [SENSOR]: sector=%02d temp=%d.%dC pressure=%dhPa status=NOMINAL",
+				i, (i*17)%97, 20+(i%15), (i*3)%10, 1000+(i%40))
+		}
+	}
+	return b.String()
+}
+
+func linesForContext(spec string) (string, int, string, error) {
+	s := strings.ToLower(strings.TrimSpace(spec))
+	switch s {
+	case "4k":
+		return "4K_NIAH", 130, "AMBER-7741-QUARTZ", nil
+	case "16k":
+		return "16K_NIAH", 520, "COBALT-9182-QUARTZ", nil
+	case "32k":
+		return "32K_NIAH", 1040, "TITAN-3847-QUARTZ", nil
+	case "64k":
+		return "64K_NIAH", 2080, "SAPPHIRE-6049-QUARTZ", nil
+	case "128k":
+		return "128K_NIAH", 4160, "OBSIDIAN-2294-QUARTZ", nil
+	default:
+		if strings.HasSuffix(s, "k") {
+			k, err := strconv.Atoi(strings.TrimSuffix(s, "k"))
+			if err == nil && k > 0 {
+				return fmt.Sprintf("%dK_NIAH", k), k * 32, fmt.Sprintf("KEY-%dK-QUARTZ", k), nil
+			}
+		}
+		return "", 0, "", fmt.Errorf("unsupported context preset %q (use 4k, 16k, 32k, 64k, 128k, or <N>k)", spec)
+	}
+}
+
+func main() {
+	baseURL := flag.String("url", "http://127.0.0.1:8080", "eos serve base URL")
+	model := flag.String("model", "qwen4-35b-a3b", "model alias")
+	contexts := flag.String("contexts", "4k,16k,32k", "comma-separated NIAH context sizes (empty to skip)")
+	maxTokens := flag.Int("max-tokens", 200, "max completion tokens per request")
+	multiTurn := flag.Bool("multi-turn", true, "run multi-turn +4K prefix-cache hit test after last NIAH")
+	compareRef := flag.String("compare-ref", "", "optional path to compare baseline reasoning exact greedy output against")
+	saveRef := flag.String("save-ref", "", "optional path to save baseline reasoning greedy output")
+	flag.Parse()
+
+	client := &http.Client{Timeout: 30 * time.Minute}
+
+	basePrompt := "Explain why Qwen4 hybrid DeltaNet + sparse indexed attention enables 1M context on a 48GB laptop, step by step."
+	res, err := streamChat(client, *baseURL, *model, []chatMessage{{Role: "user", Content: basePrompt}}, *maxTokens)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "BASELINE_REASONING failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("%-18s | pt=%6d ct=%3d | ttft=%6.2fs (%5.1f tok/s) | decode=%5.1f tok/s\n",
+		"BASELINE_REASONING", res.PromptToks, res.CompToks, res.TTFT, res.PrefillTPS, res.DecodeTPS)
+	if *saveRef != "" {
+		if err := os.WriteFile(*saveRef, []byte(res.Text), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "save-ref: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if *compareRef != "" {
+		want, err := os.ReadFile(*compareRef)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "compare-ref: %v\n", err)
+			os.Exit(1)
+		}
+		exact := string(want) == res.Text
+		fmt.Printf("GREEDY_PARITY      | exact=%v (want=%dB got=%dB)\n", exact, len(want), len(res.Text))
+	}
+
+	if strings.TrimSpace(*contexts) == "" {
+		return
+	}
+	var lastPrompt, lastReply, lastKey string
+	for _, spec := range strings.Split(*contexts, ",") {
+		spec = strings.TrimSpace(spec)
+		if spec == "" {
+			continue
+		}
+		label, nLines, keyVal, err := linesForContext(spec)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		doc := makeArchive(nLines, nLines/2, keyVal, "PRIMARY")
+		prompt := fmt.Sprintf("Below is a telemetry log archive.\n\n%s\n\nWhat is the exact value of RECORD_KEY_PRIMARY in the archive above? State the key directly.", doc)
+		r, err := streamChat(client, *baseURL, *model, []chatMessage{{Role: "user", Content: prompt}}, *maxTokens)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s failed: %v\n", label, err)
+			os.Exit(1)
+		}
+		pass := strings.Contains(r.Text, keyVal)
+		fmt.Printf("%-18s | pt=%6d ct=%3d | ttft=%6.2fs (%5.1f tok/s) | decode=%5.1f tok/s | PASS=%v\n",
+			label, r.PromptToks, r.CompToks, r.TTFT, r.PrefillTPS, r.DecodeTPS, pass)
+		lastPrompt, lastReply, lastKey = prompt, r.Text, keyVal
+	}
+
+	if *multiTurn && lastPrompt != "" {
+		docExtra := makeArchive(130, 65, "EMERALD-5519-QUARTZ", "SECONDARY")
+		followup := fmt.Sprintf("Here is an addendum telemetry archive.\n\n%s\n\nState both RECORD_KEY_PRIMARY from earlier and RECORD_KEY_SECONDARY from the addendum.", docExtra)
+		r, err := streamChat(client, *baseURL, *model, []chatMessage{
+			{Role: "user", Content: lastPrompt},
+			{Role: "assistant", Content: lastReply},
+			{Role: "user", Content: followup},
+		}, *maxTokens)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "MULTITURN_HIT failed: %v\n", err)
+			os.Exit(1)
+		}
+		passBoth := strings.Contains(r.Text, lastKey) && strings.Contains(r.Text, "EMERALD-5519-QUARTZ")
+		fmt.Printf("%-18s | pt=%6d ct=%3d | ttft=%6.2fs (%5.1f tok/s) | decode=%5.1f tok/s | PASS_BOTH=%v\n",
+			"MULTITURN_HIT", r.PromptToks, r.CompToks, r.TTFT, r.PrefillTPS, r.DecodeTPS, passBoth)
+	}
+}

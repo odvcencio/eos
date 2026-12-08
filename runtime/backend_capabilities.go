@@ -20,6 +20,8 @@ type BackendCapabilityReport struct {
 	Compiled      bool
 	Available     bool
 	DeviceName    string
+	DeviceType    string
+	HardwareGPU   bool
 	MatMulAccel   bool
 	BERTFastAccel bool
 	DecoderAccel  bool
@@ -38,11 +40,21 @@ func ProbeBackendCapabilities() []BackendCapabilityReport {
 		cuda.Notes = "CUDA matmul and dedicated model engines are linked. Fast BERT requires a compatible model and BF16 or TF32 on compute capability 8.0 or newer."
 	}
 	metal := probeMatMulBackend(eosartifact.BackendMetal)
+	if metal.HardwareGPU && backend.PortableDecoderRegistered(eosartifact.BackendMetal) {
+		metal.DecoderAccel = true
+		metal.Notes = "Metal matmul and the packed-weight decoder are available."
+	}
 	vk := probeMatMulBackend(eosartifact.BackendVulkan)
 	vk.Compiled = vulkan.MatMulCompiled
 	switch {
+	case vk.Available && vk.HardwareGPU:
+		vk.Notes = "Vulkan GPU executes plan matmul and supported row operations. Other operations use host fallback."
+		if backend.PortableDecoderRegistered(eosartifact.BackendVulkan) {
+			vk.DecoderAccel = true
+			vk.Notes = "Vulkan plan compute and the packed-weight decoder are available."
+		}
 	case vk.Available:
-		vk.Notes = "Vulkan compute matmul is available. General Vulkan plans use host fallback."
+		vk.Notes = "Vulkan compute adapter is not a GPU. Plan dispatch is accounted for as software execution."
 	case !vk.Compiled:
 		vk.Notes = "Native Vulkan compute requires a Linux or Windows build with cgo."
 	case vk.Notes == noMatMulImplementation:
@@ -87,6 +99,13 @@ func probeMatMulBackend(kind eosartifact.BackendKind) BackendCapabilityReport {
 	r.MatMulAccel = true
 	r.FallbackOnly = false
 	r.Notes = "Native matmul accelerator opened."
+	r.HardwareGPU = kind == eosartifact.BackendCUDA || kind == eosartifact.BackendMetal
+	if classified, ok := accel.(interface {
+		DeviceType() string
+		HardwareGPU() bool
+	}); ok {
+		r.DeviceType, r.HardwareGPU = classified.DeviceType(), classified.HardwareGPU()
+	}
 	if named, ok := accel.(interface{ DeviceName() string }); ok {
 		r.DeviceName = named.DeviceName()
 	}

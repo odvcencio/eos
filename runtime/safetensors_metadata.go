@@ -267,43 +267,62 @@ func LoadSafeTensorData(collection SafeTensorsCollection, dir string, names []st
 			continue
 		}
 		seen[name] = struct{}{}
-		tensor, ok := collection.Tensors[name]
-		if !ok {
-			return nil, fmt.Errorf("safetensors tensor %q not found", name)
-		}
-		span, err := safeTensorByteSpan(name, tensor)
+		data, err := loadSafeTensorRange(collection, dir, name, nil)
 		if err != nil {
 			return nil, err
 		}
-		shard, ok := collection.Shards[tensor.SourceFile]
-		if !ok {
-			return nil, fmt.Errorf("safetensors tensor %q references unknown source file %q", name, tensor.SourceFile)
-		}
-		absoluteOffset := int64(safeTensorsHeaderLengthBytes) + int64(shard.HeaderLength) + tensor.DataOffsets[0]
-		file, err := os.Open(filepath.Join(dir, tensor.SourceFile))
-		if err != nil {
-			return nil, err
-		}
-		raw := make([]byte, span)
-		_, readErr := file.ReadAt(raw, absoluteOffset)
-		closeErr := file.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("%s: read tensor %q bytes: %w", tensor.SourceFile, name, readErr)
-		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
-		result[name] = SafeTensorData{
-			Name:       name,
-			DType:      tensor.DType,
-			Shape:      append([]int64(nil), tensor.Shape...),
-			SourceFile: tensor.SourceFile,
-			ByteOffset: absoluteOffset,
-			ByteLength: span,
-			Bytes:      raw,
-		}
+		result[name] = data
 	}
 	return result, nil
+}
+
+// LoadSafeTensorAxis0 reads one contiguous leading-axis slice. It drops that
+// axis from the result shape. The rest of the tensor stays in the source file.
+func LoadSafeTensorAxis0(collection SafeTensorsCollection, dir, name string, index int64) (SafeTensorData, error) {
+	return loadSafeTensorRange(collection, dir, name, &index)
+}
+
+func loadSafeTensorRange(collection SafeTensorsCollection, dir, name string, index *int64) (SafeTensorData, error) {
+	tensor, ok := collection.Tensors[name]
+	if !ok {
+		return SafeTensorData{}, fmt.Errorf("safetensors tensor %q not found", name)
+	}
+	span, err := safeTensorByteSpan(name, tensor)
+	if err != nil {
+		return SafeTensorData{}, err
+	}
+	shard, ok := collection.Shards[tensor.SourceFile]
+	if !ok {
+		return SafeTensorData{}, fmt.Errorf("safetensors tensor %q references unknown source file %q", name, tensor.SourceFile)
+	}
+	shape := tensor.Shape
+	offset := int64(safeTensorsHeaderLengthBytes) + int64(shard.HeaderLength) + tensor.DataOffsets[0]
+	if index != nil {
+		if len(shape) == 0 || *index < 0 || *index >= shape[0] {
+			return SafeTensorData{}, fmt.Errorf("safetensors tensor %q leading-axis index %d out of bounds for shape %v", name, *index, shape)
+		}
+		span /= shape[0]
+		offset += *index * span
+		shape = shape[1:]
+	}
+	if uint64(span) > uint64(^uint(0)>>1) {
+		return SafeTensorData{}, fmt.Errorf("safetensors tensor %q byte range is too large for this build", name)
+	}
+	file, err := os.Open(filepath.Join(dir, tensor.SourceFile))
+	if err != nil {
+		return SafeTensorData{}, err
+	}
+	raw := make([]byte, span)
+	_, readErr := file.ReadAt(raw, offset)
+	closeErr := file.Close()
+	if readErr != nil {
+		return SafeTensorData{}, fmt.Errorf("%s: read tensor %q bytes: %w", tensor.SourceFile, name, readErr)
+	}
+	if closeErr != nil {
+		return SafeTensorData{}, closeErr
+	}
+	return SafeTensorData{Name: name, DType: tensor.DType, Shape: append([]int64(nil), shape...), SourceFile: tensor.SourceFile,
+		ByteOffset: offset, ByteLength: span, Bytes: raw}, nil
 }
 
 func LoadSafeTensorFloat32DataFromDir(dir string, names []string) (map[string]SafeTensorFloat32Data, SafeTensorsCollection, error) {
@@ -368,22 +387,53 @@ func decodeSafeTensorFloat32Values(tensor SafeTensorData) ([]float32, error) {
 		return nil, fmt.Errorf("safetensors tensor %q byte length %d does not match shape elements %d * dtype size %d = %d", tensor.Name, len(tensor.Bytes), elements, dtypeSize, expected)
 	}
 	values := make([]float32, elements)
+	if err := decodeSafeTensorFloat32Into(values, tensor); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+func decodeSafeTensorFloat32Into(values []float32, tensor SafeTensorData) error {
+	elements, err := safeTensorNumElementsForInt(tensor.Name, tensor.Shape)
+	if err != nil {
+		return err
+	}
+	if len(values) != elements {
+		return fmt.Errorf("safetensors tensor %q destination length %d does not match elements %d", tensor.Name, len(values), elements)
+	}
+	var dtypeSize int64
+	switch tensor.DType {
+	case "F32":
+		dtypeSize = 4
+	case "F16", "BF16":
+		dtypeSize = 2
+	default:
+		return fmt.Errorf("safetensors tensor %q has unsupported dtype %q for float32 decode", tensor.Name, tensor.DType)
+	}
+	if elements != 0 && dtypeSize > int64(^uint64(0)>>1)/int64(elements) {
+		return fmt.Errorf("safetensors tensor %q byte count overflows int64", tensor.Name)
+	}
+	expected := int64(elements) * dtypeSize
+	if int64(len(tensor.Bytes)) != expected {
+		return fmt.Errorf("safetensors tensor %q byte length %d does not match shape elements %d * dtype size %d = %d", tensor.Name, len(tensor.Bytes), elements, dtypeSize, expected)
+	}
+	raw := tensor.Bytes
 	switch tensor.DType {
 	case "F32":
 		for i := range values {
-			values[i] = math.Float32frombits(binary.LittleEndian.Uint32(tensor.Bytes[i*4:]))
+			values[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
 		}
 	case "F16":
 		for i := range values {
-			values[i] = halfToFloat32(binary.LittleEndian.Uint16(tensor.Bytes[i*2:]))
+			values[i] = halfToFloat32(binary.LittleEndian.Uint16(raw[i*2:]))
 		}
 	case "BF16":
 		for i := range values {
-			bits := binary.LittleEndian.Uint16(tensor.Bytes[i*2:])
+			bits := binary.LittleEndian.Uint16(raw[i*2:])
 			values[i] = math.Float32frombits(uint32(bits) << 16)
 		}
 	}
-	return values, nil
+	return nil
 }
 
 func parseSafeTensorsHeader(path string, header []byte, fileSize int64, headerLength uint64) (SafeTensorsMetadata, error) {

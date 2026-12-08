@@ -220,6 +220,8 @@ type FastDecoderCUDA interface {
 	WeightVRAMBytes() uint64
 	NewKVCache(maxSeqLen int) (FastDecoderKVCache, error)
 	Forward(tokens []int32, cache FastDecoderKVCache) ([]float32, error)
+	ForwardInto(tokens []int32, cache FastDecoderKVCache, dst []float32) ([]float32, error)
+	SetLogitRowRange(start, count int) error
 	SetLoRA(adapters []FastDecoderLoRAAdapter) error
 	ClearLoRA()
 	LoRAVRAMBytes() uint64

@@ -23,21 +23,52 @@ import (
 
 func runQwen4(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: eos qwen4 prepare|generate|gpu-check [options]")
+		return fmt.Errorf("usage: eos qwen4 prepare|prepare-mtp|compact-ngram|generate|gpu-check|share-check [options]")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 	if args[0] == "gpu-check" {
 		return runQwen4GPUCheck(args[1:])
 	}
+	if args[0] == "share-check" {
+		return runQwen4ShareCheck(ctx, args[1:])
+	}
 	fs := flag.NewFlagSet("qwen4 "+args[0], flag.ContinueOnError)
 	cache := fs.String("cache", filepath.Join(os.TempDir(), "eos-qwen4"), "directory for pinned checkpoint weights")
+	checkpointName := fs.String("checkpoint", "stock", "select the pinned stock or obliterated Qwen4 checkpoint")
 	switch args[0] {
+	case "prepare-mtp":
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 || *checkpointName != "stock" {
+			return fmt.Errorf("Qwen4 MTP preparation requires the stock checkpoint")
+		}
+		source, err := qwen4checkpoint.Open(ctx, *cache)
+		if err != nil {
+			return err
+		}
+		if err := source.PrepareMTP(func(message string) { fmt.Fprintln(os.Stderr, message) }); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"model": qwen4checkpoint.Model, "revision": qwen4checkpoint.Revision,
+			"path": source.Dir, "downloaded_weight_bytes": source.DownloadedBytes()})
 	case "prepare":
 		onDisk := fs.Bool("ngram-on-disk", false, "prepare the entire n-gram table for network-free generation")
+		ngramFormatFlag := fs.String("ngram-format", qwen4checkpoint.NGramFormatQ4, "on-disk PLE n-gram table format: q4 (10.7 GiB, 3.56x smaller) or bf16 (38.2 GiB)")
+		planOnly := fs.Bool("plan", false, "report the weight transfer and disk budget using checkpoint metadata")
+		streamRanges := fs.Bool("stream-ranges", false, "pack single-format weight ranges without staging their raw bytes on disk")
 		denseOnly := fs.Bool("dense-only", false, "prepare only the non-routed tensors for a checkpoint diagnostic")
 		expertFormats := fs.String("expert-formats", "q4", "comma-separated expert layouts to prepare: q4,tq3")
 		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		checkpoint, err := qwen4checkpoint.Resolve(*checkpointName)
+		if err != nil {
+			return err
+		}
+		ngramFormat, err := qwen4checkpoint.ParseNGramFormat(*ngramFormatFlag)
+		if err != nil {
 			return err
 		}
 		var formats []backend.ExpertPacking
@@ -50,18 +81,52 @@ func runQwen4(args []string) error {
 				formats = append(formats, packing)
 			}
 		}
-		source, err := qwen4checkpoint.Open(ctx, *cache)
+		source, err := qwen4checkpoint.OpenCheckpoint(ctx, *cache, checkpoint)
 		if err != nil {
 			return err
 		}
-		if err := source.Prepare(qwen4checkpoint.PrepareOptions{NGramOnDisk: *onDisk, DenseOnly: *denseOnly, ExpertFormats: formats,
-			Progress: func(message string) { fmt.Fprintln(os.Stderr, message) }}); err != nil {
+		opts := qwen4checkpoint.PrepareOptions{NGramOnDisk: *onDisk, NGramFormat: ngramFormat, DenseOnly: *denseOnly, StreamRanges: *streamRanges, ExpertFormats: formats,
+			Progress: func(message string) { fmt.Fprintln(os.Stderr, message) }}
+		if *planOnly {
+			plan, err := source.PlanPrepare(opts)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(map[string]any{"model": checkpoint.Model, "revision": checkpoint.Revision,
+				"path": source.Dir, "plan": plan, "stream_ranges": *streamRanges, "ngram_format": ngramFormat})
+		}
+		if err := source.Prepare(opts); err != nil {
 			return err
 		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"revision": qwen4checkpoint.Revision, "path": source.Dir,
-			"downloaded_weight_bytes": source.DownloadedBytes(), "dense_only": *denseOnly, "ngram_on_disk": *onDisk, "expert_formats": formats})
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"model": checkpoint.Model, "revision": checkpoint.Revision, "path": source.Dir,
+			"downloaded_weight_bytes": source.DownloadedBytes(), "dense_only": *denseOnly, "ngram_on_disk": *onDisk, "ngram_format": ngramFormat, "expert_formats": formats})
+	case "compact-ngram":
+		outDir := fs.String("out-dir", "", "optional directory to write compacted .q4row shards without modifying the source cache")
+		removeBF16 := fs.Bool("remove-bf16", false, "delete source BF16 .bin n-gram shards after each .q4row shard commits (in-place only)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		checkpoint, err := qwen4checkpoint.Resolve(*checkpointName)
+		if err != nil {
+			return err
+		}
+		source, err := qwen4checkpoint.OpenCheckpoint(ctx, *cache, checkpoint)
+		if err != nil {
+			return err
+		}
+		report, err := source.CompactNGramQ4(*outDir, *removeBF16, func(message string) { fmt.Fprintln(os.Stderr, message) })
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"model":    checkpoint.Model,
+			"revision": checkpoint.Revision,
+			"path":     source.Dir,
+			"out_dir":  *outDir,
+			"report":   report,
+		})
 	case "generate":
-		return runQwen4Generate(ctx, fs, cache, args[1:])
+		return runQwen4Generate(ctx, fs, cache, checkpointName, args[1:])
 	default:
 		return fmt.Errorf("unknown eos qwen4 command %q", args[0])
 	}
@@ -84,7 +149,7 @@ func qwen4ExpertVRAMFlag(fs *flag.FlagSet) *int64 {
 	return &budget
 }
 
-func runQwen4Generate(ctx context.Context, fs *flag.FlagSet, cache *string, args []string) error {
+func runQwen4Generate(ctx context.Context, fs *flag.FlagSet, cache, checkpointName *string, args []string) error {
 	prompt := fs.String("prompt", "", "text to complete")
 	promptIDs := fs.String("token-ids", "", "comma-separated prompt token IDs for a checkpoint diagnostic")
 	limit := fs.Int("max-tokens", 16, "maximum new tokens to generate")
@@ -95,6 +160,10 @@ func runQwen4Generate(ctx context.Context, fs *flag.FlagSet, cache *string, args
 	expertStorage := fs.String("expert-storage", "host", "store packed experts in host RAM or read selected pages from disk: host|disk")
 	partial := fs.Bool("stream-experts", false, "diagnostic mode that packs selected checkpoint ranges as needed")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	checkpoint, err := qwen4checkpoint.Resolve(*checkpointName)
+	if err != nil {
 		return err
 	}
 	if (*prompt == "") == (*promptIDs == "") || *limit < 1 || *limit > 4096 || (*backendName != "cuda" && *backendName != "cpu") {
@@ -108,7 +177,7 @@ func runQwen4Generate(ctx context.Context, fs *flag.FlagSet, cache *string, args
 		return err
 	}
 	started := time.Now()
-	source, err := qwen4checkpoint.Open(ctx, *cache)
+	source, err := qwen4checkpoint.OpenCheckpoint(ctx, *cache, checkpoint)
 	if err != nil {
 		return err
 	}
@@ -203,7 +272,7 @@ func runQwen4Generate(ctx context.Context, fs *flag.FlagSet, cache *string, args
 			return fmt.Errorf("decode token %d: %w", len(generated), err)
 		}
 	}
-	report := map[string]any{"model": qwen4checkpoint.Model, "revision": qwen4checkpoint.Revision,
+	report := map[string]any{"model": checkpoint.Model, "revision": checkpoint.Revision,
 		"runtime": "eos_go", "expert_backend": *backendName, "expert_format": "q4g64", "dense_format": denseFormat,
 		"layers": cfg.NumLayers, "experts_per_layer": cfg.NumExperts, "experts_per_token_per_layer": cfg.ExpertsPerToken,
 		"processed_tokens": state.Position(), "prompt_token_ids": ids, "generated_token_ids": generated,

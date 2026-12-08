@@ -3,15 +3,22 @@ package metal
 import (
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
 	"m31labs.dev/eos/runtime/backend"
 )
 
+type boundMatrix struct {
+	tensor *backend.Tensor
+	buffer *residentMatMulBuffer
+}
+
 type matMulAccelerator struct {
+	mu     sync.Mutex
 	device *deviceRuntime
-	bound  map[string]*backend.Tensor
+	bound  map[string]boundMatrix
 	stats  backend.MatMulAcceleratorStats
 }
 
@@ -28,7 +35,7 @@ func NewMatMulAccelerator() (backend.MatMulAccelerator, error) {
 	if device == nil {
 		return nil, nil
 	}
-	return &matMulAccelerator{device: device, bound: map[string]*backend.Tensor{}}, nil
+	return &matMulAccelerator{device: device, bound: map[string]boundMatrix{}}, nil
 }
 
 func (a *matMulAccelerator) Backend() eosartifact.BackendKind {
@@ -36,14 +43,16 @@ func (a *matMulAccelerator) Backend() eosartifact.BackendKind {
 }
 
 func (a *matMulAccelerator) RunMatMul(inputs []*backend.Tensor, outputType eosartifact.ValueType) (backend.StepDispatchResult, error) {
-	if a == nil || a.device == nil {
-		return backend.StepDispatchResult{}, fmt.Errorf("metal matmul accelerator is not initialized")
-	}
 	return a.RunMatMulWithTranspose(inputs, outputType, false, false)
 }
 
 func (a *matMulAccelerator) RunMatMulWithTranspose(inputs []*backend.Tensor, outputType eosartifact.ValueType, transposeLeft, transposeRight bool) (backend.StepDispatchResult, error) {
-	if a == nil || a.device == nil {
+	if a == nil {
+		return backend.StepDispatchResult{}, fmt.Errorf("metal matmul accelerator is not initialized")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
 		return backend.StepDispatchResult{}, fmt.Errorf("metal matmul accelerator is not initialized")
 	}
 	start := time.Now()
@@ -56,7 +65,12 @@ func (a *matMulAccelerator) RunMatMulWithTranspose(inputs []*backend.Tensor, out
 }
 
 func (a *matMulAccelerator) BindMatrix(name string, tensor *backend.Tensor) error {
-	if a == nil || a.device == nil {
+	if a == nil {
+		return fmt.Errorf("metal matmul accelerator is not initialized")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
 		return fmt.Errorf("metal matmul accelerator is not initialized")
 	}
 	if name == "" {
@@ -65,79 +79,105 @@ func (a *matMulAccelerator) BindMatrix(name string, tensor *backend.Tensor) erro
 	if tensor == nil || len(tensor.Shape) != 2 {
 		return fmt.Errorf("metal matmul accelerator binding %q must be a rank-2 tensor", name)
 	}
-	if a.bound == nil {
-		a.bound = map[string]*backend.Tensor{}
+	if err := validateMatrixData(tensor); err != nil {
+		return err
 	}
 	start := time.Now()
-	clone := tensor.Clone()
-	switch clone.DType {
+	data := tensor.F32
+	var fakeQuantized bool
+	switch tensor.DType {
 	case "q4":
-		fakeQuantizeInPlace(clone.F32, 4)
-		a.stats.QuantizePasses++
-		a.stats.QuantizedBytes += int64(len(clone.F32) * 4)
+		data = append([]float32(nil), data...)
+		fakeQuantizeInPlace(data, 4)
+		fakeQuantized = true
 	case "q8":
-		fakeQuantizeInPlace(clone.F32, 8)
-		a.stats.QuantizePasses++
-		a.stats.QuantizedBytes += int64(len(clone.F32) * 4)
+		data = append([]float32(nil), data...)
+		fakeQuantizeInPlace(data, 8)
+		fakeQuantized = true
 	}
-	a.bound[name] = clone
+	buffer, err := a.device.bindMatMulBuffer(data)
+	if err != nil {
+		return err
+	}
+	a.bound[name].buffer.close()
+	a.bound[name] = boundMatrix{tensor: &backend.Tensor{DType: tensor.DType, Shape: append([]int(nil), tensor.Shape...)}, buffer: buffer}
+	if fakeQuantized {
+		a.stats.QuantizePasses++
+		a.stats.QuantizedBytes += int64(len(data)) * 4
+	}
 	a.stats.BindCalls++
-	a.stats.UploadedBytes += int64(len(clone.F32) * 4)
+	a.stats.UploadedBytes += int64(len(data)) * 4
 	a.stats.BindNanos += time.Since(start).Nanoseconds()
 	a.stats.BoundMatrices = int64(len(a.bound))
 	return nil
 }
 
 func (a *matMulAccelerator) UnbindMatrix(name string) error {
-	if a == nil || a.device == nil {
+	if a == nil {
 		return fmt.Errorf("metal matmul accelerator is not initialized")
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
+		return fmt.Errorf("metal matmul accelerator is not initialized")
+	}
+	a.bound[name].buffer.close()
 	delete(a.bound, name)
 	a.stats.BoundMatrices = int64(len(a.bound))
 	return nil
 }
 
 func (a *matMulAccelerator) RunMatMulWithBoundLeft(leftName string, rhs *backend.Tensor, outputType eosartifact.ValueType, transposeLeft, transposeRight bool) (backend.StepDispatchResult, error) {
-	if a == nil || a.device == nil {
+	if a == nil {
 		return backend.StepDispatchResult{}, fmt.Errorf("metal matmul accelerator is not initialized")
 	}
-	lhs := a.bound[leftName]
-	if lhs == nil {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
+		return backend.StepDispatchResult{}, fmt.Errorf("metal matmul accelerator is not initialized")
+	}
+	lhs, ok := a.bound[leftName]
+	if !ok {
 		return backend.StepDispatchResult{}, fmt.Errorf("metal matmul accelerator binding %q is not resident", leftName)
 	}
 	start := time.Now()
-	result, err := a.device.runMatMulWithTranspose([]*backend.Tensor{lhs, rhs}, outputType, transposeLeft, transposeRight)
+	result, err := a.device.runMatMulWithBuffers([]*backend.Tensor{lhs.tensor, rhs}, outputType, transposeLeft, transposeRight, lhs.buffer, nil, 1)
 	if err != nil {
 		return backend.StepDispatchResult{}, err
 	}
-	a.recordMatMulRun(start, []*backend.Tensor{lhs, rhs}, result, true, false)
+	a.recordMatMulRun(start, []*backend.Tensor{rhs}, result, true, false)
 	if result.Metadata == nil {
 		result.Metadata = map[string]any{}
 	}
 	result.Metadata["lhs_binding"] = leftName
-	result.Metadata["lhs_residency"] = "host_bound"
+	result.Metadata["lhs_residency"] = "device_resident"
 	return result, nil
 }
 
 func (a *matMulAccelerator) RunMatMulWithBoundRight(lhs *backend.Tensor, rightName string, outputType eosartifact.ValueType, transposeLeft, transposeRight bool) (backend.StepDispatchResult, error) {
-	if a == nil || a.device == nil {
+	if a == nil {
 		return backend.StepDispatchResult{}, fmt.Errorf("metal matmul accelerator is not initialized")
 	}
-	rhs := a.bound[rightName]
-	if rhs == nil {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
+		return backend.StepDispatchResult{}, fmt.Errorf("metal matmul accelerator is not initialized")
+	}
+	rhs, ok := a.bound[rightName]
+	if !ok {
 		return backend.StepDispatchResult{}, fmt.Errorf("metal matmul accelerator binding %q is not resident", rightName)
 	}
 	start := time.Now()
-	result, err := a.device.runMatMulWithTranspose([]*backend.Tensor{lhs, rhs}, outputType, transposeLeft, transposeRight)
+	result, err := a.device.runMatMulWithBuffers([]*backend.Tensor{lhs, rhs.tensor}, outputType, transposeLeft, transposeRight, nil, rhs.buffer, 1)
 	if err != nil {
 		return backend.StepDispatchResult{}, err
 	}
-	a.recordMatMulRun(start, []*backend.Tensor{lhs, rhs}, result, false, true)
+	a.recordMatMulRun(start, []*backend.Tensor{lhs}, result, false, true)
 	if result.Metadata == nil {
 		result.Metadata = map[string]any{}
 	}
 	result.Metadata["rhs_binding"] = rightName
-	result.Metadata["rhs_residency"] = "host_bound"
+	result.Metadata["rhs_residency"] = "device_resident"
 	return result, nil
 }
 
@@ -145,6 +185,8 @@ func (a *matMulAccelerator) Stats() backend.MatMulAcceleratorStats {
 	if a == nil {
 		return backend.MatMulAcceleratorStats{}
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return a.stats
 }
 
@@ -176,12 +218,38 @@ func tensorFloat32Bytes(tensor *backend.Tensor) int64 {
 }
 
 func (a *matMulAccelerator) Close() {
-	if a == nil || a.device == nil {
+	if a == nil {
 		return
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
+		return
+	}
+	for _, bound := range a.bound {
+		bound.buffer.close()
+	}
+	a.stats.BoundMatrices = 0
 	a.device.close()
 	a.device = nil
 	a.bound = nil
+}
+
+func validateMatrixData(t *backend.Tensor) error {
+	if t == nil || len(t.Shape) < 2 || len(t.Shape) > 3 {
+		return fmt.Errorf("Metal matmul requires a rank-2 or rank-3 tensor")
+	}
+	count := 1
+	for _, dim := range t.Shape {
+		if dim <= 0 || dim > math.MaxInt32/count {
+			return fmt.Errorf("invalid or oversized Metal matrix shape %v", t.Shape)
+		}
+		count *= dim
+	}
+	if len(t.F32) != count {
+		return fmt.Errorf("Metal matrix shape %v requires %d values, got %d", t.Shape, count, len(t.F32))
+	}
+	return nil
 }
 
 func fakeQuantizeInPlace(data []float32, bits int) {

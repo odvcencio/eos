@@ -1,0 +1,108 @@
+package eosruntime
+
+import (
+	"testing"
+
+	"m31labs.dev/eos/runtime/backend"
+)
+
+func TestQwen4PromptCacheSnapshotsIsolateRecurrentState(t *testing.T) {
+	state := &Qwen4TextState{position: 2, layers: []qwen4TextLayerState{
+		{linear: &Qwen4LinearState{position: 2, conv: []float32{1}, recurrent: []float32{2}}, ple: qwen4PLEState{tokens: []int{3}, conv: []float32{4}}},
+		{attention: qwen4AttentionState{position: 2, keys: []float32{5}, values: []float32{6}, indexKeys: []float32{7}, indexSum: []float32{8}}},
+	}}
+	cache := qwen4PromptCache{limit: 1024}
+	cache.remember([]int32{1, 2}, state, []float32{0.25})
+	snapshot := cache.match([]int32{1, 2, 3}, 2)
+	if snapshot == nil {
+		t.Fatal("expected a block-aligned cache hit")
+	}
+	if snapshot.state.layers[0].linear == state.layers[0].linear {
+		t.Fatal("cached DeltaNet state aliases the request")
+	}
+	fields := func(s *Qwen4TextState) []*float32 {
+		l, p, a := s.layers[0].linear, &s.layers[0].ple, &s.layers[1].attention
+		return []*float32{&l.conv[0], &l.recurrent[0], &p.conv[0], &a.keys[0], &a.values[0], &a.indexKeys[0], &a.indexSum[0]}
+	}
+	restored := snapshot.state.clonePromptState()
+	for _, mutable := range []*Qwen4TextState{state, restored} {
+		for _, value := range fields(mutable) {
+			*value = -1
+		}
+		mutable.layers[0].ple.tokens[0] = -1
+	}
+	for _, value := range fields(snapshot.state) {
+		if *value == -1 {
+			t.Fatal("mutating a request changed its cached prompt state")
+		}
+	}
+	if snapshot.state.layers[0].ple.tokens[0] != 3 {
+		t.Fatal("mutating request token history changed its cached PLE history")
+	}
+	if cache.match([]int32{1, 2, 3}, 4) != nil || cache.match([]int32{1, 3, 3}, 2) != nil {
+		t.Fatal("cache reused an unaligned or different prefix")
+	}
+}
+
+type fakeResidentCloneSession struct {
+	closed bool
+	clones int
+}
+
+func (f *fakeResidentCloneSession) ForwardDeltaNetToken(int, []float32, []float32) error { return nil }
+func (f *fakeResidentCloneSession) Close() error                                         { f.closed = true; return nil }
+func (f *fakeResidentCloneSession) CopyFrom(backend.DeltaNetDecodeSession) error         { return nil }
+func (f *fakeResidentCloneSession) Clone() (backend.DeltaNetDecodeSession, error) {
+	f.clones++
+	return &fakeResidentCloneSession{}, nil
+}
+
+func TestQwen4ResidentPrefixCacheLifecycle(t *testing.T) {
+	state1 := &Qwen4TextState{position: 3, layers: []qwen4TextLayerState{
+		{linear: &Qwen4LinearState{position: 3}, ple: qwen4PLEState{tokens: []int{1, 2, 3}}},
+	}}
+	state2 := &Qwen4TextState{position: 5, layers: []qwen4TextLayerState{
+		{linear: &Qwen4LinearState{position: 5}, ple: qwen4PLEState{tokens: []int{1, 2, 3, 4, 5}}},
+	}}
+	sess1 := &fakeResidentCloneSession{}
+	sess2 := &fakeResidentCloneSession{}
+	cache := qwen4PromptCache{limit: 1024}
+
+	// Post-prompt snapshot (cloned) -> resPrefix
+	if took := cache.rememberResident(nil, []int32{1, 2, 3}, state1, []float32{0.5}, &qwen4DeviceDecode{delta: sess1}, 16, 256, true); took {
+		t.Fatal("cloneDevice=true should not take ownership of caller device")
+	}
+	if sess1.clones != 1 {
+		t.Fatalf("expected 1 clone on rememberResident, got %d", sess1.clones)
+	}
+	// End-of-turn snapshot (moved) -> resFull
+	if took := cache.rememberResident(nil, []int32{1, 2, 3, 4, 5}, state2, nil, &qwen4DeviceDecode{delta: sess2}, 16, 256, false); !took {
+		t.Fatal("cloneDevice=false should take ownership of caller device")
+	}
+
+	// Longest matching prefix wins (5 tokens > 3 tokens).
+	if hit := cache.matchResident([]int32{1, 2, 3, 4, 5, 6}, 12, false); hit == nil || len(hit.tokens) != 5 {
+		t.Fatalf("expected 5-token resident hit, got %+v", hit)
+	}
+	// Divergent suffix after token 3 falls back cleanly to 3-token resPrefix.
+	if hit := cache.matchResident([]int32{1, 2, 3, 9, 9}, 12, false); hit == nil || len(hit.tokens) != 3 {
+		t.Fatalf("expected 3-token resident hit, got %+v", hit)
+	}
+	// Capacity overflow must miss when session is not growable.
+	if hit := cache.matchResident([]int32{1, 2, 3, 4, 5, 6}, 32, true); hit != nil {
+		t.Fatalf("expected miss when reqCap exceeds non-growable snapshot capacity, got %+v", hit)
+	}
+	// Exact length match without logits must miss; with logits hits.
+	if hit := cache.matchResident([]int32{1, 2, 3, 4, 5}, 10, false); hit == nil || len(hit.tokens) != 3 {
+		t.Fatalf("expected fallback to 3-token prefix when 5-token entry has no logits, got %+v", hit)
+	}
+	if hit := cache.matchResident([]int32{1, 2, 3}, 10, false); hit == nil || len(hit.tokens) != 3 || len(hit.logits) != 1 {
+		t.Fatalf("expected exact 3-token hit with logits, got %+v", hit)
+	}
+
+	// Closing the cache closes held resident sessions cleanly.
+	cache.close()
+	if !sess2.closed {
+		t.Fatal("expected cache.close() to close transferred resident session")
+	}
+}

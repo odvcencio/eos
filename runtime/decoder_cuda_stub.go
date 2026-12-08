@@ -18,18 +18,8 @@ func (m *DecoderModel) TryEnableCUDA() bool {
 	return false
 }
 
-// Close is a no-op on CPU-only builds.
-func (m *DecoderModel) Close() {}
-
-// BackendName returns "cpu" on builds without CUDA support.
-func (m *DecoderModel) BackendName() string {
-	return "cpu"
-}
-
-// WeightVRAMBytes returns 0 on builds without CUDA support.
-func (m *DecoderModel) WeightVRAMBytes() uint64 {
-	return 0
-}
+func (m *DecoderModel) closeCUDALocked()                  {}
+func (m *DecoderModel) cudaWeightVRAMBytesLocked() uint64 { return 0 }
 
 // LoRAVRAMBytes returns 0 on builds without CUDA support.
 func (m *DecoderModel) LoRAVRAMBytes() uint64 {
@@ -42,6 +32,8 @@ func (m *DecoderModel) syncLoRACUDALocked(_ []DecoderLoRAAdapter) error {
 
 func (m *DecoderModel) clearLoRACUDALocked() {}
 
+func (m *DecoderModel) setLogitRowRangeCUDALocked(_, _ int) error { return nil }
+
 func (m *DecoderModel) shouldUseCUDA(_ *bool, _ *DecoderKVCache) bool {
 	return false
 }
@@ -50,14 +42,14 @@ func (m *DecoderModel) prefillCUDA(tokens []int32, cache *DecoderKVCache) ([]flo
 	return m.prefillCPU(tokens, cache)
 }
 
-func (m *DecoderModel) decodeStepCUDA(token int32, cache *DecoderKVCache) ([]float32, error) {
-	return m.forwardToken(token, cache, true)
+func (m *DecoderModel) prefillCUDAInto(tokens []int32, cache *DecoderKVCache, dst []float32) ([]float32, error) {
+	return m.prefillCPUInto(tokens, cache, dst)
 }
 
 func (m *DecoderModel) tryForwardLastHiddenCUDA(_ []int) ([]float32, bool, error) {
 	return nil, false, nil
 }
 
-func (c *DecoderKVCache) resetCUDA()            {}
-func (c *DecoderKVCache) closeCUDA()            {}
+func (c *DecoderKVCache) resetCUDA()               {}
+func (c *DecoderKVCache) closeCUDA()               {}
 func (c *DecoderKVCache) cudaStorageBytes() uint64 { return 0 }

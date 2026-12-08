@@ -26,11 +26,12 @@ const xplmBinaryFormatVersion uint32 = 1
 
 // PretrainedLMImportOptions configures importing a Hugging Face causal LM snapshot into a sealed .mll file.
 type PretrainedLMImportOptions struct {
-	SourceDir    string
-	OutPath      string
-	ModelName    string
-	WeightFormat WeightQuantFormat
-	GroupSize    int
+	SourceDir          string
+	OutPath            string
+	ModelName          string
+	WeightFormat       WeightQuantFormat
+	GroupSize          int
+	AllowMissingLMHead bool
 }
 
 // PretrainedLMImportReport summarizes a completed HF safetensors -> .mll import.
@@ -90,6 +91,7 @@ type hfLMConfigJSON struct {
 	SlidingWindowSize     int             `json:"sliding_window_size,omitempty"`
 	GlobalLayerStride     int             `json:"global_layer_stride,omitempty"`
 	FinalLogitSoftcap     float64         `json:"final_logit_softcap,omitempty"`
+	UseQKNorm             bool            `json:"use_qk_norm,omitempty"`
 }
 
 // ExportDecoderMLLOptions configures exporting an in-memory or trained decoder model
@@ -187,21 +189,25 @@ func ImportPretrainedLMFromDir(opts PretrainedLMImportOptions) (PretrainedLMImpo
 	tensorDir := filepath.Dir(collection.Path)
 	builder := newPretrainedLMPayloadBuilder(format, groupSize)
 
-	loadTensorF32 := func(name string, wantShape ...int) ([]float32, error) {
-		loaded, err := LoadSafeTensorFloat32Data(collection, tensorDir, []string{name})
+	loadTensorF32 := func(canonicalName string, wantShape ...int) ([]float32, error) {
+		actualName, ok := resolveLMTensorName(collection, canonicalName)
+		if !ok {
+			actualName = canonicalName
+		}
+		loaded, err := LoadSafeTensorFloat32Data(collection, tensorDir, []string{actualName})
 		if err != nil {
 			return nil, err
 		}
-		td, ok := loaded[name]
+		td, ok := loaded[actualName]
 		if !ok {
-			return nil, fmt.Errorf("missing tensor %q", name)
+			return nil, fmt.Errorf("missing tensor %q", canonicalName)
 		}
 		if len(td.Shape) != len(wantShape) {
-			return nil, fmt.Errorf("tensor %q rank = %d (%v), want %v", name, len(td.Shape), td.Shape, wantShape)
+			return nil, fmt.Errorf("tensor %q rank = %d (%v), want %v", canonicalName, len(td.Shape), td.Shape, wantShape)
 		}
 		for i, dim := range wantShape {
 			if int(td.Shape[i]) != dim {
-				return nil, fmt.Errorf("tensor %q shape = %v, want %v", name, td.Shape, wantShape)
+				return nil, fmt.Errorf("tensor %q shape = %v, want %v", canonicalName, td.Shape, wantShape)
 			}
 		}
 		return td.Values, nil
@@ -247,28 +253,28 @@ func ImportPretrainedLMFromDir(opts PretrainedLMImportOptions) (PretrainedLMImpo
 		if err := loadAndPack2D(prefix+"self_attn.o_proj.weight", cfg.HiddenSize, qDim); err != nil {
 			return PretrainedLMImportReport{}, err
 		}
-		if _, ok := collection.Tensors[prefix+"self_attn.q_proj.bias"]; ok {
+		if _, ok := resolveLMTensorName(collection, prefix+"self_attn.q_proj.bias"); ok {
 			if err := loadAndPack1D(prefix+"self_attn.q_proj.bias", qDim); err != nil {
 				return PretrainedLMImportReport{}, err
 			}
 		} else if cfg.UseQKVBiases {
 			return PretrainedLMImportReport{}, fmt.Errorf("missing expected Qwen2 bias tensor %q", prefix+"self_attn.q_proj.bias")
 		}
-		if _, ok := collection.Tensors[prefix+"self_attn.k_proj.bias"]; ok {
+		if _, ok := resolveLMTensorName(collection, prefix+"self_attn.k_proj.bias"); ok {
 			if err := loadAndPack1D(prefix+"self_attn.k_proj.bias", kvDim); err != nil {
 				return PretrainedLMImportReport{}, err
 			}
 		} else if cfg.UseQKVBiases {
 			return PretrainedLMImportReport{}, fmt.Errorf("missing expected Qwen2 bias tensor %q", prefix+"self_attn.k_proj.bias")
 		}
-		if _, ok := collection.Tensors[prefix+"self_attn.v_proj.bias"]; ok {
+		if _, ok := resolveLMTensorName(collection, prefix+"self_attn.v_proj.bias"); ok {
 			if err := loadAndPack1D(prefix+"self_attn.v_proj.bias", kvDim); err != nil {
 				return PretrainedLMImportReport{}, err
 			}
 		} else if cfg.UseQKVBiases {
 			return PretrainedLMImportReport{}, fmt.Errorf("missing expected Qwen2 bias tensor %q", prefix+"self_attn.v_proj.bias")
 		}
-		if _, ok := collection.Tensors[prefix+"self_attn.o_proj.bias"]; ok {
+		if _, ok := resolveLMTensorName(collection, prefix+"self_attn.o_proj.bias"); ok {
 			if err := loadAndPack1D(prefix+"self_attn.o_proj.bias", cfg.HiddenSize); err != nil {
 				return PretrainedLMImportReport{}, err
 			}
@@ -298,12 +304,16 @@ func ImportPretrainedLMFromDir(opts PretrainedLMImportOptions) (PretrainedLMImpo
 	if err := loadAndPack1D("model.norm.weight", cfg.HiddenSize); err != nil {
 		return PretrainedLMImportReport{}, err
 	}
-	if _, ok := collection.Tensors["lm_head.weight"]; ok {
+	if _, ok := resolveLMTensorName(collection, "lm_head.weight"); ok {
 		if err := loadAndPack2D("lm_head.weight", cfg.VocabSize, cfg.HiddenSize); err != nil {
 			return PretrainedLMImportReport{}, err
 		}
 	} else if !cfg.TieWordEmbeddings {
-		return PretrainedLMImportReport{}, fmt.Errorf("missing lm_head.weight when tie_word_embeddings is false")
+		if isEmbedderOnlyLMImport(opts, arch) {
+			cfg.EmbeddingOnly = true
+		} else {
+			return PretrainedLMImportReport{}, fmt.Errorf("missing lm_head.weight when tie_word_embeddings is false")
+		}
 	}
 
 	modelName := strings.TrimSpace(opts.ModelName)
@@ -578,7 +588,7 @@ func ExportDecoderModelToMLL(opts ExportDecoderMLLOptions) (PretrainedLMImportRe
 				return PretrainedLMImportReport{}, err
 			}
 		}
-	} else if !cfg.TieWordEmbeddings {
+	} else if !cfg.TieWordEmbeddings && !cfg.EmbeddingOnly {
 		return PretrainedLMImportReport{}, fmt.Errorf("missing lm_head.weight when tie_word_embeddings is false")
 	}
 
@@ -713,14 +723,15 @@ func sealAndWritePretrainedLMPackage(
 	}
 	manifest.IdentitySHA256 = computePretrainedLMIdentityHash(manifest)
 
-	mllBytes, err := encodePretrainedLMPackageMLL(manifest, payloadBytes)
+	xplmBody, err := encodeXPLMSection(manifest, payloadBytes)
 	if err != nil {
 		return PretrainedLMImportReport{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return PretrainedLMImportReport{}, err
-	}
-	if err := os.WriteFile(outPath, mllBytes, 0o644); err != nil {
+	payloadBytes = nil
+	builder.payloadBuf = bytes.Buffer{}
+
+	pkgBytes, err := writePretrainedLMPackageMLLToFile(outPath, manifest, xplmBody)
+	if err != nil {
 		return PretrainedLMImportReport{}, err
 	}
 
@@ -734,11 +745,38 @@ func sealAndWritePretrainedLMPackage(
 		WeightFormat:   format,
 		GroupSize:      groupSize,
 		TensorCount:    len(builder.descs),
-		PackageBytes:   int64(len(mllBytes)),
+		PackageBytes:   pkgBytes,
 		IdentitySHA256: manifest.IdentitySHA256,
 		WeightsSHA256:  weightsSHA,
 		Config:         cfg,
 	}, nil
+}
+
+func resolveLMTensorName(collection SafeTensorsCollection, canonical string) (string, bool) {
+	if _, ok := collection.Tensors[canonical]; ok {
+		return canonical, true
+	}
+	if rest, ok := strings.CutPrefix(canonical, "model."); ok {
+		if _, ok := collection.Tensors[rest]; ok {
+			return rest, true
+		}
+	}
+	return "", false
+}
+
+func isEmbedderOnlyLMImport(opts PretrainedLMImportOptions, arch string) bool {
+	if opts.AllowMissingLMHead {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(opts.SourceDir, "1_Pooling", "config.json")); err == nil && !info.IsDir() {
+		return true
+	}
+	for _, s := range []string{opts.ModelName, filepath.Base(filepath.Clean(opts.SourceDir)), arch} {
+		if strings.Contains(strings.ToLower(s), "embed") {
+			return true
+		}
+	}
+	return false
 }
 
 func buildHFLMConfigJSONBytes(cfg DecoderConfig, arch string) ([]byte, error) {
@@ -788,6 +826,9 @@ func buildHFLMConfigJSONBytes(cfg DecoderConfig, arch string) ([]byte, error) {
 	if cfg.FinalLogitSoftcap != 0 {
 		payload["final_logit_softcap"] = cfg.FinalLogitSoftcap
 	}
+	if cfg.UseQKNorm {
+		payload["use_qk_norm"] = true
+	}
 	return json.MarshalIndent(payload, "", "  ")
 }
 
@@ -812,9 +853,17 @@ func LoadPretrainedLMPackage(path string) (*PretrainedLMPackage, error) {
 	if !eosartifact.IsMLLBytes(data) {
 		return nil, fmt.Errorf("pretrained LM package %q is not an MLL file", path)
 	}
+	pkgSHA := sha256BytesHex(data)
 	reader, err := mll.ReadBytes(data, mll.WithDigestVerification())
 	if err != nil {
 		return nil, fmt.Errorf("read sealed MLL package %q: %w", path, err)
+	}
+	return loadPretrainedLMPackageFromReader(path, pkgSHA, reader)
+}
+
+func loadPretrainedLMPackageFromReader(path, pkgSHA string, reader *mll.Reader) (*PretrainedLMPackage, error) {
+	if reader == nil {
+		return nil, fmt.Errorf("nil MLL reader for %q", path)
 	}
 	if reader.Profile() != mll.ProfileSealed {
 		return nil, fmt.Errorf("pretrained LM package profile = %d, want %d", reader.Profile(), mll.ProfileSealed)
@@ -861,7 +910,7 @@ func LoadPretrainedLMPackage(path string) (*PretrainedLMPackage, error) {
 		GroupSize:      manifest.GroupSize,
 		IdentitySHA256: manifest.IdentitySHA256,
 		WeightsSHA256:  manifest.WeightsSHA256,
-		PackageSHA256:  sha256BytesHex(data),
+		PackageSHA256:  pkgSHA,
 		ConfigJSON:     manifest.ConfigJSON,
 		TokenizerJSON:  manifest.TokenizerJSON,
 		Model:          model,
@@ -944,9 +993,9 @@ func parseHFLMConfig(configJSON []byte, collection SafeTensorsCollection) (Decod
 		primaryEOS = &v
 	}
 
-	_, hasQBias := collection.Tensors["model.layers.0.self_attn.q_proj.bias"]
-	_, hasQNorm := collection.Tensors["model.layers.0.self_attn.q_norm.weight"]
-	_, hasKNorm := collection.Tensors["model.layers.0.self_attn.k_norm.weight"]
+	_, hasQBias := resolveLMTensorName(collection, "model.layers.0.self_attn.q_proj.bias")
+	_, hasQNorm := resolveLMTensorName(collection, "model.layers.0.self_attn.q_norm.weight")
+	_, hasKNorm := resolveLMTensorName(collection, "model.layers.0.self_attn.k_norm.weight")
 
 	cfg := DecoderConfig{
 		ModelType:             raw.ModelType,
@@ -1038,19 +1087,22 @@ func computePretrainedLMIdentityHash(m pretrainedLMManifest) string {
 	return sha256BytesHex(b)
 }
 
-func encodePretrainedLMPackageMLL(manifest pretrainedLMManifest, payload []byte) ([]byte, error) {
+func encodeXPLMSection(manifest pretrainedLMManifest, payload []byte) ([]byte, error) {
 	manifestJSON, err := json.Marshal(manifest)
 	if err != nil {
 		return nil, err
 	}
-
-	var xplm bytes.Buffer
+	buf := make([]byte, 0, len(xplmBinaryMagic)+4+4+len(manifestJSON)+len(payload))
+	xplm := bytes.NewBuffer(buf)
 	xplm.WriteString(xplmBinaryMagic)
-	_ = binary.Write(&xplm, binary.LittleEndian, xplmBinaryFormatVersion)
-	_ = binary.Write(&xplm, binary.LittleEndian, uint32(len(manifestJSON)))
+	_ = binary.Write(xplm, binary.LittleEndian, xplmBinaryFormatVersion)
+	_ = binary.Write(xplm, binary.LittleEndian, uint32(len(manifestJSON)))
 	xplm.Write(manifestJSON)
 	xplm.Write(payload)
+	return xplm.Bytes(), nil
+}
 
+func buildPretrainedLMPackageSections(manifest pretrainedLMManifest, xplmBody []byte) ([]mll.SectionInput, error) {
 	strg := mll.NewStringTableBuilder()
 	strg.Intern("")
 	var (
@@ -1109,10 +1161,53 @@ func encodePretrainedLMPackageMLL(manifest pretrainedLMManifest, payload []byte)
 	}
 	sections = append(sections, mll.SectionInput{
 		Tag:           tagXPLM,
-		Body:          xplm.Bytes(),
+		Body:          xplmBody,
 		Flags:         mll.SectionFlagSkippable | mll.SectionFlagSchemaless,
 		SchemaVersion: 1,
 	})
+	return sections, nil
+}
+
+func writePretrainedLMPackageMLLToFile(outPath string, manifest pretrainedLMManifest, xplmBody []byte) (int64, error) {
+	sections, err := buildPretrainedLMPackageSections(manifest, xplmBody)
+	if err != nil {
+		return 0, err
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return 0, err
+	}
+	f, err := os.Create(outPath)
+	if err != nil {
+		return 0, err
+	}
+	w := mll.NewWriter(f, mll.ProfileSealed, mll.V1_0)
+	for _, s := range sections {
+		w.AddSection(s)
+	}
+	if err := w.Finish(); err != nil {
+		_ = f.Close()
+		return 0, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return 0, err
+	}
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
+func encodePretrainedLMPackageMLL(manifest pretrainedLMManifest, payload []byte) ([]byte, error) {
+	xplmBody, err := encodeXPLMSection(manifest, payload)
+	if err != nil {
+		return nil, err
+	}
+	sections, err := buildPretrainedLMPackageSections(manifest, xplmBody)
+	if err != nil {
+		return nil, err
+	}
 	return mll.WriteToBytes(mll.ProfileSealed, mll.V1_0, sections)
 }
 
@@ -1235,7 +1330,8 @@ func reconstructDecoderModel(manifest pretrainedLMManifest, payload []byte) (*De
 			if len(rawData) != wantBytes {
 				return nil, fmt.Errorf("tensor %q q4 len = %d, want %d", name, len(rawData), wantBytes)
 			}
-			lw.Q4 = append([]byte(nil), rawData...)
+			// Alias immutable payload bytes directly to avoid duplicating multi-GB Q4 tensors in RAM.
+			lw.Q4 = rawData
 		default:
 			return nil, fmt.Errorf("unsupported tensor format %q for %q", td.Format, name)
 		}

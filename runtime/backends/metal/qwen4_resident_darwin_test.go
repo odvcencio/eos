@@ -1,0 +1,3188 @@
+//go:build darwin && cgo
+
+package metal
+
+import (
+	"context"
+	"encoding/binary"
+	"math"
+	"math/rand"
+	"sort"
+	"testing"
+	"time"
+	"unsafe"
+
+	"m31labs.dev/eos/runtime/backend"
+	"m31labs.dev/turboquant"
+)
+
+func buildTestQwen4MetalModel(t *testing.T, vocabSize int, tqNormBytes int) (*Qwen4Resident, func(int, float32) []float32, func(int, float32) []uint16) {
+	t.Helper()
+	const (
+		hidden      = 2048
+		expertWidth = 512
+		sharedWidth = 512
+		numExperts  = 256
+		topK        = 8
+		numLayers   = 4
+		streams     = 4
+		rank        = 256
+		keyHeads    = 16
+		valueHeads  = 32
+		deltaW      = 128
+		attnHeads   = 16
+		kvHeads     = 2
+		attnW       = 256
+		rotaryHalf  = 32
+		maxVisible  = 128
+		pleKernel   = 4
+		pleNGram    = 3
+	)
+	spec := turboquant.NewHadamardRoundsWithSeed(backend.RoutedTQ3GroupSize, 3, 3, 42).Spec()
+	rng := rand.New(rand.NewSource(4242))
+	vec := func(n int, scale float32) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = (rng.Float32()*2 - 1) * scale
+		}
+		return out
+	}
+	normVec := func(n int) []float32 {
+		out := vec(n, 0.2)
+		for i := range out {
+			out[i] += 1.0
+		}
+		return out
+	}
+	q4 := func(rows, cols int) backend.Q4Projection {
+		codes := make([]byte, rows*cols/2)
+		_, _ = rng.Read(codes)
+		scales := make([]float32, rows*(cols/64))
+		for i := range scales {
+			scales[i] = 0.005 + 0.005*rng.Float32()
+		}
+		return backend.Q4Projection{Rows: rows, Cols: cols, Codes: codes, Scales: scales}
+	}
+	bf16Bytes := func(n int, scale float32) []byte {
+		out := make([]byte, 2*n)
+		for i := range n {
+			bits := math.Float32bits((rng.Float32()*2 - 1) * scale)
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(bits>>16))
+		}
+		return out
+	}
+	bf16U16 := func(n int, scale float32) []uint16 {
+		out := make([]uint16, n)
+		if scale == 0 {
+			return out
+		}
+		for i := range n {
+			bits := math.Float32bits((rng.Float32()*2 - 1) * scale)
+			out[i] = uint16(bits >> 16)
+		}
+		return out
+	}
+
+	packing := backend.ExpertTQ3
+	expertBank := func(rows, cols int) []byte {
+		page := packing.MatrixBytes(rows, cols)
+		codes := rows * cols * 3 / 8
+		bank := make([]byte, numExperts*page)
+		for e := range numExperts {
+			base := e * page
+			_, _ = rng.Read(bank[base : base+codes])
+			for i := codes; i < page; i += 4 {
+				binary.LittleEndian.PutUint32(bank[base+i:], math.Float32bits(0.02+0.02*rng.Float32()))
+			}
+		}
+		return bank
+	}
+	gateBanks := make([][]byte, numLayers)
+	downBanks := make([][]byte, numLayers)
+	for l := range numLayers {
+		gateBanks[l] = expertBank(2*expertWidth, hidden)
+		downBanks[l] = expertBank(hidden, expertWidth)
+	}
+
+	m, err := NewQwen4Resident(context.Background(), hidden, expertWidth, topK, numLayers, numExperts, packing, spec,
+		func(layer int, down bool) ([]byte, error) {
+			if down {
+				return downBanks[layer], nil
+			}
+			return gateBanks[layer], nil
+		}, tqNormBytes)
+	if err != nil {
+		t.Fatalf("NewQwen4Resident: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	width := streams * hidden
+	for l := range numLayers {
+		for _, mlp := range []bool{false, true} {
+			if err := m.LoadResidualMix(l, mlp, backend.ResidualMixWeights{
+				Down: q4(rank, width), Up: q4(width, rank), Norm: normVec(width),
+				Injection: vec(width*streams, 0.01), Streams: streams, Epsilon: 1e-6,
+			}); err != nil {
+				t.Fatalf("LoadResidualMix: %v", err)
+			}
+		}
+		if err := m.LoadSharedExpertBF16(l, backend.SharedExpertBF16Weights{
+			Gate: bf16Bytes(sharedWidth*hidden, 0.02), Up: bf16Bytes(sharedWidth*hidden, 0.02),
+			Down: bf16Bytes(hidden*sharedWidth, 0.02), Score: bf16Bytes(hidden, 0.02), Width: sharedWidth,
+		}); err != nil {
+			t.Fatalf("LoadSharedExpertBF16: %v", err)
+		}
+		if err := m.LoadPrefillRouterBF16(l, bf16Bytes(numExperts*hidden, 0.05)); err != nil {
+			t.Fatalf("LoadPrefillRouterBF16: %v", err)
+		}
+	}
+	qkvRows := (2*keyHeads + valueHeads) * deltaW
+	valDim := valueHeads * deltaW
+	for l := range 3 {
+		if err := m.LoadDeltaNetPrefillLayer(l, backend.DeltaNetPrefillWeights{
+			QKV: q4(qkvRows, hidden), Z: q4(valDim, hidden), A: q4(valueHeads, hidden), B: q4(valueHeads, hidden),
+			Output: q4(hidden, valDim), Convolution: vec(qkvRows*4, 0.05), DecayLog: vec(valueHeads, 0.5),
+			TimeBias: vec(valueHeads, 0.1), Norm: normVec(deltaW),
+			KeyHeads: keyHeads, ValueHeads: valueHeads, KeyWidth: deltaW, ValueWidth: deltaW, ConvolutionWidth: 4, Epsilon: 1e-6,
+		}); err != nil {
+			t.Fatalf("LoadDeltaNetPrefillLayer: %v", err)
+		}
+	}
+	if err := m.LoadIndexedAttention(3, backend.IndexedAttentionWeights{
+		Q: q4(2*attnHeads*attnW, hidden), K: q4(kvHeads*attnW, hidden), V: q4(kvHeads*attnW, hidden), Output: q4(hidden, attnHeads*attnW),
+		QueryNorm: normVec(attnW), KeyNorm: normVec(attnW),
+		Heads: attnHeads, KVHeads: kvHeads, Width: attnW, RotaryHalf: rotaryHalf, MaxVisible: maxVisible, Epsilon: 1e-6,
+	}); err != nil {
+		t.Fatalf("LoadIndexedAttention: %v", err)
+	}
+	if err := m.LoadDecodePLE(0, backend.Qwen4DecodePLEWeights{
+		Key: q4(width, hidden), Value: q4(hidden, hidden), KeyNorm: normVec(width), QueryNorm: normVec(width),
+		ConvNorm: normVec(width), Conv: vec(pleKernel*width, 0.05), Kernel: pleKernel, NGram: pleNGram, Epsilon: 1e-6,
+	}); err != nil {
+		t.Fatalf("LoadDecodePLE: %v", err)
+	}
+	vocabW := q4(vocabSize, hidden)
+	if err := m.LoadQ4VocabHead(vocabSize, hidden, vocabW.Codes, vocabW.Scales); err != nil {
+		t.Fatalf("LoadQ4VocabHead: %v", err)
+	}
+	if err := m.LoadGreedyReadout(backend.ResidualMixWeights{
+		Down: q4(rank, width), Up: q4(width, rank), Norm: normVec(width), Streams: streams, Epsilon: 1e-6,
+	}); err != nil {
+		t.Fatalf("LoadGreedyReadout: %v", err)
+	}
+	return m, vec, bf16U16
+}
+
+func openTestMetalSession(t *testing.T, m *Qwen4Resident) *metalQwen4Session {
+	t.Helper()
+	raw, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
+	if err != nil {
+		t.Fatalf("StartZeroDeltaNetDecode: %v", err)
+	}
+	s := raw.(*metalQwen4Session)
+	if ok, err := s.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, 128); err != nil || !ok {
+		t.Fatalf("LoadIndexedAttentionContext: %v %v", ok, err)
+	}
+	if ok, err := s.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, 4*2048*3*3)}}, true); err != nil || !ok {
+		t.Fatalf("StartRoutedDecode: %v %v", ok, err)
+	}
+	if ok, err := s.StartResidentPrefill(); err != nil || !ok {
+		t.Fatalf("StartResidentPrefill: %v %v", ok, err)
+	}
+	return s
+}
+
+func TestQwen4MetalBatchCloneTopKAndMultiLoRAParity(t *testing.T) {
+	const vocabSize = 2048
+	m, vec, bf16U16 := buildTestQwen4MetalModel(t, vocabSize, 1)
+	t.Logf("Metal Qwen4 device: %s (TQ3 normBytes=%d)", m.Stats().Device, m.Stats().TQ3NormBytes)
+
+	makeNeedle := func(id, digest string, bScale float32) backend.Qwen4LoRAWeights {
+		projs := make([]backend.Qwen4LoRAProjection, 0, 8)
+		for l := range 4 {
+			projs = append(projs,
+				backend.Qwen4LoRAProjection{
+					Layer: l, Target: backend.Qwen4LoRATargetAttnOut,
+					InDim: 4096, OutDim: 2048, Rank: 8, Scale: 1.0,
+					A: bf16U16(8*4096, 0.08), B: bf16U16(2048*8, bScale),
+				},
+				backend.Qwen4LoRAProjection{
+					Layer: l, Target: backend.Qwen4LoRATargetSharedDown,
+					InDim: 512, OutDim: 2048, Rank: 8, Scale: 1.0,
+					A: bf16U16(8*512, 0.08), B: bf16U16(2048*8, bScale),
+				},
+			)
+		}
+		return backend.Qwen4LoRAWeights{AdapterID: id, Digest: digest, Projections: projs}
+	}
+
+	hA, err := m.LoadQwen4LoRA(makeNeedle("needle-a", "sha256:aaa", 0.06))
+	if err != nil {
+		t.Fatalf("LoadQwen4LoRA A: %v", err)
+	}
+	hB, err := m.LoadQwen4LoRA(makeNeedle("needle-b", "sha256:bbb", 0.06))
+	if err != nil {
+		t.Fatalf("LoadQwen4LoRA B: %v", err)
+	}
+	hZero, err := m.LoadQwen4LoRA(makeNeedle("needle-zero", "sha256:000", 0.0))
+	if err != nil {
+		t.Fatalf("LoadQwen4LoRA ZeroB: %v", err)
+	}
+	defer hB.Release()
+	defer hZero.Release()
+
+	inputs := make([][]float32, 8)
+	for i := range 8 {
+		inputs[i] = vec(2048, 0.35)
+	}
+	rot := vec(64, 0.5)
+	ple := [][]float32{vec(2048, 0.3)}
+	adapters := []backend.Qwen4LoRAHandle{nil, nil, hA, hA, hB, hB, hZero, hZero}
+	selIDs := []int32{0, 7, 128, 511, 1024, 2047}
+
+	for _, fp16 := range []bool{false, true} {
+		label := "FP32"
+		if fp16 {
+			label = "FP16"
+		}
+		m.SetFP16State(fp16, fp16)
+
+		// 1. Independent B=1 reference vs mixed-adapter B=8 (with reversed slot permutation at step 2!).
+		refLogits := make([][][]float32, 3)
+		refSess := make([]*metalQwen4Session, 8)
+		for b := range 8 {
+			refSess[b] = openTestMetalSession(t, m)
+			if adapters[b] != nil {
+				if err := refSess[b].ActivateAdapter(adapters[b], 0); err != nil {
+					t.Fatalf("%s ref ActivateAdapter: %v", label, err)
+				}
+			}
+		}
+		for step := range 3 {
+			refLogits[step] = make([][]float32, 8)
+			for b := range 8 {
+				res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+					Session: refSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, NeedLogits: true,
+				}})
+				if err != nil {
+					t.Fatalf("%s ref step %d slot %d: %v", label, step, b, err)
+				}
+				refLogits[step][b] = res[0].Logits
+			}
+		}
+		for b := range 8 {
+			_ = refSess[b].Close()
+		}
+
+		mixSess := make([]*metalQwen4Session, 8)
+		for b := range 8 {
+			mixSess[b] = openTestMetalSession(t, m)
+			if adapters[b] != nil {
+				if err := mixSess[b].ActivateAdapter(adapters[b], 0); err != nil {
+					t.Fatalf("%s mix ActivateAdapter: %v", label, err)
+				}
+			}
+		}
+		if err := mixSess[2].ActivateAdapter(hB, 0); err == nil {
+			t.Fatalf("%s expected error switching adapter A->B", label)
+		}
+
+		for step := range 3 {
+			items := make([]backend.Qwen4BatchStepItem, 8)
+			perm := make([]int, 8)
+			for i := range 8 {
+				perm[i] = i
+				if step == 2 {
+					perm[i] = 7 - i
+				}
+				orig := perm[i]
+				items[i] = backend.Qwen4BatchStepItem{
+					Session: mixSess[orig], Input: inputs[orig], Rotary: rot, Embeddings: ple,
+					NeedLogits: true, TopK: 64, SelectedLogits: selIDs,
+				}
+			}
+			res, err := m.StepResidentBatch(items)
+			if err != nil {
+				t.Fatalf("%s mix B=8 step %d: %v", label, step, err)
+			}
+			var maxDiff, maxRef float64
+			for i := range 8 {
+				orig := perm[i]
+				for j := range vocabSize {
+					if a := math.Abs(float64(refLogits[step][orig][j])); a > maxRef {
+						maxRef = a
+					}
+					if d := math.Abs(float64(res[i].Logits[j] - refLogits[step][orig][j])); d > maxDiff {
+						maxDiff = d
+					}
+				}
+				// Verify Top-64, GreedyToken, and SelectedLogits match full logits & B=1 reference!
+				if len(res[i].TopKIDs) != 64 || res[i].TopKIDs[0] != res[i].GreedyToken {
+					t.Fatalf("%s TopK mismatch at slot %d", label, i)
+				}
+				var refBest int32
+				refBestVal := float32(-math.MaxFloat32)
+				for j := range vocabSize {
+					if refLogits[step][orig][j] > refBestVal {
+						refBestVal = refLogits[step][orig][j]
+						refBest = int32(j)
+					}
+				}
+				if res[i].GreedyToken != refBest {
+					t.Fatalf("%s step %d slot %d greedy mismatch: got %d want %d", label, step, i, res[i].GreedyToken, refBest)
+				}
+				for k, id := range selIDs {
+					if res[i].SelectedValues[k] != res[i].Logits[id] {
+						t.Fatalf("%s SelectedValues mismatch at slot %d id %d", label, i, id)
+					}
+				}
+			}
+			relDiff := maxDiff / max(1e-6, maxRef)
+			// Mixed-precision simdgroup_half8x8 -> float8x8 (B>1) vs FP32 matvec (B=1):
+			// IEEE FP16 input/weight rounding across 4 layers + 3 autoregressive steps is ~1e-3..4e-3 relative.
+			if relDiff > 6e-3 {
+				t.Fatalf("%s mixed B=8 step %d maxDiff=%g maxRef=%g relDiff=%g > 6e-3", label, step, maxDiff, maxRef, relDiff)
+			}
+		}
+
+		// 2. Verify Clone, CopyFrom, SkipReadout, and ZeroB exact identity!
+		clonedRaw, err := mixSess[2].Clone()
+		if err != nil {
+			t.Fatalf("%s Clone: %v", label, err)
+		}
+		cloned := clonedRaw.(*metalQwen4Session)
+		if err := mixSess[4].CopyFrom(mixSess[2]); err != nil {
+			t.Fatalf("%s CopyFrom: %v", label, err)
+		}
+		if mixSess[4].AdapterIdentity().AdapterID != "needle-a" || cloned.AdapterIdentity().AdapterID != "needle-a" {
+			t.Fatalf("%s provenance lost across Clone/CopyFrom", label)
+		}
+		// Advance with SkipReadout on cloned + mixSess[4], normal on mixSess[2]
+		if _, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{
+			{Session: mixSess[4], Input: inputs[0], Rotary: rot, Embeddings: ple, SkipReadout: true},
+			{Session: cloned, Input: inputs[0], Rotary: rot, Embeddings: ple, SkipReadout: true},
+		}); err != nil {
+			t.Fatalf("%s SkipReadout step: %v", label, err)
+		}
+		if _, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{
+			{Session: mixSess[2], Input: inputs[0], Rotary: rot, Embeddings: ple},
+		}); err != nil {
+			t.Fatalf("%s ref step: %v", label, err)
+		}
+		post, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{
+			{Session: mixSess[2], Input: inputs[1], Rotary: rot, Embeddings: ple, NeedLogits: true},
+			{Session: mixSess[4], Input: inputs[1], Rotary: rot, Embeddings: ple, NeedLogits: true},
+			{Session: cloned, Input: inputs[1], Rotary: rot, Embeddings: ple, NeedLogits: true},
+		})
+		if err != nil {
+			t.Fatalf("%s post-Clone/SkipReadout: %v", label, err)
+		}
+		var maxCloneDiff, maxCopyExact, maxPostRef float64
+		for j := range vocabSize {
+			if a := math.Abs(float64(post[0].Logits[j])); a > maxPostRef {
+				maxPostRef = a
+			}
+			if d := math.Abs(float64(post[1].Logits[j] - post[0].Logits[j])); d > maxCloneDiff {
+				maxCloneDiff = d
+			}
+			if d := math.Abs(float64(post[2].Logits[j] - post[0].Logits[j])); d > maxCloneDiff {
+				maxCloneDiff = d
+			}
+			if d := math.Abs(float64(post[2].Logits[j] - post[1].Logits[j])); d > maxCopyExact {
+				maxCopyExact = d
+			}
+		}
+		if maxCopyExact > 1e-5 {
+			t.Fatalf("%s Clone vs CopyFrom mismatch: maxDiff=%g > 1e-5", label, maxCopyExact)
+		}
+		if post[1].GreedyToken != post[0].GreedyToken || post[2].GreedyToken != post[0].GreedyToken {
+			t.Fatalf("%s post-Clone/CopyFrom greedy mismatch: %d vs %d vs %d", label, post[0].GreedyToken, post[1].GreedyToken, post[2].GreedyToken)
+		}
+		if maxCloneDiff/max(1e-6, maxPostRef) > 6e-3 {
+			t.Fatalf("%s post-Clone/CopyFrom/SkipReadout maxDiff=%g relDiff=%g > 6e-3", label, maxCloneDiff, maxCloneDiff/max(1e-6, maxPostRef))
+		}
+		_ = cloned.Close()
+		for b := range 8 {
+			_ = mixSess[b].Close()
+		}
+		t.Logf("%s Metal 4 PASS: B=8 mixed-LoRA + permute + Top-64 + Selected + SkipReadout + Clone + CopyFrom (cloneExact=%.2e, batchRelDiff=%.2e)", label, maxCopyExact, maxCloneDiff/max(1e-6, maxPostRef))
+	}
+
+	// 3. Eviction lifetime check on hA.
+	sLive := openTestMetalSession(t, m)
+	_ = sLive.ActivateAdapter(hA, 0)
+	beforeRel := m.Stats().TotalDeviceBufferBytes
+	_ = hA.Release()
+	if m.Stats().TotalDeviceBufferBytes != beforeRel {
+		t.Fatalf("Metal adapter freed while session held lease!")
+	}
+	if _, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{Session: sLive, Input: inputs[0], Rotary: rot, Embeddings: ple}}); err != nil {
+		t.Fatalf("Metal leased step after Release failed: %v", err)
+	}
+	beforeClose := m.Stats().TotalDeviceBufferBytes
+	_ = sLive.Close()
+	if m.Stats().TotalDeviceBufferBytes > beforeClose-uint64(hA.DeviceBytes()) {
+		t.Fatalf("Metal adapter buffer leaked after last leased session closed")
+	}
+}
+
+func TestQwen4MetalBatchProfile(t *testing.T) {
+	const vocabSize = 248320 // Exact Qwen4-35B-A3B vocabulary size!
+	m, vec, bf16U16 := buildTestQwen4MetalModel(t, vocabSize, 1)
+	m.SetFP16State(true, true)
+
+	// Load one 4L rank-8 Qwen4 Needle (5.31 MiB projected at 40L) to profile mixed-LoRA cost too!
+	projs := make([]backend.Qwen4LoRAProjection, 0, 8)
+	for l := range 4 {
+		projs = append(projs,
+			backend.Qwen4LoRAProjection{Layer: l, Target: backend.Qwen4LoRATargetAttnOut, InDim: 4096, OutDim: 2048, Rank: 8, Scale: 1.0, A: bf16U16(8*4096, 0.08), B: bf16U16(2048*8, 0.05)},
+			backend.Qwen4LoRAProjection{Layer: l, Target: backend.Qwen4LoRATargetSharedDown, InDim: 512, OutDim: 2048, Rank: 8, Scale: 1.0, A: bf16U16(8*512, 0.08), B: bf16U16(2048*8, 0.05)},
+		)
+	}
+	hNeedle, err := m.LoadQwen4LoRA(backend.Qwen4LoRAWeights{AdapterID: "profile-needle", Digest: "sha256:prof", Projections: projs})
+	if err != nil {
+		t.Fatalf("LoadQwen4LoRA: %v", err)
+	}
+	defer hNeedle.Release()
+
+	inputs := make([][]float32, 16)
+	for i := range 16 {
+		inputs[i] = vec(2048, 0.3)
+	}
+	rot := vec(64, 0.5)
+	ple := [][]float32{vec(2048, 0.3)}
+
+	t.Logf("=== APPLE SILICON METAL 4 PROFILE: %s (vocab=%d, TQ3-log8, FP16 state) ===", m.Stats().Device, vocabSize)
+	for _, batch := range []int{1, 2, 3, 4, 8, 12, 16} {
+		sessions := make([]*metalQwen4Session, batch)
+		for b := range batch {
+			sessions[b] = openTestMetalSession(t, m)
+			// Advance 32 tokens of KV context so attention timing is realistic.
+			sessions[b].kvPos = 32
+		}
+		measure := func(build func(b int) backend.Qwen4BatchStepItem) (wallMs, gpuMs float64) {
+			items := make([]backend.Qwen4BatchStepItem, batch)
+			for b := range batch {
+				sessions[b].kvPos = 32
+				items[b] = build(b)
+			}
+			for range 12 {
+				for b := range batch {
+					sessions[b].kvPos = 32
+				}
+				if _, err := m.StepResidentBatch(items); err != nil {
+					t.Fatalf("B=%d warmup: %v", batch, err)
+				}
+			}
+			const iters = 10
+			var sumGPU float64
+			t0 := time.Now()
+			for range iters {
+				for b := range batch {
+					sessions[b].kvPos = 32
+				}
+				if _, err := m.StepResidentBatch(items); err != nil {
+					t.Fatalf("B=%d step: %v", batch, err)
+				}
+				sumGPU += m.lastGPUMs
+			}
+			return float64(time.Since(t0).Microseconds()) / (1000.0 * iters), sumGPU / iters
+		}
+
+		// Measure 4L+Vocab (greedy), 4L+Top64, and 4L-only (SkipReadout -> exact 4-layer body cost!).
+		// Exact 40-layer time = 10 * (4L body) + 1 * (VocabHead + Readout)!
+		msSkip4L, gpuSkip4L := measure(func(b int) backend.Qwen4BatchStepItem {
+			return backend.Qwen4BatchStepItem{Session: sessions[b], Input: inputs[b], Rotary: rot, Embeddings: ple, SkipReadout: true}
+		})
+		msGreedy4L, gpuGreedy4L := measure(func(b int) backend.Qwen4BatchStepItem {
+			return backend.Qwen4BatchStepItem{Session: sessions[b], Input: inputs[b], Rotary: rot, Embeddings: ple}
+		})
+		msTopK4L, gpuTopK4L := measure(func(b int) backend.Qwen4BatchStepItem {
+			return backend.Qwen4BatchStepItem{Session: sessions[b], Input: inputs[b], Rotary: rot, Embeddings: ple, TopK: 64}
+		})
+
+		msVocabGreedy := max(0.0, msGreedy4L-msSkip4L)
+		msVocabTopK := max(0.0, msTopK4L-msSkip4L)
+		gpuVocabGreedy := max(0.0, gpuGreedy4L-gpuSkip4L)
+		gpuVocabTopK := max(0.0, gpuTopK4L-gpuSkip4L)
+		cmdOverhead := max(0.0, msGreedy4L-gpuGreedy4L)
+		// Real 40L single command buffer pays 10x 4L GPU body + 1x Vocab GPU + 1x cmd-buffer submit overhead!
+		est40Greedy := 10.0*gpuSkip4L + gpuVocabGreedy + cmdOverhead
+		est40TopK := 10.0*gpuSkip4L + gpuVocabTopK + cmdOverhead
+		est40GPU := 10.0*gpuSkip4L + gpuVocabGreedy
+		tpsGreedy := float64(batch) / (est40Greedy / 1000.0)
+		tpsTopK := float64(batch) / (est40TopK / 1000.0)
+		tpsGPU := float64(batch) / (est40GPU / 1000.0)
+
+		loraNote := ""
+		if batch == 8 {
+			for b := 2; b < 8; b++ {
+				_ = sessions[b].ActivateAdapter(hNeedle, 0)
+			}
+			_, gpuLoRA4L := measure(func(b int) backend.Qwen4BatchStepItem {
+				return backend.Qwen4BatchStepItem{Session: sessions[b], Input: inputs[b], Rotary: rot, Embeddings: ple, SkipReadout: true}
+			})
+			loraDelta40 := (gpuLoRA4L - gpuSkip4L) * 10.0
+			loraNote = " | 5.31MiB MixedLoRA 40L delta=" + formatSignedMs(loraDelta40)
+		}
+
+		t.Logf("M4 Pro B=%2d | 4L_gpu=%.2f ms, Vocab=%.2f ms (Top64=%.2f), cmd=%.2f ms | 40L Greedy=%.2f ms (%.1f tok/s, pureGPU=%.1f) | GPU-Top64=%.1f tok/s%s",
+			batch, gpuSkip4L, gpuVocabGreedy, gpuVocabTopK, cmdOverhead, est40Greedy, tpsGreedy, tpsGPU, tpsTopK, loraNote)
+		_, _ = msVocabGreedy, msVocabTopK
+		if batch == 1 || batch == 8 || batch == 16 {
+			if st, err := m.profileStageGPU(sessions); err == nil {
+				estReal1PLE := max(0.1, est40Greedy-9.0*st["PLE_1x"])
+				tpsReal1PLE := float64(batch) / (estReal1PLE / 1000.0)
+				t.Logf("   [B=%2d 40L stage GPU ms] ResMix81=%.2f | DeltaQ4=%.2f | DeltaRec=%.2f | IdxAttn=%.2f | Shared+Rtr=%.2f | TQ3Exp=%.2f | PLE1x=%.2f | Vocab=%.2f | Real-1PLE=%.2f ms (%.1f tok/s)",
+					batch, st["ResidualMix_81x"], st["DeltaQ4_30x"], st["DeltaRec_30x"], st["IdxAttn_10x"], st["SharedRouter_40x"], st["TQ3Experts_40x"], st["PLE_1x"], st["VocabHead_1x"], estReal1PLE, tpsReal1PLE)
+			}
+			// Also measure realistic TTC Best-of-N shared-prefix routing (branches cloned from shared prefix + small divergence)!
+			if batch == 8 || batch == 16 {
+				for b := 1; b < batch; b++ {
+					_ = sessions[b].CopyFrom(sessions[0])
+				}
+				ttcInputs := make([][]float32, batch)
+				for b := range batch {
+					ttcInputs[b] = make([]float32, 2048)
+					for j := range 2048 {
+						ttcInputs[b][j] = inputs[0][j] + 0.05*inputs[b][j]
+					}
+				}
+				_, gpuTTC4L := measure(func(b int) backend.Qwen4BatchStepItem {
+					return backend.Qwen4BatchStepItem{Session: sessions[b], Input: ttcInputs[b], Rotary: rot, Embeddings: ple, SkipReadout: true}
+				})
+				estTTC := 10.0*gpuTTC4L + gpuVocabTopK + cmdOverhead
+				t.Logf("   [B=%2d TTC shared-prefix grouped experts] 4L_gpu=%.2f ms | 40L GPU-Top64=%.2f ms (%.1f tok/s)",
+					batch, gpuTTC4L, estTTC, float64(batch)/(estTTC/1000.0))
+			}
+		}
+
+		for b := range batch {
+			_ = sessions[b].Close()
+		}
+	}
+}
+
+func formatSignedMs(v float64) string {
+	if v >= 0 {
+		return "+" + trimFloat(v) + " ms"
+	}
+	return trimFloat(v) + " ms"
+}
+
+func trimFloat(v float64) string {
+	return time.Duration(v * float64(time.Millisecond)).Round(10 * time.Microsecond).String()
+}
+
+// ---------------------------------------------------------------------------
+// Independent Pure-Go CPU Reference Parity & Batched Prefill Verification
+// ---------------------------------------------------------------------------
+
+func cpuSigmoid(x float64) float64 { return 1.0 / (1.0 + math.Exp(-x)) }
+
+func cpuSoftplus(x float64) float64 {
+	if x > 20 {
+		return x
+	}
+	if x < -20 {
+		return math.Exp(x)
+	}
+	return math.Log(1.0 + math.Exp(x))
+}
+
+func cpuBF16ToF64(u uint16) float64 { return float64(math.Float32frombits(uint32(u) << 16)) }
+
+func cpuQ4MatVec(w backend.Q4Projection, x []float64) []float64 {
+	out := make([]float64, w.Rows)
+	rowBytes := w.Cols / 2
+	groups := w.Cols / 64
+	for r := range w.Rows {
+		var acc float64
+		rb := r * rowBytes
+		sb := r * groups
+		for g := range groups {
+			sc := float64(w.Scales[sb+g])
+			var gSum float64
+			for j := range 32 {
+				b := w.Codes[rb+g*32+j]
+				lo := float64(int(b&15) - 8)
+				hi := float64(int(b>>4) - 8)
+				gSum += lo*x[g*64+2*j] + hi*x[g*64+2*j+1]
+			}
+			acc += gSum * sc
+		}
+		out[r] = acc
+	}
+	return out
+}
+
+func cpuBF16MatVec(raw []byte, rows, cols int, x []float64) []float64 {
+	out := make([]float64, rows)
+	for r := range rows {
+		var acc float64
+		base := r * cols * 2
+		for c := range cols {
+			u := binary.LittleEndian.Uint16(raw[base+2*c:])
+			acc += cpuBF16ToF64(u) * x[c]
+		}
+		out[r] = acc
+	}
+	return out
+}
+
+func cpuFWHT128(v []float64) {
+	for step := 1; step < 128; step <<= 1 {
+		for i := 0; i < 128; i += 2 * step {
+			for j := range step {
+				a, b := v[i+j], v[i+j+step]
+				v[i+j] = a + b
+				v[i+j+step] = a - b
+			}
+		}
+	}
+}
+
+func cpuTQ3Rotate(spec turboquant.QuantizerSpec, in []float64) []float64 {
+	out := append([]float64(nil), in...)
+	scale := 1.0 / math.Sqrt(128.0)
+	buf := make([]float64, 128)
+	for g := 0; g < len(out); g += 128 {
+		blk := out[g : g+128]
+		for _, rnd := range spec.Rounds {
+			for lane := range 128 {
+				buf[lane] = blk[rnd.Perm[lane]] * float64(rnd.Signs1[lane])
+			}
+			cpuFWHT128(buf)
+			for lane := range 128 {
+				blk[rnd.Perm[lane]] = buf[lane] * float64(rnd.Signs2[lane]) * scale
+			}
+		}
+	}
+	return out
+}
+
+func cpuTQ3MatVecLog8(compactBank []byte, expertID, rows, cols int, x []float64, centroids []float32) []float64 {
+	rowBytes := cols * 3 / 8
+	groups := cols / 128
+	stride := mtlTQ3CompactBytes(rows, cols)
+	w := compactBank[expertID*stride : (expertID+1)*stride]
+	norms := w[rows*rowBytes:]
+	var log8LUT [256]float64
+	for i := 1; i < 256; i++ {
+		log8LUT[i] = float64(float32(math.Exp2(float64(i-129) / 8)))
+	}
+	out := make([]float64, rows)
+	for r := range rows {
+		var acc float64
+		rb := r * rowBytes
+		for g := range groups {
+			norm := log8LUT[norms[r*groups+g]]
+			var gSum float64
+			gb := rb + g*48
+			for sub := range 4 {
+				u0 := binary.LittleEndian.Uint32(w[gb+sub*12:])
+				u1 := binary.LittleEndian.Uint32(w[gb+sub*12+4:])
+				u2 := binary.LittleEndian.Uint32(w[gb+sub*12+8:])
+				xOff := g*128 + sub*32
+				for k := range 32 {
+					bitPos := k * 3
+					var code uint32
+					switch {
+					case bitPos < 30:
+						code = (u0 >> bitPos) & 7
+					case bitPos == 30:
+						code = (u0 >> 30) | ((u1 & 1) << 2)
+					case bitPos < 63:
+						code = (u1 >> (bitPos - 32)) & 7
+					case bitPos == 63:
+						code = (u1 >> 31) | ((u2 & 3) << 1)
+					default:
+						code = (u2 >> (bitPos - 64)) & 7
+					}
+					gSum += float64(centroids[code]) * x[xOff+k]
+				}
+			}
+			acc += gSum * norm
+		}
+		out[r] = acc
+	}
+	return out
+}
+
+func TestQwen4MetalVsCPUReferenceParity(t *testing.T) {
+	const (
+		hidden      = 1024
+		expertWidth = 512
+		sharedWidth = 128
+		numExperts  = 32
+		topK        = 4
+		numLayers   = 4
+		streams     = 4
+		rank        = 256
+		keyHeads    = 4
+		valueHeads  = 8
+		deltaW      = 128
+		attnHeads   = 4
+		kvHeads     = 2
+		attnW       = 256
+		rotaryHalf  = 32
+		maxVisible  = 64
+		pleKernel   = 4
+		pleNGram    = 3
+		vocabSize   = 512
+	)
+	spec := turboquant.NewHadamardRoundsWithSeed(backend.RoutedTQ3GroupSize, 3, 3, 42).Spec()
+	rng := rand.New(rand.NewSource(9001))
+	vec := func(n int, scale float32) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = (rng.Float32()*2 - 1) * scale
+		}
+		return out
+	}
+	normVec := func(n int) []float32 {
+		out := vec(n, 0.2)
+		for i := range out {
+			out[i] += 1.0
+		}
+		return out
+	}
+	q4 := func(rows, cols int) backend.Q4Projection {
+		codes := make([]byte, rows*cols/2)
+		_, _ = rng.Read(codes)
+		scales := make([]float32, rows*(cols/64))
+		for i := range scales {
+			scales[i] = 0.005 + 0.005*rng.Float32()
+		}
+		return backend.Q4Projection{Rows: rows, Cols: cols, Codes: codes, Scales: scales}
+	}
+	bf16Bytes := func(n int, scale float32) []byte {
+		out := make([]byte, 2*n)
+		for i := range n {
+			bits := math.Float32bits((rng.Float32()*2 - 1) * scale)
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(bits>>16))
+		}
+		return out
+	}
+	bf16U16 := func(n int, scale float32) []uint16 {
+		out := make([]uint16, n)
+		for i := range n {
+			bits := math.Float32bits((rng.Float32()*2 - 1) * scale)
+			out[i] = uint16(bits >> 16)
+		}
+		return out
+	}
+
+	packing := backend.ExpertTQ3
+	expertBank := func(rows, cols int) []byte {
+		page := packing.MatrixBytes(rows, cols)
+		codes := rows * cols * 3 / 8
+		bank := make([]byte, numExperts*page)
+		for e := range numExperts {
+			base := e * page
+			_, _ = rng.Read(bank[base : base+codes])
+			for i := codes; i < page; i += 4 {
+				binary.LittleEndian.PutUint32(bank[base+i:], math.Float32bits(0.02+0.02*rng.Float32()))
+			}
+		}
+		return bank
+	}
+
+	gateBanks := make([][]byte, numLayers)
+	downBanks := make([][]byte, numLayers)
+	gateCompact := make([][]byte, numLayers)
+	downCompact := make([][]byte, numLayers)
+	for l := range numLayers {
+		gateBanks[l] = expertBank(2*expertWidth, hidden)
+		downBanks[l] = expertBank(hidden, expertWidth)
+		var err error
+		if gateCompact[l], err = mtlCompactTQ3Bank(gateBanks[l], numExperts, 2*expertWidth, hidden); err != nil {
+			t.Fatalf("compact gate: %v", err)
+		}
+		if downCompact[l], err = mtlCompactTQ3Bank(downBanks[l], numExperts, hidden, expertWidth); err != nil {
+			t.Fatalf("compact down: %v", err)
+		}
+	}
+
+	m, err := NewQwen4Resident(context.Background(), hidden, expertWidth, topK, numLayers, numExperts, packing, spec,
+		func(layer int, down bool) ([]byte, error) {
+			if down {
+				return downBanks[layer], nil
+			}
+			return gateBanks[layer], nil
+		}, 1)
+	if err != nil {
+		t.Fatalf("NewQwen4Resident: %v", err)
+	}
+	defer m.Close()
+
+	width := streams * hidden
+	mixW := make([][2]backend.ResidualMixWeights, numLayers)
+	sharedW := make([]backend.SharedExpertBF16Weights, numLayers)
+	routerW := make([][]byte, numLayers)
+	for l := range numLayers {
+		for k, mlp := range []bool{false, true} {
+			mixW[l][k] = backend.ResidualMixWeights{
+				Down: q4(rank, width), Up: q4(width, rank), Norm: normVec(width),
+				Injection: vec(width*streams, 0.01), Streams: streams, Epsilon: 1e-6,
+			}
+			if err := m.LoadResidualMix(l, mlp, mixW[l][k]); err != nil {
+				t.Fatalf("LoadResidualMix: %v", err)
+			}
+		}
+		sharedW[l] = backend.SharedExpertBF16Weights{
+			Gate: bf16Bytes(sharedWidth*hidden, 0.02), Up: bf16Bytes(sharedWidth*hidden, 0.02),
+			Down: bf16Bytes(hidden*sharedWidth, 0.02), Score: bf16Bytes(hidden, 0.02), Width: sharedWidth,
+		}
+		if err := m.LoadSharedExpertBF16(l, sharedW[l]); err != nil {
+			t.Fatalf("LoadSharedExpertBF16: %v", err)
+		}
+		routerW[l] = bf16Bytes(numExperts*hidden, 0.05)
+		if err := m.LoadPrefillRouterBF16(l, routerW[l]); err != nil {
+			t.Fatalf("LoadPrefillRouterBF16: %v", err)
+		}
+	}
+	qkvRows := (2*keyHeads + valueHeads) * deltaW
+	valDim := valueHeads * deltaW
+	deltaWts := make([]backend.DeltaNetPrefillWeights, 3)
+	for l := range 3 {
+		deltaWts[l] = backend.DeltaNetPrefillWeights{
+			QKV: q4(qkvRows, hidden), Z: q4(valDim, hidden), A: q4(valueHeads, hidden), B: q4(valueHeads, hidden),
+			Output: q4(hidden, valDim), Convolution: vec(qkvRows*4, 0.05), DecayLog: vec(valueHeads, 0.5),
+			TimeBias: vec(valueHeads, 0.1), Norm: normVec(deltaW),
+			KeyHeads: keyHeads, ValueHeads: valueHeads, KeyWidth: deltaW, ValueWidth: deltaW, ConvolutionWidth: 4, Epsilon: 1e-6,
+			SiLUOutputGate: l%2 == 0,
+		}
+		if err := m.LoadDeltaNetPrefillLayer(l, deltaWts[l]); err != nil {
+			t.Fatalf("LoadDeltaNetPrefillLayer: %v", err)
+		}
+	}
+	idxW := backend.IndexedAttentionWeights{
+		Q: q4(2*attnHeads*attnW, hidden), K: q4(kvHeads*attnW, hidden), V: q4(kvHeads*attnW, hidden), Output: q4(hidden, attnHeads*attnW),
+		QueryNorm: normVec(attnW), KeyNorm: normVec(attnW),
+		Heads: attnHeads, KVHeads: kvHeads, Width: attnW, RotaryHalf: rotaryHalf, MaxVisible: maxVisible, Epsilon: 1e-6,
+	}
+	if err := m.LoadIndexedAttention(3, idxW); err != nil {
+		t.Fatalf("LoadIndexedAttention: %v", err)
+	}
+	pleW := backend.Qwen4DecodePLEWeights{
+		Key: q4(width, hidden), Value: q4(hidden, hidden), KeyNorm: normVec(width), QueryNorm: normVec(width),
+		ConvNorm: normVec(width), Conv: vec(pleKernel*width, 0.05), Kernel: pleKernel, NGram: pleNGram, Epsilon: 1e-6,
+	}
+	if err := m.LoadDecodePLE(0, pleW); err != nil {
+		t.Fatalf("LoadDecodePLE: %v", err)
+	}
+	vocabW := q4(vocabSize, hidden)
+	if err := m.LoadQ4VocabHead(vocabSize, hidden, vocabW.Codes, vocabW.Scales); err != nil {
+		t.Fatalf("LoadQ4VocabHead: %v", err)
+	}
+	readoutW := backend.ResidualMixWeights{
+		Down: q4(rank, width), Up: q4(width, rank), Norm: normVec(width), Streams: streams, Epsilon: 1e-6,
+	}
+	if err := m.LoadGreedyReadout(readoutW); err != nil {
+		t.Fatalf("LoadGreedyReadout: %v", err)
+	}
+
+	// Active Path A BF16 LoRA on attn_out + shared_down!
+	loraW := backend.Qwen4LoRAWeights{AdapterID: "cpu-ref-lora", Digest: "ref-0"}
+	for l := range numLayers {
+		inDim := valDim
+		if l == 3 {
+			inDim = attnHeads * attnW
+		}
+		loraW.Projections = append(loraW.Projections,
+			backend.Qwen4LoRAProjection{
+				Layer: l, Target: backend.Qwen4LoRATargetAttnOut, Rank: 8, InDim: inDim, OutDim: hidden, Scale: 0.25,
+				A: bf16U16(8*inDim, 0.04), B: bf16U16(hidden*8, 0.04),
+			},
+			backend.Qwen4LoRAProjection{
+				Layer: l, Target: backend.Qwen4LoRATargetSharedDown, Rank: 8, InDim: sharedWidth, OutDim: hidden, Scale: 0.25,
+				A: bf16U16(8*sharedWidth, 0.04), B: bf16U16(hidden*8, 0.04),
+			},
+		)
+	}
+	hLoRA, err := m.LoadQwen4LoRA(loraW)
+	if err != nil {
+		t.Fatalf("LoadQwen4LoRA: %v", err)
+	}
+	defer hLoRA.Release()
+
+	// Build CPU LoRA lookup table
+	loraMap := make(map[[2]int]backend.Qwen4LoRAProjection)
+	for _, p := range loraW.Projections {
+		loraMap[[2]int{p.Layer, p.Target}] = p
+	}
+	applyCPULoRA := func(layer, target int, x []float64, gate float64, dst []float64) {
+		lp, ok := loraMap[[2]int{layer, target}]
+		if !ok {
+			return
+		}
+		mid := make([]float64, lp.Rank)
+		for r := range lp.Rank {
+			var s float64
+			for c := range lp.InDim {
+				s += cpuBF16ToF64(lp.A[r*lp.InDim+c]) * x[c]
+			}
+			mid[r] = s * float64(lp.Scale) * gate
+		}
+		for o := range lp.OutDim {
+			var s float64
+			for r := range lp.Rank {
+				s += cpuBF16ToF64(lp.B[o*lp.Rank+r]) * mid[r]
+			}
+			dst[o] += s
+		}
+	}
+
+	// Independent CPU state
+	type cpuState struct {
+		deltaConv [3][]float64
+		deltaRec  [3][]float64
+		kvK, kvV  [][]float64
+		pleHist   []float64
+	}
+	newCPUState := func() *cpuState {
+		st := &cpuState{pleHist: make([]float64, width*(pleKernel-1)*pleNGram)}
+		for l := range 3 {
+			st.deltaConv[l] = make([]float64, qkvRows*3)
+			st.deltaRec[l] = make([]float64, valueHeads*deltaW*deltaW)
+		}
+		return st
+	}
+
+	cpuStep := func(st *cpuState, inF32, rotF32, pleEmbF32 []float32) []float64 {
+		curStreams := make([]float64, width)
+		for s := range streams {
+			for h := range hidden {
+				curStreams[s*hidden+h] = float64(inF32[h])
+			}
+		}
+		runResMix := func(mw backend.ResidualMixWeights, hasInj bool) ([]float64, []float64) {
+			normed := make([]float64, width)
+			for s := range streams {
+				var sq float64
+				for h := range hidden {
+					v := curStreams[s*hidden+h]
+					sq += v * v
+				}
+				inv := 1.0 / math.Sqrt(sq/float64(hidden)+float64(mw.Epsilon))
+				for h := range hidden {
+					normed[s*hidden+h] = curStreams[s*hidden+h] * inv * float64(mw.Norm[s*hidden+h])
+				}
+			}
+			low := cpuQ4MatVec(mw.Down, normed)
+			for i := range low {
+				v := low[i] / float64(streams)
+				low[i] = v * cpuSigmoid(v)
+			}
+			up := cpuQ4MatVec(mw.Up, low)
+			mixed := make([]float64, hidden)
+			for h := range hidden {
+				var acc float64
+				for s := range streams {
+					acc += cpuSigmoid(up[s*hidden+h]) * normed[s*hidden+h]
+				}
+				mixed[h] = acc / float64(streams)
+			}
+			var gates []float64
+			if hasInj {
+				gates = make([]float64, streams)
+				for s := range streams {
+					var acc float64
+					for i := range width {
+						acc += float64(mw.Injection[s*width+i]) * normed[i]
+					}
+					gates[s] = 2.0 * cpuSigmoid(acc/float64(streams))
+				}
+			}
+			return mixed, gates
+		}
+		inject := func(upd, gates []float64) {
+			for s := range streams {
+				for h := range hidden {
+					curStreams[s*hidden+h] += gates[s] * upd[h]
+				}
+			}
+		}
+
+		for l := range numLayers {
+			if l == 0 {
+				emb := make([]float64, hidden)
+				for i := range hidden {
+					emb[i] = float64(pleEmbF32[i])
+				}
+				keys := cpuQ4MatVec(pleW.Key, emb)
+				vals := cpuQ4MatVec(pleW.Value, emb)
+				queries := make([]float64, width)
+				for s := range streams {
+					var kSq, qSq float64
+					for h := range hidden {
+						kv := keys[s*hidden+h]
+						qv := curStreams[s*hidden+h]
+						kSq += kv * kv
+						qSq += qv * qv
+					}
+					kInv := 1.0 / math.Sqrt(kSq/float64(hidden)+float64(pleW.Epsilon))
+					qInv := 1.0 / math.Sqrt(qSq/float64(hidden)+float64(pleW.Epsilon))
+					for h := range hidden {
+						keys[s*hidden+h] = keys[s*hidden+h] * kInv * float64(pleW.KeyNorm[s*hidden+h])
+						queries[s*hidden+h] = curStreams[s*hidden+h] * qInv * float64(pleW.QueryNorm[s*hidden+h])
+					}
+				}
+				histW := (pleKernel - 1) * pleNGram
+				for s := range streams {
+					var d float64
+					for h := range hidden {
+						d += keys[s*hidden+h] * queries[s*hidden+h]
+					}
+					score := d / math.Sqrt(float64(hidden))
+					var gate float64
+					if score != 0 {
+						gate = math.Copysign(math.Sqrt(max(1e-6, math.Abs(score))), score)
+					}
+					coeff := cpuSigmoid(gate)
+					gated := make([]float64, hidden)
+					var sq float64
+					for h := range hidden {
+						v := vals[h] * coeff
+						curStreams[s*hidden+h] += v
+						gated[h] = v
+						sq += v * v
+					}
+					inv := 1.0 / math.Sqrt(sq/float64(hidden)+float64(pleW.Epsilon))
+					for h := range hidden {
+						row := s*hidden + h
+						cur := gated[h] * inv * float64(pleW.ConvNorm[row])
+						tail := st.pleHist[row*histW : (row+1)*histW]
+						var sum float64
+						for j := range pleKernel - 1 {
+							sum += tail[j*pleNGram] * float64(pleW.Conv[row*pleKernel+j])
+						}
+						sum += cur * float64(pleW.Conv[row*pleKernel+pleKernel-1])
+						curStreams[row] += sum * cpuSigmoid(sum)
+						copy(tail, tail[1:])
+						tail[histW-1] = cur
+					}
+				}
+			}
+
+			mixed, gates := runResMix(mixW[l][0], true)
+			var attnUpd []float64
+			if l < 3 {
+				dw := deltaWts[l]
+				qkv := cpuQ4MatVec(dw.QKV, mixed)
+				z := cpuQ4MatVec(dw.Z, mixed)
+				a := cpuQ4MatVec(dw.A, mixed)
+				b := cpuQ4MatVec(dw.B, mixed)
+				convOut := make([]float64, qkvRows)
+				for ch := range qkvRows {
+					tail := st.deltaConv[l][ch*3 : ch*3+3]
+					sum := qkv[ch] * float64(dw.Convolution[ch*4+3])
+					for j := range 3 {
+						sum += tail[j] * float64(dw.Convolution[ch*4+j])
+					}
+					copy(tail, tail[1:])
+					tail[2] = qkv[ch]
+					convOut[ch] = sum * cpuSigmoid(sum)
+				}
+				qDotK := make([]float64, keyHeads)
+				for kh := range keyHeads {
+					qOff := kh * deltaW
+					kOff := (keyHeads + kh) * deltaW
+					var qSq, kSq float64
+					for i := range deltaW {
+						qSq += convOut[qOff+i] * convOut[qOff+i]
+						kSq += convOut[kOff+i] * convOut[kOff+i]
+					}
+					qInv := (1.0 / math.Sqrt(float64(deltaW))) / math.Sqrt(qSq+1e-6)
+					kInv := 1.0 / math.Sqrt(kSq+1e-6)
+					var d float64
+					for i := range deltaW {
+						convOut[qOff+i] *= qInv
+						convOut[kOff+i] *= kInv
+						d += convOut[qOff+i] * convOut[kOff+i]
+					}
+					qDotK[kh] = d
+				}
+				gated := make([]float64, valDim)
+				for vh := range valueHeads {
+					qh := vh / (valueHeads / keyHeads)
+					dec := math.Exp(-math.Exp(float64(dw.DecayLog[vh])) * cpuSoftplus(a[vh]+float64(dw.TimeBias[vh])))
+					beta := cpuSigmoid(b[vh])
+					q := convOut[qh*deltaW : (qh+1)*deltaW]
+					k := convOut[(keyHeads+qh)*deltaW : (keyHeads+qh+1)*deltaW]
+					v := convOut[(2*keyHeads+vh)*deltaW : (2*keyHeads+vh+1)*deltaW]
+					S := st.deltaRec[l][vh*deltaW*deltaW : (vh+1)*deltaW*deltaW]
+					for j := range deltaW {
+						var pred, res float64
+						for i := range deltaW {
+							sv := S[i*deltaW+j] * dec
+							S[i*deltaW+j] = sv
+							pred += sv * k[i]
+							res += sv * q[i]
+						}
+						delta := (v[j] - pred) * beta
+						gated[vh*deltaW+j] = res + qDotK[qh]*delta
+						for i := range deltaW {
+							S[i*deltaW+j] += k[i] * delta
+						}
+					}
+					var sq float64
+					for j := range deltaW {
+						sq += gated[vh*deltaW+j] * gated[vh*deltaW+j]
+					}
+					inv := 1.0 / math.Sqrt(sq/float64(deltaW)+float64(dw.Epsilon))
+					for j := range deltaW {
+						zv := z[vh*deltaW+j]
+						g := cpuSigmoid(zv)
+						if dw.SiLUOutputGate {
+							g *= zv
+						}
+						gated[vh*deltaW+j] = (gated[vh*deltaW+j] * inv * float64(dw.Norm[j])) * g
+					}
+				}
+				attnUpd = cpuQ4MatVec(dw.Output, gated)
+				applyCPULoRA(l, backend.Qwen4LoRATargetAttnOut, gated, 1.0, attnUpd)
+			} else {
+				qg := cpuQ4MatVec(idxW.Q, mixed)
+				nk := cpuQ4MatVec(idxW.K, mixed)
+				nv := cpuQ4MatVec(idxW.V, mixed)
+				applyRoPE := func(vec []float64) {
+					for i := range rotaryHalf {
+						u, v := vec[i], vec[i+rotaryHalf]
+						s, c := float64(rotF32[i]), float64(rotF32[rotaryHalf+i])
+						vec[i] = u*c - v*s
+						vec[i+rotaryHalf] = v*c + u*s
+					}
+				}
+				for h := range attnHeads {
+					q := qg[h*2*attnW : h*2*attnW+attnW]
+					var sq float64
+					for i := range attnW {
+						sq += q[i] * q[i]
+					}
+					inv := 1.0 / math.Sqrt(sq/float64(attnW)+float64(idxW.Epsilon))
+					for i := range attnW {
+						q[i] = q[i] * inv * float64(idxW.QueryNorm[i])
+					}
+					applyRoPE(q)
+				}
+				for kvh := range kvHeads {
+					k := nk[kvh*attnW : (kvh+1)*attnW]
+					var sq float64
+					for i := range attnW {
+						sq += k[i] * k[i]
+					}
+					inv := 1.0 / math.Sqrt(sq/float64(attnW)+float64(idxW.Epsilon))
+					for i := range attnW {
+						k[i] = k[i] * inv * float64(idxW.KeyNorm[i])
+					}
+					applyRoPE(k)
+				}
+				st.kvK = append(st.kvK, nk)
+				st.kvV = append(st.kvV, nv)
+				attnOut := make([]float64, attnHeads*attnW)
+				scale := 1.0 / math.Sqrt(float64(attnW))
+				for h := range attnHeads {
+					kvh := h / (attnHeads / kvHeads)
+					q := qg[h*2*attnW : h*2*attnW+attnW]
+					g := qg[h*2*attnW+attnW : (h+1)*2*attnW]
+					scores := make([]float64, len(st.kvK))
+					maxS := math.Inf(-1)
+					for pos := range st.kvK {
+						k := st.kvK[pos][kvh*attnW : (kvh+1)*attnW]
+						var d float64
+						for i := range attnW {
+							d += q[i] * k[i]
+						}
+						scores[pos] = d * scale
+						if scores[pos] > maxS {
+							maxS = scores[pos]
+						}
+					}
+					var sumE float64
+					for pos := range scores {
+						scores[pos] = math.Exp(scores[pos] - maxS)
+						sumE += scores[pos]
+					}
+					for i := range attnW {
+						var acc float64
+						for pos := range scores {
+							acc += (scores[pos] / sumE) * st.kvV[pos][kvh*attnW+i]
+						}
+						attnOut[h*attnW+i] = acc * cpuSigmoid(g[i])
+					}
+				}
+				attnUpd = cpuQ4MatVec(idxW.Output, attnOut)
+				applyCPULoRA(l, backend.Qwen4LoRATargetAttnOut, attnOut, 1.0, attnUpd)
+			}
+			inject(attnUpd, gates)
+
+			// MoE pre-mix + Shared + Router + TQ3 Experts
+			mixed, gates = runResMix(mixW[l][1], true)
+			shG := cpuBF16MatVec(sharedW[l].Gate, sharedWidth, hidden, mixed)
+			shU := cpuBF16MatVec(sharedW[l].Up, sharedWidth, hidden, mixed)
+			shAct := make([]float64, sharedWidth)
+			for i := range sharedWidth {
+				shAct[i] = shG[i] * cpuSigmoid(shG[i]) * shU[i]
+			}
+			shScore := cpuBF16MatVec(sharedW[l].Score, 1, hidden, mixed)[0]
+			shCoeff := cpuSigmoid(shScore)
+			shOut := cpuBF16MatVec(sharedW[l].Down, hidden, sharedWidth, shAct)
+			for i := range hidden {
+				shOut[i] *= shCoeff
+			}
+			applyCPULoRA(l, backend.Qwen4LoRATargetSharedDown, shAct, shCoeff, shOut)
+
+			rScores := cpuBF16MatVec(routerW[l], numExperts, hidden, mixed)
+			maxR := math.Inf(-1)
+			for _, v := range rScores {
+				if v > maxR {
+					maxR = v
+				}
+			}
+			probs := make([]float64, numExperts)
+			var sumR float64
+			for i, v := range rScores {
+				probs[i] = math.Exp(v - maxR)
+				sumR += probs[i]
+			}
+			for i := range probs {
+				probs[i] /= sumR
+			}
+			type ep struct {
+				id int
+				p  float64
+			}
+			eps := make([]ep, numExperts)
+			for i := range numExperts {
+				eps[i] = ep{i, probs[i]}
+			}
+			sort.Slice(eps, func(i, j int) bool {
+				if eps[i].p != eps[j].p {
+					return eps[i].p > eps[j].p
+				}
+				return eps[i].id < eps[j].id
+			})
+			var pSum float64
+			for k := range topK {
+				pSum += eps[k].p
+			}
+			rotIn := cpuTQ3Rotate(spec, mixed)
+			moeOut := append([]float64(nil), shOut...)
+			for k := range topK {
+				eid := eps[k].id
+				wt := eps[k].p / pSum
+				gu := cpuTQ3MatVecLog8(gateCompact[l], eid, 2*expertWidth, hidden, rotIn, spec.Centroids)
+				act := make([]float64, expertWidth)
+				for i := range expertWidth {
+					act[i] = gu[i] * cpuSigmoid(gu[i]) * gu[expertWidth+i]
+				}
+				rotAct := cpuTQ3Rotate(spec, act)
+				dn := cpuTQ3MatVecLog8(downCompact[l], eid, hidden, expertWidth, rotAct, spec.Centroids)
+				for i := range hidden {
+					moeOut[i] += wt * dn[i]
+				}
+			}
+			inject(moeOut, gates)
+		}
+
+		mixed, _ := runResMix(readoutW, false)
+		return cpuQ4MatVec(vocabW, mixed)
+	}
+
+	// Open Metal 4 session (FP32 state) and activate the same LoRA!
+	raw, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
+	if err != nil {
+		t.Fatalf("StartZeroDeltaNetDecode: %v", err)
+	}
+	sess := raw.(*metalQwen4Session)
+	defer sess.Close()
+	if ok, err := sess.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, maxVisible); err != nil || !ok {
+		t.Fatalf("LoadIndexedAttentionContext: %v %v", ok, err)
+	}
+	if ok, err := sess.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
+		t.Fatalf("StartRoutedDecode: %v %v", ok, err)
+	}
+	if err := sess.ActivateAdapter(hLoRA, 0); err != nil {
+		t.Fatalf("ActivateAdapter: %v", err)
+	}
+
+	st := newCPUState()
+	selIDs := []int32{0, 17, 129, 511}
+	for step := range 2 {
+		in := vec(hidden, 0.4)
+		rot := make([]float32, 2*rotaryHalf)
+		for i := range rotaryHalf {
+			ang := float64(step+1) * 0.07 * float64(i+1)
+			rot[i] = float32(math.Sin(ang))
+			rot[rotaryHalf+i] = float32(math.Cos(ang))
+		}
+		pleEmb := vec(hidden, 0.3)
+
+		cpuLogits := cpuStep(st, in, rot, pleEmb)
+		res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+			Session: sess, Input: in, Rotary: rot, Embeddings: [][]float32{pleEmb},
+			NeedLogits: true, TopK: 64, SelectedLogits: selIDs,
+		}})
+		if err != nil {
+			t.Fatalf("Metal step %d: %v", step, err)
+		}
+
+		var maxDiff, maxRef float64
+		cpuBest := 0
+		for j, v := range cpuLogits {
+			if math.Abs(v) > maxRef {
+				maxRef = math.Abs(v)
+			}
+			if v > cpuLogits[cpuBest] {
+				cpuBest = j
+			}
+			if d := math.Abs(float64(res[0].Logits[j]) - v); d > maxDiff {
+				maxDiff = d
+			}
+		}
+		relDiff := maxDiff / max(1e-6, maxRef)
+
+		// Compute CPU exact maxVal, logZ, entropy
+		cpuMax := cpuLogits[cpuBest]
+		var sumExp, sumDiffExp float64
+		for _, v := range cpuLogits {
+			d := v - cpuMax
+			e := math.Exp(d)
+			sumExp += e
+			sumDiffExp += d * e
+		}
+		cpuLogZ := cpuMax + math.Log(sumExp)
+		cpuEntropy := math.Log(sumExp) - sumDiffExp/sumExp
+
+		if int(res[0].GreedyToken) != cpuBest {
+			t.Fatalf("CPU vs Metal step %d GreedyToken mismatch: metal=%d cpu=%d", step, res[0].GreedyToken, cpuBest)
+		}
+		if int(res[0].TopKIDs[0]) != cpuBest {
+			t.Fatalf("CPU vs Metal step %d TopK[0] mismatch: metal=%d cpu=%d", step, res[0].TopKIDs[0], cpuBest)
+		}
+		if math.Abs(float64(res[0].LogitMax)-cpuMax) > 5e-3 ||
+			math.Abs(float64(res[0].LogZ)-cpuLogZ) > 5e-3 ||
+			math.Abs(float64(res[0].Entropy)-cpuEntropy) > 5e-3 {
+			t.Fatalf("CPU vs Metal step %d softmax stats mismatch: max=(%g vs %g) logZ=(%g vs %g) H=(%g vs %g)",
+				step, res[0].LogitMax, cpuMax, res[0].LogZ, cpuLogZ, res[0].Entropy, cpuEntropy)
+		}
+		for k, id := range selIDs {
+			if d := math.Abs(float64(res[0].SelectedValues[k]) - cpuLogits[id]); d > 5e-3 {
+				t.Fatalf("CPU vs Metal step %d SelectedLogit[%d] diff=%g > 5e-3", step, id, d)
+			}
+		}
+		if relDiff > 1.5e-3 {
+			t.Fatalf("CPU vs Metal step %d logit relDiff=%g (maxDiff=%g maxRef=%g) > 1.5e-3", step, relDiff, maxDiff, maxRef)
+		}
+		t.Logf("CPU vs Metal 4 step %d PASS: greedy=%d (exact), maxDiff=%.3e, relDiff=%.3e, logZDiff=%.2e, entropyDiff=%.2e",
+			step, cpuBest, maxDiff, relDiff, math.Abs(float64(res[0].LogZ)-cpuLogZ), math.Abs(float64(res[0].Entropy)-cpuEntropy))
+	}
+}
+
+func TestQwen4MetalBatchedPrefillParityAndProfile(t *testing.T) {
+	const vocabSize = 2048
+	m, vec, _ := buildTestQwen4MetalModel(t, vocabSize, 1)
+	m.fp16KV = true
+	m.fp16Delta = true
+
+	// 1. Parity test: 19 prompt tokens (chunk 16 + partial tail 3) batched vs 19 sequential B=1 steps!
+	const promptLen = 19
+	const hidden = 2048
+	const rotWords = 64
+	const width = 4 * hidden
+	inAll := vec(promptLen*hidden, 0.35)
+	rotAll := make([]float32, promptLen*rotWords)
+	for pos := range promptLen {
+		for i := range 32 {
+			ang := float64(pos+1) * 0.05 * float64(i+1)
+			rotAll[pos*rotWords+i] = float32(math.Sin(ang))
+			rotAll[pos*rotWords+32+i] = float32(math.Cos(ang))
+		}
+	}
+	pleAll := vec(promptLen*hidden, 0.25)
+
+	sSeq := openTestMetalSession(t, m)
+	defer sSeq.Close()
+	sBat := openTestMetalSession(t, m)
+	defer sBat.Close()
+
+	// Sequential 1-token-at-a-time reference (19 steps)
+	for pos := range promptLen {
+		if _, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+			Session:     sSeq,
+			Input:       inAll[pos*hidden : (pos+1)*hidden],
+			Rotary:      rotAll[pos*rotWords : (pos+1)*rotWords],
+			Embeddings:  [][]float32{pleAll[pos*hidden : (pos+1)*hidden]},
+			SkipReadout: true,
+		}}); err != nil {
+			t.Fatalf("seq prefill step %d: %v", pos, err)
+		}
+	}
+	// Batched Metal 4 ForwardResidentPrefill (chunk=16 + tail=3)
+	batLastStreams := make([]float32, width)
+	if err := sBat.ForwardResidentPrefill(batLastStreams, inAll, rotAll, [][]float32{pleAll}); err != nil {
+		t.Fatalf("batched ForwardResidentPrefill: %v", err)
+	}
+	// Verify post-prefill decode step 20 matches between sequential and batched prefill!
+	nextIn := vec(hidden, 0.35)
+	nextRot := rotAll[(promptLen-1)*rotWords : promptLen*rotWords]
+	nextPLE := [][]float32{vec(hidden, 0.25)}
+	resSeq, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sSeq, Input: nextIn, Rotary: nextRot, Embeddings: nextPLE, NeedLogits: true, TopK: 64,
+	}})
+	if err != nil {
+		t.Fatalf("post-seq decode: %v", err)
+	}
+	resBat, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sBat, Input: nextIn, Rotary: nextRot, Embeddings: nextPLE, NeedLogits: true, TopK: 64,
+	}})
+	if err != nil {
+		t.Fatalf("post-bat decode: %v", err)
+	}
+	var maxDiff, maxRef float64
+	for j := range vocabSize {
+		if a := math.Abs(float64(resSeq[0].Logits[j])); a > maxRef {
+			maxRef = a
+		}
+		if d := math.Abs(float64(resBat[0].Logits[j] - resSeq[0].Logits[j])); d > maxDiff {
+			maxDiff = d
+		}
+	}
+	relDiff := maxDiff / max(1e-6, maxRef)
+	if resBat[0].GreedyToken != resSeq[0].GreedyToken {
+		t.Fatalf("Batched vs Sequential prefill greedy mismatch: bat=%d seq=%d (relDiff=%g)", resBat[0].GreedyToken, resSeq[0].GreedyToken, relDiff)
+	}
+	if relDiff > 6e-3 {
+		t.Fatalf("Batched vs Sequential prefill post-decode relDiff=%g (maxDiff=%g maxRef=%g) > 6e-3", relDiff, maxDiff, maxRef)
+	}
+	// Also sanity check lastStreams is finite and non-zero.
+	var streamNorm float64
+	for _, v := range batLastStreams {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("non-finite lastStreams value")
+		}
+		streamNorm += float64(v) * float64(v)
+	}
+	if streamNorm == 0 {
+		t.Fatalf("lastStreams unexpectedly all-zero")
+	}
+	t.Logf("Batched Metal 4 Prefill (19 tok = 16+3) PASS vs sequential: greedy=%d (exact), relDiff=%.3e, streamL2=%.2f",
+		resBat[0].GreedyToken, relDiff, math.Sqrt(streamNorm))
+
+	// 1b. Verify B=64 dense Q4 GEMM + 3-bucket TQ3_SINGLE/PAIR/MULTI prefill parity (67 tok = 64+3) vs sequential!
+	const longLen = 67
+	lIn := vec(longLen*hidden, 0.31)
+	lRot := make([]float32, longLen*rotWords)
+	for pos := range longLen {
+		for i := range 32 {
+			ang := float64(pos+1) * 0.05 * float64(i+1)
+			lRot[pos*rotWords+i] = float32(math.Sin(ang))
+			lRot[pos*rotWords+32+i] = float32(math.Cos(ang))
+		}
+	}
+	lPLE := vec(longLen*hidden, 0.23)
+	sSeq64 := openTestMetalSession(t, m)
+	defer sSeq64.Close()
+	sBat64 := openTestMetalSession(t, m)
+	defer sBat64.Close()
+	for pos := range longLen {
+		if _, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+			Session: sSeq64, Input: lIn[pos*hidden : (pos+1)*hidden],
+			Rotary: lRot[pos*rotWords : (pos+1)*rotWords],
+			Embeddings: [][]float32{lPLE[pos*hidden : (pos+1)*hidden]}, SkipReadout: true,
+		}}); err != nil {
+			t.Fatalf("seq64 step %d: %v", pos, err)
+		}
+	}
+	if err := sBat64.ForwardResidentPrefill(nil, lIn[:64*hidden], lRot[:64*rotWords], [][]float32{lPLE[:64*hidden]}); err != nil {
+		t.Fatalf("bat64 chunk1: %v", err)
+	}
+	bat64Last := make([]float32, width)
+	if err := sBat64.ForwardResidentPrefill(bat64Last, lIn[64*hidden:], lRot[64*rotWords:], [][]float32{lPLE[64*hidden:]}); err != nil {
+		t.Fatalf("bat64 chunk2: %v", err)
+	}
+	rSeq64, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sSeq64, Input: nextIn, Rotary: lRot[(longLen-1)*rotWords : longLen*rotWords], Embeddings: nextPLE, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("post-seq64 decode: %v", err)
+	}
+	rBat64, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sBat64, Input: nextIn, Rotary: lRot[(longLen-1)*rotWords : longLen*rotWords], Embeddings: nextPLE, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("post-bat64 decode: %v", err)
+	}
+	var maxD64, maxR64 float64
+	for j := range vocabSize {
+		if a := math.Abs(float64(rSeq64[0].Logits[j])); a > maxR64 {
+			maxR64 = a
+		}
+		if d := math.Abs(float64(rBat64[0].Logits[j] - rSeq64[0].Logits[j])); d > maxD64 {
+			maxD64 = d
+		}
+	}
+	relD64 := maxD64 / max(1e-6, maxR64)
+	if rBat64[0].GreedyToken != rSeq64[0].GreedyToken || relD64 > 6e-3 {
+		t.Fatalf("B=64 Batched vs Sequential prefill mismatch: bat=%d seq=%d relDiff=%g", rBat64[0].GreedyToken, rSeq64[0].GreedyToken, relD64)
+	}
+	t.Logf("Batched Metal 4 Prefill (67 tok = 64+3, B=64 GEMM + 3-bucket TQ3 + nil-skip) PASS: greedy=%d (exact), relDiff=%.3e",
+		rBat64[0].GreedyToken, relD64)
+
+	// 2. Benchmark 64-token prompt prefill on M4 Pro (4 chunks of 16, 4L -> 40L projection)!
+	const profLen = 64
+	pIn := vec(profLen*hidden, 0.35)
+	pRot := make([]float32, profLen*rotWords)
+	for pos := range profLen {
+		for i := range 32 {
+			ang := float64(pos+1) * 0.05 * float64(i+1)
+			pRot[pos*rotWords+i] = float32(math.Sin(ang))
+			pRot[pos*rotWords+32+i] = float32(math.Cos(ang))
+		}
+	}
+	pPLE := vec(profLen*hidden, 0.25)
+
+	sProf := openTestMetalSession(t, m)
+	defer sProf.Close()
+	// Warmup GPU clocks
+	for range 3 {
+		sProf.kvPos = 0
+		if err := sProf.ForwardResidentPrefill(nil, pIn, pRot, [][]float32{pPLE}); err != nil {
+			t.Fatalf("prefill warmup: %v", err)
+		}
+	}
+	const iters = 6
+	var sumWall, sumGPU float64
+	for range iters {
+		sProf.kvPos = 0
+		t0 := time.Now()
+		if err := sProf.ForwardResidentPrefill(nil, pIn, pRot, [][]float32{pPLE}); err != nil {
+			t.Fatalf("prefill bench: %v", err)
+		}
+		sumWall += float64(time.Since(t0).Microseconds()) / 1000.0
+		sumGPU += m.lastGPUMs
+	}
+	avgWall4L := sumWall / iters
+	avgGPU4L := sumGPU / iters
+	est40GPU := 10.0 * avgGPU4L
+	est40Wall := 10.0*avgGPU4L + max(0.0, avgWall4L-avgGPU4L)
+	t.Logf("M4 Pro Batched Prefill (64 tok, 4x16) | 4L_gpu=%.2f ms (wall=%.2f ms) | 40L est=%.2f ms (%.1f tok/s, pureGPU=%.1f tok/s)",
+		avgGPU4L, avgWall4L, est40Wall, float64(profLen)/(est40Wall/1000.0), float64(profLen)/(est40GPU/1000.0))
+}
+
+func TestQwen4MetalSparseIndexerKVFormatsAndGrowKV(t *testing.T) {
+	const (
+		hidden      = 2048
+		expertWidth = 512
+		sharedWidth = 512
+		numExperts  = 16
+		topK        = 4
+		numLayers   = 4
+		streams     = 4
+		rank        = 256
+		keyHeads    = 16
+		valueHeads  = 32
+		deltaW      = 128
+		attnHeads   = 16
+		kvHeads     = 2
+		attnW       = 256
+		rotaryHalf  = 32
+		idxHeads    = 4
+		idxWidth    = 128
+		idxBlock    = 4
+		idxBudget   = 16 // Top-4 blocks of 4 tokens -> activates sparse at pos >= 19 (tokens >= 20)
+		maxVisible  = 128
+		vocabSize   = 512
+		pleKernel   = 4
+		pleNGram    = 3
+	)
+	spec := turboquant.NewHadamardRoundsWithSeed(backend.RoutedTQ3GroupSize, 3, 3, 77).Spec()
+	rng := rand.New(rand.NewSource(9001))
+	vec := func(n int, scale float32) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = (rng.Float32()*2 - 1) * scale
+		}
+		return out
+	}
+	normVec := func(n int) []float32 {
+		out := vec(n, 0.15)
+		for i := range out {
+			out[i] += 1.0
+		}
+		return out
+	}
+	q4 := func(rows, cols int) backend.Q4Projection {
+		codes := make([]byte, rows*cols/2)
+		_, _ = rng.Read(codes)
+		scales := make([]float32, rows*(cols/64))
+		for i := range scales {
+			scales[i] = 0.005 + 0.005*rng.Float32()
+		}
+		return backend.Q4Projection{Rows: rows, Cols: cols, Codes: codes, Scales: scales}
+	}
+	bf16Bytes := func(n int, scale float32) []byte {
+		out := make([]byte, 2*n)
+		for i := range n {
+			bits := math.Float32bits((rng.Float32()*2 - 1) * scale)
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(bits>>16))
+		}
+		return out
+	}
+	packing := backend.ExpertTQ3
+	expertBank := func(rows, cols int) []byte {
+		page := packing.MatrixBytes(rows, cols)
+		codes := rows * cols * 3 / 8
+		bank := make([]byte, numExperts*page)
+		for e := range numExperts {
+			base := e * page
+			_, _ = rng.Read(bank[base : base+codes])
+			for i := codes; i < page; i += 4 {
+				binary.LittleEndian.PutUint32(bank[base+i:], math.Float32bits(0.02+0.02*rng.Float32()))
+			}
+		}
+		return bank
+	}
+
+	gateBanks := make([][]byte, numLayers)
+	downBanks := make([][]byte, numLayers)
+	gateCompact := make([][]byte, numLayers)
+	downCompact := make([][]byte, numLayers)
+	for l := range numLayers {
+		gateBanks[l] = expertBank(2*expertWidth, hidden)
+		downBanks[l] = expertBank(hidden, expertWidth)
+		var err error
+		if gateCompact[l], err = mtlCompactTQ3Bank(gateBanks[l], numExperts, 2*expertWidth, hidden); err != nil {
+			t.Fatalf("compact gate: %v", err)
+		}
+		if downCompact[l], err = mtlCompactTQ3Bank(downBanks[l], numExperts, hidden, expertWidth); err != nil {
+			t.Fatalf("compact down: %v", err)
+		}
+	}
+
+	m, err := NewQwen4Resident(context.Background(), hidden, expertWidth, topK, numLayers, numExperts, packing, spec,
+		func(layer int, down bool) ([]byte, error) {
+			if down {
+				return downBanks[layer], nil
+			}
+			return gateBanks[layer], nil
+		}, 1)
+	if err != nil {
+		t.Fatalf("NewQwen4Resident: %v", err)
+	}
+	defer m.Close()
+
+	if !m.SupportsSparseIndexer() {
+		t.Fatalf("expected SupportsSparseIndexer() == true")
+	}
+
+	invFreq := make([]float64, rotaryHalf)
+	for i := range rotaryHalf {
+		invFreq[i] = math.Pow(10000000.0, -float64(2*i)/float64(2*rotaryHalf))
+	}
+	rotAt := func(pos int) []float32 {
+		out := make([]float32, 2*rotaryHalf)
+		for i, f := range invFreq {
+			s, c := math.Sincos(float64(pos) * f)
+			out[i] = float32(s)
+			out[rotaryHalf+i] = float32(c)
+		}
+		return out
+	}
+
+	width := streams * hidden
+	mixW := make([][2]backend.ResidualMixWeights, numLayers)
+	sharedW := make([]backend.SharedExpertBF16Weights, numLayers)
+	routerW := make([][]byte, numLayers)
+	for l := range numLayers {
+		for k := range 2 {
+			mixW[l][k] = backend.ResidualMixWeights{
+				Down: q4(rank, width), Up: q4(width, rank), Norm: normVec(width),
+				Injection: vec(width*streams, 0.01), Streams: streams, Epsilon: 1e-6,
+			}
+			if err := m.LoadResidualMix(l, k == 1, mixW[l][k]); err != nil {
+				t.Fatalf("LoadResidualMix: %v", err)
+			}
+		}
+		sharedW[l] = backend.SharedExpertBF16Weights{
+			Gate: bf16Bytes(sharedWidth*hidden, 0.02), Up: bf16Bytes(sharedWidth*hidden, 0.02),
+			Down: bf16Bytes(hidden*sharedWidth, 0.02), Score: bf16Bytes(hidden, 0.02), Width: sharedWidth,
+		}
+		if err := m.LoadSharedExpertBF16(l, sharedW[l]); err != nil {
+			t.Fatalf("LoadSharedExpertBF16: %v", err)
+		}
+		routerW[l] = bf16Bytes(numExperts*hidden, 0.03)
+		if err := m.LoadPrefillRouterBF16(l, routerW[l]); err != nil {
+			t.Fatalf("LoadPrefillRouterBF16: %v", err)
+		}
+	}
+	qkvRows := (2*keyHeads + valueHeads) * deltaW
+	valDim := valueHeads * deltaW
+	deltaWts := make([]backend.DeltaNetPrefillWeights, 3)
+	for l := range 3 {
+		deltaWts[l] = backend.DeltaNetPrefillWeights{
+			QKV: q4(qkvRows, hidden), Z: q4(valDim, hidden),
+			A: q4(valueHeads, hidden), B: q4(valueHeads, hidden), Output: q4(hidden, valDim),
+			Convolution: vec(qkvRows*4, 0.2), DecayLog: vec(valueHeads, 0.1), TimeBias: vec(valueHeads, 0.1),
+			Norm: normVec(deltaW), KeyHeads: keyHeads, ValueHeads: valueHeads, KeyWidth: deltaW, ValueWidth: deltaW,
+			ConvolutionWidth: 4, Epsilon: 1e-6, SiLUOutputGate: true,
+		}
+		if err := m.LoadDeltaNetPrefillLayer(l, deltaWts[l]); err != nil {
+			t.Fatalf("LoadDeltaNetPrefillLayer: %v", err)
+		}
+	}
+	idxQK := vec((idxHeads+1)*idxWidth*hidden, 0.04)
+	idxQNorm := normVec(idxWidth)
+	idxKNorm := normVec(idxWidth)
+	idxW := backend.IndexedAttentionWeights{
+		Q: q4(2*attnHeads*attnW, hidden), K: q4(kvHeads*attnW, hidden), V: q4(kvHeads*attnW, hidden),
+		Output: q4(hidden, attnHeads*attnW), QueryNorm: normVec(attnW), KeyNorm: normVec(attnW),
+		Heads: attnHeads, KVHeads: kvHeads, Width: attnW, RotaryHalf: rotaryHalf, MaxVisible: maxVisible, Epsilon: 1e-6,
+		IndexQK: idxQK, IndexQueryNorm: idxQNorm, IndexKeyNorm: idxKNorm,
+		IndexHeads: idxHeads, IndexWidth: idxWidth, IndexBlock: idxBlock, IndexBudget: idxBudget,
+		RotaryInvFreq: invFreq,
+	}
+	if err := m.LoadIndexedAttention(3, idxW); err != nil {
+		t.Fatalf("LoadIndexedAttention: %v", err)
+	}
+	pleW := backend.Qwen4DecodePLEWeights{
+		Key: q4(width, hidden), Value: q4(hidden, hidden),
+		KeyNorm: normVec(width), QueryNorm: normVec(width), ConvNorm: normVec(width),
+		Conv: vec(width*pleKernel, 0.2), NGram: pleNGram, Kernel: pleKernel, Epsilon: 1e-6,
+	}
+	if err := m.LoadDecodePLE(0, pleW); err != nil {
+		t.Fatalf("LoadDecodePLE: %v", err)
+	}
+	readoutW := backend.ResidualMixWeights{
+		Down: q4(rank, width), Up: q4(width, rank), Norm: normVec(width), Streams: streams, Epsilon: 1e-6,
+	}
+	if err := m.LoadGreedyReadout(readoutW); err != nil {
+		t.Fatalf("LoadGreedyReadout: %v", err)
+	}
+	vocabW := q4(vocabSize, hidden)
+	if err := m.LoadQ4VocabHead(vocabSize, hidden, vocabW.Codes, vocabW.Scales); err != nil {
+		t.Fatalf("LoadQ4VocabHead: %v", err)
+	}
+
+	// Build 45-token sequence (crosses sparse boundary at pos=19, non-multiple-of-4 tail=1, non-multiple-of-16 prefill!).
+	const totalTokens = 45
+	inAll := make([][]float32, totalTokens)
+	rotAll := make([][]float32, totalTokens)
+	pleAll := make([][]float32, totalTokens)
+	for pos := range totalTokens {
+		inAll[pos] = vec(hidden, 0.35)
+		rotAll[pos] = rotAt(pos)
+		pleAll[pos] = vec(hidden, 0.25)
+	}
+
+	// Exact pure-Go CPU float64 reference WITH Qwen4 block-sparse indexer!
+	type cpuSparseState struct {
+		deltaConv [3][]float64
+		deltaRec  [3][]float64
+		kvK, kvV  [][]float64
+		idxKeys   [][]float64
+		idxSum    []float64
+		pleHist   []float64
+		pos       int
+	}
+	st := &cpuSparseState{
+		idxSum:  make([]float64, idxWidth),
+		pleHist: make([]float64, width*(pleKernel-1)*pleNGram),
+	}
+	for l := range 3 {
+		st.deltaConv[l] = make([]float64, qkvRows*3)
+		st.deltaRec[l] = make([]float64, valueHeads*deltaW*deltaW)
+	}
+	applyRoPEF64 := func(vec []float64, rot []float32) {
+		for i := range rotaryHalf {
+			u, v := vec[i], vec[i+rotaryHalf]
+			s, c := float64(rot[i]), float64(rot[rotaryHalf+i])
+			vec[i] = u*c - v*s
+			vec[i+rotaryHalf] = v*c + u*s
+		}
+	}
+	rmsNormF64 := func(vec []float64, weight []float32, eps float32) {
+		var sq float64
+		for _, v := range vec {
+			sq += v * v
+		}
+		inv := 1.0 / math.Sqrt(sq/float64(len(vec))+float64(eps))
+		for i := range vec {
+			vec[i] = vec[i] * inv * float64(weight[i])
+		}
+	}
+	cpuSparseStep := func(inF32, rotF32, pleEmbF32 []float32) []float64 {
+		curStreams := make([]float64, width)
+		for s := range streams {
+			for h := range hidden {
+				curStreams[s*hidden+h] = float64(inF32[h])
+			}
+		}
+		runResMix := func(mw backend.ResidualMixWeights, hasInj bool) ([]float64, []float64) {
+			normed := make([]float64, width)
+			for s := range streams {
+				var sq float64
+				for h := range hidden {
+					v := curStreams[s*hidden+h]
+					sq += v * v
+				}
+				inv := 1.0 / math.Sqrt(sq/float64(hidden)+float64(mw.Epsilon))
+				for h := range hidden {
+					normed[s*hidden+h] = curStreams[s*hidden+h] * inv * float64(mw.Norm[s*hidden+h])
+				}
+			}
+			low := cpuQ4MatVec(mw.Down, normed)
+			for i := range low {
+				v := low[i] / float64(streams)
+				low[i] = v * cpuSigmoid(v)
+			}
+			up := cpuQ4MatVec(mw.Up, low)
+			mixed := make([]float64, hidden)
+			for h := range hidden {
+				var acc float64
+				for s := range streams {
+					acc += cpuSigmoid(up[s*hidden+h]) * normed[s*hidden+h]
+				}
+				mixed[h] = acc / float64(streams)
+			}
+			var gates []float64
+			if hasInj {
+				gates = make([]float64, streams)
+				for s := range streams {
+					var acc float64
+					for i := range width {
+						acc += float64(mw.Injection[s*width+i]) * normed[i]
+					}
+					gates[s] = 2.0 * cpuSigmoid(acc/float64(streams))
+				}
+			}
+			return mixed, gates
+		}
+		inject := func(upd, gates []float64) {
+			for s := range streams {
+				for h := range hidden {
+					curStreams[s*hidden+h] += gates[s] * upd[h]
+				}
+			}
+		}
+		for l := range numLayers {
+			if l == 0 {
+				emb := make([]float64, hidden)
+				for i := range hidden {
+					emb[i] = float64(pleEmbF32[i])
+				}
+				keys := cpuQ4MatVec(pleW.Key, emb)
+				vals := cpuQ4MatVec(pleW.Value, emb)
+				queries := make([]float64, width)
+				for s := range streams {
+					var kSq, qSq float64
+					for h := range hidden {
+						kv, qv := keys[s*hidden+h], curStreams[s*hidden+h]
+						kSq += kv * kv
+						qSq += qv * qv
+					}
+					kInv := 1.0 / math.Sqrt(kSq/float64(hidden)+float64(pleW.Epsilon))
+					qInv := 1.0 / math.Sqrt(qSq/float64(hidden)+float64(pleW.Epsilon))
+					for h := range hidden {
+						keys[s*hidden+h] = keys[s*hidden+h] * kInv * float64(pleW.KeyNorm[s*hidden+h])
+						queries[s*hidden+h] = curStreams[s*hidden+h] * qInv * float64(pleW.QueryNorm[s*hidden+h])
+					}
+				}
+				histW := (pleKernel - 1) * pleNGram
+				for s := range streams {
+					var d float64
+					for h := range hidden {
+						d += keys[s*hidden+h] * queries[s*hidden+h]
+					}
+					score := d / math.Sqrt(float64(hidden))
+					var gate float64
+					if score != 0 {
+						gate = math.Copysign(math.Sqrt(max(1e-6, math.Abs(score))), score)
+					}
+					coeff := cpuSigmoid(gate)
+					gated := make([]float64, hidden)
+					var sq float64
+					for h := range hidden {
+						v := vals[h] * coeff
+						curStreams[s*hidden+h] += v
+						gated[h] = v
+						sq += v * v
+					}
+					inv := 1.0 / math.Sqrt(sq/float64(hidden)+float64(pleW.Epsilon))
+					for h := range hidden {
+						row := s*hidden + h
+						cur := gated[h] * inv * float64(pleW.ConvNorm[row])
+						tail := st.pleHist[row*histW : (row+1)*histW]
+						var sum float64
+						for j := range pleKernel - 1 {
+							sum += tail[j*pleNGram] * float64(pleW.Conv[row*pleKernel+j])
+						}
+						sum += cur * float64(pleW.Conv[row*pleKernel+pleKernel-1])
+						curStreams[row] += sum * cpuSigmoid(sum)
+						copy(tail, tail[1:])
+						tail[histW-1] = cur
+					}
+				}
+			}
+
+			mixed, gates := runResMix(mixW[l][0], true)
+			var attnUpd []float64
+			if l < 3 {
+				dw := deltaWts[l]
+				qkv := cpuQ4MatVec(dw.QKV, mixed)
+				z := cpuQ4MatVec(dw.Z, mixed)
+				a := cpuQ4MatVec(dw.A, mixed)
+				b := cpuQ4MatVec(dw.B, mixed)
+				convOut := make([]float64, qkvRows)
+				for ch := range qkvRows {
+					tail := st.deltaConv[l][ch*3 : ch*3+3]
+					sum := qkv[ch] * float64(dw.Convolution[ch*4+3])
+					for j := range 3 {
+						sum += tail[j] * float64(dw.Convolution[ch*4+j])
+					}
+					copy(tail, tail[1:])
+					tail[2] = qkv[ch]
+					convOut[ch] = sum * cpuSigmoid(sum)
+				}
+				qDotK := make([]float64, keyHeads)
+				for kh := range keyHeads {
+					qOff, kOff := kh*deltaW, (keyHeads+kh)*deltaW
+					var qSq, kSq float64
+					for i := range deltaW {
+						qSq += convOut[qOff+i] * convOut[qOff+i]
+						kSq += convOut[kOff+i] * convOut[kOff+i]
+					}
+					qInv := (1.0 / math.Sqrt(float64(deltaW))) / math.Sqrt(qSq+1e-6)
+					kInv := 1.0 / math.Sqrt(kSq+1e-6)
+					var d float64
+					for i := range deltaW {
+						convOut[qOff+i] *= qInv
+						convOut[kOff+i] *= kInv
+						d += convOut[qOff+i] * convOut[kOff+i]
+					}
+					qDotK[kh] = d
+				}
+				gated := make([]float64, valDim)
+				for vh := range valueHeads {
+					qh := vh / (valueHeads / keyHeads)
+					dec := math.Exp(-math.Exp(float64(dw.DecayLog[vh])) * cpuSoftplus(a[vh]+float64(dw.TimeBias[vh])))
+					beta := cpuSigmoid(b[vh])
+					q := convOut[qh*deltaW : (qh+1)*deltaW]
+					k := convOut[(keyHeads+qh)*deltaW : (keyHeads+qh+1)*deltaW]
+					v := convOut[(2*keyHeads+vh)*deltaW : (2*keyHeads+vh+1)*deltaW]
+					S := st.deltaRec[l][vh*deltaW*deltaW : (vh+1)*deltaW*deltaW]
+					for j := range deltaW {
+						var pred, res float64
+						for i := range deltaW {
+							sv := S[i*deltaW+j] * dec
+							S[i*deltaW+j] = sv
+							pred += sv * k[i]
+							res += sv * q[i]
+						}
+						delta := (v[j] - pred) * beta
+						gated[vh*deltaW+j] = res + qDotK[qh]*delta
+						for i := range deltaW {
+							S[i*deltaW+j] += k[i] * delta
+						}
+					}
+					var sq float64
+					for j := range deltaW {
+						sq += gated[vh*deltaW+j] * gated[vh*deltaW+j]
+					}
+					inv := 1.0 / math.Sqrt(sq/float64(deltaW)+float64(dw.Epsilon))
+					for j := range deltaW {
+						zv := z[vh*deltaW+j]
+						g := cpuSigmoid(zv) * zv
+						gated[vh*deltaW+j] = (gated[vh*deltaW+j] * inv * float64(dw.Norm[j])) * g
+					}
+				}
+				attnUpd = cpuQ4MatVec(dw.Output, gated)
+			} else {
+				// Indexer projection & block selection matching runtime/qwen4_attention.go
+				idxOut := make([]float64, (idxHeads+1)*idxWidth)
+				for r := range idxOut {
+					var acc float64
+					row := idxQK[r*hidden : (r+1)*hidden]
+					for c := range hidden {
+						acc += float64(row[c]) * mixed[c]
+					}
+					idxOut[r] = acc
+				}
+				for i := range idxWidth {
+					st.idxSum[i] += idxOut[idxHeads*idxWidth+i]
+				}
+				toks := st.pos + 1
+				if toks%idxBlock == 0 {
+					blkK := make([]float64, idxWidth)
+					for i := range idxWidth {
+						blkK[i] = st.idxSum[i] / float64(idxBlock)
+						st.idxSum[i] = 0
+					}
+					rmsNormF64(blkK, idxKNorm, idxW.Epsilon)
+					applyRoPEF64(blkK, rotAt(toks-idxBlock))
+					st.idxKeys = append(st.idxKeys, blkK)
+				}
+				var selPos []int
+				blocks := toks / idxBlock
+				topBlocks := idxBudget / idxBlock
+				if blocks > topBlocks {
+					for h := range idxHeads {
+						qh := idxOut[h*idxWidth : (h+1)*idxWidth]
+						rmsNormF64(qh, idxQNorm, idxW.Epsilon)
+						applyRoPEF64(qh, rotF32)
+					}
+					type bRank struct {
+						id int
+						sc float64
+					}
+					ranks := make([]bRank, blocks)
+					for b := range blocks {
+						var sc float64
+						for h := range idxHeads {
+							var d float64
+							for i := range idxWidth {
+								d += idxOut[h*idxWidth+i] * st.idxKeys[b][i]
+							}
+							if d > 0 {
+								sc += d
+							}
+						}
+						ranks[b] = bRank{b, sc}
+					}
+					sort.Slice(ranks, func(i, j int) bool {
+						if ranks[i].sc != ranks[j].sc {
+							return ranks[i].sc > ranks[j].sc
+						}
+						return ranks[i].id < ranks[j].id
+					})
+					for _, rk := range ranks[:topBlocks] {
+						for j := range idxBlock {
+							selPos = append(selPos, rk.id*idxBlock+j)
+						}
+					}
+					for p := blocks * idxBlock; p < toks; p++ {
+						selPos = append(selPos, p)
+					}
+				}
+
+				qg := cpuQ4MatVec(idxW.Q, mixed)
+				nk := cpuQ4MatVec(idxW.K, mixed)
+				nv := cpuQ4MatVec(idxW.V, mixed)
+				for h := range attnHeads {
+					q := qg[h*2*attnW : h*2*attnW+attnW]
+					rmsNormF64(q, idxW.QueryNorm, idxW.Epsilon)
+					applyRoPEF64(q, rotF32)
+				}
+				for kvh := range kvHeads {
+					k := nk[kvh*attnW : (kvh+1)*attnW]
+					rmsNormF64(k, idxW.KeyNorm, idxW.Epsilon)
+					applyRoPEF64(k, rotF32)
+				}
+				st.kvK = append(st.kvK, nk)
+				st.kvV = append(st.kvV, nv)
+				st.pos++
+
+				attend := selPos
+				if attend == nil {
+					attend = make([]int, len(st.kvK))
+					for i := range attend {
+						attend[i] = i
+					}
+				}
+				attnOut := make([]float64, attnHeads*attnW)
+				scale := 1.0 / math.Sqrt(float64(attnW))
+				for h := range attnHeads {
+					kvh := h / (attnHeads / kvHeads)
+					q := qg[h*2*attnW : h*2*attnW+attnW]
+					g := qg[h*2*attnW+attnW : (h+1)*2*attnW]
+					scores := make([]float64, len(attend))
+					maxS := math.Inf(-1)
+					for idx, pos := range attend {
+						k := st.kvK[pos][kvh*attnW : (kvh+1)*attnW]
+						var d float64
+						for i := range attnW {
+							d += q[i] * k[i]
+						}
+						scores[idx] = d * scale
+						if scores[idx] > maxS {
+							maxS = scores[idx]
+						}
+					}
+					var sumE float64
+					for i := range scores {
+						scores[i] = math.Exp(scores[i] - maxS)
+						sumE += scores[i]
+					}
+					for i := range attnW {
+						var acc float64
+						for idx, pos := range attend {
+							acc += (scores[idx] / sumE) * st.kvV[pos][kvh*attnW+i]
+						}
+						attnOut[h*attnW+i] = acc * cpuSigmoid(g[i])
+					}
+				}
+				attnUpd = cpuQ4MatVec(idxW.Output, attnOut)
+			}
+			inject(attnUpd, gates)
+
+			mixed, gates = runResMix(mixW[l][1], true)
+			shG := cpuBF16MatVec(sharedW[l].Gate, sharedWidth, hidden, mixed)
+			shU := cpuBF16MatVec(sharedW[l].Up, sharedWidth, hidden, mixed)
+			shAct := make([]float64, sharedWidth)
+			for i := range sharedWidth {
+				shAct[i] = shG[i] * cpuSigmoid(shG[i]) * shU[i]
+			}
+			shCoeff := cpuSigmoid(cpuBF16MatVec(sharedW[l].Score, 1, hidden, mixed)[0])
+			shOut := cpuBF16MatVec(sharedW[l].Down, hidden, sharedWidth, shAct)
+			for i := range hidden {
+				shOut[i] *= shCoeff
+			}
+			rScores := cpuBF16MatVec(routerW[l], numExperts, hidden, mixed)
+			maxR := math.Inf(-1)
+			for _, v := range rScores {
+				if v > maxR {
+					maxR = v
+				}
+			}
+			probs := make([]float64, numExperts)
+			var sumR float64
+			for i, v := range rScores {
+				probs[i] = math.Exp(v - maxR)
+				sumR += probs[i]
+			}
+			for i := range probs {
+				probs[i] /= sumR
+			}
+			type ep struct {
+				id int
+				p  float64
+			}
+			eps := make([]ep, numExperts)
+			for i := range numExperts {
+				eps[i] = ep{i, probs[i]}
+			}
+			sort.Slice(eps, func(i, j int) bool {
+				if eps[i].p != eps[j].p {
+					return eps[i].p > eps[j].p
+				}
+				return eps[i].id < eps[j].id
+			})
+			var pSum float64
+			for k := range topK {
+				pSum += eps[k].p
+			}
+			rotIn := cpuTQ3Rotate(spec, mixed)
+			moeOut := append([]float64(nil), shOut...)
+			for k := range topK {
+				eid := eps[k].id
+				wt := eps[k].p / pSum
+				gu := cpuTQ3MatVecLog8(gateCompact[l], eid, 2*expertWidth, hidden, rotIn, spec.Centroids)
+				act := make([]float64, expertWidth)
+				for i := range expertWidth {
+					act[i] = gu[i] * cpuSigmoid(gu[i]) * gu[expertWidth+i]
+				}
+				rotAct := cpuTQ3Rotate(spec, act)
+				dn := cpuTQ3MatVecLog8(downCompact[l], eid, hidden, expertWidth, rotAct, spec.Centroids)
+				for i := range hidden {
+					moeOut[i] += wt * dn[i]
+				}
+			}
+			inject(moeOut, gates)
+		}
+		mixed, _ := runResMix(readoutW, false)
+		return cpuQ4MatVec(vocabW, mixed)
+	}
+
+	var cpuFinalLogits []float64
+	for pos := range totalTokens {
+		logits := cpuSparseStep(inAll[pos], rotAll[pos], pleAll[pos])
+		if pos == totalTokens-1 {
+			cpuFinalLogits = logits
+		}
+	}
+	cpuBest := 0
+	for j, v := range cpuFinalLogits {
+		if v > cpuFinalLogits[cpuBest] {
+			cpuBest = j
+		}
+	}
+
+	// Flatten prefix [0..totalTokens-2] for batched prefill + final decode token!
+	prefillN := totalTokens - 1
+	flatIn := make([]float32, 0, prefillN*hidden)
+	flatRot := make([]float32, 0, prefillN*2*rotaryHalf)
+	flatPLE := make([]float32, 0, prefillN*hidden)
+	for pos := range prefillN {
+		flatIn = append(flatIn, inAll[pos]...)
+		flatRot = append(flatRot, rotAll[pos]...)
+		flatPLE = append(flatPLE, pleAll[pos]...)
+	}
+
+	cosine := func(a []float32, b []float64) (cos, relDiff float64) {
+		var dot, na, nb, maxD, maxR float64
+		for i := range a {
+			av, bv := float64(a[i]), b[i]
+			dot += av * bv
+			na += av * av
+			nb += bv * bv
+			if d := math.Abs(av - bv); d > maxD {
+				maxD = d
+			}
+			if r := math.Abs(bv); r > maxR {
+				maxR = r
+			}
+		}
+		return dot / (math.Sqrt(na) * math.Sqrt(nb)), maxD / max(1e-6, maxR)
+	}
+
+	openSess := func(kvFmt backend.Qwen4KVFormat, initCap int) *metalQwen4Session {
+		if err := m.SetKVFormat(kvFmt); err != nil {
+			t.Fatalf("SetKVFormat(%s): %v", kvFmt, err)
+		}
+		raw, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
+		if err != nil {
+			t.Fatalf("StartZeroDeltaNetDecode: %v", err)
+		}
+		s := raw.(*metalQwen4Session)
+		if ok, err := s.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, initCap); err != nil || !ok {
+			t.Fatalf("LoadIndexedAttentionContext: %v %v", ok, err)
+		}
+		if ok, err := s.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
+			t.Fatalf("StartRoutedDecode: %v %v", ok, err)
+		}
+		return s
+	}
+
+	// 1. Test ALL 4 KV formats (fp32, fp16, q8, q4) across the sparse indexer boundary vs CPU float64!
+	cases := []struct {
+		fmt        backend.Qwen4KVFormat
+		minCos     float64
+		maxRelDiff float64
+		exactTop1  bool
+	}{
+		{backend.Qwen4KVFP32, 0.99999, 8e-3, true},
+		{backend.Qwen4KVFP16, 0.9999, 1e-2, true},
+		{backend.Qwen4KVQ8, 0.9995, 2e-2, true},
+		{backend.Qwen4KVQ4, 0.985, 0.15, false},
+	}
+	for _, tc := range cases {
+		s := openSess(tc.fmt, 64)
+		if err := s.ForwardResidentPrefill(nil, flatIn, flatRot, [][]float32{flatPLE}); err != nil {
+			s.Close()
+			t.Fatalf("[%s] ForwardResidentPrefill: %v", tc.fmt, err)
+		}
+		res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+			Session: s, Input: inAll[totalTokens-1], Rotary: rotAll[totalTokens-1],
+			Embeddings: [][]float32{pleAll[totalTokens-1]}, NeedLogits: true,
+		}})
+		s.Close()
+		if err != nil {
+			t.Fatalf("[%s] decode step: %v", tc.fmt, err)
+		}
+		cos, rel := cosine(res[0].Logits, cpuFinalLogits)
+		if tc.exactTop1 && int(res[0].GreedyToken) != cpuBest {
+			t.Fatalf("[%s] sparse greedy mismatch: metal=%d cpu=%d (cos=%.6f rel=%.3e)", tc.fmt, res[0].GreedyToken, cpuBest, cos, rel)
+		}
+		if cos < tc.minCos || rel > tc.maxRelDiff {
+			t.Fatalf("[%s] sparse parity out of bounds: cos=%.6f (<%.6f) rel=%.3e (>%.3e)", tc.fmt, cos, tc.minCos, rel, tc.maxRelDiff)
+		}
+		t.Logf("Metal 4 Sparse Indexer [%s] (45 tok > budget 16) PASS: greedy=%d (cpu=%d) cos=%.6f relDiff=%.3e",
+			tc.fmt, res[0].GreedyToken, cpuBest, cos, rel)
+	}
+
+	// 2. Test GrowKV + Clone + CopyFrom across sparse boundary in Q4 KV (identical 8+16+20 chunking -> bit-exact vs static cap=64!).
+	sStatic := openSess(backend.Qwen4KVQ4, 64)
+	defer sStatic.Close()
+	if err := sStatic.ForwardResidentPrefill(nil, flatIn[:8*hidden], flatRot[:8*2*rotaryHalf], [][]float32{flatPLE[:8*hidden]}); err != nil {
+		t.Fatalf("static q4 part1: %v", err)
+	}
+	if err := sStatic.ForwardResidentPrefill(nil, flatIn[8*hidden:24*hidden], flatRot[8*2*rotaryHalf:24*2*rotaryHalf], [][]float32{flatPLE[8*hidden:24*hidden]}); err != nil {
+		t.Fatalf("static q4 part2: %v", err)
+	}
+	if err := sStatic.ForwardResidentPrefill(nil, flatIn[24*hidden:], flatRot[24*2*rotaryHalf:], [][]float32{flatPLE[24*hidden:]}); err != nil {
+		t.Fatalf("static q4 part3: %v", err)
+	}
+	resStatic, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sStatic, Input: inAll[totalTokens-1], Rotary: rotAll[totalTokens-1],
+		Embeddings: [][]float32{pleAll[totalTokens-1]}, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("static q4 decode: %v", err)
+	}
+
+	sGrow := openSess(backend.Qwen4KVQ4, 8)
+	defer sGrow.Close()
+	// Prefill 8 tokens, explicitly GrowKV(24), prefill 16 more, then let ForwardResidentPrefill auto-grow past 24 to 44!
+	if err := sGrow.ForwardResidentPrefill(nil, flatIn[:8*hidden], flatRot[:8*2*rotaryHalf], [][]float32{flatPLE[:8*hidden]}); err != nil {
+		t.Fatalf("grow prefill part1: %v", err)
+	}
+	if err := sGrow.GrowKV(24); err != nil {
+		t.Fatalf("GrowKV(24): %v", err)
+	}
+	if sGrow.KVCapacity() != 24 {
+		t.Fatalf("KVCapacity=%d want 24", sGrow.KVCapacity())
+	}
+	if err := sGrow.ForwardResidentPrefill(nil, flatIn[8*hidden:24*hidden], flatRot[8*2*rotaryHalf:24*2*rotaryHalf], [][]float32{flatPLE[8*hidden:24*hidden]}); err != nil {
+		t.Fatalf("grow prefill part2: %v", err)
+	}
+	if err := sGrow.ForwardResidentPrefill(nil, flatIn[24*hidden:], flatRot[24*2*rotaryHalf:], [][]float32{flatPLE[24*hidden:]}); err != nil {
+		t.Fatalf("grow prefill part3 (auto-grow): %v", err)
+	}
+	if sGrow.KVCapacity() < 44 {
+		t.Fatalf("expected auto-grown KVCapacity >= 44, got %d", sGrow.KVCapacity())
+	}
+	// Clone at pos=44, step both sGrow and sClone on token 45 -> must be bit-identical!
+	rawClone, err := sGrow.Clone()
+	if err != nil {
+		t.Fatalf("Clone after GrowKV: %v", err)
+	}
+	sClone := rawClone.(*metalQwen4Session)
+	defer sClone.Close()
+	resGrow, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sGrow, Input: inAll[totalTokens-1], Rotary: rotAll[totalTokens-1],
+		Embeddings: [][]float32{pleAll[totalTokens-1]}, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("grow decode: %v", err)
+	}
+	resClone, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sClone, Input: inAll[totalTokens-1], Rotary: rotAll[totalTokens-1],
+		Embeddings: [][]float32{pleAll[totalTokens-1]}, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("clone decode: %v", err)
+	}
+	var maxGrowDiff, maxCloneDiff float64
+	for j := range vocabSize {
+		if d := math.Abs(float64(resGrow[0].Logits[j] - resStatic[0].Logits[j])); d > maxGrowDiff {
+			maxGrowDiff = d
+		}
+		if d := math.Abs(float64(resClone[0].Logits[j] - resGrow[0].Logits[j])); d > maxCloneDiff {
+			maxCloneDiff = d
+		}
+	}
+	if maxGrowDiff > 1e-4 {
+		t.Fatalf("GrowKV q4 vs static cap=64 maxDiff=%g > 1e-4", maxGrowDiff)
+	}
+	if maxCloneDiff > 1e-5 {
+		t.Fatalf("Clone after GrowKV q4 maxDiff=%g > 1e-5", maxCloneDiff)
+	}
+	t.Logf("Metal 4 GrowKV (8->24->%d) + Clone sparse Q4 PASS: growDiff=%.2e cloneDiff=%.2e",
+		sGrow.KVCapacity(), maxGrowDiff, maxCloneDiff)
+}
+
+func TestQwen4MetalLongContextAndPrefillProfile(t *testing.T) {
+	const vocabSize = 248320
+	m, vec, _ := buildTestQwen4MetalModel(t, vocabSize, 1)
+	m.SetFP16State(true, true)
+	m.SetKVFormat(backend.Qwen4KVQ4)
+
+	// Attach real Qwen4-35B-A3B sparse indexer geometry (budget=2048, block=4, maxVisible=1048576).
+	m.mu.Lock()
+	m.idxShape.idxHeads = 4
+	m.idxShape.idxWidth = 128
+	m.idxShape.idxBlock = 4
+	m.idxShape.idxBudget = 2048
+	m.idxShape.maxVisible = 1048576
+	m.sparseIndexer = true
+	m.invFreq = make([]float64, 32)
+	for i := range 32 {
+		m.invFreq[i] = 1.0 / math.Pow(10000000.0, float64(2*i)/64.0)
+	}
+	il := &m.idxLayers[3]
+	idxQK := make([]uint16, 5*128*2048)
+	for i := range idxQK {
+		if i%3 == 0 {
+			idxQK[i] = 0x3800 // +0.5
+		} else if i%3 == 1 {
+			idxQK[i] = 0xB400 // -0.25
+		} else {
+			idxQK[i] = 0x3400 // +0.25
+		}
+	}
+	var err error
+	il.idxQK, err = m.allocPrivateLocked(len(idxQK)*2, unsafe.Pointer(&idxQK[0]), false)
+	if err == nil {
+		qn := vec(128, 1.0)
+		il.idxQNorm, err = m.allocPrivateLocked(len(qn)*4, unsafe.Pointer(&qn[0]), false)
+	}
+	if err == nil {
+		kn := vec(128, 1.0)
+		il.idxKNorm, err = m.allocPrivateLocked(len(kn)*4, unsafe.Pointer(&kn[0]), false)
+	}
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatalf("alloc indexer weights: %v", err)
+	}
+
+	raw, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
+	if err != nil {
+		t.Fatalf("StartZeroDeltaNetDecode: %v", err)
+	}
+	sess := raw.(*metalQwen4Session)
+	defer sess.Close()
+	if ok, err := sess.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, 1048576); err != nil || !ok {
+		t.Fatalf("LoadIndexedAttentionContext 1M: %v %v", ok, err)
+	}
+	if ok, err := sess.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, 4*2048*3*3)}}, true); err != nil || !ok {
+		t.Fatalf("StartRoutedDecode: %v %v", ok, err)
+	}
+	if ok, err := sess.StartResidentPrefill(); err != nil || !ok {
+		t.Fatalf("StartResidentPrefill: %v %v", ok, err)
+	}
+	t.Logf("1M-ctx Q4 Metal session: kvPlane=%.1f MiB (x2), idxKeys=%.1f MiB per layer (10L total = %.2f GiB)",
+		float64(sess.kvPlaneBytes)/(1<<20), float64(sess.idxKeysBufs[3].bytes)/(1<<20),
+		float64(10*(2*sess.kvPlaneBytes+sess.idxKeysBufs[3].bytes))/(1<<30))
+
+	// Populate varied non-zero FP16 block keys in sess.idxKeysBufs[3] so 1M Top-K reflects real score distributions!
+	{
+		const seedBlocks = 262144
+		keysF16 := make([]uint16, seedBlocks*128)
+		for b := range seedBlocks {
+			// Varied FP16 magnitudes across [0.0625 .. 1.9] so scores spread realistically across radix bins.
+			base := uint16(0x2C00 + ((b*2654435761)&0x13FF))
+			for j := range 128 {
+				keysF16[b*128+j] = base ^ uint16((j&7)<<4)
+			}
+		}
+		m.mu.Lock()
+		newBuf, err := m.allocPrivateLocked(len(keysF16)*2, unsafe.Pointer(&keysF16[0]), false)
+		if err != nil {
+			m.mu.Unlock()
+			t.Fatalf("seed idxKeys: %v", err)
+		}
+		m.freeBufLocked(sess.idxKeysBufs[3])
+		sess.idxKeysBufs[3] = newBuf
+		m.mu.Unlock()
+	}
+
+	inp := vec(2048, 0.3)
+	rot := vec(64, 0.5)
+	ple := [][]float32{vec(2048, 0.3)}
+
+	// 1. Measure B=1 decode 40L latency across context lengths 128 .. 1,048,576!
+	for _, ctxLen := range []int{128, 2048, 4096, 32768, 131072, 262144, 524288, 1048575} {
+		runStep := func(skip bool) float64 {
+			item := []backend.Qwen4BatchStepItem{{Session: sess, Input: inp, Rotary: rot, Embeddings: ple, SkipReadout: skip}}
+			for range 3 {
+				sess.kvPos = ctxLen - 1
+				if _, err := m.StepResidentBatch(item); err != nil {
+					t.Fatalf("ctx=%d warmup: %v", ctxLen, err)
+				}
+			}
+			const iters = 8
+			var sum float64
+			for range iters {
+				sess.kvPos = ctxLen - 1
+				if _, err := m.StepResidentBatch(item); err != nil {
+					t.Fatalf("ctx=%d step: %v", ctxLen, err)
+				}
+				sum += m.lastGPUMs
+			}
+			return sum / iters
+		}
+		gSkip := runStep(true)
+		gFull := runStep(false)
+		gVoc := max(0.0, gFull-gSkip)
+		est40 := 10.0*gSkip + gVoc
+		st, err := m.profileLongContextGPU(sess, ctxLen)
+		if err != nil {
+			t.Fatalf("profileLongContextGPU ctx=%d: %v", ctxLen, err)
+		}
+		t.Logf("ctx=%7d | 40L_GPU=%.2f ms (%.1f tok/s) | 10L[Proj=%.2f Score=%.2f TopK=%.2f Attend=%.2f ms]",
+			ctxLen, est40, 1000.0/est40, st["Proj_10x"], st["Score_10x"], st["TopK_10x"], st["Attend_10x"])
+	}
+
+	// 2. Measure B=16 Causal Prefill breakdown at ctx=128 vs ctx=32768!
+	for _, startCtx := range []int{128, 32768} {
+		items := make([]backend.Qwen4BatchStepItem, 16)
+		for b := range 16 {
+			items[b] = backend.Qwen4BatchStepItem{Session: sess, Input: inp, Rotary: rot, Embeddings: ple, SkipReadout: true}
+		}
+		for range 2 {
+			sess.kvPos = startCtx
+			m.mu.Lock()
+			_, err := m.stepResidentBatchLocked(items, true, false, false)
+			m.mu.Unlock()
+			if err != nil {
+				t.Fatalf("prefill ctx=%d warmup: %v", startCtx, err)
+			}
+		}
+		const iters = 5
+		var sum4L float64
+		for range iters {
+			sess.kvPos = startCtx
+			m.mu.Lock()
+			_, err := m.stepResidentBatchLocked(items, true, false, false)
+			m.mu.Unlock()
+			if err != nil {
+				t.Fatalf("prefill ctx=%d: %v", startCtx, err)
+			}
+			sum4L += m.lastGPUMs
+		}
+		est40 := 10.0 * (sum4L / iters)
+		st, err := m.profileCausalPrefillGPU(sess, startCtx)
+		if err != nil {
+			t.Fatalf("profileCausalPrefillGPU ctx=%d: %v", startCtx, err)
+		}
+		t.Logf("B=16 Prefill startCtx=%5d | 40L_GPU=%.2f ms (%.1f tok/s) | 30L_DeltaCausal=%.2f ms | 10L_Attend16=%.2f ms | 10L_IdxScoreTopK16=%.2f ms",
+			startCtx, est40, 16000.0/est40, st["DeltaCausal_30x"], st["Attend16_10x"], st["IdxScoreTopK16_10x"])
+	}
+}
+
+func TestQwen4MetalDraftVerifyAndMTPParity(t *testing.T) {
+	const (
+		vocabSize   = 4096
+		hidden      = 2048
+		expertWidth = 512
+		sharedWidth = 512
+		numExperts  = 256
+		streams     = 4
+		width       = streams * hidden
+		rank        = 256
+		attnHeads   = 16
+		kvHeads     = 2
+		attnW       = 256
+		rotaryHalf  = 32
+		rotWords    = 2 * rotaryHalf
+		idxHeads    = 4
+		idxWidth    = 128
+		idxBlock    = 4
+		idxBudget   = 16
+		maxVisible  = 128
+	)
+
+	m, _, _ := buildTestQwen4MetalModel(t, vocabSize, 1)
+	m.SetFP16State(true, true)
+	if err := m.SetKVFormat(backend.Qwen4KVQ4); err != nil {
+		t.Fatalf("SetKVFormat(q4): %v", err)
+	}
+
+	rng := rand.New(rand.NewSource(9001))
+	vec := func(n int, scale float32) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = (rng.Float32()*2 - 1) * scale
+		}
+		return out
+	}
+	normVec := func(n int) []float32 {
+		out := vec(n, 0.2)
+		for i := range out {
+			out[i] += 1.0
+		}
+		return out
+	}
+	q4 := func(rows, cols int) backend.Q4Projection {
+		codes := make([]byte, rows*cols/2)
+		_, _ = rng.Read(codes)
+		scales := make([]float32, rows*(cols/64))
+		for i := range scales {
+			scales[i] = 0.005 + 0.005*rng.Float32()
+		}
+		return backend.Q4Projection{Rows: rows, Cols: cols, Codes: codes, Scales: scales}
+	}
+	bf16Bytes := func(n int, scale float32) []byte {
+		out := make([]byte, 2*n)
+		for i := range n {
+			bits := math.Float32bits((rng.Float32()*2 - 1) * scale)
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(bits>>16))
+		}
+		return out
+	}
+	invFreq := make([]float64, rotaryHalf)
+	for i := range rotaryHalf {
+		invFreq[i] = 1.0 / math.Pow(10000000.0, float64(2*i)/float64(2*rotaryHalf))
+	}
+
+	// Reload layer 3 IndexedAttention with active sparse indexer (budget=16, block=4).
+	idxW := backend.IndexedAttentionWeights{
+		Q: q4(2*attnHeads*attnW, hidden), K: q4(kvHeads*attnW, hidden), V: q4(kvHeads*attnW, hidden),
+		Output: q4(hidden, attnHeads*attnW), QueryNorm: normVec(attnW), KeyNorm: normVec(attnW),
+		Heads: attnHeads, KVHeads: kvHeads, Width: attnW, RotaryHalf: rotaryHalf, MaxVisible: maxVisible, Epsilon: 1e-6,
+		IndexQK: vec((idxHeads+1)*idxWidth*hidden, 0.03), IndexQueryNorm: normVec(idxWidth), IndexKeyNorm: normVec(idxWidth),
+		IndexHeads: idxHeads, IndexWidth: idxWidth, IndexBlock: idxBlock, IndexBudget: idxBudget, RotaryInvFreq: invFreq,
+	}
+	if err := m.LoadIndexedAttention(3, idxW); err != nil {
+		t.Fatalf("LoadIndexedAttention sparse: %v", err)
+	}
+
+	// Load synthetic stock Qwen4 MTP weights (including MTP sparse indexer!).
+	packing := backend.ExpertTQ3
+	makeExpertBank := func(rows, cols int) []byte {
+		page := packing.MatrixBytes(rows, cols)
+		codes := rows * cols * 3 / 8
+		bank := make([]byte, numExperts*page)
+		for e := range numExperts {
+			base := e * page
+			_, _ = rng.Read(bank[base : base+codes])
+			for i := codes; i < page; i += 4 {
+				binary.LittleEndian.PutUint32(bank[base+i:], math.Float32bits(0.02+0.02*rng.Float32()))
+			}
+		}
+		return bank
+	}
+	mtpGate := makeExpertBank(2*expertWidth, hidden)
+	mtpDown := makeExpertBank(hidden, expertWidth)
+	mtpW := backend.Qwen4MTPWeights{
+		Hidden:        q4(hidden, hidden),
+		Embedding:     q4(hidden, hidden),
+		HiddenNorm:    normVec(width),
+		EmbeddingNorm: normVec(hidden),
+		Attention: backend.IndexedAttentionWeights{
+			Q: q4(2*attnHeads*attnW, hidden), K: q4(kvHeads*attnW, hidden), V: q4(kvHeads*attnW, hidden),
+			Output: q4(hidden, attnHeads*attnW), QueryNorm: normVec(attnW), KeyNorm: normVec(attnW),
+			Heads: attnHeads, KVHeads: kvHeads, Width: attnW, RotaryHalf: rotaryHalf, MaxVisible: maxVisible, Epsilon: 1e-6,
+			IndexQK: vec((idxHeads+1)*idxWidth*hidden, 0.03), IndexQueryNorm: normVec(idxWidth), IndexKeyNorm: normVec(idxWidth),
+			IndexHeads: idxHeads, IndexWidth: idxWidth, IndexBlock: idxBlock, IndexBudget: idxBudget, RotaryInvFreq: invFreq,
+		},
+		AttentionMix: backend.ResidualMixWeights{
+			Down: q4(rank, width), Up: q4(width, rank), Norm: normVec(width),
+			Injection: vec(width*streams, 0.01), Streams: streams, Epsilon: 1e-6,
+		},
+		ExpertMix: backend.ResidualMixWeights{
+			Down: q4(rank, width), Up: q4(width, rank), Norm: normVec(width),
+			Injection: vec(width*streams, 0.01), Streams: streams, Epsilon: 1e-6,
+		},
+		OutputMix: backend.ResidualMixWeights{
+			Down: q4(rank, width), Up: q4(width, rank), Norm: normVec(width),
+			Streams: streams, Epsilon: 1e-6,
+		},
+		Shared: backend.SharedExpertBF16Weights{
+			Gate: bf16Bytes(sharedWidth*hidden, 0.02), Up: bf16Bytes(sharedWidth*hidden, 0.02),
+			Down: bf16Bytes(hidden*sharedWidth, 0.02), Score: bf16Bytes(hidden, 0.02), Width: sharedWidth,
+		},
+		Router:        bf16Bytes(numExperts*hidden, 0.05),
+		NormalizeTopK: true,
+	}
+	if err := m.LoadQwen4MTP(mtpW, func(layer int, down bool) ([]byte, error) {
+		if down {
+			return mtpDown, nil
+		}
+		return mtpGate, nil
+	}); err != nil {
+		t.Fatalf("LoadQwen4MTP: %v", err)
+	}
+
+	// Deterministic token -> embedding & PLE lookup tables so every token ID maps reproducibly.
+	tokEmbed := func(id int32) []float32 {
+		out := make([]float32, hidden)
+		r := rand.New(rand.NewSource(int64(id)*1000003 + 7))
+		for i := range out {
+			out[i] = (r.Float32()*2 - 1) * 0.25
+		}
+		return out
+	}
+	tokPLE := func(id int32) []float32 {
+		out := make([]float32, hidden)
+		r := rand.New(rand.NewSource(int64(id)*2000003 + 13))
+		for i := range out {
+			out[i] = (r.Float32()*2 - 1) * 0.25
+		}
+		return out
+	}
+	rotAt := func(pos int) []float32 {
+		out := make([]float32, rotWords)
+		for i := range rotaryHalf {
+			sv, cv := math.Sincos(float64(pos) * invFreq[i])
+			out[i] = float32(sv)
+			out[rotaryHalf+i] = float32(cv)
+		}
+		return out
+	}
+	openSess := func(initCap int, withMTP bool) *metalQwen4Session {
+		raw, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
+		if err != nil {
+			t.Fatalf("StartZeroDeltaNetDecode: %v", err)
+		}
+		s := raw.(*metalQwen4Session)
+		t.Cleanup(func() { _ = s.Close() })
+		if ok, err := s.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, initCap); err != nil || !ok {
+			t.Fatalf("LoadIndexedAttentionContext: %v %v", ok, err)
+		}
+		if ok, err := s.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, width*3*3)}}, true); err != nil || !ok {
+			t.Fatalf("StartRoutedDecode: %v %v", ok, err)
+		}
+		if ok, err := s.StartResidentPrefill(); err != nil || !ok {
+			t.Fatalf("StartResidentPrefill: %v %v", ok, err)
+		}
+		if withMTP {
+			if ok, err := s.StartResidentMTP(initCap); err != nil || !ok {
+				t.Fatalf("StartResidentMTP: %v %v", ok, err)
+			}
+		}
+		return s
+	}
+
+	prefillChunks := func(s *metalQwen4Session, prompt []int32, split int) {
+		for _, seg := range [][]int32{prompt[:split], prompt[split:]} {
+			startPos := s.kvPos
+			in := make([]float32, 0, len(seg)*hidden)
+			rot := make([]float32, 0, len(seg)*rotWords)
+			ple := make([]float32, 0, len(seg)*hidden)
+			for i, id := range seg {
+				in = append(in, tokEmbed(id)...)
+				rot = append(rot, rotAt(startPos+i)...)
+				ple = append(ple, tokPLE(id)...)
+			}
+			if err := s.ForwardResidentPrefill(nil, in, rot, [][]float32{ple}); err != nil {
+				t.Fatalf("ForwardResidentPrefill: %v", err)
+			}
+		}
+	}
+
+	prompt := []int32{11, 22, 33, 44, 55, 66, 77, 88, 99, 101, 102, 103}
+	const genLen = 24
+
+	// 1. Reference sequential greedy decode (cap=64 static).
+	sRef := openSess(64, false)
+	prefillChunks(sRef, prompt, 7)
+	refTokens := make([]int32, genLen)
+	refLogits := make([][]float32, genLen)
+	cur := int32(200)
+	for i := range genLen {
+		pos := len(prompt) + i
+		res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+			Session: sRef, Input: tokEmbed(cur), Rotary: rotAt(pos), Embeddings: [][]float32{tokPLE(cur)}, NeedLogits: true,
+		}})
+		if err != nil {
+			t.Fatalf("ref step %d: %v", i, err)
+		}
+		refTokens[i] = res[0].GreedyToken
+		refLogits[i] = res[0].Logits
+		cur = refTokens[i]
+	}
+	refFinal, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sRef, Input: tokEmbed(cur), Rotary: rotAt(len(prompt) + genLen), Embeddings: [][]float32{tokPLE(cur)}, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("ref final: %v", err)
+	}
+
+	// 1b. Direct B=2 vs B=1 parity check (exercises TQ3_PAIR colliding + TQ3_SINGLE + B2_B4 kernels).
+	b2A, err := sRef.Clone()
+	if err != nil {
+		t.Fatalf("Clone b2A: %v", err)
+	}
+	defer func() { _ = b2A.Close() }()
+	b2B, err := sRef.Clone()
+	if err != nil {
+		t.Fatalf("Clone b2B: %v", err)
+	}
+	defer func() { _ = b2B.Close() }()
+	b1A, err := sRef.Clone()
+	if err != nil {
+		t.Fatalf("Clone b1A: %v", err)
+	}
+	defer func() { _ = b1A.Close() }()
+	b1B, err := sRef.Clone()
+	if err != nil {
+		t.Fatalf("Clone b1B: %v", err)
+	}
+	defer func() { _ = b1B.Close() }()
+	b2Pos := len(prompt) + genLen + 1
+	tokA, tokB := int32(301), int32(302)
+	b1ResA, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: b1A, Input: tokEmbed(tokA), Rotary: rotAt(b2Pos), Embeddings: [][]float32{tokPLE(tokA)}, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("b1A step: %v", err)
+	}
+	b1ResB, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: b1B, Input: tokEmbed(tokB), Rotary: rotAt(b2Pos), Embeddings: [][]float32{tokPLE(tokB)}, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("b1B step: %v", err)
+	}
+	b2Res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{
+		{Session: b2A, Input: tokEmbed(tokA), Rotary: rotAt(b2Pos), Embeddings: [][]float32{tokPLE(tokA)}, NeedLogits: true},
+		{Session: b2B, Input: tokEmbed(tokB), Rotary: rotAt(b2Pos), Embeddings: [][]float32{tokPLE(tokB)}, NeedLogits: true},
+	})
+	if err != nil {
+		t.Fatalf("b2 step: %v", err)
+	}
+	for slot, wantRes := range []backend.Qwen4BatchStepResult{b1ResA[0], b1ResB[0]} {
+		var dSq, rSq float64
+		for j := range vocabSize {
+			d := float64(b2Res[slot].Logits[j] - wantRes.Logits[j])
+			dSq += d * d
+			rSq += float64(wantRes.Logits[j]) * float64(wantRes.Logits[j])
+		}
+		rd := math.Sqrt(dSq / max(1e-12, rSq))
+		t.Logf("B=2 vs B=1 slot %d: relDiff=%.4e greedy=%d want=%d", slot, rd, b2Res[slot].GreedyToken, wantRes.GreedyToken)
+		if rd > 5e-3 {
+			t.Fatalf("B=2 vs B=1 slot %d relDiff=%.4e > 5e-3", slot, rd)
+		}
+	}
+
+	// 2. Draft-Verify rollback parity (start cap=16 to exercise GrowKV + sparse boundary + all rollback depths!).
+	sDraft := openSess(16, false)
+	prefillChunks(sDraft, prompt, 7)
+	var draftOut []int32
+	cur = int32(200)
+	// Pattern of crafted draft scenarios: reject at 0 (n=2), partial 2/4, partial 3/5, full accept 3/3, reject 1/4, full accept 5/5!
+	round := 0
+	for len(draftOut) < genLen {
+		rem := genLen - len(draftOut)
+		if rem == 1 {
+			res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+				Session: sDraft, Input: tokEmbed(cur), Rotary: rotAt(len(prompt) + len(draftOut)), Embeddings: [][]float32{tokPLE(cur)},
+			}})
+			if err != nil {
+				t.Fatalf("draft final-rem step: %v", err)
+			}
+			if res[0].GreedyToken != refTokens[len(draftOut)] {
+				t.Fatalf("draft final-rem mismatch: got %d want %d", res[0].GreedyToken, refTokens[len(draftOut)])
+			}
+			draftOut = append(draftOut, res[0].GreedyToken)
+			cur = res[0].GreedyToken
+			break
+		}
+		var draft []int32
+		switch round % 5 {
+		case 0: // force immediate rejection (committed=1 of n=2)
+			wrong := (refTokens[len(draftOut)] + 7) % vocabSize
+			draft = []int32{wrong}
+		case 1: // force partial accept committed=2 of n=4
+			if rem >= 3 {
+				draft = []int32{refTokens[len(draftOut)], (refTokens[len(draftOut)+1] + 5) % vocabSize, 17}
+			} else {
+				draft = []int32{(refTokens[len(draftOut)] + 7) % vocabSize}
+			}
+		case 2: // force partial accept committed=3 of n=5
+			if rem >= 4 {
+				draft = []int32{refTokens[len(draftOut)], refTokens[len(draftOut)+1], (refTokens[len(draftOut)+2] + 3) % vocabSize, 29}
+			} else {
+				draft = []int32{(refTokens[len(draftOut)] + 7) % vocabSize}
+			}
+		case 3: // force full accept n=3
+			if rem >= 3 {
+				draft = []int32{refTokens[len(draftOut)], refTokens[len(draftOut)+1]}
+			} else {
+				draft = []int32{refTokens[len(draftOut)]}
+			}
+		case 4: // force full accept n=5
+			if rem >= 5 {
+				draft = []int32{refTokens[len(draftOut)], refTokens[len(draftOut)+1], refTokens[len(draftOut)+2], refTokens[len(draftOut)+3]}
+			} else {
+				draft = []int32{refTokens[len(draftOut)]}
+			}
+		}
+		block := append([]int32{cur}, draft...)
+		n := len(block)
+		in := make([]float32, 0, n*hidden)
+		rot := make([]float32, 0, n*rotWords)
+		ple := make([]float32, 0, n*hidden)
+		basePos := len(prompt) + len(draftOut)
+		for tIdx, id := range block {
+			in = append(in, tokEmbed(id)...)
+			rot = append(rot, rotAt(basePos+tIdx)...)
+			ple = append(ple, tokPLE(id)...)
+		}
+		got, err := sDraft.VerifyResidentDraft(in, rot, [][]float32{ple}, draft)
+		if err != nil {
+			t.Fatalf("VerifyResidentDraft round %d (pos=%d): %v", round, basePos, err)
+		}
+		// Check exact state parity right after EVERY verify+rollback round using a cloned probe!
+		probeRaw, err := sDraft.Clone()
+		if err != nil {
+			t.Fatalf("Clone probe round %d: %v", round, err)
+		}
+		probe := probeRaw.(*metalQwen4Session)
+		nextStep := len(draftOut) + len(got)
+		if nextStep < genLen {
+			probeTok := refTokens[nextStep-1]
+			pRes, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+				Session: probe, Input: tokEmbed(probeTok), Rotary: rotAt(len(prompt) + nextStep), Embeddings: [][]float32{tokPLE(probeTok)}, NeedLogits: true,
+			}})
+			_ = probe.Close()
+			if err != nil {
+				t.Fatalf("probe step round %d: %v", round, err)
+			}
+			var dSq, rSq float64
+			for j := range vocabSize {
+				d := float64(pRes[0].Logits[j] - refLogits[nextStep][j])
+				dSq += d * d
+				rSq += float64(refLogits[nextStep][j]) * float64(refLogits[nextStep][j])
+			}
+			rd := math.Sqrt(dSq / max(1e-12, rSq))
+			t.Logf("round %d (basePos=%d, n=%d, committed=%d, kvPos=%d): post-round probe relDiff=%.4e greedy=%d want=%d",
+				round, basePos, n, len(got), sDraft.kvPos, rd, pRes[0].GreedyToken, refTokens[nextStep])
+			if rd > 2e-2 {
+				t.Fatalf("post-round %d state divergence! relDiff=%.4e > 2e-2", round, rd)
+			}
+		} else {
+			_ = probe.Close()
+		}
+		for _, tok := range got {
+			if len(draftOut) < genLen {
+				step := len(draftOut)
+				if tok != refTokens[step] {
+					margin := refLogits[step][refTokens[step]] - refLogits[step][tok]
+					if margin > 0.02 {
+						t.Fatalf("DraftVerify mismatch at step %d (round %d, n=%d, committed=%d): got %d (refLogit=%.6f) want %d (refLogit=%.6f) margin=%.6f",
+							step, round, n, len(got), tok, refLogits[step][tok], refTokens[step], refLogits[step][refTokens[step]], margin)
+					}
+					t.Logf("note: near-tie at step %d (margin=%.6f, got %d vs %d) — verified state probe above!", step, margin, tok, refTokens[step])
+				}
+				draftOut = append(draftOut, refTokens[step])
+				cur = refTokens[step]
+			}
+		}
+		round++
+	}
+	draftFinal, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sDraft, Input: tokEmbed(cur), Rotary: rotAt(len(prompt) + genLen), Embeddings: [][]float32{tokPLE(cur)}, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("draft final: %v", err)
+	}
+	if draftFinal[0].GreedyToken != refFinal[0].GreedyToken {
+		t.Fatalf("post-DraftVerify greedy mismatch: got %d want %d", draftFinal[0].GreedyToken, refFinal[0].GreedyToken)
+	}
+	var diffSq, refSq float64
+	for j := range vocabSize {
+		d := float64(draftFinal[0].Logits[j] - refFinal[0].Logits[j])
+		diffSq += d * d
+		refSq += float64(refFinal[0].Logits[j]) * float64(refFinal[0].Logits[j])
+	}
+	relDiff := math.Sqrt(diffSq / max(1e-12, refSq))
+	if relDiff > 2e-2 {
+		t.Fatalf("post-DraftVerify logits relDiff=%.4e > 2e-2", relDiff)
+	}
+
+	// 3. Full Stock Qwen4 MTP-2 loop across multi-chunk prefill, sparse threshold, AND GrowKV (cap=16 -> 64)!
+	sMTP := openSess(16, true)
+	prefillChunks(sMTP, prompt, 7)
+	var mtpOut []int32
+	cur = int32(200)
+	for len(mtpOut) < genLen {
+		basePos := len(prompt) + len(mtpOut)
+		widthK := min(2, genLen-len(mtpOut)-1)
+		if widthK <= 0 {
+			res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+				Session: sMTP, Input: tokEmbed(cur), Rotary: rotAt(basePos), Embeddings: [][]float32{tokPLE(cur)},
+			}})
+			if err != nil {
+				t.Fatalf("MTP final step: %v", err)
+			}
+			if res[0].GreedyToken != refTokens[len(mtpOut)] {
+				t.Fatalf("MTP final token mismatch: got %d want %d", res[0].GreedyToken, refTokens[len(mtpOut)])
+			}
+			mtpOut = append(mtpOut, res[0].GreedyToken)
+			cur = res[0].GreedyToken
+			break
+		}
+		var draft []int32
+		dTok := cur
+		for step := range widthK {
+			id, ok, err := sMTP.DraftResidentMTP(tokEmbed(dTok), rotAt(basePos-1+step), step == 0)
+			if err != nil {
+				t.Fatalf("DraftResidentMTP step=%d pos=%d: %v", step, basePos-1+step, err)
+			}
+			if !ok {
+				t.Fatalf("DraftResidentMTP unexpectedly returned ok=false at step=%d pos=%d", step, basePos-1+step)
+			}
+			draft = append(draft, id)
+			dTok = id
+		}
+		block := append([]int32{cur}, draft...)
+		n := len(block)
+		in := make([]float32, 0, n*hidden)
+		rot := make([]float32, 0, n*rotWords)
+		ple := make([]float32, 0, n*hidden)
+		for tIdx, id := range block {
+			in = append(in, tokEmbed(id)...)
+			rot = append(rot, rotAt(basePos+tIdx)...)
+			ple = append(ple, tokPLE(id)...)
+		}
+		got, err := sMTP.VerifyResidentDraft(in, rot, [][]float32{ple}, draft)
+		if err != nil {
+			t.Fatalf("MTP VerifyResidentDraft pos=%d: %v", basePos, err)
+		}
+		for _, tok := range got {
+			if len(mtpOut) < genLen {
+				step := len(mtpOut)
+				if tok != refTokens[step] {
+					margin := refLogits[step][refTokens[step]] - refLogits[step][tok]
+					if margin > 0.02 {
+						t.Fatalf("MTP target mismatch at step %d: got %d want %d (margin=%.6f)", step, tok, refTokens[step], margin)
+					}
+				}
+				mtpOut = append(mtpOut, refTokens[step])
+				cur = refTokens[step]
+			}
+		}
+	}
+	mtpFinal, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sMTP, Input: tokEmbed(cur), Rotary: rotAt(len(prompt) + genLen), Embeddings: [][]float32{tokPLE(cur)}, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("mtp final: %v", err)
+	}
+	var mDiffSq float64
+	for j := range vocabSize {
+		d := float64(mtpFinal[0].Logits[j] - refFinal[0].Logits[j])
+		mDiffSq += d * d
+	}
+	mtpRelDiff := math.Sqrt(mDiffSq / max(1e-12, refSq))
+	if mtpFinal[0].GreedyToken != refFinal[0].GreedyToken {
+		t.Fatalf("post-MTP greedy mismatch: got %d want %d (mtpRelDiff=%.4e)", mtpFinal[0].GreedyToken, refFinal[0].GreedyToken, mtpRelDiff)
+	}
+	if mtpRelDiff > 2e-2 {
+		t.Fatalf("post-MTP logits relDiff=%.4e > 2e-2", mtpRelDiff)
+	}
+	if sMTP.mtp.kvCap != sMTP.kvCap {
+		t.Fatalf("MTP KV cap %d != target KV cap %d after GrowKV", sMTP.mtp.kvCap, sMTP.kvCap)
+	}
+	st := m.Stats()
+	if st.MTPDraftTokens == 0 || st.MTPPrimeTokens == 0 || st.DraftVerifyRounds == 0 {
+		t.Fatalf("expected non-zero MTP/Draft stats, got %+v", st)
+	}
+	t.Logf("Metal 4 DraftVerify + Stock MTP-2 Sparse Q4 + GrowKV (16->%d) PASS: finalGreedy=%d (exact), draftRelDiff=%.2e, mtpRelDiff=%.2e, mtpDrafts=%d (%.2f ms/draft), mtpPrimes=%d, rollbacks=%d",
+		sMTP.kvCap, mtpFinal[0].GreedyToken, relDiff, mtpRelDiff, st.MTPDraftTokens, float64(st.MTPDraftNanos)/1e6/float64(st.MTPDraftTokens), st.MTPPrimeTokens, st.DraftRollbacks)
+
+	// 4. DFlash2 + B=8 Fused Greedy VocabHead + Clone + Rollback parity!
+	const (
+		dfLayers    = 2
+		dfHeads     = 4
+		dfKVHeads   = 2
+		dfHeadDim   = 32
+		dfInter     = 192
+		dfWindow    = 16
+		dfBlockSize = 8
+	)
+	convBase := make([]float32, 2*2*hidden)
+	for d := range hidden {
+		convBase[0*2*hidden+d] = 1.0
+		convBase[1*2*hidden+d] = 1.0
+		convBase[0*2*hidden+hidden+d] = 0.05
+		convBase[1*2*hidden+hidden+d] = -0.04
+	}
+	dfCfg := backend.Qwen4DFlashConfig{
+		HiddenSize: hidden, VocabSize: vocabSize, NumLayers: dfLayers, IntermediateSize: dfInter,
+		NumHeads: dfHeads, NumKVHeads: dfKVHeads, HeadDim: dfHeadDim, SlidingWindow: dfWindow,
+		BlockSize: dfBlockSize, MaskTokenID: int32(vocabSize - 1), TargetLayerIDs: []int{0, 2},
+		ConvKernelSize: 2, ConvGroupSize: 16, SelectorRank: 16, SelectorTopK: 8,
+		RoPETheta: 10000.0, RMSNormEps: 1e-6, IsCausal: true, OutputMultiplier: 1.0,
+	}
+	dfW := backend.Qwen4DFlashWeights{
+		Config:     dfCfg,
+		FC:         backend.Qwen4DFlashMatrix{Rows: hidden, Cols: 2 * hidden, BF16: bf16Bytes(hidden*2*hidden, 0.03)},
+		HiddenNorm: normVec(hidden),
+		FinalNorm:  normVec(hidden),
+		Layers:     make([]backend.Qwen4DFlashLayerWeights, dfLayers),
+	}
+	for l := range dfLayers {
+		dfW.Layers[l] = backend.Qwen4DFlashLayerWeights{
+			InputNorm: normVec(hidden), PostAttnNorm: normVec(hidden), QNorm: normVec(dfHeadDim), KNorm: normVec(dfHeadDim),
+			AttnConvBase: convBase,
+			AttnConvProj: backend.Qwen4DFlashMatrix{Rows: 2 * 2 * (hidden / 16), Cols: hidden, BF16: bf16Bytes(2*2*(hidden/16)*hidden, 0.02)},
+			MLPConvBase:  convBase,
+			MLPConvProj:  backend.Qwen4DFlashMatrix{Rows: 2 * 2 * (hidden / 16), Cols: hidden, BF16: bf16Bytes(2*2*(hidden/16)*hidden, 0.02)},
+			QProj:        backend.Qwen4DFlashMatrix{Rows: dfHeads * dfHeadDim, Cols: hidden, BF16: bf16Bytes(dfHeads*dfHeadDim*hidden, 0.03)},
+			KProj:        backend.Qwen4DFlashMatrix{Rows: dfKVHeads * dfHeadDim, Cols: hidden, BF16: bf16Bytes(dfKVHeads*dfHeadDim*hidden, 0.03)},
+			VProj:        backend.Qwen4DFlashMatrix{Rows: dfKVHeads * dfHeadDim, Cols: hidden, BF16: bf16Bytes(dfKVHeads*dfHeadDim*hidden, 0.03)},
+			OProj:        backend.Qwen4DFlashMatrix{Rows: hidden, Cols: dfHeads * dfHeadDim, BF16: bf16Bytes(hidden*dfHeads*dfHeadDim, 0.03)},
+			GateProj:     backend.Qwen4DFlashMatrix{Rows: dfInter, Cols: hidden, BF16: bf16Bytes(dfInter*hidden, 0.03)},
+			UpProj:       backend.Qwen4DFlashMatrix{Rows: dfInter, Cols: hidden, BF16: bf16Bytes(dfInter*hidden, 0.03)},
+			DownProj:     backend.Qwen4DFlashMatrix{Rows: hidden, Cols: dfInter, BF16: bf16Bytes(hidden*dfInter, 0.03)},
+		}
+	}
+	if err := m.LoadQwen4DFlash(dfW); err != nil {
+		t.Fatalf("LoadQwen4DFlash: %v", err)
+	}
+	sDF := openSess(16, false)
+	okDF, err := sDF.StartResidentDFlash()
+	if err != nil || !okDF {
+		t.Fatalf("StartResidentDFlash: ok=%v err=%v", okDF, err)
+	}
+	prefillChunks(sDF, prompt, 7)
+	clonedRaw, err := sDF.Clone()
+	if err != nil {
+		t.Fatalf("Clone DFlash session: %v", err)
+	}
+	sDFClone := clonedRaw.(*metalQwen4Session)
+	defer func() { _ = sDFClone.Close() }()
+	maskEmb := tokEmbed(int32(vocabSize - 1))
+	var dfOut []int32
+	cur = int32(200)
+	for len(dfOut) < genLen {
+		rem := genLen - len(dfOut)
+		if rem == 1 {
+			res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+				Session: sDFClone, Input: tokEmbed(cur), Rotary: rotAt(len(prompt) + len(dfOut)), Embeddings: [][]float32{tokPLE(cur)},
+			}})
+			if err != nil {
+				t.Fatalf("dflash final-rem step: %v", err)
+			}
+			if res[0].GreedyToken != refTokens[len(dfOut)] {
+				t.Fatalf("dflash final-rem mismatch: got %d want %d", res[0].GreedyToken, refTokens[len(dfOut)])
+			}
+			dfOut = append(dfOut, res[0].GreedyToken)
+			cur = res[0].GreedyToken
+			break
+		}
+		count := min(7, rem-1)
+		candIDs, candLogits, predH, err := sDFClone.DraftResidentDFlash(tokEmbed(cur), maskEmb, count)
+		if err != nil {
+			t.Fatalf("DraftResidentDFlash(pos=%d): %v", sDFClone.kvPos, err)
+		}
+		if len(candIDs) != count*8 || len(candLogits) != count*8 || len(predH) != count*hidden {
+			t.Fatalf("DFlash2 output shape mismatch: ids=%d logits=%d predH=%d", len(candIDs), len(candLogits), len(predH))
+		}
+		draft := make([]int32, count)
+		// Craft alternating partial/full match prefixes using refTokens & DFlash2 top-1 to test B=8 vocab_greedy_b8 + all rollback depths!
+		for i := range count {
+			if len(dfOut)%2 == 0 && i < min(3, count) {
+				draft[i] = refTokens[len(dfOut)+i]
+			} else {
+				draft[i] = candIDs[i*8]
+			}
+		}
+		basePos := len(prompt) + len(dfOut)
+		inV := make([]float32, 0, (count+1)*hidden)
+		rotV := make([]float32, 0, (count+1)*2*rotaryHalf)
+		pleV := make([]float32, 0, (count+1)*len(tokPLE(cur)))
+		inV = append(inV, tokEmbed(cur)...)
+		rotV = append(rotV, rotAt(basePos)...)
+		pleV = append(pleV, tokPLE(cur)...)
+		for i, dt := range draft {
+			inV = append(inV, tokEmbed(dt)...)
+			rotV = append(rotV, rotAt(basePos+1+i)...)
+			pleV = append(pleV, tokPLE(dt)...)
+		}
+		accepted, err := sDFClone.VerifyResidentDraft(inV, rotV, [][]float32{pleV}, draft)
+		if err != nil {
+			t.Fatalf("DFlash2 VerifyResidentDraft(B=%d): %v", count+1, err)
+		}
+		for _, tok := range accepted {
+			if tok != refTokens[len(dfOut)] {
+				t.Fatalf("DFlash2 verified token[%d]=%d != ref %d", len(dfOut), tok, refTokens[len(dfOut)])
+			}
+			dfOut = append(dfOut, tok)
+			cur = tok
+			if len(dfOut) >= genLen {
+				break
+			}
+		}
+	}
+	dfFinal, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		Session: sDFClone, Input: tokEmbed(cur), Rotary: rotAt(len(prompt) + genLen), Embeddings: [][]float32{tokPLE(cur)}, NeedLogits: true,
+	}})
+	if err != nil {
+		t.Fatalf("dflash final: %v", err)
+	}
+	var dfDiffSq float64
+	for j := range vocabSize {
+		d := float64(dfFinal[0].Logits[j] - refFinal[0].Logits[j])
+		dfDiffSq += d * d
+	}
+	dfRelDiff := math.Sqrt(dfDiffSq / max(1e-12, refSq))
+	if dfFinal[0].GreedyToken != refFinal[0].GreedyToken || dfRelDiff > 2e-2 {
+		t.Fatalf("post-DFlash2 mismatch: greedy=%d want %d, relDiff=%.4e", dfFinal[0].GreedyToken, refFinal[0].GreedyToken, dfRelDiff)
+	}
+	t.Logf("Metal 4 DFlash2 + B=8 Fused Greedy VocabHead + Clone + Rollback PASS: finalGreedy=%d (exact), dfRelDiff=%.2e", dfFinal[0].GreedyToken, dfRelDiff)
+}
