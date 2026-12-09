@@ -516,6 +516,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -1178,12 +1179,32 @@ func mtlRepackTQ3Bank(data []byte, experts, rows, cols int) []byte {
 	stride := backend.ExpertTQ3.MatrixBytes(rows, cols)
 	codes := rows * cols * 3 / 8
 	out := make([]byte, len(data))
-	for id := range experts {
+	repackExpert := func(id int) {
 		src := data[id*stride : (id+1)*stride]
 		dst := out[id*stride : (id+1)*stride]
 		mtlRepackTQ3RowPlanes(dst[:codes], src[:codes], rows, cols)
 		copy(dst[codes:], src[codes:])
 	}
+	workers := min(runtime.GOMAXPROCS(0), experts)
+	if workers <= 1 || experts < 8 {
+		for id := range experts {
+			repackExpert(id)
+		}
+		return out
+	}
+	var wg sync.WaitGroup
+	for w := range workers {
+		start := w * experts / workers
+		end := (w + 1) * experts / workers
+		wg.Add(1)
+		go func(start, end int) {
+			defer wg.Done()
+			for id := start; id < end; id++ {
+				repackExpert(id)
+			}
+		}(start, end)
+	}
+	wg.Wait()
 	return out
 }
 
@@ -1193,7 +1214,7 @@ func mtlCompactTQ3Bank(data []byte, experts, rows, cols int) ([]byte, error) {
 	codes := rows * cols * 3 / 8
 	out := make([]byte, experts*newStride)
 	minNorm, maxNorm := math.Exp2(-16), math.Exp2(15.75)
-	for id := range experts {
+	compactExpert := func(id int) error {
 		src := data[id*oldStride : (id+1)*oldStride]
 		dst := out[id*newStride : (id+1)*newStride]
 		mtlRepackTQ3RowPlanes(dst[:codes], src[:codes], rows, cols)
@@ -1203,9 +1224,41 @@ func mtlCompactTQ3Bank(data []byte, experts, rows, cols int) ([]byte, error) {
 				continue
 			}
 			if norm < minNorm || norm > maxNorm || math.IsNaN(norm) {
-				return nil, fmt.Errorf("expert %d norm %g outside log8 range", id, norm)
+				return fmt.Errorf("expert %d norm %g outside log8 range", id, norm)
 			}
 			dst[codes+i] = byte(int(math.Round(math.Log2(norm)*8)) + 129)
+		}
+		return nil
+	}
+	workers := min(runtime.GOMAXPROCS(0), experts)
+	if workers <= 1 || experts < 8 {
+		for id := range experts {
+			if err := compactExpert(id); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		start := w * experts / workers
+		end := (w + 1) * experts / workers
+		wg.Add(1)
+		go func(w, start, end int) {
+			defer wg.Done()
+			for id := start; id < end; id++ {
+				if err := compactExpert(id); err != nil {
+					errs[w] = err
+					return
+				}
+			}
+		}(w, start, end)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
 	}
 	return out, nil

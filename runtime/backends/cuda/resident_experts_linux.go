@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"m31labs.dev/eos/runtime/backend"
@@ -312,75 +314,169 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 			return fmt.Errorf("%s expert bank needs %.2f GiB of free VRAM, CUDA reports %.2f GiB on %s", packing,
 				float64(gpuNeed)/(1<<30), float64(available)/(1<<30), r.stats.Device)
 		}
-		for layer := range layers {
-			layerHasUVA := false
-			for col, stride := range []int{gateOriginal, downOriginal} {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				data, err := read(layer, col == 1)
-				if err != nil {
-					return fmt.Errorf("read resident expert bank at layer %d: %w", layer, err)
-				}
-				if len(data) != stride*experts {
-					return fmt.Errorf("resident layer %d bank %d has %d bytes, want %d", layer, col, len(data), stride*experts)
-				}
-				shared := pool != nil && pool.digests[layer][col] != [sha256.Size]byte{}
-				if shared {
-					if sha256.Sum256(data) != pool.digests[layer][col] {
-						return fmt.Errorf("shared TQ3 digest mismatch at layer %d bank %d", layer, col)
-					}
-					if ptr := pool.banks[layer][col]; ptr != 0 {
-						m.banks[layer][col] = ptr
-						bytes := uint64(experts) * uint64([2]int{m.gateBytes, m.downBytes}[col])
-						r.stats.ResidentExpertBytes += bytes
-						r.stats.ReusedExpertBytes += bytes
-						r.stats.ReusedExpertBanks++
-						continue
-					}
-				}
-				if m.tq3 == 2 {
-					rows, cols := 2*width, hidden
-					if col == 1 {
-						rows, cols = hidden, width
-					}
-					data, err = compactTQ3Bank(data, experts, rows, cols)
-					if err != nil {
-						return fmt.Errorf("compact resident TQ3 bank at layer %d: %w", layer, err)
-					}
-				}
-				ptr := &m.banks[layer][col]
-				useUVA := !shared && spillBank != nil && spillBank[layer][col]
-				if useUVA {
-					var hPtr unsafe.Pointer
-					if err := r.allocatePinnedUVA(&hPtr, ptr, len(data)); err != nil {
-						return fmt.Errorf("allocate pinned UVA expert bank at layer %d: %w", layer, err)
-					}
-					copy(unsafe.Slice((*byte)(hPtr), len(data)), data)
-					r.stats.ResidentExpertUVABytes += uint64(len(data))
-					r.stats.ResidentExpertUVABanks++
-					if !layerHasUVA {
-						layerHasUVA = true
-						r.stats.ResidentExpertUVALayers++
-					}
-					continue
-				}
-				if shared {
-					*ptr, err = pool.upload(layer, col, data)
-					if err != nil {
+		if pool != nil {
+			for layer := range layers {
+				for col, stride := range []int{gateOriginal, downOriginal} {
+					if err := ctx.Err(); err != nil {
 						return err
 					}
-				} else {
-					if err := r.allocate(ptr, len(data), false); err != nil {
-						return fmt.Errorf("allocate resident expert bank at layer %d: %w", layer, err)
+					data, err := read(layer, col == 1)
+					if err != nil {
+						return fmt.Errorf("read resident expert bank at layer %d: %w", layer, err)
 					}
-					if err := routedCUDAError("upload resident expert bank", r.d.upload(*ptr, unsafe.Pointer(&data[0]), uintptr(len(data)))); err != nil {
-						return err
+					if len(data) != stride*experts {
+						return fmt.Errorf("resident layer %d bank %d has %d bytes, want %d", layer, col, len(data), stride*experts)
 					}
+					shared := pool.digests[layer][col] != [sha256.Size]byte{}
+					if shared {
+						if sha256.Sum256(data) != pool.digests[layer][col] {
+							return fmt.Errorf("shared TQ3 digest mismatch at layer %d bank %d", layer, col)
+						}
+						if ptr := pool.banks[layer][col]; ptr != 0 {
+							m.banks[layer][col] = ptr
+							bytes := uint64(experts) * uint64([2]int{m.gateBytes, m.downBytes}[col])
+							r.stats.ResidentExpertBytes += bytes
+							r.stats.ReusedExpertBytes += bytes
+							r.stats.ReusedExpertBanks++
+							continue
+						}
+					}
+					if m.tq3 == 2 {
+						rows, cols := 2*width, hidden
+						if col == 1 {
+							rows, cols = hidden, width
+						}
+						data, err = compactTQ3Bank(data, experts, rows, cols)
+						if err != nil {
+							return fmt.Errorf("compact resident TQ3 bank at layer %d: %w", layer, err)
+						}
+					}
+					ptr := &m.banks[layer][col]
+					if shared {
+						*ptr, err = pool.upload(layer, col, data)
+						if err != nil {
+							return err
+						}
+					} else {
+						if err := r.allocate(ptr, len(data), false); err != nil {
+							return fmt.Errorf("allocate resident expert bank at layer %d: %w", layer, err)
+						}
+						if err := routedCUDAError("upload resident expert bank", r.d.upload(*ptr, unsafe.Pointer(&data[0]), uintptr(len(data)))); err != nil {
+							return err
+						}
+					}
+					r.stats.ResidentExpertBytes += uint64(len(data))
+					r.stats.StartupExpertBytes += uint64(len(data))
 				}
-				r.stats.ResidentExpertBytes += uint64(len(data))
-				r.stats.StartupExpertBytes += uint64(len(data))
 			}
+			return nil
+		}
+
+		// Pipeline non-pooled bank reading and TQ3 compaction 1 bank ahead
+		// while preserving strict sequential read() invocation order.
+		type preparedBank struct {
+			layer, col int
+			data       []byte
+			err        error
+		}
+		stop := make(chan struct{})
+		var stopOnce sync.Once
+		stopProducer := func() {
+			stopOnce.Do(func() { close(stop) })
+		}
+		ch := make(chan preparedBank, 1)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(ch)
+			for layer := range layers {
+				for col, stride := range []int{gateOriginal, downOriginal} {
+					if err := ctx.Err(); err != nil {
+						select {
+						case ch <- preparedBank{layer: layer, col: col, err: err}:
+						case <-stop:
+						}
+						return
+					}
+					data, err := read(layer, col == 1)
+					if err != nil {
+						select {
+						case ch <- preparedBank{layer: layer, col: col, err: fmt.Errorf("read resident expert bank at layer %d: %w", layer, err)}:
+						case <-stop:
+						}
+						return
+					}
+					if len(data) != stride*experts {
+						select {
+						case ch <- preparedBank{layer: layer, col: col, err: fmt.Errorf("resident layer %d bank %d has %d bytes, want %d", layer, col, len(data), stride*experts)}:
+						case <-stop:
+						}
+						return
+					}
+					if m.tq3 == 2 {
+						rows, cols := 2*width, hidden
+						if col == 1 {
+							rows, cols = hidden, width
+						}
+						data, err = compactTQ3Bank(data, experts, rows, cols)
+						if err != nil {
+							select {
+							case ch <- preparedBank{layer: layer, col: col, err: fmt.Errorf("compact resident TQ3 bank at layer %d: %w", layer, err)}:
+							case <-stop:
+							}
+							return
+						}
+					}
+					select {
+					case ch <- preparedBank{layer: layer, col: col, data: data}:
+					case <-stop:
+						return
+					}
+				}
+			}
+		}()
+		defer func() {
+			stopProducer()
+			wg.Wait()
+		}()
+
+		layerHasUVA := false
+		for item := range ch {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if item.err != nil {
+				return item.err
+			}
+			layer, col, data := item.layer, item.col, item.data
+			item.data = nil
+			if col == 0 {
+				layerHasUVA = false
+			}
+			ptr := &m.banks[layer][col]
+			if spillBank != nil && spillBank[layer][col] {
+				var hPtr unsafe.Pointer
+				if err := r.allocatePinnedUVA(&hPtr, ptr, len(data)); err != nil {
+					return fmt.Errorf("allocate pinned UVA expert bank at layer %d: %w", layer, err)
+				}
+				copy(unsafe.Slice((*byte)(hPtr), len(data)), data)
+				r.stats.ResidentExpertUVABytes += uint64(len(data))
+				r.stats.ResidentExpertUVABanks++
+				if !layerHasUVA {
+					layerHasUVA = true
+					r.stats.ResidentExpertUVALayers++
+				}
+				continue
+			}
+			if err := r.allocate(ptr, len(data), false); err != nil {
+				return fmt.Errorf("allocate resident expert bank at layer %d: %w", layer, err)
+			}
+			if err := routedCUDAError("upload resident expert bank", r.d.upload(*ptr, unsafe.Pointer(&data[0]), uintptr(len(data)))); err != nil {
+				return err
+			}
+			r.stats.ResidentExpertBytes += uint64(len(data))
+			r.stats.StartupExpertBytes += uint64(len(data))
 		}
 		return nil
 	}); err != nil {
@@ -417,7 +513,7 @@ func compactTQ3Bank(data []byte, experts, rows, cols int) ([]byte, error) {
 	codes := rows * cols * 3 / 8
 	out := make([]byte, experts*newStride)
 	minNorm, maxNorm := math.Exp2(-16), math.Exp2(15.75)
-	for id := range experts {
+	compactExpert := func(id int) error {
 		src := data[id*oldStride : (id+1)*oldStride]
 		dst := out[id*newStride : (id+1)*newStride]
 		copy(dst[:codes], src[:codes])
@@ -427,9 +523,41 @@ func compactTQ3Bank(data []byte, experts, rows, cols int) ([]byte, error) {
 				continue
 			}
 			if norm < minNorm || norm > maxNorm || math.IsNaN(norm) {
-				return nil, fmt.Errorf("expert %d has norm %g outside the 8-bit log range", id, norm)
+				return fmt.Errorf("expert %d has norm %g outside the 8-bit log range", id, norm)
 			}
 			dst[codes+i] = byte(int(math.Round(math.Log2(norm)*8)) + 129)
+		}
+		return nil
+	}
+	workers := min(runtime.GOMAXPROCS(0), experts)
+	if workers <= 1 || experts < 8 {
+		for id := range experts {
+			if err := compactExpert(id); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		start := w * experts / workers
+		end := (w + 1) * experts / workers
+		wg.Add(1)
+		go func(w, start, end int) {
+			defer wg.Done()
+			for id := start; id < end; id++ {
+				if err := compactExpert(id); err != nil {
+					errs[w] = err
+					return
+				}
+			}
+		}(w, start, end)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
 	}
 	return out, nil

@@ -3,6 +3,7 @@
 package cuda
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"math"
@@ -177,4 +178,68 @@ func TestQwen4CUDAResidentExpertsUVASpillParity(t *testing.T) {
 		}
 		checkParity("uvaBanks=2", uva)
 	})
+}
+
+func TestCompactTQ3BankParallelParity(t *testing.T) {
+	const (
+		rows = 128
+		cols = 256
+	)
+	oldStride := backend.ExpertTQ3.MatrixBytes(rows, cols)
+	newStride := tq3CompactBytes(rows, cols)
+	codes := rows * cols * 3 / 8
+	minNorm, maxNorm := math.Exp2(-16), math.Exp2(15.75)
+
+	seqCompact := func(data []byte, experts int) ([]byte, error) {
+		out := make([]byte, experts*newStride)
+		for id := range experts {
+			src := data[id*oldStride : (id+1)*oldStride]
+			dst := out[id*newStride : (id+1)*newStride]
+			copy(dst[:codes], src[:codes])
+			for i := range newStride - codes {
+				norm := float64(math.Float32frombits(binary.LittleEndian.Uint32(src[codes+i*4:])))
+				if norm == 0 {
+					continue
+				}
+				if norm < minNorm || norm > maxNorm || math.IsNaN(norm) {
+					return nil, os.ErrInvalid
+				}
+				dst[codes+i] = byte(int(math.Round(math.Log2(norm)*8)) + 129)
+			}
+		}
+		return out, nil
+	}
+
+	rng := rand.New(rand.NewSource(12345))
+	for _, experts := range []int{1, 64} {
+		data := make([]byte, experts*oldStride)
+		for id := range experts {
+			p := data[id*oldStride : (id+1)*oldStride]
+			_, _ = rng.Read(p[:codes])
+			for i := codes; i < oldStride; i += 4 {
+				if (i/4)%17 == 0 {
+					binary.LittleEndian.PutUint32(p[i:], 0)
+					continue
+				}
+				binary.LittleEndian.PutUint32(p[i:], math.Float32bits(0.005+2.5*rng.Float32()))
+			}
+		}
+		want, err := seqCompact(data, experts)
+		if err != nil {
+			t.Fatalf("seqCompact(%d): %v", experts, err)
+		}
+		got, err := compactTQ3Bank(data, experts, rows, cols)
+		if err != nil {
+			t.Fatalf("compactTQ3Bank(%d): %v", experts, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("compactTQ3Bank(%d) output mismatch vs sequential", experts)
+		}
+	}
+
+	bad := make([]byte, 16*oldStride)
+	binary.LittleEndian.PutUint32(bad[11*oldStride+codes:], math.Float32bits(1e9))
+	if _, err := compactTQ3Bank(bad, 16, rows, cols); err == nil {
+		t.Fatal("expected out-of-range norm error from compactTQ3Bank")
+	}
 }

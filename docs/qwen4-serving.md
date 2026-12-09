@@ -228,11 +228,17 @@ On 16 GiB Windows GPUs where desktop WDDM reserves ~1.3–2.0 GiB of VRAM, leavi
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `uva-layers=0` / `q4` (WDDM thrashing) | `29.57 tok/s` | `44.74` | `18.17` | `45.29` | `50.77` | `15,260` / `736 MiB` |
 | `uva-layers=3` (6 banks: 3G+3D) / `q4` | `66.35 tok/s` | `75.49` | `45.79` | `90.28` | `117.58` | `15,015` / `981 MiB` |
-| `uva-layers=-1` (**`auto` -> 8 `down` banks**) / `q4` | **`104.95 tok/s`** | **`101.98`** | `76.47` | **`242.64`** | `126.42` | `15,445` / `551 MiB` |
+| `uva-layers=-1` (**`auto` -> 8 `down` banks**) / `q4` (confirmed) | **`131.12 tok/s`** | `105.54` | `83.14` | **`224.08`** | `111.71` | `15,298` / `698 MiB` |
 | `uva-layers=-1` (`auto` -> 8 `down` banks) / `nvfp4q4` | `91.87 tok/s` | `74.87` | `77.12` | `116.10` | `136.69` | `15,411` / `585 MiB` |
-| **`uva-banks=6` (6 `down` banks, 0.57 GiB) / `nvfp4q4`** | **`105.14 tok/s`** | `87.13` | **`94.71`** | `115.59` | **`145.04`** | `15,516` / `480 MiB` |
+| **`uva-banks=6` (6 `down` banks, 0.57 GiB) / `nvfp4q4`** (`13.9 GiB` free desktop) | **`135.01 tok/s`** | `126.82` | `65.78` | `142.39` | **`205.07`** | `15,449` / `547 MiB` |
+| `uva-banks=6` + `--qwen4-fp16-state all` + `--qwen4-dflash-adaptive true` / `q4` (quiet desktop peak) | **`175.87 tok/s`** | `176.15` | `80.16` | **`236.24`** | **`210.93`** | `15,504` / `492 MiB` |
 
-Recommended 16 GiB Windows WSL2 launch flags (`--qwen4-expert-uva-layers -1` auto-spills 8 `down` banks in `40–41s` startup):
+Tuning notes from the full RTX 5070 Ti sweep (`EOS_QWEN4_GRAPH_FORK=1` and `--qwen4-dflash-tree 1fork` were also tested and did not beat default on 16 GiB WDDM):
+- **Cold startup**: parallel `compactTQ3Bank` compaction + bounded 1-deep pinned/VRAM bank prefetch cut cold startup on RTX 5070 Ti from `40–41s` to **`~32s`** (`31.3–32.5s`).
+- **Desktop WDDM headroom**: Windows desktop apps fluctuate idle free VRAM by `~500 MiB` (`13.4–13.9 GiB` free), so `--qwen4-expert-uva-layers -1` (`8` `down` banks) + `--qwen4-fp16-state delta` + `--qwen4-dflash-block 8` (`3.02` avg accept/block) is the most reliable default (**`131.12 tok/s`** confirmed head-to-head vs `102.91 tok/s` with `adaptive=true` at `2.54` accept/block).
+- **Optional peak tweaks on a quiet desktop (`13.9+ GiB` free)**: try `--qwen4-expert-uva-banks 6` with `--qwen4-dflash-format nvfp4q4` (`135.01 tok/s`, or `--qwen4-dflash-vocab-limit 32768` to save `~38 MiB` VRAM), or `--qwen4-fp16-state all --qwen4-dflash-adaptive true`.
+
+Recommended 16 GiB Windows WSL2 launch flags (`--qwen4-expert-uva-layers -1` auto-spills 8 `down` banks in `~32s` startup):
 
 ```bash
 eos serve \
@@ -255,7 +261,7 @@ eos serve \
   --max-length 16384
 ```
 
-*(Swap `--qwen4-dflash-format nvfp4q4 --qwen4-expert-uva-banks 6` if you prefer peak open-ended code/GLSL speed at `94.71 tok/s`.)*
+*(On a quiet desktop with `>= 13.9 GiB` free VRAM, swap `--qwen4-dflash-format nvfp4q4 --qwen4-expert-uva-banks 6` for `135.01 tok/s` avg.)*
 
 ## Reproducible Long-Context & MTP Benchmark (Ferrous Wheel)
 
