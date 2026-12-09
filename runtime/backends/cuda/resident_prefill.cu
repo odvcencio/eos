@@ -67,31 +67,68 @@ static __device__ __forceinline__ void tq3_short_matvec(
         }
     }
 
+    __shared__ __align__(16) uint4 sW[4][24];
+    const bool useVec4 = ((group_count & 3) == 0) &&
+                         ((((size_t)packed[0] | (size_t)(RowsPerWarp > 1 && hasRow[1] ? packed[1] : packed[0])) & 15u) == 0);
+
     if (count == 1) {
         const int off0 = (tokens ? tokens[first] : first) * vecStride + lane;
         float s0[RowsPerWarp] = {};
-        #pragma unroll 1
-        for (int g = 0; g < group_count; ++g) {
-            unsigned int w0[RowsPerWarp], w1[RowsPerWarp];
-            #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) {
-                const unsigned int* words = reinterpret_cast<const unsigned int*>(packed[r] + g * 48);
-                w0[r] = __ldg(words + word);
-                w1[r] = shift > 20 ? __ldg(words + word + 1) : 0u;
+        if (useVec4 && RowsPerWarp <= 2) {
+            unsigned int* sU = reinterpret_cast<unsigned int*>(&sW[warp][0]);
+            const uint4* vecPtr = (lane < 12) ? (reinterpret_cast<const uint4*>(packed[0]) + lane)
+                : ((RowsPerWarp > 1 && hasRow[1] && lane < 24) ? (reinterpret_cast<const uint4*>(packed[1]) + (lane - 12)) : nullptr);
+            #pragma unroll 1
+            for (int g4 = 0; g4 < group_count; g4 += 4) {
+                if (vecPtr) sW[warp][lane] = __ldg(vecPtr + (g4 >> 2) * 12);
+                __syncwarp();
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int g = g4 + k;
+                    const float4 x = __ldg(input4 + off0 + 32 * g);
+                    #pragma unroll
+                    for (int r = 0; r < RowsPerWarp; ++r) {
+                        if (!hasRow[r]) continue;
+                        const unsigned int* words = sU + r * 48 + k * 12;
+                        const unsigned int w0 = words[word];
+                        const unsigned int w1 = shift > 20 ? words[word + 1] : 0u;
+                        const unsigned int codes = __funnelshift_r(w0, w1, shift);
+                        const float norm = preloadNorms ? __shfl_sync(0xffffffffu, preloadedNorm[r], g)
+                            : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + rowIdx[r] * group_count + g))
+                                             : __ldg(reinterpret_cast<const float*>(norms) + rowIdx[r] * group_count + g));
+                        const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
+                        const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
+                        const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
+                        const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
+                        s0[r] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                    }
+                }
+                if (g4 + 4 < group_count) __syncwarp();
             }
-            const float4 x = __ldg(input4 + off0 + 32 * g);
-            #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) {
-                if (!hasRow[r]) continue;
-                const unsigned int codes = __funnelshift_r(w0[r], w1[r], shift);
-                const float norm = preloadNorms ? __shfl_sync(0xffffffffu, preloadedNorm[r], g)
-                    : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + rowIdx[r] * group_count + g))
-                                     : __ldg(reinterpret_cast<const float*>(norms) + rowIdx[r] * group_count + g));
-                const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
-                const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
-                const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
-                const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                s0[r] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+        } else {
+            #pragma unroll 1
+            for (int g = 0; g < group_count; ++g) {
+                unsigned int w0[RowsPerWarp], w1[RowsPerWarp];
+                #pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    const unsigned int* words = reinterpret_cast<const unsigned int*>(packed[r] + g * 48);
+                    w0[r] = __ldg(words + word);
+                    w1[r] = shift > 20 ? __ldg(words + word + 1) : 0u;
+                }
+                const float4 x = __ldg(input4 + off0 + 32 * g);
+                #pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    if (!hasRow[r]) continue;
+                    const unsigned int codes = __funnelshift_r(w0[r], w1[r], shift);
+                    const float norm = preloadNorms ? __shfl_sync(0xffffffffu, preloadedNorm[r], g)
+                        : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + rowIdx[r] * group_count + g))
+                                         : __ldg(reinterpret_cast<const float*>(norms) + rowIdx[r] * group_count + g));
+                    const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
+                    const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
+                    const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
+                    const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
+                    s0[r] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                }
             }
         }
         #pragma unroll
@@ -109,31 +146,67 @@ static __device__ __forceinline__ void tq3_short_matvec(
         const int off0 = (tokens ? tokens[first] : first) * vecStride + lane;
         const int off1 = (tokens ? tokens[first + 1] : first + 1) * vecStride + lane;
         float s0[RowsPerWarp] = {}, s1[RowsPerWarp] = {};
-        #pragma unroll 1
-        for (int g = 0; g < group_count; ++g) {
-            unsigned int w0[RowsPerWarp], w1[RowsPerWarp];
-            #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) {
-                const unsigned int* words = reinterpret_cast<const unsigned int*>(packed[r] + g * 48);
-                w0[r] = __ldg(words + word);
-                w1[r] = shift > 20 ? __ldg(words + word + 1) : 0u;
+        if (useVec4 && RowsPerWarp <= 2) {
+            unsigned int* sU = reinterpret_cast<unsigned int*>(&sW[warp][0]);
+            const uint4* vecPtr = (lane < 12) ? (reinterpret_cast<const uint4*>(packed[0]) + lane)
+                : ((RowsPerWarp > 1 && hasRow[1] && lane < 24) ? (reinterpret_cast<const uint4*>(packed[1]) + (lane - 12)) : nullptr);
+            #pragma unroll 1
+            for (int g4 = 0; g4 < group_count; g4 += 4) {
+                if (vecPtr) sW[warp][lane] = __ldg(vecPtr + (g4 >> 2) * 12);
+                __syncwarp();
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int g = g4 + k;
+                    const int gOff = 32 * g;
+                    const float4 x0 = __ldg(input4 + off0 + gOff);
+                    const float4 x1 = __ldg(input4 + off1 + gOff);
+                    #pragma unroll
+                    for (int r = 0; r < RowsPerWarp; ++r) {
+                        if (!hasRow[r]) continue;
+                        const unsigned int* words = sU + r * 48 + k * 12;
+                        const unsigned int w0 = words[word];
+                        const unsigned int w1 = shift > 20 ? words[word + 1] : 0u;
+                        const unsigned int codes = __funnelshift_r(w0, w1, shift);
+                        const float norm = preloadNorms ? __shfl_sync(0xffffffffu, preloadedNorm[r], g)
+                            : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + rowIdx[r] * group_count + g))
+                                             : __ldg(reinterpret_cast<const float*>(norms) + rowIdx[r] * group_count + g));
+                        const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
+                        const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
+                        const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
+                        const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
+                        s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
+                        s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+                    }
+                }
+                if (g4 + 4 < group_count) __syncwarp();
             }
-            const int gOff = 32 * g;
-            const float4 x0 = __ldg(input4 + off0 + gOff);
-            const float4 x1 = __ldg(input4 + off1 + gOff);
-            #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) {
-                if (!hasRow[r]) continue;
-                const unsigned int codes = __funnelshift_r(w0[r], w1[r], shift);
-                const float norm = preloadNorms ? __shfl_sync(0xffffffffu, preloadedNorm[r], g)
-                    : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + rowIdx[r] * group_count + g))
-                                     : __ldg(reinterpret_cast<const float*>(norms) + rowIdx[r] * group_count + g));
-                const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
-                const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
-                const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
-                const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+        } else {
+            #pragma unroll 1
+            for (int g = 0; g < group_count; ++g) {
+                unsigned int w0[RowsPerWarp], w1[RowsPerWarp];
+                #pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    const unsigned int* words = reinterpret_cast<const unsigned int*>(packed[r] + g * 48);
+                    w0[r] = __ldg(words + word);
+                    w1[r] = shift > 20 ? __ldg(words + word + 1) : 0u;
+                }
+                const int gOff = 32 * g;
+                const float4 x0 = __ldg(input4 + off0 + gOff);
+                const float4 x1 = __ldg(input4 + off1 + gOff);
+                #pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    if (!hasRow[r]) continue;
+                    const unsigned int codes = __funnelshift_r(w0[r], w1[r], shift);
+                    const float norm = preloadNorms ? __shfl_sync(0xffffffffu, preloadedNorm[r], g)
+                        : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + rowIdx[r] * group_count + g))
+                                         : __ldg(reinterpret_cast<const float*>(norms) + rowIdx[r] * group_count + g));
+                    const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
+                    const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
+                    const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
+                    const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
+                    s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
+                    s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+                }
             }
         }
         #pragma unroll
@@ -157,33 +230,71 @@ static __device__ __forceinline__ void tq3_short_matvec(
         const int off1 = (tokens ? tokens[first + 1] : first + 1) * vecStride + lane;
         const int off2 = (tokens ? tokens[first + 2] : first + 2) * vecStride + lane;
         float s0[RowsPerWarp] = {}, s1[RowsPerWarp] = {}, s2[RowsPerWarp] = {};
-        #pragma unroll 1
-        for (int g = 0; g < group_count; ++g) {
-            unsigned int w0[RowsPerWarp], w1[RowsPerWarp];
-            #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) {
-                const unsigned int* words = reinterpret_cast<const unsigned int*>(packed[r] + g * 48);
-                w0[r] = __ldg(words + word);
-                w1[r] = shift > 20 ? __ldg(words + word + 1) : 0u;
+        if (useVec4 && RowsPerWarp <= 2) {
+            unsigned int* sU = reinterpret_cast<unsigned int*>(&sW[warp][0]);
+            const uint4* vecPtr = (lane < 12) ? (reinterpret_cast<const uint4*>(packed[0]) + lane)
+                : ((RowsPerWarp > 1 && hasRow[1] && lane < 24) ? (reinterpret_cast<const uint4*>(packed[1]) + (lane - 12)) : nullptr);
+            #pragma unroll 1
+            for (int g4 = 0; g4 < group_count; g4 += 4) {
+                if (vecPtr) sW[warp][lane] = __ldg(vecPtr + (g4 >> 2) * 12);
+                __syncwarp();
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int g = g4 + k;
+                    const int gOff = 32 * g;
+                    const float4 x0 = __ldg(input4 + off0 + gOff);
+                    const float4 x1 = __ldg(input4 + off1 + gOff);
+                    const float4 x2 = __ldg(input4 + off2 + gOff);
+                    #pragma unroll
+                    for (int r = 0; r < RowsPerWarp; ++r) {
+                        if (!hasRow[r]) continue;
+                        const unsigned int* words = sU + r * 48 + k * 12;
+                        const unsigned int w0 = words[word];
+                        const unsigned int w1 = shift > 20 ? words[word + 1] : 0u;
+                        const unsigned int codes = __funnelshift_r(w0, w1, shift);
+                        const float norm = preloadNorms ? __shfl_sync(0xffffffffu, preloadedNorm[r], g)
+                            : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + rowIdx[r] * group_count + g))
+                                             : __ldg(reinterpret_cast<const float*>(norms) + rowIdx[r] * group_count + g));
+                        const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
+                        const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
+                        const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
+                        const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
+                        s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
+                        s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+                        s2[r] += (c0 * x2.x + c1 * x2.y + c2 * x2.z + c3 * x2.w) * norm;
+                    }
+                }
+                if (g4 + 4 < group_count) __syncwarp();
             }
-            const int gOff = 32 * g;
-            const float4 x0 = __ldg(input4 + off0 + gOff);
-            const float4 x1 = __ldg(input4 + off1 + gOff);
-            const float4 x2 = __ldg(input4 + off2 + gOff);
-            #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) {
-                if (!hasRow[r]) continue;
-                const unsigned int codes = __funnelshift_r(w0[r], w1[r], shift);
-                const float norm = preloadNorms ? __shfl_sync(0xffffffffu, preloadedNorm[r], g)
-                    : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + rowIdx[r] * group_count + g))
-                                     : __ldg(reinterpret_cast<const float*>(norms) + rowIdx[r] * group_count + g));
-                const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
-                const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
-                const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
-                const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
-                s2[r] += (c0 * x2.x + c1 * x2.y + c2 * x2.z + c3 * x2.w) * norm;
+        } else {
+            #pragma unroll 1
+            for (int g = 0; g < group_count; ++g) {
+                unsigned int w0[RowsPerWarp], w1[RowsPerWarp];
+                #pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    const unsigned int* words = reinterpret_cast<const unsigned int*>(packed[r] + g * 48);
+                    w0[r] = __ldg(words + word);
+                    w1[r] = shift > 20 ? __ldg(words + word + 1) : 0u;
+                }
+                const int gOff = 32 * g;
+                const float4 x0 = __ldg(input4 + off0 + gOff);
+                const float4 x1 = __ldg(input4 + off1 + gOff);
+                const float4 x2 = __ldg(input4 + off2 + gOff);
+                #pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    if (!hasRow[r]) continue;
+                    const unsigned int codes = __funnelshift_r(w0[r], w1[r], shift);
+                    const float norm = preloadNorms ? __shfl_sync(0xffffffffu, preloadedNorm[r], g)
+                        : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + rowIdx[r] * group_count + g))
+                                         : __ldg(reinterpret_cast<const float*>(norms) + rowIdx[r] * group_count + g));
+                    const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
+                    const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
+                    const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
+                    const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
+                    s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
+                    s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+                    s2[r] += (c0 * x2.x + c1 * x2.y + c2 * x2.z + c3 * x2.w) * norm;
+                }
             }
         }
         #pragma unroll

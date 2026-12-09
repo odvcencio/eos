@@ -183,7 +183,7 @@ Metal 4 kernel microbenchmarks on Apple M4 Pro (`TestQwen4MetalBatchProfile`, `v
 
 - All `198` CUDA kernel entry points across `delta_net_prefill_sm80.ptx`, `resident_prefill_sm80.ptx`, `qwen4_dflash_sm80.ptx`, `routed_q4.ptx` (`sm_120`), and `qwen4_nvfp4_sm120.ptx` (`sm_120a`) audit cleanly with `ptxas -v` at **`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`**.
 - **Blackwell `sm_120a` & Resident Target Kernel Upgrades**:
-  - Native `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` NVFP4 (`TestQwen4CUDANVFP4MMAExactParity`: `maxAbs=0.000e+00` up to `32x128`, `maxRel=1.381e-04` at `2048x2048`), multi-mode shared expert (`bf16` / `q4` / `nvfp4`, `TestQwen4CUDASharedExpertModesParity` `maxDiff <= 8.619e-05`), and fused TQ3 Gate+Up+SwiGLU+Rotate (`TestQwen4CUDATQ3FusedGateUpBench`: `97.5 us` fused vs `98.6 us` split, `maxDiff=0.000e+00`).
+  - Native `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` NVFP4 (`TestQwen4CUDANVFP4MMAExactParity`: `maxAbs=0.000e+00` up to `32x128`, `maxRel=1.381e-04` at `2048x2048`), multi-mode shared expert (`bf16` / `q4` / `nvfp4`, `TestQwen4CUDASharedExpertModesParity` `maxDiff <= 8.619e-05`), coalesced `uint4` 4-group warp-staged TQ3 short-batch streaming (`tq3_40` **`-12.4%`** at `n=8` with `0` register spills), and fused TQ3 Gate+Up+SwiGLU+Rotate (`TestQwen4CUDATQ3FusedGateUpBench`: **`85.6 us`** fused vs `90.7 us` split, `maxDiff=0.000e+00`).
   - Zero-copy shadow-bank DeltaNet speculative verify (`TestQwen4CUDAShadowPingPongVerifyN8`: `n=6` full accept + `n=8` partial rollback, 100% bit-exact), `64 MiB` hot PLE/embedding GPU cache default when `ResidentPrefill` is enabled, and `B=2..16` batch parity (`TestQwen4CUDABatchParity`, `maxDiff=0`).
 - **Native CUDA + Metal 4 DFlash2** (`--qwen4-dflash-format bf16|q4mlp|q4|nvfp4|nvfp4mlp`, `--qwen4-dflash-adaptive auto|true|false`, `--qwen4-dflash-tree off|auto|1fork`, `--qwen4-dflash-vocab-limit`, `--qwen4-dflash-prompt-lookup`):
   - **2-slice `sm_80+` BF16**, **INT8 TC8 Q4**, and **Blackwell `sm_120a` NVFP4** tensor-core GEMMs, fused `conv_res_rmsnorm`, on-GPU RoPE + block fill, 4-warp Split-K ring attention with `ringCap = SlidingWindow + 8` guard slots, **Overlapped Layer-35 Tap-Commit** (`commitStream` fork/join; `TestQwen4CUDADFlash2OverlapCommitParity` full-accept 100% bit-exact), **Pinned-UVA On-GPU Top-16 Candidate Selector**, **0 ms Prompt-Lookup Bypass** (`>= 4` matching tokens), **1-Fork / 2-Branch Speculative Tree Verify** (`TestQwen4CUDATreeVerify1ForkParity`), and **Continuous Batching × DFlash2** (`--qwen4-batch-dflash`).
@@ -198,11 +198,11 @@ Metal 4 kernel microbenchmarks on Apple M4 Pro (`TestQwen4MetalBatchProfile`, `v
 
 | Batch `n` | `bf16` 40L | `bf16_tc8` 40L | `q4` 40L | `nvfp4` 40L | `tq3_40` | `vocab` | `shared40` (`bf16`/`q4`/`nvfp4`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `1` (decode) | **`3.33 ms`** | `3.33 ms` | `3.68 ms` | `3.57 ms` | `1.02 ms` | `0.36 ms` | `0.19` / `0.54` / `0.43 ms` |
-| `2` (`MTP-1` verify) | **`4.94 ms`** | `5.12 ms` | `5.01 ms` | `5.09 ms` | `1.94 ms` | `0.49 ms` | `0.30` / `0.37` / `0.45 ms` |
-| `4` (`blk=4` verify) | `7.59 ms` | `7.69 ms` | **`7.57 ms`** | `7.65 ms` | `4.09 ms` | `0.50 ms` | `0.39` / `0.38` / `0.45 ms` |
-| `6` (`blk=6` verify) | `10.41 ms` | `10.41 ms` | **`10.28 ms`** | `10.36 ms` | `6.56 ms` | `0.51 ms` | `0.51` / `0.38` / `0.46 ms` |
-| `8` (`blk=8` verify) | `11.95 ms` | `11.92 ms` | **`11.78 ms`** | `11.86 ms` | `7.83 ms` | `0.51 ms` | `0.55` / `0.38` / `0.46 ms` |
+| `1` (decode) | **`3.31 ms`** | `3.31 ms` | `3.66 ms` | `3.55 ms` | `1.02 ms` | `0.36 ms` | `0.19` / `0.54` / `0.43 ms` |
+| `2` (`MTP-1` verify) | **`4.87 ms`** | `5.05 ms` | `4.94 ms` | `5.02 ms` | `1.90 ms` | `0.49 ms` | `0.30` / `0.36` / `0.45 ms` |
+| `4` (`blk=4` verify) | `6.88 ms` | `6.99 ms` | **`6.86 ms`** | `6.95 ms` | **`3.41 ms`** | `0.50 ms` | `0.39` / `0.37` / `0.45 ms` |
+| `6` (`blk=6` verify) | `9.40 ms` | `9.41 ms` | **`9.27 ms`** | `9.35 ms` | **`5.57 ms`** | `0.51 ms` | `0.51` / `0.37` / `0.46 ms` |
+| `8` (`blk=8` verify) | `10.89 ms` | `10.87 ms` | **`10.72 ms`** | `10.80 ms` | **`6.79 ms`** | `0.51 ms` | `0.55` / `0.37` / `0.46 ms` |
 
 - `TestQwen4ProductionProfile` prefill (`tokens=512`, `groups=354`, synthetic TQ3-log8): `131.90 ms` (`3,881.7 tok/s`).
 
@@ -230,13 +230,14 @@ On 16 GiB Windows GPUs where desktop WDDM reserves ~1.3–2.0 GiB of VRAM, leavi
 | `uva-layers=3` (6 banks: 3G+3D) / `q4` + `vocab=65536` | `66.35 tok/s` | `75.49` | `45.79` | `90.28` | `117.58` | `15,015` / `981 MiB` |
 | `uva-layers=-1` (**`auto` -> 8 `down` banks**) / `q4` + `vocab=65536` | `131.12 tok/s` | `105.54` | `83.14` | `224.08` | `111.71` | `15,298` / `698 MiB` |
 | **`uva-layers=-1` (`auto`) / `q4` + `vocab=0`** (**recommended safe default**, `16K` ctx) | **`160.60–179.94 tok/s`** | `181.83` | `117.40` | `212.00` | `208.54` | `14,684` / `1,312 MiB` |
-| `uva-layers=0` (**`80/80` pure GDDR7**, `0` UVA, `fp16-state=all`, `4K` ctx) / `q4` + `vocab=0` | `162.17–175.40 tok/s` | `231.15` | `100.02` | `186.62` | `185.06` | `15,332` / `664 MiB` |
+| `uva-layers=0` (**`80/80` pure GDDR7**, `0` UVA, `fp16-state=all`, `4K` ctx) / `q4` (`shared=q4`) + `vocab=0` | `212.60 tok/s` | `207.40` | `125.43` | `267.17` | `250.40` | `15,370` / `626 MiB` |
+| **`uva-layers=0` (`80/80` pure GDDR7, `0` UVA, `fp16-state=all`, `4K` ctx) / `nvfp4q4` + `adaptive` + `vocab=0`** | **`224.31 tok/s`** | `229.58` | `156.45` | `263.69` | `247.54` | `15,484` / `512 MiB` |
 | `uva-banks=1` (**`79/80` GDDR7**, `98 MiB` UVA, `fp16-state=all`, `4K` ctx) / `q4` + `block=8` + `vocab=0` | **`223.91–224.67 tok/s`** | `225.72` | `149.17` | `266.41` | `257.38` | `15,388` / `608 MiB` |
-| **`uva-banks=1` (`98 MiB` UVA, `fp16-state=all`, `4K` ctx) / `nvfp4q4` + `adaptive` + `vocab=0`** (**peak**) | **`219.53–229.32 tok/s`** | **`239.48`** | **`163.85`** | **`271.77`** | **`260.99`** | `15,403` / `593 MiB` |
+| **`uva-banks=1` (`98 MiB` UVA, `fp16-state=all`, `4K` ctx) / `nvfp4q4` + `adaptive` + `vocab=0`** (**peak**) | **`218.89–229.32 tok/s`** | **`242.08`** | **`163.85`** | **`271.77`** | **`268.02`** | `15,461` / `535 MiB` |
 
-*(Row `math`/`glsl`/`counting`/`verbatim` on `auto + vocab=0` shows the `179.94 tok/s` `1,312 MiB` free run; `160.60 tok/s` was measured with `2,123 MiB` desktop idle VRAM. Peak `260.99` verbatim in the bottom group was with fixed `block=8`, where `nvfp4q4` averaged `225.56 tok/s`; `adaptive=true` peaked at `229.32 tok/s` avg with `242.19` verbatim.)*
+*(Row `math`/`glsl`/`counting`/`verbatim` on `auto + vocab=0` shows the `179.94 tok/s` `1,312 MiB` free run; with the updated TQ3 kernels `confirm_auto_q4_delta_v0_nv` verified `171.91 tok/s` at `16.06 ms` verify and `1,061 MiB` free. In the bottom peak row, `nvfp4q4` + `adaptive=true` with `shared=nvfp4` hit `242.08` math / `163.85` GLSL / `228.12` avg; `268.02` verbatim was with `shared=q4` at `227.44` avg; `271.77` counting / `229.32` avg peaked prior to `shared=q4`.)*
 
-Tuning notes from the full RTX 5070 Ti sweep (`EOS_QWEN4_GRAPH_FORK=1` and `--qwen4-dflash-tree 1fork` were also tested and did not beat default on 16 GiB WDDM):
+Tuning notes from the full RTX 5070 Ti sweep (`EOS_QWEN4_GRAPH_FORK=1`, `--qwen4-dflash-tree 1fork`, `--qwen4-shared-format q4`, and `EOS_DFLASH_MIN_CUM_PROB` `0.04`/`0.12` were also tested and did not beat default `nvfp4` shared / `0.08`):
 - **Cold startup**: parallel `compactTQ3Bank` compaction + bounded 1-deep pinned/VRAM bank prefetch cut cold startup on RTX 5070 Ti from `40–41s` to **`~32–35s`**.
 - **Skip `--qwen4-dflash-vocab-limit 65536` (`0` is both lighter and faster)**: `--qwen4-dflash-vocab-limit 0` drops the extra `75.5 MiB` shortlist table (`total_device_buffer_bytes` `290.9 -> 215.1 MiB`), keeps `1.16–1.30 ms` fused TC8 `TopK16` drafting over the full 248K vocabulary, and avoids pushing `ResidentDraft` near Windows WDDM eviction thresholds.
 - **Desktop WDDM safety vs. peak throughput**: because Windows desktop apps fluctuate idle VRAM by `~500–600 MiB` (`13.4–14.5 GiB` free), `--qwen4-expert-uva-layers -1 --qwen4-fp16-state delta --qwen4-dflash-vocab-limit 0 --max-length 16384` is the safest everyday default (`160.6–179.9 tok/s`, `1.16–1.31 GiB` free VRAM). When desktop idle free VRAM is `>= 14.3 GiB`, switching to `--qwen4-expert-uva-banks 1 --qwen4-fp16-state all --max-length 4096` keeps `79/80` expert banks (`98 MiB` UVA) in GDDR7 for **`220–229 tok/s`**.
