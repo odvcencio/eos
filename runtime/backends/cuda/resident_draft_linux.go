@@ -28,11 +28,12 @@ type residentDraftState struct {
 	pleRegions          []draftStateRegion
 	shadowConv          []uint64
 	shadowRecurrent     []uint64
-	convStateBytes      int
-	recurrentStateBytes int
-	pingPongEnabled     bool
-	pingPongBank        int
-	hostStaging         []float32
+	convStateBytes          int
+	recurrentStateBytes     int
+	pingPongEnabled         bool
+	pingPongBank            int
+	useBatchReadout         bool
+	hostStaging             []float32
 	bytes               int
 	graphs                  [residentVerifyLimit + 1]uintptr
 	shadowGraphs            [residentVerifyLimit + 1]uintptr
@@ -734,13 +735,17 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 	workBytes := 4 * (work.deltaCount*work.deltaWords + len(m.routedDecode.pleLayers)*work.pleWords)
 	aliasedWork := takeContiguous(workBytes)
 
+	useBatchReadout := m.residual.hasShortKernels(residentVerifyLimit)
+	useTC8Greedy := useBatchReadout && m.delta != nil && m.delta.projectTC8 != 0 && m.vocabGreedyTC8 != 0 && m.vocabWeights&7 == 0 && m.delta.quantized&15 == 0
 	logitBytes := 0
 	partialBytes := 0
-	if m.residual.hasShortKernels(residentVerifyLimit) {
-		logitBytes = 4 * m.vocabRows * residentVerifyLimit
+	if useBatchReadout {
 		partialBytes = 128 * 3 * 4 * residentVerifyLimit
+		if !useTC8Greedy {
+			logitBytes = 4 * m.vocabRows * residentVerifyLimit
+		}
 	}
-	aliasedLogits := takeContiguous(logitBytes + partialBytes)
+	aliasedPartials := takeContiguous(logitBytes + partialBytes)
 
 	// Pack each DeltaNet layer's recurrent state (2 MiB) and conv history (96 KiB) separately
 	// into prefill workspace tails so 100% of layers fit with zero extra VRAM allocation,
@@ -757,7 +762,6 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 	var regions []draftStateRegion
 	var pleRegions []draftStateRegion
 	var allocSpans []srcSpan
-	allShadowContig := recurrentStateBytes > 0 && s.allocation != 0
 	for layer, addr := range s.state {
 		if addr == 0 {
 			continue
@@ -767,7 +771,6 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 			shadowRecurrent[layer] = dst
 			regions = append(regions, draftStateRegion{state: recurAddr, saved: dst, bytes: recurrentStateBytes})
 		} else {
-			allShadowContig = false
 			allocSpans = append(allocSpans, srcSpan{addr: recurAddr, bytes: recurrentStateBytes, layer: layer})
 		}
 	}
@@ -779,7 +782,6 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 			shadowConv[layer] = dst
 			regions = append(regions, draftStateRegion{state: addr, saved: dst, bytes: convStateBytes})
 		} else {
-			allShadowContig = false
 			allocSpans = append(allocSpans, srcSpan{addr: addr, bytes: convStateBytes, isConv: true, layer: layer})
 		}
 	}
@@ -813,8 +815,8 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 	}
 	v := &residentDraftState{work: work, shadowConv: shadowConv, shadowRecurrent: shadowRecurrent,
 		convStateBytes: convStateBytes, recurrentStateBytes: recurrentStateBytes,
-		hostStaging: make([]float32, stagingWords), bytes: stateBytes + stagingBytes}
-	if logitBytes != 0 && aliasedLogits == 0 {
+		useBatchReadout: useBatchReadout, hostStaging: make([]float32, stagingWords), bytes: stateBytes + stagingBytes}
+	if partialBytes != 0 && aliasedPartials == 0 {
 		v.bytes += logitBytes + partialBytes
 	}
 	const cudaOutOfMemory = 2
@@ -860,19 +862,30 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 			return errors.Join(err, routedCUDAError("free incomplete Qwen4 draft snapshot", r.d.free(v.allocation)))
 		}
 	}
-	// Enable zero-copy n=2 ping-pong by default when all DeltaNet shadow states pack into prefill scratch
-	// (eliminates 62.8 MB snapshot copies, 30 saveDraftDeltaWork launches, and rollback recurrence replay).
-	if os.Getenv("EOS_QWEN4_PING_PONG") != "0" && allShadowContig && v.work.base != 0 && m.delta != nil && m.delta.convPairSplit != 0 && m.delta.recurrentPairSplit != 0 {
+	// Enable zero-copy ping-pong and shadow-bank speculative verify whenever all active
+	// DeltaNet shadow conv + recurrent states are allocated (whether aliased in prefill scratch
+	// tails or allocated in v.allocation on 40-layer models).
+	allShadowReady := recurrentStateBytes > 0 && s.allocation != 0
+	for layer, addr := range s.state {
+		if addr != 0 && (v.shadowConv[layer] == 0 || v.shadowRecurrent[layer] == 0) {
+			allShadowReady = false
+			break
+		}
+	}
+	if os.Getenv("EOS_QWEN4_PING_PONG") != "0" && allShadowReady && v.work.base != 0 && m.delta != nil && m.delta.convPairSplit != 0 && m.delta.recurrentPairSplit != 0 {
 		v.pingPongEnabled = true
 	}
 	v.control = v.allocation + uint64(stateBytes)
-	if logitBytes != 0 {
-		if aliasedLogits != 0 {
-			v.logits = aliasedLogits
+	if partialBytes != 0 {
+		base := aliasedPartials
+		if base == 0 {
+			base = v.control + uint64(stagingBytes)
+		}
+		if logitBytes != 0 {
+			v.logits = base
 			v.partial = v.logits + uint64(logitBytes)
 		} else {
-			v.logits = v.control + uint64(stagingBytes)
-			v.partial = v.logits + uint64(logitBytes)
+			v.partial = base
 		}
 	}
 	r.allocations = append(r.allocations, v.allocation)
@@ -955,11 +968,11 @@ func (s *deltaNetDecodeSession) enqueueDraftReadoutsBody(n int, pingPongFlagAddr
 func (s *deltaNetDecodeSession) enqueueDraftReadoutsBodyTree(n int, pingPongFlagAddr uint64, tree residentTreeForwardCfg) error {
 	m, v := s.model, s.draft
 	inputAddr, rotaryAddr, pleAddrs := s.draftStagingAddresses(n)
-	deferLast := v.logits != 0 && m.residual.hasShortKernels(n)
+	deferLast := v.useBatchReadout && m.residual.hasShortKernels(n)
 	if err := s.enqueueResidentPrefillWithInputsBankTree(n, v.control, v.control+4, inputAddr, rotaryAddr, pleAddrs, deferLast, pingPongFlagAddr, tree); err != nil {
 		return err
 	}
-	if v.logits != 0 {
+	if v.useBatchReadout {
 		r, mix, weights := m.r, m.residual, m.greedyReadout
 		if deferLast {
 			if err := mix.injectBeforeMix(r, weights, m.prefillStack.streams, m.prefill.out, n); err != nil {
@@ -981,6 +994,9 @@ func (s *deltaNetDecodeSession) enqueueDraftReadoutsBodyTree(n int, pingPongFlag
 			if quantized {
 				return m.enqueueVocabGreedyTC8(m.delta.quantized, m.delta.inputScales, v.partial, v.control+8, n)
 			}
+		}
+		if v.logits == 0 {
+			return fmt.Errorf("CUDA draft readout logits buffer unavailable")
 		}
 		if n >= 4 && m.delta != nil {
 			quantized, qErr := m.delta.quantizeInput(r, mix.mixed, r.hidden, n)

@@ -226,19 +226,23 @@ On 16 GiB Windows GPUs where desktop WDDM reserves ~1.3–2.0 GiB of VRAM, leavi
 
 | Config (`uva` / `dflash`) | Non-Warmup Avg | `math` | `glsl` | `counting` | `verbatim` | VRAM Used / Free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `uva-layers=0` / `q4` (WDDM thrashing) | `29.57 tok/s` | `44.74` | `18.17` | `45.29` | `50.77` | `15,260` / `736 MiB` |
-| `uva-layers=3` (6 banks: 3G+3D) / `q4` | `66.35 tok/s` | `75.49` | `45.79` | `90.28` | `117.58` | `15,015` / `981 MiB` |
-| `uva-layers=-1` (**`auto` -> 8 `down` banks**) / `q4` (confirmed) | **`131.12 tok/s`** | `105.54` | `83.14` | **`224.08`** | `111.71` | `15,298` / `698 MiB` |
-| `uva-layers=-1` (`auto` -> 8 `down` banks) / `nvfp4q4` | `91.87 tok/s` | `74.87` | `77.12` | `116.10` | `136.69` | `15,411` / `585 MiB` |
-| **`uva-banks=6` (6 `down` banks, 0.57 GiB) / `nvfp4q4`** (`13.9 GiB` free desktop) | **`135.01 tok/s`** | `126.82` | `65.78` | `142.39` | **`205.07`** | `15,449` / `547 MiB` |
-| `uva-banks=6` + `--qwen4-fp16-state all` + `--qwen4-dflash-adaptive true` / `q4` (quiet desktop peak) | **`175.87 tok/s`** | `176.15` | `80.16` | **`236.24`** | **`210.93`** | `15,504` / `492 MiB` |
+| `uva-layers=0` / `q4` + `vocab=65536` (WDDM thrashing) | `29.57 tok/s` | `44.74` | `18.17` | `45.29` | `50.77` | `15,260` / `736 MiB` |
+| `uva-layers=3` (6 banks: 3G+3D) / `q4` + `vocab=65536` | `66.35 tok/s` | `75.49` | `45.79` | `90.28` | `117.58` | `15,015` / `981 MiB` |
+| `uva-layers=-1` (**`auto` -> 8 `down` banks**) / `q4` + `vocab=65536` | `131.12 tok/s` | `105.54` | `83.14` | `224.08` | `111.71` | `15,298` / `698 MiB` |
+| **`uva-layers=-1` (`auto`) / `q4` + `vocab=0`** (**recommended safe default**, `16K` ctx) | **`160.60–179.94 tok/s`** | `181.83` | `117.40` | `212.00` | `208.54` | `14,684` / `1,312 MiB` |
+| `uva-layers=0` (**`80/80` pure GDDR7**, `0` UVA, `fp16-state=all`, `4K` ctx) / `q4` + `vocab=0` | `162.17–175.40 tok/s` | `231.15` | `100.02` | `186.62` | `185.06` | `15,332` / `664 MiB` |
+| `uva-banks=1` (**`79/80` GDDR7**, `98 MiB` UVA, `fp16-state=all`, `4K` ctx) / `q4` + `block=8` + `vocab=0` | **`223.91–224.67 tok/s`** | `225.72` | `149.17` | `266.41` | `257.38` | `15,388` / `608 MiB` |
+| **`uva-banks=1` (`98 MiB` UVA, `fp16-state=all`, `4K` ctx) / `nvfp4q4` + `adaptive` + `vocab=0`** (**peak**) | **`219.53–229.32 tok/s`** | **`239.48`** | **`163.85`** | **`271.77`** | **`260.99`** | `15,403` / `593 MiB` |
+
+*(Row `math`/`glsl`/`counting`/`verbatim` on `auto + vocab=0` shows the `179.94 tok/s` `1,312 MiB` free run; `160.60 tok/s` was measured with `2,123 MiB` desktop idle VRAM. Peak `260.99` verbatim in the bottom group was with fixed `block=8`, where `nvfp4q4` averaged `225.56 tok/s`; `adaptive=true` peaked at `229.32 tok/s` avg with `242.19` verbatim.)*
 
 Tuning notes from the full RTX 5070 Ti sweep (`EOS_QWEN4_GRAPH_FORK=1` and `--qwen4-dflash-tree 1fork` were also tested and did not beat default on 16 GiB WDDM):
-- **Cold startup**: parallel `compactTQ3Bank` compaction + bounded 1-deep pinned/VRAM bank prefetch cut cold startup on RTX 5070 Ti from `40–41s` to **`~32s`** (`31.3–32.5s`).
-- **Desktop WDDM headroom**: Windows desktop apps fluctuate idle free VRAM by `~500 MiB` (`13.4–13.9 GiB` free), so `--qwen4-expert-uva-layers -1` (`8` `down` banks) + `--qwen4-fp16-state delta` + `--qwen4-dflash-block 8` (`3.02` avg accept/block) is the most reliable default (**`131.12 tok/s`** confirmed head-to-head vs `102.91 tok/s` with `adaptive=true` at `2.54` accept/block).
-- **Optional peak tweaks on a quiet desktop (`13.9+ GiB` free)**: try `--qwen4-expert-uva-banks 6` with `--qwen4-dflash-format nvfp4q4` (`135.01 tok/s`, or `--qwen4-dflash-vocab-limit 32768` to save `~38 MiB` VRAM), or `--qwen4-fp16-state all --qwen4-dflash-adaptive true`.
+- **Cold startup**: parallel `compactTQ3Bank` compaction + bounded 1-deep pinned/VRAM bank prefetch cut cold startup on RTX 5070 Ti from `40–41s` to **`~32–35s`**.
+- **Skip `--qwen4-dflash-vocab-limit 65536` (`0` is both lighter and faster)**: `--qwen4-dflash-vocab-limit 0` drops the extra `75.5 MiB` shortlist table (`total_device_buffer_bytes` `290.9 -> 215.1 MiB`), keeps `1.16–1.30 ms` fused TC8 `TopK16` drafting over the full 248K vocabulary, and avoids pushing `ResidentDraft` near Windows WDDM eviction thresholds.
+- **Desktop WDDM safety vs. peak throughput**: because Windows desktop apps fluctuate idle VRAM by `~500–600 MiB` (`13.4–14.5 GiB` free), `--qwen4-expert-uva-layers -1 --qwen4-fp16-state delta --qwen4-dflash-vocab-limit 0 --max-length 16384` is the safest everyday default (`160.6–179.9 tok/s`, `1.16–1.31 GiB` free VRAM). When desktop idle free VRAM is `>= 14.3 GiB`, switching to `--qwen4-expert-uva-banks 1 --qwen4-fp16-state all --max-length 4096` keeps `79/80` expert banks (`98 MiB` UVA) in GDDR7 for **`220–229 tok/s`**.
+- **DeltaNet ping-pong & draft scratch fix**: `residentDraftState` now enables zero-copy `pingPongEnabled` even when 40-layer DeltaNet shadow states spill out of prefill scratch tails into `v.allocation` (tested bit-exact in `TestQwen4CUDAPingPongOverflowAllocationParity`) and skips allocating the `7.95 MiB` unused `v.logits` buffer under fused `vocabGreedyTC8`.
 
-Recommended 16 GiB Windows WSL2 launch flags (`--qwen4-expert-uva-layers -1` auto-spills 8 `down` banks in `~32s` startup):
+Recommended safe everyday 16 GiB Windows WSL2 launch flags (`--qwen4-expert-uva-layers -1` -> `160.6–179.9 tok/s`, `1.16–1.31 GiB` free VRAM, `~32–35s` startup):
 
 ```bash
 eos serve \
@@ -255,13 +259,13 @@ eos serve \
   --qwen4-shared-format nvfp4 \
   --qwen4-dflash-dir "$eos_dflash2" \
   --qwen4-dflash-format q4 \
-  --qwen4-dflash-vocab-limit 65536 \
+  --qwen4-dflash-vocab-limit 0 \
   --qwen4-dflash-prompt-lookup \
   --qwen4-dflash-block 8 \
   --max-length 16384
 ```
 
-*(On a quiet desktop with `>= 13.9 GiB` free VRAM, swap `--qwen4-dflash-format nvfp4q4 --qwen4-expert-uva-banks 6` for `135.01 tok/s` avg.)*
+*(For peak **`220–229 tok/s`** when desktop idle free VRAM is `>= 14.3 GiB`, swap `--qwen4-expert-uva-banks 1 --qwen4-fp16-state all --qwen4-dflash-format nvfp4q4 --qwen4-dflash-adaptive true --max-length 4096`.)*
 
 ## Reproducible Long-Context & MTP Benchmark (Ferrous Wheel)
 

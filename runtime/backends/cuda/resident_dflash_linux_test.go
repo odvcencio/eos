@@ -532,6 +532,18 @@ func TestQwen4CUDAShadowPingPongVerifyN8(t *testing.T) {
 	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
 		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
 	}
+	runShadowPingPongParityTest(t, 512)
+}
+
+func TestQwen4CUDAPingPongOverflowAllocationParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
+		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+	}
+	runShadowPingPongParityTest(t, 10)
+}
+
+func runShadowPingPongParityTest(t *testing.T, prefillToks int) {
+	t.Helper()
 	runSequence := func(pingPong bool) ([]int32, []int32, []int32, error) {
 		if pingPong {
 			_ = os.Unsetenv("EOS_QWEN4_PING_PONG")
@@ -556,7 +568,6 @@ func TestQwen4CUDAShadowPingPongVerifyN8(t *testing.T) {
 			rotaryHalf  = 32
 			maxVisible  = 128
 			vocabSize   = 512
-			prefillToks = 512
 		)
 		spec := turboquant.NewHadamardRoundsWithSeed(backend.RoutedTQ3GroupSize, 3, 3, 91).Spec()
 		rng := rand.New(rand.NewSource(9191))
@@ -735,7 +746,10 @@ func TestQwen4CUDAShadowPingPongVerifyN8(t *testing.T) {
 		}
 		if pingPong && sess.draft != nil {
 			if !sess.draft.pingPongEnabled {
-				t.Fatalf("expected pingPongEnabled=true in shadow test")
+				t.Fatalf("expected pingPongEnabled=true in shadow test (prefillToks=%d)", prefillToks)
+			}
+			if sess.draft.logits != 0 {
+				t.Fatalf("expected unused draft logits buffer skipped under vocabGreedyTC8, got logits=%d", sess.draft.logits)
 			}
 			if len(accFull) != 6 || sess.draft.pingPongBank != 1 {
 				t.Fatalf("expected len(accFull)=6 and pingPongBank=1, got len=%d bank=%d", len(accFull), sess.draft.pingPongBank)
