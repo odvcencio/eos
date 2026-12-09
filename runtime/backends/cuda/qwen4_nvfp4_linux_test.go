@@ -742,17 +742,23 @@ func TestQwen4CUDATQ3FusedGateUpBench(t *testing.T) {
 		t.Fatalf("EnableTQ3PrefillWithTile: %v", err)
 	}
 
-	fusedGateUp, rotateOnly := m.prefill.gateUpSwigluBatch, m.rotateOnlyFn
-	if fusedGateUp == 0 || rotateOnly == 0 {
-		t.Fatalf("missing fused TQ3 kernels gateUp=%v rotateOnly=%v", fusedGateUp, rotateOnly)
+	fusedBatch, fusedVec4, rotateOnly := m.prefill.gateUpSwigluBatch, m.prefill.gateUpSwigluVec4, m.rotateOnlyFn
+	if fusedBatch == 0 || fusedVec4 == 0 || rotateOnly == 0 {
+		t.Fatalf("missing fused TQ3 kernels gateUp=%v gateUpVec4=%v rotateOnly=%v", fusedBatch, fusedVec4, rotateOnly)
 	}
 
 	routes := make([]backend.ExpertRoute, tokens*topK)
 	used := make([]int, numExperts)
 	for i := range routes {
-		e := rng.Intn(numExperts)
-		for used[e] > 0 {
+		var e int
+		if i%topK == 0 {
+			// Force one count=7 colliding expert group to exercise the count>=4 chunked path.
+			e = 0
+		} else {
 			e = rng.Intn(numExperts)
+			for used[e] > 0 {
+				e = rng.Intn(numExperts)
+			}
 		}
 		used[e]++
 		if (i+1)%topK == 0 {
@@ -771,8 +777,9 @@ func TestQwen4CUDATQ3FusedGateUpBench(t *testing.T) {
 	}
 
 	splitOut := make([]float32, tokens*topK*expertWidth)
-	fusedOut := make([]float32, tokens*topK*expertWidth)
-	var splitNs, fusedNs int64
+	fusedBatchOut := make([]float32, tokens*topK*expertWidth)
+	fusedVec4Out := make([]float32, tokens*topK*expertWidth)
+	var splitNs, fusedBatchNs, fusedVec4Ns int64
 
 	if err := m.r.withContext(func() error {
 		if err := routedCUDAError("upload input", m.r.d.upload(b.input, unsafe.Pointer(&inHost[0]), uintptr(4*len(inHost)))); err != nil {
@@ -791,13 +798,13 @@ func TestQwen4CUDATQ3FusedGateUpBench(t *testing.T) {
 			}
 			return m.swigluRotate(b.gate, b.act, expertWidth, tokens*topK)
 		}
-		runFused := func() error {
+		runFused := func(kernel uintptr) error {
 			if err := m.rotateInput(b.input, b.inputRot, hidden, tokens); err != nil {
 				return err
 			}
 			w32, c32, s32, comp := int32(expertWidth), int32(hidden), int32(m.gateBytes), m.tq3-1
 			var active uint64
-			if err := m.r.gpuLaunch(fusedGateUp, (expertWidth+3)/4, groups, 128,
+			if err := m.r.gpuLaunch(kernel, (expertWidth+3)/4, groups, 128,
 				unsafe.Pointer(&m.banks[0][0]), unsafe.Pointer(&b.inputRot), unsafe.Pointer(&b.gate),
 				unsafe.Pointer(&b.groups), unsafe.Pointer(&b.tokenIDs), unsafe.Pointer(&m.centroids),
 				unsafe.Pointer(&w32), unsafe.Pointer(&c32), unsafe.Pointer(&s32), unsafe.Pointer(&comp), unsafe.Pointer(&active)); err != nil {
@@ -815,17 +822,24 @@ func TestQwen4CUDATQ3FusedGateUpBench(t *testing.T) {
 		if err := routedCUDAError("download split", m.r.d.download(unsafe.Pointer(&splitOut[0]), b.act, uintptr(4*len(splitOut)))); err != nil {
 			return err
 		}
-		if err := runFused(); err != nil {
+		if err := runFused(fusedBatch); err != nil {
 			return err
 		}
-		if err := routedCUDAError("download fused", m.r.d.download(unsafe.Pointer(&fusedOut[0]), b.act, uintptr(4*len(fusedOut)))); err != nil {
+		if err := routedCUDAError("download fused batch", m.r.d.download(unsafe.Pointer(&fusedBatchOut[0]), b.act, uintptr(4*len(fusedBatchOut)))); err != nil {
+			return err
+		}
+		if err := runFused(fusedVec4); err != nil {
+			return err
+		}
+		if err := routedCUDAError("download fused vec4", m.r.d.download(unsafe.Pointer(&fusedVec4Out[0]), b.act, uintptr(4*len(fusedVec4Out)))); err != nil {
 			return err
 		}
 
 		const iters = 100
 		for range 10 {
 			_ = runSplit()
-			_ = runFused()
+			_ = runFused(fusedBatch)
+			_ = runFused(fusedVec4)
 		}
 		var syncWord uint32
 		syncGPU := func() error {
@@ -847,29 +861,47 @@ func TestQwen4CUDATQ3FusedGateUpBench(t *testing.T) {
 
 		t1 := time.Now()
 		for range iters {
-			if err := runFused(); err != nil {
+			if err := runFused(fusedBatch); err != nil {
 				return err
 			}
 		}
 		if err := syncGPU(); err != nil {
 			return err
 		}
-		fusedNs = time.Since(t1).Nanoseconds() / iters
+		fusedBatchNs = time.Since(t1).Nanoseconds() / iters
+
+		t2 := time.Now()
+		for range iters {
+			if err := runFused(fusedVec4); err != nil {
+				return err
+			}
+		}
+		if err := syncGPU(); err != nil {
+			return err
+		}
+		fusedVec4Ns = time.Since(t2).Nanoseconds() / iters
 		return nil
 	}); err != nil {
 		t.Fatalf("TQ3 fused gate+up bench: %v", err)
 	}
 
-	var maxDiff float64
+	var maxDiffBatch, maxDiffVec4 float64
 	for i := range splitOut {
-		d := math.Abs(float64(splitOut[i] - fusedOut[i]))
-		if d > maxDiff {
-			maxDiff = d
+		dB := math.Abs(float64(splitOut[i] - fusedBatchOut[i]))
+		if dB > maxDiffBatch {
+			maxDiffBatch = dB
 		}
-		if d > 1e-5 {
-			t.Fatalf("TQ3 fused vs split mismatch idx=%d split=%g fused=%g diff=%g", i, splitOut[i], fusedOut[i], d)
+		if dB > 1e-5 {
+			t.Fatalf("TQ3 fused batch vs split mismatch idx=%d split=%g fused=%g diff=%g", i, splitOut[i], fusedBatchOut[i], dB)
+		}
+		dV := math.Abs(float64(splitOut[i] - fusedVec4Out[i]))
+		if dV > maxDiffVec4 {
+			maxDiffVec4 = dV
+		}
+		if dV > 1e-5 {
+			t.Fatalf("TQ3 fused vec4 vs split mismatch idx=%d split=%g fused=%g diff=%g", i, splitOut[i], fusedVec4Out[i], dV)
 		}
 	}
-	t.Logf("TQ3 Gate+Up+SwiGLU+Rot (toks=%d, topK=%d, groups=%d): split=%.1fus fused=%.1fus (%.2fx), maxDiff=%.3e",
-		tokens, topK, groups, float64(splitNs)/1e3, float64(fusedNs)/1e3, float64(splitNs)/float64(max(1, fusedNs)), maxDiff)
+	t.Logf("TQ3 Gate+Up+SwiGLU+Rot (toks=%d, topK=%d, groups=%d): split=%.1fus fusedBatch=%.1fus fusedVec4=%.1fus (%.2fx vs split), maxDiff(batch=%.3e vec4=%.3e)",
+		tokens, topK, groups, float64(splitNs)/1e3, float64(fusedBatchNs)/1e3, float64(fusedVec4Ns)/1e3, float64(splitNs)/float64(max(1, fusedVec4Ns)), maxDiffBatch, maxDiffVec4)
 }

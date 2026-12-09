@@ -104,37 +104,73 @@ static __device__ void tq3_row_dot2(const unsigned char* __restrict__ weight, in
     float sum[2] = {};
     const unsigned char* rowPtr0 = weight + (size_t)rIdx[0] * rowBytes;
     const unsigned char* rowPtr1 = weight + (size_t)rIdx[1] * rowBytes;
-    #pragma unroll 1
-    for (int group = 0; group < groups; ++group) {
-        const int off = group * 48;
-        const unsigned int* p0 = reinterpret_cast<const unsigned int*>(rowPtr0 + off);
-        const unsigned int* p1 = reinterpret_cast<const unsigned int*>(rowPtr1 + off);
-        const unsigned int w0_0 = __ldg(p0 + word);
-        const unsigned int t0_0 = shift > 20 ? __ldg(p0 + word + 1) : 0u;
-        const unsigned int w0_1 = __ldg(p1 + word);
-        const unsigned int t0_1 = shift > 20 ? __ldg(p1 + word + 1) : 0u;
-        const float4 value = __ldg(x4 + group * 32 + lane);
-        {
-            const unsigned int codes = __funnelshift_r(w0_0, t0_0, shift);
-            const float norm = preloadNorms ? __shfl_sync(0xffffffffu, pn[0], group)
-                : (log8 ? __ldg(centroids + 8 + __ldg(norms + rIdx[0] * groups + group))
-                        : __ldg(reinterpret_cast<const float*>(norms) + rIdx[0] * groups + group));
-            const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
-            const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
-            const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
-            const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-            sum[0] += (c0 * value.x + c1 * value.y + c2 * value.z + c3 * value.w) * norm;
+    __shared__ __align__(16) uint4 sW[4][24];
+    const bool useVec4 = ((groups & 3) == 0) && ((((size_t)rowPtr0 | (size_t)rowPtr1) & 15u) == 0);
+    if (useVec4) {
+        const int warp = threadIdx.x >> 5;
+        unsigned int* sU = reinterpret_cast<unsigned int*>(&sW[warp][0]);
+        const uint4* vecPtr = (lane < 12) ? (reinterpret_cast<const uint4*>(rowPtr0) + lane)
+            : ((valid[1] && lane < 24) ? (reinterpret_cast<const uint4*>(rowPtr1) + (lane - 12)) : nullptr);
+        #pragma unroll 1
+        for (int g4 = 0; g4 < groups; g4 += 4) {
+            if (vecPtr) sW[warp][lane] = __ldg(vecPtr + (g4 >> 2) * 12);
+            __syncwarp();
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int group = g4 + k;
+                const float4 value = __ldg(x4 + group * 32 + lane);
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    if (!valid[r]) continue;
+                    const unsigned int* words = sU + r * 48 + k * 12;
+                    const unsigned int w0 = words[word];
+                    const unsigned int w1 = shift > 20 ? words[word + 1] : 0u;
+                    const unsigned int codes = __funnelshift_r(w0, w1, shift);
+                    const float norm = preloadNorms ? __shfl_sync(0xffffffffu, pn[r], group)
+                        : (log8 ? __ldg(centroids + 8 + __ldg(norms + rIdx[r] * groups + group))
+                                : __ldg(reinterpret_cast<const float*>(norms) + rIdx[r] * groups + group));
+                    const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
+                    const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
+                    const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
+                    const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
+                    sum[r] += (c0 * value.x + c1 * value.y + c2 * value.z + c3 * value.w) * norm;
+                }
+            }
+            if (g4 + 4 < groups) __syncwarp();
         }
-        if (valid[1]) {
-            const unsigned int codes = __funnelshift_r(w0_1, t0_1, shift);
-            const float norm = preloadNorms ? __shfl_sync(0xffffffffu, pn[1], group)
-                : (log8 ? __ldg(centroids + 8 + __ldg(norms + rIdx[1] * groups + group))
-                        : __ldg(reinterpret_cast<const float*>(norms) + rIdx[1] * groups + group));
-            const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
-            const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
-            const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
-            const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-            sum[1] += (c0 * value.x + c1 * value.y + c2 * value.z + c3 * value.w) * norm;
+    } else {
+        #pragma unroll 1
+        for (int group = 0; group < groups; ++group) {
+            const int off = group * 48;
+            const unsigned int* p0 = reinterpret_cast<const unsigned int*>(rowPtr0 + off);
+            const unsigned int* p1 = reinterpret_cast<const unsigned int*>(rowPtr1 + off);
+            const unsigned int w0_0 = __ldg(p0 + word);
+            const unsigned int t0_0 = shift > 20 ? __ldg(p0 + word + 1) : 0u;
+            const unsigned int w0_1 = __ldg(p1 + word);
+            const unsigned int t0_1 = shift > 20 ? __ldg(p1 + word + 1) : 0u;
+            const float4 value = __ldg(x4 + group * 32 + lane);
+            {
+                const unsigned int codes = __funnelshift_r(w0_0, t0_0, shift);
+                const float norm = preloadNorms ? __shfl_sync(0xffffffffu, pn[0], group)
+                    : (log8 ? __ldg(centroids + 8 + __ldg(norms + rIdx[0] * groups + group))
+                            : __ldg(reinterpret_cast<const float*>(norms) + rIdx[0] * groups + group));
+                const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
+                const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
+                const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
+                const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
+                sum[0] += (c0 * value.x + c1 * value.y + c2 * value.z + c3 * value.w) * norm;
+            }
+            if (valid[1]) {
+                const unsigned int codes = __funnelshift_r(w0_1, t0_1, shift);
+                const float norm = preloadNorms ? __shfl_sync(0xffffffffu, pn[1], group)
+                    : (log8 ? __ldg(centroids + 8 + __ldg(norms + rIdx[1] * groups + group))
+                            : __ldg(reinterpret_cast<const float*>(norms) + rIdx[1] * groups + group));
+                const float c0 = __shfl_sync(0xffffffffu, codebook, codes & 7);
+                const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
+                const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
+                const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
+                sum[1] += (c0 * value.x + c1 * value.y + c2 * value.z + c3 * value.w) * norm;
+            }
         }
     }
     #pragma unroll

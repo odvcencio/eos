@@ -181,10 +181,12 @@ Metal 4 kernel microbenchmarks on Apple M4 Pro (`TestQwen4MetalBatchProfile`, `v
 
 ### NVIDIA RTX 5070 Ti (16 GiB VRAM · CUDA `sm_120` / `sm_120a`)
 
-- All `198` CUDA kernel entry points across `delta_net_prefill_sm80.ptx`, `resident_prefill_sm80.ptx`, `qwen4_dflash_sm80.ptx`, `routed_q4.ptx` (`sm_120`), and `qwen4_nvfp4_sm120.ptx` (`sm_120a`) audit cleanly with `ptxas -v` at **`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`**.
+- All CUDA kernel entry points across `delta_net_prefill_sm80.ptx`, `resident_prefill_sm80.ptx`, `qwen4_dflash_sm80.ptx`, `routed_q4.ptx` (`sm_120`), and `qwen4_nvfp4_sm120.ptx` (`sm_120a`) audit cleanly with `ptxas -v` at **`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`**.
 - **Blackwell `sm_120a` & Resident Target Kernel Upgrades**:
-  - Native `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` NVFP4 (`TestQwen4CUDANVFP4MMAExactParity`: `maxAbs=0.000e+00` up to `32x128`, `maxRel=1.381e-04` at `2048x2048`), multi-mode shared expert (`bf16` / `q4` / `nvfp4`, `TestQwen4CUDASharedExpertModesParity` `maxDiff <= 8.619e-05`), coalesced `uint4` 4-group warp-staged TQ3 short-batch streaming (`tq3_40` **`-12.4%`** at `n=8` with `0` register spills), and fused TQ3 Gate+Up+SwiGLU+Rotate (`TestQwen4CUDATQ3FusedGateUpBench`: **`85.6 us`** fused vs `90.7 us` split, `maxDiff=0.000e+00`).
+  - Native `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` NVFP4 (`TestQwen4CUDANVFP4MMAExactParity`: `maxAbs=0.000e+00` up to `32x128`, `maxRel=1.381e-04` at `2048x2048`), multi-mode shared expert (`bf16` / `q4` / `nvfp4`, `TestQwen4CUDASharedExpertModesParity` `maxDiff <= 8.619e-05`), coalesced `uint4` 4-group warp-staged TQ3 short-batch streaming (`matvec_batch_vec4` at `62` regs / `0` spills vs `70` on `matvec_batch`, `tq3_row_dot2` `B=1` at `47` regs / `0` spills vs `56`, `tq3_40` **`6.75 ms`** at `n=8`), and fused TQ3 Gate+Up+SwiGLU+Rotate (`TestQwen4CUDATQ3FusedGateUpBench`: **`82.0–85.9 us`** fused vs `91.5 us` split, `maxDiff=0.000e+00`).
   - Zero-copy shadow-bank DeltaNet speculative verify (`TestQwen4CUDAShadowPingPongVerifyN8`: `n=6` full accept + `n=8` partial rollback, 100% bit-exact), `64 MiB` hot PLE/embedding GPU cache default when `ResidentPrefill` is enabled, and `B=2..16` batch parity (`TestQwen4CUDABatchParity`, `maxDiff=0`).
+- **Metal 4 Fused TQ3 Gate+Up+SwiGLU & Constant-Cache LUT**:
+  - Updated `runtime/backends/metal/qwen4_resident_moe.metal` and `runtime/backends/metal/qwen4_resident_darwin.go` to place the 64-entry TQ3 `half2` pair LUT + log8 centroids in `constant` memory and execute `eos_qwen4_tq3_gate_up_{matvec,single,pair,multi}` followed by `eos_qwen4_tq3_rotate`, sharing X across gate/up weights and halving intermediate activation DRAM traffic (cross-compile verified on Linux; live macOS runtime testing requires Apple Silicon).
 - **Native CUDA + Metal 4 DFlash2** (`--qwen4-dflash-format bf16|q4mlp|q4|nvfp4|nvfp4mlp`, `--qwen4-dflash-adaptive auto|true|false`, `--qwen4-dflash-tree off|auto|1fork`, `--qwen4-dflash-vocab-limit`, `--qwen4-dflash-prompt-lookup`):
   - **2-slice `sm_80+` BF16**, **INT8 TC8 Q4**, and **Blackwell `sm_120a` NVFP4** tensor-core GEMMs, fused `conv_res_rmsnorm`, on-GPU RoPE + block fill, 4-warp Split-K ring attention with `ringCap = SlidingWindow + 8` guard slots, **Overlapped Layer-35 Tap-Commit** (`commitStream` fork/join; `TestQwen4CUDADFlash2OverlapCommitParity` full-accept 100% bit-exact), **Pinned-UVA On-GPU Top-16 Candidate Selector**, **0 ms Prompt-Lookup Bypass** (`>= 4` matching tokens), **1-Fork / 2-Branch Speculative Tree Verify** (`TestQwen4CUDATreeVerify1ForkParity`), and **Continuous Batching × DFlash2** (`--qwen4-batch-dflash`).
   - Measured on `chi-1` RTX 5070 Ti (idle GPU: `13,103 MiB` free of `16,303 MiB`, `3%` util; real RadixArk 395M DFlash2 checkpoint, `TestQwen4CUDARealDFlash2VsCPU` + `TestQwen4CUDARealDFlash2Modes`):
@@ -193,16 +195,16 @@ Metal 4 kernel microbenchmarks on Apple M4 Pro (`TestQwen4MetalBatchProfile`, `v
     - `q4` + Graph (`block=6`/`block=8`): `relDiff=3.8524e-03`, `cos=0.999993`, **`1.14 ms/round`** / **`1.61 ms/round`**; UVA GPUSelector (`block=8`): `full248K=1.20 ms/round`, **`short65K=0.91 ms/round`**
     - `nvfp4mlp` + Graph (`block=6`/`block=8`): `relDiff=4.3883e-03`, `cos=0.999991`, **`2.26 ms/round`** / **`2.26 ms/round`**; UVA GPUSelector (`block=8`): `full248K=2.83 ms/round`, `short65K=2.01 ms/round`
     - `nvfp4` + Graph (`block=6`/`block=8`): `relDiff=4.0381e-02`, `cos=0.999184`, **`2.14 ms/round`** / **`2.13 ms/round`**; UVA GPUSelector (`block=8`): `full248K=2.21 ms/round`, `short65K=1.43 ms/round`
-- All `44` Metal 4 kernels in `runtime/backends/metal/qwen4_resident_moe.metal` are referenced and parameter-mirrored in `runtime/backends/metal/*.go` (static Linux audit; live macOS compilation/benchmarking requires macOS).
-- **40-Layer Qwen4-35B-A3B Production-Shape Target Decode & Verify Profile** (`TestQwen4SpeculativeVerifyProfile`, synthetic TQ3-log8 + Q4 weights, `vocab=248,320` fused `vocab_greedy_tc8` for `n >= 2`, `past=512`, CUDA-graphed median of 15 replays on `chi-1` RTX 5070 Ti even with `81%` background GPU load):
+- **Metal 4 shader table**: all Metal 4 kernels in `runtime/backends/metal/qwen4_resident_moe.metal` are referenced and parameter-mirrored in `runtime/backends/metal/*.go` (cross-compiled with `GOOS=darwin GOARCH=arm64`; live macOS runtime verification requires Apple Silicon).
+- **40-Layer Qwen4-35B-A3B Production-Shape Target Decode & Verify Profile** (`TestQwen4SpeculativeVerifyProfile`, synthetic TQ3-log8 + Q4 weights, `vocab=248,320` fused `vocab_greedy_tc8` for `n >= 2`, `past=512`, CUDA-graphed median of 15 replays on `chi-1` RTX 5070 Ti):
 
 | Batch `n` | `bf16` 40L | `bf16_tc8` 40L | `q4` 40L | `nvfp4` 40L | `tq3_40` | `vocab` | `shared40` (`bf16`/`q4`/`nvfp4`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `1` (decode) | **`3.31 ms`** | `3.31 ms` | `3.66 ms` | `3.55 ms` | `1.02 ms` | `0.36 ms` | `0.19` / `0.54` / `0.43 ms` |
-| `2` (`MTP-1` verify) | **`4.87 ms`** | `5.05 ms` | `4.94 ms` | `5.02 ms` | `1.90 ms` | `0.49 ms` | `0.30` / `0.36` / `0.45 ms` |
-| `4` (`blk=4` verify) | `6.88 ms` | `6.99 ms` | **`6.86 ms`** | `6.95 ms` | **`3.41 ms`** | `0.50 ms` | `0.39` / `0.37` / `0.45 ms` |
-| `6` (`blk=6` verify) | `9.40 ms` | `9.41 ms` | **`9.27 ms`** | `9.35 ms` | **`5.57 ms`** | `0.51 ms` | `0.51` / `0.37` / `0.46 ms` |
-| `8` (`blk=8` verify) | `10.89 ms` | `10.87 ms` | **`10.72 ms`** | `10.80 ms` | **`6.79 ms`** | `0.51 ms` | `0.55` / `0.37` / `0.46 ms` |
+| `1` (decode) | **`3.32 ms`** | `3.32 ms` | `3.67 ms` | `3.56 ms` | `1.02 ms` | `0.36 ms` | `0.19` / `0.54` / `0.43 ms` |
+| `2` (`MTP-1` verify) | **`4.87 ms`** | `5.05 ms` | `4.94 ms` | `5.02 ms` | **`1.89 ms`** | `0.49 ms` | `0.30` / `0.37` / `0.45 ms` |
+| `4` (`blk=4` verify) | `6.92 ms` | `7.03 ms` | **`6.91 ms`** | `6.99 ms` | `3.44 ms` | `0.50 ms` | `0.39` / `0.37` / `0.45 ms` |
+| `6` (`blk=6` verify) | `9.42 ms` | `9.43 ms` | **`9.29 ms`** | `9.37 ms` | **`5.54 ms`** | `0.55 ms` | `0.50` / `0.38` / `0.46 ms` |
+| `8` (`blk=8` verify) | `10.86 ms` | `10.85 ms` | **`10.69 ms`** | `10.77 ms` | **`6.75 ms`** | `0.52 ms` | `0.56` / `0.38` / `0.46 ms` |
 
 - `TestQwen4ProductionProfile` prefill (`tokens=512`, `groups=354`, synthetic TQ3-log8): `131.90 ms` (`3,881.7 tok/s`).
 
@@ -235,7 +237,20 @@ On 16 GiB Windows GPUs where desktop WDDM reserves ~1.3–2.0 GiB of VRAM, leavi
 | `uva-banks=1` (**`79/80` GDDR7**, `98 MiB` UVA, `fp16-state=all`, `4K` ctx) / `q4` + `block=8` + `vocab=0` | **`223.91–224.67 tok/s`** | `225.72` | `149.17` | `266.41` | `257.38` | `15,388` / `608 MiB` |
 | **`uva-banks=1` (`98 MiB` UVA, `fp16-state=all`, `4K` ctx) / `nvfp4q4` + `adaptive` + `vocab=0`** (**peak**) | **`218.89–229.32 tok/s`** | **`242.08`** | **`163.85`** | **`271.77`** | **`268.02`** | `15,461` / `535 MiB` |
 
-*(Row `math`/`glsl`/`counting`/`verbatim` on `auto + vocab=0` shows the `179.94 tok/s` `1,312 MiB` free run; with the updated TQ3 kernels `confirm_auto_q4_delta_v0_nv` verified `171.91 tok/s` at `16.06 ms` verify and `1,061 MiB` free. In the bottom peak row, `nvfp4q4` + `adaptive=true` with `shared=nvfp4` hit `242.08` math / `163.85` GLSL / `228.12` avg; `268.02` verbatim was with `shared=q4` at `227.44` avg; `271.77` counting / `229.32` avg peaked prior to `shared=q4`.)*
+*(With vectorized TQ3 `matvec_batch_vec4` + `gate_up_swiglu_vec4` + `routed_q4` `B=1` kernels on the 16 GiB RTX 5070 Ti (`nvfp4q4` + `adaptive=true` + `vocab=0`, `accept=3.15`): safe `auto` (`8` UVA `down` banks, `16K` ctx, `996–1,180 MiB` free) dropped verify latency from `16.06 ms` -> **`13.46 ms`** (`214.34 tok/s` wall-clock avg / `325.31 tok/s` post-first-token, `counting` **`294.71 tok/s`** wall); `uva-banks=1` (`79/80` GDDR7, `98 MiB` UVA, `524 MiB` free) hit **`11.14 ms` verify**, **`247.70 tok/s` wall-clock avg** / **`392.45 tok/s` post-first-token** (`math=193.17/385.64`, `glsl=188.36/198.62` at 512-tok cap, `counting=342.31/539.61`, `verbatim=266.95/445.92`; `math`/`counting`/`verbatim` verified exact, while `512`-tok GLSL stopped within reasoning). Prior `6e4308a` table rows reflect post-first-token SSE measurements when desktop idle VRAM started >= 14.3 GiB.)*
+
+### 16 GiB Long-Context NIAH (16K – 126K Tokens · Windows 11 WSL2 RTX 5070 Ti)
+
+Using `--qwen4-expert-uva-layers -1 --qwen4-fp16-state all --qwen4-kv-format q4|q8 --qwen4-shared-format nvfp4 --qwen4-dflash-dir "$eos_dflash2" --qwen4-dflash-format nvfp4q4 --qwen4-dflash-adaptive true --qwen4-dflash-vocab-limit 0 --max-length 131072` (`10.72 GiB` expert VRAM + `0.77 GiB` pinned UVA, `gpu_sparse_indexer=true`):
+
+| Context (`kv_format`) | Prompt Tokens | TTFT | Prefill Speed | Post-First-Token Decode (DFlash2) | Retrieval | VRAM Used / Free |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `16K` (`q4`, `6.25 KiB/tok`) | `18,752` | `32.97s` | **`568.8 tok/s`** | **`154.04 tok/s`** | `100% PASS` | `14,902` / `1,094 MiB` |
+| `32K` (`q4`, `6.25 KiB/tok`) | `37,472` | `66.65s` | **`562.2 tok/s`** | **`172.25 tok/s`** | `100% PASS` | `14,714` / `1,282 MiB` |
+| `64K` (`q4`, `6.25 KiB/tok`) | `74,913` | `133.25s` | **`562.2 tok/s`** | **`171.05 tok/s`** | `100% PASS` | `14,713` / `1,283 MiB` |
+| **`126K` (`q4`, `6.25 KiB/tok`)** | **`126,033`** | `226.10s` | **`557.4 tok/s`** | **`169.81 tok/s`** | **`100% PASS`** | `14,714` / **`1,282 MiB`** |
+| `32K` (`q8`, `10.94 KiB/tok`) | `37,472` | `65.57s` | **`571.5 tok/s`** | **`152.91 tok/s`** | `100% PASS` | `14,714` / `1,282 MiB` |
+| `64K` (`q8`, `10.94 KiB/tok`) | `74,913` | `132.57s` | **`565.1 tok/s`** | **`156.47 tok/s`** | `100% PASS` | `14,679` / **`1,317 MiB`** |
 
 Tuning notes from the full RTX 5070 Ti sweep (`EOS_QWEN4_GRAPH_FORK=1`, `--qwen4-dflash-tree 1fork`, `--qwen4-shared-format q4`, and `EOS_DFLASH_MIN_CUM_PROB` `0.04`/`0.12` were also tested and did not beat default `nvfp4` shared / `0.08`):
 - **Cold startup**: parallel `compactTQ3Bank` compaction + bounded 1-deep pinned/VRAM bank prefetch cut cold startup on RTX 5070 Ti from `40–41s` to **`~32–35s`**.

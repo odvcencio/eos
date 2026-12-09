@@ -81,6 +81,10 @@ enum {
     Q4_PIPE_TQ3_SINGLE,
     Q4_PIPE_TQ3_PAIR,
     Q4_PIPE_TQ3_MULTI,
+    Q4_PIPE_TQ3_GATE_UP_MATVEC,
+    Q4_PIPE_TQ3_GATE_UP_SINGLE,
+    Q4_PIPE_TQ3_GATE_UP_PAIR,
+    Q4_PIPE_TQ3_GATE_UP_MULTI,
     Q4_PIPE_EXPERT_REDUCE,
     Q4_PIPE_VOCAB_TOPK_PARTIAL,
     Q4_PIPE_VOCAB_TOPK_FINAL,
@@ -178,6 +182,10 @@ static const char *q4_pipe_names[Q4_PIPE_COUNT] = {
     "eos_qwen4_tq3_expert_single",
     "eos_qwen4_tq3_expert_pair",
     "eos_qwen4_tq3_expert_multi",
+    "eos_qwen4_tq3_gate_up_matvec",
+    "eos_qwen4_tq3_gate_up_single",
+    "eos_qwen4_tq3_gate_up_pair",
+    "eos_qwen4_tq3_gate_up_multi",
     "eos_qwen4_expert_reduce",
     "eos_qwen4_vocab_topk_partial",
     "eos_qwen4_vocab_topk_final",
@@ -3689,7 +3697,7 @@ func (m *Qwen4Resident) stepResidentBatchLocked(items []backend.Qwen4BatchStepIt
 		m.appendBarrierLocked()
 
 		routes := batch * m.topK
-		gateP := mtlTQ3Params{uint32(2 * m.expertWidth), uint32(m.hidden), uint32(m.gateBytes), uint32(m.hidden), uint32(m.topK), m.tq3Mode, 1}
+		gateP := mtlTQ3Params{uint32(m.expertWidth), uint32(m.hidden), uint32(m.gateBytes), uint32(m.hidden), uint32(m.topK), m.tq3Mode, 1}
 		downP := mtlTQ3Params{uint32(m.hidden), uint32(m.expertWidth), uint32(m.downBytes), uint32(m.expertWidth), uint32(m.topK), m.tq3Mode, 0}
 
 		if batch == 1 || m.numExperts > 256 {
@@ -3700,8 +3708,8 @@ func (m *Qwen4Resident) stepResidentBatchLocked(items []backend.Qwen4BatchStepIt
 				[]*mtlBuf{m.routerScrBuf, m.routeIDsBuf, m.routeWBuf, m.statusStage}, nil, unsafe.Pointer(&rp), unsafe.Sizeof(rp))
 			m.appendBarrierLocked()
 
-			// Wave C: TQ3 gate_up (and optional SharedDown LoRA down CONCURRENTLY!)
-			m.appendOpLocked(C.Q4_PIPE_TQ3_MATVEC, (2*m.expertWidth+7)/8, routes, 128,
+			// Wave C: Fused TQ3 gate+up+SwiGLU (and optional SharedDown LoRA down CONCURRENTLY!)
+			m.appendOpLocked(C.Q4_PIPE_TQ3_GATE_UP_MATVEC, (m.expertWidth+3)/4, routes, 128,
 				[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.routeIDsBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 			if loraActive {
 				lp := mtlLoRAParams{uint32(l*backend.Qwen4LoRATargetCount + backend.Qwen4LoRATargetSharedDown), uint32(m.sharedWidth), uint32(m.hidden), 1}
@@ -3710,9 +3718,9 @@ func (m *Qwen4Resident) stepResidentBatchLocked(items []backend.Qwen4BatchStepIt
 			}
 			m.appendBarrierLocked()
 
-			// Wave D: Fused SwiGLU+rotate (and optional SharedDown LoRA up CONCURRENTLY!)
+			// Wave D: 128-pt FWHT rotate only (and optional SharedDown LoRA up CONCURRENTLY!)
 			rotActP := mtlRotateParams{uint32(m.expertWidth), m.rotRounds}
-			m.appendOpLocked(C.Q4_PIPE_SWIGLU_ROTATE, m.expertWidth/128, routes, 128,
+			m.appendOpLocked(C.Q4_PIPE_TQ3_ROTATE, m.expertWidth/128, routes, 128,
 				[]*mtlBuf{m.expGateUpBuf, m.expActRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotActP), unsafe.Sizeof(rotActP))
 			if loraActive {
 				lp := mtlLoRAParams{uint32(l*backend.Qwen4LoRATargetCount + backend.Qwen4LoRATargetSharedDown), uint32(m.sharedWidth), uint32(m.hidden), 1}
@@ -3743,9 +3751,9 @@ func (m *Qwen4Resident) stepResidentBatchLocked(items []backend.Qwen4BatchStepIt
 			}
 			grpP := mtlTQ3GroupParams{
 				routes: uint32(routes), numExperts: uint32(m.numExperts),
-				gateSingleGX: uint32((2*m.expertWidth + 7) / 8),
-				gatePairGX:   uint32((2*m.expertWidth + 7) / 8),
-				gateMultiGX:  uint32((2*m.expertWidth + 31) / 32),
+				gateSingleGX: uint32((m.expertWidth + 3) / 4),
+				gatePairGX:   uint32((m.expertWidth + 7) / 8),
+				gateMultiGX:  uint32((m.expertWidth + 31) / 32),
 				downSingleGX: uint32(downSingleGX),
 				downPairGX:   uint32((m.hidden + 7) / 8),
 				downMultiGX:  uint32((m.hidden + 31) / 32),
@@ -3761,13 +3769,13 @@ func (m *Qwen4Resident) stepResidentBatchLocked(items []backend.Qwen4BatchStepIt
 			}
 			m.appendBarrierLocked()
 
-			// Wave C: Indirect single (cnt==1) + pair (cnt==2) + multi (cnt>=3) TQ3 gate_up CONCURRENTLY!
-			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_SINGLE, m.tq3IndirectBuf, 0, 128,
+			// Wave C: Indirect single (cnt==1) + pair (cnt==2) + multi (cnt>=3) fused TQ3 gate_up+SwiGLU CONCURRENTLY!
+			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_SINGLE, m.tq3IndirectBuf, 0, 128,
 				[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
-			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_PAIR, m.tq3IndirectBuf, 12, 128,
+			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_PAIR, m.tq3IndirectBuf, 12, 128,
 				[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3PairTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 			if batch >= 3 {
-				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_MULTI, m.tq3IndirectBuf, 24, 128,
+				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_MULTI, m.tq3IndirectBuf, 24, 128,
 					[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 			}
 			if loraActive {
@@ -3777,9 +3785,9 @@ func (m *Qwen4Resident) stepResidentBatchLocked(items []backend.Qwen4BatchStepIt
 			}
 			m.appendBarrierLocked()
 
-			// Wave D: Fused SwiGLU+rotate
+			// Wave D: 128-pt FWHT rotate only
 			rotActP := mtlRotateParams{uint32(m.expertWidth), m.rotRounds}
-			m.appendOpLocked(C.Q4_PIPE_SWIGLU_ROTATE, m.expertWidth/128, routes, 128,
+			m.appendOpLocked(C.Q4_PIPE_TQ3_ROTATE, m.expertWidth/128, routes, 128,
 				[]*mtlBuf{m.expGateUpBuf, m.expActRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotActP), unsafe.Sizeof(rotActP))
 			m.appendBarrierLocked()
 
@@ -4316,14 +4324,14 @@ func (m *Qwen4Resident) profileStageGPU(sessions []*metalQwen4Session) (map[stri
 			m.appendOpLocked(C.Q4_PIPE_TQ3_ROTATE, m.hidden/128, batch, 128,
 				[]*mtlBuf{m.mixedBuf, m.expInRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotInP), unsafe.Sizeof(rotInP))
 			m.appendBarrierLocked()
-			gateP := mtlTQ3Params{uint32(2 * m.expertWidth), uint32(m.hidden), uint32(m.gateBytes), uint32(m.hidden), uint32(m.topK), m.tq3Mode, 1}
+			gateP := mtlTQ3Params{uint32(m.expertWidth), uint32(m.hidden), uint32(m.gateBytes), uint32(m.hidden), uint32(m.topK), m.tq3Mode, 1}
 			downP := mtlTQ3Params{uint32(m.hidden), uint32(m.expertWidth), uint32(m.downBytes), uint32(m.expertWidth), uint32(m.topK), m.tq3Mode, 0}
 			if batch == 1 || m.numExperts > 256 {
-				m.appendOpLocked(C.Q4_PIPE_TQ3_MATVEC, (2*m.expertWidth+7)/8, routes, 128,
+				m.appendOpLocked(C.Q4_PIPE_TQ3_GATE_UP_MATVEC, (m.expertWidth+3)/4, routes, 128,
 					[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.routeIDsBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 				m.appendBarrierLocked()
 				rotActP := mtlRotateParams{uint32(m.expertWidth), m.rotRounds}
-				m.appendOpLocked(C.Q4_PIPE_SWIGLU_ROTATE, m.expertWidth/128, routes, 128,
+				m.appendOpLocked(C.Q4_PIPE_TQ3_ROTATE, m.expertWidth/128, routes, 128,
 					[]*mtlBuf{m.expGateUpBuf, m.expActRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotActP), unsafe.Sizeof(rotActP))
 				m.appendBarrierLocked()
 				downGX := (m.hidden + 7) / 8
@@ -4339,9 +4347,9 @@ func (m *Qwen4Resident) profileStageGPU(sessions []*metalQwen4Session) (map[stri
 				}
 				grpP := mtlTQ3GroupParams{
 					routes: uint32(routes), numExperts: uint32(m.numExperts),
-					gateSingleGX: uint32((2*m.expertWidth + 7) / 8),
-					gatePairGX:   uint32((2*m.expertWidth + 7) / 8),
-					gateMultiGX:  uint32((2*m.expertWidth + 31) / 32),
+					gateSingleGX: uint32((m.expertWidth + 3) / 4),
+					gatePairGX:   uint32((m.expertWidth + 7) / 8),
+					gateMultiGX:  uint32((m.expertWidth + 31) / 32),
 					downSingleGX: uint32(downSingleGX),
 					downPairGX:   uint32((m.hidden + 7) / 8),
 					downMultiGX:  uint32((m.hidden + 31) / 32),
@@ -4349,17 +4357,17 @@ func (m *Qwen4Resident) profileStageGPU(sessions []*metalQwen4Session) (map[stri
 				m.appendOpLocked(C.Q4_PIPE_TQ3_GROUP_ROUTES, 1, 1, 256,
 					[]*mtlBuf{m.routeIDsBuf, m.tq3TilesBuf, m.tq3PairTilesBuf, m.tq3MultiTilesBuf, m.tq3IndirectBuf}, nil, unsafe.Pointer(&grpP), unsafe.Sizeof(grpP))
 				m.appendBarrierLocked()
-				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_SINGLE, m.tq3IndirectBuf, 0, 128,
+				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_SINGLE, m.tq3IndirectBuf, 0, 128,
 					[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
-				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_PAIR, m.tq3IndirectBuf, 12, 128,
+				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_PAIR, m.tq3IndirectBuf, 12, 128,
 					[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3PairTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 				if batch >= 3 {
-					m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_MULTI, m.tq3IndirectBuf, 24, 128,
+					m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_MULTI, m.tq3IndirectBuf, 24, 128,
 						[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 				}
 				m.appendBarrierLocked()
 				rotActP := mtlRotateParams{uint32(m.expertWidth), m.rotRounds}
-				m.appendOpLocked(C.Q4_PIPE_SWIGLU_ROTATE, m.expertWidth/128, routes, 128,
+				m.appendOpLocked(C.Q4_PIPE_TQ3_ROTATE, m.expertWidth/128, routes, 128,
 					[]*mtlBuf{m.expGateUpBuf, m.expActRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotActP), unsafe.Sizeof(rotActP))
 				m.appendBarrierLocked()
 				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_SINGLE, m.tq3IndirectBuf, 36, 128,

@@ -1099,7 +1099,7 @@ kernel void eos_qwen4_tq3_group_routes(
 // 256-byte L1-resident 64-entry half2 pair LUT for TQ3 dequantization!
 // Every 6-bit pair (c0 | (c1 << 3)) unpacks 2 weights in ONE L1 load -> half the bit-extracts,
 // ZERO dependent polynomial FMAs, ZERO constant-cache divergence, works for ANY 8 centroids!
-inline half4 tq3_pair_lut4(uint p0, uint p1, device const half2 *lut64) {
+inline half4 tq3_pair_lut4(uint p0, uint p1, constant half2 *lut64) {
     return half4(lut64[p0], lut64[p1]);
 }
 
@@ -1108,7 +1108,7 @@ inline half4 tq3_pair_lut4(uint p0, uint p1, device const half2 *lut64) {
 inline void tq3_dot32_dual_lut_h(
         uint u0, uint u1, uint u2,
         uint v0, uint v1, uint v2,
-        bool hasB, device const half2 *lut64,
+        bool hasB, constant half2 *lut64,
         device const float4 *xp,
         thread float &d0, thread float &d1) {
     half a0 = 0.0h, a1 = 0.0h;
@@ -1147,7 +1147,7 @@ inline void tq3_single_expert_impl(
         device float *out,
         uint expertId,
         uint slot,
-        device const float *centroids,
+        constant float *centroids,
         constant TQ3MatVecParams &p,
         uint tid,
         uint tgidX) {
@@ -1165,8 +1165,8 @@ inline void tq3_single_expert_impl(
     device const uint *wU = reinterpret_cast<device const uint *>(weight);
     device const uchar *norms = weight + size_t(p.rows) * rowBytes;
     device const float *fNorms = reinterpret_cast<device const float *>(norms);
-    device const float *log8LUT = centroids + 8;
-    device const half2 *lut64 = reinterpret_cast<device const half2 *>(centroids + 272);
+    constant float *log8LUT = centroids + 8;
+    constant half2 *lut64 = reinterpret_cast<constant half2 *>(centroids + 272);
     bool log8 = (p.isTQ3 == 2u);
 
     if (groups == 4u) {
@@ -1241,7 +1241,7 @@ kernel void eos_qwen4_tq3_expert_matvec(
         device const float *x [[buffer(1)]],
         device float *out [[buffer(2)]],
         device const int *ids [[buffer(3)]],
-        device const float *centroids [[buffer(4)]],
+        constant float *centroids [[buffer(4)]],
         constant TQ3MatVecParams &p [[buffer(5)]],
         uint tid [[thread_index_in_threadgroup]],
         uint2 tgid [[threadgroup_position_in_grid]]) {
@@ -1256,7 +1256,7 @@ kernel void eos_qwen4_tq3_expert_single(
         device const float *x [[buffer(1)]],
         device float *out [[buffer(2)]],
         device const TQ3SingleTile *tiles [[buffer(3)]],
-        device const float *centroids [[buffer(4)]],
+        constant float *centroids [[buffer(4)]],
         constant TQ3MatVecParams &p [[buffer(5)]],
         uint tid [[thread_index_in_threadgroup]],
         uint2 tgid [[threadgroup_position_in_grid]]) {
@@ -1272,7 +1272,7 @@ kernel void eos_qwen4_tq3_expert_multi(
         device const float *x [[buffer(1)]],
         device float *out [[buffer(2)]],
         device const TQ3MultiTile *tiles [[buffer(3)]],
-        device const float *centroids [[buffer(4)]],
+        constant float *centroids [[buffer(4)]],
         constant TQ3MatVecParams &p [[buffer(5)]],
         uint tid [[thread_index_in_threadgroup]],
         uint2 tgid [[threadgroup_position_in_grid]]) {
@@ -1299,8 +1299,8 @@ kernel void eos_qwen4_tq3_expert_multi(
     device const uint *wRow = reinterpret_cast<device const uint *>(weight) + size_t(validRow ? row : 0u) * rowUints;
     device const uchar *norms = weight + size_t(p.rows) * rowBytes;
     device const float *fNorms = reinterpret_cast<device const float *>(norms);
-    device const float *log8LUT = centroids + 8;
-    device const half2 *lut64 = reinterpret_cast<device const half2 *>(centroids + 272);
+    constant float *log8LUT = centroids + 8;
+    constant half2 *lut64 = reinterpret_cast<constant half2 *>(centroids + 272);
     bool log8 = (p.isTQ3 == 2u);
 
     uint tA = warp;
@@ -1372,7 +1372,7 @@ kernel void eos_qwen4_tq3_expert_multi(
 // Unpacks each 3-bit weight ONCE via 1-cycle simd_shuffle LUT and dots against BOTH tokens!
 inline void tq3_dot32_pair_lut_h(
         uint u0, uint u1, uint u2,
-        device const half2 *lut64,
+        constant half2 *lut64,
         device const float4 *xpA,
         device const float4 *xpB,
         thread float &dA, thread float &dB) {
@@ -1404,7 +1404,7 @@ kernel void eos_qwen4_tq3_expert_pair(
         device const float *x [[buffer(1)]],
         device float *out [[buffer(2)]],
         device const TQ3PairTile *tiles [[buffer(3)]],
-        device const float *centroids [[buffer(4)]],
+        constant float *centroids [[buffer(4)]],
         constant TQ3MatVecParams &p [[buffer(5)]],
         uint tid [[thread_index_in_threadgroup]],
         uint2 tgid [[threadgroup_position_in_grid]]) {
@@ -1430,8 +1430,8 @@ kernel void eos_qwen4_tq3_expert_pair(
     device const uint *wRow = reinterpret_cast<device const uint *>(weight) + size_t(validRow ? row : 0u) * rowUints;
     device const uchar *norms = weight + size_t(p.rows) * rowBytes;
     device const float *fNorms = reinterpret_cast<device const float *>(norms);
-    device const float *log8LUT = centroids + 8;
-    device const half2 *lut64 = reinterpret_cast<device const half2 *>(centroids + 272);
+    constant float *log8LUT = centroids + 8;
+    constant half2 *lut64 = reinterpret_cast<constant half2 *>(centroids + 272);
     bool log8 = (p.isTQ3 == 2u);
 
     device const float4 *xA4 = reinterpret_cast<device const float4 *>(x + size_t(xiA) * p.inputStride);
@@ -1468,6 +1468,349 @@ kernel void eos_qwen4_tq3_expert_pair(
     if (validRow && subLane == 0u) {
         out[size_t(slotA) * p.rows + row] = totA;
         out[size_t(slotB) * p.rows + row] = totB;
+    }
+}
+
+// Fused TQ3 Gate + Up + SwiGLU kernels (p.rows = width, total matrix rows = 2 * width).
+// Shares rotated input X across gate and up weights and writes post-SwiGLU activations [routes, width],
+// halving activation DRAM writes and subsequent FWHT rotation reads on Metal 4.
+inline void tq3_gate_up_single_impl(
+        device const uchar *bank,
+        device const float *x,
+        device float *out,
+        uint expertId,
+        uint slot,
+        constant float *centroids,
+        constant TQ3MatVecParams &p,
+        uint tid,
+        uint tgidX) {
+    uint warp = tid >> 5;
+    uint lane = tid & 31;
+    uint row = tgidX * 4u + warp;
+    if (row >= p.rows) return;
+
+    device const uchar *weight = bank + size_t(expertId) * p.weightStride;
+    uint xIdx = p.sharedInputPerToken ? (slot / p.topK) : slot;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x + size_t(xIdx) * p.inputStride);
+
+    uint groups = p.cols >> 7;
+    uint subGroups = p.cols >> 5;
+    uint rowBytes = (p.cols * 3) >> 3;
+    uint rowUints = rowBytes >> 2;
+    uint totalRows = 2u * p.rows;
+    device const uint *wU = reinterpret_cast<device const uint *>(weight);
+    device const uchar *norms = weight + size_t(totalRows) * rowBytes;
+    device const float *fNorms = reinterpret_cast<device const float *>(norms);
+    constant float *log8LUT = centroids + 8;
+    constant half2 *lut64 = reinterpret_cast<constant half2 *>(centroids + 272);
+    bool log8 = (p.isTQ3 == 2u);
+
+    uint rowG = row;
+    uint rowU = p.rows + row;
+    device const uint *rpG = wU + size_t(rowG) * rowUints;
+    device const uint *rpU = wU + size_t(rowU) * rowUints;
+    uint gLocal = lane >> 2;
+
+    float sumG = 0.0f, sumU = 0.0f;
+    for (uint gBase = 0u; gBase < groups; gBase += 8u) {
+        uint g = gBase + gLocal;
+        bool active = (g < groups);
+        uint sIdx = active ? (gBase * 4u + lane) : 0u;
+        uint u0 = active ? rpG[sIdx] : 0u;
+        uint u1 = active ? rpG[subGroups + sIdx] : 0u;
+        uint u2 = active ? rpG[2u * subGroups + sIdx] : 0u;
+        uint v0 = active ? rpU[sIdx] : 0u;
+        uint v1 = active ? rpU[subGroups + sIdx] : 0u;
+        uint v2 = active ? rpU[2u * subGroups + sIdx] : 0u;
+        float dg, du;
+        tq3_dot32_dual_lut_h(u0, u1, u2, v0, v1, v2, active, lut64, x4 + (active ? (gBase * 32u + lane * 8u) : 0u), dg, du);
+        if (active) {
+            sumG = fma(dg, log8 ? log8LUT[norms[size_t(rowG) * groups + g]] : fNorms[size_t(rowG) * groups + g], sumG);
+            sumU = fma(du, log8 ? log8LUT[norms[size_t(rowU) * groups + g]] : fNorms[size_t(rowU) * groups + g], sumU);
+        }
+    }
+    sumG = simd_sum(sumG);
+    sumU = simd_sum(sumU);
+    if (lane == 0u) {
+        out[size_t(slot) * p.rows + row] = (sumG * q4_sigmoid(sumG)) * sumU;
+    }
+}
+
+kernel void eos_qwen4_tq3_gate_up_matvec(
+        device const uchar *bank [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device float *out [[buffer(2)]],
+        device const int *ids [[buffer(3)]],
+        constant float *centroids [[buffer(4)]],
+        constant TQ3MatVecParams &p [[buffer(5)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    uint slot = tgid.y;
+    uint expertId = uint(ids[slot]);
+    tq3_gate_up_single_impl(bank, x, out, expertId, slot, centroids, p, tid, tgid.x);
+}
+
+kernel void eos_qwen4_tq3_gate_up_single(
+        device const uchar *bank [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device float *out [[buffer(2)]],
+        device const TQ3SingleTile *tiles [[buffer(3)]],
+        constant float *centroids [[buffer(4)]],
+        constant TQ3MatVecParams &p [[buffer(5)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    TQ3SingleTile tile = tiles[tgid.y];
+    tq3_gate_up_single_impl(bank, x, out, tile.expertId, tile.slot, centroids, p, tid, tgid.x);
+}
+
+inline void tq3_dot32_gate_up_pair_lut_h(
+        uint gu0, uint gu1, uint gu2,
+        uint uu0, uint uu1, uint uu2,
+        constant half2 *lut64,
+        device const float4 *xpA,
+        device const float4 *xpB,
+        thread float &gA, thread float &gB,
+        thread float &uA, thread float &uB) {
+    half agA = 0.0h, agB = 0.0h, auA = 0.0h, auB = 0.0h;
+#define TQ3_GU_STEP(I, GP0, GP1, UP0, UP1) do { \
+        half4 xva = half4(xpA[I]); \
+        half4 xvb = half4(xpB[I]); \
+        half4 wg = tq3_pair_lut4((GP0), (GP1), lut64); \
+        half4 wu = tq3_pair_lut4((UP0), (UP1), lut64); \
+        agA += dot(wg, xva); agB += dot(wg, xvb); \
+        auA += dot(wu, xva); auB += dot(wu, xvb); \
+    } while (0)
+    TQ3_GU_STEP(0, gu0 & 63u, extract_bits(gu0, 6u, 6u), uu0 & 63u, extract_bits(uu0, 6u, 6u));
+    TQ3_GU_STEP(1, extract_bits(gu0, 12u, 6u), extract_bits(gu0, 18u, 6u), extract_bits(uu0, 12u, 6u), extract_bits(uu0, 18u, 6u));
+    TQ3_GU_STEP(2, extract_bits(gu0, 24u, 6u), (gu0 >> 30) | ((gu1 & 15u) << 2), extract_bits(uu0, 24u, 6u), (uu0 >> 30) | ((uu1 & 15u) << 2));
+    TQ3_GU_STEP(3, extract_bits(gu1, 4u, 6u), extract_bits(gu1, 10u, 6u), extract_bits(uu1, 4u, 6u), extract_bits(uu1, 10u, 6u));
+    TQ3_GU_STEP(4, extract_bits(gu1, 16u, 6u), extract_bits(gu1, 22u, 6u), extract_bits(uu1, 16u, 6u), extract_bits(uu1, 22u, 6u));
+    TQ3_GU_STEP(5, (gu1 >> 28) | ((gu2 & 3u) << 4), extract_bits(gu2, 2u, 6u), (uu1 >> 28) | ((uu2 & 3u) << 4), extract_bits(uu2, 2u, 6u));
+    TQ3_GU_STEP(6, extract_bits(gu2, 8u, 6u), extract_bits(gu2, 14u, 6u), extract_bits(uu2, 8u, 6u), extract_bits(uu2, 14u, 6u));
+    TQ3_GU_STEP(7, extract_bits(gu2, 20u, 6u), gu2 >> 26, extract_bits(uu2, 20u, 6u), uu2 >> 26);
+#undef TQ3_GU_STEP
+    gA = float(agA); gB = float(agB);
+    uA = float(auA); uB = float(auB);
+}
+
+kernel void eos_qwen4_tq3_gate_up_pair(
+        device const uchar *bank [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device float *out [[buffer(2)]],
+        device const TQ3PairTile *tiles [[buffer(3)]],
+        constant float *centroids [[buffer(4)]],
+        constant TQ3MatVecParams &p [[buffer(5)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    TQ3PairTile tile = tiles[tgid.y];
+
+    uint warp = tid >> 5;
+    uint lane = tid & 31;
+    uint halfId = lane >> 4;
+    uint subLane = lane & 15;
+    uint row = tgid.x * 8u + warp * 2u + halfId;
+    bool validRow = row < p.rows;
+
+    uint slotA = tile.slotA;
+    uint slotB = tile.slotB;
+    uint xiA = p.sharedInputPerToken ? (slotA / p.topK) : slotA;
+    uint xiB = p.sharedInputPerToken ? (slotB / p.topK) : slotB;
+
+    uint groups = p.cols >> 7;
+    uint subGroups = p.cols >> 5;
+    uint rowBytes = (p.cols * 3) >> 3;
+    uint rowUints = rowBytes >> 2;
+    uint totalRows = 2u * p.rows;
+    device const uchar *weight = bank + size_t(tile.expertId) * p.weightStride;
+    device const uint *wBase = reinterpret_cast<device const uint *>(weight);
+    uint rowG = validRow ? row : 0u;
+    uint rowU = validRow ? (p.rows + row) : 0u;
+    device const uint *wGRow = wBase + size_t(rowG) * rowUints;
+    device const uint *wURow = wBase + size_t(rowU) * rowUints;
+    device const uchar *norms = weight + size_t(totalRows) * rowBytes;
+    device const float *fNorms = reinterpret_cast<device const float *>(norms);
+    constant float *log8LUT = centroids + 8;
+    constant half2 *lut64 = reinterpret_cast<constant half2 *>(centroids + 272);
+    bool log8 = (p.isTQ3 == 2u);
+
+    device const float4 *xA4 = reinterpret_cast<device const float4 *>(x + size_t(xiA) * p.inputStride);
+    device const float4 *xB4 = reinterpret_cast<device const float4 *>(x + size_t(xiB) * p.inputStride);
+
+    uint gInit = subLane >> 2;
+    uint sub = subLane & 3u;
+    float totGA = 0.0f, totGB = 0.0f, totUA = 0.0f, totUB = 0.0f;
+    for (uint gBase = 0u; gBase < groups; gBase += 4u) {
+        uint g = gBase + gInit;
+        bool active = validRow && (g < groups);
+        uint sIdx = active ? (g * 4u + sub) : 0u;
+        uint gu0 = active ? wGRow[sIdx] : 0u;
+        uint gu1 = active ? wGRow[subGroups + sIdx] : 0u;
+        uint gu2 = active ? wGRow[2u * subGroups + sIdx] : 0u;
+        uint uu0 = active ? wURow[sIdx] : 0u;
+        uint uu1 = active ? wURow[subGroups + sIdx] : 0u;
+        uint uu2 = active ? wURow[2u * subGroups + sIdx] : 0u;
+        float gA, gB, uA, uB;
+        tq3_dot32_gate_up_pair_lut_h(gu0, gu1, gu2, uu0, uu1, uu2, lut64,
+            xA4 + (active ? (g * 32u + sub * 8u) : 0u),
+            xB4 + (active ? (g * 32u + sub * 8u) : 0u), gA, gB, uA, uB);
+        gA += simd_shuffle_xor(gA, 1u); gA += simd_shuffle_xor(gA, 2u);
+        gB += simd_shuffle_xor(gB, 1u); gB += simd_shuffle_xor(gB, 2u);
+        uA += simd_shuffle_xor(uA, 1u); uA += simd_shuffle_xor(uA, 2u);
+        uB += simd_shuffle_xor(uB, 1u); uB += simd_shuffle_xor(uB, 2u);
+        if (active && sub == 0u) {
+            float normG = log8 ? log8LUT[norms[size_t(rowG) * groups + g]] : fNorms[size_t(rowG) * groups + g];
+            float normU = log8 ? log8LUT[norms[size_t(rowU) * groups + g]] : fNorms[size_t(rowU) * groups + g];
+            totGA = fma(gA, normG, totGA); totGB = fma(gB, normG, totGB);
+            totUA = fma(uA, normU, totUA); totUB = fma(uB, normU, totUB);
+        }
+    }
+    totGA += simd_shuffle_xor(totGA, 4u); totGA += simd_shuffle_xor(totGA, 8u);
+    totGB += simd_shuffle_xor(totGB, 4u); totGB += simd_shuffle_xor(totGB, 8u);
+    totUA += simd_shuffle_xor(totUA, 4u); totUA += simd_shuffle_xor(totUA, 8u);
+    totUB += simd_shuffle_xor(totUB, 4u); totUB += simd_shuffle_xor(totUB, 8u);
+    if (validRow && subLane == 0u) {
+        out[size_t(slotA) * p.rows + row] = (totGA * q4_sigmoid(totGA)) * totUA;
+        out[size_t(slotB) * p.rows + row] = (totGB * q4_sigmoid(totGB)) * totUB;
+    }
+}
+
+kernel void eos_qwen4_tq3_gate_up_multi(
+        device const uchar *bank [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device float *out [[buffer(2)]],
+        device const TQ3MultiTile *tiles [[buffer(3)]],
+        constant float *centroids [[buffer(4)]],
+        constant TQ3MatVecParams &p [[buffer(5)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup half shX[8 * 128];
+    threadgroup half shW[4 * 8 * 128];
+
+    TQ3MultiTile tile = tiles[tgid.y];
+    uint cnt = tile.count;
+    if (cnt == 0u) return;
+
+    uint warp = tid >> 5;
+    uint lane = tid & 31;
+    uint rowBase = tgid.x * 32u + warp * 8u;
+    uint rLocal = lane >> 2;
+    uint sub = lane & 3;
+    uint row = rowBase + rLocal;
+    bool validRow = row < p.rows;
+
+    uint groups = p.cols >> 7;
+    uint subGroups = p.cols >> 5;
+    uint rowBytes = (p.cols * 3) >> 3;
+    uint rowUints = rowBytes >> 2;
+    uint totalRows = 2u * p.rows;
+    device const uchar *weight = bank + size_t(tile.expertId) * p.weightStride;
+    device const uint *wBase = reinterpret_cast<device const uint *>(weight);
+    uint rowG = validRow ? row : 0u;
+    uint rowU = validRow ? (p.rows + row) : 0u;
+    device const uint *wGRow = wBase + size_t(rowG) * rowUints;
+    device const uint *wURow = wBase + size_t(rowU) * rowUints;
+    device const uchar *norms = weight + size_t(totalRows) * rowBytes;
+    device const float *fNorms = reinterpret_cast<device const float *>(norms);
+    constant float *log8LUT = centroids + 8;
+    constant half2 *lut64 = reinterpret_cast<constant half2 *>(centroids + 272);
+    bool log8 = (p.isTQ3 == 2u);
+
+    uint tA = warp;
+    uint tB = warp + 4u;
+    bool validA = tA < cnt;
+    bool validB = tB < cnt;
+    uint slA = validA ? tile.slots[tA] : 0u;
+    uint slB = validB ? tile.slots[tB] : 0u;
+    uint xiA = p.sharedInputPerToken ? (slA / p.topK) : slA;
+    uint xiB = p.sharedInputPerToken ? (slB / p.topK) : slB;
+
+    device const float4 *xBase4 = reinterpret_cast<device const float4 *>(x);
+    uint xStride4 = p.inputStride >> 2;
+    device const float4 *xpA = xBase4 + size_t(xiA) * xStride4;
+    device const float4 *xpB = xBase4 + size_t(xiB) * xStride4;
+
+    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
+    threadgroup half *warpW = shW + warp * (8u * 128u);
+    threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 128u + sub * 32u);
+
+    simdgroup_float8x8 gAcc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 uAcc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint g = 0u; g < groups; ++g) {
+        uint xOff = g * 32u + lane;
+        shX4[tA * 32u + lane] = validA ? half4(xpA[xOff]) : half4(0.0h);
+        shX4[tB * 32u + lane] = validB ? half4(xpB[xOff]) : half4(0.0h);
+
+        uint sIdx = g * 4u + sub;
+        uint u0 = validRow ? wGRow[sIdx] : 0u;
+        uint u1 = validRow ? wGRow[subGroups + sIdx] : 0u;
+        uint u2 = validRow ? wGRow[2u * subGroups + sIdx] : 0u;
+        half normG = validRow ? half(log8 ? log8LUT[norms[size_t(rowG) * groups + g]] : fNorms[size_t(rowG) * groups + g]) : 0.0h;
+        dstW4[0] = tq3_pair_lut4(u0 & 63u, extract_bits(u0, 6u, 6u), lut64) * normG;
+        dstW4[1] = tq3_pair_lut4(extract_bits(u0, 12u, 6u), extract_bits(u0, 18u, 6u), lut64) * normG;
+        dstW4[2] = tq3_pair_lut4(extract_bits(u0, 24u, 6u), (u0 >> 30) | ((u1 & 15u) << 2), lut64) * normG;
+        dstW4[3] = tq3_pair_lut4(extract_bits(u1, 4u, 6u), extract_bits(u1, 10u, 6u), lut64) * normG;
+        dstW4[4] = tq3_pair_lut4(extract_bits(u1, 16u, 6u), extract_bits(u1, 22u, 6u), lut64) * normG;
+        dstW4[5] = tq3_pair_lut4((u1 >> 28) | ((u2 & 3u) << 4), extract_bits(u2, 2u, 6u), lut64) * normG;
+        dstW4[6] = tq3_pair_lut4(extract_bits(u2, 8u, 6u), extract_bits(u2, 14u, 6u), lut64) * normG;
+        dstW4[7] = tq3_pair_lut4(extract_bits(u2, 20u, 6u), u2 >> 26, lut64) * normG;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 128u; kk += 8u) {
+            simdgroup_half8x8 mW, mX;
+            simdgroup_load(mW, warpW + kk, 128);
+            simdgroup_load(mX, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(gAcc, mW, mX, gAcc);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        u0 = validRow ? wURow[sIdx] : 0u;
+        u1 = validRow ? wURow[subGroups + sIdx] : 0u;
+        u2 = validRow ? wURow[2u * subGroups + sIdx] : 0u;
+        half normU = validRow ? half(log8 ? log8LUT[norms[size_t(rowU) * groups + g]] : fNorms[size_t(rowU) * groups + g]) : 0.0h;
+        dstW4[0] = tq3_pair_lut4(u0 & 63u, extract_bits(u0, 6u, 6u), lut64) * normU;
+        dstW4[1] = tq3_pair_lut4(extract_bits(u0, 12u, 6u), extract_bits(u0, 18u, 6u), lut64) * normU;
+        dstW4[2] = tq3_pair_lut4(extract_bits(u0, 24u, 6u), (u0 >> 30) | ((u1 & 15u) << 2), lut64) * normU;
+        dstW4[3] = tq3_pair_lut4(extract_bits(u1, 4u, 6u), extract_bits(u1, 10u, 6u), lut64) * normU;
+        dstW4[4] = tq3_pair_lut4(extract_bits(u1, 16u, 6u), extract_bits(u1, 22u, 6u), lut64) * normU;
+        dstW4[5] = tq3_pair_lut4((u1 >> 28) | ((u2 & 3u) << 4), extract_bits(u2, 2u, 6u), lut64) * normU;
+        dstW4[6] = tq3_pair_lut4(extract_bits(u2, 8u, 6u), extract_bits(u2, 14u, 6u), lut64) * normU;
+        dstW4[7] = tq3_pair_lut4(extract_bits(u2, 20u, 6u), u2 >> 26, lut64) * normU;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 128u; kk += 8u) {
+            simdgroup_half8x8 mW, mX;
+            simdgroup_load(mW, warpW + kk, 128);
+            simdgroup_load(mX, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(uAcc, mW, mX, uAcc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *warpOut = reinterpret_cast<threadgroup float *>(warpW);
+    simdgroup_store(gAcc, warpOut, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    uint r0 = lane & 7u;
+    uint t0 = lane >> 3;
+    uint t1 = t0 + 4u;
+    float g0 = warpOut[r0 * 8u + t0];
+    float g1 = warpOut[r0 * 8u + t1];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(uAcc, warpOut, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint outRow = rowBase + r0;
+    if (outRow < p.rows) {
+        if (t0 < cnt) {
+            float u0 = warpOut[r0 * 8u + t0];
+            out[size_t(tile.slots[t0]) * p.rows + outRow] = (g0 * q4_sigmoid(g0)) * u0;
+        }
+        if (t1 < cnt) {
+            float u1 = warpOut[r0 * 8u + t1];
+            out[size_t(tile.slots[t1]) * p.rows + outRow] = (g1 * q4_sigmoid(g1)) * u1;
+        }
     }
 }
 

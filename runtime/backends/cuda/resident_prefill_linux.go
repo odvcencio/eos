@@ -22,9 +22,9 @@ var residentPrefillPTX string
 var residentPrefillSM80PTX string
 
 type residentPrefill struct {
-	matvec, matvecShort, matvecBatch, matvecPair, matvecTriple, reduce uintptr
-	matvecPairRegisters, matvecTripleRegisters                         uintptr
-	gateUpSwigluBatch                                                  uintptr
+	matvec, matvecShort, matvecBatch, matvecBatchVec4, matvecPair, matvecTriple, reduce uintptr
+	matvecPairRegisters, matvecTripleRegisters                                          uintptr
+	gateUpSwigluBatch, gateUpSwigluVec4                                                 uintptr
 	tokens, routesPerTile                      int
 	scratchWords                               int
 	order                                      []int
@@ -83,6 +83,9 @@ func (m *ResidentExperts) EnableTQ3PrefillWithTile(tokens, routesPerTile int) er
 		if err = routedCUDAError("load batch TQ3 prefill matvec", r.d.function(&b.matvecBatch, module, "eos_tq3_prefill_matvec_batch")); err != nil {
 			return err
 		}
+		if err = routedCUDAError("load aligned vec4 batch TQ3 prefill matvec", r.d.function(&b.matvecBatchVec4, module, "eos_tq3_prefill_matvec_batch_vec4")); err != nil {
+			return err
+		}
 		if err = routedCUDAError("load paired TQ3 prefill matvec", r.d.function(&b.matvecPair, module, "eos_tq3_prefill_matvec_pair")); err != nil {
 			return err
 		}
@@ -99,6 +102,9 @@ func (m *ResidentExperts) EnableTQ3PrefillWithTile(tokens, routesPerTile int) er
 			return err
 		}
 		if err = routedCUDAError("load fused gate_up swiglu TQ3 batch", r.d.function(&b.gateUpSwigluBatch, module, "eos_tq3_prefill_gate_up_swiglu_batch")); err != nil {
+			return err
+		}
+		if err = routedCUDAError("load aligned vec4 fused gate_up swiglu TQ3", r.d.function(&b.gateUpSwigluVec4, module, "eos_tq3_prefill_gate_up_swiglu_vec4")); err != nil {
 			return err
 		}
 
@@ -238,7 +244,11 @@ func (m *ResidentExperts) enqueuePrefillExpertsWithBias(layer, tokens int, input
 	if short != 0 && b.routesPerTile <= 8 && b.gateUpSwigluBatch != 0 && m.rotateOnlyFn != 0 {
 		w32, c32, s32, comp := int32(r.width), int32(r.hidden), int32(m.gateBytes), m.tq3-1
 		bank := m.banks[layer][0]
-		if err := r.gpuLaunch(b.gateUpSwigluBatch, (r.width+3)/4, groups, 128,
+		gateKernel := b.gateUpSwigluBatch
+		if b.gateUpSwigluVec4 != 0 && r.hidden%512 == 0 && m.gateBytes%16 == 0 && (bank&15) == 0 {
+			gateKernel = b.gateUpSwigluVec4
+		}
+		if err := r.gpuLaunch(gateKernel, (r.width+3)/4, groups, 128,
 			unsafe.Pointer(&bank), unsafe.Pointer(&b.inputRot), unsafe.Pointer(&b.gate),
 			unsafe.Pointer(&b.groups), unsafe.Pointer(&b.tokenIDs), unsafe.Pointer(&m.centroids),
 			unsafe.Pointer(&w32), unsafe.Pointer(&c32), unsafe.Pointer(&s32), unsafe.Pointer(&comp), unsafe.Pointer(&active)); err != nil {
@@ -337,6 +347,9 @@ func (m *ResidentExperts) prefillMatVec(bank, input, out, tokens, active uint64,
 		kernel, rowsPerBlock = b.matvecTriple, 8
 	} else if short > 5 {
 		kernel, rowsPerBlock = b.matvecBatch, 8
+		if b.matvecBatchVec4 != 0 && cols%512 == 0 && stride%16 == 0 && (bank&15) == 0 {
+			kernel = b.matvecBatchVec4
+		}
 	} else if short != 0 {
 		kernel, rowsPerBlock = b.matvecShort, 8
 	} else if b.routesPerTile == 8 || b.routesPerTile == 16 {
