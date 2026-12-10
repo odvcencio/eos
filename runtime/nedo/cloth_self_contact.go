@@ -15,7 +15,7 @@ type clothContactScratch struct {
 	count  []int
 }
 
-func (s *DeformableSim) projectClothSelfContact(radius float32) {
+func (s *DeformableSim) projectClothSelfContact(radius float32, colliders ...ColliderRecord) {
 	mesh := s.Cloth
 	if mesh == nil || mesh.NumTris < 2 || !(radius > 0) {
 		return
@@ -63,7 +63,17 @@ func (s *DeformableSim) projectClothSelfContact(radius float32) {
 		}
 		for i, count := range w.count {
 			if count > 0 {
-				p := v3Add(v3At(s.Positions, i), v3Scale(w.delta[i], 1/float32(count)))
+				p := v3At(s.Positions, i)
+				correction := v3Scale(w.delta[i], 1/float32(count))
+				// This pass follows DAT. Keep corrections on the feasible
+				// side of every active rigid collider.
+				fraction := float32(1)
+				for _, collider := range colliders {
+					if collider.C[0] > 0 && collider.C[3] >= -.5 {
+						fraction = min(fraction, collider.TruncationFraction(p, correction, .999))
+					}
+				}
+				p = v3Add(p, v3Scale(correction, fraction))
 				copy(s.Positions[3*i:3*i+3], p[:])
 			}
 		}

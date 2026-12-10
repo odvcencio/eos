@@ -978,7 +978,7 @@ func (s *DeformableSim) StepWithColliderMotion(dt float32, substeps, iterations 
 			}
 		}
 
-		s.projectClothSelfContact(s.Material.SelfContactRadius)
+		s.projectClothSelfContact(s.Material.SelfContactRadius, colliders...)
 
 		// 3. Commit elastoplastic hinge state for this substep.
 		if s.Cloth != nil && len(s.HingeState) == s.Cloth.NumHinges*4 {

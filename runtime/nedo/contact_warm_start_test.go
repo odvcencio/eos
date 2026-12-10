@@ -1,6 +1,9 @@
 package nedo
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestContactWarmStartRecoversMovingCapsule(t *testing.T) {
 	floor := NewPlaneCollider([3]float32{0, 1, 0}, 0, 1, 0, 0)
@@ -80,4 +83,57 @@ func TestSweptClothSelfContactKeepsPinnedLayerAndBlocksCrossing(t *testing.T) {
 			t.Errorf("vertex %d ended at y=%g (started at %g)", v, got, want)
 		}
 	}
+}
+
+func TestSweptClothBlocksEdgeOnlyCrossing(t *testing.T) {
+	// The projected triangles intersect at their edge interiors. No vertex is
+	// inside the other projected triangle, so vertex–face tests alone miss it.
+	source := []float32{-1, 0, -.08, 1, 0, -.08, 1, 0, .08, -.08, .16, -1, -.08, .16, 1, .08, .16, 1}
+	triangles := []uint32{0, 1, 2, 3, 4, 5}
+	mesh, err := NewClothMesh(source, triangles, []bool{true, true, true, false, false, false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewClothSim(mesh, DefaultClothMaterial(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(s.PrevPositions, source)
+	for v := 3; v < 6; v++ {
+		s.Positions[v*3+1] = -.16
+	}
+	s.projectClothSelfContact(.045)
+	crossing := .52*s.Positions[10] + .24*s.Positions[13] + .24*s.Positions[16]
+	if crossing < .04 || !slices.Equal(s.Positions[:9], source[:9]) {
+		t.Fatalf("edge crossing has %.4g m clearance with positions %v", crossing, s.Positions)
+	}
+	t.Logf("crossing clearance %.6g m", crossing)
+}
+
+func TestSweptClothKeepsRigidCeilingFeasible(t *testing.T) {
+	source := []float32{-1, 0, -.08, 1, 0, -.08, 1, 0, .08, -.08, .049, -1, -.08, .049, 1, .08, .049, 1}
+	mesh, err := NewClothMesh(source, []uint32{0, 1, 2, 3, 4, 5}, []bool{true, true, true, false, false, false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewClothSim(mesh, DefaultClothMaterial(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(s.PrevPositions, source)
+	for v := 3; v < 6; v++ {
+		s.Positions[v*3+1] = -.16
+	}
+	ceiling := NewPlaneCollider([3]float32{0, -1, 0}, -.05, 1000, 0, 0)
+	s.projectClothSelfContact(.045, ceiling)
+	crossing := .52*s.Positions[10] + .24*s.Positions[13] + .24*s.Positions[16]
+	for v := 3; v < 6; v++ {
+		if y := s.Positions[v*3+1]; y > .050002 {
+			t.Fatalf("combined contact pushed vertex %d through ceiling: %g", v, y)
+		}
+	}
+	if crossing < .044 || !slices.Equal(s.Positions[:9], source[:9]) {
+		t.Fatalf("edge crossing clearance %.4g m with positions %v", crossing, s.Positions)
+	}
+	t.Logf("combined edge crossing clearance %.6g m with upper vertex %.6g m", crossing, s.Positions[10])
 }
