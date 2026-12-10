@@ -94,15 +94,16 @@ func makeAnalyticalColliders(capA, capB, capR []float64, floorY float64) []nedo.
 	return colliders
 }
 
-func recoverWarmStart(previous, predicted []float64, fixed []bool, capA, capB, capR []float64, floorY float64) {
+func recoverWarmStart(previous, predicted []float64, fixed []bool, capAPrev, capBPrev, capA, capB, capR []float64, floorY float64) {
 	colliders := makeAnalyticalColliders(capA, capB, capR, floorY)
+	motion := nedo.PrepareContactMotion(makeAnalyticalColliders(capAPrev, capBPrev, capR, floorY), colliders)
 	for i, pinned := range fixed {
 		if pinned {
 			continue
 		}
 		j := 3 * i
 		dx := [3]float32{float32(predicted[j] - previous[j]), float32(predicted[j+1] - previous[j+1]), float32(predicted[j+2] - previous[j+2])}
-		start, _ := nedo.ContactWarmStart(vector32(previous[j:]), dx, colliders, contactRelaxation)
+		start, _ := motion.WarmStart(vector32(previous[j:]), dx, contactRelaxation)
 		for k, v := range start {
 			predicted[j+k] = float64(v)
 		}
