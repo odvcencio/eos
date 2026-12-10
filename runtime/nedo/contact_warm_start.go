@@ -5,9 +5,20 @@ package nedo
 // Both values are solver positions. The caller keeps its original previous
 // position and inertial target for velocity and energy evaluation.
 func ContactWarmStart(carried, displacement [3]float32, colliders []ColliderRecord, relaxation float32) (start, anchor [3]float32) {
+	return contactWarmStart(carried, displacement, colliders, nil, relaxation)
+}
+
+func contactWarmStart(carried, displacement [3]float32, colliders []ColliderRecord, sweeps []colliderSweep, relaxation float32) (start, anchor [3]float32) {
 	const maxPasses = 12
 	const clearance float32 = 1e-5
 	anchor = carried
+	first := float32(1)
+	for _, sweep := range sweeps {
+		if t, correction := sweep.contact(carried, displacement); t < first {
+			first = t
+			anchor = v3Add(carried, correction)
+		}
+	}
 	for pass := 0; pass < maxPasses; pass++ {
 		var depth float32
 		var direction [3]float32

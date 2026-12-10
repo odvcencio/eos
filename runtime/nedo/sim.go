@@ -591,6 +591,9 @@ type SimMaterial struct {
 	Gravity           [3]float32
 	GDStepSize        float32
 	EnableSelfContact bool
+	// SelfContactRadius enables swept cloth contact between disjoint triangles
+	// at this distance. Zero preserves the existing solver behavior.
+	SelfContactRadius float32
 	UseAdaptiveGrav   bool
 }
 
@@ -681,9 +684,10 @@ type DeformableSim struct {
 	StepCount int
 
 	// Reusable scratch buffers to keep per-step allocations minimal.
-	diagH    []float32
-	dxPred   []float32
-	dxActual []float32
+	diagH        []float32
+	dxPred       []float32
+	dxActual     []float32
+	clothContact clothContactScratch
 }
 
 // NewClothSim constructs a DeformableSim for a 2D ClothMesh.
@@ -850,6 +854,13 @@ func (s *DeformableSim) SetPinned(idx int, pinned bool) {
 // -> DAT planar truncation & anchor clamp -> history/scale update] -> plastic
 // commit, velocity update, smooth unit normal recompute).
 func (s *DeformableSim) Step(dt float32, substeps, iterations int, colliders []ColliderRecord) StepStats {
+	return s.StepWithColliderMotion(dt, substeps, iterations, nil, colliders)
+}
+
+// StepWithColliderMotion applies paired sphere/capsule sweeps before the first
+// substep, then holds the current poses for the rest of the step.
+func (s *DeformableSim) StepWithColliderMotion(dt float32, substeps, iterations int, previous, colliders []ColliderRecord) StepStats {
+	motion := PrepareContactMotion(previous, colliders)
 	if dt <= 0 {
 		dt = 1.0 / 60.0
 	}
@@ -885,7 +896,8 @@ func (s *DeformableSim) Step(dt float32, substeps, iterations int, colliders []C
 		//    InertialTarget Y = X^t + h*v_damp + h^2*g (exact optimization target).
 		//    Warm-start X^(0) recovers overlap with the current analytical
 		//    colliders before applying the truncated adaptive prediction.
-		s.inertialPredict(h, gamma, colliders)
+		s.inertialPredict(h, gamma, motion)
+		motion.sweeps = nil
 
 		// 2. K optimization iterations.
 		for iter := 0; iter < iterations; iter++ {
@@ -966,6 +978,8 @@ func (s *DeformableSim) Step(dt float32, substeps, iterations int, colliders []C
 			}
 		}
 
+		s.projectClothSelfContact(s.Material.SelfContactRadius)
+
 		// 3. Commit elastoplastic hinge state for this substep.
 		if s.Cloth != nil && len(s.HingeState) == s.Cloth.NumHinges*4 {
 			for hIdx := 0; hIdx < s.Cloth.NumHinges; hIdx++ {
@@ -1013,7 +1027,7 @@ type plane4 struct {
 	off float32
 }
 
-func (s *DeformableSim) inertialPredict(h, gamma float32, colliders []ColliderRecord) {
+func (s *DeformableSim) inertialPredict(h, gamma float32, motion ContactMotion) {
 	dampScale := float32(math.Max(float64(1.0-s.Material.Damping*h), 0.0))
 	g := s.Material.Gravity
 	gLen := v3Len(g)
@@ -1053,7 +1067,7 @@ func (s *DeformableSim) inertialPredict(h, gamma float32, colliders []ColliderRe
 			h*vdz + h2*sGrav*g[2],
 		}
 		carried := [3]float32{px, py, pz}
-		start, anchor := ContactWarmStart(carried, dxWarm, colliders, gamma)
+		start, anchor := motion.WarmStart(carried, dxWarm, gamma)
 		copy(s.AnchorPositions[b:b+3], anchor[:])
 		copy(s.Positions[b:b+3], start[:])
 	}

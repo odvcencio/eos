@@ -246,7 +246,7 @@ func SpawnSim(rng *RNG, opt SpawnOptions) (*SimInstance, error) {
 	applyPins(xInit, mesh, &pose1)
 	applyPins(yTarget, mesh, &pose1)
 	if opt.ContactTruncation && !opt.legacyWarmStart {
-		recoverWarmStart(xPrev, xInit, mesh.Fixed, pose1.CapA, pose1.CapB, pose1.CapR, 0)
+		recoverWarmStart(xPrev, xInit, mesh.Fixed, pose0.CapA, pose0.CapB, pose1.CapA, pose1.CapB, pose1.CapR, 0)
 	}
 
 	ctx := BuildContact(xPrev, xInit, pose0.CapA, pose0.CapB, pose1.CapA, pose1.CapB, pose0.CapR, 0, mat, mesh, opt.SelfContact, rng)
@@ -304,7 +304,7 @@ func (s *SimInstance) Advance(selfContact bool, rng *RNG) {
 	applyPins(xInit, s.Mesh, &pose)
 	applyPins(yTarget, s.Mesh, &pose)
 	if s.contactTruncation && !s.legacyWarmStart {
-		recoverWarmStart(s.XPrev, xInit, s.Mesh.Fixed, s.CapACur, s.CapBCur, s.CapR, s.FloorY)
+		recoverWarmStart(s.XPrev, xInit, s.Mesh.Fixed, capAPrev, capBPrev, s.CapACur, s.CapBCur, s.CapR, s.FloorY)
 	}
 	s.XCurr, s.YTarget = xInit, yTarget
 	s.SPrev = min(max(s.SPrev, 1e-6), 1.0)
