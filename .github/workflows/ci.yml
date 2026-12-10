@@ -19,10 +19,13 @@ jobs:
           go test
           ./artifact/eos
           ./cmd/eos
+          ./cmd/eos-nedo
           ./compiler
           ./models
           ./runtime
           ./runtime/backend
+          ./runtime/nedo/...
+          ./runtime/backends/webgpu
           ./runtime/backends/cuda
           ./runtime/backends/metal
           ./syntax
@@ -55,7 +58,7 @@ jobs:
           # source #cgo LDFLAGS, so the package source is unchanged.
           CGO_LDFLAGS: -L/usr/local/cuda/lib64/stubs
         run: |
-          go build ./runtime/backends/cuda/...
+          go build ./runtime/backends/cuda/... ./cmd/eos-nedo
           go vet ./runtime/backends/cuda/...
 
   cgo-metal-build:

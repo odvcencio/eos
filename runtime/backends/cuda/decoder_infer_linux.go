@@ -15,118 +15,122 @@ import (
 	"m31labs.dev/turboquant"
 
 	/*
-	#cgo CFLAGS: -I/usr/local/cuda/include -I${SRCDIR}
-	#include <stdlib.h>
-	#include <stdio.h>
-	#include <string.h>
-	#include <cuda.h>
-	#include "eos_cuda_abi.h"
+		#cgo CFLAGS: -I/usr/local/cuda/include -I${SRCDIR}
+		#include <stdint.h>
+		#include <stdlib.h>
+		#include <stdio.h>
+		#include <string.h>
+		#include <cuda.h>
+		#include "eos_cuda_abi.h"
 
-	static char* eosDecDupCuError(const char* prefix, CUresult res) {
-		const char* name = NULL;
-		const char* detail = NULL;
-		cuGetErrorName(res, &name);
-		cuGetErrorString(res, &detail);
-		if (name == NULL) name = "CU_UNKNOWN";
-		if (detail == NULL) detail = "unknown";
-		size_t n = strlen(prefix) + strlen(name) + strlen(detail) + 6;
-		char* out = (char*)malloc(n);
-		if (out == NULL) return NULL;
-		snprintf(out, n, "%s: %s (%s)", prefix, name, detail);
-		return out;
-	}
+		static char* eosDecDupCuError(const char* prefix, CUresult res) {
+			const char* name = NULL;
+			const char* detail = NULL;
+			cuGetErrorName(res, &name);
+			cuGetErrorString(res, &detail);
+			if (name == NULL) name = "CU_UNKNOWN";
+			if (detail == NULL) detail = "unknown";
+			size_t n = strlen(prefix) + strlen(name) + strlen(detail) + 6;
+			char* out = (char*)malloc(n);
+			if (out == NULL) return NULL;
+			snprintf(out, n, "%s: %s (%s)", prefix, name, detail);
+			return out;
+		}
 
-	static int eosDecUploadBytes(EosCudaRuntime* rt, const void* src, size_t bytes, CUdeviceptr* outPtr, char** err) {
-		if (rt == NULL || rt->ctx == NULL) {
-			*err = strdup("eosDecUploadBytes: nil runtime");
-			return 1;
-		}
-		CUresult cuRes = cuCtxSetCurrent(rt->ctx);
-		if (cuRes != CUDA_SUCCESS) {
-			*err = eosDecDupCuError("cuCtxSetCurrent", cuRes);
-			return 1;
-		}
-		CUdeviceptr ptr = 0;
-		cuRes = cuMemAlloc(&ptr, bytes);
-		if (cuRes != CUDA_SUCCESS) {
-			*err = eosDecDupCuError("cuMemAlloc", cuRes);
-			return 1;
-		}
-		if (bytes > 0 && src != NULL) {
-			cuRes = cuMemcpyHtoD(ptr, src, bytes);
-			if (cuRes != CUDA_SUCCESS) {
-				cuMemFree(ptr);
-				*err = eosDecDupCuError("cuMemcpyHtoD", cuRes);
+		static int eosDecUploadBytes(EosCudaRuntime* rt, const void* src, size_t bytes, CUdeviceptr* outPtr, char** err) {
+			if (rt == NULL || rt->ctx == NULL) {
+				*err = strdup("eosDecUploadBytes: nil runtime");
 				return 1;
 			}
+			CUresult cuRes = cuCtxSetCurrent(rt->ctx);
+			if (cuRes != CUDA_SUCCESS) {
+				*err = eosDecDupCuError("cuCtxSetCurrent", cuRes);
+				return 1;
+			}
+			CUdeviceptr ptr = 0;
+			cuRes = cuMemAlloc(&ptr, bytes);
+			if (cuRes != CUDA_SUCCESS) {
+				*err = eosDecDupCuError("cuMemAlloc", cuRes);
+				return 1;
+			}
+			if (bytes > 0 && src != NULL) {
+				cuRes = cuMemcpyHtoD(ptr, src, bytes);
+				if (cuRes != CUDA_SUCCESS) {
+					cuMemFree(ptr);
+					*err = eosDecDupCuError("cuMemcpyHtoD", cuRes);
+					return 1;
+				}
+			}
+			*outPtr = ptr;
+			return 0;
 		}
-		*outPtr = ptr;
-		return 0;
-	}
 
-	static int eosDecBeginCapture(EosCudaRuntime* rt, CUstream stream, char** err) {
-		if (rt == NULL || rt->ctx == NULL) {
-			*err = strdup("eosDecBeginCapture: nil runtime");
-			return 1;
+		static int eosDecBeginCapture(EosCudaRuntime* rt, uintptr_t streamHandle, char** err) {
+			CUstream stream = (CUstream)streamHandle;
+			if (rt == NULL || rt->ctx == NULL) {
+				*err = strdup("eosDecBeginCapture: nil runtime");
+				return 1;
+			}
+			CUresult res = cuCtxSetCurrent(rt->ctx);
+			if (res != CUDA_SUCCESS) {
+				*err = eosDecDupCuError("cuCtxSetCurrent", res);
+				return 1;
+			}
+			res = cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+			if (res != CUDA_SUCCESS) {
+				*err = eosDecDupCuError("cuStreamBeginCapture", res);
+				return 1;
+			}
+			return 0;
 		}
-		CUresult res = cuCtxSetCurrent(rt->ctx);
-		if (res != CUDA_SUCCESS) {
-			*err = eosDecDupCuError("cuCtxSetCurrent", res);
-			return 1;
-		}
-		res = cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
-		if (res != CUDA_SUCCESS) {
-			*err = eosDecDupCuError("cuStreamBeginCapture", res);
-			return 1;
-		}
-		return 0;
-	}
 
-	static int eosDecEndCapture(EosCudaRuntime* rt, CUstream stream, CUgraph* outGraph, CUgraphExec* outExec, char** err) {
-		CUresult res = cuCtxSetCurrent(rt->ctx);
-		if (res != CUDA_SUCCESS) {
-			*err = eosDecDupCuError("cuCtxSetCurrent", res);
-			return 1;
+		static int eosDecEndCapture(EosCudaRuntime* rt, uintptr_t streamHandle, CUgraph* outGraph, CUgraphExec* outExec, char** err) {
+			CUstream stream = (CUstream)streamHandle;
+			CUresult res = cuCtxSetCurrent(rt->ctx);
+			if (res != CUDA_SUCCESS) {
+				*err = eosDecDupCuError("cuCtxSetCurrent", res);
+				return 1;
+			}
+			CUgraph graph = NULL;
+			res = cuStreamEndCapture(stream, &graph);
+			if (res != CUDA_SUCCESS) {
+				*err = eosDecDupCuError("cuStreamEndCapture", res);
+				return 1;
+			}
+			CUgraphExec exec = NULL;
+			res = cuGraphInstantiate(&exec, graph, 0);
+			if (res != CUDA_SUCCESS) {
+				cuGraphDestroy(graph);
+				*err = eosDecDupCuError("cuGraphInstantiate", res);
+				return 1;
+			}
+			*outGraph = graph;
+			*outExec = exec;
+			return 0;
 		}
-		CUgraph graph = NULL;
-		res = cuStreamEndCapture(stream, &graph);
-		if (res != CUDA_SUCCESS) {
-			*err = eosDecDupCuError("cuStreamEndCapture", res);
-			return 1;
-		}
-		CUgraphExec exec = NULL;
-		res = cuGraphInstantiate(&exec, graph, 0);
-		if (res != CUDA_SUCCESS) {
-			cuGraphDestroy(graph);
-			*err = eosDecDupCuError("cuGraphInstantiate", res);
-			return 1;
-		}
-		*outGraph = graph;
-		*outExec = exec;
-		return 0;
-	}
 
-	static int eosDecLaunchGraph(EosCudaRuntime* rt, CUgraphExec exec, CUstream stream, char** err) {
-		CUresult res = cuCtxSetCurrent(rt->ctx);
-		if (res != CUDA_SUCCESS) {
-			*err = eosDecDupCuError("cuCtxSetCurrent", res);
-			return 1;
+		static int eosDecLaunchGraph(EosCudaRuntime* rt, CUgraphExec exec, uintptr_t streamHandle, char** err) {
+			CUstream stream = (CUstream)streamHandle;
+			CUresult res = cuCtxSetCurrent(rt->ctx);
+			if (res != CUDA_SUCCESS) {
+				*err = eosDecDupCuError("cuCtxSetCurrent", res);
+				return 1;
+			}
+			res = cuGraphLaunch(exec, stream);
+			if (res != CUDA_SUCCESS) {
+				*err = eosDecDupCuError("cuGraphLaunch", res);
+				return 1;
+			}
+			return 0;
 		}
-		res = cuGraphLaunch(exec, stream);
-		if (res != CUDA_SUCCESS) {
-			*err = eosDecDupCuError("cuGraphLaunch", res);
-			return 1;
-		}
-		return 0;
-	}
 
-	static void eosDecDestroyGraph(EosCudaRuntime* rt, CUgraph graph, CUgraphExec exec) {
-		if (rt != NULL && rt->ctx != NULL) {
-			cuCtxSetCurrent(rt->ctx);
+		static void eosDecDestroyGraph(EosCudaRuntime* rt, CUgraph graph, CUgraphExec exec) {
+			if (rt != NULL && rt->ctx != NULL) {
+				cuCtxSetCurrent(rt->ctx);
+			}
+			if (exec != NULL) cuGraphExecDestroy(exec);
+			if (graph != NULL) cuGraphDestroy(graph);
 		}
-		if (exec != NULL) cuGraphExecDestroy(exec);
-		if (graph != NULL) cuGraphDestroy(graph);
-	}
 	*/
 	"C"
 )
@@ -2712,11 +2716,11 @@ func (c *FastDecoderKVCache) UploadLayerKV(layer int, keys, values []float32, se
 
 // FastDecoderCUDA executes autoregressive Llama / Qwen2 / Qwen3 / Looped-SWA inference on CUDA.
 type FastDecoderCUDA struct {
-	mu      sync.Mutex
-	cfg     FastDecoderConfig
-	qDim    int
-	kvDim   int
-	closed  bool
+	mu     sync.Mutex
+	cfg    FastDecoderConfig
+	qDim   int
+	kvDim  int
+	closed bool
 
 	rt      *deviceRuntime
 	lt      *FastCublasLt
@@ -3618,7 +3622,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 				cache.decodeGraphExec = nil
 			}
 			var cErr *C.char
-			cuStream := C.CUstream(unsafe.Pointer(stream))
+			cuStream := C.uintptr_t(stream)
 			if C.eosDecBeginCapture(d.rt.ptr, cuStream, &cErr) != 0 {
 				msg := C.GoString(cErr)
 				C.free(unsafe.Pointer(cErr))
@@ -3651,7 +3655,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 			cache.decodeGraphLogits = computeLogits
 		}
 		var cErr *C.char
-		cuStream := C.CUstream(unsafe.Pointer(stream))
+		cuStream := C.uintptr_t(stream)
 		if C.eosDecLaunchGraph(d.rt.ptr, cache.decodeGraphExec, cuStream, &cErr) != 0 {
 			msg := C.GoString(cErr)
 			C.free(unsafe.Pointer(cErr))
