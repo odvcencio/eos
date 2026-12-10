@@ -429,3 +429,34 @@ func requireInvalidStringDiagnostic(t *testing.T, src []byte, diags []Diagnostic
 	}
 	t.Fatalf("missing invalid string diagnostic:\n%s", DebugString(diags))
 }
+
+func TestParseMultilineDelimitedListsWithTrailingCommas(t *testing.T) {
+	src := []byte(`pipeline example(
+    x: f32,
+) -> (
+    value: f32,
+) {
+    return identity(
+        // Keep this argument aligned with the parameter above.
+        x, // Preserve comments in the syntax tree.
+    )
+}
+`)
+	file, diags := Parse("trailing_commas", src)
+	if len(diags) != 0 || len(file.Decls) != 1 {
+		t.Fatalf("parse: %s, declarations=%d", DebugString(diags), len(file.Decls))
+	}
+	callable := file.Decls[0].(*CallableDecl)
+	if len(callable.Params) != 1 || callable.Params[0].Name != "x" ||
+		len(callable.Results) != 1 || callable.Results[0].Name != "value" || len(callable.Body) != 1 {
+		t.Fatalf("pipeline = %+v", callable)
+	}
+	stmt := callable.Body[0].(*ReturnStmt)
+	call := stmt.Expr.(*CallExpr)
+	if len(call.Args) != 1 {
+		t.Fatalf("call arguments = %#v, want one expression", call.Args)
+	}
+	if arg, ok := call.Args[0].(*IdentExpr); !ok || arg.Name != "x" {
+		t.Fatalf("argument = %#v, want x", call.Args[0])
+	}
+}

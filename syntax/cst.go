@@ -246,9 +246,13 @@ func (l *cstLowerer) lowerStmt(n *gotreesitter.Node) Stmt {
 }
 
 func (l *cstLowerer) lowerExprList(n *gotreesitter.Node) []Expr {
-	exprs := []Expr{}
+	var exprs []Expr
 	for i := 0; i < n.NamedChildCount(); i++ {
-		expr := l.lowerExpr(n.NamedChild(i))
+		child := n.NamedChild(i)
+		if child.IsExtra() {
+			continue
+		}
+		expr := l.lowerExpr(child)
 		if expr != nil {
 			exprs = append(exprs, expr)
 		}
@@ -308,18 +312,12 @@ func (l *cstLowerer) lowerCallExpr(n *gotreesitter.Node, intrinsic bool) Expr {
 		l.errorf(n, "malformed call expression")
 		return nil
 	}
-	call := &CallExpr{
+	return &CallExpr{
 		Callee:    l.Text(calleeNode),
 		Intrinsic: intrinsic,
+		Args:      l.lowerExprList(argsNode),
 		Span:      spanOf(n),
 	}
-	for i := 0; i < argsNode.NamedChildCount(); i++ {
-		arg := l.lowerExpr(argsNode.NamedChild(i))
-		if arg != nil {
-			call.Args = append(call.Args, arg)
-		}
-	}
-	return call
 }
 
 func (l *cstLowerer) collectParseErrors(n *gotreesitter.Node) bool {
