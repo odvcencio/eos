@@ -19,10 +19,13 @@ jobs:
           go test
           ./artifact/eos
           ./cmd/eos
+          ./cmd/eos-nedo
           ./compiler
           ./models
           ./runtime
           ./runtime/backend
+          ./runtime/nedo/...
+          ./runtime/backends/webgpu
           ./runtime/backends/cuda
           ./runtime/backends/metal
           ./syntax
@@ -56,6 +59,7 @@ jobs:
           CGO_LDFLAGS: -L/usr/local/cuda/lib64/stubs
         run: |
           go build ./runtime/backends/cuda/...
+          go test -c -o "$RUNNER_TEMP/eos-nedo.test" ./cmd/eos-nedo
           go vet ./runtime/backends/cuda/...
 
   cgo-metal-build:

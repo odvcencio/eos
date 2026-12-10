@@ -16,6 +16,7 @@ import (
 
 	/*
 	#cgo CFLAGS: -I/usr/local/cuda/include -I${SRCDIR}
+	#include <stdint.h>
 	#include <stdlib.h>
 	#include <stdio.h>
 	#include <string.h>
@@ -64,7 +65,8 @@ import (
 		return 0;
 	}
 
-	static int eosDecBeginCapture(EosCudaRuntime* rt, CUstream stream, char** err) {
+	static int eosDecBeginCapture(EosCudaRuntime* rt, uintptr_t streamHandle, char** err) {
+		CUstream stream = (CUstream)streamHandle;
 		if (rt == NULL || rt->ctx == NULL) {
 			*err = strdup("eosDecBeginCapture: nil runtime");
 			return 1;
@@ -82,7 +84,8 @@ import (
 		return 0;
 	}
 
-	static int eosDecEndCapture(EosCudaRuntime* rt, CUstream stream, CUgraph* outGraph, CUgraphExec* outExec, char** err) {
+	static int eosDecEndCapture(EosCudaRuntime* rt, uintptr_t streamHandle, CUgraph* outGraph, CUgraphExec* outExec, char** err) {
+		CUstream stream = (CUstream)streamHandle;
 		CUresult res = cuCtxSetCurrent(rt->ctx);
 		if (res != CUDA_SUCCESS) {
 			*err = eosDecDupCuError("cuCtxSetCurrent", res);
@@ -106,7 +109,8 @@ import (
 		return 0;
 	}
 
-	static int eosDecLaunchGraph(EosCudaRuntime* rt, CUgraphExec exec, CUstream stream, char** err) {
+	static int eosDecLaunchGraph(EosCudaRuntime* rt, CUgraphExec exec, uintptr_t streamHandle, char** err) {
+		CUstream stream = (CUstream)streamHandle;
 		CUresult res = cuCtxSetCurrent(rt->ctx);
 		if (res != CUDA_SUCCESS) {
 			*err = eosDecDupCuError("cuCtxSetCurrent", res);
@@ -3618,7 +3622,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 				cache.decodeGraphExec = nil
 			}
 			var cErr *C.char
-			cuStream := C.CUstream(unsafe.Pointer(stream))
+			cuStream := C.uintptr_t(stream)
 			if C.eosDecBeginCapture(d.rt.ptr, cuStream, &cErr) != 0 {
 				msg := C.GoString(cErr)
 				C.free(unsafe.Pointer(cErr))
@@ -3651,7 +3655,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 			cache.decodeGraphLogits = computeLogits
 		}
 		var cErr *C.char
-		cuStream := C.CUstream(unsafe.Pointer(stream))
+		cuStream := C.uintptr_t(stream)
 		if C.eosDecLaunchGraph(d.rt.ptr, cache.decodeGraphExec, cuStream, &cErr) != 0 {
 			msg := C.GoString(cErr)
 			C.free(unsafe.Pointer(cErr))
