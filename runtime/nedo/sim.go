@@ -651,7 +651,7 @@ type StepStats struct {
 	Iterations     int
 }
 
-// DeformableSim is the pure-Go CPU reference implementation of Algorithm 1
+// DeformableSim implements Algorithm 1 with a CPU or accelerated NeDO update
 // (inertial prediction -> K iterations of exact elastic/plastic/contact
 // gradients -> NeDO or preconditioned GD -> DAT planar truncation + anchor
 // ball clamp + history/scale update -> velocity & smooth normal update).
@@ -684,9 +684,13 @@ type DeformableSim struct {
 	StepCount int
 
 	// Reusable scratch buffers to keep per-step allocations minimal.
-	diagH        []float32
-	dxPred       []float32
-	dxActual     []float32
+	diagH    []float32
+	dxPred   []float32
+	dxActual []float32
+	// neDOws is this sim's private reusable NeDO inference scratch. It is
+	// never shared with other sims and never stored on Weights.
+	neDOws       CPUWorkspace
+	contact      selfContactWorkspace
 	clothContact clothContactScratch
 }
 
@@ -860,6 +864,67 @@ func (s *DeformableSim) Step(dt float32, substeps, iterations int, colliders []C
 // StepWithColliderMotion applies paired sphere/capsule sweeps before the first
 // substep, then holds the current poses for the rest of the step.
 func (s *DeformableSim) StepWithColliderMotion(dt float32, substeps, iterations int, previous, colliders []ColliderRecord) StepStats {
+	stats, _ := s.step(dt, substeps, iterations, previous, colliders, nil)
+	return stats
+}
+
+// Predictor owns a fixed network and mesh topology. Predict reads the
+// current gradient and history, writes the displacement into dst, and
+// returns the new scale. The solver owns history and applies DAT afterward.
+type Predictor interface {
+	Check(w *Weights, rowPtr, colIdx []uint32) error
+	Predict(dst, grad []float32, state *HistoryState) (float32, error)
+}
+
+// ElasticPredictor additionally offloads the membrane, bending and tet
+// gradients. AddElasticGradients accumulates into the inertial gradient
+// and updates pending hinge plasticity. No GD diagonal is needed because a
+// failed prediction always stops an accelerated step.
+type ElasticPredictor interface {
+	Predictor
+	AddElasticGradients(s *DeformableSim) error
+}
+
+// ContactFreePredictor can run a whole group of iterations after inertial
+// prediction. It must produce the final residual, gradients, positions,
+// anchors, hinge state and corrected history, including the DAT limit.
+type ContactFreePredictor interface {
+	ElasticPredictor
+	SolveContactFree(s *DeformableSim, invH, invH2, gamma float32, iterations int) (float32, error)
+}
+
+// AnalyticalPredictor may handle a complete iteration group with external
+// colliders. Returning handled=false with no error is permitted only before
+// mutation. Any error aborts the step without replaying the iteration.
+type AnalyticalPredictor interface {
+	ElasticPredictor
+	SolveAnalytical(s *DeformableSim, invH, invH2, gamma float32, iterations int, colliders []ColliderRecord) (residual float32, handled bool, err error)
+}
+
+// MeshContactPredictor may handle a complete iteration group with external
+// colliders and self-contact. Returning handled=false with no error is
+// permitted only before mutation, in which case the step proceeds with the
+// ordinary host loop. Any error aborts the step without replaying the iteration.
+type MeshContactPredictor interface {
+	ElasticPredictor
+	SolveMeshContacts(s *DeformableSim, invH, invH2, gamma float32, iterations int, colliders []ColliderRecord) (residual float32, handled bool, err error)
+}
+
+// StepWithPredictor executes the same physics as Step, using p for every
+// learned update. A mismatched model or topology fails before the step.
+// A prediction error stops the step immediately, possibly mid-iteration.
+// Restore the last checkpoint before retrying such a step.
+func (s *DeformableSim) StepWithPredictor(dt float32, substeps, iterations int, colliders []ColliderRecord, p Predictor) (StepStats, error) {
+	if p == nil || s == nil || s.Weights == nil || s.History == nil {
+		return StepStats{}, fmt.Errorf("nedo: accelerated step requires weights and a predictor")
+	}
+	if err := p.Check(s.Weights, s.CSRRowPtr, s.CSRColIdx); err != nil {
+		return StepStats{}, err
+	}
+	return s.step(dt, substeps, iterations, nil, colliders, p)
+}
+
+func (s *DeformableSim) step(dt float32, substeps, iterations int, previous, colliders []ColliderRecord, p Predictor) (StepStats, error) {
 	motion := PrepareContactMotion(previous, colliders)
 	if dt <= 0 {
 		dt = 1.0 / 60.0
@@ -888,8 +953,13 @@ func (s *DeformableSim) StepWithColliderMotion(dt float32, substeps, iterations 
 		// Per NeDO Sec. 3.1.1: carry over history and step scale across timesteps,
 		// clamping scale into a safe initial range so a converged quiet step cannot
 		// strand the next timestep at scale_min (1e-8).
+		isV4 := s.Weights != nil && (s.Weights.Config.CurvaturePrecond || s.Weights.Config.EdgeWeightAgg || s.Weights.Config.ResidualSkip)
 		if s.History != nil {
-			s.History.Scale = clampF32(s.History.Scale, 1e-6, 1.0)
+			scaleMax := float32(1.0)
+			if isV4 && s.Weights.Config.ScaleMax > 0 {
+				_, scaleMax = s.Weights.Config.EffectiveScaleBounds()
+			}
+			s.History.Scale = clampF32(s.History.Scale, 1e-6, scaleMax)
 		}
 
 		// 1. VBD adaptive gravity inertial prediction:
@@ -900,26 +970,61 @@ func (s *DeformableSim) StepWithColliderMotion(dt float32, substeps, iterations 
 		motion.sweeps = nil
 
 		// 2. K optimization iterations.
-		for iter := 0; iter < iterations; iter++ {
+		hostIterations := iterations
+		if !isV4 {
+			if mp, ok := p.(MeshContactPredictor); ok && s.Material.EnableSelfContact && s.Cloth != nil && s.Cloth.NumTris > 1 {
+				residual, handled, err := mp.SolveMeshContacts(s, invH, invH2, gamma, iterations, colliders)
+				if err != nil {
+					return stats, fmt.Errorf("nedo: substep %d: %w", sub, err)
+				}
+				if handled {
+					stats.MaxResidual = residual
+					hostIterations = 0
+				}
+			} else if ap, ok := p.(AnalyticalPredictor); ok && len(colliders) > 0 && !s.Material.EnableSelfContact {
+				residual, handled, err := ap.SolveAnalytical(s, invH, invH2, gamma, iterations, colliders)
+				if err != nil {
+					return stats, fmt.Errorf("nedo: substep %d: %w", sub, err)
+				}
+				if handled {
+					stats.MaxResidual = residual
+					hostIterations = 0
+				}
+			} else if resident, ok := p.(ContactFreePredictor); ok && len(colliders) == 0 && !s.Material.EnableSelfContact {
+				residual, err := resident.SolveContactFree(s, invH, invH2, gamma, iterations)
+				if err != nil {
+					return stats, fmt.Errorf("nedo: substep %d: %w", sub, err)
+				}
+				stats.MaxResidual = residual
+				hostIterations = 0
+			}
+		}
+		for iter := range hostIterations {
 			clear(s.Grad)
 			clear(s.diagH)
 
 			// 2a. Inertial + aerodynamic wind gradient.
 			s.evalGradInertialAndWind(invH, invH2)
 
-			// 2b. 2D Stable Neo-Hookean triangle membrane gradient.
-			if s.Cloth != nil {
-				s.evalGradTriangleMembrane()
-			}
+			if elastic, ok := p.(ElasticPredictor); ok && !isV4 {
+				if err := elastic.AddElasticGradients(s); err != nil {
+					return stats, fmt.Errorf("nedo: substep %d iteration %d: %w", sub, iter, err)
+				}
+			} else {
+				// 2b. 2D Stable Neo-Hookean triangle membrane gradient.
+				if s.Cloth != nil {
+					s.evalGradTriangleMembrane()
+				}
 
-			// 2c. Dihedral hinge bending + Eq. 16 elastoplastic return mapping.
-			if s.Cloth != nil && s.Cloth.NumHinges > 0 && s.Material.BendingStiffness > 0 {
-				s.evalGradHingeBendingPlastic()
-			}
+				// 2c. Dihedral hinge bending + Eq. 16 elastoplastic return mapping.
+				if s.Cloth != nil && s.Cloth.NumHinges > 0 && s.Material.BendingStiffness > 0 {
+					s.evalGradHingeBendingPlastic()
+				}
 
-			// 2d. 3D Volumetric tetrahedral Stable Neo-Hookean gradient.
-			if s.Tet != nil {
-				s.evalGradTetraNeoHookean()
+				// 2d. 3D Volumetric tetrahedral Stable Neo-Hookean gradient.
+				if s.Tet != nil {
+					s.evalGradTetraNeoHookean()
+				}
 			}
 
 			// 2e. Tier 1 analytical collider cubic contact + smoothed Coulomb friction.
@@ -953,10 +1058,27 @@ func (s *DeformableSim) StepWithColliderMotion(dt float32, substeps, iterations 
 			// 2g. Candidate displacement dxPred via NeDO (if weights provided) or
 			//     curvature-preconditioned damped gradient descent fallback.
 			if s.Weights != nil {
-				dx, err := s.Weights.StepCPU(s.History, s.Grad, s.CSRRowPtr, s.CSRColIdx)
-				if err == nil && len(dx) == len(s.dxPred) {
-					copy(s.dxPred, dx)
-				} else {
+				if len(s.dxPred) != 3*n {
+					s.dxPred = make([]float32, 3*n)
+				}
+				if s.History != nil {
+					s.History.DiagH = s.diagH
+				}
+				if p != nil {
+					scale, err := p.Predict(s.dxPred, s.Grad, s.History)
+					if err != nil {
+						return stats, fmt.Errorf("nedo: substep %d iteration %d: %w", sub, iter, err)
+					}
+					if !isFinitePositive(scale) {
+						return stats, fmt.Errorf("nedo: predictor returned invalid scale %v", scale)
+					}
+					for _, d := range s.dxPred {
+						if !(d >= -math.MaxFloat32 && d <= math.MaxFloat32) {
+							return stats, fmt.Errorf("nedo: non-finite predictor displacement")
+						}
+					}
+					s.History.Scale = scale
+				} else if err := s.Weights.StepCPUInto(s.dxPred, &s.neDOws, s.History, s.Grad, s.CSRRowPtr, s.CSRColIdx); err != nil {
 					s.fallbackGDStep()
 				}
 			} else {
@@ -1019,7 +1141,7 @@ func (s *DeformableSim) StepWithColliderMotion(dt float32, substeps, iterations 
 	if s.History != nil {
 		stats.FinalScale = s.History.Scale
 	}
-	return stats
+	return stats, nil
 }
 
 type plane4 struct {
@@ -1371,56 +1493,15 @@ func (s *DeformableSim) evalGradMeshSelfContact() [][]plane4 {
 		eps = 1e-8
 	}
 
-	cellSize := rq * 2.0
-	if cellSize < 0.05 {
-		cellSize = 0.05
-	}
-	invCell := 1.0 / cellSize
-
-	type cellKey [3]int32
-	grid := make(map[cellKey][]int, c.NumTris)
-	for t := 0; t < c.NumTris; t++ {
-		x0 := v3At(s.Positions, int(c.Triangles[t*3]))
-		x1 := v3At(s.Positions, int(c.Triangles[t*3+1]))
-		x2 := v3At(s.Positions, int(c.Triangles[t*3+2]))
-		minX := int32(math.Floor(float64((min3(x0[0], x1[0], x2[0]) - rq) * invCell)))
-		minY := int32(math.Floor(float64((min3(x0[1], x1[1], x2[1]) - rq) * invCell)))
-		minZ := int32(math.Floor(float64((min3(x0[2], x1[2], x2[2]) - rq) * invCell)))
-		maxX := int32(math.Floor(float64((max3(x0[0], x1[0], x2[0]) + rq) * invCell)))
-		maxY := int32(math.Floor(float64((max3(x0[1], x1[1], x2[1]) + rq) * invCell)))
-		maxZ := int32(math.Floor(float64((max3(x0[2], x1[2], x2[2]) + rq) * invCell)))
-		if maxX > minX+3 {
-			maxX = minX + 3
-		}
-		if maxY > minY+3 {
-			maxY = minY + 3
-		}
-		if maxZ > minZ+3 {
-			maxZ = minZ + 3
-		}
-		for cz := minZ; cz <= maxZ; cz++ {
-			for cy := minY; cy <= maxY; cy++ {
-				for cx := minX; cx <= maxX; cx++ {
-					k := cellKey{cx, cy, cz}
-					grid[k] = append(grid[k], t)
-				}
-			}
-		}
-	}
-
-	var planes [][]plane4
+	w := &s.contact
+	w.rebuild(c, s.Positions, rq)
+	planes := w.planes
 	for v := 0; v < s.NumVerts; v++ {
 		xv := v3At(s.Positions, v)
-		ck := cellKey{
-			int32(math.Floor(float64(xv[0] * invCell))),
-			int32(math.Floor(float64(xv[1] * invCell))),
-			int32(math.Floor(float64(xv[2] * invCell))),
-		}
-		tris := grid[ck]
-		if len(tris) == 0 {
-			continue
-		}
-		for _, t := range tris {
+		for _, t := range w.candidates(v) {
+			if !w.bounds[t].contains(xv) {
+				continue
+			}
 			t0, t1, t2 := int(c.Triangles[t*3]), int(c.Triangles[t*3+1]), int(c.Triangles[t*3+2])
 			if v == t0 || v == t1 || v == t2 {
 				continue
@@ -1476,9 +1557,6 @@ func (s *DeformableSim) evalGradMeshSelfContact() [][]plane4 {
 
 			// Divide midpoint separating plane for DAT.
 			if dist > 1e-8 {
-				if planes == nil {
-					planes = make([][]plane4, s.NumVerts)
-				}
 				mid := v3Scale(v3Add(xv, q), 0.5)
 				offA := v3Dot(nrm, mid)
 				negN := v3Neg(nrm)
@@ -1520,108 +1598,109 @@ func (s *DeformableSim) fallbackGDStep() {
 	}
 }
 
+// The contact-free path stays scalar. Only collisions and a breached
+// anchor allowance need the full geometric calculation.
 func (s *DeformableSim) applyDATAndUpdate(gamma float32, colliders []ColliderRecord, meshPlanes [][]plane4) float32 {
-	var maxAnchorDisp float32
+	n := s.NumVerts
+	pos, pred, actual := s.Positions[:3*n], s.dxPred[:3*n], s.dxActual[:3*n]
+	anchor := s.AnchorPositions[:3*n]
 	rq := s.Material.QueryRadius
 	rAllow := 0.5 * gamma * rq
 	rAllow2 := rAllow * rAllow
-
-	for i := 0; i < s.NumVerts; i++ {
-		b := i * 3
-		if s.InvMasses[i] <= 0 {
-			s.dxPred[b] = 0
-			s.dxPred[b+1] = 0
-			s.dxPred[b+2] = 0
-			s.dxActual[b] = 0
-			s.dxActual[b+1] = 0
-			s.dxActual[b+2] = 0
+	var maxDisp2 float32
+	for i, inv := range s.InvMasses[:n] {
+		b := 3 * i
+		if inv <= 0 {
+			pred[b], pred[b+1], pred[b+2] = 0, 0, 0
+			actual[b], actual[b+1], actual[b+2] = 0, 0, 0
 			continue
 		}
-		x := v3At(s.Positions, i)
-		dxCand := v3At(s.dxPred, i)
-		alpha := float32(1.0)
-
-		// 1. Analytical collider supporting hyperplane DAT truncation.
-		for _, col := range colliders {
-			if col.C[0] <= 0 || col.C[3] < -0.5 {
-				continue
-			}
-			alpha = min(alpha, col.TruncationFraction(x, dxCand, gamma))
-		}
-
-		// 2. Mesh-mesh Tier 2 separating plane DAT truncation.
-		if meshPlanes != nil && len(meshPlanes[i]) > 0 {
-			for _, pl := range meshPlanes[i] {
-				if v3Dot(pl.n, pl.n) <= 1e-12 {
+		x0, x1, x2 := pos[b], pos[b+1], pos[b+2]
+		dx0, dx1, dx2 := pred[b], pred[b+1], pred[b+2]
+		alpha := float32(1)
+		if len(colliders) != 0 || meshPlanes != nil {
+			x, dxCand := [3]float32{x0, x1, x2}, [3]float32{dx0, dx1, dx2}
+			// 1. Analytical collider supporting hyperplane DAT truncation.
+			for _, col := range colliders {
+				if col.C[0] <= 0 || col.C[3] < -0.5 {
 					continue
 				}
-				vn := v3Dot(pl.n, dxCand)
-				if vn < -1e-10 {
-					d0 := v3Dot(pl.n, x) - pl.off
-					if d0 <= 0 {
-						alpha = 0
-					} else {
-						aPlane := (gamma * d0) / (-vn)
-						if aPlane < alpha {
-							alpha = aPlane
+				alpha = min(alpha, col.TruncationFraction(x, dxCand, gamma))
+			}
+
+			// 2. Mesh-mesh Tier 2 separating plane DAT truncation.
+			if meshPlanes != nil && len(meshPlanes[i]) > 0 {
+				for _, pl := range meshPlanes[i] {
+					if v3Dot(pl.n, pl.n) <= 1e-12 {
+						continue
+					}
+					vn := v3Dot(pl.n, dxCand)
+					if vn < -1e-10 {
+						d0 := v3Dot(pl.n, x) - pl.off
+						if d0 <= 0 {
+							alpha = 0
+						} else {
+							aPlane := (gamma * d0) / (-vn)
+							if aPlane < alpha {
+								alpha = aPlane
+							}
 						}
 					}
 				}
 			}
 		}
-
-		// 3. Anchor allowance ball clamp: ||(x - xAnchor) + alpha*dxCand|| <= 0.5*gamma*r_q.
 		if rq > 0 {
-			xAnchor := v3At(s.AnchorPositions, i)
-			dA := v3Sub(x, xAnchor)
-			candOff := v3Add(dA, v3Scale(dxCand, alpha))
-			if v3Dot(candOff, candOff) > rAllow2 {
-				qa := v3Dot(dxCand, dxCand)
-				if qa > 1e-12 {
-					qb := v3Dot(dA, dxCand)
-					qc := v3Dot(dA, dA) - rAllow2
-					if qc <= 0 {
-						disc := float32(math.Max(float64(qb*qb-qa*qc), 0))
-						tBall := (-qb + float32(math.Sqrt(float64(disc)))) / qa
-						if tBall < 0 {
-							tBall = 0
-						}
-						if tBall < alpha {
-							alpha = tBall
-						}
-					} else if qb < 0 {
-						tIn := -qb / qa
-						if tIn < 0 {
-							tIn = 0
-						}
-						if tIn < alpha {
-							alpha = tIn
-						}
-					} else {
-						alpha = 0
-					}
-				}
+			a0, a1, a2 := x0-anchor[b], x1-anchor[b+1], x2-anchor[b+2]
+			c0, c1, c2 := a0+dx0*alpha, a1+dx1*alpha, a2+dx2*alpha
+			if c0*c0+c1*c1+c2*c2 > rAllow2 {
+				alpha = datAnchorLimit(alpha, [3]float32{a0, a1, a2}, [3]float32{dx0, dx1, dx2}, rAllow2)
 			}
 		}
-
 		alpha = clampF32(alpha, 0, 1)
-		dxAct := v3Scale(dxCand, alpha)
-		xNew := v3Add(x, dxAct)
-		s.Positions[b+0] = xNew[0]
-		s.Positions[b+1] = xNew[1]
-		s.Positions[b+2] = xNew[2]
-		s.dxActual[b+0] = dxAct[0]
-		s.dxActual[b+1] = dxAct[1]
-		s.dxActual[b+2] = dxAct[2]
-
+		dx0, dx1, dx2 = dx0*alpha, dx1*alpha, dx2*alpha
+		x0, x1, x2 = x0+dx0, x1+dx1, x2+dx2
+		actual[b], actual[b+1], actual[b+2] = dx0, dx1, dx2
+		pos[b], pos[b+1], pos[b+2] = x0, x1, x2
 		if rq > 0 {
-			disp := v3Len(v3Sub(xNew, v3At(s.AnchorPositions, i)))
-			if disp > maxAnchorDisp {
-				maxAnchorDisp = disp
+			e0, e1, e2 := x0-anchor[b], x1-anchor[b+1], x2-anchor[b+2]
+			if disp2 := e0*e0 + e1*e1 + e2*e2; disp2 > maxDisp2 {
+				maxDisp2 = disp2
 			}
 		}
 	}
-	return maxAnchorDisp
+	// Taking the root after the maximum preserves the rounded result.
+	return float32(math.Sqrt(float64(maxDisp2)))
+}
+
+// Limit ||dA + alpha*dxCand|| to the allowance ball. From outside the
+// ball, permit only motion towards its closest point along the step.
+func datAnchorLimit(alpha float32, dA, dxCand [3]float32, rAllow2 float32) float32 {
+	qa := v3Dot(dxCand, dxCand)
+	if qa > 1e-12 {
+		qb := v3Dot(dA, dxCand)
+		qc := v3Dot(dA, dA) - rAllow2
+		if qc <= 0 {
+			disc := float32(math.Max(float64(qb*qb-qa*qc), 0))
+			tBall := (-qb + float32(math.Sqrt(float64(disc)))) / qa
+			if tBall < 0 {
+				tBall = 0
+			}
+			if tBall < alpha {
+				alpha = tBall
+			}
+		} else if qb < 0 {
+			tIn := -qb / qa
+			if tIn < 0 {
+				tIn = 0
+			}
+			if tIn < alpha {
+				alpha = tIn
+			}
+		} else {
+			alpha = 0
+		}
+	}
+	return alpha
 }
 
 // RecomputeNormals updates s.Normals with area-weighted unit smooth vertex normals.

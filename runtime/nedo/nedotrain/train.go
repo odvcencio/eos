@@ -22,6 +22,18 @@ import (
 // Options configures a training run. The fields mirror the flags of the
 // Python reference trainer (scripts/colab/train_nedo.py).
 type Options struct {
+	Arch               string // "" or "nedo_v1" (default), or "nedo_v2"
+	KHis               int    // 0 = arch default (3 for v1, 4 for v2)
+	NumAggLayers       int    // 0 = arch default (1 for v1, 2 for v2)
+	LaplacianAgg       bool
+	LocalScale         bool
+	GlobalContext      bool
+	LocalScaleMax      float64 // <=0 = arch default
+	CurvaturePrecond   bool    // v4 curvature preconditioning override
+	EdgeWeightAgg      bool    // v4 edge-weighted aggregation override
+	ResidualSkip       bool    // v4 residual-skip direction override
+	UnrollSteps        int     // 0 = arch default (1 for v1-v3, 2 for v4)
+	EMADecay           float64 // 0 = off (e.g. 0.999)
 	LatentDim          int     // H: 96 hero, 32 mobile
 	Steps              int     // total training steps
 	PoolSize           int     // simulation pool size P
@@ -34,6 +46,11 @@ type Options struct {
 	ContactTruncation  bool    // train on the update after floor and capsule clipping
 	ContactPenalty     float64 // weight on mass-scaled displacement removed by contact
 	SelfContact        bool    // sampled self-contact penalty
+	StiffnessScaleMax  float64 // <=1 disables stiffness randomization
+	MassGradientMax    float64 // <=1 disables mass gradient
+	AnisoRatioMax      float64 // <=1 disables anisotropy randomization
+	DtScaleMax         float64 // <=1 disables timestep randomization
+	TetFraction        float64 // tetrahedral spawn probability in [0,1]
 	ObjDir             string  // optional directory of custom .obj garments
 	OutputDir          string  // checkpoints and artifacts
 	CheckpointEvery    int     // steps between checkpoints (0 disables)
@@ -54,6 +71,7 @@ type Options struct {
 // DefaultOptions returns the defaults of the Python reference trainer.
 func DefaultOptions() Options {
 	return Options{
+		Arch: nedo.ArchV1,
 		LatentDim: 96, Steps: 500000, PoolSize: 12, BatchSize: 8, DT: 1.0 / 300.0,
 		MinVerts: 400, MaxVerts: 4000, CurriculumInterval: 5000,
 		LRMax: 1e-4, LRMin: 1e-7, OutputDir: "./nedo_out",
@@ -79,6 +97,16 @@ func (o *Options) ApplySmoke() {
 
 func (o *Options) validate() error {
 	switch {
+	case o.Arch != "" && o.Arch != nedo.ArchV1 && o.Arch != nedo.ArchV2 && o.Arch != nedo.ArchV3 && o.Arch != nedo.ArchV4:
+		return fmt.Errorf("nedotrain: arch %q must be %q, %q, %q, or %q", o.Arch, nedo.ArchV1, nedo.ArchV2, nedo.ArchV3, nedo.ArchV4)
+	case o.UnrollSteps < 0 || o.UnrollSteps > 2:
+		return fmt.Errorf("nedotrain: unroll steps %d must be in [0, 2] (0 = arch default)", o.UnrollSteps)
+	case o.KHis < 0 || o.KHis > nedo.MaxKHis:
+		return fmt.Errorf("nedotrain: k_his %d must be in [0, %d] (0 = arch default)", o.KHis, nedo.MaxKHis)
+	case o.NumAggLayers < 0 || o.NumAggLayers > nedo.MaxAggLayers:
+		return fmt.Errorf("nedotrain: num agg layers %d must be in [0, %d] (0 = arch default)", o.NumAggLayers, nedo.MaxAggLayers)
+	case !isFinite(o.EMADecay) || o.EMADecay < 0 || o.EMADecay >= 1:
+		return fmt.Errorf("nedotrain: ema decay %g must be finite and in [0, 1)", o.EMADecay)
 	case o.LatentDim < 16 || o.LatentDim > nedo.MaxLatentDim:
 		return fmt.Errorf("nedotrain: latent dim %d out of range [16, %d]", o.LatentDim, nedo.MaxLatentDim)
 	case o.InitWeights != nil && (o.Resume || o.ResumeFrom != ""):
@@ -89,6 +117,18 @@ func (o *Options) validate() error {
 		return fmt.Errorf("nedotrain: contact penalty must be finite and nonnegative")
 	case o.ContactPenalty > 0 && !o.ContactTruncation:
 		return errors.New("nedotrain: --contact-penalty requires --contact-truncation")
+	case !isFinite(o.StiffnessScaleMax) || o.StiffnessScaleMax < 0:
+		return fmt.Errorf("nedotrain: stiffness scale max must be finite and nonnegative")
+	case !isFinite(o.MassGradientMax) || o.MassGradientMax < 0:
+		return fmt.Errorf("nedotrain: mass gradient max must be finite and nonnegative")
+	case !isFinite(o.AnisoRatioMax) || o.AnisoRatioMax < 0:
+		return fmt.Errorf("nedotrain: aniso ratio max must be finite and nonnegative")
+	case !isFinite(o.DtScaleMax) || o.DtScaleMax < 0:
+		return fmt.Errorf("nedotrain: dt scale max must be finite and nonnegative")
+	case !isFinite(o.LocalScaleMax) || o.LocalScaleMax < 0:
+		return fmt.Errorf("nedotrain: local scale max must be finite and nonnegative")
+	case !isFinite(o.TetFraction) || o.TetFraction < 0 || o.TetFraction > 1:
+		return fmt.Errorf("nedotrain: tet fraction must be finite and in [0, 1]")
 	case o.Steps < 1:
 		return fmt.Errorf("nedotrain: steps must be >= 1, got %d", o.Steps)
 	case o.PoolSize < 1 || o.BatchSize < 1:
@@ -192,6 +232,10 @@ func loadCheckpoint(path string, w *nedo.Weights, opt *Optimizer) (*checkpoint, 
 	if ck.Version != checkpointVersion {
 		return nil, fmt.Errorf("checkpoint %s: version %d, want %d", path, ck.Version, checkpointVersion)
 	}
+	if ck.Config.Arch != w.Config.Arch || ck.Config.EffectiveAggLayers() != w.Config.EffectiveAggLayers() || ck.Config.LaplacianAgg != w.Config.LaplacianAgg || ck.Config.LocalScale != w.Config.LocalScale || ck.Config.CurvaturePrecond != w.Config.CurvaturePrecond || ck.Config.EdgeWeightAgg != w.Config.EdgeWeightAgg || ck.Config.ResidualSkip != w.Config.ResidualSkip {
+		return nil, fmt.Errorf("checkpoint %s: arch %q / agg layers %d does not match this run (%q / %d)",
+			path, ck.Config.Arch, ck.Config.EffectiveAggLayers(), w.Config.Arch, w.Config.EffectiveAggLayers())
+	}
 	if ck.Config.LatentDim != w.Config.LatentDim || ck.Config.KHis != w.Config.KHis {
 		return nil, fmt.Errorf("checkpoint %s: latent dim %d / k_his %d does not match this run (%d / %d)",
 			path, ck.Config.LatentDim, ck.Config.KHis, w.Config.LatentDim, w.Config.KHis)
@@ -235,19 +279,34 @@ type stepResult struct {
 	gNorm            float64
 	maxX             float64
 	err              error
+	unrollSteps      int
+	unrolled         bool
+	histPrevG        []float32
+	histPrevDX       []float32
+	ws2              *Workspace
 }
 
 // runInstance does the per-instance work of one training step. It only reads
 // the model and the instance, so instances run in parallel.
 func runInstance(model *Model, ws *Workspace, inst *SimInstance, res *stepResult) {
+	if res.unrollSteps == 2 {
+		runInstanceUnroll2(model, ws, inst, res)
+		return
+	}
+	cfg := model.W.Config
 	n := inst.Mesh.N
 	res.g32 = make([]float32, 3*n)
 	for i, v := range inst.GCurr {
 		res.g32[i] = float32(v)
 	}
+	var diagH []float32
+	if cfg.CurvaturePrecond || cfg.EdgeWeightAgg {
+		inst.DiagH = instanceDiagH(inst, inst.XCurr, inst.DiagH)
+		diagH = inst.DiagH
+	}
 	in := StepInput{
 		GradCurr: res.g32, GradHist: inst.GHist, DXHist: inst.DXHist,
-		ScalePrev: inst.SPrev, RowPtr: inst.Mesh.RowPtr, ColIdx: inst.Mesh.ColIdx,
+		ScalePrev: inst.SPrev, DiagH: diagH, RowPtr: inst.Mesh.RowPtr, ColIdx: inst.Mesh.ColIdx,
 	}
 	// 1. Forward. Only this one optimizer iteration is differentiated.
 	dx, sNew, err := model.Forward(ws, in)
@@ -257,15 +316,148 @@ func runInstance(model *Model, ws *Workspace, inst *SimInstance, res *stepResult
 	}
 	res.dx = append(res.dx[:0], dx...)
 	res.sNew = sNew
-	if err := finishInstanceStep(inst, res, model.W.Config, true); err != nil {
+	res.unrolled = false
+	res.histPrevG = res.histPrevG[:0]
+	res.histPrevDX = res.histPrevDX[:0]
+	if err := finishInstanceStep(inst, res, cfg, true); err != nil {
 		res.err = err
 		return
 	}
 	zeroWeights(res.grads)
+	ws.dLdsExtra = 0
 	if err := model.Backward(ws, in, res.up, res.grads); err != nil {
 		res.err = err
 		return
 	}
+	res.gNorm = gradNorm(res.grads)
+}
+
+func runInstanceUnroll2(model *Model, ws *Workspace, inst *SimInstance, res *stepResult) {
+	cfg := model.W.Config
+	n := inst.Mesh.N
+	n3 := 3 * n
+	kk := cfg.KHis
+	res.g32 = make([]float32, 3*n)
+	for i, v := range inst.GCurr {
+		res.g32[i] = float32(v)
+	}
+	var diagH []float32
+	needDiag := cfg.CurvaturePrecond || cfg.EdgeWeightAgg
+	if needDiag {
+		inst.DiagH = instanceDiagH(inst, inst.XCurr, inst.DiagH)
+		diagH = inst.DiagH
+	}
+	in1 := StepInput{
+		GradCurr: res.g32, GradHist: inst.GHist, DXHist: inst.DXHist,
+		ScalePrev: inst.SPrev, DiagH: diagH, RowPtr: inst.Mesh.RowPtr, ColIdx: inst.Mesh.ColIdx,
+	}
+	dx, sNew1, err := model.Forward(ws, in1)
+	if err != nil {
+		res.err = err
+		return
+	}
+	res.dx = append(res.dx[:0], dx...)
+	res.sNew = sNew1
+	res.unrolled = true
+	if err := finishInstanceStep(inst, res, cfg, true); err != nil {
+		res.err = err
+		return
+	}
+	x1 := append([]float64(nil), res.xNext...)
+	sPrev2 := res.sNew
+	scaleFactor := 1.0
+	if sNew1 > 0 {
+		scaleFactor = float64(sPrev2) / float64(sNew1)
+	}
+	frac1 := append([]float32(nil), res.contactFractions...)
+	g1 := append([]float64(nil), res.gNext...)
+	up1 := append([]float32(nil), res.up...)
+	dx1 := append([]float32(nil), res.dx...)
+	g0 := append([]float32(nil), res.g32...)
+	res.histPrevG = append(res.histPrevG[:0], g0...)
+	res.histPrevDX = append(res.histPrevDX[:0], dx1...)
+	if res.ws2 == nil {
+		res.ws2 = &Workspace{}
+	}
+	ws2 := res.ws2
+	inst2 := *inst
+	inst2.XCurr = x1
+	inst2.GCurr = g1
+	var diagH2 []float32
+	if needDiag {
+		inst2.DiagH = instanceDiagH(&inst2, x1, nil)
+		inst.DiagH = inst2.DiagH
+		diagH2 = inst2.DiagH
+	}
+	g32_2 := make([]float32, n3)
+	for i, v := range g1 {
+		g32_2[i] = float32(v)
+	}
+	gh2 := make([]float32, kk*n3)
+	dxh2 := make([]float32, kk*n3)
+	if kk > 0 {
+		copy(gh2[n3:], inst.GHist[:(kk-1)*n3])
+		copy(gh2[:n3], g0)
+		copy(dxh2[n3:], inst.DXHist[:(kk-1)*n3])
+		copy(dxh2[:n3], dx1)
+	}
+	in2 := StepInput{
+		GradCurr: g32_2, GradHist: gh2, DXHist: dxh2,
+		ScalePrev: sPrev2, DiagH: diagH2, RowPtr: inst.Mesh.RowPtr, ColIdx: inst.Mesh.ColIdx,
+	}
+	dx2raw, sNew2, err := model.Forward(ws2, in2)
+	if err != nil {
+		res.err = err
+		return
+	}
+	tmp := stepResult{
+		dx:     append([]float32(nil), dx2raw...),
+		sNew:   sNew2,
+		grads:  res.grads,
+		g32:    g32_2,
+	}
+	if err := finishInstanceStep(&inst2, &tmp, cfg, true); err != nil {
+		res.err = err
+		return
+	}
+	up2 := make([]float32, n3)
+	for i := range up2 {
+		up2[i] = float32(0.65) * tmp.up[i]
+	}
+	zeroWeights(res.grads)
+	ws2.dLdsExtra = 0
+	if err := model.Backward(ws2, in2, up2, res.grads); err != nil {
+		res.err = err
+		return
+	}
+	up1total := make([]float32, n3)
+	for i := range up1total {
+		chain := float32(0)
+		if i < len(ws2.dPrevDX0) {
+			chain = ws2.dPrevDX0[i]
+		}
+		if i/3 < len(frac1) {
+			chain *= frac1[i/3]
+		}
+		up1total[i] = float32(0.35)*up1[i] + chain
+	}
+	ws.dLdsExtra = ws2.dScalePrev * scaleFactor
+	if err := model.Backward(ws, in1, up1total, res.grads); err != nil {
+		ws.dLdsExtra = 0
+		res.err = err
+		return
+	}
+	ws.dLdsExtra = 0
+	res.g32 = g32_2
+	res.dx = tmp.dx
+	res.sNew = tmp.sNew
+	res.xNext = tmp.xNext
+	res.eNext = tmp.eNext
+	res.gNext = tmp.gNext
+	res.up = tmp.up
+	res.maxX = tmp.maxX
+	res.predicted = tmp.predicted
+	res.contactFractions = tmp.contactFractions
 	res.gNorm = gradNorm(res.grads)
 }
 
@@ -300,6 +492,42 @@ func formatInts(v []int) string {
 	return "[" + strings.Join(parts, ", ") + "]"
 }
 
+// applyEMAUpdate sets ema = decay*ema + (1-decay)*w, tensor by tensor.
+func applyEMAUpdate(emaRefs, weightRefs []tensorRef, decay float64) {
+	d := float32(decay)
+	inv := float32(1.0 - decay)
+	for i := range emaRefs {
+		ed := *emaRefs[i].Data
+		wd := *weightRefs[i].Data
+		for j := range ed {
+			ed[j] = d*ed[j] + inv*wd[j]
+		}
+	}
+}
+
+// emaSelectionScore scores weights on a fast hanging sheet at 1x and
+// 100x stiffness (smaller energy ratio is better; the ratios are summed).
+func emaSelectionScore(w *nedo.Weights) (float64, error) {
+	const iters = 30
+	total := 0.0
+	for _, mult := range []float64{1, 100} {
+		sp, err := makeHangingSheet(8, 8, 15*mult, 30*mult, 1e-4*mult, 0.5, 0.5, benchH)
+		if err != nil {
+			return 0, err
+		}
+		diagFn := func(x []float64, dst []float32) []float32 {
+			return ComputeDiagH(x, sp.mesh, sp.mat, sp.masses, benchH, nil, dst)
+		}
+		curve, err := runNeDOSolverWithDiag(w, sp.xInit, sp.energy(benchH), sp.mesh.RowPtr, sp.mesh.ColIdx, sp.mesh.Fixed, iters, (*nedo.Weights).StepCPU, diagFn)
+		if err != nil {
+			return 0, err
+		}
+		_, _, ratio, _ := sweepPoint(curve)
+		total += ratio
+	}
+	return total, nil
+}
+
 // Train runs unsupervised NeDO v1 training on the Eos CPU kernels and returns
 // the trained weights with the run statistics. It mirrors train_nedo() of the
 // Python reference: a pool of cloth simulations, a batch of them advanced one
@@ -317,7 +545,62 @@ func Train(ctx context.Context, opt Options) (*nedo.Weights, *TrainStats, error)
 			fmt.Fprintf(opt.Log, format+"\n", args...)
 		}
 	}
+	arch := opt.Arch
+	if arch == "" {
+		arch = nedo.ArchV1
+	}
 	cfg := nedo.DefaultConfig(opt.LatentDim)
+	if arch == nedo.ArchV2 {
+		cfg = nedo.DefaultConfigV2(opt.LatentDim)
+	} else if arch == nedo.ArchV3 {
+		cfg = nedo.DefaultConfigV3(opt.LatentDim)
+	} else if arch == nedo.ArchV4 {
+		cfg = nedo.DefaultConfigV4(opt.LatentDim)
+	} else if arch != nedo.ArchV1 {
+		return nil, nil, fmt.Errorf("nedotrain: arch %q must be %q, %q, %q, or %q", opt.Arch, nedo.ArchV1, nedo.ArchV2, nedo.ArchV3, nedo.ArchV4)
+	}
+	if opt.CurvaturePrecond {
+		cfg.CurvaturePrecond = true
+	}
+	if opt.EdgeWeightAgg {
+		cfg.EdgeWeightAgg = true
+	}
+	if opt.ResidualSkip {
+		cfg.ResidualSkip = true
+	}
+	if opt.KHis != 0 {
+		cfg.KHis = opt.KHis
+		cfg.InputDim = 3 + 6*cfg.KHis
+		if cfg.CurvaturePrecond {
+			cfg.InputDim += 4
+		}
+	}
+	if opt.NumAggLayers != 0 {
+		cfg.NumAggLayers = opt.NumAggLayers
+	}
+	if opt.LaplacianAgg {
+		cfg.LaplacianAgg = true
+	}
+	if opt.LocalScale {
+		cfg.LocalScale = true
+	}
+	if opt.GlobalContext {
+		cfg.GlobalContext = true
+	}
+	if opt.LocalScaleMax > 0 {
+		cfg.LocalScaleMax = float32(opt.LocalScaleMax)
+	}
+	if cfg.CurvaturePrecond {
+		cfg.InputDim = 3 + 6*cfg.KHis + 4
+	}
+	cfg.Arch = arch
+	if err := cfg.Validate(); err != nil {
+		return nil, nil, err
+	}
+	unrollSteps := opt.UnrollSteps
+	if unrollSteps == 0 {
+		unrollSteps = 1
+	}
 	var weights *nedo.Weights
 	var err error
 	if opt.InitWeights == nil {
@@ -376,6 +659,14 @@ func Train(ctx context.Context, opt Options) (*nedo.Weights, *TrainStats, error)
 		return nil, nil, err
 	}
 
+	var emaWeights *nedo.Weights
+	var emaRefs, weightRefs []tensorRef
+	if opt.EMADecay > 0 {
+		emaWeights = weights.Clone()
+		emaRefs = tensorRefs(emaWeights)
+		weightRefs = tensorRefs(weights)
+	}
+
 	// The simulation stream is separate from the init stream. A resumed run
 	// draws a new pool (the checkpoint holds no pool state), so the stream
 	// also depends on the start step.
@@ -413,8 +704,9 @@ func Train(ctx context.Context, opt Options) (*nedo.Weights, *TrainStats, error)
 	}
 	spawn := func(horizons []int) (*SimInstance, error) {
 		return SpawnSim(rng, SpawnOptions{
-			H: opt.DT, ScaleInit: float64(cfg.ScaleInit), Horizons: horizons,
+			H: opt.DT, ScaleInit: float64(cfg.ScaleInit), Horizons: horizons, KHis: cfg.KHis,
 			Library: library, SelfContact: opt.SelfContact, ContactTruncation: opt.ContactTruncation, ContactPenalty: opt.ContactPenalty,
+			StiffnessScaleMax: opt.StiffnessScaleMax, MassGradientMax: opt.MassGradientMax, TetFraction: opt.TetFraction, AnisoRatioMax: opt.AnisoRatioMax, DtScaleMax: opt.DtScaleMax,
 		})
 	}
 	pool := make([]*SimInstance, opt.PoolSize)
@@ -434,6 +726,7 @@ func Train(ctx context.Context, opt Options) (*nedo.Weights, *TrainStats, error)
 	results := make([]stepResult, batch)
 	for i := range results {
 		results[i].grads = NewZeroWeights(cfg)
+		results[i].unrollSteps = unrollSteps
 	}
 	accum := NewZeroWeights(cfg)
 
@@ -443,14 +736,15 @@ func Train(ctx context.Context, opt Options) (*nedo.Weights, *TrainStats, error)
 	if opt.Trunk != nil {
 		device = opt.Trunk.Name()
 		tb = newTrunkBatch(cfg, batch)
+		tb.unrollSteps = unrollSteps
 		if err := opt.Trunk.SetWeights(trunkTensors(weights)); err != nil {
 			return nil, nil, err
 		}
 	}
 
 	paramCount := cfg.ParamCount()
-	logf("[eos-nedo train] arch=%s H=%d params=%d device=%s workers=%d pool=%d batch=%d steps=%d verts=[%d,%d] mesh_lib=%d self_contact=%v",
-		cfg.Arch, cfg.LatentDim, paramCount, device, workers, opt.PoolSize, opt.BatchSize, opt.Steps, opt.MinVerts, opt.MaxVerts, libSize, opt.SelfContact)
+	logf("[eos-nedo train] arch=%s H=%d params=%d device=%s workers=%d pool=%d batch=%d steps=%d verts=[%d,%d] mesh_lib=%d self_contact=%v stiffness_scale_max=%g mass_gradient_max=%g tet_fraction=%g",
+		cfg.Arch, cfg.LatentDim, paramCount, device, workers, opt.PoolSize, opt.BatchSize, opt.Steps, opt.MinVerts, opt.MaxVerts, libSize, opt.SelfContact, opt.StiffnessScaleMax, opt.MassGradientMax, opt.TetFraction)
 
 	t0 := time.Now()
 	var firstRatios, lastRatios, firstEnergies, lastEnergies []float64
@@ -516,7 +810,7 @@ func Train(ctx context.Context, opt Options) (*nedo.Weights, *TrainStats, error)
 			inst := pool[idx]
 			eBefore, eAfter := inst.ECurr, res.eNext
 			exploded := !isFinite(eAfter) || !isFinite(res.gNorm) || !isFinite(res.maxX) ||
-				eAfter > 1e5 || eAfter > 50*math.Max(math.Abs(eBefore), 1) || res.maxX > 25
+				(eAfter > 1e5 && eAfter > math.Abs(eBefore)) || eAfter > 50*math.Max(math.Abs(eBefore), 1) || res.maxX > 25
 			if exploded {
 				if pool[idx], err = spawn(horizons); err != nil {
 					return nil, nil, err
@@ -536,10 +830,19 @@ func Train(ctx context.Context, opt Options) (*nedo.Weights, *TrainStats, error)
 			// Advance the instance and keep (E, dG/dX) for its next iteration.
 			n3 := 3 * inst.Mesh.N
 			inst.XCurr, inst.ECurr, inst.GCurr = res.xNext, res.eNext, res.gNext
-			copy(inst.GHist[n3:], inst.GHist[:2*n3])
-			copy(inst.GHist[:n3], res.g32)
-			copy(inst.DXHist[n3:], inst.DXHist[:2*n3])
-			copy(inst.DXHist[:n3], res.dx)
+			if res.unrolled && cfg.KHis >= 2 {
+				copy(inst.GHist[2*n3:], inst.GHist[:(cfg.KHis-2)*n3])
+				copy(inst.GHist[n3:2*n3], res.histPrevG)
+				copy(inst.GHist[:n3], res.g32)
+				copy(inst.DXHist[2*n3:], inst.DXHist[:(cfg.KHis-2)*n3])
+				copy(inst.DXHist[n3:2*n3], res.histPrevDX)
+				copy(inst.DXHist[:n3], res.dx)
+			} else {
+				copy(inst.GHist[n3:], inst.GHist[:(cfg.KHis-1)*n3])
+				copy(inst.GHist[:n3], res.g32)
+				copy(inst.DXHist[n3:], inst.DXHist[:(cfg.KHis-1)*n3])
+				copy(inst.DXHist[:n3], res.dx)
+			}
 			inst.SPrev = res.sNew
 			inst.KIter++
 			if inst.KIter >= inst.KBudget {
@@ -567,6 +870,9 @@ func Train(ctx context.Context, opt Options) (*nedo.Weights, *TrainStats, error)
 					return nil, nil, fmt.Errorf("step %d: %w", step+1, err)
 				}
 			}
+			if emaWeights != nil && step >= warmup {
+				applyEMAUpdate(emaRefs, weightRefs, opt.EMADecay)
+			}
 
 			ratio := median(ratios)
 			avgE := energyAfter / float64(valid)
@@ -593,6 +899,18 @@ func Train(ctx context.Context, opt Options) (*nedo.Weights, *TrainStats, error)
 			if err := save(step + 1); err != nil {
 				return nil, nil, fmt.Errorf("save checkpoint: %w", err)
 			}
+		}
+	}
+
+	if emaWeights != nil {
+		scoreW, errW := emaSelectionScore(weights)
+		scoreE, errE := emaSelectionScore(emaWeights)
+		switch {
+		case errW != nil || errE != nil:
+			logf("[eos-nedo train] EMA selection skipped: weights err %v, ema err %v", errW, errE)
+		case !math.IsNaN(scoreE) && (math.IsNaN(scoreW) || scoreE < scoreW):
+			weights = emaWeights
+			logf("[eos-nedo train] EMA weights selected (score %.6g < %.6g)", scoreE, scoreW)
 		}
 	}
 

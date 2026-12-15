@@ -522,21 +522,36 @@ func gradL2Norm(grad []float32) float64 {
 }
 
 func TestDeformableSimTrainedNeDOvsGD(t *testing.T) {
-	models := []struct {
+	dir := os.Getenv("EOS_NEDO_MODEL_DIR")
+	required := dir != ""
+	if !required {
+		dir = filepath.Join("..", "..", "..", "gosx", "examples", "gosx-docs", "public", "models")
+	}
+	type trainedModel struct {
 		name      string
 		path      string
 		latentDim int
-	}{
+	}
+	models := []trainedModel{
 		{
-			name:      "NeDO-96-Q8",
-			path:      "/home/draco/work/gosx/examples/gosx-docs/public/models/nedo-96-q8.mll",
+			name:      "NeDO-96-FP16",
+			path:      filepath.Join(dir, "eos-nedo-96-fp16.mll"),
 			latentDim: nedo.DefaultLatentDim,
 		},
 		{
 			name:      "NeDO-32-FP16",
-			path:      "/home/draco/work/gosx/examples/gosx-docs/public/models/nedo-32-fp16.mll",
+			path:      filepath.Join(dir, "eos-nedo-32-fp16.mll"),
 			latentDim: 32,
 		},
+	}
+	// Keep coverage for checkouts that also have the older public models.
+	for _, legacy := range []trainedModel{
+		{"NeDO-96-Q8", filepath.Join(dir, "nedo-96-q8.mll"), 96},
+		{"NeDO-32-FP16-legacy", filepath.Join(dir, "nedo-32-fp16.mll"), 32},
+	} {
+		if _, err := os.Stat(legacy.path); !os.IsNotExist(err) {
+			models = append(models, legacy)
+		}
 	}
 
 	const (
@@ -656,7 +671,7 @@ func TestDeformableSimTrainedNeDOvsGD(t *testing.T) {
 	for _, tc := range models {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := os.Stat(tc.path); err != nil {
+			if _, err := os.Stat(tc.path); !required && os.IsNotExist(err) {
 				t.Skipf("real trained NeDO weights not present at %s: %v", tc.path, err)
 			}
 			weights, err := nedo.LoadMLL(tc.path)
@@ -696,5 +711,348 @@ func TestDeformableSimTrainedNeDOvsGD(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+var nedoSink []float32
+var nedoSinkF float32
+
+func syntheticWeights(dim int) *nedo.Weights {
+	cfg := nedo.DefaultConfig(dim)
+	h, f := cfg.LatentDim, cfg.InputDim
+	fill := func(n, seed int) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = float32(((i*37+seed*11)%199)-99) / 997.0
+		}
+		return out
+	}
+	ln := func() []float32 {
+		w := fill(h, 7)
+		for i := range w {
+			w[i] = 1 + w[i]*0.01
+		}
+		return w
+	}
+	return &nedo.Weights{
+		Config: cfg,
+		EncW1:  fill(f*h, 1), EncB1: fill(h, 2), EncW2: fill(h*h, 3), EncB2: fill(h, 4),
+		AggLNWeight: ln(), AggLNBias: fill(h, 5), AggW1: fill(4*h*h, 6), AggB1: fill(4*h, 7), AggW2: fill(4*h*h, 8), AggB2: fill(h, 9),
+		DirLNWeight: ln(), DirLNBias: fill(h, 10), DirW1: fill(h*h, 11), DirB1: fill(h, 12), DirW2: fill(3*h, 13), DirB2: fill(3, 14),
+		ScaleLNWeight: ln(), ScaleLNBias: fill(h, 15), ScaleW1: fill(h*h, 16), ScaleB1: fill(h, 17), ScaleW2: fill(h, 18), ScaleB2: fill(1, 19),
+	}
+}
+
+func cloneSimState(dst, src *nedo.DeformableSim) {
+	copy(dst.Positions, src.Positions)
+	copy(dst.Velocities, src.Velocities)
+	copy(dst.PrevVelocities, src.PrevVelocities)
+	copy(dst.PrevPositions, src.PrevPositions)
+	copy(dst.InertialTarget, src.InertialTarget)
+	copy(dst.AnchorPositions, src.AnchorPositions)
+	copy(dst.Normals, src.Normals)
+	copy(dst.Grad, src.Grad)
+	copy(dst.Masses, src.Masses)
+	copy(dst.InvMasses, src.InvMasses)
+	copy(dst.Pinned, src.Pinned)
+	copy(dst.CSRRowPtr, src.CSRRowPtr)
+	copy(dst.CSRColIdx, src.CSRColIdx)
+	copy(dst.HingeState, src.HingeState)
+	dst.StepCount = src.StepCount
+	if src.History != nil && dst.History != nil {
+		copy(dst.History.GradHist, src.History.GradHist)
+		copy(dst.History.DXHist, src.History.DXHist)
+		dst.History.Scale = src.History.Scale
+		dst.History.ScaleMin = src.History.ScaleMin
+		dst.History.ScaleMax = src.History.ScaleMax
+		dst.History.RMSEps = src.History.RMSEps
+		dst.History.NumVerts = src.History.NumVerts
+		dst.History.KHis = src.History.KHis
+	}
+}
+
+func newReusedTestSim(t *testing.T, dim int) *nedo.DeformableSim {
+	t.Helper()
+	mesh, err := buildGridCloth(4, 4, 1, 1, 1.2, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mat := nedo.DefaultClothMaterial()
+	mat.EnableSelfContact = false
+	sim, err := nedo.NewClothSim(mesh, mat, syntheticWeights(dim))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Distinct non-zero history/scale so reused accumulators must be reset.
+	for i := range sim.History.GradHist {
+		sim.History.GradHist[i] = float32((i%13)-6) * 0.01
+	}
+	for i := range sim.History.DXHist {
+		sim.History.DXHist[i] = float32(((i % 17) - 8)) * 0.001
+	}
+	sim.History.Scale = 0.37
+	return sim
+}
+
+func TestReusedWorkspaceMatchesFreshPublicSteps(t *testing.T) {
+	for _, dim := range []int{32, 96} {
+		for step := 0; step < 4; step++ {
+			// Fresh sims are seeded with identical (cloned) state/history each
+			// step; the reused sim's workspace survives across steps.
+			reused := newReusedTestSim(t, dim)
+			for s := 0; s < step; s++ {
+				reused.Step(1.0/60.0, 1, 3, nil)
+			}
+			fresh := newReusedTestSim(t, dim)
+			cloneSimState(fresh, reused)
+			if &fresh.Positions[0] == &reused.Positions[0] {
+				t.Fatalf("dim %d: sims alias Positions", dim)
+			}
+			reused.Step(1.0/60.0, 1, 3, nil)
+			fresh.Step(1.0/60.0, 1, 3, nil)
+			for i := range reused.Positions {
+				if reused.Positions[i] != fresh.Positions[i] {
+					t.Fatalf("dim %d pre-steps %d: reused[%d]=%v fresh=%v", dim, step, i, reused.Positions[i], fresh.Positions[i])
+				}
+			}
+			if reused.History.Scale != fresh.History.Scale {
+				t.Fatalf("dim %d pre-steps %d: scale reused=%v fresh=%v", dim, step, reused.History.Scale, fresh.History.Scale)
+			}
+			for i := range reused.History.GradHist {
+				if reused.History.GradHist[i] != fresh.History.GradHist[i] || reused.History.DXHist[i] != fresh.History.DXHist[i] {
+					t.Fatalf("dim %d pre-steps %d: history mismatch at %d", dim, step, i)
+				}
+			}
+		}
+	}
+}
+
+func TestStepCPUAllocatingOutputsDoNotAlias(t *testing.T) {
+	for _, dim := range []int{32, 96} {
+		w := syntheticWeights(dim)
+		mesh, err := buildGridCloth(4, 4, 1, 1, 1.2, false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := mesh.NumVerts
+		grad := make([]float32, 3*n)
+		for i := range grad {
+			grad[i] = float32((i%11)-5) * 0.02
+		}
+		h1, err := nedo.NewHistoryState(n, w.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h2, err := nedo.NewHistoryState(n, w.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range h1.GradHist {
+			h1.GradHist[i] = float32((i%7)-3) * 0.01
+			h2.GradHist[i] = h1.GradHist[i]
+		}
+		for i := range h1.DXHist {
+			h1.DXHist[i] = float32((i%5)-2) * 0.003
+			h2.DXHist[i] = h1.DXHist[i]
+		}
+		h1.Scale, h2.Scale = 0.42, 0.42
+		dx1, err := w.StepCPU(h1, grad, mesh.CSRRowPtr, mesh.CSRColIdx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dx2, err := w.StepCPU(h2, grad, mesh.CSRRowPtr, mesh.CSRColIdx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if &dx1[0] == &dx2[0] {
+			t.Fatalf("dim %d: StepCPU outputs alias", dim)
+		}
+		want := append([]float32(nil), dx2...)
+		for i := range dx1 {
+			if dx1[i] != want[i] {
+				t.Fatalf("dim %d: identical-history outputs differ at %d", dim, i)
+			}
+		}
+		if h1.Scale != h2.Scale {
+			t.Fatalf("dim %d: scales differ %v vs %v", dim, h1.Scale, h2.Scale)
+		}
+		dx1[0] += 12345
+		if dx2[0] != want[0] {
+			t.Fatalf("dim %d: mutating first output aliased second", dim)
+		}
+	}
+}
+
+func TestWarmedReusedInferenceAllocsZero(t *testing.T) {
+	for _, dim := range []int{32, 96} {
+		sim := newReusedTestSim(t, dim)
+		for i := 0; i < 5; i++ {
+			sim.Step(1.0/60.0, 1, 3, nil)
+		} // warm workspace
+		allocs := testing.AllocsPerRun(50, func() { sim.Step(1.0/60.0, 1, 3, nil) })
+		if allocs != 0 {
+			t.Fatalf("dim %d: warmed reused sim Step allocs/run = %v, want 0", dim, allocs)
+		}
+	}
+}
+
+func BenchmarkStepCPUAllocating(b *testing.B) {
+	for _, dim := range []int{32, 96} {
+		w := syntheticWeights(dim)
+		mesh, err := buildGridCloth(8, 8, 1, 1, 1.2, false, true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		n := mesh.NumVerts
+		grad := make([]float32, 3*n)
+		for i := range grad {
+			grad[i] = float32((i%11)-5) * 0.02
+		}
+		hist, err := nedo.NewHistoryState(n, w.Config)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(nedoBenchmarkName(dim)+"StepCPU", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				dx, err := w.StepCPU(hist, grad, mesh.CSRRowPtr, mesh.CSRColIdx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				nedoSink, nedoSinkF = dx, hist.Scale
+			}
+		})
+	}
+}
+
+func BenchmarkReusedSimStep(b *testing.B) {
+	for _, dim := range []int{32, 96} {
+		mesh, err := buildGridCloth(8, 8, 1, 1, 1.2, false, true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		mat := nedo.DefaultClothMaterial()
+		mat.EnableSelfContact = false
+		sim, err := nedo.NewClothSim(mesh, mat, syntheticWeights(dim))
+		if err != nil {
+			b.Fatal(err)
+		}
+		sim.Step(1.0/60.0, 1, 3, nil)
+		b.Run(nedoBenchmarkName(dim)+"ReusedSim", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				st := sim.Step(1.0/60.0, 1, 3, nil)
+				nedoSinkF = st.FinalScale
+			}
+		})
+	}
+}
+
+func BenchmarkReusedSimStep1Iter(b *testing.B) {
+	for _, dim := range []int{32, 96} {
+		mesh, err := buildGridCloth(8, 8, 1, 1, 1.2, false, true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		mat := nedo.DefaultClothMaterial()
+		mat.EnableSelfContact = false
+		sim, err := nedo.NewClothSim(mesh, mat, syntheticWeights(dim))
+		if err != nil {
+			b.Fatal(err)
+		}
+		sim.Step(1.0/60.0, 1, 1, nil)
+		b.Run(nedoBenchmarkName(dim)+"ReusedSim1Iter", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				st := sim.Step(1.0/60.0, 1, 1, nil)
+				nedoSinkF = st.FinalScale
+			}
+		})
+	}
+}
+
+func nedoBenchmarkName(dim int) string {
+	if dim == 32 {
+		return "Latent32_"
+	}
+	return "Latent96_"
+}
+
+type v4SkipPredictor struct {
+	t                 *testing.T
+	predictCalls      int
+	elasticCalls      int
+	contactFreeCalls  int
+	diagCopies        [][]float32
+}
+
+var (
+	_ nedo.Predictor            = (*v4SkipPredictor)(nil)
+	_ nedo.ElasticPredictor     = (*v4SkipPredictor)(nil)
+	_ nedo.ContactFreePredictor = (*v4SkipPredictor)(nil)
+)
+
+func (p *v4SkipPredictor) Check(*nedo.Weights, []uint32, []uint32) error { return nil }
+
+func (p *v4SkipPredictor) Predict(dst, _ []float32, state *nedo.HistoryState) (float32, error) {
+	p.predictCalls++
+	if state != nil {
+		p.diagCopies = append(p.diagCopies, append([]float32(nil), state.DiagH...))
+	} else {
+		p.diagCopies = append(p.diagCopies, nil)
+	}
+	clear(dst)
+	return 0.25, nil
+}
+
+func (p *v4SkipPredictor) AddElasticGradients(*nedo.DeformableSim) error {
+	p.elasticCalls++
+	p.t.Errorf("AddElasticGradients called for v4 weights")
+	return nil
+}
+
+func (p *v4SkipPredictor) SolveContactFree(*nedo.DeformableSim, float32, float32, float32, int) (float32, error) {
+	p.contactFreeCalls++
+	p.t.Errorf("SolveContactFree called for v4 weights")
+	return 0, nil
+}
+
+func TestDeformableSimV4SkipsV1ResidentFastPaths(t *testing.T) {
+	mesh, err := buildGridCloth(4, 4, 1, 1, 1.2, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weights, err := nedo.NewDeterministicWeights(nedo.DefaultConfigV4(16), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mat := nedo.DefaultClothMaterial()
+	mat.EnableSelfContact = false
+	sim, err := nedo.NewClothSim(mesh, mat, weights)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock := &v4SkipPredictor{t: t}
+	if _, err := sim.StepWithPredictor(1.0/60, 1, 2, nil, mock); err != nil {
+		t.Fatal(err)
+	}
+	if mock.contactFreeCalls != 0 {
+		t.Fatalf("SolveContactFree called %d times, want 0", mock.contactFreeCalls)
+	}
+	if mock.elasticCalls != 0 {
+		t.Fatalf("AddElasticGradients called %d times, want 0", mock.elasticCalls)
+	}
+	if mock.predictCalls == 0 {
+		t.Fatal("Predict was not called")
+	}
+	for i, diag := range mock.diagCopies {
+		if len(diag) != sim.NumVerts {
+			t.Fatalf("Predict %d: len(DiagH) = %d, want %d", i, len(diag), sim.NumVerts)
+		}
+		for j, v := range diag {
+			if !(v > 0) || math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("Predict %d: DiagH[%d] = %v, want finite positive", i, j, v)
+			}
+		}
 	}
 }

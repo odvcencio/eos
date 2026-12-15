@@ -61,8 +61,10 @@ func (s *DeformableSim) projectClothSelfContact(radius float32, colliders ...Col
 				}
 			}
 		}
+		corrected := false
 		for i, count := range w.count {
 			if count > 0 {
+				corrected = true
 				p := v3At(s.Positions, i)
 				correction := v3Scale(w.delta[i], 1/float32(count))
 				// This pass follows DAT. Keep corrections on the feasible
@@ -76,6 +78,11 @@ func (s *DeformableSim) projectClothSelfContact(radius float32, colliders ...Col
 				p = v3Add(p, v3Scale(correction, fraction))
 				copy(s.Positions[3*i:3*i+3], p[:])
 			}
+		}
+		// With no corrections the next pass would see identical sweeps.
+		// addClothCorrection always updates delta and count together.
+		if !corrected {
+			return
 		}
 		clear(w.delta)
 		clear(w.count)
