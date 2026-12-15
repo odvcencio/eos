@@ -160,6 +160,17 @@ eos speech \
 
 Full audio guide: [docs/neutts-air-if2112.md](docs/neutts-air-if2112.md).
 
+### Limit CUDA memory for image denoising
+
+```sh
+eos denoise-image --tile-size 256 model.mll input.png output.png
+eos bench-denoiser --tile-size 256 --width 1920 --height 1080 model.mll frames.rgb
+```
+
+Choose a multiple of 16 pixels. Eos processes tiles sequentially in one GPU workspace, then copies the center of each tile into the output. The workspace includes a border for neighboring pixels and extra context for a strength controller. Smaller tiles reduce device memory and repeat more computation along edges. Host memory still holds the full frame.
+
+Compare `device_allocation_bytes` and `p50_ms` with the same command without `--tile-size`. The default uses one full-frame pass.
+
 ### 4. Compile & Run `.eos` GPU Programs (`.eos` → `.mll`)
 
 Write a backend-neutral `.eos` source file:

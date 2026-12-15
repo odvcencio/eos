@@ -1,6 +1,10 @@
 package nrc
 
-import "math"
+import (
+	"math"
+
+	"m31labs.dev/eos/internal/affine8"
+)
 
 // EncodeInput maps a 3D surface hit (position, outgoing/view direction, surface
 // normal, roughness, diffuse albedo) into the canonical 48-element NRC feature
@@ -58,10 +62,19 @@ func QueryCPU(w *Weights, inputs [][48]float32) [][3]float32 {
 	useSoftplus := w.Config.OutputAct != OutputActReLU
 
 	out := make([][3]float32, len(inputs))
+	first := 0
+	if affine8.Available() && len(inputs) >= 8 {
+		first = len(inputs) &^ 7
+		queryBatches(w, inputs[:first], out[:first], useGELU, useSoftplus)
+		if first == len(inputs) {
+			return out
+		}
+	}
 	bufA := make([]float32, h)
 	bufB := make([]float32, h)
 
-	for s, in := range inputs {
+	for offset, in := range inputs[first:] {
+		s := first + offset
 		// Hidden layer 0: InputDim -> H
 		l0 := w.Hidden[0]
 		inDim := w.Config.InputDim
@@ -104,6 +117,44 @@ func QueryCPU(w *Weights, inputs [][48]float32) [][3]float32 {
 		}
 	}
 	return out
+}
+
+func queryBatches(w *Weights, inputs [][48]float32, out [][3]float32, gelu, softplus bool) {
+	h, dim := w.Config.HiddenDim, w.Config.InputDim
+	// The two feature buffers alternate between layers and batches.
+	var a, b [8 * MaxHiddenDim]float32
+	for i := 0; i < len(inputs); i += 8 {
+		src, dst := a[:8*dim], b[:8*h]
+		for lane := range 8 {
+			for j, v := range inputs[i+lane][:dim] {
+				src[8*j+lane] = v
+			}
+		}
+		for l := range w.Config.NumLayers {
+			layer := w.Hidden[l]
+			if gelu {
+				affine8.Apply(dst, layer.W, layer.B, src)
+				for j, x := range dst {
+					dst[j] = geluTanhF32(x)
+				}
+			} else {
+				affine8.ApplyReLU(dst, layer.W, layer.B, src)
+			}
+			src, dst = dst, src[:8*h]
+		}
+		var rgb [8 * DefaultOutputDim]float32
+		affine8.Apply(rgb[:], w.Out.W, w.Out.B, src)
+		for c := range DefaultOutputDim {
+			for lane := range 8 {
+				x := rgb[8*c+lane]
+				if softplus {
+					out[i+lane][c] = softplusF32(x)
+				} else {
+					out[i+lane][c] = maxF32(x, 0)
+				}
+			}
+		}
+	}
 }
 
 // OnlineTrainStepCPU runs one exact online backpropagation + gradient-clipped

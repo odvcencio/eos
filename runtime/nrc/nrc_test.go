@@ -6,6 +6,49 @@ import (
 	"testing"
 )
 
+func BenchmarkNRCQueryCPU(b *testing.B) {
+	w, err := NewDeterministicWeights(DefaultConfig(), 42)
+	if err != nil {
+		b.Fatal(err)
+	}
+	in := make([][48]float32, 256)
+	for i := range in {
+		for j := range in[i] {
+			in[i][j] = float32(math.Sin(float64(i + j)))
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		QueryCPU(w, in)
+	}
+}
+
+func TestNRCQueryBatchMatchesSingles(t *testing.T) {
+	for _, gelu := range []bool{true, false} {
+		cfg := DefaultConfig()
+		if gelu {
+			cfg.Activation = ActivationGELU
+			cfg.OutputAct = OutputActReLU
+		}
+		w, err := NewDeterministicWeights(cfg, 42)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := make([][48]float32, 19)
+		for i := range in {
+			for j := range in[i] {
+				in[i][j] = float32(math.Cos(float64(11*i + j)))
+			}
+		}
+		for i, got := range QueryCPU(w, in) {
+			if want := QueryCPU(w, in[i:i+1])[0]; want != got {
+				t.Fatalf("sample %d GELU=%v: got %v want %v", i, gelu, got, want)
+			}
+		}
+	}
+}
+
 func TestNRCConfigAndParamCount(t *testing.T) {
 	cfg := DefaultConfig()
 	if err := cfg.Validate(); err != nil {
