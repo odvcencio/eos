@@ -58,7 +58,7 @@ func (s *deltaNetDecodeSession) acquireTurn() (*residentTurnSlot, error) {
 // release the lease on both restoration and cancellation.
 func (s *deltaNetDecodeSession) CheckpointResidentTurn(prefix int) (func() error, func(), error) {
 	turn := &residentTurn{}
-	restore, err := s.checkpointResident(prefix, true, turn)
+	restore, _, err := s.checkpointResident(prefix, true, turn)
 	release := func() {
 		r := s.model.r
 		r.mu.Lock()
@@ -78,7 +78,15 @@ func (s *deltaNetDecodeSession) CheckpointResidentTurn(prefix int) (func() error
 // CheckpointResidentBranch saves mutable state and rows appended after
 // the immutable prefix. The same session can restore a branch repeatedly.
 func (s *deltaNetDecodeSession) CheckpointResidentBranch(prefix int) (func() error, error) {
-	return s.checkpointResident(prefix, true, nil)
+	restore, _, err := s.checkpointResident(prefix, true, nil)
+	return restore, err
+}
+
+// CheckpointResidentRetry saves a reusable branch rooted at the end of the
+// prompt. The immutable KV prefix stays on device. Report the size of the
+// host buffers so the serial cache can decide whether to retain the restore.
+func (s *deltaNetDecodeSession) CheckpointResidentRetry(position int) (func() error, int, error) {
+	return s.checkpointResident(position, true, nil)
 }
 
 // CheckpointResidentPrompt captures the mutable state of one exclusive
@@ -86,27 +94,30 @@ func (s *deltaNetDecodeSession) CheckpointResidentBranch(prefix int) (func() err
 // rows and index blocks stay in place, while the partial block sum, PLE
 // history and DeltaNet state are saved on the host independently of context length.
 func (s *deltaNetDecodeSession) CheckpointResidentPrompt() (func() error, error) {
-	return s.checkpointResident(-1, false, nil)
+	restore, _, err := s.checkpointResident(-1, false, nil)
+	return restore, err
 }
 
-func (s *deltaNetDecodeSession) checkpointResident(prefix int, reusable bool, turn *residentTurn) (func() error, error) {
+func (s *deltaNetDecodeSession) checkpointResident(prefix int, reusable bool, turn *residentTurn) (func() error, int, error) {
 	r := s.model.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.lib == 0 || s.failed || s.allocation == 0 || s.indexed == nil || s.routed == nil || s.dflash != nil || s.mtp != nil {
-		return nil, fmt.Errorf("cannot checkpoint inactive or speculative RecurrentMoE CUDA session")
+		return nil, 0, fmt.Errorf("cannot checkpoint inactive or speculative RecurrentMoE CUDA session")
 	}
 	if reusable && prefix < 0 {
-		return nil, fmt.Errorf("invalid CUDA branch checkpoint prefix %d", prefix)
+		return nil, 0, fmt.Errorf("invalid CUDA branch checkpoint prefix %d", prefix)
 	}
 	type region struct {
 		addr uint64
 		buf  []byte
 	}
 	var regions []region
+	hostBytes := 0
 	add := func(addr uint64, n int) {
 		if n > 0 && addr != 0 {
 			regions = append(regions, region{addr, make([]byte, n)})
+			hostBytes += n
 		}
 	}
 	idx, route := s.indexed, s.routed
@@ -122,14 +133,14 @@ func (s *deltaNetDecodeSession) checkpointResident(prefix int, reusable bool, tu
 				continue
 			} // DeltaNet layers have no KV plane.
 			if prefix > l.position || l.position > idx.capacity || rowBytes <= 0 || l.values == 0 {
-				return nil, fmt.Errorf("invalid CUDA branch KV range [%d,%d) of %d", prefix, l.position, idx.capacity)
+				return nil, 0, fmt.Errorf("invalid CUDA branch KV range [%d,%d) of %d", prefix, l.position, idx.capacity)
 			}
 			offset, size := uint64(prefix*rowBytes), (l.position-prefix)*rowBytes
 			add(l.keys+offset, size)
 			add(l.values+offset, size)
 			if l.idxKeys != 0 {
 				if a == nil || a.idxBlock <= 0 || a.idxWidth <= 0 {
-					return nil, fmt.Errorf("invalid CUDA branch index geometry")
+					return nil, 0, fmt.Errorf("invalid CUDA branch index geometry")
 				}
 				start, end := prefix/a.idxBlock, l.position/a.idxBlock
 				// Index keys use FP16. A partial shared block is completed
@@ -190,7 +201,7 @@ func (s *deltaNetDecodeSession) checkpointResident(prefix int, reusable bool, tu
 		})
 	}
 	if err := transfer(false); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	restored := false
 	return func() error {
@@ -209,5 +220,5 @@ func (s *deltaNetDecodeSession) checkpointResident(prefix int, reusable bool, tu
 			idx.layers[i].position = l.position
 		}
 		return nil
-	}, nil
+	}, hostBytes, nil
 }

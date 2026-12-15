@@ -2,6 +2,7 @@ package eosruntime
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -125,6 +126,7 @@ type checkpointFakeBackend struct{ *fakeRecurrentMoEBatchBackend }
 type checkpointFakeSession struct {
 	*fakeRecurrentMoEBatchSession
 	savedAcc, savedPos int
+	saves, restores    int
 }
 
 func (b *checkpointFakeBackend) StartZeroDeltaNetDecode(bounds []int) (backend.DeltaNetDecodeSession, error) {
@@ -142,13 +144,23 @@ func (b *checkpointFakeBackend) StartDeltaNetDecode(bounds []backend.DeltaNetBou
 	return &checkpointFakeSession{fakeRecurrentMoEBatchSession: s.(*fakeRecurrentMoEBatchSession)}, nil
 }
 func (s *checkpointFakeSession) CheckpointResidentPrompt() (func() error, error) {
+	s.saves++
 	s.savedAcc, s.savedPos = s.acc, s.pos
 	acc, pos := s.savedAcc, s.savedPos
 	return func() error {
+		s.restores++
 		s.acc, s.pos = acc, pos
 		s.parent.lastAcc, s.parent.lastPos = acc, pos
 		return nil
 	}, nil
+}
+
+func (s *checkpointFakeSession) CheckpointResidentRetry(position int) (func() error, int, error) {
+	if position != s.pos {
+		return nil, 0, fmt.Errorf("retry checkpoint at %d on device position %d", position, s.pos)
+	}
+	restore, err := s.CheckpointResidentPrompt()
+	return restore, 64, err
 }
 
 func TestRecurrentMoECheckpointBoundaryResume(t *testing.T) {

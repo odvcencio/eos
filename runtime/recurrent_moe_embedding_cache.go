@@ -132,6 +132,27 @@ func (c *recurrentMoEEmbeddingCacheStore) wrap(read RecurrentMoETensorReader) Re
 	}
 }
 
+// The model builds a disposable request list for each prefetch. Compact it in
+// place so a warm row costs no path hashing, metadata probes or network work.
+// A later read still checks the cache and loads any row evicted in between.
+func (c *recurrentMoEEmbeddingCacheStore) wrapPrefetch(prefetch func([]RecurrentMoETensorRow) error) func([]RecurrentMoETensorRow) error {
+	if prefetch == nil {
+		return nil
+	}
+	return func(rows []RecurrentMoETensorRow) error {
+		missing := rows[:0]
+		for _, row := range rows {
+			if _, hit := c.get(recurrentMoEEmbeddingKey{tensor: row.Tensor, row: row.Index}); !hit {
+				missing = append(missing, row)
+			}
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		return prefetch(missing)
+	}
+}
+
 func (c *recurrentMoEEmbeddingCacheStore) wrapBatch(batch RecurrentMoETensorBatchReader) RecurrentMoETensorBatchReader {
 	if batch == nil {
 		return nil

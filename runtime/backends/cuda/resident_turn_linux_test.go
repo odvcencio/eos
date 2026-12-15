@@ -164,3 +164,50 @@ func TestRecurrentMoEResidentTurnCopyFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRecurrentMoEResidentRetryRewind(t *testing.T) {
+	s, mem := turnTestSession(t, 0)
+	r := s.model.r
+	download := r.d.download
+	copied := 0
+	r.d.download = func(dst unsafe.Pointer, src uint64, n uintptr) int32 {
+		copied += int(n)
+		return download(dst, src, n)
+	}
+	mem[8], mem[24], mem[100] = 1, 2, 3
+	restore, size, err := s.CheckpointResidentRetry(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// DeltaNet, routed PLE and index sum. The immutable KV rows stay on GPU.
+	if size != 16+8+4 || copied != size {
+		t.Fatalf("retained=%d copied=%d", size, copied)
+	}
+	for i := 0; i < 3; i++ {
+		mem[8], mem[24], mem[100] = 9, 9, 9
+		s.indexed.layers[0].position = 6
+		if err := restore(); err != nil {
+			t.Fatal(err)
+		}
+		if copied != size || s.indexed.layers[0].position != 4 || mem[8] != 1 || mem[24] != 2 || mem[100] != 3 {
+			t.Fatalf("retry %d recopied or failed to restore the prompt", i)
+		}
+	}
+	once, err := s.CheckpointResidentPrompt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if once() != nil || once() == nil {
+		t.Fatal("ordinary prompt checkpoint must remain single-use")
+	}
+	old := s.indexed.allocation
+	s.indexed.allocation = 128
+	mem[8] = 7
+	if restore() == nil || mem[8] != 7 {
+		t.Fatal("stale restore wrote into a reallocated session")
+	}
+	s.indexed.allocation = old
+	if err := s.Close(); err != nil || restore() == nil {
+		t.Fatalf("retry restore survived session close: %v", err)
+	}
+}

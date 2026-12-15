@@ -63,6 +63,8 @@ type RecurrentSource struct {
 	mu           sync.Mutex
 	headers      map[string]recurrentShardHeader
 	indexedFiles sync.Map // tensor name -> *indexedTensorFile (prepared full table files only)
+	rowMu        sync.Mutex
+	rowLoads     map[string]*rowLoad // exact slice path -> active download
 	received     atomic.Int64
 	retryAt      atomic.Int64
 
@@ -763,6 +765,13 @@ func (s *RecurrentSource) read(name string, index *int64, localOnly bool) (eos.S
 			if !recurrentSameSize(path, size) {
 				return eos.SafeTensorData{}, os.ErrNotExist
 			}
+		} else if index != nil && !s.local {
+			if !recurrentSameSize(path, size) {
+				row := cacheRow{shard: t.shard, path: path, start: t.offset + offset, size: size}
+				if err := s.fetchRows(s.contextOr(), []cacheRow{row}); err != nil {
+					return eos.SafeTensorData{}, fmt.Errorf("%s: %w", name, err)
+				}
+			}
 		} else if err := s.fetch(t.shard, path, t.offset+offset, size, size); err != nil {
 			return eos.SafeTensorData{}, fmt.Errorf("%s: %w", name, err)
 		}
@@ -800,7 +809,8 @@ func (s *RecurrentSource) fetch(name, path string, start, size, limit int64) err
 	if s.local {
 		return s.fetchLocal(name, path, start, size, limit)
 	}
-	return s.retry(s.contextOr(), func() error { return s.fetchOnce(name, path, start, size, limit) })
+	ctx := s.contextOr()
+	return s.retry(ctx, func() error { return s.fetchOnce(ctx, name, path, start, size, limit) })
 }
 
 func (s *RecurrentSource) fetchLocal(name, path string, start, size, limit int64) error {
@@ -864,8 +874,8 @@ func (s *RecurrentSource) retry(ctx context.Context, fetch func() error) error {
 	return err
 }
 
-func (s *RecurrentSource) fetchOnce(name, path string, start, size, limit int64) error {
-	resp, err := s.openDownload(s.contextOr(), name, start, size)
+func (s *RecurrentSource) fetchOnce(ctx context.Context, name, path string, start, size, limit int64) error {
+	resp, err := s.openDownload(ctx, name, start, size)
 	if err != nil {
 		return err
 	}

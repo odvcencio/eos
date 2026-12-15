@@ -3,6 +3,7 @@ package eosruntime
 import (
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"time"
 
@@ -185,6 +186,46 @@ func (m *LoopedMoEDecoder) GenerateSpeculative(state *LoopedMoEState, prompt []i
 	return m.generateSpeculative(state, prompt, maxNewTokens, eosTokens, cfg, nil)
 }
 
+// Feed the known first token and all but the last guess. Each prediction is
+// valid up to and including the first mismatch. Later rows must be discarded.
+func (m *LoopedMoEDecoder) verifyLoopedBlock(state *LoopedMoEState, device backend.LoopedMoEDraftExecutor, first int, guesses []int) ([]int32, func(int) error, error) {
+	inputs := make([]int, len(guesses))
+	inputs[0] = first
+	copy(inputs[1:], guesses)
+	rows := make([][]float32, len(inputs))
+	for i, id := range inputs {
+		if id < 0 || id >= m.cfg.VocabSize {
+			return nil, nil, fmt.Errorf("invalid looped draft input %d", id)
+		}
+		row, err := m.embedRow(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		rows[i] = row
+	}
+	next := make([]int32, len(inputs))
+	rewind, err := device.VerifyLoopedDraftGPU(rows, next)
+	if err != nil || rewind == nil {
+		return nil, nil, err
+	}
+	for _, id := range next {
+		if id < 0 || int(id) >= m.cfg.VocabSize {
+			return nil, nil, errors.Join(fmt.Errorf("invalid looped draft prediction %d", id), rewind())
+		}
+	}
+	pos := state.pos
+	state.pos += len(inputs)
+	return next, func(keep int) error {
+		if err := rewind(); err != nil {
+			return err
+		}
+		state.pos = pos
+		// Restore only the verified inputs. The last emitted token has not
+		// been consumed, just as in ordinary greedy decoding.
+		return m.prefillPromptPrefix(state, inputs[:keep])
+	}, nil
+}
+
 // visit sees verified tokens only. A stop sequence or disconnect can end
 // generation before another draft or verifier step is launched.
 func (m *LoopedMoEDecoder) generateSpeculative(state *LoopedMoEState, prompt []int, maxNewTokens int, eosTokens []int, cfg LoopedSpeculativeConfig, visit func(int) (bool, error)) ([]int, LoopedSpeculativeStats, error) {
@@ -211,6 +252,13 @@ func (m *LoopedMoEDecoder) generateSpeculative(state *LoopedMoEState, prompt []i
 	draftLimit := cfg.DraftTokens
 	if draftLimit <= 0 {
 		draftLimit = 4
+	}
+	var verifier backend.LoopedMoEDraftExecutor
+	if m.gpuActive && os.Getenv("EOS_LOOPED_VERIFY_BLOCK") == "1" {
+		verifier, _ = m.deviceExec.(backend.LoopedMoEDraftExecutor)
+		if verifier != nil {
+			draftLimit = min(draftLimit, backend.MaxLoopedVerifyTokens)
+		}
 	}
 	loopDraft := cfg.EnableLoopEarlyExit && cfg.DraftPasses > 0 && cfg.DraftPasses < m.cfg.loopPasses()
 	isEOS := func(tok int) bool { return tok == m.cfg.EndToken || slices.Contains(eosTokens, tok) }
@@ -260,6 +308,18 @@ func (m *LoopedMoEDecoder) generateSpeculative(state *LoopedMoEState, prompt []i
 			stats.Rollbacks++
 		}
 		stats.Drafted += len(cont)
+		var block []int32
+		var truncate func(int) error
+		if verifier != nil && len(cont) > 1 {
+			block, truncate, err = m.verifyLoopedBlock(state, verifier, expected, cont)
+			if err != nil {
+				return nil, stats, err
+			}
+			if block == nil {
+				// This workspace cannot replay the graph. Stop probing it.
+				verifier = nil
+			}
+		}
 		// Always emit the full decoder's choice, including the first mismatch.
 		for i := 0; i <= len(cont); i++ {
 			matched := i == 0 || cont[i-1] == expected
@@ -267,17 +327,26 @@ func (m *LoopedMoEDecoder) generateSpeculative(state *LoopedMoEState, prompt []i
 				stats.Accepted++
 			}
 			out = append(out, expected)
+			var stop bool
 			if i > 0 && visit != nil {
-				stop, err := visit(expected)
-				if err != nil || stop {
-					return out, stats, err
-				}
+				stop, err = visit(expected)
 			}
-			if len(out) == maxNewTokens || isEOS(expected) {
-				return out, stats, nil
+			done := stop || err != nil || len(out) == maxNewTokens || isEOS(expected)
+			if i < len(block) && (!matched || done) {
+				if restoreErr := truncate(i); restoreErr != nil {
+					return nil, stats, errors.Join(err, restoreErr)
+				}
+				stats.Rollbacks++
+			}
+			if done {
+				return out, stats, err
 			}
 			if cfg.EnablePromptLookup {
 				history = append(history, expected)
+			}
+			if matched && i < len(block) {
+				expected = int(block[i])
+				continue
 			}
 			expected, err = m.DecodeStepGreedy(state, expected)
 			if err != nil {

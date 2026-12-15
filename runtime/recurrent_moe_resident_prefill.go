@@ -310,6 +310,14 @@ func (m *RecurrentMoETextModel) prepareResidentReadout(ctx context.Context, prom
 				return fmt.Errorf("shared RecurrentMoE prefix requires branch checkpoint support")
 			}
 			restore, err = branch.CheckpointResidentBranch(boundary.position)
+		} else if retries, ok := device.delta.(recurrentMoERetryCheckpointer); ok && boundary.position == len(prompt) {
+			if retry && device.promptRestore != nil {
+				// The previous rewind left this same session at this exact
+				// boundary. Only the host-side prompt state needs a fresh copy.
+				device.promptBoundary = boundary
+				return nil
+			}
+			restore, device.retryBytes, err = retries.CheckpointResidentRetry(boundary.position)
 		} else {
 			restore, err = cp.CheckpointResidentPrompt()
 		}

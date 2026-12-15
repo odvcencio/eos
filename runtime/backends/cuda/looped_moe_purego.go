@@ -34,8 +34,8 @@ var _ backend.LoopedMoETopKExecutor = (*ResidentExperts)(nil)
 var _ backend.LoopedMoEBatchPrefillExecutor = (*ResidentExperts)(nil)
 
 // Identifies a captured looped decode graph. Mode 0 is body-only
-// (prefill), 1 is greedy (body plus head plus argmax), and 2 is top-k
-// (body plus head plus the compact vocab top-k readout). The active
+// (prefill), 1 is greedy (body plus head plus argmax), 2 is top-k,
+// and 3 ends at the normalized input to the vocabulary head. The active
 // adapter pointer is part of the key because LoRA kernels (and their
 // device pointers) differ between adapters; zero means no adapter.
 type loopedGraphKey struct {
@@ -380,6 +380,7 @@ type residentLoopedDevice struct {
 	// prefillCap counts token rows (each ld.hidden floats wide).
 	prefillEmbeds uint64
 	prefillCap    int
+	verify        loopedDraftWorkspace
 	hCur, hNext uint64
 	idsDev      uint64
 	coefDev     uint64
@@ -2166,10 +2167,8 @@ func (ld *residentLoopedDevice) forwardLoopedBodyLocked(effectivePasses int) err
 	return nil
 }
 
-// forwardLoopedHeadLocked enqueues the output head for one token. With
-// topK set it also enqueues the compact GPU vocab top-k readout.
-func (ld *residentLoopedDevice) forwardLoopedHeadLocked(vocabRows int, computeLogits bool, topK bool) error {
-	m := ld.model
+// Finish the causal body before projecting one or more vocabulary rows.
+func (ld *residentLoopedDevice) normalizeLoopedHeadLocked() error {
 	if ld.hasOutputQuery {
 		if err := ld.appendBlockState(ld.hCur, ld.blockCount); err != nil {
 			return err
@@ -2180,7 +2179,14 @@ func (ld *residentLoopedDevice) forwardLoopedHeadLocked(vocabRows int, computeLo
 	} else if err := ld.copyFloats(ld.finalBuf, ld.hCur, ld.hidden); err != nil {
 		return err
 	}
-	if err := ld.rmsWeighted(ld.finalBuf, ld.finalNorm, ld.normBuf, ld.hidden); err != nil {
+	return ld.rmsWeighted(ld.finalBuf, ld.finalNorm, ld.normBuf, ld.hidden)
+}
+
+// forwardLoopedHeadLocked enqueues the output head for one token. With
+// topK set it also enqueues the compact GPU vocab top-k readout.
+func (ld *residentLoopedDevice) forwardLoopedHeadLocked(vocabRows int, computeLogits bool, topK bool) error {
+	m := ld.model
+	if err := ld.normalizeLoopedHeadLocked(); err != nil {
 		return err
 	}
 	if err := ld.launchQ4Matvec(m.vocabWeights, ld.normBuf, m.vocabLogits, vocabRows, ld.hidden, 0); err != nil {
@@ -2811,6 +2817,7 @@ func (m *ResidentExperts) ResetLoopedStateGPU() error {
 	ld.pos = 0
 	ld.blockCount = 0
 	ld.countersDirty = false
+	ld.verify.epoch++
 	return nil
 }
 
@@ -2943,27 +2950,40 @@ func (m *ResidentExperts) DecodeTopKLoopedTokenGPU(embedRow []float32, maxPass i
 // a single context with no per-token downloads; otherwise it falls back
 // to per-token direct prefill.
 func (m *ResidentExperts) PrefillLoopedTokensGPU(embedRows [][]float32, maxPass int) error {
+	_, err := m.loopedGraphRows(embedRows, maxPass, nil)
+	if !errors.Is(err, errLoopedGraphFallback) {
+		return err
+	}
+	for _, row := range embedRows {
+		if err := m.PrefillLoopedTokenGPU(row, maxPass); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The verifier shares the same causal graph loop as prefill. It also saves
+// normalized hidden rows for one batched vocabulary projection.
+func (m *ResidentExperts) loopedGraphRows(embedRows [][]float32, maxPass int, predictions []int32) (func() error, error) {
 	if m == nil || m.r == nil || m.loopedDevice() == nil {
-		return fmt.Errorf("looped CUDA device is not initialized")
+		return nil, fmt.Errorf("looped CUDA device is not initialized")
 	}
 	if len(embedRows) == 0 {
-		return nil
+		return nil, nil
 	}
 	r := m.r
 	ld := m.loopedDevice()
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.lib == 0 {
-		r.mu.Unlock()
-		return fmt.Errorf("resident CUDA workspace is closed")
+		return nil, fmt.Errorf("resident CUDA workspace is closed")
 	}
 	if ld.layersLoaded != ld.numLayers {
-		r.mu.Unlock()
-		return fmt.Errorf("looped device has %d of %d layers loaded", ld.layersLoaded, ld.numLayers)
+		return nil, fmt.Errorf("looped device has %d of %d layers loaded", ld.layersLoaded, ld.numLayers)
 	}
 	for _, row := range embedRows {
 		if len(row) != ld.hidden {
-			r.mu.Unlock()
-			return fmt.Errorf("looped embed row has %d values, want %d", len(row), ld.hidden)
+			return nil, fmt.Errorf("looped embed row has %d values, want %d", len(row), ld.hidden)
 		}
 	}
 	effectivePasses := ld.passes
@@ -2975,29 +2995,51 @@ func (m *ResidentExperts) PrefillLoopedTokensGPU(embedRows [][]float32, maxPass 
 	}
 	graphOK := ld.devCountersActive() && r.decodeGraphs != nil && ld.graphs != nil && !ld.captureFailed && os.Getenv("EOS_LOOPED_NO_GRAPH") != "1"
 	if graphOK {
+		mode := 0
+		var rewind func() error
+		if predictions != nil {
+			if ld.kQ4MMatvec == 0 {
+				return nil, errLoopedGraphFallback
+			}
+			if m.vocabWeights == 0 || m.vocabRows <= 0 || (ld.vocabRows > 0 && ld.vocabRows != m.vocabRows) {
+				return nil, fmt.Errorf("looped verification requires a matching Q4 vocabulary head")
+			}
+			mode = 3
+			var err error
+			rewind, err = m.checkpointLoopedStateLocked(len(embedRows), true)
+			if err != nil {
+				return nil, err
+			}
+		}
 		err := r.withContext(func() error {
 			if err := ld.ensureScratchLocked(); err != nil {
 				return err
 			}
-			// Capture the mode 0 (body-only) graph once for this
+			// Capture the selected graph once for this
 			// (effectivePasses, active adapter) pair and reuse it for
 			// every prompt token below.
 			var activePtr uintptr
 			if ld.active != nil {
 				activePtr = uintptr(unsafe.Pointer(ld.active))
 			}
-			key := loopedGraphKey{mode: 0, maxPass: effectivePasses, activeLoRA: activePtr}
+			key := loopedGraphKey{mode: mode, maxPass: effectivePasses, activeLoRA: activePtr}
 			bodyExec, ok := ld.graphs[key]
 			if !ok {
 				ld.capturing = true
 				var capErr error
 				bodyExec, capErr = r.decodeGraphs.capture(r, func() error {
-					return ld.forwardLoopedBodyLocked(effectivePasses)
+					if err := ld.forwardLoopedBodyLocked(effectivePasses); err != nil {
+						return err
+					}
+					if predictions != nil {
+						return ld.normalizeLoopedHeadLocked()
+					}
+					return nil
 				})
 				ld.capturing = false
 				if capErr != nil || bodyExec == 0 {
 					if os.Getenv("EOS_LOOPED_GRAPH_DEBUG") == "1" {
-						fmt.Fprintf(os.Stderr, "looped graph capture failed (mode=%d passes=%d): err=%v exec=%d\n", 0, effectivePasses, capErr, bodyExec)
+						fmt.Fprintf(os.Stderr, "looped graph capture failed (mode=%d passes=%d): err=%v exec=%d\n", mode, effectivePasses, capErr, bodyExec)
 					}
 					ld.captureFailed = true
 					return errLoopedGraphFallback
@@ -3056,7 +3098,17 @@ func (m *ResidentExperts) PrefillLoopedTokensGPU(embedRows [][]float32, maxPass 
 				if err := routedCUDAError("launch looped decode graph", r.decodeGraphs.launch(bodyExec, r.decodeGraphs.stream)); err != nil {
 					return err
 				}
+				if predictions != nil {
+					if err := ld.copyFloats(ld.verify.inputs+uint64(t*ld.hidden*4), ld.normBuf, ld.hidden); err != nil {
+						return err
+					}
+				}
 				if err := r.gpuLaunch(ld.kIncSlotVisit, 1, 1, 1, unsafe.Pointer(&ld.posDev)); err != nil {
+					return err
+				}
+			}
+			if predictions != nil {
+				if err := ld.predictLoopedRowsLocked(predictions); err != nil {
 					return err
 				}
 			}
@@ -3067,23 +3119,9 @@ func (m *ResidentExperts) PrefillLoopedTokensGPU(embedRows [][]float32, maxPass 
 			}
 			return nil
 		})
-		r.mu.Unlock()
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, errLoopedGraphFallback) {
-			return err
-		}
-		// Capture failed before any token executed; run direct prefill.
-	} else {
-		r.mu.Unlock()
+		return rewind, err
 	}
-	for _, row := range embedRows {
-		if err := m.PrefillLoopedTokenGPU(row, maxPass); err != nil {
-			return err
-		}
-	}
-	return nil
+	return nil, errLoopedGraphFallback
 }
 
 // Advances one token internally.
@@ -3723,6 +3761,7 @@ func (m *ResidentExperts) RestoreLoopedStateGPU(snap *backend.LoopedMoEStateSnap
 // The caller holds the workspace lock. Keep graph and host counters in sync.
 func (ld *residentLoopedDevice) restoreLoopedCounters(position int) error {
 	r := ld.model.r
+	ld.verify.epoch++
 	ld.pos = position
 	ld.blockCount = 0
 	if ld.devCountersActive() {

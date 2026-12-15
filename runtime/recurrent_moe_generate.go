@@ -319,7 +319,10 @@ func (m *RecurrentMoETextModel) generateSerial(ctx context.Context, prompt []int
 					state = device.promptBoundary
 					cachedTokens = prompt[:state.position]
 					promptEnd = state.position == len(prompt)
-					device.promptRestore, device.promptBoundary = nil, nil
+					device.promptBoundary = nil
+					if !promptEnd || device.retryBytes <= 0 {
+						device.dropPromptRestore()
+					}
 				} else {
 					cachedTokens = append(slices.Clone(prompt), result.GeneratedTokens[:len(result.GeneratedTokens)-1]...)
 				}
@@ -481,11 +484,24 @@ type recurrentMoEPromptCheckpointer interface {
 	CheckpointResidentPrompt() (func() error, error)
 }
 
+// A retry checkpoint can rewind the same session repeatedly while its
+// immutable prompt and allocations remain intact. Ordinary prompt
+// checkpoints are single use, including those used by draft verification.
+type recurrentMoERetryCheckpointer interface {
+	CheckpointResidentRetry(position int) (restore func() error, hostBytes int, err error)
+}
+
+func (d *recurrentMoEDeviceDecode) dropPromptRestore() {
+	d.promptRestore = nil
+	d.retryBytes = 0
+}
+
 type recurrentMoEDeviceDecode struct {
 	captureMixed     bool
 	lastMixed        []float32
 	promptMixed      []float32
 	promptRestore    func() error
+	retryBytes       int
 	promptBoundary   *RecurrentMoETextState
 	delta            backend.DeltaNetDecodeSession
 	linear           backend.DeltaNetLayerDecodeSession
