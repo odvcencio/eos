@@ -11,6 +11,7 @@ import (
 
 	"m31labs.dev/eos/internal/moecheckpoint"
 	eosruntime "m31labs.dev/eos/runtime"
+	"m31labs.dev/eos/runtime/backend"
 )
 
 func runEvalCode(args []string) error {
@@ -30,11 +31,14 @@ func runEvalCode(args []string) error {
 	minTop1Agree := fs.Float64("min-top1-agree", 0.85, "precision delta gate: min required top-1 token agreement")
 	minLogitCos := fs.Float64("min-logit-cosine", 0.95, "precision delta gate: min required mean logit cosine similarity")
 	hostOnly := fs.Bool("host-only", false, "force CPU-only evaluation")
-	moeDir := fs.String("moe-dir", "", "Class 2 LoopedMoE checkpoint directory to evaluate")
+	moeDir := fs.String("moe-dir", "", "LoopedMoE or prepared RecurrentMoE checkpoint directory")
+	recurrentModel := fs.String("recurrent-moe-model", "", "model owner/repo@revision for a prepared recurrent cache without source metadata")
+	recurrentBanks := fs.Int("recurrent-moe-expert-uva-banks", 0, "recurrent CUDA expert banks to keep in pinned host RAM (0 uses automatic placement)")
+	pleWorkers := fs.Int("recurrent-moe-ple-prefetch-workers", 0, "parallel workers for missing recurrent n-gram rows (0 disables prefetch, maximum 8)")
 	moeNeedle := fs.String("needle", "", "optional .eosn v3 needle adapter for --moe-dir")
-	moeBackend := fs.String("backend", "auto", "LoopedMoE expert backend: auto|cuda|metal|vulkan|cpu")
-	moeExpertFormat := fs.String("expert-format", "tq3", "LoopedMoE expert packing: tq3|q4")
-	moeKVFormat := fs.String("kv-format", "fp32", "LoopedMoE KV cache format: fp32|q8|q4")
+	moeBackend := fs.String("backend", "auto", "MoE expert backend: auto|cuda|metal|vulkan|cpu")
+	moeExpertFormat := fs.String("expert-format", "tq3", "MoE expert packing: tq3|q4")
+	moeKVFormat := fs.String("kv-format", "fp32", "MoE KV cache format: fp32|q8|q4, or fp16 on recurrent GPU")
 	moeSpeculative := fs.String("speculative", "off", "LoopedMoE speculative decoding: off|prompt|loop|auto")
 	execTasksPath := fs.String("exec-tasks", "", "JSONL path of execution-checked coding tasks")
 	baseReportPath := fs.String("base-report", "", "optional baseline JSON report for pass@1 delta reporting")
@@ -65,6 +69,13 @@ func runEvalCode(args []string) error {
 		}
 	}
 
+	if *pleWorkers < 0 || *pleWorkers > 8 {
+		return fmt.Errorf("--recurrent-moe-ple-prefetch-workers must be between 0 and 8")
+	}
+	hasRecurrentFlags := strings.TrimSpace(*recurrentModel) != "" || *recurrentBanks != 0 || *pleWorkers != 0
+	if hasRecurrentFlags && strings.TrimSpace(*moeDir) == "" {
+		return fmt.Errorf("recurrent MoE options require --moe-dir")
+	}
 	if strings.TrimSpace(*moeDir) != "" {
 		if strings.TrimSpace(*modelPath) != "" || strings.TrimSpace(*bundleDir) != "" {
 			return fmt.Errorf("--moe-dir conflicts with --model/--bundle")
@@ -76,16 +87,9 @@ func runEvalCode(args []string) error {
 		if perr != nil {
 			return fmt.Errorf("invalid --expert-format: %w", perr)
 		}
-		kvFmt, kerr := parseMoEKVFormat(*moeKVFormat)
-		if kerr != nil {
-			return fmt.Errorf("invalid --kv-format: %w", kerr)
-		}
 		specCfg, specEnabled, serr := parseMoESpeculative(*moeSpeculative)
 		if serr != nil {
 			return fmt.Errorf("invalid --speculative: %w", serr)
-		}
-		if _, rerr := resolveMoEBackend(*moeBackend, *hostOnly, runtime.GOOS, nil); rerr != nil {
-			return rerr
 		}
 		maxTokensVisited := false
 		fs.Visit(func(f *flag.Flag) {
@@ -103,20 +107,9 @@ func runEvalCode(args []string) error {
 
 		ctx := context.Background()
 		moeDirValue := strings.TrimSpace(*moeDir)
-		class, derr := moecheckpoint.DetectSourceClass(ctx, moecheckpoint.OpenOptions{Dir: moeDirValue})
+		class, derr := moecheckpoint.DetectSourceClass(ctx, moecheckpoint.OpenOptions{Dir: moeDirValue, Local: true})
 		if derr != nil {
 			return fmt.Errorf("detect --moe-dir %q: %w", moeDirValue, derr)
-		}
-		if class == eosruntime.InferenceClassRecurrentSparseMoE {
-			return fmt.Errorf("--moe-dir %q is a RecurrentSparseMoE checkpoint; eos eval-code --moe-dir evaluates LoopedMoE checkpoints", moeDirValue)
-		}
-		source, serr2 := moecheckpoint.OpenLocal(ctx, moeDirValue)
-		if serr2 != nil {
-			return fmt.Errorf("open --moe-dir %q: %w", moeDirValue, serr2)
-		}
-		tok, terr := loadMoETokenizer(source)
-		if terr != nil {
-			return fmt.Errorf("load LoopedMoE tokenizer: %w", terr)
 		}
 		var execTasks []eosruntime.CodeExecTask
 		if strings.TrimSpace(*execTasksPath) != "" {
@@ -125,6 +118,32 @@ func runEvalCode(args []string) error {
 				return fmt.Errorf("load --exec-tasks: %w", lerr)
 			}
 			execTasks = loaded
+		}
+		opts := eosruntime.LoopedCodeBenchOptions{
+			Languages: languages, MaxTasks: *maxTasks, MaxGenTokens: effectiveMaxTokens, MaxSeqLen: *maxSeqLen,
+			ExecTasks: execTasks, BaseReportPath: strings.TrimSpace(*baseReportPath), HostOnly: *hostOnly,
+		}
+		if class == eosruntime.InferenceClassRecurrentSparseMoE {
+			if strings.TrimSpace(*moeNeedle) != "" || specEnabled {
+				return fmt.Errorf("--needle and looped --speculative modes require a LoopedMoE checkpoint")
+			}
+			open := moecheckpoint.OpenOptions{Dir: moeDirValue, Model: strings.TrimSpace(*recurrentModel)}
+			return evalRecurrentCode(ctx, open, opts, packing, *moeBackend, *moeKVFormat, *recurrentBanks, *pleWorkers, *jsonOut)
+		}
+		if hasRecurrentFlags {
+			return fmt.Errorf("recurrent MoE options require a RecurrentMoE checkpoint")
+		}
+		kvFmt, kerr := parseMoEKVFormat(*moeKVFormat)
+		if kerr != nil {
+			return fmt.Errorf("invalid --kv-format: %w", kerr)
+		}
+		source, serr2 := moecheckpoint.OpenLocal(ctx, moeDirValue)
+		if serr2 != nil {
+			return fmt.Errorf("open --moe-dir %q: %w", moeDirValue, serr2)
+		}
+		tok, terr := loadMoETokenizer(source)
+		if terr != nil {
+			return fmt.Errorf("load LoopedMoE tokenizer: %w", terr)
 		}
 		dec, opened, _, oerr := openLoopedMoEDecoderFromSource(ctx, source, *moeBackend, 0, packing, eosruntime.WeightFormatQ4, kvFmt, 1, 0, *hostOnly)
 		if oerr != nil {
@@ -136,20 +155,9 @@ func runEvalCode(args []string) error {
 		if err := attachMoENeedle(dec, *moeNeedle); err != nil {
 			return err
 		}
-		moeRep, execRep, berr := eosruntime.RunLoopedMoECodeBench(ctx, dec, tok, eosruntime.LoopedCodeBenchOptions{
-			Languages:         languages,
-			MaxTasks:          *maxTasks,
-			MaxGenTokens:      effectiveMaxTokens,
-			MaxNewTokens:      effectiveMaxTokens,
-			MaxSeqLen:         *maxSeqLen,
-			Speculative:       specCfg,
-			UseSpeculative:    specEnabled,
-			EnableSpeculative: specEnabled,
-			ExecTasks:         execTasks,
-			ExecTasksPath:     strings.TrimSpace(*execTasksPath),
-			BaseReportPath:    strings.TrimSpace(*baseReportPath),
-			HostOnly:          *hostOnly || opened.ActiveBackend == "cpu",
-		})
+		opts.Speculative, opts.UseSpeculative = specCfg, specEnabled
+		opts.HostOnly = *hostOnly || opened.ActiveBackend == "cpu"
+		moeRep, execRep, berr := eosruntime.RunLoopedMoECodeBench(ctx, dec, tok, opts)
 		if berr != nil {
 			return berr
 		}
@@ -298,6 +306,67 @@ func runEvalCode(args []string) error {
 		if !deltaRep.Passed {
 			return fmt.Errorf("precision delta gate failed: %s", strings.Join(deltaRep.FailureReasons, "; "))
 		}
+	}
+	return nil
+}
+
+func evalRecurrentCode(ctx context.Context, source moecheckpoint.OpenOptions, opts eosruntime.LoopedCodeBenchOptions, packing backend.ExpertPacking, requested, kv string, banks, pleWorkers int, jsonOut bool) error {
+	kind, err := resolveRecurrentMoEBackend(requested, opts.HostOnly, runtime.GOOS, nil)
+	if err != nil {
+		return err
+	}
+	format, err := backend.ParseRecurrentMoEKVFormat(kv)
+	if err != nil {
+		return fmt.Errorf("invalid --kv-format: %w", err)
+	}
+	if banks < 0 || (banks != 0 && (kind != "cuda" || packing != backend.ExpertTQ3)) {
+		return fmt.Errorf("--recurrent-moe-expert-uva-banks requires CUDA, tq3 and a non-negative count")
+	}
+	if format != backend.RecurrentMoEKVFP32 && (kind == "cpu" || packing != backend.ExpertTQ3) {
+		return fmt.Errorf("recurrent --kv-format %s requires GPU-resident tq3 execution", format)
+	}
+	storage := "gpu"
+	if kind == "cpu" {
+		storage = "disk"
+	}
+	// Match serve's automatic resident preset. The same loader selects the
+	// device path and applies memory limits for each backend.
+	cfg := recurrentMoEPrefillConfig{
+		hostOnly: kind == "cpu", gpuBackend: kind, profile: "auto", block: 1, pleWorkers: pleWorkers,
+		delta: "cpu", residual: "cpu", indexed: "cpu", decode: "cpu", shared: "cpu",
+		router: "cpu", routerDecode: "cpu", resident: "cpu", expertUVALayers: -1, expertUVABanks: banks,
+	}
+	model, err := openRecurrentMoEServeModel(ctx, source, "", string(packing), storage, "q4", "cpu", 0, opts.MaxSeqLen, 0, cfg)
+	if err != nil {
+		return fmt.Errorf("open recurrent --moe-dir %q: %w", source.Dir, err)
+	}
+	if model.CloseDevice != nil {
+		defer model.CloseDevice()
+	}
+	if model.Decoder.KVFormat() != format {
+		if err := model.Decoder.SetKVFormat(format); err != nil {
+			return err
+		}
+	}
+	rep, execRep, err := eosruntime.RunRecurrentMoECodeBench(ctx, model, opts)
+	if err != nil {
+		return err
+	}
+	rep.ModelPath = source.Dir
+	if jsonOut {
+		return writeJSON(os.Stdout, struct {
+			eosruntime.CodeBenchReport
+			ExecReport   *eosruntime.CodeExecReport   `json:"exec_report,omitempty"`
+			ExpertFormat backend.ExpertPacking        `json:"expert_format"`
+			KVFormat     backend.RecurrentMoEKVFormat `json:"kv_format"`
+			MoEDir       string                       `json:"moe_dir"`
+		}{rep, execRep, packing, model.Decoder.KVFormat(), source.Dir})
+	}
+	fmt.Printf("eval-code recurrent model=%s backend=%s kv=%s tasks=%d ref_nll=unavailable ast=%.3f pattern=%.3f tps=%.1f\n",
+		rep.ModelName, rep.Backend, model.Decoder.KVFormat(), rep.TasksEvaluated, rep.ASTValidRateBaseline, rep.PatternPassRateBaseline, rep.TokensPerSec)
+	if execRep != nil {
+		fmt.Printf("  exec tasks=%d compile=%.3f pass@1=%.3f delta=%+.3f tok/s=%.1f ttft_ms=%.1f\n",
+			execRep.TasksEvaluated, execRep.CompileRate, execRep.PassAt1, execRep.DeltaPassAt1, execRep.AvgTokS, execRep.AvgTTFTMS)
 	}
 	return nil
 }

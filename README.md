@@ -98,6 +98,20 @@ eos serve --model search=internal/eosfind/refined.omni --embedding-cache-mib 16
 
 The cache shares a budget across the server's embedding models. It keeps native vectors and hashes of the exact input bytes in memory. A hit requires the same model alias and role. Requested output dimensions are applied after lookup. Entries expire on eviction or restart. Leave the cache disabled (the default) for sensitive inputs or workloads with few repeats.
 
+### Use a trained projection for code search
+
+Use the same sealed projection head for documents and queries. The head fixes the output width and normalizes each vector. For example, with a head trained on the installed Mini encoder, run
+
+```sh
+eos embed --model eos-embed-mini-3l-q8 --projection-head code-128.mll --role query --json 'limit GPU memory'
+eos search-code --model eos-embed-mini-3l-q8 --projection-head code-128.mll --dir . 'limit GPU memory'
+eos serve --model code=eos-embed-mini-3l-q8 --projection-head code-128.mll
+```
+
+In Go, pass `eosruntime.WithProjectionHead(path)` to `OpenEmbedder`. The head's `provenance.model_sha256` must match the encoder file. For a length override or LoRA, also supply the input `provenance.embedding_space_id` when training the head. Eos checks this field whenever present. Omit `--dim` and serve one explicit embedder per head. Projection runs on the CPU after encoding.
+
+The projected space has a different `embedding_space_id`. Rebuild external indexes when changing heads. Eos code search uses a separate index automatically. Evaluate retrieval on your own queries before switching a general-purpose index to a specialist head.
+
 ### Inspect CUDA embedding memory
 
 On Linux with a CUDA-enabled build, try an installed BERT model and inspect the buffers after inference.
@@ -121,6 +135,18 @@ The CLI reports `bert_memory` for the fast path. A running server exposes the sa
 | `pinned_host_bytes` | Host memory allocated for mapped tables |
 
 Add `weight_bytes`, `scratch_bytes` and `workspace_bytes` to count the retained GPU buffers. The token table is already included in either GPU weights or pinned host memory. Driver, allocator and library overhead are outside this count.
+
+### Route Aether Mini infill and evaluate Aether Max
+
+```sh
+eos serve --moe-dir "$mini" --moe-needle "$adapter" --moe-needle-infill-only
+eos eval-code --moe-dir "$max_revision_dir" --backend cuda --expert-format tq3 \
+  --kv-format fp16 --recurrent-moe-ple-prefetch-workers 4 --lang python --json
+```
+
+With infill routing enabled, Mini uses the loaded adapter for completions with a suffix or an encoded fill-in-the-middle prompt ending in the middle token. Chat and plain completions use the base decoder. Check `X-Eos-Needle-Active` on the response. Without the routing flag, the adapter stays active.
+
+For Max, point `--moe-dir` at the prepared checkpoint directory containing `config.json`. Add `--recurrent-moe-model owner/repo@revision` if the cache lacks source metadata. Missing n-gram rows may require network access. Compare cold and warm runs separately. On CUDA, `--recurrent-moe-expert-uva-banks N` puts N expert banks in pinned host memory. The recurrent report marks teacher-forced scoring as skipped. Its syntax and pattern scores measure generated text. Use `--exec-tasks` only in an isolated environment because it executes generated code.
 
 ### 3. Native Streaming Speech Synthesis (`eos speech`)
 

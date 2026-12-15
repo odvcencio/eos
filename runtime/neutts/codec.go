@@ -268,7 +268,7 @@ func (c *NeuCodec) Decode(ctx context.Context, codes []uint16) ([]float32, error
 	c.finalNorm.layer(hidden, x, false)
 	spectrum := s.wide[:frames*(codecFFTSize+2)]
 	c.spectrum.apply(spectrum, hidden, nil)
-	return c.fft.waveform(spectrum, frames), nil
+	return c.fft.waveform(spectrum, frames, columns), nil
 }
 
 func unpackCodecCode(dst []float32, code uint16) {

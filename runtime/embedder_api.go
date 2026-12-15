@@ -37,6 +37,7 @@ type EmbedderIdentity struct {
 	Kind             string `json:"kind"`
 	ModelName        string `json:"model_name,omitempty"`
 	PackageSHA256    string `json:"package_sha256"`
+	ProjectionSHA256 string `json:"projection_sha256,omitempty"`
 	Dim              int    `json:"dim"`
 	MaxLength        int    `json:"max_length,omitempty"`
 	Pooling          string `json:"pooling,omitempty"`
@@ -73,12 +74,19 @@ type EmbedderRuntimeInfoProvider interface {
 type OpenEmbedderOption func(*openEmbedderConfig)
 
 type openEmbedderConfig struct {
-	runtime   *Runtime
-	outputDim int
-	maxLength int
-	batchSize int
-	hostOnly  bool
-	loraPaths []string
+	runtime        *Runtime
+	outputDim      int
+	maxLength      int
+	batchSize      int
+	hostOnly       bool
+	loraPaths      []string
+	projectionPath string
+}
+
+// WithProjectionHead applies a sealed, model-bound projection to the full
+// embedding, then L2 normalizes it. The head determines the output dimension.
+func WithProjectionHead(path string) OpenEmbedderOption {
+	return func(cfg *openEmbedderConfig) { cfg.projectionPath = path }
 }
 
 // WithRuntime supplies an explicit Runtime for BERT or legacy MLL embedders.
@@ -167,7 +175,29 @@ func OpenEmbedder(ctx context.Context, path string, opts ...OpenEmbedderOption) 
 	if batchSize == 0 {
 		batchSize = defaultEmbedderBatchSize
 	}
+	if cfg.projectionPath != "" {
+		if cfg.outputDim != 0 {
+			return nil, fmt.Errorf("projection head sets the output dimension, omit --dim")
+		}
+		head, err := ReadPretrainedBERTProjectionHeadFile(cfg.projectionPath)
+		if err != nil {
+			return nil, err
+		}
+		base, err := openBaseEmbedder(ctx, path, cfg, batchSize)
+		if err != nil {
+			return nil, err
+		}
+		projected, err := newProjectedEmbedder(base, head, cfg)
+		if err != nil {
+			_ = base.Close()
+			return nil, err
+		}
+		return projected, nil
+	}
+	return openBaseEmbedder(ctx, path, cfg, batchSize)
+}
 
+func openBaseEmbedder(ctx context.Context, path string, cfg openEmbedderConfig, batchSize int) (Embedder, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
