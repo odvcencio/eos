@@ -25,10 +25,35 @@ jobs:
           ./runtime
           ./runtime/backend
           ./runtime/nedo/...
-          ./runtime/backends/webgpu
           ./runtime/backends/cuda
           ./runtime/backends/metal
           ./syntax
+
+  webgpu:
+    name: WebGPU tests and WGSL validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@v4
+        id: naga
+        with:
+          path: ~/.cargo/bin/naga
+          key: naga-cli-${{ runner.os }}-${{ runner.arch }}-29.0.3
+      - name: Install the WGSL validator
+        if: steps.naga.outputs.cache-hit != 'true'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo install naga-cli --locked --version 29.0.3 --debug
+      - name: Validate shaders and test the WebGPU backend
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          naga --version
+          go test ./runtime/backends/webgpu
 
   # CGO_ENABLED=0 above means runtime/backends/cuda and runtime/backends/metal
   # only build their `!cgo` stub files; the real CGo device code
