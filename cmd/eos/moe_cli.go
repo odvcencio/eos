@@ -473,15 +473,63 @@ func parseMoEUVA(value string) (int, error) {
 	return count, nil
 }
 
-// Returns highest logit index.
-func moeArgmax(logits []float32) int {
-	best := 0
-	for i := 1; i < len(logits); i++ {
-		if logits[i] > logits[best] {
-			best = i
+// A single-request decoder never needs more rows than its token budget.
+// Zero keeps the normal window when a request is longer than that window.
+func moeRequestContext(promptTokens, maxTokens int) int {
+	if maxTokens < eos.DefaultLoopedContextLen-promptTokens {
+		return promptTokens + maxTokens
+	}
+	return 0
+}
+
+type moeGeneration struct {
+	tokens          []int
+	prefill, decode time.Duration
+	stats           eos.LoopedSpeculativeStats
+}
+
+// Generation and benchmarking use the same prefill, stopping rules and
+// device reduction. Prefill includes producing the first prediction.
+func generateMoETimed(ctx context.Context, model *eos.LoopedMoEDecoder, cfg eos.LoopedMoEConfig, prompt []int, maxTokens int, spec eos.LoopedSpeculativeConfig) (moeGeneration, error) {
+	var run moeGeneration
+	if err := ctx.Err(); err != nil {
+		return run, err
+	}
+	state := model.NewState()
+	start := time.Now()
+	if spec.EnablePromptLookup || spec.EnableLoopEarlyExit {
+		eosTokens := []int{cfg.EndToken}
+		if cfg.EOSTokenID != 0 && cfg.EOSTokenID != cfg.EndToken {
+			eosTokens = append(eosTokens, cfg.EOSTokenID)
+		}
+		var err error
+		run.tokens, run.stats, err = model.GenerateSpeculative(state, prompt, maxTokens, eosTokens, spec)
+		if err != nil {
+			return run, fmt.Errorf("speculative generate: %w", err)
+		}
+		run.prefill = run.stats.PrefillTime
+	} else {
+		next, err := model.PrefillGreedy(state, prompt)
+		if err != nil {
+			return run, fmt.Errorf("prefill: %w", err)
+		}
+		run.prefill = time.Since(start)
+		for len(run.tokens) < maxTokens {
+			if err := ctx.Err(); err != nil {
+				return run, err
+			}
+			run.tokens = append(run.tokens, next)
+			if next == cfg.EndToken || len(run.tokens) >= maxTokens {
+				break
+			}
+			next, err = model.DecodeStepGreedy(state, next)
+			if err != nil {
+				return run, fmt.Errorf("decode step: %w", err)
+			}
 		}
 	}
-	return best
+	run.decode = time.Since(start) - run.prefill
+	return run, nil
 }
 
 // Converts duration to milliseconds.
@@ -643,6 +691,7 @@ func runMoEGenerate(ctx context.Context, args []string) error {
 		vocabHead = opened.gpu
 	}
 	model, err := eos.NewLoopedMoEDecoder(cfg, source.Read, experts, eos.LoopedMoEOptions{
+		MaxContextLen: moeRequestContext(len(promptIDs), *maxTokensFlag),
 		DenseFormat: denseFmt, VocabHead: vocabHead, TensorPrefix: source.TensorPrefix(), DenseQ4Cache: source, KVFormat: kvFmt, HostOnly: actualBackend == "cpu",
 	})
 	if err != nil {
@@ -655,48 +704,13 @@ func runMoEGenerate(ctx context.Context, args []string) error {
 	loadMS := moeMillis(loadedAt.Sub(started))
 	fmt.Fprintf(os.Stderr, "loaded %s experts on %s\n", packing, actualBackend)
 
-	state := model.NewState()
-	prefillStart := time.Now()
-	var generated []int
-	var prefillMS, decodeMS float64
-	var specStats eos.LoopedSpeculativeStats
-	if specEnabled {
-		eosTokens := []int{cfg.EndToken}
-		if cfg.EOSTokenID != 0 && cfg.EOSTokenID != cfg.EndToken {
-			eosTokens = append(eosTokens, cfg.EOSTokenID)
-		}
-		gen, stats, serr := model.GenerateSpeculative(state, promptIDs, *maxTokensFlag, eosTokens, specCfg)
-		if serr != nil {
-			return fmt.Errorf("speculative generate: %w", serr)
-		}
-		generated = gen
-		specStats = stats
-		decodeMS = moeMillis(time.Since(prefillStart))
-	} else {
-		logits := make([]float32, model.VocabSize())
-		if err := model.Prefill(state, promptIDs, logits); err != nil {
-			return fmt.Errorf("prefill: %w", err)
-		}
-		prefillMS = moeMillis(time.Since(prefillStart))
-
-		decodeStart := time.Now()
-		generated = make([]int, 0, *maxTokensFlag)
-		for len(generated) < *maxTokensFlag {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			next := moeArgmax(logits)
-			generated = append(generated, next)
-			if next == cfg.EndToken || len(generated) >= *maxTokensFlag {
-				break
-			}
-			if err := model.DecodeStep(state, next, logits); err != nil {
-				return fmt.Errorf("decode step: %w", err)
-			}
-		}
-		decodeMS = moeMillis(time.Since(decodeStart))
+	run, err := generateMoETimed(ctx, model, cfg, promptIDs, *maxTokensFlag, specCfg)
+	if err != nil {
+		return err
 	}
-	genSecs := moeMillis(time.Since(prefillStart)) / 1000.0
+	generated, specStats := run.tokens, run.stats
+	prefillMS, decodeMS := moeMillis(run.prefill), moeMillis(run.decode)
+	genSecs := (run.prefill + run.decode).Seconds()
 	var tokensPerSec float64
 	if genSecs > 0 {
 		tokensPerSec = float64(len(generated)) / genSecs
@@ -741,6 +755,7 @@ func runMoEGenerate(ctx context.Context, args []string) error {
 			"device": stats.Device, "device_name": stats.Device,
 			"resident_expert_bytes":     stats.ResidentExpertBytes,
 			"resident_vocab_head_bytes": stats.ResidentVocabHeadBytes,
+			"resident_looped_kv_bytes":  stats.ResidentLoopedKVBytes,
 			"total_device_buffer_bytes": stats.TotalDeviceBufferBytes,
 			"stats":                     stats,
 		}

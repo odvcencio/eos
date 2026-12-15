@@ -1081,7 +1081,7 @@ func (m *ResidentExperts) LoadLoopedDenseLayer(w backend.LoopedLayerDenseWeights
 		if histC < 0 {
 			histC = 0
 		}
-		maxLen := loopedKVMaxLen(w.Sliding, w.SlidingWindow, w.RelExtent, loopedMaxPositions)
+		maxLen := ld.cfg.KVCapacity(loopedKVMaxLen(w.Sliding, w.SlidingWindow, w.RelExtent, loopedMaxPositions))
 		var slotList []int
 		for s := 0; s < ld.totalLogical; s++ {
 			if loopedPhysicalLayer(s, ld.loopStart, ld.loopEnd, ld.passes, ld.numLayers) == w.Layer {
@@ -1151,8 +1151,9 @@ func (m *ResidentExperts) LoadLoopedDenseLayer(w backend.LoopedLayerDenseWeights
 			if err = ld.zeroSlotKV(slot); err != nil {
 				return err
 			}
-			ld.kvBytes += ld.slotKVBytes(slot)
 		}
+		ld.kvBytes += kvNeed
+		r.stats.ResidentLoopedKVBytes = ld.kvBytes
 		ld.layers[w.Layer] = layer
 		ld.maxQDim = max(ld.maxQDim, qDim)
 		ld.maxKVDim = max(ld.maxKVDim, kvDim)
@@ -3716,7 +3717,13 @@ func (m *ResidentExperts) RestoreLoopedStateGPU(snap *backend.LoopedMoEStateSnap
 	if err != nil {
 		return err
 	}
-	ld.pos = snap.Pos
+	return ld.restoreLoopedCounters(snap.Pos)
+}
+
+// The caller holds the workspace lock. Keep graph and host counters in sync.
+func (ld *residentLoopedDevice) restoreLoopedCounters(position int) error {
+	r := ld.model.r
+	ld.pos = position
 	ld.blockCount = 0
 	if ld.devCountersActive() {
 		if err := r.withContext(func() error {

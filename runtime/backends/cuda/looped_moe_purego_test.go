@@ -3,9 +3,11 @@
 package cuda
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"os"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -131,7 +133,8 @@ func loopedHostQ4MatVec(p backend.Q4Projection, x []float32) []float32 {
 	return out
 }
 
-func TestLoopedCUDAMatvecParity(t *testing.T) {
+func newLoopedTestGPU(t *testing.T, format string, capacity, passes int) *ResidentExperts {
+	t.Helper()
 	if os.Getenv("EOS_TEST_LOOPED_MOE_CUDA") != "1" {
 		t.Skip("set EOS_TEST_LOOPED_MOE_CUDA=1 on a CUDA device")
 	}
@@ -157,9 +160,9 @@ func TestLoopedCUDAMatvecParity(t *testing.T) {
 		ones[i] = 1
 	}
 	cfg := backend.LoopedModelDeviceConfig{
-		Hidden: hidden, NumLayers: layers, LoopStart: 0, LoopEnd: 1, LoopPasses: 1,
+		Hidden: hidden, NumLayers: layers, LoopStart: 0, LoopEnd: 1, LoopPasses: passes, MaxContextLen: capacity,
 		AttnResBlockSize: 1, NumExperts: experts, TopK: topK, VocabRows: vocabRows,
-		RMSNormEps: 1e-6, RouteScale: 1, ScoringFunc: "sigmoid", KVFormat: "fp32",
+		RMSNormEps: 1e-6, RouteScale: 1, ScoringFunc: "sigmoid", KVFormat: format,
 		EmbedNorm: ones, FinalNorm: ones, OutputQuery: ones,
 	}
 	if err := m.InitLoopedDevice(cfg); err != nil {
@@ -199,9 +202,16 @@ func TestLoopedCUDAMatvecParity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return m
+}
+
+func TestLoopedCUDAMatvecParity(t *testing.T) {
+	const hidden, vocabRows = 64, 8
+	m := newLoopedTestGPU(t, "fp32", 0, 1)
+	ld := m.loopedDevice()
 	// Direct Q4 matvec kernel parity against the host group-64 reference.
 	r := m.r
-	err = r.withContext(func() error {
+	err := r.withContext(func() error {
 		proj := loopedTestQ4(8, hidden, 9)
 		blob := append(append([]byte{}, proj.Codes...), make([]byte, 4*len(proj.Scales))...)
 		for i, s := range proj.Scales {
@@ -245,7 +255,6 @@ func TestLoopedCUDAMatvecParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = ld
 	// Full token parity is device-vs-device determinism plus snapshot rollback.
 	embedRow := make([]float32, hidden)
 	for i := range embedRow {
@@ -275,5 +284,84 @@ func TestLoopedCUDAMatvecParity(t *testing.T) {
 	}
 	if err := m.ResetLoopedStateGPU(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoopedCUDABoundedCheckpoint(t *testing.T) {
+	for _, format := range []string{"fp32", "q4"} {
+		t.Run(format, func(t *testing.T) {
+			const capacity, passes = 19, 2
+			m := newLoopedTestGPU(t, format, capacity, passes)
+			ld := m.loopedDevice()
+			if len(ld.slots) != 3 || ld.slots[0].maxLen != capacity || ld.slots[2].maxLen != 16 {
+				t.Fatalf("wrong slot geometry for %s", format)
+			}
+			stats := m.Stats()
+			want := 2*ld.slotKVBytes(&ld.slots[0]) + ld.slotKVBytes(&ld.slots[2])
+			if stats.ResidentLoopedKVBytes != want || stats.TotalDeviceBufferBytes < want {
+				t.Fatalf("KV bytes %d, want %d within %d device bytes", stats.ResidentLoopedKVBytes, want, stats.TotalDeviceBufferBytes)
+			}
+			step := func(token, loops int) []float32 {
+				t.Helper()
+				row := make([]float32, 64)
+				for j := range row {
+					row[j] = float32(math.Sin(float64(13*j+token) * 0.37))
+				}
+				logits := make([]float32, 8)
+				if _, err := m.ForwardLoopedTokenGPU(row, true, logits, loops); err != nil {
+					t.Fatal(err)
+				}
+				return logits
+			}
+			snapshot := func() *backend.LoopedMoEStateSnapshot {
+				t.Helper()
+				s, err := m.SnapshotLoopedStateGPU()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			// Include unfilled rows, partial overwrites and a wrap through row zero.
+			for _, n := range []int{3, 15, 18, 33, 37} {
+				for ld.pos < n {
+					step(ld.pos, passes)
+				}
+				saved := snapshot()
+				restore, err := m.CheckpointLoopedStateGPU(6)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := step(98, passes)
+				if err := restore(); err != nil {
+					t.Fatal(err)
+				}
+				for _, loops := range []int{1, passes} {
+					for i := range 6 {
+						step(n+51+i, loops)
+					}
+					if err := restore(); err != nil {
+						t.Fatal(err)
+					}
+					if got := snapshot(); got.Pos != saved.Pos || !bytes.Equal(got.Data, saved.Data) {
+						t.Fatalf("state changed at %d tokens, %d passes", n, loops)
+					}
+					if got := step(98, passes); !slices.Equal(got, want) {
+						t.Fatalf("logits changed at %d tokens, %d passes: got %v, want %v", n, loops, got, want)
+					}
+					if err := restore(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			restore, err := m.CheckpointLoopedStateGPU(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			step(55, passes)
+			step(56, passes)
+			if err := restore(); err == nil {
+				t.Fatal("accepted a branch longer than its checkpoint")
+			}
+		})
 	}
 }

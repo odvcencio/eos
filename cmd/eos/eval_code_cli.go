@@ -145,7 +145,7 @@ func runEvalCode(args []string) error {
 		if terr != nil {
 			return fmt.Errorf("load LoopedMoE tokenizer: %w", terr)
 		}
-		dec, opened, _, oerr := openLoopedMoEDecoderFromSource(ctx, source, *moeBackend, 0, packing, eosruntime.WeightFormatQ4, kvFmt, 1, 0, *hostOnly)
+		dec, opened, _, oerr := openLoopedMoEDecoderFromSource(ctx, source, *moeBackend, 0, packing, eosruntime.WeightFormatQ4, kvFmt, 1, 0, opts.MaxSeqLen, *hostOnly)
 		if oerr != nil {
 			return fmt.Errorf("open LoopedMoE checkpoint %q: %w", moeDirValue, oerr)
 		}

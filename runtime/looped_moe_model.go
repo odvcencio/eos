@@ -155,6 +155,7 @@ type attachedLoRAProj struct {
 
 // Holds reusable token buffers.
 type LoopedMoEScratch struct {
+	greedyLogits  []float32
 	embedCopy     []float32
 	embedH        []float32
 	finalH        []float32
@@ -919,7 +920,7 @@ func (m *LoopedMoEDecoder) deviceModelConfig() backend.LoopedModelDeviceConfig {
 			msg[i][j] = append([]float32(nil), m.msgQueries[i][j]...)
 		}
 	}
-	return backend.LoopedModelDeviceConfig{Hidden: cfg.HiddenSize, NumLayers: cfg.numLayers(), LoopStart: cfg.loopStart(), LoopEnd: cfg.loopEnd(), LoopPasses: cfg.loopPasses(), GateRank: cfg.effectiveGateRank(), AttnResBlockSize: cfg.AttnResBlockSize, NumExperts: cfg.numExperts(), TopK: cfg.expertsPerToken(), VocabRows: m.VocabSize(), RMSNormEps: cfg.RMSNormEpsilon, RouteScale: m.routeScale, FinalSoftcap: cfg.FinalLogitSoftcapping, ScoringFunc: cfg.scoringFunc(), KVFormat: string(loopedKVFormatOrDefault(m.kvFormat)), EmbedNorm: append([]float32(nil), m.embedNorm...), FinalNorm: append([]float32(nil), m.finalNorm...), OutputQuery: append([]float32(nil), m.outputQuery...), MsgQueries: msg}
+	return backend.LoopedModelDeviceConfig{Hidden: cfg.HiddenSize, NumLayers: cfg.numLayers(), LoopStart: cfg.loopStart(), LoopEnd: cfg.loopEnd(), LoopPasses: cfg.loopPasses(), GateRank: cfg.effectiveGateRank(), AttnResBlockSize: cfg.AttnResBlockSize, NumExperts: cfg.numExperts(), TopK: cfg.expertsPerToken(), VocabRows: m.VocabSize(), RMSNormEps: cfg.RMSNormEpsilon, RouteScale: m.routeScale, FinalSoftcap: cfg.FinalLogitSoftcapping, ScoringFunc: cfg.scoringFunc(), KVFormat: string(loopedKVFormatOrDefault(m.kvFormat)), MaxContextLen: m.maxContextLen, EmbedNorm: append([]float32(nil), m.embedNorm...), FinalNorm: append([]float32(nil), m.finalNorm...), OutputQuery: append([]float32(nil), m.outputQuery...), MsgQueries: msg}
 }
 
 func (m *LoopedMoEDecoder) deviceLayerWeights(layer int) backend.LoopedLayerDenseWeightsQ4 {
@@ -1073,6 +1074,11 @@ func (m *LoopedMoEDecoder) prefillPromptPrefix(state *LoopedMoEState, prefix []i
 			}
 			state.pos += len(prefix)
 			return nil
+		}
+	}
+	if !m.gpuActive && state != nil && state.model == m && state.kvRings != nil {
+		for _, ring := range state.kvRings.rings {
+			ring.ensureStorage(min(ring.capacity, ring.count+len(prefix)+1))
 		}
 	}
 	for _, tok := range prefix {
@@ -1407,6 +1413,10 @@ func (m *LoopedMoEDecoder) DecodeStepGreedy(state *LoopedMoEState, token int) (i
 	if m == nil {
 		return 0, fmt.Errorf("nil looped MoE decoder")
 	}
+	return m.greedyWithPasses(state, token, m.cfg.loopPasses())
+}
+
+func (m *LoopedMoEDecoder) greedyWithPasses(state *LoopedMoEState, token, passes int) (int, error) {
 	if state == nil || state.model != m {
 		return 0, fmt.Errorf("looped MoE requires a state from this decoder")
 	}
@@ -1425,13 +1435,13 @@ func (m *LoopedMoEDecoder) DecodeStepGreedy(state *LoopedMoEState, token int) (i
 		copy(scr.embedCopy, raw)
 		var nextTok int
 		if fe, ok := m.deviceExec.(backend.LoopedMoEFastExecutor); ok {
-			tok, err := fe.DecodeGreedyLoopedTokenGPU(scr.embedCopy[:len(raw)], m.cfg.loopPasses())
+			tok, err := fe.DecodeGreedyLoopedTokenGPU(scr.embedCopy[:len(raw)], passes)
 			if err != nil {
 				return 0, err
 			}
 			nextTok = int(tok)
 		} else {
-			tok, err := m.deviceExec.ForwardLoopedTokenGPU(scr.embedCopy[:len(raw)], false, nil, m.cfg.loopPasses())
+			tok, err := m.deviceExec.ForwardLoopedTokenGPU(scr.embedCopy[:len(raw)], false, nil, passes)
 			if err != nil {
 				return 0, err
 			}
@@ -1440,11 +1450,15 @@ func (m *LoopedMoEDecoder) DecodeStepGreedy(state *LoopedMoEState, token int) (i
 		state.pos++
 		return nextTok, nil
 	}
-	logits := make([]float32, m.VocabSize())
+	scr := m.ensureScratch(state)
+	if len(scr.greedyLogits) != m.VocabSize() {
+		scr.greedyLogits = make([]float32, m.VocabSize())
+	}
+	logits := scr.greedyLogits
 	if len(logits) == 0 {
 		return 0, fmt.Errorf("looped MoE decoder has empty vocabulary")
 	}
-	if err := m.DecodeStep(state, token, logits); err != nil {
+	if err := m.forwardTokenCPU(state, token, logits, passes, nil); err != nil {
 		return 0, err
 	}
 	return loopedArgmax(logits), nil

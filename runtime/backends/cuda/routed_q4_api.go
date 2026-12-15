@@ -21,6 +21,7 @@ type RoutedQ4Stats struct {
 	SharedExpertPrefillTokens        uint64 `json:"shared_expert_prefill_tokens,omitempty"`
 	ResidentRouterBF16Bytes          uint64 `json:"resident_router_bf16_bytes,omitempty"`
 	RouterPrefillTokens              uint64 `json:"router_prefill_tokens,omitempty"`
+	ResidentLoopedKVBytes            uint64 `json:"resident_looped_kv_bytes,omitempty"`
 	ResidentVocabHeadBytes           uint64 `json:"resident_vocab_head_bytes,omitempty"`
 	VocabHeadEvaluations             uint64 `json:"vocab_head_evaluations,omitempty"`
 	VocabHeadGreedyEvaluations       uint64 `json:"vocab_head_greedy_evaluations,omitempty"`

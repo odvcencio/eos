@@ -812,6 +812,7 @@ func (v *RecurrentMoEResident) LoadLoopedDenseLayer(w backend.LoopedLayerDenseWe
 	if w.SlidingWindow > 0 {
 		l.ringCap = w.SlidingWindow
 	}
+	l.ringCap = m.cfg.KVCapacity(l.ringCap)
 	kvFloats := l.ringCap * l.kvDim
 	if m.cfg.KVFormat == "q4" && l.headDim%64 == 0 {
 		kvFloats = l.ringCap * l.kvHeads * (l.headDim/8 + l.headDim/64) + kvFloats

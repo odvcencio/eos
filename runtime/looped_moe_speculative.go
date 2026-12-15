@@ -1,8 +1,10 @@
 package eosruntime
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/odvcencio/gotreesitter"
 
@@ -24,6 +26,7 @@ type LoopedSpeculativeStats struct {
 	Accepted       int
 	Rollbacks      int
 	LoopDraftSteps int
+	PrefillTime    time.Duration `json:"-"`
 }
 
 type loopedSlotSnapshot struct {
@@ -35,12 +38,11 @@ type loopedSlotSnapshot struct {
 }
 
 type loopedStateSnapshot struct {
-	pos     int
-	slots   []loopedSlotSnapshot
-	kvSnaps []*loopedKVSnapshot
-	hasKV   bool
-	gpuSnap *backend.LoopedMoEStateSnapshot
-	gpu     bool
+	pos           int
+	slots         []loopedSlotSnapshot
+	kvSnaps       []loopedKVSnapshot
+	restoreDevice func() error
+	steps         int
 }
 
 func cloneLoopedF32(v []float32) []float32 {
@@ -63,19 +65,33 @@ func cloneLoopedKVEntries(entries []cachedKVEntry) []cachedKVEntry {
 	return out
 }
 
-// Snapshots decoder state for rollback.
-func snapshotLoopedState(m *LoopedMoEDecoder, st *LoopedMoEState) *loopedStateSnapshot {
-	if st == nil {
-		return nil
-	}
-	snap := &loopedStateSnapshot{pos: st.pos}
-	if m != nil && m.gpuActive && m.deviceExec != nil {
-		gpuSnap, err := m.deviceExec.SnapshotLoopedStateGPU()
-		if err == nil {
-			snap.gpuSnap = gpuSnap
-			snap.gpu = true
-			return snap
+// A checkpoint is local to the active decoder. Each branch may advance at
+// most steps tokens before restoring. A device failure must never fall back
+// to the CPU state, which is stale while inference runs on the GPU.
+func snapshotLoopedState(m *LoopedMoEDecoder, st *LoopedMoEState, steps int) (*loopedStateSnapshot, error) {
+	snap := &loopedStateSnapshot{pos: st.pos, steps: steps}
+	if m.gpuActive && m.deviceExec != nil {
+		device := m.deviceExec
+		if bounded, ok := device.(backend.LoopedMoECheckpointExecutor); ok {
+			restore, err := bounded.CheckpointLoopedStateGPU(steps)
+			if err != nil {
+				return nil, err
+			}
+			if restore == nil {
+				return nil, fmt.Errorf("looped GPU returned no restore function")
+			}
+			snap.restoreDevice = restore
+		} else {
+			saved, err := device.SnapshotLoopedStateGPU()
+			if err != nil {
+				return nil, err
+			}
+			if saved == nil {
+				return nil, fmt.Errorf("looped GPU returned an empty snapshot")
+			}
+			snap.restoreDevice = func() error { return device.RestoreLoopedStateGPU(saved) }
 		}
+		return snap, nil
 	}
 	snap.slots = make([]loopedSlotSnapshot, len(st.slots))
 	for i := range st.slots {
@@ -89,81 +105,37 @@ func snapshotLoopedState(m *LoopedMoEDecoder, st *LoopedMoEState) *loopedStateSn
 		}
 	}
 	if st.kvRings != nil {
-		snap.kvSnaps = st.kvRings.snapshotAll()
-		snap.hasKV = true
+		snap.kvSnaps = st.kvRings.snapshotAll(steps)
 	}
-	return snap
+	return snap, nil
 }
 
-// Restores decoder state from snapshot.
-func restoreLoopedState(m *LoopedMoEDecoder, st *LoopedMoEState, snap *loopedStateSnapshot) {
-	if st == nil || snap == nil {
-		return
+func restoreLoopedState(st *LoopedMoEState, snap *loopedStateSnapshot) error {
+	if st.pos < snap.pos || st.pos-snap.pos > snap.steps {
+		return fmt.Errorf("looped branch exceeded its %d-token checkpoint", snap.steps)
+	}
+	if snap.restoreDevice != nil {
+		if err := snap.restoreDevice(); err != nil {
+			return err
+		}
+		st.pos = snap.pos
+		return nil
 	}
 	st.pos = snap.pos
-	if snap.gpu {
-		if m != nil && m.gpuActive && m.deviceExec != nil {
-			_ = m.deviceExec.RestoreLoopedStateGPU(snap.gpuSnap)
-		}
-		return
-	}
 	for i := range snap.slots {
 		if i >= len(st.slots) {
 			break
 		}
-		st.slots[i].kConv = cloneLoopedF32(snap.slots[i].kConv)
-		st.slots[i].vConv = cloneLoopedF32(snap.slots[i].vConv)
-		st.slots[i].postAttnConv = cloneLoopedF32(snap.slots[i].postAttnConv)
-		st.slots[i].postMLPConv = cloneLoopedF32(snap.slots[i].postMLPConv)
+		copy(st.slots[i].kConv, snap.slots[i].kConv)
+		copy(st.slots[i].vConv, snap.slots[i].vConv)
+		copy(st.slots[i].postAttnConv, snap.slots[i].postAttnConv)
+		copy(st.slots[i].postMLPConv, snap.slots[i].postMLPConv)
 		st.slots[i].kv = cloneLoopedKVEntries(snap.slots[i].kv)
 	}
-	if snap.hasKV {
-		if st.kvRings != nil {
-			st.kvRings.restoreAll(snap.kvSnaps)
-		}
-	} else if m != nil && st.kvRings != nil {
-		st.kvRings = m.buildKVSlotSet(len(st.slots))
+	if st.kvRings != nil {
+		st.kvRings.restoreAll(snap.kvSnaps)
 	}
-}
-
-// Steps one token with pass cap.
-func stepTokenWithPasses(m *LoopedMoEDecoder, st *LoopedMoEState, token int, logits []float32, maxPass int) error {
-	if m == nil {
-		return fmt.Errorf("nil looped MoE decoder")
-	}
-	if st == nil || st.model != m {
-		return fmt.Errorf("looped MoE requires a state from this decoder")
-	}
-	if token < 0 || token >= m.cfg.VocabSize {
-		return fmt.Errorf("invalid token %d", token)
-	}
-	outLen := m.VocabSize()
-	if logits != nil && len(logits) < outLen {
-		return fmt.Errorf("invalid logits length %d", len(logits))
-	}
-	if m.gpuActive && m.deviceExec != nil {
-		effPasses := maxPass
-		if effPasses <= 0 || effPasses > m.cfg.loopPasses() {
-			effPasses = m.cfg.loopPasses()
-		}
-		raw, err := m.embedRow(token)
-		if err != nil {
-			return err
-		}
-		scr := m.ensureScratch(st)
-		copy(scr.embedCopy, raw)
-		computeLogits := logits != nil
-		var outLogits []float32
-		if computeLogits {
-			outLogits = logits[:outLen]
-		}
-		if _, err := m.deviceExec.ForwardLoopedTokenGPU(scr.embedCopy[:len(raw)], computeLogits, outLogits, effPasses); err != nil {
-			return err
-		}
-		st.pos++
-		return nil
-	}
-	return m.forwardTokenCPU(st, token, logits, maxPass, nil)
+	return nil
 }
 
 // Drafts tokens from repeated history.
@@ -220,87 +192,82 @@ func (m *LoopedMoEDecoder) GenerateSpeculative(state *LoopedMoEState, prompt []i
 	if len(prompt) == 0 {
 		return nil, stats, fmt.Errorf("empty prompt")
 	}
-	logitsBuf := make([]float32, m.VocabSize())
-	if err := m.Prefill(state, prompt, logitsBuf); err != nil {
+	if maxNewTokens <= 0 {
+		out, err := m.GenerateGreedy(state, prompt, maxNewTokens, eosTokens)
+		return out, stats, err
+	}
+	start := time.Now()
+	expected, err := m.PrefillGreedy(state, prompt)
+	if err != nil {
 		return nil, stats, err
 	}
-	out := make([]int, 0)
-	if maxNewTokens <= 0 {
-		return out, stats, nil
-	}
+	stats.PrefillTime = time.Since(start)
 	draftLimit := cfg.DraftTokens
 	if draftLimit <= 0 {
 		draftLimit = 4
 	}
-	loopDraftEnabled := cfg.EnableLoopEarlyExit && cfg.DraftPasses > 0 && cfg.DraftPasses < m.cfg.loopPasses()
+	loopDraft := cfg.EnableLoopEarlyExit && cfg.DraftPasses > 0 && cfg.DraftPasses < m.cfg.loopPasses()
+	isEOS := func(tok int) bool { return tok == m.cfg.EndToken || slices.Contains(eosTokens, tok) }
+	var history []int
+	if cfg.EnablePromptLookup {
+		history = slices.Clone(prompt)
+	}
+	var out []int
 	for len(out) < maxNewTokens {
-		roundSnap := snapshotLoopedState(m, state)
-		entryLogits := append([]float32(nil), logitsBuf...)
-		expected := loopedArgmax(entryLogits)
-
+		limit := min(draftLimit, maxNewTokens-len(out)-1)
+		if limit == 0 || isEOS(expected) {
+			return append(out, expected), stats, nil
+		}
 		var cont []int
 		if cfg.EnablePromptLookup {
-			hist := make([]int, 0, len(prompt)+len(out)+1)
-			hist = append(hist, prompt...)
-			hist = append(hist, out...)
-			hist = append(hist, expected)
-			cont = PromptLookupDraft(hist, draftLimit, 1)
+			cont = PromptLookupDraft(append(history, expected), limit, 1)
 		}
-		if len(cont) == 0 && loopDraftEnabled {
-			draftLogits := append([]float32(nil), entryLogits...)
-			cur := expected
-			limit := draftLimit
-			if rem := maxNewTokens - len(out) - 1; rem < limit {
-				limit = rem
+		// Prompt lookup only reads history. Save state exclusively for a draft
+		// that actually runs the decoder with fewer loop passes.
+		if len(cont) == 0 && loopDraft {
+			snap, err := snapshotLoopedState(m, state, limit)
+			if err != nil {
+				return nil, stats, err
 			}
+			cur := expected
 			for i := 0; i < limit; i++ {
-				if err := stepTokenWithPasses(m, state, cur, draftLogits, max(1, cfg.DraftPasses)); err != nil {
-					return nil, stats, err
+				cur, err = m.greedyWithPasses(state, cur, cfg.DraftPasses)
+				if err != nil {
+					return nil, stats, errors.Join(err, restoreLoopedState(state, snap))
 				}
 				stats.LoopDraftSteps++
-				cur = loopedArgmax(draftLogits)
 				cont = append(cont, cur)
-				if cur == m.cfg.EndToken || slices.Contains(eosTokens, cur) {
+				if isEOS(cur) {
 					break
 				}
 			}
-		}
-		if len(cont) > 0 {
-			stats.Drafted += len(cont)
-			restoreLoopedState(m, state, roundSnap)
+			if err := restoreLoopedState(state, snap); err != nil {
+				return nil, stats, err
+			}
 			stats.Rollbacks++
 		}
-
-		fullLogits := append([]float32(nil), entryLogits...)
-		verifySeq := make([]int, 0, len(cont)+1)
-		verifySeq = append(verifySeq, expected)
-		verifySeq = append(verifySeq, cont...)
-		for idx, cand := range verifySeq {
-			if len(out) >= maxNewTokens {
-				break
-			}
-			expTok := loopedArgmax(fullLogits)
-			matched := cand == expTok
-			if matched && idx > 0 {
+		stats.Drafted += len(cont)
+		// Always emit the full decoder's choice, including the first mismatch.
+		for i := 0; i <= len(cont); i++ {
+			matched := i == 0 || cont[i-1] == expected
+			if matched && i > 0 {
 				stats.Accepted++
 			}
-			out = append(out, expTok)
-			if expTok == m.cfg.EndToken || slices.Contains(eosTokens, expTok) {
-				copy(logitsBuf, fullLogits)
+			out = append(out, expected)
+			if len(out) == maxNewTokens || isEOS(expected) {
 				return out, stats, nil
 			}
-			if len(out) >= maxNewTokens {
-				copy(logitsBuf, fullLogits)
-				return out, stats, nil
+			if cfg.EnablePromptLookup {
+				history = append(history, expected)
 			}
-			if err := stepTokenWithPasses(m, state, expTok, fullLogits, 0); err != nil {
+			expected, err = m.DecodeStepGreedy(state, expected)
+			if err != nil {
 				return nil, stats, err
 			}
 			if !matched {
 				break
 			}
 		}
-		copy(logitsBuf, fullLogits)
 	}
 	return out, stats, nil
 }

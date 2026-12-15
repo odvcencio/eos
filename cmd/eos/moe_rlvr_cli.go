@@ -79,7 +79,7 @@ func runMoERLVR(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	model, opened, _, err := openMoEDecoderPrepared(ctx, source, requested, *deviceFlag, packing, denseFmt, kvFmt, 1, 0, false)
+	model, opened, _, err := openMoEDecoderPrepared(ctx, source, requested, *deviceFlag, packing, denseFmt, kvFmt, 1, 0, 0, false)
 	if err != nil {
 		return err
 	}

@@ -65,10 +65,20 @@ type LoopedModelDeviceConfig struct {
 	FinalSoftcap     float32
 	ScoringFunc      string
 	KVFormat         string
+	MaxContextLen    int
 	EmbedNorm        []float32
 	FinalNorm        []float32
 	OutputQuery      []float32
 	MsgQueries       [][][]float32
+}
+
+// KVCapacity limits a layer's ring to the declared session budget without
+// enlarging a sliding window or changing the default for unbounded sessions.
+func (c *LoopedModelDeviceConfig) KVCapacity(rows int) int {
+	if c.MaxContextLen > 0 {
+		return min(rows, c.MaxContextLen)
+	}
+	return rows
 }
 
 // Captures looped generation device state.
@@ -95,6 +105,13 @@ type LoopedMoEDeviceExecutor interface {
 	SnapshotLoopedStateGPU() (*LoopedMoEStateSnapshot, error)
 	// Restores recurrent device state.
 	RestoreLoopedStateGPU(snap *LoopedMoEStateSnapshot) error
+}
+
+// LoopedMoECheckpointExecutor saves an in-place branch of at most steps
+// tokens. The caller owns the decoder exclusively and may restore repeatedly
+// while comparing candidates starting at the same position.
+type LoopedMoECheckpointExecutor interface {
+	CheckpointLoopedStateGPU(steps int) (restore func() error, err error)
 }
 
 // Fast prefill and greedy decode hooks.

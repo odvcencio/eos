@@ -130,7 +130,7 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	model, opened, cfg, err := openMoEDecoderPrepared(ctx, source, requested, *deviceFlag, packing, denseFmt, eos.LoopedKVFP32, 1, 0, false)
+	model, opened, cfg, err := openMoEDecoderPrepared(ctx, source, requested, *deviceFlag, packing, denseFmt, eos.LoopedKVFP32, 1, 0, 0, false)
 	if err != nil {
 		return err
 	}
@@ -629,7 +629,7 @@ func runMoEBench(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("invalid --kv-format: %w", err)
 	}
-	specCfg, specEnabled, err := parseMoESpeculative(*speculativeFlag)
+	specCfg, _, err := parseMoESpeculative(*speculativeFlag)
 	if err != nil {
 		return fmt.Errorf("invalid --speculative: %w", err)
 	}
@@ -645,36 +645,12 @@ func runMoEBench(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	model, opened, cfg, err := openMoEDecoderPrepared(ctx, source, requested, *deviceFlag, packing, denseFmt, kvFmt, normBytes, uvaLayers, false)
-	if err != nil {
-		return err
-	}
-	if opened.Close != nil {
-		defer opened.Close()
-	}
-	if err := attachMoENeedle(model, *needleFlag); err != nil {
-		return err
-	}
-	coldLoadSeconds := time.Since(started).Seconds()
-	coldLoadMS := moeMillis(time.Since(started))
-	fmt.Fprintf(os.Stderr, "loaded %s experts on %s\n", packing, opened.ActiveBackend)
-	warmLoadSeconds := coldLoadSeconds
-	warmLoadMS := coldLoadMS
-	warmLoadErr := ""
-	if *runsFlag > 1 {
-		warmStart := time.Now()
-		if warmSource, werr := openMoECheckpoint(ctx, cf); werr != nil {
-			warmLoadErr = werr.Error()
-		} else {
-			_ = loopedMoEConfigFromSource(warmSource)
-			warmElapsed := time.Since(warmStart)
-			warmLoadSeconds = warmElapsed.Seconds()
-			warmLoadMS = moeMillis(warmElapsed)
-		}
-	}
-
 	tok, _ := loadMoETokenizer(source)
-	vocab := model.VocabSize()
+	benchCfg := loopedMoEConfigFromSource(source)
+	vocab := benchCfg.UnpaddedVocabSize
+	if vocab <= 0 {
+		vocab = benchCfg.VocabSize
+	}
 	var promptIDs []int
 	if strings.TrimSpace(*tokensFlag) != "" {
 		ids, terr := parseMoETokens(*tokensFlag, vocab)
@@ -711,9 +687,32 @@ func runMoEBench(ctx context.Context, args []string) error {
 	if len(promptIDs) == 0 {
 		return fmt.Errorf("prompt produced no tokens")
 	}
-	eosTokens := []int{cfg.EndToken}
-	if cfg.EOSTokenID != 0 && cfg.EOSTokenID != cfg.EndToken {
-		eosTokens = append(eosTokens, cfg.EOSTokenID)
+	model, opened, cfg, err := openMoEDecoderPrepared(ctx, source, requested, *deviceFlag, packing, denseFmt, kvFmt, normBytes, uvaLayers, moeRequestContext(len(promptIDs), *maxTokensFlag), false)
+	if err != nil {
+		return err
+	}
+	if opened.Close != nil {
+		defer opened.Close()
+	}
+	if err := attachMoENeedle(model, *needleFlag); err != nil {
+		return err
+	}
+	coldLoadSeconds := time.Since(started).Seconds()
+	coldLoadMS := moeMillis(time.Since(started))
+	fmt.Fprintf(os.Stderr, "loaded %s experts on %s\n", packing, opened.ActiveBackend)
+	warmLoadSeconds := coldLoadSeconds
+	warmLoadMS := coldLoadMS
+	warmLoadErr := ""
+	if *runsFlag > 1 {
+		warmStart := time.Now()
+		if warmSource, werr := openMoECheckpoint(ctx, cf); werr != nil {
+			warmLoadErr = werr.Error()
+		} else {
+			_ = loopedMoEConfigFromSource(warmSource)
+			warmElapsed := time.Since(warmStart)
+			warmLoadSeconds = warmElapsed.Seconds()
+			warmLoadMS = moeMillis(warmElapsed)
+		}
 	}
 
 	runsRep := make([]map[string]any, 0, *runsFlag)
@@ -725,53 +724,25 @@ func runMoEBench(ctx context.Context, args []string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		state := model.NewState()
-		logits := make([]float32, vocab)
-		prefillStart := time.Now()
-		if err := model.Prefill(state, promptIDs, logits); err != nil {
-			return fmt.Errorf("prefill: %w", err)
+		result, err := generateMoETimed(ctx, model, cfg, promptIDs, *maxTokensFlag, specCfg)
+		if err != nil {
+			return err
 		}
-		prefillElapsed := time.Since(prefillStart)
+		generated, runSpec := result.tokens, result.stats
+		specTotals.Drafted += runSpec.Drafted
+		specTotals.Accepted += runSpec.Accepted
+		specTotals.Rollbacks += runSpec.Rollbacks
+		specTotals.LoopDraftSteps += runSpec.LoopDraftSteps
+		prefillElapsed, decodeElapsed := result.prefill, result.decode
 		prefillMS := moeMillis(prefillElapsed)
 		var prefillTokS float64
-		if prefillElapsed.Seconds() > 0 {
+		if prefillElapsed > 0 {
 			prefillTokS = float64(len(promptIDs)) / prefillElapsed.Seconds()
 		}
-		var generated []int
-		var runSpec eos.LoopedSpeculativeStats
-		decodeStart := time.Now()
-		if specEnabled {
-			gen, stats, serr := model.GenerateSpeculative(model.NewState(), promptIDs, *maxTokensFlag, eosTokens, specCfg)
-			if serr != nil {
-				return fmt.Errorf("speculative generate: %w", serr)
-			}
-			generated = gen
-			runSpec = stats
-			specTotals.Drafted += stats.Drafted
-			specTotals.Accepted += stats.Accepted
-			specTotals.Rollbacks += stats.Rollbacks
-			specTotals.LoopDraftSteps += stats.LoopDraftSteps
-		} else {
-			generated = make([]int, 0, *maxTokensFlag)
-			for len(generated) < *maxTokensFlag {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				next := moeArgmax(logits)
-				generated = append(generated, next)
-				if next == cfg.EndToken || len(generated) >= *maxTokensFlag {
-					break
-				}
-				if err := model.DecodeStep(state, next, logits); err != nil {
-					return fmt.Errorf("decode step: %w", err)
-				}
-			}
-		}
-		decodeElapsed := time.Since(decodeStart)
 		decodeMS := moeMillis(decodeElapsed)
 		var decodeTokS float64
 		if decodeElapsed.Seconds() > 0 {
-			decodeTokS = float64(len(generated)) / decodeElapsed.Seconds()
+			decodeTokS = float64(max(0, len(generated)-1)) / decodeElapsed.Seconds()
 		}
 		var runAcceptance float64
 		if runSpec.Drafted > 0 {
@@ -801,7 +772,7 @@ func runMoEBench(ctx context.Context, args []string) error {
 		prefillTokS = float64(totalPrefillTokens) / totalPrefillTime.Seconds()
 	}
 	if totalDecodeTime.Seconds() > 0 {
-		decodeTokS = float64(totalGenerated) / totalDecodeTime.Seconds()
+		decodeTokS = float64(max(0, totalGenerated-*runsFlag)) / totalDecodeTime.Seconds()
 	}
 	var acceptance float64
 	if specTotals.Drafted > 0 {
@@ -866,6 +837,7 @@ func runMoEBench(ctx context.Context, args []string) error {
 			"device": stats.Device, "device_name": stats.Device,
 			"resident_expert_bytes":     stats.ResidentExpertBytes,
 			"resident_vocab_head_bytes": stats.ResidentVocabHeadBytes,
+			"resident_looped_kv_bytes":  stats.ResidentLoopedKVBytes,
 			"total_device_buffer_bytes": stats.TotalDeviceBufferBytes,
 			"stats":                     stats,
 		}
@@ -895,15 +867,15 @@ func runMoEBench(ctx context.Context, args []string) error {
 }
 
 // Opens decoder preparing experts when needed.
-func openMoEDecoderPrepared(ctx context.Context, source *moecheckpoint.Source, backendName string, device int, packing backend.ExpertPacking, denseFmt eos.WeightQuantFormat, kvFmt eos.LoopedKVFormat, normBytes, uvaLayers int, hostOnly bool) (*eos.LoopedMoEDecoder, openedMoEDevice, eos.LoopedMoEConfig, error) {
-	model, opened, cfg, err := openLoopedMoEDecoderFromSource(ctx, source, backendName, device, packing, denseFmt, kvFmt, normBytes, uvaLayers, hostOnly)
+func openMoEDecoderPrepared(ctx context.Context, source *moecheckpoint.Source, backendName string, device int, packing backend.ExpertPacking, denseFmt eos.WeightQuantFormat, kvFmt eos.LoopedKVFormat, normBytes, uvaLayers, maxContext int, hostOnly bool) (*eos.LoopedMoEDecoder, openedMoEDevice, eos.LoopedMoEConfig, error) {
+	model, opened, cfg, err := openLoopedMoEDecoderFromSource(ctx, source, backendName, device, packing, denseFmt, kvFmt, normBytes, uvaLayers, maxContext, hostOnly)
 	if err == nil {
 		return model, opened, cfg, nil
 	}
 	if perr := source.Prepare(moecheckpoint.PrepareOptions{ExpertFormats: []backend.ExpertPacking{packing}}); perr != nil {
 		return nil, openedMoEDevice{}, cfg, fmt.Errorf("%w (prepare experts: %v)", err, perr)
 	}
-	return openLoopedMoEDecoderFromSource(ctx, source, backendName, device, packing, denseFmt, kvFmt, normBytes, uvaLayers, hostOnly)
+	return openLoopedMoEDecoderFromSource(ctx, source, backendName, device, packing, denseFmt, kvFmt, normBytes, uvaLayers, maxContext, hostOnly)
 }
 
 // Normalizes needle quantization flag.
