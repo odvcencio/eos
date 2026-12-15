@@ -1,21 +1,7 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
-// B=1 routed_q4 (tq3_row_dot2) contracts multiply-adds. This prefill
-// module is built with --fmad=false. Explicit RN intrinsics reproduce the B=1
-// rounding order here regardless of module flags, without changing long prefill.
-template<bool Decode = true>
-static __device__ __forceinline__ float tq3_accumulate4(float acc, float4 x, float c0, float c1, float c2, float c3, float norm) {
-    if constexpr (!Decode) {
-        return acc + (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
-    } else {
-        const float yterm = __fmul_rn(c1, x.y);
-        float dot = __fmaf_rn(c0, x.x, yterm);
-        dot = __fmaf_rn(c2, x.z, dot);
-        dot = __fmaf_rn(c3, x.w, dot);
-        return __fmaf_rn(norm, dot, acc);
-    }
-}
+#include "tq3_accumulate.cuh"
 
 // Fast multi-row-per-warp TQ3 matvec for short batches (decode/MTP verify: Routes <= 5).
 // Shares input vector loads across RowsPerWarp rows (up to 4), preloads weight words before

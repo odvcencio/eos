@@ -19,6 +19,7 @@ Eos is an inference-first GPU language (`.eos` compiles to `.mll`) and a single-
 | CI test set | `CGO_ENABLED=0 go test ./artifact/eos ./cmd/eos ./cmd/eos-nedo ./compiler ./models ./runtime ./runtime/backend ./runtime/nedo/... ./runtime/backends/webgpu ./runtime/backends/cuda ./runtime/backends/metal ./syntax` |
 | Repository policy test | `go test -run TestNoTrackedSpecOrPlanDocs .` |
 
+- The WebGPU tests use Naga to validate WGSL. Install the CI version with `cargo install naga-cli --locked --version 29.0.3`.
 - With `CGO_ENABLED=0`, CUDA driver bindings can still run on supported platforms. Metal uses stubs. CI compiles the real CGo device code in two more jobs without running it: `cgo-cuda-build` in the `nvidia/cuda:12.4.1-devel-ubuntu22.04` container and `cgo-metal-build` on macOS (`.github/workflows/ci.yml`).
 - `scripts/` holds Ferrous Wheel programs (`.fw`, run with `ferrous-wheel run scripts/<name>.fw -- [flags]`) and Python scripts. Scripts named `acquire_*`, `train_*` and `bench_*` download data, train models or run long benchmarks. Read a script before you run it.
 

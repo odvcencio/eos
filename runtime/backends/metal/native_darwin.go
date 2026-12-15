@@ -8,6 +8,7 @@ package metal
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <dispatch/dispatch.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -134,7 +135,7 @@ static int eosMetalLoadKernelBinary(EosMetalRuntime* rt, const void* data, size_
 		}
 		id<MTLDevice> device = (__bridge id<MTLDevice>)rt->device;
 		NSString* entryName = [NSString stringWithUTF8String:entry];
-		NSData* image = [NSData dataWithBytes:data length:size];
+		dispatch_data_t image = dispatch_data_create(data, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 		NSError* nsErr = nil;
 		id<MTLLibrary> library = [device newLibraryWithData:image error:&nsErr];
 		if (library == nil) {

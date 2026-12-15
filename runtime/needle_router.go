@@ -2117,7 +2117,7 @@ func dequantizeRowQ8(dst []float32, src []int8, scale float32) {
 	}
 }
 
-func dotProductInt8(a, b []int8) int32 {
+func dotProductInt8Scalar(a, b []int8) int32 {
 	n := len(a)
 	if n == 0 || len(b) != n {
 		return 0
