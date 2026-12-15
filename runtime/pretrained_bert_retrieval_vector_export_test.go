@@ -2089,6 +2089,31 @@ func assertFiniteUnitishVector(t *testing.T, vector []float32, dim int) {
 	}
 }
 
+func TestPretrainedBERTMemorySnapshot(t *testing.T) {
+	embedder := &PretrainedBERTTextEmbedder{program: &Program{executor: stubExecutor{kind: eosartifact.BackendCUDA}}}
+	adapter := &pretrainedBERTAdapter{bert: embedder}
+	if adapter.RuntimeInfo().BERTMemory != nil {
+		t.Fatal("unexecuted model reported BERT buffers")
+	}
+	want := backend.BERTMemoryStats{TokenTableBits: 4, TokenTableBytes: 516, TokenTableMapped: true, WeightBytes: 1024, ScratchBytes: 640, PinnedHostBytes: 516, ResidentModels: 1}
+	meta := map[string]any{"execution_mode": "device", "launch_api": "cuda_generic_bert", "bert_memory": want}
+	result := backend.Result{Outputs: map[string]backend.Value{"embeddings": {Metadata: meta}}}
+	embedder.recordEncoderExecutionResult(result)
+	got := adapter.RuntimeInfo().BERTMemory
+	if got == nil || *got != want {
+		t.Fatalf("BERT memory = %+v, want %+v", got, want)
+	}
+	got.WeightBytes = 0
+	if again := adapter.RuntimeInfo().BERTMemory; again == nil || *again != want {
+		t.Fatal("caller changed the recorded memory snapshot")
+	}
+	delete(meta, "bert_memory")
+	embedder.recordEncoderExecutionResult(result)
+	if adapter.RuntimeInfo().BERTMemory != nil {
+		t.Fatal("older sample leaked into a dispatch with no memory counters")
+	}
+}
+
 func TestPretrainedBERTEncoderExecutionProvenanceGenericCUDADevice(t *testing.T) {
 	embedder := &PretrainedBERTTextEmbedder{
 		program: &Program{executor: stubExecutor{kind: eosartifact.BackendCUDA}},

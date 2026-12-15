@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -56,9 +57,10 @@ type Embedder interface {
 
 // EmbedderRuntimeInfo describes the active execution backend and provenance of an Embedder.
 type EmbedderRuntimeInfo struct {
-	ActiveBackend       string `json:"active_backend"`
-	ExecutionMode       string `json:"execution_mode,omitempty"`
-	FullDeviceExecution bool   `json:"full_device_execution,omitempty"`
+	BERTMemory          *backend.BERTMemoryStats `json:"bert_memory,omitempty"`
+	ActiveBackend       string                   `json:"active_backend"`
+	ExecutionMode       string                   `json:"execution_mode,omitempty"`
+	FullDeviceExecution bool                     `json:"full_device_execution,omitempty"`
 }
 
 // EmbedderRuntimeInfoProvider is optionally implemented by Embedder adapters to
@@ -297,6 +299,7 @@ func openPretrainedBERTAdapter(ctx context.Context, path, pkgSHA string, rt *Run
 	dim := nativeDim
 	if outputDim > 0 {
 		if outputDim > nativeDim {
+			_ = closeBERTExecutor(bert)
 			return nil, fmt.Errorf("pretrained BERT output_dim %d exceeds native dimension %d", outputDim, nativeDim)
 		}
 		dim = outputDim
@@ -551,7 +554,12 @@ func (a *pretrainedBERTAdapter) Identity() EmbedderIdentity {
 }
 
 func (a *pretrainedBERTAdapter) RuntimeInfo() EmbedderRuntimeInfo {
-	if a == nil || a.bert == nil {
+	if a == nil {
+		return EmbedderRuntimeInfo{ActiveBackend: "unknown"}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.bert == nil {
 		return EmbedderRuntimeInfo{ActiveBackend: "unknown"}
 	}
 	prov := a.bert.EncoderExecutionProvenance()
@@ -570,6 +578,7 @@ func (a *pretrainedBERTAdapter) RuntimeInfo() EmbedderRuntimeInfo {
 	}
 	return EmbedderRuntimeInfo{
 		ActiveBackend:       active,
+		BERTMemory:          prov.BERTMemory,
 		ExecutionMode:       prov.ExecutionMode,
 		FullDeviceExecution: prov.FullDeviceExecution,
 	}
@@ -577,8 +586,19 @@ func (a *pretrainedBERTAdapter) RuntimeInfo() EmbedderRuntimeInfo {
 
 func (a *pretrainedBERTAdapter) Close() error {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.closed = true
-	a.mu.Unlock()
+	bert := a.bert
+	a.bert = nil
+	return closeBERTExecutor(bert)
+}
+
+func closeBERTExecutor(bert *PretrainedBERTTextEmbedder) error {
+	if bert != nil && bert.program != nil {
+		if closer, ok := bert.program.executor.(io.Closer); ok {
+			return closer.Close()
+		}
+	}
 	return nil
 }
 

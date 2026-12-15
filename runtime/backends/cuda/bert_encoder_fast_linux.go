@@ -11,8 +11,8 @@ import (
 	"unsafe"
 
 	/*
-	#cgo CFLAGS: -I/usr/local/cuda/include
-	#include <cuda.h>
+		#cgo CFLAGS: -I/usr/local/cuda/include
+		#include <cuda.h>
 	*/
 	"C"
 
@@ -71,11 +71,24 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
     return smem[0];
 }
 
+__device__ __forceinline__ float bert_token_value(const float* table, int idx, int bits, float scale) {
+    if (bits == 32) return table[idx];
+    int q;
+    if (bits == 8) {
+        q = ((const signed char*)table)[idx];
+    } else {
+        int packed = ((const unsigned char*)table)[idx >> 1];
+        q = (((packed >> ((idx & 1) * 4)) & 15) ^ 8) - 8;
+    }
+    // Match the host's dequantized FP32 value before adding position/type.
+    return __fmul_rn((float)q, scale);
+}
+
 template<typename OutT>
 __device__ __forceinline__ void bert_fast_embed_ln_impl(
     const int* inputIDs,
     const int* typeIDs,
-    const float* tokEmb,
+    const float* tokEmb, const float* tokScales, int tokBits,
     const float* posEmb,
     const float* typeEmb,
     const float* lnW,
@@ -90,7 +103,9 @@ __device__ __forceinline__ void bert_fast_embed_ln_impl(
     if (r >= rows) return;
     int tid = (int)threadIdx.x;
     int t = r % tokens;
-    int tokBase = inputIDs[r] * hidden;
+    int token = inputIDs[r];
+    int tokBase = token * hidden;
+    float tokScale = tokBits == 32 ? 1.0f : tokScales[token];
     int posBase = t * hidden;
     int typeBase = typeIDs[r] * hidden;
     int outBase = r * hidden;
@@ -102,7 +117,7 @@ __device__ __forceinline__ void bert_fast_embed_ln_impl(
         float regs[16];
         int it = 0;
         for (int d = tid; d < hidden; d += (int)blockDim.x, ++it) {
-            float v = tokEmb[tokBase + d] + posEmb[posBase + d] + typeEmb[typeBase + d];
+            float v = bert_token_value(tokEmb, tokBase + d, tokBits, tokScale) + posEmb[posBase + d] + typeEmb[typeBase + d];
             regs[it] = v;
             localSum += v;
         }
@@ -123,37 +138,37 @@ __device__ __forceinline__ void bert_fast_embed_ln_impl(
     }
 
     for (int d = tid; d < hidden; d += (int)blockDim.x) {
-        localSum += tokEmb[tokBase + d] + posEmb[posBase + d] + typeEmb[typeBase + d];
+        localSum += bert_token_value(tokEmb, tokBase + d, tokBits, tokScale) + posEmb[posBase + d] + typeEmb[typeBase + d];
     }
     float mean = block_reduce_sum(localSum, smem) / (float)hidden;
     float varSum = 0.0f;
     for (int d = tid; d < hidden; d += (int)blockDim.x) {
-        float diff = (tokEmb[tokBase + d] + posEmb[posBase + d] + typeEmb[typeBase + d]) - mean;
+        float diff = (bert_token_value(tokEmb, tokBase + d, tokBits, tokScale) + posEmb[posBase + d] + typeEmb[typeBase + d]) - mean;
         varSum += diff * diff;
     }
     float invStd = rsqrtf(block_reduce_sum(varSum, smem) / (float)hidden + eps);
     for (int d = tid; d < hidden; d += (int)blockDim.x) {
-        float diff = (tokEmb[tokBase + d] + posEmb[posBase + d] + typeEmb[typeBase + d]) - mean;
+        float diff = (bert_token_value(tokEmb, tokBase + d, tokBits, tokScale) + posEmb[posBase + d] + typeEmb[typeBase + d]) - mean;
         store_f32(out, outBase + d, diff * invStd * lnW[d] + lnB[d]);
     }
 }
 
 extern "C" __global__ void eos_bert_fast_embed_ln_bf16(
     const int* inputIDs, const int* typeIDs,
-    const float* tokEmb, const float* posEmb, const float* typeEmb,
+    const float* tokEmb, const float* tokScales, int tokBits, const float* posEmb, const float* typeEmb,
     const float* lnW, const float* lnB, eos_bf16* out,
     int rows, int tokens, int hidden, float eps
 ) {
-    bert_fast_embed_ln_impl(inputIDs, typeIDs, tokEmb, posEmb, typeEmb, lnW, lnB, out, rows, tokens, hidden, eps);
+    bert_fast_embed_ln_impl(inputIDs, typeIDs, tokEmb, tokScales, tokBits, posEmb, typeEmb, lnW, lnB, out, rows, tokens, hidden, eps);
 }
 
 extern "C" __global__ void eos_bert_fast_embed_ln_f32(
     const int* inputIDs, const int* typeIDs,
-    const float* tokEmb, const float* posEmb, const float* typeEmb,
+    const float* tokEmb, const float* tokScales, int tokBits, const float* posEmb, const float* typeEmb,
     const float* lnW, const float* lnB, float* out,
     int rows, int tokens, int hidden, float eps
 ) {
-    bert_fast_embed_ln_impl(inputIDs, typeIDs, tokEmb, posEmb, typeEmb, lnW, lnB, out, rows, tokens, hidden, eps);
+    bert_fast_embed_ln_impl(inputIDs, typeIDs, tokEmb, tokScales, tokBits, posEmb, typeEmb, lnW, lnB, out, rows, tokens, hidden, eps);
 }
 
 template<typename ScalarT>
@@ -416,21 +431,22 @@ var bertFastInferKernelNames = [bfkCount]string{
 }
 
 type fastBERTLayerResident struct {
-	wQKV   uint64 // BF16 or FP32: [3*H, H]
-	bQKV   uint64 // FP32: [3*H]
-	wO     uint64 // BF16 or FP32: [H, H]
-	bO     uint64 // FP32: [H]
-	ln1W   uint64 // FP32: [H]
-	ln1B   uint64 // FP32: [H]
-	wFF1   uint64 // BF16 or FP32: [inter, H]
-	bFF1   uint64 // FP32: [inter]
-	wFF2   uint64 // BF16 or FP32: [H, inter]
-	bFF2   uint64 // FP32: [H]
-	ln2W   uint64 // FP32: [H]
-	ln2B   uint64 // FP32: [H]
+	wQKV uint64 // BF16 or FP32: [3*H, H]
+	bQKV uint64 // FP32: [3*H]
+	wO   uint64 // BF16 or FP32: [H, H]
+	bO   uint64 // FP32: [H]
+	ln1W uint64 // FP32: [H]
+	ln1B uint64 // FP32: [H]
+	wFF1 uint64 // BF16 or FP32: [inter, H]
+	bFF1 uint64 // FP32: [inter]
+	wFF2 uint64 // BF16 or FP32: [H, inter]
+	bFF2 uint64 // FP32: [H]
+	ln2W uint64 // FP32: [H]
+	ln2B uint64 // FP32: [H]
 }
 
 type fastBERTModelKey struct {
+	tokenMode  string
 	generation string
 	precision  string
 	layers     int
@@ -444,16 +460,26 @@ type fastBERTModelKey struct {
 	q0Ptr      uintptr
 }
 
+type fastBERTWeights struct {
+	ptrs        []uint64
+	deviceBytes int
+	mapped      unsafe.Pointer
+	pinnedBytes int
+}
+
 type fastBERTModelResident struct {
-	key      fastBERTModelKey
-	ptrs     []uint64
-	lastUsed uint64
-	tokEmb   uint64
-	posEmb   uint64
-	typeEmb  uint64
-	embLNW   uint64
-	embLNB   uint64
-	layers   []fastBERTLayerResident
+	key       fastBERTModelKey
+	weights   fastBERTWeights
+	tokBits   int
+	tokBytes  int
+	tokScales uint64
+	lastUsed  uint64
+	tokEmb    uint64
+	posEmb    uint64
+	typeEmb   uint64
+	embLNW    uint64
+	embLNB    uint64
+	layers    []fastBERTLayerResident
 }
 
 type fastBERTScratchSlot struct {
@@ -522,7 +548,7 @@ func getFastBERTInferenceState(rt *deviceRuntime) (*fastBERTInferenceState, erro
 		return st, nil
 	}
 
-	lt, err := NewFastCublasLt(rt)
+	lt, err := newFastCublasLt(rt, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -568,9 +594,7 @@ func (st *fastBERTInferenceState) close() {
 			delete(st.scratch, k)
 		}
 		for k, model := range st.models {
-			for _, p := range model.ptrs {
-				st.fk.Free(p)
-			}
+			st.releaseWeights(model.weights)
 			delete(st.models, k)
 		}
 	}
@@ -609,16 +633,17 @@ func (st *fastBERTInferenceState) ensureScratchBytes(name string, neededBytes in
 	return p, nil
 }
 
-func (st *fastBERTInferenceState) uploadTensorAsF32(data []float32, track *[]uint64) (uint64, error) {
+func (st *fastBERTInferenceState) uploadTensorAsF32(data []float32, track *fastBERTWeights) (uint64, error) {
 	ptr, err := st.fk.UploadF32(data)
 	if err != nil {
 		return 0, err
 	}
-	*track = append(*track, ptr)
+	track.ptrs = append(track.ptrs, ptr)
+	track.deviceBytes += len(data) * 4
 	return ptr, nil
 }
 
-func (st *fastBERTInferenceState) uploadTensorAsWeights(data []float32, bf16 bool, track *[]uint64) (uint64, error) {
+func (st *fastBERTInferenceState) uploadTensorAsWeights(data []float32, bf16 bool, track *fastBERTWeights) (uint64, error) {
 	if !bf16 {
 		return st.uploadTensorAsF32(data, track)
 	}
@@ -639,8 +664,52 @@ func (st *fastBERTInferenceState) uploadTensorAsWeights(data []float32, bf16 boo
 		st.fk.Free(dst)
 		return 0, err
 	}
-	*track = append(*track, dst)
+	track.ptrs = append(track.ptrs, dst)
+	track.deviceBytes += len(data) * 2
 	return dst, nil
+}
+
+func (st *fastBERTInferenceState) releaseWeights(w fastBERTWeights) {
+	for _, p := range w.ptrs {
+		st.fk.Free(p)
+	}
+	if w.mapped != nil {
+		st.rt.unmapBERTTable(w.mapped)
+	}
+}
+
+func (st *fastBERTInferenceState) bindTokens(m *fastBERTModelResident, data []float32) error {
+	var words []int32
+	m.tokBits = 32
+	if m.key.tokenMode != "fp32" {
+		words, m.tokBits = packBERTTokenTable(data, m.key.hidden)
+	}
+	src := unsafe.Pointer(unsafe.SliceData(data))
+	m.tokBytes = len(data) * 4
+	if words != nil {
+		src = unsafe.Pointer(unsafe.SliceData(words))
+		m.tokBytes = len(words) * 4
+	}
+	var err error
+	switch {
+	case m.key.tokenMode == "mapped":
+		m.weights.mapped, m.tokEmb, err = st.rt.mapBERTTable(src, m.tokBytes)
+		if err == nil {
+			m.weights.pinnedBytes = m.tokBytes
+		}
+	case words != nil:
+		m.tokEmb, err = st.fk.UploadI32(words)
+		if err == nil {
+			m.weights.ptrs = append(m.weights.ptrs, m.tokEmb)
+			m.weights.deviceBytes += m.tokBytes
+		}
+	default:
+		m.tokEmb, err = st.uploadTensorAsF32(data, &m.weights)
+	}
+	if err == nil && words != nil {
+		m.tokScales = m.tokEmb + uint64((len(words)-m.key.vocab)*4)
+	}
+	return err
 }
 
 func (st *fastBERTInferenceState) getOrBindModel(cfg genericBERTConfig, inputs []*backend.Tensor, generation, precision string) (*fastBERTModelResident, error) {
@@ -653,7 +722,16 @@ func (st *fastBERTInferenceState) getOrBindModel(cfg genericBERTConfig, inputs [
 	if len(q0T.F32) > 0 {
 		q0Ptr = uintptr(unsafe.Pointer(&q0T.F32[0]))
 	}
+	tokenMode := strings.ToLower(strings.TrimSpace(os.Getenv("EOS_BERT_CUDA_TOKEN_TABLE")))
+	switch tokenMode {
+	case "", "auto":
+		tokenMode = "auto"
+	case "fp32", "mapped":
+	default:
+		return nil, fmt.Errorf("cuda: EOS_BERT_CUDA_TOKEN_TABLE must be auto, fp32 or mapped, got %q", tokenMode)
+	}
 	key := fastBERTModelKey{
+		tokenMode:  tokenMode,
 		generation: generation,
 		precision:  precision,
 		layers:     cfg.layers,
@@ -682,43 +760,37 @@ func (st *fastBERTInferenceState) getOrBindModel(cfg genericBERTConfig, inputs [
 			}
 		}
 		if oldest != nil {
-			for _, p := range oldest.ptrs {
-				st.fk.Free(p)
-			}
+			st.releaseWeights(oldest.weights)
 			delete(st.models, oldestKey)
 		}
 	}
 
-	var ptrs []uint64
-	freeAll := func() {
-		for _, p := range ptrs {
-			st.fk.Free(p)
+	resident := &fastBERTModelResident{key: key, lastUsed: st.useClock}
+	weights := &resident.weights
+	// A failed bind must release both driver allocations and pinned memory.
+	bound := false
+	defer func() {
+		if !bound {
+			st.releaseWeights(*weights)
 		}
-	}
-
-	tokEmb, err := st.uploadTensorAsF32(inputs[3].F32, &ptrs)
-	if err != nil {
-		freeAll()
+	}()
+	if err := st.bindTokens(resident, tokT.F32); err != nil {
 		return nil, err
 	}
-	posEmb, err := st.uploadTensorAsF32(inputs[4].F32, &ptrs)
+	posEmb, err := st.uploadTensorAsF32(inputs[4].F32, weights)
 	if err != nil {
-		freeAll()
 		return nil, err
 	}
-	typeEmb, err := st.uploadTensorAsF32(inputs[5].F32, &ptrs)
+	typeEmb, err := st.uploadTensorAsF32(inputs[5].F32, weights)
 	if err != nil {
-		freeAll()
 		return nil, err
 	}
-	embLNW, err := st.uploadTensorAsF32(inputs[6].F32, &ptrs)
+	embLNW, err := st.uploadTensorAsF32(inputs[6].F32, weights)
 	if err != nil {
-		freeAll()
 		return nil, err
 	}
-	embLNB, err := st.uploadTensorAsF32(inputs[7].F32, &ptrs)
+	embLNB, err := st.uploadTensorAsF32(inputs[7].F32, weights)
 	if err != nil {
-		freeAll()
 		return nil, err
 	}
 
@@ -733,69 +805,57 @@ func (st *fastBERTInferenceState) getOrBindModel(cfg genericBERTConfig, inputs [
 		copy(qkvMatScratch[0:hhSize], inputs[base+0].F32)
 		copy(qkvMatScratch[hhSize:2*hhSize], inputs[base+2].F32)
 		copy(qkvMatScratch[2*hhSize:3*hhSize], inputs[base+4].F32)
-		wQKV, err := st.uploadTensorAsWeights(qkvMatScratch, bf16, &ptrs)
+		wQKV, err := st.uploadTensorAsWeights(qkvMatScratch, bf16, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
 
 		copy(qkvBiasScratch[0:cfg.hidden], inputs[base+1].F32)
 		copy(qkvBiasScratch[cfg.hidden:2*cfg.hidden], inputs[base+3].F32)
 		copy(qkvBiasScratch[2*cfg.hidden:3*cfg.hidden], inputs[base+5].F32)
-		bQKV, err := st.uploadTensorAsF32(qkvBiasScratch, &ptrs)
+		bQKV, err := st.uploadTensorAsF32(qkvBiasScratch, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
 
-		wO, err := st.uploadTensorAsWeights(inputs[base+6].F32, bf16, &ptrs)
+		wO, err := st.uploadTensorAsWeights(inputs[base+6].F32, bf16, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
-		bO, err := st.uploadTensorAsF32(inputs[base+7].F32, &ptrs)
+		bO, err := st.uploadTensorAsF32(inputs[base+7].F32, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
-		ln1W, err := st.uploadTensorAsF32(inputs[base+8].F32, &ptrs)
+		ln1W, err := st.uploadTensorAsF32(inputs[base+8].F32, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
-		ln1B, err := st.uploadTensorAsF32(inputs[base+9].F32, &ptrs)
+		ln1B, err := st.uploadTensorAsF32(inputs[base+9].F32, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
-		wFF1, err := st.uploadTensorAsWeights(inputs[base+10].F32, bf16, &ptrs)
+		wFF1, err := st.uploadTensorAsWeights(inputs[base+10].F32, bf16, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
-		bFF1, err := st.uploadTensorAsF32(inputs[base+11].F32, &ptrs)
+		bFF1, err := st.uploadTensorAsF32(inputs[base+11].F32, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
-		wFF2, err := st.uploadTensorAsWeights(inputs[base+12].F32, bf16, &ptrs)
+		wFF2, err := st.uploadTensorAsWeights(inputs[base+12].F32, bf16, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
-		bFF2, err := st.uploadTensorAsF32(inputs[base+13].F32, &ptrs)
+		bFF2, err := st.uploadTensorAsF32(inputs[base+13].F32, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
-		ln2W, err := st.uploadTensorAsF32(inputs[base+14].F32, &ptrs)
+		ln2W, err := st.uploadTensorAsF32(inputs[base+14].F32, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
-		ln2B, err := st.uploadTensorAsF32(inputs[base+15].F32, &ptrs)
+		ln2B, err := st.uploadTensorAsF32(inputs[base+15].F32, weights)
 		if err != nil {
-			freeAll()
 			return nil, err
 		}
 
@@ -815,17 +875,12 @@ func (st *fastBERTInferenceState) getOrBindModel(cfg genericBERTConfig, inputs [
 		}
 	}
 
-	resident := &fastBERTModelResident{
-		key:      key,
-		ptrs:     ptrs,
-		lastUsed: st.useClock,
-		tokEmb:   tokEmb,
-		posEmb:   posEmb,
-		typeEmb:  typeEmb,
-		embLNW:   embLNW,
-		embLNB:   embLNB,
-		layers:   layers,
-	}
+	resident.posEmb = posEmb
+	resident.typeEmb = typeEmb
+	resident.embLNW = embLNW
+	resident.embLNB = embLNB
+	resident.layers = layers
+	bound = true
 	st.models[key] = resident
 	return resident, nil
 }
@@ -852,9 +907,9 @@ func extractRightPaddedSeqLens(mask []int32, batch, tokens int) ([]int32, bool) 
 	return seqLens, true
 }
 
-	// Kernel launches use fastCustomModule.LaunchTyped1D with flat C args (zero Go pointers passed to cgo).
+// Kernel launches use fastCustomModule.LaunchTyped1D with flat C args (zero Go pointers passed to cgo).
 
-func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERTConfig, inputs []*backend.Tensor, precision string) (*backend.Tensor, bool, error) {
+func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERTConfig, inputs []*backend.Tensor, precision string, memory *backend.BERTMemoryStats) (*backend.Tensor, bool, error) {
 	if rt == nil || rt.ptr == nil {
 		return nil, false, fmt.Errorf("cuda fast BERT executor: runtime is not initialized")
 	}
@@ -928,18 +983,19 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 	if err != nil {
 		return nil, true, err
 	}
-	hiddenA, err := st.ensureScratchBytes("hidden_a", hiddenElements*elemBytes)
+	// All consumers use the same stream. The fused QKV product dies at
+	// split, its storage then holds attention context, then the MLP.
+	// The residual survives until the first layer norm only. The second
+	// layer norm writes the next layer's input back to that same slot.
+	hidden, err := st.ensureScratchBytes("hidden", hiddenElements*elemBytes)
 	if err != nil {
 		return nil, true, err
 	}
-	hiddenB, err := st.ensureScratchBytes("hidden_b", hiddenElements*elemBytes)
+	work, err := st.ensureScratchBytes("projection", max(qkvElements, intermediateElements)*elemBytes)
 	if err != nil {
 		return nil, true, err
 	}
-	qkvBuf, err := st.ensureScratchBytes("qkv", qkvElements*elemBytes)
-	if err != nil {
-		return nil, true, err
-	}
+	qkvBuf, contextBuf, interBuf := work, work, work
 	qBuf, err := st.ensureScratchBytes("q", hiddenElements*elemBytes)
 	if err != nil {
 		return nil, true, err
@@ -952,26 +1008,8 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 	if err != nil {
 		return nil, true, err
 	}
-	contextBuf, err := st.ensureScratchBytes("context", hiddenElements*elemBytes)
-	if err != nil {
-		return nil, true, err
-	}
-	attnProjBuf, err := st.ensureScratchBytes("attn_proj", hiddenElements*elemBytes)
-	if err != nil {
-		return nil, true, err
-	}
-	attnLayerBuf, err := st.ensureScratchBytes("attn_layer", hiddenElements*elemBytes)
-	if err != nil {
-		return nil, true, err
-	}
-	interBuf, err := st.ensureScratchBytes("inter", intermediateElements*elemBytes)
-	if err != nil {
-		return nil, true, err
-	}
-	outProjBuf, err := st.ensureScratchBytes("out_proj", hiddenElements*elemBytes)
-	if err != nil {
-		return nil, true, err
-	}
+	// Flash attention is the last reader of Q, K and V.
+	attnProjBuf, attnLayerBuf, outProjBuf := qBuf, kBuf, vBuf
 	finalBuf, err := st.ensureScratchBytes("final_f32", finalElements*4)
 	if err != nil {
 		return nil, true, err
@@ -1021,11 +1059,13 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 		fastPtrArg(inputPtr),
 		fastPtrArg(typePtr),
 		fastPtrArg(modelRes.tokEmb),
+		fastPtrArg(modelRes.tokScales),
+		fastIntArg(modelRes.tokBits),
 		fastPtrArg(modelRes.posEmb),
 		fastPtrArg(modelRes.typeEmb),
 		fastPtrArg(modelRes.embLNW),
 		fastPtrArg(modelRes.embLNB),
-		fastPtrArg(hiddenA),
+		fastPtrArg(hidden),
 		fastIntArg(rows),
 		fastIntArg(tokens),
 		fastIntArg(cfg.hidden),
@@ -1034,14 +1074,13 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 		return nil, true, err
 	}
 
-	cur, next := hiddenA, hiddenB
 	scale := float32(1.0 / math.Sqrt(float64(cfg.headDim)))
 	splitGrid := uint32((hiddenElements + 255) / 256)
 	geluGrid := uint32((intermediateElements + 255) / 256)
 
 	for i := 0; i < cfg.layers; i++ {
 		lr := modelRes.layers[i]
-		if err := matmul(cur, lr.wQKV, qkvBuf, rows, 3*cfg.hidden, cfg.hidden); err != nil {
+		if err := matmul(hidden, lr.wQKV, qkvBuf, rows, 3*cfg.hidden, cfg.hidden); err != nil {
 			return nil, true, err
 		}
 		if err := st.inferMod.LaunchTyped1D(stream, int(splitFn), splitGrid, 256, []fastTypedArg{
@@ -1069,7 +1108,7 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 		if err := st.inferMod.LaunchTyped1D(stream, int(resLnFn), uint32(rows), 256, []fastTypedArg{
 			fastPtrArg(attnProjBuf),
 			fastPtrArg(lr.bO),
-			fastPtrArg(cur),
+			fastPtrArg(hidden),
 			fastPtrArg(lr.ln1W),
 			fastPtrArg(lr.ln1B),
 			fastPtrArg(attnLayerBuf),
@@ -1099,18 +1138,17 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 			fastPtrArg(attnLayerBuf),
 			fastPtrArg(lr.ln2W),
 			fastPtrArg(lr.ln2B),
-			fastPtrArg(next),
+			fastPtrArg(hidden),
 			fastIntArg(rows),
 			fastIntArg(cfg.hidden),
 			fastFloatArg(epsF32),
 		}); err != nil {
 			return nil, true, err
 		}
-		cur, next = next, cur
 	}
 
 	if err := st.inferMod.LaunchTyped1D(stream, int(poolFn), uint32(batch), 256, []fastTypedArg{
-		fastPtrArg(cur),
+		fastPtrArg(hidden),
 		fastPtrArg(maskPtr),
 		fastPtrArg(finalBuf),
 		fastIntArg(batch),
@@ -1124,6 +1162,22 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 	out := make([]float32, finalElements)
 	if err := st.fk.DownloadF32(out, finalBuf); err != nil {
 		return nil, true, err
+	}
+	if memory != nil {
+		*memory = backend.BERTMemoryStats{
+			TokenTableBits:   modelRes.tokBits,
+			TokenTableBytes:  modelRes.tokBytes,
+			TokenTableMapped: modelRes.weights.mapped != nil,
+			ResidentModels:   len(st.models),
+			WorkspaceBytes:   st.lt.workspaceBytes,
+		}
+		for _, m := range st.models {
+			memory.WeightBytes += m.weights.deviceBytes
+			memory.PinnedHostBytes += m.weights.pinnedBytes
+		}
+		for _, slot := range st.scratch {
+			memory.ScratchBytes += slot.capacity
+		}
 	}
 	return backend.NewTensorF32([]int{batch, cfg.hidden}, out), true, nil
 }

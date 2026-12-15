@@ -179,6 +179,9 @@ func runEmbed(args []string) error {
 			"elapsed_ms":         elapsedMS,
 			"embeddings":         vecs,
 		}
+		if rtInfo.BERTMemory != nil {
+			payload["bert_memory"] = rtInfo.BERTMemory
+		}
 		if len(vecs) == 1 {
 			payload["embedding"] = vecs[0]
 		}

@@ -20,8 +20,8 @@ func init() {
 }
 
 var (
-	defaultCUDAProbeOnce  sync.Once
-	defaultCUDAAvailable  bool
+	defaultCUDAProbeOnce sync.Once
+	defaultCUDAAvailable bool
 )
 
 func defaultCUDABackend() backend.Backend {
@@ -134,7 +134,7 @@ func (b *Backend) load(_ context.Context, mod *eosartifact.Module, weights map[s
 	if cacheKey != "" {
 		b.storeCachedLoad(cacheKey, cachedLoad{compiled: compiled, native: native, device: device, residentMatMulParams: cloneBoolMap(residentMatMulParams)})
 	}
-	return &executor{module: mod, weights: weights, compiled: compiled, native: native, device: device, residentMatMulParams: residentMatMulParams}, nil
+	return &executor{module: mod, weights: weights, compiled: compiled, native: native, device: device, ownsDevice: cacheKey == "", residentMatMulParams: residentMatMulParams}, nil
 }
 
 func (b *Backend) cachedLoad(cacheKey string) (cachedLoad, bool) {
@@ -355,6 +355,9 @@ func cloneBoolMap(in map[string]bool) map[string]bool {
 }
 
 type executor struct {
+	lifecycle            sync.RWMutex
+	closed               bool
+	ownsDevice           bool
 	module               *eosartifact.Module
 	weights              map[string]backend.WeightBinding
 	compiled             map[string]backend.CompiledKernel
@@ -367,7 +370,24 @@ func (e *executor) Backend() eosartifact.BackendKind {
 	return eosartifact.BackendCUDA
 }
 
+// Close releases private device state. A cached load is owned by the backend
+// and can still be serving other executors after this handle is closed.
+func (e *executor) Close() error {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	if !e.closed && e.ownsDevice && e.device != nil {
+		e.device.close()
+	}
+	e.closed = true
+	return nil
+}
+
 func (e *executor) Run(ctx context.Context, req backend.Request) (backend.Result, error) {
+	e.lifecycle.RLock()
+	defer e.lifecycle.RUnlock()
+	if e.closed {
+		return backend.Result{}, fmt.Errorf("cuda executor is closed")
+	}
 	var before backend.MatMulAcceleratorStats
 	if e.device != nil {
 		before = e.device.matMulStatsSnapshot()
@@ -426,19 +446,20 @@ func (e *executor) dispatchStep(_ context.Context, step eosartifact.Step, output
 			}
 			e.device.bgeFullEncoderMu.Lock()
 			defer e.device.bgeFullEncoderMu.Unlock()
-			out, precision, err := runGenericBERTCUDAWithMeta(e.device, e.module, step, inputs)
+			meta := map[string]any{"execution_mode": "device", "dispatch_mode": "device", "launch_api": "cuda_generic_bert"}
+			var memory backend.BERTMemoryStats
+			out, precision, err := runGenericBERTCUDAWithMeta(e.device, e.module, step, inputs, &memory)
 			if err != nil {
 				return backend.StepDispatchResult{}, true, err
+			}
+			meta["bert_precision"] = precision
+			if memory.TokenTableBits != 0 {
+				meta["bert_memory"] = memory
 			}
 			return backend.StepDispatchResult{
 				Outputs:      []*backend.Tensor{out},
 				VariantEntry: "bert_generic_cuda",
-				Metadata: map[string]any{
-					"execution_mode": "device",
-					"dispatch_mode":  "device",
-					"launch_api":     "cuda_generic_bert",
-					"bert_precision": precision,
-				},
+				Metadata:     meta,
 			}, true, nil
 		}
 		if !bertCUDA12LayerHiddenGateEnabled() {

@@ -370,11 +370,11 @@ type genericBERTWeightBinding struct {
 // CUDA by deriving layer count, hidden/head/intermediate sizes, pooling, and
 // LayerNorm epsilon dynamically from step.Attributes and input tensor shapes.
 func runGenericBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, step eosartifact.Step, inputs []*backend.Tensor) (*backend.Tensor, error) {
-	out, _, err := runGenericBERTCUDAWithMeta(rt, mod, step, inputs)
+	out, _, err := runGenericBERTCUDAWithMeta(rt, mod, step, inputs, nil)
 	return out, err
 }
 
-func runGenericBERTCUDAWithMeta(rt *deviceRuntime, mod *eosartifact.Module, step eosartifact.Step, inputs []*backend.Tensor) (*backend.Tensor, string, error) {
+func runGenericBERTCUDAWithMeta(rt *deviceRuntime, mod *eosartifact.Module, step eosartifact.Step, inputs []*backend.Tensor, memory *backend.BERTMemoryStats) (*backend.Tensor, string, error) {
 	if rt == nil || rt.ptr == nil {
 		return nil, "", fmt.Errorf("cuda generic BERT executor: runtime is not initialized")
 	}
@@ -386,7 +386,7 @@ func runGenericBERTCUDAWithMeta(rt *deviceRuntime, mod *eosartifact.Module, step
 	precision := resolveFastBERTPrecision(rt)
 	hasDFlash := cfg.dflashConvKernelSize > 0 || len(cfg.dflashTapLayerIDs) > 0
 	if !hasDFlash && (precision == "bf16" || precision == "tf32") {
-		out, usedFast, err := runFastBERTCUDA(rt, mod, cfg, inputs, precision)
+		out, usedFast, err := runFastBERTCUDA(rt, mod, cfg, inputs, precision, memory)
 		if err != nil {
 			return nil, "", err
 		}
