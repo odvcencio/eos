@@ -1204,16 +1204,21 @@ func formatChatPrompt(messages []chatCompletionMessage) string {
 	return b.String()
 }
 
-func encodeCompletionPrompt(tok *HFBPETokenizer, prompt, suffix string) []int32 {
+func completionPromptText(tok *HFBPETokenizer, prompt, suffix string) (string, bool) {
 	if suffix != "" && !strings.Contains(prompt, "<|fim_middle|>") {
 		_, hasPrefix := tok.TokenID("<|fim_prefix|>")
 		_, hasSuffix := tok.TokenID("<|fim_suffix|>")
 		_, hasMiddle := tok.TokenID("<|fim_middle|>")
 		if hasPrefix && hasSuffix && hasMiddle {
-			return tok.Encode("<|fim_prefix|>" + prompt + "<|fim_suffix|>" + suffix + "<|fim_middle|>")
+			return "<|fim_prefix|>" + prompt + "<|fim_suffix|>" + suffix + "<|fim_middle|>", true
 		}
 	}
-	return tok.Encode(prompt)
+	return prompt, false
+}
+
+func encodeCompletionPrompt(tok *HFBPETokenizer, prompt, suffix string) []int32 {
+	text, _ := completionPromptText(tok, prompt, suffix)
+	return tok.Encode(text)
 }
 
 func openAIFinishReason(stopReason string) string {

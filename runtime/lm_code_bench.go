@@ -1600,6 +1600,7 @@ func RunRecurrentMoECodeBench(ctx context.Context, model RecurrentMoEServerModel
 		res, err := model.Decoder.Generate(ctx, prompt, GenerateOptions{
 			MaxNewTokens: maxNew, Tokenizer: model.Tokenizer, Temperature: opts.Temperature,
 			TopK: opts.TopK, TopP: opts.TopP, Seed: opts.Seed,
+			StopStrings: recurrentInfillStops(model.Tokenizer, prompt),
 		}, func(chunk string) error {
 			if first == 0 && chunk != "" {
 				first = time.Since(start)

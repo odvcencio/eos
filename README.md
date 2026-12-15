@@ -146,6 +146,8 @@ eos eval-code --moe-dir "$max_revision_dir" --backend cuda --expert-format tq3 \
 
 With infill routing enabled, Mini uses the loaded adapter for completions with a suffix or an encoded fill-in-the-middle prompt ending in the middle token. Chat and plain completions use the base decoder. Check `X-Eos-Needle-Active` on the response. Without the routing flag, the adapter stays active.
 
+For Max, send a plain prefix and a nonempty `suffix` to `/v1/completions` with a tokenizer that supports infill. Max stops at the next file or infill marker. This also applies to streamed infill and `eval-code`. A preformatted infill prompt already includes the suffix, so omit the separate field. Chat and constrained output reject a separate suffix.
+
 For Max, point `--moe-dir` at the prepared checkpoint directory containing `config.json`. Add `--recurrent-moe-model owner/repo@revision` if the cache lacks source metadata. Missing n-gram rows may require network access. Compare cold and warm runs separately. On CUDA, `--recurrent-moe-expert-uva-banks N` puts N expert banks in pinned host memory. The recurrent report marks teacher-forced scoring as skipped. Its syntax and pattern scores measure generated text. Use `--exec-tasks` only in an isolated environment because it executes generated code.
 
 ### 3. Native Streaming Speech Synthesis (`eos speech`)

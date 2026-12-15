@@ -825,7 +825,7 @@ func loopedGenerateTokens(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPE
 
 // Only an actual prefix/suffix/middle token sequence ending in the FIM
 // marker is an infill request. Quoted markers in chat are never routed.
-func loopedInfillPrompt(tok *HFBPETokenizer, ids []int32) bool {
+func isMoEInfillPrompt(tok *HFBPETokenizer, ids []int32) bool {
 	if tok == nil || len(ids) < 3 {
 		return false
 	}
@@ -1026,7 +1026,7 @@ func (s *EmbedServer) writeLoopedMoECompletion(w http.ResponseWriter, r *http.Re
 			maxNew = avail
 		}
 	}
-	infill := slot.model.NeedleInfillOnly && !params.Chat && loopedInfillPrompt(slot.model.Tokenizer, promptIDs)
+	infill := slot.model.NeedleInfillOnly && !params.Chat && isMoEInfillPrompt(slot.model.Tokenizer, promptIDs)
 	res, elapsed, err := slot.generate(r.Context(), promptIDs, loopedGenerationOptions{
 		Infill:       infill,
 		MaxNewTokens: maxNew,
