@@ -660,7 +660,7 @@ func runServe(args []string) error {
 			closeOpened()
 			return fmt.Errorf("duplicate MoE alias %q", alias)
 		}
-		dec, openedDev, _, oerr := openLoopedMoEDecoderFromSource(ctx, moeSource, moeBackendValue, 0, moePacking, eosruntime.WeightFormatQ4, moeKVFmt, 1, 0, *hostOnly)
+		dec, openedDev, _, oerr := openLoopedMoEDecoderFromSource(ctx, moeSource, moeBackendValue, 0, moePacking, eosruntime.WeightFormatQ4, moeKVFmt, 1, 0, *maxLength, *hostOnly)
 		if oerr != nil {
 			closeOpened()
 			return fmt.Errorf("open LoopedMoE checkpoint %q: %w", alias, oerr)

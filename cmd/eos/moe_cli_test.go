@@ -300,6 +300,45 @@ func TestMoECLIPlanPrepareGenerateCPU(t *testing.T) {
 	assertMoEGenerateReport(t, promptOut, 2, 1)
 }
 
+func TestMoEBenchMatchesGenerate(t *testing.T) {
+	dir := buildMoETestCheckpoint(t)
+	runMoECLICaptured(t, "prepare", "--local", "--dir", dir, "--expert-formats", "tq3", "--stream-ranges=true", "--json")
+	for _, mode := range []string{"off", "prompt", "auto"} {
+		args := []string{"--local", "--dir", dir, "--backend", "cpu", "--tokens", "1,2,3,4", "--max-tokens", "5", "--speculative", mode, "--json"}
+		var gen struct {
+			IDs     []int   `json:"generated_token_ids"`
+			Prefill float64 `json:"prefill_ms"`
+		}
+		var bench struct {
+			Runs []struct {
+				IDs     []int   `json:"generated_token_ids"`
+				Prefill float64 `json:"prefill_ms"`
+				Decode  float64 `json:"decode_ms"`
+				Rate    float64 `json:"decode_tok_s"`
+			} `json:"per_run"`
+		}
+		generate := runMoECLICaptured(t, append([]string{"generate"}, args...)...)
+		benchmark := runMoECLICaptured(t, append([]string{"bench", "--runs", "2"}, args...)...)
+		if err := json.Unmarshal([]byte(generate), &gen); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(benchmark), &bench); err != nil {
+			t.Fatal(err)
+		}
+		if gen.Prefill <= 0 || len(bench.Runs) != 2 || len(gen.IDs) == 0 {
+			t.Fatalf("%s missing timings or tokens: %+v %+v", mode, gen, bench)
+		}
+		for _, run := range bench.Runs {
+			if run.Prefill <= 0 || !slices.Equal(run.IDs, gen.IDs) {
+				t.Fatalf("%s generate %+v, bench %+v", mode, gen, run)
+			}
+			if math.Abs(run.Decode*run.Rate/1000-float64(len(run.IDs)-1)) > 1e-6 {
+				t.Fatalf("%s decode includes the first prediction: %+v", mode, run)
+			}
+		}
+	}
+}
+
 // Checks one generate JSON report.
 func assertMoEGenerateReport(t *testing.T, out string, promptTokens, maxGenerated int) {
 	t.Helper()

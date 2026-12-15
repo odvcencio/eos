@@ -289,7 +289,7 @@ func loopedMoEConfigFromSource(source *moecheckpoint.Source) eos.LoopedMoEConfig
 // openLoopedMoEDecoderFromSource opens the resident expert device for a
 // checkpoint and builds a LoopedMoEDecoder wired with the dense Q4 cache,
 // KV format, and (for Q4 dense weights) the device vocabulary head.
-func openLoopedMoEDecoderFromSource(ctx context.Context, source *moecheckpoint.Source, backendName string, device int, packing backend.ExpertPacking, denseFmt eos.WeightQuantFormat, kvFmt eos.LoopedKVFormat, normBytes, uvaLayers int, hostOnly bool) (*eos.LoopedMoEDecoder, openedMoEDevice, eos.LoopedMoEConfig, error) {
+func openLoopedMoEDecoderFromSource(ctx context.Context, source *moecheckpoint.Source, backendName string, device int, packing backend.ExpertPacking, denseFmt eos.WeightQuantFormat, kvFmt eos.LoopedKVFormat, normBytes, uvaLayers, maxContext int, hostOnly bool) (*eos.LoopedMoEDecoder, openedMoEDevice, eos.LoopedMoEConfig, error) {
 	cfg := loopedMoEConfigFromSource(source)
 	opened, err := openMoEResidentDeviceFromSource(ctx, source, backendName, device,
 		cfg.HiddenSize, moeExpertWidth(cfg), moeExpertsPerToken(cfg), moeLayerCount(cfg), moeExpertCount(cfg),
@@ -311,6 +311,7 @@ func openLoopedMoEDecoderFromSource(ctx context.Context, source *moecheckpoint.S
 		TensorPrefix:  source.TensorPrefix(),
 		DenseQ4Cache:  source,
 		KVFormat:      kvFmt,
+		MaxContextLen: maxContext,
 		HostOnly:      opened.ActiveBackend == "cpu",
 	})
 	if err != nil {

@@ -771,7 +771,7 @@ func TestLoopedMoEKVRingFormatsAndWraparound(t *testing.T) {
 			beforeA := capture(ringA)
 			beforeB := capture(ringB)
 			beforeAttend := attend(ringA)
-			snap := set.snapshotAll()
+			snap := set.snapshotAll(window)
 			for pos := 10; pos < 14; pos++ {
 				k, v := makeKV(pos, 9.1)
 				ringA.appendKV(pos, k, v)

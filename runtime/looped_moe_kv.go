@@ -3,7 +3,10 @@ package eosruntime
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
+
+	"m31labs.dev/eos/internal/loopedkv"
 )
 
 // Cache storage precision.
@@ -77,40 +80,44 @@ func (s *LoopedKVSlotSet) Format() LoopedKVFormat {
 	return s.format
 }
 
-func (s *LoopedKVSlotSet) snapshotAll() []*loopedKVSnapshot {
+func (s *LoopedKVSlotSet) snapshotAll(steps int) []loopedKVSnapshot {
 	if s == nil {
 		return nil
 	}
-	out := make([]*loopedKVSnapshot, len(s.rings))
+	out := make([]loopedKVSnapshot, len(s.rings))
 	for i, r := range s.rings {
-		out[i] = r.snapshotKV()
+		out[i] = r.snapshotKV(steps)
 	}
 	return out
 }
 
-func (s *LoopedKVSlotSet) restoreAll(snaps []*loopedKVSnapshot) {
+func (s *LoopedKVSlotSet) restoreAll(snaps []loopedKVSnapshot) {
 	if s == nil {
 		return
 	}
-	for i, snap := range snaps {
+	for i := range snaps {
 		if i < len(s.rings) {
-			s.rings[i].restoreKV(snap)
+			s.rings[i].restoreKV(&snaps[i])
 		}
 	}
 }
 
 type loopedKVSnapshot struct {
-	visitCount int
-	count      int
-	posCache   []int
-	keysF      []float32
-	valsF      []float32
-	keysQ8     []int8
-	valsQ8     []int8
-	keysQ4     []byte
-	valsQ4     []byte
-	kScales    []float32
-	vScales    []float32
+	visitCount, count int
+	rows              []loopedKVSavedRows
+}
+
+type loopedKVSavedRows struct {
+	start    int
+	posCache []int
+	keysF    []float32
+	valsF    []float32
+	keysQ8   []int8
+	valsQ8   []int8
+	keysQ4   []byte
+	valsQ4   []byte
+	kScales  []float32
+	vScales  []float32
 }
 
 type loopedKVRing struct {
@@ -148,56 +155,47 @@ func newLoopedKVRing(format LoopedKVFormat, capacity, heads, kvHeads, headDim in
 	if headDim < 0 {
 		headDim = 0
 	}
-	r := &loopedKVRing{format: loopedKVFormatOrDefault(format), capacity: capacity, heads: heads, kvHeads: kvHeads, headDim: headDim, dim: kvHeads * headDim}
-	if capacity > 0 {
-		r.posCache = make([]int, capacity)
-		for i := range r.posCache {
-			r.posCache[i] = -1
-		}
-		r.scores = make([]float64, capacity)
-		r.included = make([]bool, capacity)
-	}
-	return r
+	return &loopedKVRing{format: loopedKVFormatOrDefault(format), capacity: capacity, heads: heads, kvHeads: kvHeads, headDim: headDim, dim: kvHeads * headDim}
 }
 
-func (r *loopedKVRing) ensureStorage() {
-	if r == nil || r.capacity <= 0 || r.dim <= 0 {
+func growLoopedBuffer[T any](old []T, size int) []T {
+	if len(old) >= size {
+		return old
+	}
+	next := make([]T, size)
+	copy(next, old)
+	return next
+}
+
+// The ring modulus stays fixed while backing storage grows with live tokens.
+// Before the first wrap all written rows form a contiguous prefix.
+func (r *loopedKVRing) ensureStorage(need int) {
+	if r == nil || need <= len(r.posCache) || r.capacity <= 0 || r.dim <= 0 {
 		return
 	}
-	if r.posCache == nil {
-		r.posCache = make([]int, r.capacity)
-		for i := range r.posCache {
-			r.posCache[i] = -1
-		}
+	old := len(r.posCache)
+	n := min(r.capacity, max(16, need, old*2))
+	r.posCache = growLoopedBuffer(r.posCache, n)
+	for i := old; i < n; i++ {
+		r.posCache[i] = -1
 	}
-	if r.scores == nil || len(r.scores) < r.capacity {
-		r.scores = make([]float64, r.capacity)
-	}
-	if r.included == nil || len(r.included) < r.capacity {
-		r.included = make([]bool, r.capacity)
-	}
+	r.scores = make([]float64, n)
+	r.included = make([]bool, n)
 	switch r.format {
 	case LoopedKVQ8:
-		if r.keysQ8 == nil {
-			r.keysQ8 = make([]int8, r.capacity*r.dim)
-			r.valsQ8 = make([]int8, r.capacity*r.dim)
-			r.kScales = make([]float32, r.capacity*r.kvHeads)
-			r.vScales = make([]float32, r.capacity*r.kvHeads)
-		}
+		r.keysQ8 = growLoopedBuffer(r.keysQ8, n*r.dim)
+		r.valsQ8 = growLoopedBuffer(r.valsQ8, n*r.dim)
 	case LoopedKVQ4:
-		if r.keysQ4 == nil {
-			per := (r.dim + 1) / 2
-			r.keysQ4 = make([]byte, r.capacity*per)
-			r.valsQ4 = make([]byte, r.capacity*per)
-			r.kScales = make([]float32, r.capacity*r.kvHeads)
-			r.vScales = make([]float32, r.capacity*r.kvHeads)
-		}
+		per := (r.dim + 1) / 2
+		r.keysQ4 = growLoopedBuffer(r.keysQ4, n*per)
+		r.valsQ4 = growLoopedBuffer(r.valsQ4, n*per)
 	default:
-		if r.keysF == nil {
-			r.keysF = make([]float32, r.capacity*r.dim)
-			r.valsF = make([]float32, r.capacity*r.dim)
-		}
+		r.keysF = growLoopedBuffer(r.keysF, n*r.dim)
+		r.valsF = growLoopedBuffer(r.valsF, n*r.dim)
+		return
 	}
+	r.kScales = growLoopedBuffer(r.kScales, n*r.kvHeads)
+	r.vScales = growLoopedBuffer(r.vScales, n*r.kvHeads)
 }
 
 func (r *loopedKVRing) resetKV() {
@@ -215,8 +213,8 @@ func (r *loopedKVRing) appendKV(pos int, k, v []float32) {
 	if r == nil || r.capacity <= 0 || r.dim <= 0 {
 		return
 	}
-	r.ensureStorage()
 	idx := r.visitCount % r.capacity
+	r.ensureStorage(idx + 1)
 	switch r.format {
 	case LoopedKVQ8:
 		r.appendQ8Locked(idx, k, v)
@@ -376,7 +374,7 @@ func (r *loopedKVRing) appendQ4Locked(idx int, k, v []float32) {
 }
 
 func (r *loopedKVRing) kValue(entryIdx, col int) float32 {
-	if r == nil || col < 0 || col >= r.dim || entryIdx < 0 || entryIdx >= r.capacity {
+	if r == nil || col < 0 || col >= r.dim || entryIdx < 0 || entryIdx >= r.count {
 		return 0
 	}
 	switch r.format {
@@ -416,7 +414,7 @@ func (r *loopedKVRing) kValue(entryIdx, col int) float32 {
 }
 
 func (r *loopedKVRing) vValue(entryIdx, col int) float32 {
-	if r == nil || col < 0 || col >= r.dim || entryIdx < 0 || entryIdx >= r.capacity {
+	if r == nil || col < 0 || col >= r.dim || entryIdx < 0 || entryIdx >= r.count {
 		return 0
 	}
 	switch r.format {
@@ -462,11 +460,11 @@ func (r *loopedKVRing) attendRingKV(q, rel, sinks []float32, pos int, slidingWin
 	if r == nil || r.capacity <= 0 || r.count <= 0 || r.dim <= 0 || r.heads <= 0 || r.kvHeads <= 0 || r.headDim <= 0 {
 		return
 	}
-	if len(r.scores) < r.capacity {
-		r.scores = make([]float64, r.capacity)
+	if len(r.scores) < r.count {
+		r.scores = make([]float64, r.count)
 	}
-	if len(r.included) < r.capacity {
-		r.included = make([]bool, r.capacity)
+	if len(r.included) < r.count {
+		r.included = make([]bool, r.count)
 	}
 	group := r.heads / r.kvHeads
 	if group <= 0 {
@@ -574,51 +572,79 @@ func (r *loopedKVRing) attendRingKV(q, rel, sinks []float32, pos int, slidingWin
 	}
 }
 
-func (r *loopedKVRing) snapshotKV() *loopedKVSnapshot {
+// Snapshot only live rows at risk during a bounded branch. Unwritten rows
+// become invisible again when the logical count is restored.
+func (r *loopedKVRing) snapshotKV(steps int) loopedKVSnapshot {
 	if r == nil {
-		return &loopedKVSnapshot{}
+		return loopedKVSnapshot{}
 	}
-	return &loopedKVSnapshot{visitCount: r.visitCount, count: r.count, posCache: append([]int(nil), r.posCache...), keysF: append([]float32(nil), r.keysF...), valsF: append([]float32(nil), r.valsF...), keysQ8: append([]int8(nil), r.keysQ8...), valsQ8: append([]int8(nil), r.valsQ8...), keysQ4: append([]byte(nil), r.keysQ4...), valsQ4: append([]byte(nil), r.valsQ4...), kScales: append([]float32(nil), r.kScales...), vScales: append([]float32(nil), r.vScales...)}
+	snap := loopedKVSnapshot{visitCount: r.visitCount, count: r.count}
+	for start, end := range loopedkv.Overwrites(r.visitCount, r.capacity, steps) {
+		saved := loopedKVSavedRows{start: start, posCache: slices.Clone(r.posCache[start:end])}
+		switch r.format {
+		case LoopedKVQ4:
+			per := (r.dim + 1) / 2
+			saved.keysQ4 = slices.Clone(r.keysQ4[start*per : end*per])
+			saved.valsQ4 = slices.Clone(r.valsQ4[start*per : end*per])
+		case LoopedKVQ8:
+			saved.keysQ8 = slices.Clone(r.keysQ8[start*r.dim : end*r.dim])
+			saved.valsQ8 = slices.Clone(r.valsQ8[start*r.dim : end*r.dim])
+		default:
+			saved.keysF = slices.Clone(r.keysF[start*r.dim : end*r.dim])
+			saved.valsF = slices.Clone(r.valsF[start*r.dim : end*r.dim])
+		}
+		if r.format == LoopedKVQ4 || r.format == LoopedKVQ8 {
+			saved.kScales = slices.Clone(r.kScales[start*r.kvHeads : end*r.kvHeads])
+			saved.vScales = slices.Clone(r.vScales[start*r.kvHeads : end*r.kvHeads])
+		}
+		snap.rows = append(snap.rows, saved)
+	}
+	return snap
 }
 
 func (r *loopedKVRing) restoreKV(snap *loopedKVSnapshot) {
 	if r == nil || snap == nil {
 		return
 	}
-	r.visitCount = snap.visitCount
-	r.count = snap.count
-	if snap.posCache != nil {
-		r.posCache = append([]int(nil), snap.posCache...)
-	} else if r.posCache == nil && r.capacity > 0 {
-		r.posCache = make([]int, r.capacity)
-		for i := range r.posCache {
-			r.posCache[i] = -1
-		}
+	for i := snap.count; i < r.count; i++ {
+		r.posCache[i] = -1
 	}
-	r.keysF = append([]float32(nil), snap.keysF...)
-	r.valsF = append([]float32(nil), snap.valsF...)
-	r.keysQ8 = append([]int8(nil), snap.keysQ8...)
-	r.valsQ8 = append([]int8(nil), snap.valsQ8...)
-	r.keysQ4 = append([]byte(nil), snap.keysQ4...)
-	r.valsQ4 = append([]byte(nil), snap.valsQ4...)
-	r.kScales = append([]float32(nil), snap.kScales...)
-	r.vScales = append([]float32(nil), snap.vScales...)
-	if r.scores == nil && r.capacity > 0 {
-		r.scores = make([]float64, r.capacity)
-		r.included = make([]bool, r.capacity)
+	r.visitCount, r.count = snap.visitCount, snap.count
+	for i := range snap.rows {
+		saved := &snap.rows[i]
+		start := saved.start
+		copy(r.posCache[start:], saved.posCache)
+		switch r.format {
+		case LoopedKVQ4:
+			per := (r.dim + 1) / 2
+			copy(r.keysQ4[start*per:], saved.keysQ4)
+			copy(r.valsQ4[start*per:], saved.valsQ4)
+		case LoopedKVQ8:
+			copy(r.keysQ8[start*r.dim:], saved.keysQ8)
+			copy(r.valsQ8[start*r.dim:], saved.valsQ8)
+		default:
+			copy(r.keysF[start*r.dim:], saved.keysF)
+			copy(r.valsF[start*r.dim:], saved.valsF)
+			continue
+		}
+		copy(r.kScales[start*r.kvHeads:], saved.kScales)
+		copy(r.vScales[start*r.kvHeads:], saved.vScales)
 	}
 }
+
+// DefaultLoopedContextLen is the full-attention ring size without an override.
+const DefaultLoopedContextLen = 4096
 
 func (m *LoopedMoEDecoder) effectiveMaxContextLen() int {
 	if m != nil && m.maxContextLen > 0 {
 		return m.maxContextLen
 	}
-	return 4096
+	return DefaultLoopedContextLen
 }
 
 func (m *LoopedMoEDecoder) kvCapacityForSlot(slot int) int {
 	if m == nil {
-		return 4096
+		return DefaultLoopedContextLen
 	}
 	phys := m.physicalLayerForSlot(slot)
 	sliding := false

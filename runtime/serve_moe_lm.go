@@ -103,7 +103,7 @@ func openLoopedMoELMSlots(models map[string]LoopedMoEServerModel) (map[string]*l
 			return nil, fmt.Errorf("invalid looped MoE LM configuration for %q", alias)
 		}
 		if model.MaxContext <= 0 {
-			model.MaxContext = 4096
+			model.MaxContext = DefaultLoopedContextLen
 		}
 		if strings.TrimSpace(model.ActiveBackend) == "" {
 			model.ActiveBackend = "cpu"
@@ -479,7 +479,10 @@ func loopedGenerateTokens(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPE
 			savedLogits = append([]float32(nil), prefillLogits...)
 			nextTok = loopedArgmax(prefillLogits)
 		}
-		snap := snapshotLoopedState(dec, state)
+		snap, err := snapshotLoopedState(dec, state, maxNew-1)
+		if err != nil {
+			return loopedGenerationResult{}, err
+		}
 
 		var cand0Tokens []int32
 		cand0Text := ""
@@ -541,7 +544,9 @@ func loopedGenerateTokens(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPE
 			baseSeed = 1
 		}
 		for ci := 1; ci < bestOf; ci++ {
-			restoreLoopedState(dec, state, snap)
+			if err := restoreLoopedState(state, snap); err != nil {
+				return loopedGenerationResult{}, err
+			}
 			candTemp := opts.Temperature
 			if candTemp <= 0 {
 				candTemp = 0.55

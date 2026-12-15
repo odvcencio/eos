@@ -905,7 +905,7 @@ func (m *RecurrentMoEResident) LoadLoopedDenseLayer(w backend.LoopedLayerDenseWe
 	if histC < 0 {
 		histC = 0
 	}
-	maxLen := mtlLoopedKVMaxLen(w.Sliding, w.SlidingWindow, w.RelExtent, loopedMaxPositionsMetal)
+	maxLen := ld.cfg.KVCapacity(mtlLoopedKVMaxLen(w.Sliding, w.SlidingWindow, w.RelExtent, loopedMaxPositionsMetal))
 	var slotList []int
 	for s := 0; s < ld.totalLogical; s++ {
 		if mtlLoopedPhysicalLayer(s, ld.loopStart, ld.loopEnd, ld.passes, ld.numLayers) == w.Layer {
