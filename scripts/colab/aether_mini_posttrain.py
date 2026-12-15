@@ -283,7 +283,7 @@ def checkpoint_step(path):
     return struct.unpack_from("<Q", header, 12)[0]
 
 
-def train(eos, root, steps, *, continuation=None):
+def train(eos, root, steps, *, continuation=None, seq_len=128):
     check_base(root)
     data = training_data() if continuation is None else continuation[1]
     digest = hashlib.sha256(data.encode()).hexdigest()
@@ -305,7 +305,7 @@ def train(eos, root, steps, *, continuation=None):
         "--alpha",
         "32",
         "--seq-len",
-        "128",
+        str(seq_len),
         "--batch-size",
         "1",
         "--grad-accum",

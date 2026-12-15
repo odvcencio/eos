@@ -1,0 +1,23 @@
+param eos: string = "/content/eos"
+param cache: string = "/content/max"
+param events: string = "/content/events.json"
+param policy: string = "/content/swarm-policy"
+param parent: string = "/content/aether-mini"
+param worker: string = "/content/worker-mini"
+param steps: int = 400
+param buckley: string = "/content/buckley"
+param output: string = "/content/swarm-jobs.jsonl"
+
+pipeline "aether_swarm" {
+  exec "controller" {
+    argv = ["python3", "scripts/colab/aether_swarm.py", "--eos", eos, "--cache", cache, "--events", events, "--out", policy]
+  }
+  exec "worker" {
+    after controller
+    argv = ["python3", "scripts/colab/aether_mini_worker.py", "--parent", parent, "--root", worker, "--eos", eos, "--steps", steps]
+  }
+  verify "dispatch" {
+    after controller, worker
+    argv = ["python3", "scripts/colab/aether_swarm_run.py", "--start", "--eos", eos, "--cache", cache, "--policy", policy, "--worker", worker, "--buckley", buckley, "--out", output, "--job", "queue_depth", "8", "--job", "retry_limit", "3"]
+  }
+}

@@ -91,3 +91,18 @@ class NativeTrainingTests(unittest.TestCase):
         z = logits + h @ torch.tensor(factors["a"]).T @ torch.tensor(factors["b"]).T
         self.assertAlmostEqual(torch.nn.functional.cross_entropy(z, y).item(),
                                metrics["validation"]["loss"], places=5)
+
+    def test_lora_resume_preserves_parent_logits_across_scale_change(self):
+        torch.manual_seed(9923)
+        rows = [dict(hidden=(torch.randn(2048) * (1 + i % 4)).tolist(),
+                     logits=[0.] * 10, target=i % 10) for i in range(32)]
+        factors, _ = train.fit_lora(rows[:12], rows[12:16], "cpu", max_steps=5)
+        _, metrics = train.fit_lora(rows[16:28], rows[28:], "cpu", max_steps=5, initial=factors)
+        h, logits, y = train.tensors(rows[16:28], "cpu")
+        z = logits + h @ torch.tensor(factors["a"]).T @ torch.tensor(factors["b"]).T
+        self.assertAlmostEqual(torch.nn.functional.cross_entropy(z, y).item(),
+                               metrics["initial_train"]["loss"], places=5)
+        for bad in [dict(factors, a=factors["a"][:1]),
+                    dict(factors, b=[[float("nan")] * 4] * 10)]:
+            with self.assertRaises(ValueError):
+                train.fit_lora(rows[:12], rows[12:16], "cpu", max_steps=5, initial=bad)
