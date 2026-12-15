@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -58,6 +59,117 @@ func TestLoopedPromptCacheEditsAndTurns(t *testing.T) {
 	opts.UseSpeculative = true
 	if _, _, err := slot.generate(context.Background(), prompt, opts); err != nil || slot.cache.state != nil {
 		t.Fatalf("speculative bypass retained a branch: %v", err)
+	}
+}
+
+func TestLoopedPromptCacheLiveReplyParity(t *testing.T) {
+	tok := buildLoopedServeTestTokenizer(t)
+	for _, mode := range []string{"continue", "edit", "shorten", "adapter"} {
+		t.Run(mode, func(t *testing.T) {
+			dec, cold := buildLoopedServeTestDecoder(t), buildLoopedServeTestDecoder(t)
+			// Exercise enough steps to wrap the fixture's sliding window.
+			for _, m := range []*LoopedMoEDecoder{dec, cold} {
+				m.cfg.EndToken, m.cfg.EosTokenID, m.cfg.EOSTokenID = -1, -1, -1
+			}
+			slot := &loopedMoELMSlot{model: LoopedMoEServerModel{Decoder: dec, Tokenizer: tok, PrefixCache: true}}
+			defer slot.close()
+			prompt := []int32{4, 1, 3, 2}
+			first, _, err := slot.generate(context.Background(), prompt, loopedGenerationOptions{MaxNewTokens: 9, Temperature: .7, Seed: 42})
+			if err != nil || len(first.TokenIDs) != 9 {
+				t.Fatalf("first reply %+v, err %v", first, err)
+			}
+			next := append(slices.Clone(prompt), first.TokenIDs...)
+			wantHit := len(next) - 1
+			next = append(next, 3, 6)
+			switch mode {
+			case "edit":
+				next[len(prompt)] ^= 1
+				wantHit = len(prompt) - 1
+			case "shorten":
+				next = next[:wantHit]
+				wantHit = len(prompt) - 1
+			case "adapter":
+				if err := dec.AttachNeedle(&MoENeedleV3{}); err != nil {
+					t.Fatal(err)
+				}
+				wantHit = 0
+			}
+			first.TokenIDs[0] ^= 1 // A caller owns its result.
+			hit := -1
+			opts := loopedGenerationOptions{MaxNewTokens: 4, cacheHit: func(n int) { hit = n }}
+			got, _, err := slot.generate(context.Background(), next, opts)
+			if err != nil || hit != wantHit {
+				t.Fatalf("hit %d, want %d, err %v", hit, wantHit, err)
+			}
+			want, err := loopedGenerateTokens(context.Background(), cold, tok, next, opts)
+			if err != nil || !slices.Equal(got.TokenIDs, want.TokenIDs) || got.PromptTokens != len(next) {
+				t.Fatalf("warm %+v, cold %+v, err %v", got, want, err)
+			}
+		})
+	}
+}
+
+func TestServeLoopedLiveChatContinuation(t *testing.T) {
+	for _, stop := range []string{"length", "eos", "marker"} {
+		t.Run(stop, func(t *testing.T) {
+			mock := &loopedMoEFastMockExecutor{}
+			dec, tok, eos := buildLoopedMoEFastTestFixture(t, mock)
+			slot := &loopedMoELMSlot{model: LoopedMoEServerModel{Decoder: dec, Tokenizer: tok, PrefixCache: true}}
+			defer slot.close()
+			const answer = "blue"
+			messages := []chatCompletionMessage{{Role: "user", Content: "Which team?"}}
+			ask := func(ids []int32, wantHit int) string {
+				t.Helper()
+				mock.greedySeq, mock.greedyIdx = ids, 0
+				body, err := json.Marshal(map[string]any{"messages": messages, "max_tokens": len(ids)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := httptest.NewRecorder()
+				r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				(&EmbedServer{}).handleLoopedMoECompletion(w, r, "mini", slot, body)
+				if w.Code != http.StatusOK || w.Header().Get("X-Eos-Cached-Prompt-Tokens") != strconv.Itoa(wantHit) {
+					t.Fatalf("want hit %d, got %d %v %s", wantHit, w.Code, w.Header(), w.Body)
+				}
+				return w.Body.String()
+			}
+			first := tok.Encode(answer)
+			switch stop {
+			case "eos":
+				first = append(first, int32(eos))
+			case "marker":
+				first = append(first, tok.Encode("<|im_end|>")...)
+			}
+			if body := ask(first, 0); !strings.Contains(body, `"content":"blue"`) {
+				t.Fatal(body)
+			}
+			wantHit := len(tok.Encode(formatChatPrompt(messages))) + len(first) - 1
+			messages = append(messages, chatCompletionMessage{Role: "assistant", Content: answer}, chatCompletionMessage{Role: "user", Content: "Again?"})
+			if body := ask(tok.Encode("ok"), wantHit); !strings.Contains(body, `"content":"ok"`) || mock.restoreCalls != 0 || mock.resetCalls != 1 {
+				t.Fatalf("unexpected replay: restores %d, resets %d, %s", mock.restoreCalls, mock.resetCalls, body)
+			}
+		})
+	}
+}
+
+func TestLoopedPromptCacheDiscardFailedReply(t *testing.T) {
+	mock := &loopedMoEFastMockExecutor{}
+	dec, tok, _ := buildLoopedMoEFastTestFixture(t, mock)
+	slot := &loopedMoELMSlot{model: LoopedMoEServerModel{Decoder: dec, Tokenizer: tok, PrefixCache: true}}
+	defer slot.close()
+	mock.greedySeq = tok.Encode("answer")
+	_, _, err := slot.generate(context.Background(), tok.Encode("question"), loopedGenerationOptions{
+		MaxNewTokens: 8, emit: func(string) error { return context.Canceled },
+	})
+	if !errors.Is(err, context.Canceled) || slot.cache.state != nil {
+		t.Fatalf("failed stream retained state, err %v", err)
+	}
+	mock.goodToks = tok.Encode("{}")
+	r := httptest.NewRequest(http.MethodPost, "/v1/completions", nil)
+	w := httptest.NewRecorder()
+	(&EmbedServer{}).handleLoopedMoECompletion(w, r, "mini", slot, []byte(`{"prompt":"question","response_format":{"type":"json_schema","json_schema":{"name":"empty","strict":true,"schema":{"type":"object","properties":{},"additionalProperties":false,"required":[]}}},"max_tokens":1}`))
+	if w.Code != http.StatusUnprocessableEntity || slot.cache.state != nil {
+		t.Fatalf("incomplete schema retained state, status %d %s", w.Code, w.Body)
 	}
 }
 

@@ -109,6 +109,8 @@ func (c *recurrentMoEPromptCache) growForPrompt(m *RecurrentMoETextModel, prompt
 		return
 	}
 	if err := growable.GrowKV(target); err == nil {
+		// The captured buffer addresses no longer describe this session.
+		s.device.dropPromptRestore()
 		s.capacity, s.bytes = target, m.residentSessionBytes(target)
 	}
 }
@@ -122,6 +124,9 @@ func (c *recurrentMoEPromptCache) takeResident(prompt []int32, capacity int) *re
 	}
 	detached := c.resFull
 	c.resFull = recurrentMoEResidentSnapshot{}
+	if !detached.promptEnd || len(detached.tokens) != len(prompt) {
+		detached.device.dropPromptRestore()
+	}
 	return &detached
 }
 
@@ -136,6 +141,12 @@ func (c *recurrentMoEPromptCache) rememberResident(model *RecurrentMoETextModel,
 		if cloneDevice || len(logits) != 0 {
 			return false
 		}
+		// Retain the device even if its additional host rewind buffers
+		// would exceed the budget. The next retry can save them afresh.
+		if device.retryBytes > c.limit-bytes {
+			device.dropPromptRestore()
+		}
+		bytes += device.retryBytes
 		c.resFull.close()
 		c.resFull = recurrentMoEResidentSnapshot{tokens: slices.Clone(tokens), state: state, device: device, capacity: capacity, bytes: bytes}
 		return true

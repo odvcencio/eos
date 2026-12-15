@@ -25,11 +25,11 @@ type LoopedLayerDenseWeightsQ4 struct {
 	LogFloor      int
 
 	WQ, WK, WV, WR, GateAttn, WO Q4Projection
-	WRF32                          []float32
-	RouterF32                      []float32
-	SinkProjF32                    []float32
-	KWeightProjF32                 []float32
-	VWeightProjF32                 []float32
+	WRF32                        []float32
+	RouterF32                    []float32
+	SinkProjF32                  []float32
+	KWeightProjF32               []float32
+	VWeightProjF32               []float32
 
 	AttnNorm, QInputNorm, KInputNorm, VInputNorm []float32
 	KSConv, VSConv                               []float32
@@ -167,4 +167,16 @@ type LoopedMoETopKExecutor interface {
 // Batched prefill hook for looped models.
 type LoopedMoEBatchPrefillExecutor interface {
 	PrefillLoopedTokensGPU(embedRows [][]float32, maxPass int) error
+}
+
+// Bound the extra device storage for the vocabulary rows and the KV write set.
+const MaxLoopedVerifyTokens = 8
+
+// LoopedMoEDraftExecutor advances all supplied inputs through the full model,
+// placing the greedy next-token ID for each position in predictions. A nil
+// rewind with no error means the device declined before advancing any token.
+// Callers exclusively own the decoder. A rewind is valid only immediately
+// after this block, before any subsequent decode or verification.
+type LoopedMoEDraftExecutor interface {
+	VerifyLoopedDraftGPU(embedRows [][]float32, predictions []int32) (rewind func() error, err error)
 }

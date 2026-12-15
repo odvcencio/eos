@@ -30,6 +30,14 @@ func (m *ResidentExperts) CheckpointLoopedStateGPU(steps int) (func() error, err
 	r := m.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return m.checkpointLoopedStateLocked(steps, false)
+}
+
+// Ordinary checkpoints may outlive several branches. For a verifier block
+// there is only one outstanding rewind, so its backup can stay in reusable
+// device memory without a host transfer per convolution or KV tensor.
+func (m *ResidentExperts) checkpointLoopedStateLocked(steps int, draft bool) (func() error, error) {
+	r := m.r
 	ld := m.loopedDevice()
 	if ld == nil || r.lib == 0 {
 		return nil, fmt.Errorf("looped CUDA device is not initialized")
@@ -65,11 +73,31 @@ func (m *ResidentExperts) CheckpointLoopedStateGPU(steps int) (func() error, err
 			add(s.vCache+uint64(first*rowBytes), (end-first)*rowBytes)
 		}
 	}
-	data := make([]byte, total)
+	var data []byte
+	var epoch uint64
+	active := ld.active
+	if draft {
+		ld.verify.epoch++
+		epoch = ld.verify.epoch
+	} else {
+		data = make([]byte, total)
+	}
 	if err := r.withContext(func() error {
+		if draft {
+			if err := ld.reserveVerifierLocked(); err != nil {
+				return err
+			}
+			if total > ld.verify.backupBytes {
+				return fmt.Errorf("looped verifier checkpoint exceeds device workspace")
+			}
+		}
 		off := 0
 		for _, b := range bufs {
-			if err := routedCUDAError("save looped branch", r.d.download(unsafe.Pointer(&data[off]), b.address, uintptr(b.size))); err != nil {
+			if draft {
+				if err := ld.copyBytes(ld.verify.backup+uint64(off), b.address, b.size); err != nil {
+					return err
+				}
+			} else if err := routedCUDAError("save looped branch", r.d.download(unsafe.Pointer(&data[off]), b.address, uintptr(b.size))); err != nil {
 				return err
 			}
 			off += b.size
@@ -85,13 +113,20 @@ func (m *ResidentExperts) CheckpointLoopedStateGPU(steps int) (func() error, err
 		if r.lib == 0 || m.loopedDevice() != ld {
 			return fmt.Errorf("looped CUDA checkpoint belongs to a closed workspace")
 		}
+		if draft && (epoch != ld.verify.epoch || ld.active != active || ld.pos != pos+steps) {
+			return fmt.Errorf("stale looped CUDA verifier checkpoint")
+		}
 		if ld.pos < pos || ld.pos-pos > steps {
 			return fmt.Errorf("looped CUDA branch exceeded its %d-token checkpoint", steps)
 		}
 		if err := r.withContext(func() error {
 			off := 0
 			for _, b := range bufs {
-				if err := ld.uploadBytes(b.address, data[off:off+b.size]); err != nil {
+				if draft {
+					if err := ld.copyBytes(b.address, ld.verify.backup+uint64(off), b.size); err != nil {
+						return err
+					}
+				} else if err := ld.uploadBytes(b.address, data[off:off+b.size]); err != nil {
 					return err
 				}
 				off += b.size

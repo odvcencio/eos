@@ -308,6 +308,7 @@ func NewRecurrentMoETextModel(cfg RecurrentMoETextConfig, read RecurrentMoETenso
 	if opts.EmbeddingCacheBytes > 0 {
 		store := newRecurrentMoEEmbeddingCacheStore(opts.EmbeddingCacheBytes)
 		read = store.wrap(read)
+		opts.PrefetchPLE = store.wrapPrefetch(opts.PrefetchPLE)
 		opts.DraftRead = store.wrap(opts.DraftRead)
 		opts.PreparedPLERead = store.wrap(opts.PreparedPLERead)
 		opts.PreparedPLEBatchRead = store.wrapBatch(opts.PreparedPLEBatchRead)

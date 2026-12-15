@@ -2,6 +2,38 @@
 
 End-to-end runbook for generating pure-Go AST-validated code corpora locally with `cmd/eos-code-corpus`, scoring and distilling embeddings or causal coder models on Google Colab (L4 / A100), and sealing the exported weights back into Eos `.mll` artifacts.
 
+## Aether Mini and Max
+
+Use a Colab GPU runtime with Python 3.11 or newer and CUDA PyTorch. Run the two jobs one at a time. From this checkout, build the Linux executable with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o eos ./cmd/eos`. Upload it to `/content/eos` and copy the Python scripts with their directory structure intact. In a Colab terminal, run the commands from `/content`.
+
+### Mini chat adapter
+
+```bash
+chmod +x /content/eos
+python3 scripts/colab/aether_mini_posttrain.py --steps 32
+```
+
+This prepares the pinned Mini base with TQ3 experts, trains a rank-16 LoRA on layers 20–23 with the vocabulary head frozen, then exports BF16 and Q4 adapters from the same checkpoint. Training masks the prompt and includes the end-of-turn token in the answer. The default pilot samples two sequences per step from 1,173 synthetic examples. It does not cover the full corpus.
+
+Use `--stage prepare`, `--stage train` or `--stage evaluate` to run one phase. The default directory is `/content/aether-mini`. The trainer saves `mini.eosckpt` every four steps and at completion. Keep `recipe.json` with it. Rerun with the same `--steps` to resume to that total. If the checkpoint is already there, training only re-exports the adapters. Use a new `--root` for a different recipe.
+
+Check `comparison.json` and the three `eval-*.json` files for paired gains and losses across 54 held-out prompts. The scorer compares JSON values or exact text and requires a completed answer. These small templated tasks include formatting, lookup, code and arithmetic. They do not establish general chat quality. To try an adapter, serve the same base with `--moe-needle /content/aether-mini/mini-q4.eosn`.
+
+For a separate set of 48 questions, run `python3 scripts/colab/aether_mini_posttrain.py --stage challenge`. It tests corrections across turns, calendar calculations, code edits and other tasks with new prompts. The scores go to `challenge-comparison.json`. Code answers are compared as text. The evaluator never executes generated code.
+
+### Max evidence adapter
+
+Prepare the [Max TQ3 cache](../../docs/qwen4-serving.md) under `/content/max` for revision `c06f0c19d9411aba77f8d5948f69ae825c7161cb`. Use a fresh output directory.
+
+```bash
+python3 scripts/colab/aether_max_evidence.py --cache /content/max --out /content/max-short
+python3 scripts/colab/aether_max_evidence.py --cache /content/max --out /content/max-short --stage challenge
+```
+
+Eos records hidden states for 24 training and eight validation chains. The driver fits a semantic copy head while keeping Max frozen. Two fresh servers answer the same 24 held-out questions with and without that head. All six fields must match. The challenge keeps the project names, changes the links, reverses the record order, changes the wording and tests the trained server first. Both tests use the same schema.
+
+Inspect `comparison.json`, `challenge-comparison.json` and the paired JSONL responses. To try the head, use `--qwen4-semantic-adapter /content/max-short/fit/adapter.json` with the same base. Copy adapters, checkpoint, recipe and evaluation results to private storage before ending the Colab session.
+
 ---
 
 ## 1. Local Corpus Generation (`cmd/eos-code-corpus`)

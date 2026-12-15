@@ -827,8 +827,10 @@ func (slot *loopedMoELMSlot) generate(ctx context.Context, promptIDs []int32, op
 		}
 		res, err = loopedGenerateTokens(ctx, slot.model.Decoder, slot.model.Tokenizer, promptIDs, opts)
 	}
-	if err != nil {
+	if err != nil || ctx.Err() != nil || (opts.grammar != nil && (!opts.grammar.complete || !json.Valid([]byte(res.Text)))) {
 		slot.cache = loopedPromptCache{}
+	} else if opts.cache != nil {
+		opts.cache.rememberReply(res.TokenIDs)
 	}
 	slot.mu.Unlock()
 	elapsed := time.Since(start)

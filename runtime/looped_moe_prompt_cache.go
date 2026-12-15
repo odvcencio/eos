@@ -2,18 +2,34 @@ package eosruntime
 
 import (
 	"fmt"
+	"slices"
 
 	"m31labs.dev/eos/runtime/backend"
 )
 
 // One serial slot owns the decoder, the live branch and its rollback point.
-// Only the previous prompt is retained. Never cache generated text or logits.
+// Retain only the token IDs represented by the slot, never text or logits.
 type loopedPromptCache struct {
 	prompt       []int
+	consumed     []int
 	state        *LoopedMoEState
 	saved        *loopedStateSnapshot
 	needlePaused bool
 	needle       *MoENeedleV3
+}
+
+// The last prediction may not have been fed back into the decoder. Use the
+// actual position so EOS, stop strings and token limits all agree with KV.
+func (c *loopedPromptCache) rememberReply(ids []int32) {
+	n := c.state.pos - len(c.prompt)
+	if n < 0 || n > len(ids) {
+		*c = loopedPromptCache{}
+		return
+	}
+	c.consumed = make([]int, n)
+	for i, id := range ids[:n] {
+		c.consumed[i] = int(id)
+	}
 }
 
 // Keep the last prompt token for the requested readout (greedy, sampled or
@@ -37,7 +53,13 @@ func (c *loopedPromptCache) prepare(dec *LoopedMoEDecoder, prompt []int, maxNew 
 	}
 	var state *LoopedMoEState
 	hit := 0
-	if previous.saved != nil && previous.saved.pos <= min(common, cut) {
+	// A chat continuation can use the live branch without rewinding. Match
+	// token IDs exactly because adding text can retokenize the prior reply.
+	live := len(previous.prompt) + len(previous.consumed)
+	if previous.consumed != nil && common == len(previous.prompt) &&
+		live <= cut && previous.state.pos == live && slices.Equal(previous.consumed, prompt[common:live]) {
+		state, hit = previous.state, live
+	} else if previous.saved != nil && previous.saved.pos <= min(common, cut) {
 		state = previous.state
 		if err := restoreLoopedState(state, previous.saved); err != nil {
 			return nil, nil, 0, fmt.Errorf("restore Mini prompt: %w", err)
@@ -50,17 +72,18 @@ func (c *loopedPromptCache) prepare(dec *LoopedMoEDecoder, prompt []int, maxNew 
 			return nil, nil, 0, fmt.Errorf("reset Mini prompt: %w", err)
 		}
 	}
-	if cut == 0 {
-		return state, prompt, 0, nil
-	}
-	if err := dec.prefillPromptPrefix(state, prompt[hit:cut]); err != nil {
-		return nil, nil, 0, err
-	}
-	// All remaining prompt tokens and all but the last prediction can
-	// modify state. A reused prefix can have a different completion budget.
-	saved, err := snapshotLoopedState(dec, state, len(prompt)-cut+maxNew-1)
-	if err != nil {
-		return nil, nil, 0, fmt.Errorf("save Mini prompt: %w", err)
+	var saved *loopedStateSnapshot
+	if cut > 0 {
+		if err := dec.prefillPromptPrefix(state, prompt[hit:cut]); err != nil {
+			return nil, nil, 0, err
+		}
+		// All remaining prompt tokens and all but the last prediction can
+		// modify state. A reused prefix can have a different completion budget.
+		var err error
+		saved, err = snapshotLoopedState(dec, state, len(prompt)-cut+maxNew-1)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("save Mini prompt: %w", err)
+		}
 	}
 	*c = loopedPromptCache{prompt: prompt, state: state, saved: saved, needlePaused: dec.needlePaused, needle: dec.needle}
 	return state, prompt[cut:], hit, nil
