@@ -73,3 +73,32 @@ func TestRecurrentMoEInfillFileBoundary(t *testing.T) {
 	post("/v1/chat/completions", `{"messages":[{"role":"user","content":"a"}],"suffix":"b"}`, 400)
 	post("/v1/completions", `{"prompt":"`+raw+`","suffix":"b"}`, 400)
 }
+
+func TestRecurrentMoEInfillSuffixEcho(t *testing.T) {
+	tok := buildLoopedServeTestTokenizer(t)
+	const prefix = "func compute() {\n"
+	const suffix = "    return value\n"
+	prompt := encodeCompletionPrompt(tok, prefix, suffix)
+	stops := recurrentInfillStops(tok, prompt)
+	if !slices.Contains(stops, suffix) {
+		t.Fatalf("missing supplied suffix: %q", stops)
+	}
+	const body = "    value := 10\n"
+	first := body + "    ret"
+	var cursor recurrentMoEStreamCursor
+	if got := cursor.next(first, stops, false); got != body {
+		t.Fatalf("partial suffix leaked into stream: %q", got)
+	}
+	got, found := trimRecurrentMoEStopString(first+"urn value\nmore", len(first), stops)
+	if !found || got != body || cursor.next(got, stops, true) != "" {
+		t.Fatalf("suffix leaked: %q, found=%t", got, found)
+	}
+	for _, s := range []string{"\n", "}\n", "    return value", "    return\n", strings.Repeat("a b\n", 150)} {
+		if slices.Contains(recurrentInfillStops(tok, encodeCompletionPrompt(tok, prefix, s)), s) {
+			t.Errorf("overbroad suffix stop %q", s)
+		}
+	}
+	if stops := recurrentInfillStops(tok, tok.Encode(prefix+suffix)); len(stops) > 0 {
+		t.Fatalf("plain prompt got stops: %q", stops)
+	}
+}

@@ -143,13 +143,23 @@ type recurrentMoECompletionRequest struct {
 // Some code tokenizers label file separators as ordinary vocabulary.
 // Stop strings also hide the separator in streaming and batched output.
 func recurrentInfillStops(tok *HFBPETokenizer, prompt []int32) []string {
-	if !isMoEInfillPrompt(tok, prompt) {
+	suffix, ok := moeInfillSuffix(tok, prompt)
+	if !ok {
 		return nil
 	}
 	var stops []string
 	for _, marker := range []string{"<|file_sep|>", "<|file_separator|>", "<|fim_pad|>", "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>", "<|repo_name|>"} {
 		if _, ok := tok.TokenID(marker); ok {
 			stops = append(stops, marker)
+		}
+	}
+	// A model may copy the existing suffix and continue into unrelated
+	// code. Match a complete, nontrivial suffix exactly. Single delimiters,
+	// partial lines and long file tails make unreliable streaming stops.
+	if len(suffix) > 0 && len(suffix) <= 128 {
+		text := tok.DecodeWithOptions(suffix, false)
+		if strings.HasSuffix(text, "\n") && len(strings.Fields(text)) >= 2 {
+			stops = append(stops, text)
 		}
 	}
 	return stops
