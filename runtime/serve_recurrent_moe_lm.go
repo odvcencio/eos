@@ -113,6 +113,7 @@ type recurrentMoECompletionRequest struct {
 	ResponseFormat           json.RawMessage `json:"response_format,omitempty"`
 	disableToolCalls         bool
 	Prompt                   string             `json:"prompt"`
+	Suffix                   string             `json:"suffix,omitempty"`
 	Messages                 []recurrentMoEChatMessage `json:"messages"`
 	MaxTokens                int                `json:"max_tokens,omitempty"`
 	MaxCompletionTokens      int                `json:"max_completion_tokens,omitempty"`
@@ -139,6 +140,31 @@ type recurrentMoECompletionRequest struct {
 	AutoNeedles              bool               `json:"auto_needles,omitempty"`
 }
 
+// Some code tokenizers label file separators as ordinary vocabulary.
+// Stop strings also hide the separator in streaming and batched output.
+func recurrentInfillStops(tok *HFBPETokenizer, prompt []int32) []string {
+	suffix, ok := moeInfillSuffix(tok, prompt)
+	if !ok {
+		return nil
+	}
+	var stops []string
+	for _, marker := range []string{"<|file_sep|>", "<|file_separator|>", "<|fim_pad|>", "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>", "<|repo_name|>"} {
+		if _, ok := tok.TokenID(marker); ok {
+			stops = append(stops, marker)
+		}
+	}
+	// A model may copy the existing suffix and continue into unrelated
+	// code. Match a complete, nontrivial suffix exactly. Single delimiters,
+	// partial lines and long file tails make unreliable streaming stops.
+	if len(suffix) > 0 && len(suffix) <= 128 {
+		text := tok.DecodeWithOptions(suffix, false)
+		if strings.HasSuffix(text, "\n") && len(strings.Fields(text)) >= 2 {
+			stops = append(stops, text)
+		}
+	}
+	return stops
+}
+
 func (s *EmbedServer) handleRecurrentMoECompletion(w http.ResponseWriter, r *http.Request, alias string, slot *recurrentMoELMSlot, body []byte) {
 	s.handleRecurrentMoECompletionWithProfile(w, r, alias, slot, slot.defaultTTC, body)
 }
@@ -159,6 +185,18 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 		return
 	}
 	prompt := req.Prompt
+	if req.Suffix != "" {
+		if chat || req.grammar != nil {
+			writeJSONError(w, http.StatusBadRequest, "suffix requires an unconstrained text completion")
+			return
+		}
+		var ok bool
+		prompt, ok = completionPromptText(slot.model.Tokenizer, prompt, req.Suffix)
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "suffix requires a plain prefix and a tokenizer with fill-in-the-middle tokens")
+			return
+		}
+	}
 	prefilledThink := false
 	if chat {
 		if len(req.Messages) == 0 {
@@ -217,6 +255,8 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 		if id, ok := model.Tokenizer.TokenID("<|im_end|>"); ok {
 			stopIDs = append(stopIDs, id)
 		}
+	} else if req.grammar == nil {
+		stops = append(stops, recurrentInfillStops(model.Tokenizer, input)...)
 	}
 	if profile != nil || req.BestOf > 1 || req.Samples > 1 || strings.TrimSpace(req.TTCMode) != "" || len(req.Needles) > 0 || req.AutoNeedles {
 		if req.grammar != nil {
