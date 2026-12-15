@@ -93,6 +93,70 @@ cd /content/workflow
 
 Read `/content/max-many/report.json` and `/content/mini-long/summary.json`. Mini runs three times on each of two code prompts and reports the median of the two warm runs. It checks exact prompt and output token IDs across both executables. The first difference fails the comparison. Inspect the individual JSON reports and logs in the output directory. The Mini buffer count excludes the resident experts and driver overhead. Keep all run artifacts and Eusocia history private.
 
+### Let Max dispatch two Mini workers through Buckley
+
+This workflow trains a six-action Max adapter and a separate Mini worker adapter. The demonstration covers Python integer settings and assertions. Max chooses whether to launch, retry, accept or escalate. The other two actions, investigation and verification, are scored in the controller evaluation. The demonstration stops on an unsupported action.
+
+1. Export Eos tool outcomes locally. Use the same checkout in which Buckley ran the swarms.
+
+```bash
+mkdir -m 700 -p runs/swarm
+python3 scripts/colab/aether_swarm_events.py --workspace "$PWD" --out runs/swarm/events.json
+```
+
+The exporter reads terminal swarm records and the Buckley ledger. Each event has only four flags for tool success, change, observed verification and passing verification. The output retains event order and group boundaries. Keep it private. Copy only this export to `/content/events.json` in your Colab runtime. Leave the ledger, logs and Buckley configuration on the original machine.
+
+2. Prepare the caches and workflow directory as above. Put a Linux Buckley binary at `/content/buckley`. Use the step-352 Mini run in `/content/aether-mini`. Keep its checkpoint, recipe and base together. Run the pipeline with fresh output paths.
+
+```bash
+cd /content/workflow
+mkdir /content/worker-mini
+ln -s /content/aether-mini/base /content/worker-mini/base
+/content/eusocia run --dir "$PWD" --backend json --no-cache scripts/colab/aether_swarm.eus
+```
+
+Max needs at least six swarm histories. The split keeps each swarm together and caps examples per action. Targets follow a rule over the last two events. Launch requests and 56 extra transitions are synthetic. Read `/content/swarm-policy/comparison.json` for separate receipt and launch counts against the frozen model. The stress cases repeat training patterns with different identifiers. Treat them as regression checks. Use `aether_swarm.py --no-augment` in a fresh directory to omit the extra transitions. Max leaves its base frozen and trains a rank-four adapter on the action digits. Use this adapter only for routing.
+
+Mini continues to step 400 by default. The corpus mixes 768 synthetic builder and tester requests with 256 earlier chat examples. The prompts contain the role assignment alone. Buckley adds its own instructions at inference. Change `--param steps=400` to set a different total above the parent step. Save the Mini checkpoint, recipe, exports and Max policy directory privately.
+
+3. To try more jobs, run the driver in the workflow directory. The first request sets a literal. With `--count`, the workers see indices 0 through 12 and must infer the size.
+
+```bash
+python3 scripts/colab/aether_swarm_run.py --start --job max_items 24 --out /content/literal.jsonl
+python3 scripts/colab/aether_swarm_run.py --start --count --job frames 13 --out /content/count.jsonl
+```
+
+The driver binds Max to loopback port 8220 and Mini to 8219. It keeps 30 Max expert banks in host memory by default. Omit `--start` to reuse those servers. The two workers share one Mini model. Each gets one model request and no tools. The driver checks the Buckley dry run, parses the two responses without executing code, keeps correct answers and allows one retry of failed roles. Both answers must pass and Max must accept. The JSONL records contain decisions, answers, checks and elapsed time. The command exits unsuccessfully if any job is rejected.
+
+#### Continue both adapters and measure verified work per minute
+
+Keep the Mini and Max artifacts together in a private parent directory. The continuation expects the frozen export and the original six-action controller fit with augmentation. If you used the example paths above, assemble this directory in Colab.
+
+```bash
+mkdir /content/parent
+ln -s /content/events.json /content/parent/events.json
+ln -s /content/swarm-policy /content/parent/guarded
+ln -s /content/worker-mini /content/parent/worker-mini
+cd /content/workflow
+/content/eusocia run --dir "$PWD" --backend json --no-cache scripts/colab/aether_swarm_continue.eus
+```
+
+The [continuation workflow](aether_swarm_continue.eus) runs one stage at a time and uses a fresh `/content/continued` directory. It preserves the parent. Pass `--param root=/content/run2 --param before=/content/old2.jsonl --param after_out=/content/new2.jsonl` to repeat from the same parent.
+
+- **Max** initializes from the fitted action adapter and starts a fresh optimizer. It replays the original examples and adds 148 training and 32 validation prompts for grouped launches and verification outcomes. The 300 updates select weights by validation loss. Use `--param block=384` to reuse a longer common prefix. Changing the prefill block triggers a fresh readout of all states because quantized reductions can change. Check `review/comparison.json` for both versions. The receipt tests share patterns with training. They measure response stability across swarms and formats.
+- **Mini** continues from step 400 to 496 by default. Each update samples two of 1,024 examples. The corpus mixes single and grouped assignments, assertions, repair instructions and prior examples. Use `--param system=/content/worker-system.txt` to include a short, fixed worker system message on a quarter of the new examples. Keep application data and user messages out of that file. Set `--param steps=496` to the desired total above the parent step.
+- **Throughput** compares one job per swarm with four jobs per swarm. Both adapter pairs get the same 12 literal and 12 inclusive-count jobs, in opposite size order. Each pair has one warm-up job. The timed window includes Max decisions, Buckley validation and launch, both Mini roles, answer verification and any retry. Startup and warm-up are outside the window. An unsuccessful job costs time and adds zero to the verified count. Inspect the summaries in `/content/before.jsonl` and `/content/after.jsonl` alongside individual decisions and checks. The benchmark records rejections and returns success when the measurement completes.
+
+For a single batch, use unique names and integer values from 0 to 1,000. For inclusive counts, use positive values and add `--count`. The two Mini roles return one Python line per item. Each answer is checked independently. Only the failed names go back to each worker, and Max must request that retry. Jobs with identical check results in a round share the same Max decision. A rejected job makes this command exit unsuccessfully.
+
+```bash
+python3 scripts/colab/aether_swarm_batch.py --start --size 4 \
+  --job pool_size 8 --job time_limit 30 --job max_logins 4 --job partitions 16 \
+  --out /content/settings.jsonl
+```
+
+Use `--pair` to select a directory with `guarded` and `worker-mini` subdirectories, or pass `--policy` and `--worker` separately. Run `--benchmark --size 1 --size 4` in place of the jobs to repeat the paired measurement on one set of weights. Use fresh output filenames.
+
 ---
 
 ## 1. Local Corpus Generation (`cmd/eos-code-corpus`)

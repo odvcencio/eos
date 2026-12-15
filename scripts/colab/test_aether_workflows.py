@@ -17,7 +17,17 @@ RUNNER = (
 )
 RECORDER = """import json, sys
 from pathlib import Path
-args = dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))
+argv = sys.argv[1:]
+if Path(sys.argv[0]).stem == "aether_swarm_run":
+    assert argv.pop(0) == "--start"
+    assert argv[-6:] == ["--job", "queue_depth", "8", "--job", "retry_limit", "3"]
+    del argv[-6:]
+if Path(sys.argv[0]).stem == "aether_swarm_batch":
+    assert argv[:2] == ["--start", "--benchmark"]
+    baseline = argv[argv.index("--pair")+1] == "/content/parent"
+    assert argv[-6:-2] == (["--size","1","--size","4"] if baseline else ["--size","4","--size","1"])
+    argv[:2] = ["--stage","baseline" if baseline else "candidate"]
+args = dict(zip(argv[::2], argv[1::2], strict=True))
 args.setdefault("--stage", Path(sys.argv[0]).stem)
 with open("calls.jsonl", "a") as out:
     print(json.dumps(args), file=out)
@@ -41,7 +51,7 @@ class AetherWorkflowTest(unittest.TestCase):
         diagnostics = json.loads(check.stdout)
         self.assertTrue(diagnostics["valid"])
         self.assertFalse(diagnostics["diagnostics"])
-        for failure in ["", *stages[:-1]]:
+        for failure in ["", *stages]:
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 folder = root / "scripts/colab"
@@ -92,6 +102,20 @@ class AetherWorkflowTest(unittest.TestCase):
         stages = ["aether_max_speed", "aether_mini_speed"]
         self.exercise(
             "speed", [s + ".py" for s in stages], stages, dict(eos="/bin/eos")
+        )
+
+    def test_swarm(self):
+        stages = ["aether_swarm", "aether_mini_worker", "aether_swarm_run"]
+        self.exercise(
+            "swarm", [s + ".py" for s in stages], stages, dict(eos="/bin/eos test")
+        )
+
+    def test_continue_swarm(self):
+        self.exercise(
+            "swarm_continue",
+            ["aether_swarm_continue.py", "aether_swarm_batch.py"],
+            ["controller", "worker", "evaluate", "baseline", "candidate"],
+            dict(eos="/bin/eos test"),
         )
 
     def test_mini(self):

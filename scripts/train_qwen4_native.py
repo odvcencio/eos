@@ -32,7 +32,7 @@ def tensors(rows, device):
     return x, z, y
 
 
-def fit_lora(train, valid, device, max_steps=400, lr=0.003, weight_decay=1e-4, rank=4):
+def fit_lora(train, valid, device, max_steps=400, lr=0.003, weight_decay=1e-4, rank=4, *, initial=None):
     Htr, Ltr, Ytr = tensors(train, device)
     Hva, Lva, Yva = tensors(valid, device)
     dev = Htr.device
@@ -46,6 +46,17 @@ def fit_lora(train, valid, device, max_steps=400, lr=0.003, weight_decay=1e-4, r
     g = torch.Generator(device="cpu").manual_seed(0)
     A = (torch.randn(rank, 2048, generator=g) * 0.02).to(dev).requires_grad_(True)
     B = torch.zeros(10, rank, device=dev, requires_grad=True)
+    if initial is not None:
+        # Export folds the old training scale into A. Convert those weights to
+        # the coordinates of this corpus before creating fresh Adam moments.
+        a = torch.tensor(initial["a"], device=dev, dtype=A.dtype)
+        b = torch.tensor(initial["b"], device=dev, dtype=B.dtype)
+        if (a.shape != A.shape or b.shape != B.shape or not torch.isfinite(a * scale).all()
+                or not torch.isfinite(b).all()):
+            raise ValueError("invalid initial readout")
+        with torch.no_grad():
+            A.copy_(a * scale)
+            B.copy_(b)
     opt = torch.optim.AdamW([A, B], lr=lr, weight_decay=weight_decay)
 
     def metrics(Hn, L, Y):

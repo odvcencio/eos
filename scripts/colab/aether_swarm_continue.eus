@@ -1,0 +1,33 @@
+param eos: string = "/content/eos"
+param cache: string = "/content/max"
+param base: string = "/content/aether-mini/base"
+param parent: string = "/content/parent"
+param root: string = "/content/continued"
+param system: string = "none"
+param block: int = 256
+param steps: int = 496
+param buckley: string = "/content/buckley"
+param before: string = "/content/before.jsonl"
+param after_out: string = "/content/after.jsonl"
+
+pipeline "aether_swarm_continue" {
+  exec "max" {
+    argv = ["python3", "scripts/colab/aether_swarm_continue.py", "--stage", "controller", "--eos", eos, "--cache", cache, "--parent", parent, "--root", root, "--block", block]
+  }
+  exec "mini" {
+    after max
+    argv = ["python3", "scripts/colab/aether_swarm_continue.py", "--stage", "worker", "--eos", eos, "--base", base, "--parent", parent, "--root", root, "--steps", steps, "--worker-system", system]
+  }
+  verify "routing" {
+    after max, mini
+    argv = ["python3", "scripts/colab/aether_swarm_continue.py", "--stage", "evaluate", "--eos", eos, "--cache", cache, "--parent", parent, "--root", root]
+  }
+  exec "baseline" {
+    after max, mini, routing
+    argv = ["python3", "scripts/colab/aether_swarm_batch.py", "--start", "--benchmark", "--eos", eos, "--cache", cache, "--buckley", buckley, "--pair", parent, "--size", "1", "--size", "4", "--out", before]
+  }
+  verify "candidate" {
+    after max, mini, routing, baseline
+    argv = ["python3", "scripts/colab/aether_swarm_batch.py", "--start", "--benchmark", "--eos", eos, "--cache", cache, "--buckley", buckley, "--pair", root, "--size", "4", "--size", "1", "--out", after_out]
+  }
+}
