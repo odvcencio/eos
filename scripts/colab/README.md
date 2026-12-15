@@ -21,6 +21,21 @@ Check `comparison.json` and the three `eval-*.json` files for paired gains and l
 
 For a separate set of 48 questions, run `python3 scripts/colab/aether_mini_posttrain.py --stage challenge`. It tests corrections across turns, calendar calculations, code edits and other tasks with new prompts. The scores go to `challenge-comparison.json`. Code answers are compared as text. The evaluator never executes generated code.
 
+#### Continue Mini from a checkpoint
+
+Keep the parent's `mini.eosckpt`, `recipe.json`, `mini-q4.eosn` and `mini-q4.json` together. Use a separate output directory with the same prepared base. For example, after the pilot run above, run
+
+```bash
+mkdir /content/continued
+ln -s /content/aether-mini/base /content/continued/base
+python3 scripts/colab/aether_mini_continue.py --parent /content/aether-mini \
+  --root /content/continued --steps 352
+```
+
+The target includes the parent's steps. From step 32 this adds 320 updates with two draws per update. The 4,674 training examples mix the original corpus with new calculations, date and time questions, record updates, code and list operations. A run of this length samples part of that corpus. Rerun the command with the same paths and total to resume interrupted training. Use another fresh directory to extend the target again.
+
+Use `--stage train` to defer evaluation or `--stage evaluate` to score existing exports. The driver checks the parent checkpoint, training data and Q4 export hashes. It starts one server per adapter. Open `daily-comparison.json` to see gains and losses on 72 fresh questions and the two earlier sets. These checks cover short synthetic answers. Review the actual responses in `daily-eval-*.json` before replacing an adapter.
+
 ### Max evidence adapter
 
 Prepare the [Max TQ3 cache](../../docs/qwen4-serving.md) under `/content/max` for revision `c06f0c19d9411aba77f8d5948f69ae825c7161cb`. Use a fresh output directory.
@@ -33,6 +48,30 @@ python3 scripts/colab/aether_max_evidence.py --cache /content/max --out /content
 Eos records hidden states for 24 training and eight validation chains. The driver fits a semantic copy head while keeping Max frozen. Two fresh servers answer the same 24 held-out questions with and without that head. All six fields must match. The challenge keeps the project names, changes the links, reverses the record order, changes the wording and tests the trained server first. Both tests use the same schema.
 
 Inspect `comparison.json`, `challenge-comparison.json` and the paired JSONL responses. To try the head, use `--qwen4-semantic-adapter /content/max-short/fit/adapter.json` with the same base. Copy adapters, checkpoint, recipe and evaluation results to private storage before ending the Colab session.
+
+#### Continue Max on software and operations records
+
+```bash
+EOS_RECURRENT_MOE_SEMANTIC_BLOCK=8 EOS_RECURRENT_MOE_SEMANTIC_DRAFT=1 \
+  EOS_RECURRENT_MOE_SEMANTIC_ANSWER=1 python3 scripts/colab/aether_max_expand.py \
+  --cache /content/max --control /content/max-short/fit/adapter.json \
+  --out /content/max-expanded
+```
+
+The driver initializes the copy head from the control adapter. It verifies the source of each answer against Eos teacher traces for 128 training and 32 validation chains. The optimizer runs 400 updates. It selects weights using validation loss with and without link features. To include the earlier training and validation chains, add `--replay /content/max-short/states.jsonl`. The control alone supplies weights, without replay.
+
+Use a fresh output directory. To run in stages, use `--stage prepare`, `trace`, `fit` and `evaluate` in order with the same arguments. The new weights and validation metrics are under `fit/`. Inspect `comparison.json` and the two response files for complete answers on 24 software and 24 operations chains, plus 24 earlier challenge questions. The semantic adapter only applies to supported structured requests. It keeps the base weights frozen and requires serial serving.
+
+### Max streaming throughput
+
+```bash
+python3 scripts/colab/aether_max_speed.py --eos /content/eos --cache /content/max \
+  --out /content/max-speed --arms base,fork,fp16,batch2,batch4,batch8,batch16
+```
+
+Use a fresh output directory and a GPU with room for every expert bank. The command starts a separate resident CUDA server per setting. It uses the same prompts for each, with one warm-up round and two measured rounds. The widest batch determines the number of distinct prompts per round, with a minimum of four. The `fork` setting enables overlapping CUDA work. The other variants build on it. To test speculative decoding, add `dflash` to the list and pass `--dflash` with the prepared draft directory.
+
+Look in `report.json` for `vs_base` text, token counts and finish reasons. The summary reports end-to-end tokens/s over the request windows, estimated decode tokens/s between first and last visible chunks, median per-client speed and time to first token. Check `chunk_count_differs` for possible buffering. The GPU memory samples cover the whole device at the sampling times and can miss peaks. This benchmark uses plain completions without adapters or prefix caching.
 
 ---
 
