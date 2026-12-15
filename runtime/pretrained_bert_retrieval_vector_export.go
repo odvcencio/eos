@@ -88,25 +88,27 @@ type PretrainedBERTRetrievalVectorExportConfig struct {
 }
 
 type PretrainedBERTEncoderExecutionProvenance struct {
-	ExecutionMode                      string `json:"execution_mode"`
-	SelectedBackend                    string `json:"selected_backend,omitempty"`
-	FullDeviceExecution                bool   `json:"full_device_execution"`
-	ValidatedDeviceEncoder             bool   `json:"validated_device_encoder"`
-	HostReference                      bool   `json:"host_reference"`
-	OpportunisticDeviceOpsIgnored      bool   `json:"opportunistic_device_ops_ignored"`
-	OpportunisticDeviceOpsUsed         bool   `json:"opportunistic_device_ops_used"`
-	DenseAccelerationPolicy            string `json:"dense_acceleration_policy"`
-	CUDADenseAccelerationObserved      bool   `json:"cuda_dense_acceleration_observed"`
-	CUDADenseMatMulRuns                int64  `json:"cuda_dense_matmul_runs"`
-	CUDADenseMatMulUploadedBytes       int64  `json:"cuda_dense_matmul_uploaded_bytes"`
-	HostReferenceExecutionStatus       string `json:"host_reference_execution_status,omitempty"`
-	DeviceEncoderContract              string `json:"device_encoder_contract"`
-	DeviceEncoderContractSatisfied     bool   `json:"device_encoder_contract_satisfied"`
-	DeviceEncoderContractMissingReason string `json:"device_encoder_contract_missing_reason,omitempty"`
-	DeviceEncoderValidationFailureHint string `json:"device_encoder_validation_failure_hint,omitempty"`
+	BERTMemory                         *backend.BERTMemoryStats `json:"bert_memory,omitempty"`
+	ExecutionMode                      string                   `json:"execution_mode"`
+	SelectedBackend                    string                   `json:"selected_backend,omitempty"`
+	FullDeviceExecution                bool                     `json:"full_device_execution"`
+	ValidatedDeviceEncoder             bool                     `json:"validated_device_encoder"`
+	HostReference                      bool                     `json:"host_reference"`
+	OpportunisticDeviceOpsIgnored      bool                     `json:"opportunistic_device_ops_ignored"`
+	OpportunisticDeviceOpsUsed         bool                     `json:"opportunistic_device_ops_used"`
+	DenseAccelerationPolicy            string                   `json:"dense_acceleration_policy"`
+	CUDADenseAccelerationObserved      bool                     `json:"cuda_dense_acceleration_observed"`
+	CUDADenseMatMulRuns                int64                    `json:"cuda_dense_matmul_runs"`
+	CUDADenseMatMulUploadedBytes       int64                    `json:"cuda_dense_matmul_uploaded_bytes"`
+	HostReferenceExecutionStatus       string                   `json:"host_reference_execution_status,omitempty"`
+	DeviceEncoderContract              string                   `json:"device_encoder_contract"`
+	DeviceEncoderContractSatisfied     bool                     `json:"device_encoder_contract_satisfied"`
+	DeviceEncoderContractMissingReason string                   `json:"device_encoder_contract_missing_reason,omitempty"`
+	DeviceEncoderValidationFailureHint string                   `json:"device_encoder_validation_failure_hint,omitempty"`
 }
 
 type pretrainedBERTEncoderExecutionStats struct {
+	memory                       backend.BERTMemoryStats
 	cudaDenseMatMulRuns          int64
 	cudaDenseMatMulUploadedBytes int64
 	hostReferenceExecutionStatus string
@@ -431,6 +433,10 @@ func (e *PretrainedBERTTextEmbedder) EncoderExecutionProvenance() PretrainedBERT
 		provenance.HostReferenceExecutionStatus = stats.hostReferenceExecutionStatus
 		if stats.genericCUDADeviceRuns > 0 && stats.hostReferenceRuns == 0 {
 			provenance.ExecutionMode = "pretrained_bert_cuda_device"
+			if stats.memory.TokenTableBits != 0 {
+				snapshot := stats.memory
+				provenance.BERTMemory = &snapshot
+			}
 			provenance.FullDeviceExecution = true
 			provenance.ValidatedDeviceEncoder = true
 			provenance.HostReference = false
@@ -737,6 +743,7 @@ func (e *PretrainedBERTTextEmbedder) recordEncoderExecutionResult(result backend
 		cudaDenseMatMulUploadedBytes: parsePretrainedBERTMetadataInt64(result.Metadata["cuda_matmul_run_uploaded_bytes"]),
 	}
 	if value, ok := result.Outputs["embeddings"]; ok && value.Metadata != nil {
+		stats.memory, _ = value.Metadata["bert_memory"].(backend.BERTMemoryStats)
 		if status, ok := value.Metadata["execution_status"].(string); ok {
 			stats.hostReferenceExecutionStatus = status
 		}
@@ -750,6 +757,7 @@ func (e *PretrainedBERTTextEmbedder) recordEncoderExecutionResult(result backend
 	}
 	if isGenericCUDA {
 		e.executionStats.genericCUDADeviceRuns++
+		e.executionStats.memory = stats.memory
 	} else {
 		e.executionStats.hostReferenceRuns++
 	}

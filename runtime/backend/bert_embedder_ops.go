@@ -9,6 +9,20 @@ import (
 	eosartifact "m31labs.dev/eos/artifact/eos"
 )
 
+// BERTMemoryStats reports explicitly allocated fast BERT buffers after a
+// successful batch. WeightBytes, ScratchBytes and WorkspaceBytes cover the
+// encoder cache on this runtime, excluding CUDA context and driver overhead.
+type BERTMemoryStats struct {
+	TokenTableBits   int  `json:"token_table_bits"`
+	TokenTableBytes  int  `json:"token_table_bytes"`
+	TokenTableMapped bool `json:"token_table_mapped"`
+	WeightBytes      int  `json:"weight_bytes"`
+	ScratchBytes     int  `json:"scratch_bytes"`
+	WorkspaceBytes   int  `json:"workspace_bytes"`
+	PinnedHostBytes  int  `json:"pinned_host_bytes"`
+	ResidentModels   int  `json:"resident_models"`
+}
+
 func bertEmbedderTensor(inputs []*Tensor, outputType eosartifact.ValueType, attrs map[string]string) (*Tensor, error) {
 	cfg, err := bertEmbedderConfigFromAttrs(attrs)
 	if err != nil {

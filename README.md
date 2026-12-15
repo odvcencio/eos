@@ -98,6 +98,30 @@ eos serve --model search=internal/eosfind/refined.omni --embedding-cache-mib 16
 
 The cache shares a budget across the server's embedding models. It keeps native vectors and hashes of the exact input bytes in memory. A hit requires the same model alias and role. Requested output dimensions are applied after lookup. Entries expire on eviction or restart. Leave the cache disabled (the default) for sensitive inputs or workloads with few repeats.
 
+### Inspect CUDA embedding memory
+
+On Linux with a CUDA-enabled build, try an installed BERT model and inspect the buffers after inference.
+
+```bash
+eos embed --model eos-embed-mini-3l-q8 --json 'How do I limit GPU memory?' | jq '.bert_memory'
+```
+
+The TF32 and BF16 fast paths pack the vocabulary table only when they can reconstruct every FP32 value exactly. Set `EOS_BERT_CUDA_TOKEN_TABLE=fp32` to use the expanded table for comparison. The default is `auto`. The other encoder weights keep their usual precision.
+
+To save more GPU memory, set `EOS_BERT_CUDA_TOKEN_TABLE=mapped` before launching Eos. The GPU reads token rows from a pinned copy in host RAM. This can add transfer latency and requires CUDA host mapping support. Eos returns an error if mapping fails. The original host weights remain loaded in all three modes.
+
+The CLI reports `bert_memory` for the fast path. A running server exposes the same snapshot under each model's `runtime` in `GET /v1/info` after a successful request.
+
+| Counter | What it measures |
+|---|---|
+| `token_table_bits`, `token_table_bytes`, `token_table_mapped` | Precision, storage including row scales, and location of the current vocabulary table |
+| `weight_bytes` | GPU weights across the runtime's cached fast BERT models |
+| `scratch_bytes` | Reusable GPU buffers sized for the largest batch seen |
+| `workspace_bytes` | GPU workspace reserved for the selected cuBLASLt algorithms |
+| `pinned_host_bytes` | Host memory allocated for mapped tables |
+
+Add `weight_bytes`, `scratch_bytes` and `workspace_bytes` to count the retained GPU buffers. The token table is already included in either GPU weights or pinned host memory. Driver, allocator and library overhead are outside this count.
+
 ### 3. Native Streaming Speech Synthesis (`eos speech`)
 
 ```bash

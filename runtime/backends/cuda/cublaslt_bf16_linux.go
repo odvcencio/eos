@@ -62,6 +62,10 @@ static int eosFastLtCreate(EosCudaRuntime* rt, cublasLtHandle_t* outHandle, CUde
 		*err = eosFastLtDupStatusError("cublasLtCreate", st);
 		return 1;
 	}
+	if (workspaceBytes == 0) {
+		*outWorkspace = 0;
+		return 0;
+	}
 	cuRes = cuMemAlloc(outWorkspace, workspaceBytes);
 	if (cuRes != CUDA_SUCCESS) {
 		cublasLtDestroy(*outHandle);
@@ -311,20 +315,27 @@ type fastLtPlanKey struct {
 	k           int
 }
 
-// FastCublasLt wraps a cublasLt handle, a pre-allocated 32 MiB device workspace,
+// FastCublasLt wraps a cublasLt handle, a device workspace,
 // and a heuristic plan cache keyed by (dtype, computeType, transA, transB, M, N, K).
 type FastCublasLt struct {
-	mu        sync.Mutex
-	rt        *deviceRuntime
-	ownsRT    bool
-	handle    C.cublasLtHandle_t
-	workspace C.CUdeviceptr
-	plans     map[fastLtPlanKey]*C.EosFastLtPlan
+	mu             sync.Mutex
+	rt             *deviceRuntime
+	ownsRT         bool
+	handle         C.cublasLtHandle_t
+	workspace      C.CUdeviceptr
+	workspaceBytes int
+	plans          map[fastLtPlanKey]*C.EosFastLtPlan
 }
 
 // NewFastCublasLt initializes a cublasLt engine with a pre-allocated 32 MiB workspace.
 // If rt is nil, a dedicated deviceRuntime is created and owned by the returned instance.
 func NewFastCublasLt(rt *deviceRuntime) (*FastCublasLt, error) {
+	return newFastCublasLt(rt, fastCublasLtWorkspaceBytes)
+}
+
+// Only the serialized BERT executor starts with zero workspace. Other
+// engines can capture the preallocated pointer in long-lived CUDA graphs.
+func newFastCublasLt(rt *deviceRuntime, initialBytes int) (*FastCublasLt, error) {
 	ownsRT := false
 	if rt == nil {
 		var err error
@@ -340,7 +351,7 @@ func NewFastCublasLt(rt *deviceRuntime) (*FastCublasLt, error) {
 	var handle C.cublasLtHandle_t
 	var workspace C.CUdeviceptr
 	var errStr *C.char
-	if C.eosFastLtCreate(rt.ptr, &handle, &workspace, C.size_t(fastCublasLtWorkspaceBytes), &errStr) != 0 {
+	if C.eosFastLtCreate(rt.ptr, &handle, &workspace, C.size_t(initialBytes), &errStr) != 0 {
 		err := cStringError(errStr)
 		if ownsRT {
 			rt.close()
@@ -348,15 +359,16 @@ func NewFastCublasLt(rt *deviceRuntime) (*FastCublasLt, error) {
 		return nil, err
 	}
 	return &FastCublasLt{
-		rt:        rt,
-		ownsRT:    ownsRT,
-		handle:    handle,
-		workspace: workspace,
-		plans:     make(map[fastLtPlanKey]*C.EosFastLtPlan),
+		rt:             rt,
+		ownsRT:         ownsRT,
+		handle:         handle,
+		workspace:      workspace,
+		workspaceBytes: initialBytes,
+		plans:          make(map[fastLtPlanKey]*C.EosFastLtPlan),
 	}, nil
 }
 
-// Close frees all cached plans, the 32 MiB workspace, and the cublasLt handle.
+// Close frees all cached plans, the workspace, and the cublasLt handle.
 func (lt *FastCublasLt) Close() {
 	if lt == nil {
 		return
@@ -370,6 +382,7 @@ func (lt *FastCublasLt) Close() {
 	workspace := lt.workspace
 	lt.handle = nil
 	lt.workspace = 0
+	lt.workspaceBytes = 0
 	rt := lt.rt
 	ownsRT := lt.ownsRT
 	lt.rt = nil
@@ -440,14 +453,36 @@ func (lt *FastCublasLt) getOrCreatePlan(key fastLtPlanKey) (*C.EosFastLtPlan, er
 		)
 		if rc2 == 0 {
 			_ = cStringError(fallbackErr)
-			lt.plans[key] = plan
-			return plan, nil
+			return lt.cachePlan(key, plan)
 		}
 		_ = cStringError(errStr2)
 		return nil, cStringError(fallbackErr)
 	}
 	if rc != 0 {
 		return nil, cStringError(errStr)
+	}
+	return lt.cachePlan(key, plan)
+}
+
+// Caller holds lt.mu. Preserve the full heuristic budget when selecting an
+// algorithm, then grow only if that algorithm needs more temporary storage.
+func (lt *FastCublasLt) cachePlan(key fastLtPlanKey, plan *C.EosFastLtPlan) (*C.EosFastLtPlan, error) {
+	if n := int(plan.workspaceSize); n > lt.workspaceBytes {
+		const quantum = 1 << 20
+		size := (n + quantum - 1) &^ (quantum - 1)
+		ptr, err := lt.rt.allocBytes(size)
+		if err != nil {
+			C.eosFastLtPlanDestroy(plan)
+			return nil, err
+		}
+		if lt.workspace != 0 {
+			if err := lt.rt.freeBuffer(lt.workspace); err != nil {
+				_ = lt.rt.freeBuffer(ptr)
+				C.eosFastLtPlanDestroy(plan)
+				return nil, err
+			}
+		}
+		lt.workspace, lt.workspaceBytes = ptr, size
 	}
 	lt.plans[key] = plan
 	return plan, nil

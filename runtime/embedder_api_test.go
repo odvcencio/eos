@@ -14,6 +14,37 @@ import (
 	"m31labs.dev/eos/runtime/backend"
 )
 
+type closingBERTExecutor struct {
+	stubExecutor
+	closes int
+}
+
+func (e *closingBERTExecutor) Close() error {
+	e.closes++
+	return nil
+}
+
+func TestPretrainedBERTAdapterClose(t *testing.T) {
+	exec := &closingBERTExecutor{}
+	a := &pretrainedBERTAdapter{bert: &PretrainedBERTTextEmbedder{program: &Program{executor: exec}}}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Go(func() {
+			_ = a.RuntimeInfo()
+			if err := a.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if exec.closes != 1 || a.bert != nil {
+		t.Fatalf("closed executor %d times, retained model=%t", exec.closes, a.bert != nil)
+	}
+	if _, err := a.Embed(context.Background(), "query", "after close"); err == nil {
+		t.Fatal("closed BERT embedder accepted a request")
+	}
+}
+
 func TestOpenEmbedderStaticMLL(t *testing.T) {
 	ctx := context.Background()
 	se, _ := buildTestStaticEmbedderFixture(t, 64, 32, 32, "q8", true, true)

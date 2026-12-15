@@ -3,6 +3,7 @@
 package cuda
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strconv"
@@ -428,14 +429,14 @@ func TestBERTCUDAFastBF16AndTF32ParityAgainstReference(t *testing.T) {
 					t.Fatalf("host reference: %v", err)
 				}
 
-				got, usedPrec, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs)
+				got, usedPrec, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs, nil)
 				if err != nil {
 					t.Fatalf("runGenericBERTCUDAWithMeta: %v", err)
 				}
 				if usedPrec != prec {
 					t.Fatalf("used precision = %q, want %q", usedPrec, prec)
 				}
-				gotWarm, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs)
+				gotWarm, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs, nil)
 				if err != nil {
 					t.Fatalf("runGenericBERTCUDAWithMeta warm: %v", err)
 				}
@@ -471,6 +472,170 @@ func TestBERTCUDAFastBF16AndTF32ParityAgainstReference(t *testing.T) {
 	}
 }
 
+func TestBERTCUDAExecutorLifetime(t *testing.T) {
+	b := New()
+	load := func(key string) *executor {
+		x, err := b.LoadWithCacheKey(context.Background(), &eosartifact.Module{}, nil, key)
+		if err != nil {
+			t.Skipf("CUDA unavailable: %v", err)
+		}
+		return x.(*executor)
+	}
+	private := load("")
+	if private.device == nil {
+		t.Skip("CUDA unavailable")
+	}
+	defer private.device.close()
+	if int(private.device.ptr.major) < 8 {
+		t.Skip("fast BERT needs compute capability 8.0 or later")
+	}
+	st, err := getFastBERTInferenceState(private.device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := private.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if private.device.ptr != nil || st.fk != nil || st.lt != nil {
+		t.Fatal("closing private executor retained CUDA resources")
+	}
+	if _, err := private.Run(context.Background(), backend.Request{}); err == nil {
+		t.Fatal("a closed executor must reject new runs")
+	}
+	first, other := load("shared"), load("shared")
+	defer other.device.close()
+	if first.device != other.device {
+		t.Fatal("cache did not reuse device")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if other.device.ptr == nil {
+		t.Fatal("closing one executor destroyed a shared device")
+	}
+	step, inputs := buildSyntheticBERTInputsForGenericTest(genericBERTTestSpec{vocab: 16, maxPos: 8, typeVocab: 2, layers: 1, hidden: 128, heads: 4, intermediate: 256, pooling: "cls", batch: 1, tokens: 4, epsilon: 1e-12})
+	if _, err := runGenericBERTCUDA(other.device, other.module, step, inputs); err != nil {
+		t.Fatalf("shared device unusable after close: %v", err)
+	}
+}
+
+func TestBERTCUDATokenTableParity(t *testing.T) {
+	rt, err := newDeviceRuntime()
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer rt.close()
+	if int(rt.ptr.major) < 8 {
+		t.Skip("fast BERT needs compute capability 8.0 or later")
+	}
+	for _, prec := range []string{"tf32", "bf16"} {
+		for _, bits := range []int{4, 8, 32} {
+			t.Run(fmt.Sprintf("%s/%dbit", prec, bits), func(t *testing.T) {
+				t.Setenv("EOS_BERT_CUDA_PRECISION", prec)
+				// Exercise both sides of the shared projection buffer's size rule.
+				spec := genericBERTTestSpec{vocab: 131, maxPos: 64, typeVocab: 2, layers: 2,
+					hidden: 128, heads: 4, intermediate: 512, pooling: "masked_mean", batch: 3, tokens: 17, epsilon: 1e-12}
+				if bits == 8 {
+					spec.intermediate = 256
+					spec.pooling = "cls"
+				}
+				step, inputs := buildSyntheticBERTInputsForGenericTestWithMode(spec, true)
+				if bits != 32 {
+					inputs[3].F32 = bertTokenGrid(spec.vocab, spec.hidden, bits)
+				}
+				inputs[0].I32[0] = 0
+				inputs[0].I32[1] = int32(spec.vocab - 1)
+				st, err := getFastBERTInferenceState(rt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st.lt.workspace != 0 || st.lt.workspaceBytes != 0 {
+					t.Fatal("BERT reserved a workspace before choosing a matrix algorithm")
+				}
+				var want []float32
+				var cached int
+				var totalWeights, pinned int
+				for _, mode := range []string{"fp32", "auto", "mapped", "auto"} {
+					t.Setenv("EOS_BERT_CUDA_TOKEN_TABLE", mode)
+					var meta backend.BERTMemoryStats
+					got, used, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs, &meta)
+					if err != nil || used != prec {
+						t.Fatalf("%s used %s: %v", mode, used, err)
+					}
+					if want == nil {
+						want = got.F32
+					}
+					if len(got.F32) != len(want) {
+						t.Fatalf("%s: output length changed", mode)
+					}
+					for i, v := range got.F32 {
+						if math.Float32bits(v) != math.Float32bits(want[i]) || math.IsNaN(float64(v)) {
+							t.Fatalf("%s[%d]=%g, want %g", mode, i, v, want[i])
+						}
+					}
+					width := bits
+					if mode == "fp32" {
+						width = 32
+					}
+					size := spec.vocab * spec.hidden * width / 8
+					if width != 32 {
+						size += 4 * spec.vocab
+					}
+					if meta.TokenTableBits != width || meta.TokenTableBytes != size {
+						t.Fatalf("%s token table mismatch: %v", mode, meta)
+					}
+					if meta.TokenTableMapped != (mode == "mapped") || (mode == "mapped" && meta.PinnedHostBytes < size) {
+						t.Fatalf("mapped storage missing: %v", meta)
+					}
+					// Three attention inputs, one hidden buffer and max(QKV, FFN),
+					// plus IDs, sequence lengths and normalized FP32 output.
+					rows := spec.batch * spec.tokens
+					element := 4
+					if prec == "bf16" {
+						element = 2
+					}
+					scratch := rows*(4*spec.hidden+max(3*spec.hidden, spec.intermediate))*element + (3*rows+spec.batch+spec.batch*spec.hidden)*4
+					if meta.ScratchBytes != scratch {
+						t.Fatalf("scratch bytes got %v, want %d", meta, scratch)
+					}
+					if cached < 3 {
+						cached++
+						for i, tensor := range inputs[4:] {
+							bytes := 4
+							if i >= 4 && len(tensor.Shape) == 2 {
+								bytes = element
+							}
+							totalWeights += len(tensor.F32) * bytes
+						}
+						if mode == "mapped" {
+							pinned += size
+						} else {
+							totalWeights += size
+						}
+					}
+					if meta.WeightBytes != totalWeights || meta.PinnedHostBytes != pinned || meta.ResidentModels != cached {
+						t.Fatalf("expected %d GPU and %d host bytes for %d bindings, got %+v", totalWeights, pinned, cached, meta)
+					}
+					if meta.WorkspaceBytes != st.lt.workspaceBytes || meta.WorkspaceBytes > fastCublasLtWorkspaceBytes {
+						t.Fatalf("workspace size mismatch: %v", meta)
+					}
+					for _, plan := range st.lt.plans {
+						if int(plan.workspaceSize) > meta.WorkspaceBytes {
+							t.Fatal("workspace smaller than a cached cuBLASLt plan")
+						}
+					}
+				}
+				// The repeated auto request reuses its binding. A different
+				// storage policy must never reuse a stale device pointer.
+				cleanupFastBERTInferenceState(rt)
+				if len(st.models) != 0 || len(st.scratch) != 0 {
+					t.Fatal("buffers retained after close")
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkBERTCUDAFastThroughput(b *testing.B) {
 	rt, err := newDeviceRuntime()
 	if err != nil {
@@ -495,12 +660,12 @@ func BenchmarkBERTCUDAFastThroughput(b *testing.B) {
 				tokens:       128,
 				epsilon:      1e-12,
 			})
-			if _, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs); err != nil {
+			if _, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs, nil); err != nil {
 				b.Fatalf("warmup: %v", err)
 			}
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs); err != nil {
+				if _, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs, nil); err != nil {
 					b.Fatalf("iter %d: %v", i, err)
 				}
 			}
