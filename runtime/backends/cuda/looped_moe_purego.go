@@ -122,6 +122,16 @@ func loopedKVMaxLen(sliding bool, slidingWindow, relExtent, maxPositions int) in
 	return min(maxPositions, loopedMaxPositions)
 }
 
+// All layers reuse one [heads, ring] score array. Bound it to 4 MiB, and
+// keep the shared weights within the regular per-block memory limit.
+func loopedParallelScoreWords(heads, ring int) int {
+	const maxWords = 1 << 20
+	if heads <= 0 || ring <= 0 || ring > loopedMaxPositions || heads > maxWords/ring {
+		return 0
+	}
+	return heads * ring
+}
+
 func loopedTotalLogicalLayers(numLayers, loopStart, loopEnd, passes int) int {
 	core := loopEnd - loopStart
 	if passes <= 1 || core <= 0 {
@@ -328,6 +338,9 @@ type residentLoopedDevice struct {
 	// the host-counter path below remains in use.
 	kL2ClipDev, kKVStoreF32Dev, kKVStoreQ4Dev uintptr
 	kIncSlotVisit, kAttnDev                   uintptr
+	kAttnScoresDev, kAttnValuesDev            uintptr
+	attnScores                                uint64
+	attnScoreWords                            int
 	// Optional batched dense projections for prefill; older PTX without
 	// them leaves these handles zero and the per-token kernels stay in use.
 	kQ4MMatvec, kF32MMatvec uintptr
@@ -367,14 +380,12 @@ type residentLoopedDevice struct {
 	outputQuery          uint64
 	hasOutputQuery       bool
 	msgQueries           uint64
-	msgPresent           []bool
+	msgBatches           []loopedMessageBatch
 	hasMsg               []bool
 
 	blocks      uint64
 	blockCount  int
 	preLoopH    uint64
-	prevHidden  uint64
-	pendingBlock uint64
 	embedBuf    uint64
 	// Reusable staging for flattened prefill embed rows.
 	// prefillCap counts token rows (each ld.hidden floats wide).
@@ -382,21 +393,19 @@ type residentLoopedDevice struct {
 	prefillCap    int
 	verify        loopedDraftWorkspace
 	hCur, hNext uint64
-	idsDev      uint64
-	coefDev     uint64
 	argmaxOut   uint64
 	msgsAll     uint64
 
 	loraTmp, argmaxPartVals, argmaxPartIdxs uint64
 
-	hAttn, rawBuf, tmpBuf    uint64
+	rawBuf, tmpBuf           uint64
 	qIn, kIn, vIn            uint64
 	qBuf, gateBuf, relBuf    uint64
 	attnOut, sinksBuf        uint64
 	kProj, vProj             uint64
 	kBuf, vBuf               uint64
 	attnProj, postAttn       uint64
-	residual, postMLP        uint64
+	postMLP                  uint64
 	hMLP, mlpNormed          uint64
 	finalBuf, normBuf        uint64
 	routerBuf, combined      uint64
@@ -656,7 +665,6 @@ func (m *ResidentExperts) InitLoopedDevice(cfg backend.LoopedModelDeviceConfig) 
 	core := loopEnd - loopStart
 	if core > 0 {
 		ld.hasMsg = make([]bool, core)
-		ld.msgPresent = make([]bool, core*4)
 	}
 	allocStart := len(r.allocations)
 	err := r.withContext(func() (err error) {
@@ -698,6 +706,8 @@ func (m *ResidentExperts) InitLoopedDevice(cfg backend.LoopedModelDeviceConfig) 
 		_ = r.d.function(&ld.kKVStoreQ4Dev, mod, "eos_looped_kv_store_q4_dev")
 		_ = r.d.function(&ld.kIncSlotVisit, mod, "eos_looped_inc_slot_visit")
 		_ = r.d.function(&ld.kAttnDev, mod, "eos_looped_attn_forward_dev")
+		_ = r.d.function(&ld.kAttnScoresDev, mod, "eos_looped_attn_scores_dev")
+		_ = r.d.function(&ld.kAttnValuesDev, mod, "eos_looped_attn_values_dev")
 		// Optional batched dense projection kernels; older PTX lacks them.
 		_ = r.d.function(&ld.kQ4MMatvec, mod, "eos_looped_q4_mmatvec_add")
 		_ = r.d.function(&ld.kF32MMatvec, mod, "eos_looped_f32_mmatvec_add")
@@ -741,20 +751,14 @@ func (m *ResidentExperts) InitLoopedDevice(cfg backend.LoopedModelDeviceConfig) 
 					if err = ld.uploadF32(p, q); err != nil {
 						return err
 					}
-					ld.msgPresent[idx*4+qi] = true
 				}
 			}
+			ld.msgBatches = loopedMessageBatches(cfg.MsgQueries)
 		}
 		if ld.blocks, err = ld.allocFloats((totalLogical + 4) * hidden); err != nil {
 			return err
 		}
 		if ld.preLoopH, err = ld.allocFloats(hidden); err != nil {
-			return err
-		}
-		if ld.prevHidden, err = ld.allocFloats(hidden); err != nil {
-			return err
-		}
-		if ld.pendingBlock, err = ld.allocFloats(hidden); err != nil {
 			return err
 		}
 		if ld.embedBuf, err = ld.allocFloats(hidden); err != nil {
@@ -764,12 +768,6 @@ func (m *ResidentExperts) InitLoopedDevice(cfg backend.LoopedModelDeviceConfig) 
 			return err
 		}
 		if ld.hNext, err = ld.allocFloats(hidden); err != nil {
-			return err
-		}
-		if ld.idsDev, err = ld.allocBytes(4 * cfg.TopK); err != nil {
-			return err
-		}
-		if ld.coefDev, err = ld.allocBytes(4 * cfg.TopK); err != nil {
 			return err
 		}
 		if ld.argmaxOut, err = ld.allocBytes(4); err != nil {
@@ -801,8 +799,13 @@ func (m *ResidentExperts) InitLoopedDevice(cfg backend.LoopedModelDeviceConfig) 
 				return err
 			}
 		}
-		if passes > 1 && core > 0 {
+		if passes > 1 && len(ld.msgBatches) > 0 {
 			if ld.msgsAll, err = ld.allocFloats(core * 4 * hidden); err != nil {
+				return err
+			}
+			// Only present rows are written by attention. Missing rows stay
+			// zero for every token, including graph replays and traced runs.
+			if err = ld.zeroWords(ld.msgsAll, core*4*hidden); err != nil {
 				return err
 			}
 		}
@@ -1159,6 +1162,7 @@ func (m *ResidentExperts) LoadLoopedDenseLayer(w backend.LoopedLayerDenseWeights
 		ld.maxQDim = max(ld.maxQDim, qDim)
 		ld.maxKVDim = max(ld.maxKVDim, kvDim)
 		ld.maxHeads = max(ld.maxHeads, w.Heads)
+		ld.attnScoreWords = max(ld.attnScoreWords, loopedParallelScoreWords(w.Heads, maxLen))
 		ld.maxRelDim = max(ld.maxRelDim, relRows)
 		ld.maxDyn = max(ld.maxDyn, w.KVHeads*w.SConvKernel)
 		for i := range layer.ctrl {
@@ -1536,13 +1540,13 @@ func (ld *residentLoopedDevice) ensureScratchLocked() error {
 		dst *uint64
 		n   int
 	}{
-		{&ld.hAttn, hidden}, {&ld.rawBuf, 3 * hidden}, {&ld.tmpBuf, 3 * hidden},
+		{&ld.rawBuf, 3 * hidden}, {&ld.tmpBuf, 3 * hidden},
 		{&ld.qIn, hidden}, {&ld.kIn, hidden}, {&ld.vIn, hidden},
 		{&ld.qBuf, ld.maxQDim}, {&ld.gateBuf, ld.maxQDim}, {&ld.relBuf, ld.maxRelDim},
 		{&ld.attnOut, ld.maxQDim}, {&ld.sinksBuf, ld.maxHeads},
 		{&ld.kProj, ld.maxKVDim}, {&ld.vProj, ld.maxKVDim},
 		{&ld.kBuf, ld.maxKVDim}, {&ld.vBuf, ld.maxKVDim},
-		{&ld.attnProj, hidden}, {&ld.postAttn, hidden}, {&ld.residual, hidden},
+		{&ld.attnProj, hidden}, {&ld.postAttn, hidden},
 		{&ld.postMLP, hidden}, {&ld.hMLP, hidden}, {&ld.mlpNormed, hidden},
 		{&ld.finalBuf, hidden}, {&ld.normBuf, hidden}, {&ld.routerBuf, ld.numExperts},
 		{&ld.combined, gateSize}, {&ld.gateInput, gateSize}, {&ld.dynBuf, ld.maxDyn},
@@ -1575,6 +1579,17 @@ func (ld *residentLoopedDevice) ensureScratchLocked() error {
 			return err
 		}
 		ld.argmaxPartIdxs = p
+	}
+	// Select the path once before capture so graph replay always uses the
+	// same workspace. A model that just fits can still use scalar attention.
+	if ld.hasDevCounters && ld.kAttnScoresDev != 0 && ld.kAttnValuesDev != 0 && ld.attnScoreWords > 0 && os.Getenv("EOS_LOOPED_PARALLEL_ATTN") != "0" {
+		p, err := ld.allocFloats(ld.attnScoreWords)
+		if err == nil {
+			ld.attnScores = p
+		}
+		if os.Getenv("EOS_LOOPED_GRAPH_DEBUG") == "1" {
+			fmt.Fprintf(os.Stderr, "looped parallel attention enabled=%t scratch_bytes=%d err=%v\n", p != 0, ld.attnScoreWords*4, err)
+		}
 	}
 	ld.scratchReady = true
 	return nil
@@ -1789,6 +1804,24 @@ func (ld *residentLoopedDevice) launchAttnForwardDev(layer *loopedLayerDev, slot
 	kc, vc, ks, vs, pc := slot.kCache, slot.vCache, slot.kScales, slot.vScales, slot.posCache
 	posPtr, visitPtr := ld.posDev, slot.visitDev
 	out := ld.attnOut
+	if words := loopedParallelScoreWords(layer.heads, slot.maxLen); ld.attnScores != 0 && words > 0 && words <= ld.attnScoreWords &&
+		kh > 0 && hd > 0 && q != 0 && kc != 0 && vc != 0 && pc != 0 && posPtr != 0 && visitPtr != 0 && out != 0 {
+		scores := ld.attnScores
+		// Fixed grid for CUDA graphs. Score blocks stride through the live
+		// entries instead of launching a block for every unused cache row.
+		if err := r.gpuLaunch(ld.kAttnScoresDev, layer.heads, min(slot.maxLen, 32), 256,
+			unsafe.Pointer(&q), unsafe.Pointer(&relPtr), unsafe.Pointer(&layer.relProj),
+			unsafe.Pointer(&kc), unsafe.Pointer(&ks), unsafe.Pointer(&pc), unsafe.Pointer(&scores),
+			unsafe.Pointer(&kh), unsafe.Pointer(&hd), unsafe.Pointer(&dr), unsafe.Pointer(&re),
+			unsafe.Pointer(&posPtr), unsafe.Pointer(&visitPtr), unsafe.Pointer(&ml),
+			unsafe.Pointer(&sliding), unsafe.Pointer(&we), unsafe.Pointer(&kf), unsafe.Pointer(&sc)); err != nil {
+			return err
+		}
+		return r.gpuLaunchShared(ld.kAttnValuesDev, layer.heads, 1, 256, slot.maxLen*4,
+			unsafe.Pointer(&scores), unsafe.Pointer(&sinks), unsafe.Pointer(&gatePtr),
+			unsafe.Pointer(&vc), unsafe.Pointer(&vs), unsafe.Pointer(&out),
+			unsafe.Pointer(&kh), unsafe.Pointer(&hd), unsafe.Pointer(&visitPtr), unsafe.Pointer(&ml), unsafe.Pointer(&kf))
+	}
 	return r.gpuLaunchShared(ld.kAttnDev, layer.heads, 1, 256, (slot.maxLen+32)*4,
 		unsafe.Pointer(&q), unsafe.Pointer(&relPtr), unsafe.Pointer(&layer.relProj), unsafe.Pointer(&sinks), unsafe.Pointer(&gatePtr),
 		unsafe.Pointer(&kc), unsafe.Pointer(&vc), unsafe.Pointer(&ks), unsafe.Pointer(&vs), unsafe.Pointer(&pc), unsafe.Pointer(&out),
@@ -1804,9 +1837,11 @@ func (ld *residentLoopedDevice) launchBiasedTopK(logits, bias uint64) error {
 		sm = 1
 	}
 	rs := ld.routeScale
+	// The expert matvec and reduction consume these buffers on the same stream.
+	ids, coef := ld.model.ids, r.coef
 	return r.gpuLaunchShared(ld.kBiasedTopK, 1, 1, 128, (2*ld.numExperts+32)*4,
 		unsafe.Pointer(&logits), unsafe.Pointer(&bias), unsafe.Pointer(&ne), unsafe.Pointer(&tk),
-		unsafe.Pointer(&sm), unsafe.Pointer(&rs), unsafe.Pointer(&ld.idsDev), unsafe.Pointer(&ld.coefDev))
+		unsafe.Pointer(&sm), unsafe.Pointer(&rs), unsafe.Pointer(&ids), unsafe.Pointer(&coef))
 }
 
 func (ld *residentLoopedDevice) launchVecAdd(a, b, dst uint64, n int) error {
@@ -2082,6 +2117,47 @@ func (ld *residentLoopedDevice) downloadLoopedTopKLocked(vocabRows int) (*backen
 	return loopedTopKFromWords(words, vocabRows), nil
 }
 
+type loopedMessageBatch struct {
+	first, count int
+}
+
+// Each layer owns four consecutive rows for Q, K, V and MLP. A full
+// checkpoint uses one grid across all layers. Partial layers leave gaps
+// because a zero query would still return the mean of the states.
+func loopedMessageBatches(groups [][][]float32) []loopedMessageBatch {
+	var batches []loopedMessageBatch
+	for i, group := range groups {
+		if len(group) == 0 {
+			continue
+		}
+		first := i * 4
+		if n := len(batches); n > 0 && batches[n-1].first+batches[n-1].count == first {
+			batches[n-1].count += len(group)
+		} else {
+			batches = append(batches, loopedMessageBatch{first, len(group)})
+		}
+	}
+	return batches
+}
+
+func (ld *residentLoopedDevice) launchLoopedMessages(preLoopBlocks int) error {
+	if len(ld.msgBatches) == 0 {
+		return nil
+	}
+	start := min(preLoopBlocks+1, ld.blockCount)
+	if err := ld.appendBlockState(ld.hCur, ld.blockCount); err != nil {
+		return err
+	}
+	states := ld.blocks + uint64(start*ld.hidden*4)
+	for _, batch := range ld.msgBatches {
+		offset := uint64(batch.first * ld.hidden * 4)
+		if err := ld.launchBlockAttnRes(states, ld.blockCount-start+1, ld.msgQueries+offset, ld.msgsAll+offset, batch.count); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // forwardLoopedBodyLocked enqueues the recurrent body for one token.
 // embedBuf must already hold the embed row. The caller holds r.mu and a
 // current context; during graph capture this only records launches.
@@ -2102,46 +2178,14 @@ func (ld *residentLoopedDevice) forwardLoopedBodyLocked(effectivePasses int) err
 		return err
 	}
 	preLoopBlocks := ld.blockCount
-	core := ld.loopEnd - ld.loopStart
 	for l := ld.loopStart; l < ld.loopEnd; l++ {
 		if err := ld.forwardLayerGPU(l, 0, 0, false); err != nil {
 			return err
 		}
 	}
 	for pass := 1; pass < effectivePasses; pass++ {
-		if core > 0 && len(ld.hasMsg) > 0 {
-			if err := ld.copyFloats(ld.prevHidden, ld.hCur, ld.hidden); err != nil {
-				return err
-			}
-			start := preLoopBlocks + 1
-			numPrev := ld.blockCount - start
-			if numPrev < 0 {
-				numPrev = 0
-				start = ld.blockCount
-			}
-			if err := ld.appendBlockState(ld.prevHidden, ld.blockCount); err != nil {
-				return err
-			}
-			statesPtr := ld.blocks + uint64(start*ld.hidden*4)
-			for idx := 0; idx < core; idx++ {
-				if !ld.hasMsg[idx] {
-					continue
-				}
-				seg := ld.msgsAll + uint64(idx*4*ld.hidden*4)
-				if err := ld.zeroWords(seg, 4*ld.hidden); err != nil {
-					return err
-				}
-				for qi := 0; qi < 4; qi++ {
-					if ld.msgPresent == nil || !ld.msgPresent[idx*4+qi] {
-						continue
-					}
-					qp := ld.msgQueries + uint64((idx*4+qi)*ld.hidden*4)
-					op := seg + uint64(qi*ld.hidden*4)
-					if err := ld.launchBlockAttnRes(statesPtr, numPrev+1, qp, op, 1); err != nil {
-						return err
-					}
-				}
-			}
+		if err := ld.launchLoopedMessages(preLoopBlocks); err != nil {
+			return err
 		}
 		if err := ld.copyFloats(ld.hCur, ld.preLoopH, ld.hidden); err != nil {
 			return err
@@ -2289,6 +2333,68 @@ func (ld *residentLoopedDevice) runLoopedGraphLocked(mode, effectivePasses, voca
 	return handled, nil
 }
 
+type loopedAttentionInputs struct {
+	h, q, k, v uint64
+}
+
+// The projections, adapter and trace only read their inputs. Keep the
+// normalized and gated rows in place instead of copying them for each use.
+func (ld *residentLoopedDevice) prepareLoopedAttention(l int, layer *loopedLayerDev, msgPtr uint64, hasMsg, boundary bool) (loopedAttentionInputs, error) {
+	var inputs loopedAttentionInputs
+	hidden := ld.hidden
+	stride := uint64(hidden * 4)
+	useQueries := l > 0 && layer.attnQueryCount > 0
+	if boundary || useQueries {
+		// A boundary commits this row at the end of the layer. The MLP
+		// appends its temporary post-attention state in the next row.
+		if err := ld.appendBlockState(ld.hCur, ld.blockCount); err != nil {
+			return inputs, err
+		}
+	}
+	raw := [3]uint64{ld.hCur, ld.hCur, ld.hCur}
+	if useQueries {
+		nq := min(layer.attnQueryCount, 3)
+		if layer.sliding {
+			nq = 1
+		}
+		if err := ld.launchBlockAttnRes(ld.blocks, ld.blockCount+1, layer.attnQueries, ld.rawBuf, nq); err != nil {
+			return inputs, err
+		}
+		for i := range raw {
+			raw[i] = ld.zeroBuf
+			if i < nq {
+				raw[i] = ld.rawBuf + uint64(i)*stride
+			}
+		}
+	}
+	inputs.h = raw[0]
+	norms := [3]uint64{layer.qNorm, layer.kNorm, layer.vNorm}
+	if layer.sliding {
+		if !hasMsg {
+			inputs.q, inputs.k, inputs.v = ld.qIn, ld.qIn, ld.qIn
+			return inputs, ld.rmsWeighted(inputs.h, layer.attnNorm, ld.qIn, hidden)
+		}
+		raw[1], raw[2] = inputs.h, inputs.h
+		norms = [3]uint64{layer.attnNorm, layer.attnNorm, layer.attnNorm}
+	}
+	if hasMsg {
+		for i, src := range raw {
+			offset := uint64(i) * stride
+			raw[i] = ld.tmpBuf + offset
+			if err := ld.msgGateFor(l, i, layer, src, msgPtr+offset, raw[i]); err != nil {
+				return inputs, err
+			}
+		}
+	}
+	inputs.q, inputs.k, inputs.v = ld.qIn, ld.kIn, ld.vIn
+	for i, dst := range [3]uint64{inputs.q, inputs.k, inputs.v} {
+		if err := ld.rmsWeighted(raw[i], norms[i], dst, hidden); err != nil {
+			return inputs, err
+		}
+	}
+	return inputs, nil
+}
+
 func (ld *residentLoopedDevice) forwardLayerGPU(l, pass int, msgPtr uint64, hasMsg bool) error {
 	return ld.forwardLayerGPUTrace(l, pass, msgPtr, hasMsg, false, false, nil)
 }
@@ -2313,105 +2419,15 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 		out.Pass = pass
 	}
 	boundary := loopedIsBoundary(l, ld.blockSize, ld.numLayers)
-	if boundary {
-		if err := ld.copyFloats(ld.pendingBlock, hIn, hidden); err != nil {
-			return err
-		}
-	}
-	rawQ := ld.rawBuf
-	rawK := ld.rawBuf + uint64(hidden*4)
-	rawV := ld.rawBuf + uint64(2*hidden*4)
-	tmpQ := ld.tmpBuf
-	tmpK := ld.tmpBuf + uint64(hidden*4)
-	tmpV := ld.tmpBuf + uint64(2*hidden*4)
-	if layer.sliding {
-		if l > 0 && layer.attnQueryCount > 0 {
-			if err := ld.appendBlockState(hIn, numBlocks); err != nil {
-				return err
-			}
-			if err := ld.launchBlockAttnRes(ld.blocks, numBlocks+1, layer.attnQueries, ld.hAttn, 1); err != nil {
-				return err
-			}
-		} else if err := ld.copyFloats(ld.hAttn, hIn, hidden); err != nil {
-			return err
-		}
-		if !hasMsg {
-			if err := ld.rmsWeighted(ld.hAttn, layer.attnNorm, ld.qIn, hidden); err != nil {
-				return err
-			}
-			if err := ld.copyFloats(ld.kIn, ld.qIn, hidden); err != nil {
-				return err
-			}
-			if err := ld.copyFloats(ld.vIn, ld.qIn, hidden); err != nil {
-				return err
-			}
-		} else {
-			tmps := [3]uint64{tmpQ, tmpK, tmpV}
-			for qi := 0; qi < 3; qi++ {
-				mp := msgPtr + uint64(qi*hidden*4)
-				if err := ld.msgGateFor(l, qi, layer, ld.hAttn, mp, tmps[qi]); err != nil {
-					return err
-				}
-			}
-			if err := ld.rmsWeighted(tmpQ, layer.attnNorm, ld.qIn, hidden); err != nil {
-				return err
-			}
-			if err := ld.rmsWeighted(tmpK, layer.attnNorm, ld.kIn, hidden); err != nil {
-				return err
-			}
-			if err := ld.rmsWeighted(tmpV, layer.attnNorm, ld.vIn, hidden); err != nil {
-				return err
-			}
-		}
-	} else {
-		if err := ld.zeroWords(ld.rawBuf, 3*hidden); err != nil {
-			return err
-		}
-		if l > 0 && layer.attnQueryCount > 0 {
-			if err := ld.appendBlockState(hIn, numBlocks); err != nil {
-				return err
-			}
-			nq := min(layer.attnQueryCount, 3)
-			if err := ld.launchBlockAttnRes(ld.blocks, numBlocks+1, layer.attnQueries, ld.rawBuf, nq); err != nil {
-				return err
-			}
-		} else {
-			for _, dst := range []uint64{rawQ, rawK, rawV} {
-				if err := ld.copyFloats(dst, hIn, hidden); err != nil {
-					return err
-				}
-			}
-		}
-		if hasMsg {
-			tmps := [3]uint64{tmpQ, tmpK, tmpV}
-			raws := [3]uint64{rawQ, rawK, rawV}
-			for qi := 0; qi < 3; qi++ {
-				mp := msgPtr + uint64(qi*hidden*4)
-				if err := ld.msgGateFor(l, qi, layer, raws[qi], mp, tmps[qi]); err != nil {
-					return err
-				}
-			}
-			for qi := 0; qi < 3; qi++ {
-				if err := ld.copyFloats(raws[qi], tmps[qi], hidden); err != nil {
-					return err
-				}
-			}
-		}
-		if err := ld.rmsWeighted(rawQ, layer.qNorm, ld.qIn, hidden); err != nil {
-			return err
-		}
-		if err := ld.rmsWeighted(rawK, layer.kNorm, ld.kIn, hidden); err != nil {
-			return err
-		}
-		if err := ld.rmsWeighted(rawV, layer.vNorm, ld.vIn, hidden); err != nil {
-			return err
-		}
-	}
-	kvDim := layer.kvHeads * layer.headDim
-	if err := ld.projMatVec(layer.wq, ld.qIn, ld.qBuf); err != nil {
+	inputs, err := ld.prepareLoopedAttention(l, layer, msgPtr, hasMsg, boundary)
+	if err != nil {
 		return err
 	}
-	if err := ld.applyLoRA(l, backend.MoETargetAttnQ, ld.qIn, ld.qBuf, hidden, layer.heads*layer.headDim); err != nil {
+	kvDim := layer.kvHeads * layer.headDim
+	if err := ld.projMatVec(layer.wq, inputs.q, ld.qBuf); err != nil {
+		return err
+	}
+	if err := ld.applyLoRA(l, backend.MoETargetAttnQ, inputs.q, ld.qBuf, hidden, layer.heads*layer.headDim); err != nil {
 		return err
 	}
 	if useDev {
@@ -2427,10 +2443,10 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			return err
 		}
 	}
-	if err := ld.projMatVec(layer.wk, ld.kIn, ld.kProj); err != nil {
+	if err := ld.projMatVec(layer.wk, inputs.k, ld.kProj); err != nil {
 		return err
 	}
-	if err := ld.applyLoRA(l, backend.MoETargetAttnK, ld.kIn, ld.kProj, hidden, kvDim); err != nil {
+	if err := ld.applyLoRA(l, backend.MoETargetAttnK, inputs.k, ld.kProj, hidden, kvDim); err != nil {
 		return err
 	}
 	if out != nil && captureFull && captureAttn {
@@ -2449,7 +2465,7 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	} else {
 		var dynPtr uint64
 		if layer.kWeightProj.valid {
-			if err := ld.launchF32Matvec(layer.kWeightProj.ptr, ld.kIn, ld.dynBuf, layer.kWeightProj.rows, layer.kWeightProj.cols, 0); err != nil {
+			if err := ld.launchF32Matvec(layer.kWeightProj.ptr, inputs.k, ld.dynBuf, layer.kWeightProj.rows, layer.kWeightProj.cols, 0); err != nil {
 				return err
 			}
 			dynPtr = ld.dynBuf
@@ -2461,10 +2477,10 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err := ld.launchL2Clip(ld.kBuf, layer.kvHeads, layer.headDim, layer.qkClip, 0, 1); err != nil {
 		return err
 	}
-	if err := ld.projMatVec(layer.wv, ld.vIn, ld.vProj); err != nil {
+	if err := ld.projMatVec(layer.wv, inputs.v, ld.vProj); err != nil {
 		return err
 	}
-	if err := ld.applyLoRA(l, backend.MoETargetAttnV, ld.vIn, ld.vProj, hidden, kvDim); err != nil {
+	if err := ld.applyLoRA(l, backend.MoETargetAttnV, inputs.v, ld.vProj, hidden, kvDim); err != nil {
 		return err
 	}
 	if out != nil && captureFull && captureAttn {
@@ -2483,7 +2499,7 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	} else {
 		var dynPtr uint64
 		if layer.vWeightProj.valid {
-			if err := ld.launchF32Matvec(layer.vWeightProj.ptr, ld.vIn, ld.dynBuf, layer.vWeightProj.rows, layer.vWeightProj.cols, 0); err != nil {
+			if err := ld.launchF32Matvec(layer.vWeightProj.ptr, inputs.v, ld.dynBuf, layer.vWeightProj.rows, layer.vWeightProj.cols, 0); err != nil {
 				return err
 			}
 			dynPtr = ld.dynBuf
@@ -2567,14 +2583,14 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			out.VCache = vCache
 		}
 	}
-	if err := ld.projMatVec(layer.gateAttn, ld.qIn, ld.gateBuf); err != nil {
+	if err := ld.projMatVec(layer.gateAttn, inputs.q, ld.gateBuf); err != nil {
 		return err
 	}
-	if err := ld.applyLoRA(l, backend.MoETargetAttnGate, ld.qIn, ld.gateBuf, hidden, layer.heads*layer.headDim); err != nil {
+	if err := ld.applyLoRA(l, backend.MoETargetAttnGate, inputs.q, ld.gateBuf, hidden, layer.heads*layer.headDim); err != nil {
 		return err
 	}
 	if layer.dRel > 0 {
-		if err := ld.projMatVec(layer.wr, ld.qIn, ld.relBuf); err != nil {
+		if err := ld.projMatVec(layer.wr, inputs.q, ld.relBuf); err != nil {
 			return err
 		}
 		if useDev {
@@ -2593,7 +2609,7 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	}
 	var sinkPtr uint64
 	if layer.sink.valid {
-		if err := ld.launchF32Matvec(layer.sink.ptr, ld.qIn, ld.sinksBuf, layer.sink.rows, layer.sink.cols, 0); err != nil {
+		if err := ld.launchF32Matvec(layer.sink.ptr, inputs.q, ld.sinksBuf, layer.sink.rows, layer.sink.cols, 0); err != nil {
 			return err
 		}
 		sinkPtr = ld.sinksBuf
@@ -2618,29 +2634,22 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err := ld.applyLoRA(l, backend.MoETargetAttnOut, ld.attnOut, ld.attnProj, layer.heads*layer.headDim, hidden); err != nil {
 		return err
 	}
-	if err := ld.launchStaticSConv(ld.attnProj, layer.attnSconv, slot.postAttnConv, ld.postAttn, hidden, layer.convKernel); err != nil {
+	// Write the MLP's last state directly into the block workspace. On a
+	// boundary the preceding row already contains the layer input.
+	postAttn := ld.postAttn
+	mlpStates := numBlocks + 1
+	if boundary {
+		mlpStates++
+		postAttn = ld.blocks + uint64((numBlocks+1)*hidden*4)
+	}
+	if err := ld.launchStaticSConv(ld.attnProj, layer.attnSconv, slot.postAttnConv, postAttn, hidden, layer.convKernel); err != nil {
 		return err
 	}
-	var residualPtr uint64
-	var mlpStates int
-	if boundary {
-		residualPtr = ld.postAttn
-		if err := ld.appendBlockState(hIn, numBlocks); err != nil {
+	residualPtr := ld.blocks + uint64((mlpStates-1)*hidden*4)
+	if !boundary {
+		if err := ld.launchVecAdd(hIn, postAttn, residualPtr, hidden); err != nil {
 			return err
 		}
-		if err := ld.appendBlockState(ld.postAttn, numBlocks+1); err != nil {
-			return err
-		}
-		mlpStates = numBlocks + 2
-	} else {
-		if err := ld.launchVecAdd(hIn, ld.postAttn, ld.residual, hidden); err != nil {
-			return err
-		}
-		residualPtr = ld.residual
-		if err := ld.appendBlockState(ld.residual, numBlocks); err != nil {
-			return err
-		}
-		mlpStates = numBlocks + 1
 	}
 	queryPtr := layer.mlpQuery
 	if queryPtr == 0 {
@@ -2649,16 +2658,14 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err := ld.launchBlockAttnRes(ld.blocks, mlpStates, queryPtr, ld.hMLP, 1); err != nil {
 		return err
 	}
+	mlpInput := ld.hMLP
 	if hasMsg {
-		tmp := ld.tmpBuf
-		if err := ld.msgGateFor(l, 3, layer, ld.hMLP, msgPtr+uint64(3*hidden*4), tmp); err != nil {
-			return err
-		}
-		if err := ld.copyFloats(ld.hMLP, tmp, hidden); err != nil {
+		mlpInput = ld.tmpBuf
+		if err := ld.msgGateFor(l, 3, layer, ld.hMLP, msgPtr+uint64(3*hidden*4), mlpInput); err != nil {
 			return err
 		}
 	}
-	if err := ld.rmsWeighted(ld.hMLP, layer.mlpNorm, ld.mlpNormed, hidden); err != nil {
+	if err := ld.rmsWeighted(mlpInput, layer.mlpNorm, ld.mlpNormed, hidden); err != nil {
 		return err
 	}
 	if layer.router.valid {
@@ -2672,12 +2679,6 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 		return err
 	}
 	if err := ld.launchBiasedTopK(ld.routerBuf, layer.routerBiasEff); err != nil {
-		return err
-	}
-	if err := ld.copyBytes(r.coef, ld.coefDev, 4*ld.topK); err != nil {
-		return err
-	}
-	if err := ld.copyBytes(m.ids, ld.idsDev, 4*ld.topK); err != nil {
 		return err
 	}
 	if err := m.enqueueRouted(l, ld.mlpNormed, ld.topK); err != nil {
@@ -2696,9 +2697,6 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 		return err
 	}
 	if boundary {
-		if err := ld.appendBlockState(ld.pendingBlock, ld.blockCount); err != nil {
-			return err
-		}
 		ld.blockCount++
 	}
 	ld.hCur, ld.hNext = ld.hNext, ld.hCur
@@ -2720,7 +2718,7 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 		}
 		if captureFull {
 			if layer.sliding {
-				v, cerr := ld.downloadF32(hidden, ld.hAttn)
+				v, cerr := ld.downloadF32(hidden, inputs.h)
 				if cerr != nil {
 					return cerr
 				}
@@ -2732,16 +2730,16 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 				ptr uint64
 				ok  bool
 			}{
-				{&out.QIn, hidden, ld.qIn, true},
-				{&out.KIn, hidden, ld.kIn, true},
-				{&out.VIn, hidden, ld.vIn, true},
+				{&out.QIn, hidden, inputs.q, true},
+				{&out.KIn, hidden, inputs.k, true},
+				{&out.VIn, hidden, inputs.v, true},
 				{&out.Q, qDim, ld.qBuf, true},
 				{&out.Gate, qDim, ld.gateBuf, true},
 				{&out.Rel, layer.heads * layer.dRel, ld.relBuf, true},
 				{&out.Sinks, layer.heads, ld.sinksBuf, layer.sink.valid},
 				{&out.AttnOut, qDim, ld.attnOut, true},
-				{&out.PostAttn, hidden, ld.postAttn, true},
-				{&out.HMLP, hidden, ld.hMLP, true},
+				{&out.PostAttn, hidden, postAttn, true},
+				{&out.HMLP, hidden, mlpInput, true},
 				{&out.MLPNormed, hidden, ld.mlpNormed, true},
 				{&out.RouterLogits, ld.numExperts, ld.routerBuf, true},
 			} {
@@ -3325,46 +3323,14 @@ func (m *ResidentExperts) ForwardLoopedTokenTraceGPU(embedRow []float32, compute
 			return err
 		}
 		preLoopBlocks := ld.blockCount
-		core := ld.loopEnd - ld.loopStart
 		for l := ld.loopStart; l < ld.loopEnd; l++ {
 			if err := runLayer(l, 0, 0, false); err != nil {
 				return err
 			}
 		}
 		for pass := 1; pass < effectivePasses; pass++ {
-			if core > 0 && len(ld.hasMsg) > 0 {
-				if err := ld.copyFloats(ld.prevHidden, ld.hCur, ld.hidden); err != nil {
-					return err
-				}
-				start := preLoopBlocks + 1
-				numPrev := ld.blockCount - start
-				if numPrev < 0 {
-					numPrev = 0
-					start = ld.blockCount
-				}
-				if err := ld.appendBlockState(ld.prevHidden, ld.blockCount); err != nil {
-					return err
-				}
-				statesPtr := ld.blocks + uint64(start*ld.hidden*4)
-				for idx := 0; idx < core; idx++ {
-					if !ld.hasMsg[idx] {
-						continue
-					}
-					seg := ld.msgsAll + uint64(idx*4*ld.hidden*4)
-					if err := ld.zeroWords(seg, 4*ld.hidden); err != nil {
-						return err
-					}
-					for qi := 0; qi < 4; qi++ {
-						if ld.msgPresent == nil || !ld.msgPresent[idx*4+qi] {
-							continue
-						}
-						qp := ld.msgQueries + uint64((idx*4+qi)*ld.hidden*4)
-						op := seg + uint64(qi*ld.hidden*4)
-						if err := ld.launchBlockAttnRes(statesPtr, numPrev+1, qp, op, 1); err != nil {
-							return err
-						}
-					}
-				}
+			if err := ld.launchLoopedMessages(preLoopBlocks); err != nil {
+				return err
 			}
 			if err := ld.copyFloats(ld.hCur, ld.preLoopH, ld.hidden); err != nil {
 				return err

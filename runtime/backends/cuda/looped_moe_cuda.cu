@@ -1493,3 +1493,102 @@ extern "C" __global__ void eos_looped_f32_mmatvec_add(const float* weightF32, co
         if (accum == 1) dst[row] += v; else dst[row] = v;
     }
 }
+
+// A fixed grid also works in a captured graph. Each block owns a disjoint
+// subset of the ring and uses the scalar kernel's 256-thread dot products.
+extern "C" __global__ void eos_looped_attn_scores_dev(const float* q, const float* rel, const float* relProj,
+                                                       const void* kCache, const float* kScales, const int* posCache,
+                                                       float* scores, int kvHeads, int headDim, int dRel, int relExtent,
+                                                       const int* posPtr, const int* visitPtr, int maxLen,
+                                                       int sliding, int windowEff, int kvFormat, float attnScale) {
+    __shared__ float red[32];
+    int head = (int)blockIdx.x;
+    int kh = min(head / max((int)gridDim.x / kvHeads, 1), kvHeads - 1);
+    int limit = min(*visitPtr, maxLen);
+    int pos = *posPtr;
+    for (int ring = (int)blockIdx.y; ring < limit; ring += (int)gridDim.y) {
+        int entryPos = posCache[ring];
+        int dist = pos - entryPos;
+        bool valid = entryPos >= 0 && dist >= 0 && !(sliding && windowEff > 0 && dist >= windowEff);
+        float score = -1.0e30f;
+        if (valid) {
+            float dot = 0.0f;
+            for (int j = (int)threadIdx.x; j < headDim; j += (int)blockDim.x) {
+                dot += q[(size_t)head * headDim + j] * kv_read(kCache, kScales, ring, kvHeads, kvHeads * headDim, kh * headDim + j, kvFormat, kh);
+            }
+            score = block_sum_f(dot, red) * attnScale;
+            if (rel != 0 && relProj != 0 && dRel > 0 && relExtent > 0 && dist < relExtent) {
+                float rd = 0.0f;
+                for (int j = (int)threadIdx.x; j < dRel; j += (int)blockDim.x) {
+                    rd += rel[(size_t)head * dRel + j] * relProj[(size_t)j * relExtent + dist];
+                }
+                score += block_sum_f(rd, red);
+            }
+        }
+        if (threadIdx.x == 0) scores[(size_t)head * maxLen + ring] = score;
+    }
+}
+
+// Keep both sums in physical ring order. Compute exp and division once per
+// score in parallel, then broadcast the weights to all value channels.
+extern "C" __global__ void eos_looped_attn_values_dev(const float* scores, const float* sinks, const float* gate,
+                                                       const void* vCache, const float* vScales, float* attnOut,
+                                                       int kvHeads, int headDim, const int* visitPtr, int maxLen, int kvFormat) {
+    extern __shared__ float weights[];
+    __shared__ float mx, den;
+    __shared__ int has;
+    int head = (int)blockIdx.x;
+    int kh = min(head / max((int)gridDim.x / kvHeads, 1), kvHeads - 1);
+    int limit = min(*visitPtr, maxLen);
+    const float sentinel = -1.0e30f;
+    float* out = attnOut + (size_t)head * headDim;
+    for (int j = (int)threadIdx.x; j < headDim; j += (int)blockDim.x) out[j] = 0.0f;
+    for (int ring = (int)threadIdx.x; ring < limit; ring += (int)blockDim.x) {
+        weights[ring] = scores[(size_t)head * maxLen + ring];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bool found = sinks != 0;
+        float peak = found ? sinks[head] : sentinel;
+        for (int ring = 0; ring < limit; ring++) {
+            float s = weights[ring];
+            if (s > sentinel) {
+                if (!found || s > peak) peak = s;
+                found = true;
+            }
+        }
+        mx = peak;
+        has = found;
+    }
+    __syncthreads();
+    if (!has) return;
+    for (int ring = (int)threadIdx.x; ring < limit; ring += (int)blockDim.x) {
+        float s = weights[ring];
+        if (s > sentinel) weights[ring] = expf(s - mx);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        if (sinks != 0) total += expf(sinks[head] - mx);
+        for (int ring = 0; ring < limit; ring++) {
+            if (weights[ring] > sentinel) total += weights[ring];
+        }
+        den = total;
+    }
+    __syncthreads();
+    if (!(den > 0.0f)) return;
+    for (int ring = (int)threadIdx.x; ring < limit; ring += (int)blockDim.x) {
+        if (weights[ring] > sentinel) weights[ring] /= den;
+    }
+    __syncthreads();
+    for (int j = (int)threadIdx.x; j < headDim; j += (int)blockDim.x) {
+        float acc = 0.0f;
+        for (int ring = 0; ring < limit; ring++) {
+            float w = weights[ring];
+            if (w <= sentinel) continue;
+            acc += w * kv_read(vCache, vScales, ring, kvHeads, kvHeads * headDim, kh * headDim + j, kvFormat, kh);
+        }
+        if (gate != 0) acc *= sigmoid_f(gate[(size_t)head * headDim + j]);
+        out[j] = acc;
+    }
+}

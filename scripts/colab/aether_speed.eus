@@ -1,0 +1,17 @@
+param eos: string = "/content/eos"
+param baseline: string = "/content/eos"
+param cache: string = "/content/max"
+param root: string = "/content/aether-mini"
+param adapter: string = "/content/aether-mini/mini-q4.eosn"
+param max_out: string = "/content/max-many"
+param mini_out: string = "/content/mini-long"
+
+pipeline "aether_speed" {
+  exec "max_streams" {
+    argv = ["python3", "scripts/colab/aether_max_speed.py", "--eos", eos, "--cache", cache, "--out", max_out, "--arms", "base,batch2,batch4,batch8,batch16"]
+  }
+  verify "mini_parity" {
+    after max_streams
+    argv = ["python3", "scripts/colab/aether_mini_speed.py", "--eos", eos, "--baseline", baseline, "--root", root, "--adapter", adapter, "--out", mini_out]
+  }
+}

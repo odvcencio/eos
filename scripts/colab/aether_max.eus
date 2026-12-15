@@ -1,0 +1,22 @@
+param eos: string = "/content/eos"
+param cache: string = "/content/max"
+param control: string = "/content/control/max-short/fit/adapter.json"
+param out: string = "/content/max-continued"
+
+pipeline "aether_max" {
+  exec "prepare" {
+    argv = ["python3", "scripts/colab/aether_max_expand.py", "--stage", "prepare", "--eos", eos, "--cache", cache, "--control", control, "--out", out]
+  }
+  exec "trace" {
+    after prepare
+    argv = ["python3", "scripts/colab/aether_max_expand.py", "--stage", "trace", "--eos", eos, "--cache", cache, "--control", control, "--out", out]
+  }
+  exec "fit" {
+    after prepare, trace
+    argv = ["python3", "scripts/colab/aether_max_expand.py", "--stage", "fit", "--eos", eos, "--cache", cache, "--control", control, "--out", out]
+  }
+  verify "evaluate" {
+    after prepare, trace, fit
+    argv = ["python3", "scripts/colab/aether_max_expand.py", "--stage", "evaluate", "--eos", eos, "--cache", cache, "--control", control, "--out", out]
+  }
+}

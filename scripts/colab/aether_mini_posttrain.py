@@ -283,9 +283,9 @@ def checkpoint_step(path):
     return struct.unpack_from("<Q", header, 12)[0]
 
 
-def train(eos, root, steps):
+def train(eos, root, steps, *, continuation=None):
     check_base(root)
-    data = training_data()
+    data = training_data() if continuation is None else continuation[1]
     digest = hashlib.sha256(data.encode()).hexdigest()
     ckpt = root / "mini.eosckpt"
     config = root / "recipe.json"
@@ -311,9 +311,9 @@ def train(eos, root, steps):
         "--grad-accum",
         "2",
         "--lr",
-        "0.00015",
+        "0.00015" if continuation is None else "0.00008",
         "--min-lr",
-        "0.00002",
+        "0.00002" if continuation is None else "0.000008",
         "--warmup",
         "4",
         "--lambda-kl",
@@ -338,11 +338,29 @@ def train(eos, root, steps):
         "--json",
     ]
     recipe = dict(base=BASE, corpus_sha256=digest, options=options)
+    source = ckpt
+    if continuation is not None:
+        parent = continuation[0].resolve()
+        parent_ckpt = parent / "mini.eosckpt"
+        if parent == root.resolve() or (ckpt.exists() and ckpt.samefile(parent_ckpt)):
+            raise ValueError("continue into a separate output directory")
+        previous = json.loads((parent / "recipe.json").read_text())
+        if previous["base"] != BASE:
+            raise ValueError("wrong parent model")
+        previous_steps = checkpoint_step(parent_ckpt)
+        if previous_steps >= steps:
+            raise ValueError("continuation requires a larger total step count")
+        recipe.update(
+            parent_steps=previous_steps,
+            parent_sha256=hashlib.sha256(parent_ckpt.read_bytes()).hexdigest(),
+        )
+        if not ckpt.exists():
+            source = parent_ckpt
     if ckpt.exists() and (
         not config.exists() or json.loads(config.read_text()) != recipe
     ):
         raise ValueError("use a new directory for a different training recipe")
-    done = checkpoint_step(ckpt) if ckpt.exists() else 0
+    done = checkpoint_step(source) if source.exists() else 0
     if steps < 1 or done > steps:
         raise ValueError(f"requested {steps} total steps, checkpoint already at {done}")
     config.write_text(json.dumps(recipe, indent=2))
@@ -362,8 +380,8 @@ def train(eos, root, steps):
             "--out",
             str(root / f"mini-{fmt}.eosn"),
         ]
-        if ckpt.exists():
-            cmd.extend(["--resume", str(ckpt)])
+        if source.exists():
+            cmd.extend(["--resume", str(source)])
         log = root / f"step-{steps}-{fmt}.log"
         with log.open("w") as out:
             with subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE) as proc:
@@ -384,6 +402,7 @@ def train(eos, root, steps):
             or "cuda" not in report["backend"].lower()
         ):
             raise ValueError("check the Mini geometry, trainer state and GPU backend")
+        source = ckpt
         report["completed_steps"] = steps
         report["file_sha256"] = hashlib.sha256(
             (root / f"mini-{fmt}.eosn").read_bytes()
@@ -410,7 +429,7 @@ def score(row, text):
     return value == row["answer"]
 
 
-def evaluate(eos, root, variant, cases, prefix):
+def evaluate(eos, root, variant, cases, prefix, *, adapter=None):
     out = root / f"{prefix}eval-{variant}.json"
     command = [
         str(eos),
@@ -431,7 +450,9 @@ def evaluate(eos, root, variant, cases, prefix):
         "--max-length",
         "1024",
     ]
-    if variant != "base":
+    if adapter is not None:
+        command.extend(["--moe-needle", str(adapter)])
+    elif variant != "base":
         command.extend(["--moe-needle", str(root / f"mini-{variant}.eosn")])
     server = root / f"{prefix}serve-{variant}.log"
     with server.open("w") as log:
