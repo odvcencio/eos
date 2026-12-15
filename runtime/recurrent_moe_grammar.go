@@ -201,6 +201,34 @@ func (g *recurrentMoEGrammar) advance(piece string, commit bool) (valid, complet
 	return len(start) > 0, complete
 }
 
+type moeGrammarPiece struct {
+	id   int32
+	text string
+}
+
+// Group decoded pieces by first byte. Schema punctuation and enum choices
+// usually admit only a few groups. Use the actual IDs, including sparse IDs.
+type moeGrammarVocab [256][]moeGrammarPiece
+
+func indexMoEGrammarVocab(tok *HFBPETokenizer) *moeGrammarVocab {
+	index := new(moeGrammarVocab)
+	add := func(id int32) {
+		text := tok.DecodeWithOptions([]int32{id}, true)
+		if id >= 0 && text != "" {
+			index[text[0]] = append(index[text[0]], moeGrammarPiece{id, text})
+		}
+	}
+	for id := range tok.idToToken {
+		add(id)
+	}
+	for id := range tok.addedByID {
+		if _, ok := tok.idToToken[id]; !ok {
+			add(id)
+		}
+	}
+	return index
+}
+
 // Check the unconstrained winner first. If masked, only decode candidates
 // that could beat the best valid token found so far. Never edit shared logits.
 func (g *recurrentMoEGrammar) pick(logits []float32, tokenizer *HFBPETokenizer, end int32, stop []int32) (int32, error) {
@@ -228,17 +256,43 @@ func (g *recurrentMoEGrammar) pick(logits []float32, tokenizer *HFBPETokenizer, 
 	}
 	best = -1
 	var winner string
-	for id, v := range logits {
-		if best >= 0 && v <= logits[best] {
-			continue
+	if tokenizer != nil && tokenizer.grammarVocab != nil {
+		index := tokenizer.grammarVocab()
+		for b, group := range index {
+			if len(group) == 0 {
+				continue
+			}
+			// Check one raw byte, including a pending UTF-8 continuation,
+			// with the same prefix rules as a single-byte token.
+			if valid, _ := g.advance(string([]byte{byte(b)}), false); !valid {
+				continue
+			}
+			for _, p := range group {
+				id := p.id
+				if int(id) >= len(logits) || id == end || slices.Contains(stop, id) {
+					continue
+				}
+				if best >= 0 && (logits[id] < logits[best] || (logits[id] == logits[best] && id >= best)) {
+					continue
+				}
+				if ok, _ := g.advance(p.text, false); ok {
+					best, winner = id, p.text
+				}
+			}
 		}
-		text := piece(int32(id))
-		if text == "" {
-			continue
-		}
-		if ok, _ := g.advance(text, false); ok {
-			best = int32(id)
-			winner = text
+	} else {
+		for id, v := range logits {
+			if best >= 0 && v <= logits[best] {
+				continue
+			}
+			text := piece(int32(id))
+			if text == "" {
+				continue
+			}
+			if ok, _ := g.advance(text, false); ok {
+				best = int32(id)
+				winner = text
+			}
 		}
 	}
 	if best < 0 {

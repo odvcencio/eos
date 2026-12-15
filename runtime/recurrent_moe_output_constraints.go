@@ -150,9 +150,13 @@ func (req *recurrentMoECompletionRequest) forcedToolPattern(choice string) (stri
 	return strings.Join(patterns, "|"), nil
 }
 
+func moeSchemaInstruction(format json.RawMessage) string {
+	return "Return only compact JSON matching this response format. Use sorted property names. " + string(format)
+}
+
 // Keep structured output out of the free-text reasoning and XML parsers.
 func (req *recurrentMoECompletionRequest) constrainChat() {
-	directive := "Return only compact JSON matching this response format. Use sorted property names. " + string(req.ResponseFormat)
+	directive := moeSchemaInstruction(req.ResponseFormat)
 	if req.forcedTool {
 		tools, _ := json.Marshal(req.Tools)
 		directive = `Select exactly one function and output only {"name":"FUNCTION","arguments":{...}} with sorted argument keys. Tool choice: ` + string(req.ToolChoice) + " Functions: " + string(tools)

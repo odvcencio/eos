@@ -1196,67 +1196,32 @@ func loopedBenchGenerate(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPET
 	if maxNew <= 0 {
 		maxNew = 32
 	}
-	if temperature > 0 {
-		res, err := loopedGenerateTokens(ctx, dec, tok, promptIDs, loopedGenerationOptions{
-			MaxNewTokens:   maxNew,
-			Temperature:    temperature,
-			TopK:           topK,
-			TopP:           topP,
-			Seed:           seed,
-			Speculative:    speculative,
-			UseSpeculative: useSpeculative,
-		})
-		if err != nil {
-			return loopedBenchGenResult{}, err
-		}
-		tokenIDs := make([]int, 0, len(res.TokenIDs))
-		for _, id := range res.TokenIDs {
-			tokenIDs = append(tokenIDs, int(id))
-		}
-		return loopedBenchGenResult{
-			TokenIDs:     tokenIDs,
-			Text:         res.Text,
-			PromptTokens: len(promptIDs),
-			Elapsed:      res.Elapsed,
-			FirstToken:   res.FirstToken,
-		}, nil
-	}
-	promptInts := sanitizeLoopedPromptIDs(promptIDs, dec)
-	eosInts := loopedEOSInts(dec, tok)
-	eosSet := make(map[int]struct{}, len(eosInts))
-	for _, v := range eosInts {
-		eosSet[v] = struct{}{}
-	}
-	state := dec.NewState()
-	started := time.Now()
-	var out []int
-	var err error
-	if useSpeculative {
-		out, _, err = dec.GenerateSpeculative(state, promptInts, maxNew, eosInts, speculative)
-	} else {
-		out, err = dec.GenerateGreedy(state, promptInts, maxNew, eosInts)
-	}
-	elapsed := time.Since(started)
+	res, err := loopedGenerateTokens(ctx, dec, tok, promptIDs, loopedGenerationOptions{
+		MaxNewTokens:   maxNew,
+		Temperature:    temperature,
+		TopK:           topK,
+		TopP:           topP,
+		Seed:           seed,
+		Speculative:    speculative,
+		UseSpeculative: useSpeculative,
+		StopStrings:    moeInfillStops(tok, promptIDs),
+	})
 	if err != nil {
 		return loopedBenchGenResult{}, err
 	}
-	filtered := make([]int, 0, len(out))
-	for _, v := range out {
-		if _, isEOS := eosSet[v]; isEOS {
-			continue
-		}
-		filtered = append(filtered, v)
+	tokenIDs := make([]int, len(res.TokenIDs))
+	for i, id := range res.TokenIDs {
+		tokenIDs[i] = int(id)
 	}
-	firstToken := elapsed
-	if len(out) > 0 {
-		firstToken = elapsed / time.Duration(len(out))
+	if tok == nil {
+		res.Text = loopedBenchDecode(tok, tokenIDs)
 	}
 	return loopedBenchGenResult{
-		TokenIDs:     filtered,
-		Text:         loopedBenchDecode(tok, filtered),
+		TokenIDs:     tokenIDs,
+		Text:         res.Text,
 		PromptTokens: len(promptIDs),
-		Elapsed:      elapsed,
-		FirstToken:   firstToken,
+		Elapsed:      res.Elapsed,
+		FirstToken:   res.FirstToken,
 	}, nil
 }
 
@@ -1600,7 +1565,7 @@ func RunRecurrentMoECodeBench(ctx context.Context, model RecurrentMoEServerModel
 		res, err := model.Decoder.Generate(ctx, prompt, GenerateOptions{
 			MaxNewTokens: maxNew, Tokenizer: model.Tokenizer, Temperature: opts.Temperature,
 			TopK: opts.TopK, TopP: opts.TopP, Seed: opts.Seed,
-			StopStrings: recurrentInfillStops(model.Tokenizer, prompt),
+			StopStrings: moeInfillStops(model.Tokenizer, prompt),
 		}, func(chunk string) error {
 			if first == 0 && chunk != "" {
 				first = time.Since(start)

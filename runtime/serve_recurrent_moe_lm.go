@@ -142,7 +142,7 @@ type recurrentMoECompletionRequest struct {
 
 // Some code tokenizers label file separators as ordinary vocabulary.
 // Stop strings also hide the separator in streaming and batched output.
-func recurrentInfillStops(tok *HFBPETokenizer, prompt []int32) []string {
+func moeInfillStops(tok *HFBPETokenizer, prompt []int32) []string {
 	suffix, ok := moeInfillSuffix(tok, prompt)
 	if !ok {
 		return nil
@@ -256,7 +256,7 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 			stopIDs = append(stopIDs, id)
 		}
 	} else if req.grammar == nil {
-		stops = append(stops, recurrentInfillStops(model.Tokenizer, input)...)
+		stops = append(stops, moeInfillStops(model.Tokenizer, input)...)
 	}
 	if profile != nil || req.BestOf > 1 || req.Samples > 1 || strings.TrimSpace(req.TTCMode) != "" || len(req.Needles) > 0 || req.AutoNeedles {
 		if req.grammar != nil {

@@ -1,0 +1,185 @@
+package eosruntime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestLoopedPromptCacheEditsAndTurns(t *testing.T) {
+	dec := buildLoopedServeTestDecoder(t)
+	cold := buildLoopedServeTestDecoder(t)
+	tok := buildLoopedServeTestTokenizer(t)
+	slot := &loopedMoELMSlot{model: LoopedMoEServerModel{Decoder: dec, Tokenizer: tok, PrefixCache: true}}
+	defer slot.close()
+	for _, tc := range []struct {
+		prompt []int32
+		want   int
+		temp   float64
+	}{
+		{[]int32{1, 2, 3, 4, 5, 6}, 0, 0},
+		{[]int32{1, 2, 3, 4, 5, 6}, 5, 0.8},
+		{[]int32{1, 2, 3, 4, 5, 6, 7, 8}, 5, 0},
+		{[]int32{1, 2, 3, 7, 6, 5}, 0, 0},
+		{[]int32{1, 2, 3, 8, 9}, 3, 0.6},
+		{[]int32{1, 2, 3}, 0, 0},
+		{[]int32{8, 7, 6, 5, 4}, 0, 0},
+		{[]int32{8}, 0, 0},
+		{[]int32{4, 1, 3, 2}, 0, 0},
+		{[]int32{4, 6, 7, 8, 9, 2, 3, 4}, 0, 0},
+		{[]int32{4, 6, 7, 8, 9, 2, 3, 4, 5}, 7, 0},
+	} {
+		hit := -1
+		opts := loopedGenerationOptions{MaxNewTokens: 7, Seed: 12, Temperature: tc.temp, cacheHit: func(n int) { hit = n }}
+		got, _, err := slot.generate(context.Background(), tc.prompt, opts)
+		if err != nil || hit != tc.want {
+			t.Fatalf("prompt %v hit %d, want %d, err %v", tc.prompt, hit, tc.want, err)
+		}
+		want, err := loopedGenerateTokens(context.Background(), cold, tok, tc.prompt, opts)
+		if err != nil || !slices.Equal(got.TokenIDs, want.TokenIDs) || got.Text != want.Text || got.PromptTokens != len(tc.prompt) {
+			t.Fatalf("warm %+v cold %+v err %v", got, want, err)
+		}
+	}
+	prompt := []int32{2, 3, 4, 5}
+	var hit int
+	opts := loopedGenerationOptions{MaxNewTokens: 2, cacheHit: func(n int) { hit = n }}
+	if _, _, err := slot.generate(context.Background(), prompt, opts); err != nil {
+		t.Fatal(err)
+	}
+	dec.needlePaused = !dec.needlePaused
+	if _, _, err := slot.generate(context.Background(), prompt, opts); err != nil || hit != 0 {
+		t.Fatalf("adapter changed, hit %d err %v", hit, err)
+	}
+	opts.UseSpeculative = true
+	if _, _, err := slot.generate(context.Background(), prompt, opts); err != nil || slot.cache.state != nil {
+		t.Fatalf("speculative bypass retained a branch: %v", err)
+	}
+}
+
+type loopedFlushRecorder struct {
+	*httptest.ResponseRecorder
+	atFlush func()
+}
+
+func (w *loopedFlushRecorder) Flush() { w.atFlush(); w.ResponseRecorder.Flush() }
+
+func TestServeLoopedLiveStream(t *testing.T) {
+	for _, spec := range []bool{false, true} {
+		mock := &loopedMoEFastMockExecutor{}
+		dec, tok, _ := buildLoopedMoEFastTestFixture(t, mock)
+		mock.greedySeq = tok.Encode("A🌍STOPextra")
+		slot := &loopedMoELMSlot{model: LoopedMoEServerModel{Decoder: dec, Tokenizer: tok, Speculative: LoopedSpeculativeConfig{EnablePromptLookup: spec}}}
+		var first int
+		w := &loopedFlushRecorder{ResponseRecorder: httptest.NewRecorder(), atFlush: func() {
+			if first == 0 {
+				first = mock.decodeGreedyCalls
+			}
+		}}
+		r := httptest.NewRequest("POST", "/v1/completions", nil)
+		(&EmbedServer{}).handleLoopedMoECompletion(w, r, "mini", slot, []byte(`{"prompt":"a","stream":true,"max_tokens":24,"stop":["STOP"]}`))
+		if first != 1 || mock.decodeGreedyCalls != len(tok.Encode("A🌍STOP")) {
+			t.Fatalf("spec %v first flush after %d steps, total %d, body %s", spec, first, mock.decodeGreedyCalls, w.Body)
+		}
+		text := ""
+		for _, line := range strings.Split(w.Body.String(), "\n") {
+			if !strings.HasPrefix(line, "data: {") {
+				continue
+			}
+			var event struct {
+				Choices []struct {
+					Text string `json:"text"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil || len(event.Choices) != 1 {
+				t.Fatal(line, err)
+			}
+			text += event.Choices[0].Text
+		}
+		if text != "A🌍" || !strings.HasSuffix(w.Body.String(), "data: [DONE]\n\n") {
+			t.Fatalf("text %q stream %s", text, w.Body)
+		}
+		if w.Result().Trailer.Get("X-Eos-Latency-Ms") == "" {
+			t.Fatal("missing stream timing trailer")
+		}
+	}
+}
+
+func TestLoopedStreamWriteFailure(t *testing.T) {
+	for _, spec := range []bool{false, true} {
+		mock := &loopedMoEFastMockExecutor{}
+		dec, tok, _ := buildLoopedMoEFastTestFixture(t, mock)
+		mock.greedySeq = tok.Encode("never finish")
+		_, err := loopedGenerateTokens(context.Background(), dec, tok, []int32{1}, loopedGenerationOptions{
+			MaxNewTokens: 10, Speculative: LoopedSpeculativeConfig{EnablePromptLookup: spec}, emit: func(string) error { return context.Canceled },
+		})
+		if !errors.Is(err, context.Canceled) || mock.decodeGreedyCalls != 1 {
+			t.Fatalf("steps %d err %v", mock.decodeGreedyCalls, err)
+		}
+	}
+}
+
+func TestLoopedInfillEchoAcrossServingAndEvaluation(t *testing.T) {
+	mock := &loopedMoEFastMockExecutor{}
+	dec, tok, _ := buildLoopedMoEFastTestFixture(t, mock)
+	const body = "work()\n"
+	const suffix = "return value\n"
+	mock.greedySeq = tok.Encode(body + suffix + "extra")
+	for _, spec := range []bool{false, true} {
+		prompt := encodeCompletionPrompt(tok, "func f() {\n", suffix)
+		cfg := LoopedSpeculativeConfig{EnablePromptLookup: spec}
+		gen, err := loopedBenchGenerate(context.Background(), dec, tok, prompt, 48, 0, 0, 0, 0, spec, cfg)
+		if err != nil || gen.Text != body || gen.FirstToken <= 0 || gen.FirstToken > gen.Elapsed {
+			t.Fatalf("evaluation: %+v err=%v", gen, err)
+		}
+		slot := &loopedMoELMSlot{model: LoopedMoEServerModel{Decoder: dec, Tokenizer: tok, Speculative: cfg}}
+		r := httptest.NewRequest(http.MethodPost, "/v1/completions", nil)
+		w := httptest.NewRecorder()
+		(&EmbedServer{}).handleLoopedMoECompletion(w, r, "mini", slot, []byte(`{"prompt":"func f() {\n","suffix":"return value\n","max_tokens":48}`))
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"text":"work()\n"`) || !strings.Contains(w.Body.String(), `"stop_reason":"stop_string"`) {
+			t.Fatalf("response: %d %s", w.Code, w.Body)
+		}
+	}
+}
+
+type failingLoopedReset struct{ *loopedMoEFastMockExecutor }
+
+func (f failingLoopedReset) ResetLoopedStateGPU() error { return errors.New("reset failed") }
+
+func TestLoopedFailedResetNeverReadsPreviousState(t *testing.T) {
+	mock := &loopedMoEFastMockExecutor{}
+	dec, tok, _ := buildLoopedMoEFastTestFixture(t, mock)
+	dec.deviceExec = failingLoopedReset{mock}
+	for _, c := range []*loopedPromptCache{nil, {}} {
+		if _, err := loopedGenerateTokens(context.Background(), dec, tok, []int32{1, 2, 3}, loopedGenerationOptions{cache: c}); err == nil || mock.decodeGreedyCalls != 0 || mock.prefillCalls != 0 {
+			t.Fatalf("reset failure was ignored: %v, %+v", err, mock)
+		}
+	}
+}
+
+func TestServeLoopedSchema(t *testing.T) {
+	mock := &loopedMoEFastMockExecutor{}
+	dec, tok, _ := buildLoopedMoEFastTestFixture(t, mock)
+	mock.goodToks = tok.Encode("{}")
+	slot := &loopedMoELMSlot{model: LoopedMoEServerModel{Decoder: dec, Tokenizer: tok, Speculative: LoopedSpeculativeConfig{EnablePromptLookup: true}}}
+	for _, tc := range []struct {
+		extra  string
+		status int
+	}{
+		{`"max_tokens":2`, 200}, {`"max_tokens":2,"stream":true`, 200},
+		{`"max_tokens":1,"stream":true`, 422}, {`"max_tokens":1`, 422},
+		{`"temperature":0.8`, 400}, {`"stop":["}"]`, 400}, {`"best_of":3`, 400}, {`"suffix":"foo"`, 400},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/completions", nil)
+		w := httptest.NewRecorder()
+		body := `{"prompt":"a","response_format":{"type":"json_schema","json_schema":{"name":"empty","strict":true,"schema":{"type":"object","properties":{},"additionalProperties":false,"required":[]}}},` + tc.extra + "}"
+		(&EmbedServer{}).handleLoopedMoECompletion(w, r, "mini", slot, []byte(body))
+		if w.Code != tc.status || (w.Code == 200 && !strings.Contains(w.Body.String(), `"text":"{}"`)) || (w.Code != 200 && strings.Contains(w.Body.String(), "data: ")) {
+			t.Fatalf("%s: %d %s", tc.extra, w.Code, w.Body)
+		}
+	}
+}

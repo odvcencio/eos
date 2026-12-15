@@ -79,7 +79,7 @@ func TestRecurrentMoEInfillSuffixEcho(t *testing.T) {
 	const prefix = "func compute() {\n"
 	const suffix = "    return value\n"
 	prompt := encodeCompletionPrompt(tok, prefix, suffix)
-	stops := recurrentInfillStops(tok, prompt)
+	stops := moeInfillStops(tok, prompt)
 	if !slices.Contains(stops, suffix) {
 		t.Fatalf("missing supplied suffix: %q", stops)
 	}
@@ -94,11 +94,11 @@ func TestRecurrentMoEInfillSuffixEcho(t *testing.T) {
 		t.Fatalf("suffix leaked: %q, found=%t", got, found)
 	}
 	for _, s := range []string{"\n", "}\n", "    return value", "    return\n", strings.Repeat("a b\n", 150)} {
-		if slices.Contains(recurrentInfillStops(tok, encodeCompletionPrompt(tok, prefix, s)), s) {
+		if slices.Contains(moeInfillStops(tok, encodeCompletionPrompt(tok, prefix, s)), s) {
 			t.Errorf("overbroad suffix stop %q", s)
 		}
 	}
-	if stops := recurrentInfillStops(tok, tok.Encode(prefix+suffix)); len(stops) > 0 {
+	if stops := moeInfillStops(tok, tok.Encode(prefix+suffix)); len(stops) > 0 {
 		t.Fatalf("plain prompt got stops: %q", stops)
 	}
 }

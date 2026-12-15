@@ -136,10 +136,11 @@ The CLI reports `bert_memory` for the fast path. A running server exposes the sa
 
 Add `weight_bytes`, `scratch_bytes` and `workspace_bytes` to count the retained GPU buffers. The token table is already included in either GPU weights or pinned host memory. Driver, allocator and library overhead are outside this count.
 
-### Route Aether Mini infill and evaluate Aether Max
+### Serve Aether Mini and Max
 
 ```sh
-eos serve --moe-dir "$mini" --moe-needle "$adapter" --moe-needle-infill-only
+eos serve --moe-dir "$mini" --moe-alias mini --moe-prefix-cache \
+  --moe-needle "$adapter" --moe-needle-infill-only
 eos eval-code --moe-dir "$max_revision_dir" --backend cuda --expert-format tq3 \
   --kv-format fp16 --recurrent-moe-ple-prefetch-workers 4 --lang python --json
 ```
@@ -150,7 +151,40 @@ For Mini, `eos moe generate` and `eos moe bench` size the attention cache from t
 
 To compare Mini decoding modes, run `eos moe bench` with the same input and token budget for `--speculative off`, `prompt`, `loop` and `auto`. Prefill includes the first prediction. The decode rate counts subsequent tokens only. Each run processes the prompt once. Compare total time and generated token IDs across modes. Prompt lookup reads prior text without saving the decoder. A loop draft saves state for rollback and still needs full verification.
 
-For Max, send a plain prefix and a nonempty `suffix` to `/v1/completions` with a tokenizer that supports infill. Max stops at the next file or infill marker. It also stops on an exact copy of a supplied suffix that ends in a newline, contains at least two whitespace-separated fields and fits in 128 tokens. This also applies to streamed infill and `eval-code`. A preformatted infill prompt already includes the suffix, so omit the separate field. Chat and constrained output reject a separate suffix.
+For either model, send a plain prefix and a nonempty `suffix` to `/v1/completions` with a tokenizer that supports infill. Generation stops at the next file or infill marker. It also stops on an exact copy of a supplied suffix that ends in a newline, contains at least two whitespace-separated fields and fits in 128 tokens. This also applies to streamed infill and `eval-code`. A preformatted infill prompt already includes the suffix, so omit the separate field. Chat and constrained output reject a separate suffix.
+
+For follow-up requests on a trusted local server, keep the common prompt text at the beginning. Check `X-Eos-Cached-Prompt-Tokens` to see how much work the server reused. Both caches are opt-in and retain prompt state across requests to the same model. Leave them off when separate users need isolated sessions.
+
+- On CPU and CUDA, Mini's `--moe-prefix-cache` saves one prefix, then recomputes at least the final prompt token. After an edit it learns the common prefix for the next request. Switching adapters, speculative decoding and multiple candidates invalidate the cache.
+- For serial Max serving with resident prefill, combine `--recurrent-moe-continuation-cache --recurrent-moe-prefix-cache-mib 256 --recurrent-moe-max-batch 1`. Max reuses complete prefill blocks as the conversation grows. On CUDA it saves a shorter prompt after a second identical request. Only exact retries can reuse a partial block. For concurrent independent requests, leave continuation caching off and use batching.
+
+Send `"stream": true` for live text. Mini holds back partial UTF-8 characters and potential stop strings. For live streams, read `X-Eos-Latency-Ms` and `X-Eos-Tokens-Per-Sec` from the HTTP trailers. Multi-candidate selection and strict JSON wait until the result is ready.
+
+Mini and Max accept the same strict JSON schema subset on `/v1/completions` and `/v1/chat/completions`. Use a named root object, require all properties and set `additionalProperties` to `false`. For example, include these fields in a request.
+
+```json
+{
+  "model": "mini",
+  "prompt": "Is 17 prime? Return a JSON object with a boolean answer.",
+  "temperature": 0,
+  "max_tokens": 32,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "answer",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"answer": {"type": "boolean"}},
+        "required": ["answer"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+Use greedy decoding with one candidate and no stop strings, tools or suffix. If the token budget expires before the object closes, both endpoints return HTTP 422 before sending partial JSON. Validate the answer separately from its format.
 
 For Max, point `--moe-dir` at the prepared checkpoint directory containing `config.json`. Add `--recurrent-moe-model owner/repo@revision` if the cache lacks source metadata. Missing n-gram rows may require network access. Compare cold and warm runs separately. On CUDA, `--recurrent-moe-expert-uva-banks N` puts N expert banks in pinned host memory. The recurrent report marks teacher-forced scoring as skipped. Its syntax and pattern scores measure generated text. Use `--exec-tasks` only in an isolated environment because it executes generated code.
 

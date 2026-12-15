@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -28,6 +29,7 @@ type HFBPETokenizer struct {
 	eosTokenID         *int32
 	trailingSpecialIDs []int32
 	maxVocabID         int32
+	grammarVocab       func() *moeGrammarVocab
 }
 
 type bpePair struct {
@@ -171,6 +173,11 @@ func LoadHFBPETokenizerFromBytes(data []byte) (*HFBPETokenizer, error) {
 		}
 	}
 	tok.trailingSpecialIDs = tok.parsePostProcessorTrailingIDs(raw.PostProcessor)
+	// Only Mini and Max constrained decoding need this index. Build it
+	// once on the first masked readout, never during ordinary generation.
+	if len(tok.idToToken) >= 4096 {
+		tok.grammarVocab = sync.OnceValue(func() *moeGrammarVocab { return indexMoEGrammarVocab(tok) })
+	}
 
 	return tok, nil
 }

@@ -14,7 +14,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"m31labs.dev/eos/runtime/backend"
 )
@@ -35,6 +34,7 @@ type LoopedMoEServerModel struct {
 	MaxContext       int
 	Needle           *MoENeedleV3
 	NeedleInfillOnly bool
+	PrefixCache      bool
 	Speculative      LoopedSpeculativeConfig
 	CloseDevice      func() error
 }
@@ -44,6 +44,7 @@ type loopedMoELMSlot struct {
 	model      LoopedMoEServerModel
 	mu         sync.Mutex
 	closed     bool
+	cache      loopedPromptCache
 	requests   atomic.Int64
 	tokensOut  atomic.Int64
 	errors     atomic.Int64
@@ -51,6 +52,10 @@ type loopedMoELMSlot struct {
 }
 
 type loopedGenerationOptions struct {
+	emit           func(string) error
+	cache          *loopedPromptCache
+	cacheHit       func(int)
+	grammar        *recurrentMoEGrammar
 	Infill         bool
 	MaxNewTokens   int
 	Temperature    float64
@@ -81,6 +86,7 @@ type loopedGenerationResult struct {
 }
 
 type loopedCompletionParams struct {
+	grammar     *recurrentMoEGrammar
 	Chat        bool
 	PromptIDs   []int32
 	MaxTokens   int
@@ -110,6 +116,9 @@ func openLoopedMoELMSlots(models map[string]LoopedMoEServerModel) (map[string]*l
 		}
 		if model.NeedleInfillOnly && model.Needle == nil {
 			return nil, fmt.Errorf("infill-only routing requires a needle for looped MoE LM %q", alias)
+		}
+		if model.PrefixCache && !model.Decoder.supportsPromptCache() {
+			return nil, fmt.Errorf("Mini prefix caching requires a CPU or CUDA decoder for %q", alias)
 		}
 		if model.Needle != nil {
 			if err := model.Decoder.AttachNeedle(model.Needle); err != nil {
@@ -178,6 +187,7 @@ func (slot *loopedMoELMSlot) close() error {
 		return nil
 	}
 	slot.closed = true
+	slot.cache = loopedPromptCache{}
 	if slot.model.CloseDevice != nil {
 		return slot.model.CloseDevice()
 	}
@@ -247,66 +257,6 @@ func loopedEOSInts(dec *LoopedMoEDecoder, tok *HFBPETokenizer) []int {
 		}
 	}
 	return out
-}
-
-func runLoopedGreedyStreaming(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenizer, state *LoopedMoEState, promptInts []int, maxNew int, eosSet map[int]struct{}, stopStrings []string, start time.Time) (loopedGenerationResult, error) {
-	nextTok, err := dec.PrefillGreedy(state, promptInts)
-	if err != nil {
-		return loopedGenerationResult{}, err
-	}
-	var tokens []int32
-	text := ""
-	stopReason := "max_tokens"
-	stopped := false
-	var firstToken time.Duration
-	for step := 0; step < maxNew; step++ {
-		if err := ctx.Err(); err != nil {
-			return loopedGenerationResult{}, err
-		}
-		if step == 0 {
-			firstToken = time.Since(start)
-		}
-		if _, isEOS := eosSet[nextTok]; isEOS {
-			stopReason = "eos_token"
-			break
-		}
-		tokens = append(tokens, int32(nextTok))
-		if tok != nil && len(stopStrings) > 0 {
-			text = tok.Decode(tokens)
-			if trimmed, hit := trimStopString(text, stopStrings); hit {
-				text = trimmed
-				stopReason = "stop_string"
-				stopped = true
-				break
-			}
-		}
-		if step == maxNew-1 {
-			break
-		}
-		nextTok, err = dec.DecodeStepGreedy(state, nextTok)
-		if err != nil {
-			return loopedGenerationResult{}, err
-		}
-	}
-	elapsed := time.Since(start)
-	if firstToken == 0 {
-		firstToken = elapsed
-	}
-	if tok != nil && !stopped {
-		text = tok.Decode(tokens)
-		if trimmed, hit := trimStopString(text, stopStrings); hit {
-			text = trimmed
-			stopReason = "stop_string"
-		}
-	}
-	return loopedGenerationResult{
-		TokenIDs:     tokens,
-		Text:         text,
-		PromptTokens: len(promptInts),
-		StopReason:   stopReason,
-		FirstToken:   firstToken,
-		Elapsed:      elapsed,
-	}, nil
 }
 
 func loopedCandidatePassesSyntax(promptText, completion string) bool {
@@ -444,7 +394,24 @@ func loopedGenerateTokens(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPE
 	}
 	promptInts := sanitizeLoopedPromptIDs(promptIDs, dec)
 	start := time.Now()
-	state := dec.NewState()
+	var state *LoopedMoEState
+	if opts.cache != nil {
+		var err error
+		var hit int
+		state, promptInts, hit, err = opts.cache.prepare(dec, promptInts, maxNew)
+		if err != nil {
+			return loopedGenerationResult{}, err
+		}
+		if opts.cacheHit != nil {
+			opts.cacheHit(hit)
+		}
+	} else {
+		var err error
+		state, err = dec.newStateChecked()
+		if err != nil {
+			return loopedGenerationResult{}, err
+		}
+	}
 	eosInts := loopedEOSInts(dec, tok)
 	eosSet := make(map[int]struct{}, len(eosInts))
 	for _, v := range eosInts {
@@ -670,162 +637,134 @@ func loopedGenerateTokens(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPE
 		return selected, nil
 	}
 
-	if opts.Temperature <= 0 {
-		if opts.BestOf <= 1 && !opts.UseSpeculative && !loopedSpeculativeEnabled(opts.Speculative) {
-			res, genErr := runLoopedGreedyStreaming(ctx, dec, tok, state, promptInts, maxNew, eosSet, opts.StopStrings, start)
-			if genErr != nil {
-				return loopedGenerationResult{}, genErr
-			}
-			if verr := verifyLoopedSingleCandidate(ctx, loopedVerifierPrompt(tok, promptIDs, opts), res.Text, opts); verr != nil {
-				return loopedGenerationResult{}, verr
-			}
-			return res, nil
+	result := loopedGenerationResult{PromptTokens: len(promptIDs), StopReason: "max_tokens"}
+	var raw strings.Builder
+	var cursor recurrentMoEStreamCursor
+	consume := func(next int) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return true, err
 		}
-		var out []int
-		if opts.UseSpeculative || loopedSpeculativeEnabled(opts.Speculative) {
-			var specOut []int
-			var specErr error
-			specOut, _, specErr = dec.GenerateSpeculative(state, promptInts, maxNew, eosInts, opts.Speculative)
-			if specErr != nil {
-				return loopedGenerationResult{}, specErr
-			}
-			out = specOut
+		if len(result.TokenIDs) == 0 {
+			result.FirstToken = time.Since(start)
+		}
+		if _, eos := eosSet[next]; eos {
+			result.StopReason = "eos_token"
 		} else {
-			var genErr error
-			out, genErr = dec.GenerateGreedy(state, promptInts, maxNew, eosInts)
-			if genErr != nil {
-				return loopedGenerationResult{}, genErr
+			result.TokenIDs = append(result.TokenIDs, int32(next))
+			previous := raw.Len()
+			if tok != nil {
+				raw.WriteString(tok.DecodeWithOptions(result.TokenIDs[len(result.TokenIDs)-1:], opts.grammar != nil))
+			}
+			var matched bool
+			result.Text, matched = trimRecurrentMoEStopString(raw.String(), previous, opts.StopStrings)
+			if matched {
+				result.StopReason = "stop_string"
+			} else if opts.grammar != nil && opts.grammar.complete {
+				result.StopReason = "schema"
 			}
 		}
-		elapsed := time.Since(start)
-		stopReason := "max_tokens"
-		tokens := make([]int32, 0, len(out))
-		for _, v := range out {
-			if _, isEOS := eosSet[v]; isEOS {
-				stopReason = "eos_token"
-				continue
+		final := result.StopReason != "max_tokens" || len(result.TokenIDs) == maxNew
+		if opts.emit != nil {
+			if delta := cursor.next(result.Text, opts.StopStrings, final); delta != "" {
+				if err := opts.emit(delta); err != nil {
+					return true, err
+				}
 			}
-			tokens = append(tokens, int32(v))
 		}
-		text := ""
-		if tok != nil {
-			text = tok.Decode(tokens)
-		}
-		if trimmed, hit := trimStopString(text, opts.StopStrings); hit {
-			text = trimmed
-			stopReason = "stop_string"
-		}
-		var firstToken time.Duration
-		if len(out) > 0 {
-			firstToken = elapsed / time.Duration(len(out))
-		} else {
-			firstToken = elapsed
-		}
-		result := loopedGenerationResult{
-			TokenIDs:     tokens,
-			Text:         text,
-			PromptTokens: len(promptIDs),
-			StopReason:   stopReason,
-			FirstToken:   firstToken,
-			Elapsed:      elapsed,
-		}
-		if verr := verifyLoopedSingleCandidate(ctx, loopedVerifierPrompt(tok, promptIDs, opts), result.Text, opts); verr != nil {
-			return loopedGenerationResult{}, verr
-		}
-		return result, nil
+		return final, ctx.Err()
 	}
-
-	seed := opts.Seed
-	if seed == 0 {
-		seed = 1
-	}
-	rng := rand.New(rand.NewSource(seed))
-	useTopK := dec.SupportsTopKGPU()
-	var logits []float32
-	var curTopK backend.LoopedTopKResult
-	if useTopK {
-		var err error
-		curTopK, err = dec.PrefillTopK(state, promptInts)
-		if err != nil {
+	if opts.Temperature <= 0 && opts.grammar == nil && (opts.UseSpeculative || loopedSpeculativeEnabled(opts.Speculative)) {
+		if _, _, err := dec.generateSpeculative(state, promptInts, maxNew, eosInts, opts.Speculative, consume); err != nil {
 			return loopedGenerationResult{}, err
 		}
 	} else {
-		logits = make([]float32, dec.VocabSize())
-		if len(logits) == 0 {
-			return loopedGenerationResult{}, fmt.Errorf("looped MoE decoder has empty vocabulary")
-		}
-		if err := dec.Prefill(state, promptInts, logits); err != nil {
+		if err := decodeLoopedSingle(ctx, dec, tok, state, promptInts, eosInts, opts, consume); err != nil {
 			return loopedGenerationResult{}, err
 		}
 	}
-	var tokens []int32
-	text := ""
-	stopReason := "max_tokens"
-	var firstToken time.Duration
-	for step := 0; step < maxNew; step++ {
-		if err := ctx.Err(); err != nil {
+	result.Text = strings.ToValidUTF8(result.Text, "\uFFFD")
+	result.Elapsed = time.Since(start)
+	if opts.VerifierFunc != nil || opts.VerifierFuncBatch != nil {
+		if err := verifyLoopedSingleCandidate(ctx, loopedVerifierPrompt(tok, promptIDs, opts), result.Text, opts); err != nil {
 			return loopedGenerationResult{}, err
 		}
-		var next int32
-		if useTopK {
-			next = sampleLoopedTopK(curTopK, opts.Temperature, opts.TopK, opts.TopP, rng)
-		} else {
-			next = sampleLogits(logits, opts.Temperature, opts.TopK, opts.TopP, rng)
-		}
-		if step == 0 {
-			firstToken = time.Since(start)
-		}
-		if _, isEOS := eosSet[int(next)]; isEOS {
-			stopReason = "eos_token"
-			break
-		}
-		tokens = append(tokens, next)
-		if tok != nil {
-			text = tok.Decode(tokens)
-			if trimmed, hit := trimStopString(text, opts.StopStrings); hit {
-				text = trimmed
-				stopReason = "stop_string"
-				break
-			}
-		}
-		if step == maxNew-1 {
-			break
-		}
-		if useTopK {
-			var err error
-			curTopK, err = dec.DecodeStepTopK(state, int(next))
-			if err != nil {
-				return loopedGenerationResult{}, err
-			}
-		} else {
-			if err := dec.DecodeStep(state, int(next), logits); err != nil {
-				return loopedGenerationResult{}, err
-			}
-		}
-	}
-	elapsed := time.Since(start)
-	if firstToken == 0 {
-		firstToken = elapsed
-	}
-	if tok != nil && text == "" && len(tokens) > 0 {
-		text = tok.Decode(tokens)
-		if trimmed, hit := trimStopString(text, opts.StopStrings); hit {
-			text = trimmed
-			stopReason = "stop_string"
-		}
-	}
-	result := loopedGenerationResult{
-		TokenIDs:     tokens,
-		Text:         text,
-		PromptTokens: len(promptIDs),
-		StopReason:   stopReason,
-		FirstToken:   firstToken,
-		Elapsed:      elapsed,
-	}
-	if verr := verifyLoopedSingleCandidate(ctx, loopedVerifierPrompt(tok, promptIDs, opts), result.Text, opts); verr != nil {
-		return loopedGenerationResult{}, verr
 	}
 	return result, nil
+}
+
+// Only a verified, single candidate may be streamed before generation ends.
+// A constrained readout needs the full vocabulary, even on top-k devices.
+func decodeLoopedSingle(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenizer, state *LoopedMoEState, prompt, eos []int, opts loopedGenerationOptions, consume func(int) (bool, error)) error {
+	var logits []float32
+	var top backend.LoopedTopKResult
+	var rng *rand.Rand
+	var stops []int32
+	if opts.Temperature > 0 {
+		seed := opts.Seed
+		if seed == 0 {
+			seed = 1
+		}
+		rng = rand.New(rand.NewSource(seed))
+	}
+	if opts.grammar != nil {
+		for _, v := range eos {
+			stops = append(stops, int32(v))
+		}
+	}
+	greedy := rng == nil && opts.grammar == nil
+	useTopK := rng != nil && dec.SupportsTopKGPU()
+	if !greedy && !useTopK {
+		logits = make([]float32, dec.VocabSize())
+		if len(logits) == 0 {
+			return fmt.Errorf("looped MoE decoder has empty vocabulary")
+		}
+	}
+	var next int
+	for first := true; ; first = false {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		switch {
+		case greedy:
+			if first {
+				next, err = dec.PrefillGreedy(state, prompt)
+			} else {
+				next, err = dec.DecodeStepGreedy(state, next)
+			}
+		case useTopK:
+			if first {
+				top, err = dec.PrefillTopK(state, prompt)
+			} else {
+				top, err = dec.DecodeStepTopK(state, next)
+			}
+			if err == nil {
+				next = int(sampleLoopedTopK(top, opts.Temperature, opts.TopK, opts.TopP, rng))
+			}
+		default:
+			if first {
+				err = dec.Prefill(state, prompt, logits)
+			} else {
+				err = dec.DecodeStep(state, next, logits)
+			}
+			if err != nil {
+				return err
+			}
+			if opts.grammar != nil {
+				var id int32
+				id, err = opts.grammar.pick(logits, tok, int32(dec.cfg.EndToken), stops)
+				next = int(id)
+			} else {
+				next = int(sampleLogits(logits, opts.Temperature, opts.TopK, opts.TopP, rng))
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if stop, err := consume(next); stop || err != nil {
+			return err
+		}
+	}
 }
 
 // Only an actual prefix/suffix/middle token sequence ending in the FIM
@@ -871,7 +810,7 @@ func (slot *loopedMoELMSlot) generate(ctx context.Context, promptIDs []int32, op
 		slot.errors.Add(1)
 		return loopedGenerationResult{}, 0, fmt.Errorf("looped MoE server is shutting down")
 	}
-	if !opts.UseSpeculative && loopedSpeculativeEnabled(slot.model.Speculative) {
+	if opts.grammar == nil && !opts.UseSpeculative && loopedSpeculativeEnabled(slot.model.Speculative) {
 		opts.Speculative = slot.model.Speculative
 		opts.UseSpeculative = true
 	}
@@ -881,7 +820,15 @@ func (slot *loopedMoELMSlot) generate(ctx context.Context, promptIDs []int32, op
 		err = slot.model.Decoder.setNeedleActive(opts.Infill)
 	}
 	if err == nil {
+		if slot.model.PrefixCache && opts.BestOf <= 1 && !opts.UseSpeculative && !loopedSpeculativeEnabled(opts.Speculative) {
+			opts.cache = &slot.cache
+		} else {
+			slot.cache = loopedPromptCache{}
+		}
 		res, err = loopedGenerateTokens(ctx, slot.model.Decoder, slot.model.Tokenizer, promptIDs, opts)
+	}
+	if err != nil {
+		slot.cache = loopedPromptCache{}
 	}
 	slot.mu.Unlock()
 	elapsed := time.Since(start)
@@ -896,6 +843,9 @@ func (slot *loopedMoELMSlot) generate(ctx context.Context, promptIDs []int32, op
 }
 
 type loopedCompletionRequest struct {
+	ResponseFormat      json.RawMessage     `json:"response_format,omitempty"`
+	Tools               []json.RawMessage   `json:"tools,omitempty"`
+	ToolChoice          json.RawMessage     `json:"tool_choice,omitempty"`
 	Model               string              `json:"model"`
 	Prompt              json.RawMessage     `json:"prompt,omitempty"`
 	Messages            []openAIChatMessage `json:"messages,omitempty"`
@@ -945,21 +895,40 @@ func (s *EmbedServer) handleLoopedMoECompletion(w http.ResponseWriter, r *http.R
 		return
 	}
 	chat := r.URL.Path == "/v1/chat/completions"
+	format := recurrentMoECompletionRequest{ResponseFormat: req.ResponseFormat, Temperature: req.Temperature, Tools: req.Tools, ToolChoice: req.ToolChoice}
+	if len(req.ResponseFormat) > 0 {
+		if err := format.validateOutputOptions(); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if format.forcedTool || (format.grammar != nil && (len(stops) > 0 || req.Suffix != "" || req.BestOf > 1 || req.TTCMode != "")) {
+			writeJSONError(w, http.StatusBadRequest, "Mini schema decoding requires one candidate without tools, stops or suffix")
+			return
+		}
+	}
+	if chat && req.Suffix != "" {
+		writeJSONError(w, http.StatusBadRequest, "suffix requires a text completion")
+		return
+	}
 	maxTokens := req.MaxTokens
 	if maxTokens == 0 {
 		maxTokens = req.MaxCompletionTokens
 	}
 	var promptIDs []int32
-	var completionPromptText string
+	var verifierPrompt string
 	if chat {
 		if len(req.Messages) == 0 {
 			writeJSONError(w, http.StatusBadRequest, "messages must not be empty")
 			return
 		}
-		stops = append(stops, "<|im_end|>")
 		converted := make([]chatCompletionMessage, len(req.Messages))
 		for i, m := range req.Messages {
 			converted[i] = chatCompletionMessage{Role: m.Role, Content: m.Content}
+		}
+		if format.grammar != nil {
+			converted = append([]chatCompletionMessage{{Role: "system", Content: moeSchemaInstruction(req.ResponseFormat)}}, converted...)
+		} else {
+			stops = append(stops, "<|im_end|>")
 		}
 		promptText := formatChatPrompt(converted)
 		promptIDs = slot.model.Tokenizer.Encode(promptText)
@@ -969,15 +938,24 @@ func (s *EmbedServer) handleLoopedMoECompletion(w http.ResponseWriter, r *http.R
 			writeJSONError(w, http.StatusBadRequest, perr.Error())
 			return
 		}
-		completionPromptText = promptText
+		verifierPrompt = promptText
 		if len(tokenIDs) > 0 {
+			if req.Suffix != "" {
+				writeJSONError(w, http.StatusBadRequest, "suffix requires a plain text prefix")
+				return
+			}
 			promptIDs = tokenIDs
 		} else {
 			if promptText == "" {
 				writeJSONError(w, http.StatusBadRequest, "prompt is required")
 				return
 			}
-			promptIDs = encodeCompletionPrompt(slot.model.Tokenizer, promptText, req.Suffix)
+			formatted, ok := completionPromptText(slot.model.Tokenizer, promptText, req.Suffix)
+			if req.Suffix != "" && !ok {
+				writeJSONError(w, http.StatusBadRequest, "suffix requires a plain prefix and a tokenizer with fill-in-the-middle tokens")
+				return
+			}
+			promptIDs = slot.model.Tokenizer.Encode(formatted)
 		}
 	}
 	if len(promptIDs) == 0 {
@@ -985,6 +963,7 @@ func (s *EmbedServer) handleLoopedMoECompletion(w http.ResponseWriter, r *http.R
 		return
 	}
 	s.writeLoopedMoECompletion(w, r, alias, slot, loopedCompletionParams{
+		grammar:     format.grammar,
 		Chat:        chat,
 		PromptIDs:   promptIDs,
 		MaxTokens:   maxTokens,
@@ -997,7 +976,7 @@ func (s *EmbedServer) handleLoopedMoECompletion(w http.ResponseWriter, r *http.R
 		BestOf:      req.BestOf,
 		TTCMode:     req.TTCMode,
 		Verifier:    req.Verifier,
-		PromptText:  completionPromptText,
+		PromptText:  verifierPrompt,
 	})
 }
 
@@ -1032,10 +1011,26 @@ func (s *EmbedServer) writeLoopedMoECompletion(w http.ResponseWriter, r *http.Re
 		}
 	}
 	var infill bool
-	if slot.model.NeedleInfillOnly && !params.Chat {
+	if !params.Chat {
 		_, infill = moeInfillSuffix(slot.model.Tokenizer, promptIDs)
+		if infill {
+			if params.grammar != nil {
+				writeJSONError(w, http.StatusBadRequest, "Mini schema decoding cannot use an infill prompt")
+				return
+			}
+			params.StopStrings = append(params.StopStrings, moeInfillStops(slot.model.Tokenizer, promptIDs)...)
+		}
 	}
-	res, elapsed, err := slot.generate(r.Context(), promptIDs, loopedGenerationOptions{
+	w.Header().Set("X-Eos-Backend", slot.backendName())
+	w.Header().Set("X-Eos-Model-Kind", string(InferenceClassLoopedHybridMoE))
+	if slot.model.Needle != nil {
+		w.Header().Set("X-Eos-Needle-Active", strconv.FormatBool(!slot.model.NeedleInfillOnly || infill))
+	}
+	if slot.model.PrefixCache {
+		w.Header().Set("X-Eos-Cached-Prompt-Tokens", "0")
+	}
+	opts := loopedGenerationOptions{
+		grammar:      params.grammar,
 		Infill:       infill,
 		MaxNewTokens: maxNew,
 		Temperature:  params.Temperature,
@@ -1047,15 +1042,32 @@ func (s *EmbedServer) writeLoopedMoECompletion(w http.ResponseWriter, r *http.Re
 		TTCMode:      params.TTCMode,
 		Verifier:     params.Verifier,
 		PromptText:   params.PromptText,
-	})
+		cacheHit:     func(n int) { w.Header().Set("X-Eos-Cached-Prompt-Tokens", strconv.Itoa(n)) },
+	}
+	var stream loopedCompletionStream
+	if params.Stream {
+		stream = newLoopedCompletionStream(w, s.reqSeq.Add(1), alias, params.Chat)
+		if params.BestOf <= 1 && params.grammar == nil {
+			opts.emit = stream.emit
+		}
+	}
+	res, elapsed, err := slot.generate(r.Context(), promptIDs, opts)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		if r.Context().Err() != nil {
+			return
+		}
+		if stream.started {
+			_ = writeRecurrentMoEEvent(w, map[string]any{"error": map[string]string{"message": err.Error(), "type": "server_error"}})
+		} else {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
-	w.Header().Set("X-Eos-Backend", slot.backendName())
-	w.Header().Set("X-Eos-Model-Kind", string(InferenceClassLoopedHybridMoE))
-	if slot.model.Needle != nil {
-		w.Header().Set("X-Eos-Needle-Active", strconv.FormatBool(!slot.model.NeedleInfillOnly || infill))
+	if params.grammar != nil && (!params.grammar.complete || !json.Valid([]byte(res.Text))) {
+		w.Header().Set("X-Eos-Prompt-Tokens", strconv.Itoa(len(promptIDs)))
+		w.Header().Set("X-Eos-Completion-Tokens", strconv.Itoa(len(res.TokenIDs)))
+		writeJSONError(w, http.StatusUnprocessableEntity, "incomplete constrained output, increase max_tokens")
+		return
 	}
 	w.Header().Set("X-Eos-Latency-Ms", strconv.FormatFloat(float64(elapsed.Microseconds())/1000.0, 'f', 3, 64))
 	var tokPerSec float64
@@ -1111,83 +1123,75 @@ func (s *EmbedServer) writeLoopedMoECompletion(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	chatID := fmt.Sprintf("chatcmpl-%d", s.reqSeq.Add(1))
-	object := "text_completion.chunk"
-	if params.Chat {
-		object = "chat.completion.chunk"
-	} else {
-		chatID = fmt.Sprintf("cmpl-%d", s.reqSeq.Add(1))
-	}
-	created := time.Now().Unix()
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
-	writeChunk := func(deltaText, role string, finish *string, chunkUsage map[string]int) {
-		var choice map[string]any
-		if params.Chat {
-			delta := map[string]any{"content": deltaText}
-			if role != "" {
-				delta["role"] = role
-			}
-			choice = map[string]any{
-				"index":         0,
-				"delta":         delta,
-				"finish_reason": finish,
-			}
-		} else {
-			choice = map[string]any{
-				"text":          deltaText,
-				"index":         0,
-				"logprobs":      nil,
-				"finish_reason": finish,
-			}
-		}
-		payload := map[string]any{
-			"id":      chatID,
-			"object":  object,
-			"created": created,
-			"model":   alias,
-			"choices": []map[string]any{choice},
-		}
-		if chunkUsage != nil {
-			payload["usage"] = chunkUsage
-		}
-		b, _ := json.Marshal(payload)
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-		if flusher != nil {
-			flusher.Flush()
+	if opts.emit == nil && res.Text != "" {
+		if err := stream.emit(res.Text); err != nil {
+			return
 		}
 	}
-	if params.Chat {
-		writeChunk("", "assistant", nil, nil)
+	if err := stream.start(); err != nil {
+		return
 	}
-	emitted := ""
-	tok := slot.model.Tokenizer
-	for i := range res.TokenIDs {
-		decoded := tok.Decode(res.TokenIDs[:i+1])
-		if len(decoded) > len(res.Text) && strings.HasPrefix(decoded, res.Text) {
-			decoded = res.Text
-		}
-		if len(decoded) <= len(emitted) || !strings.HasPrefix(decoded, emitted) {
-			continue
-		}
-		delta := decoded[len(emitted):]
-		if i+1 < len(res.TokenIDs) && !utf8.ValidString(delta) {
-			continue
-		}
-		emitted = decoded
-		writeChunk(delta, "", nil, nil)
+	if err := stream.chunk("", "", &finishReason, usage); err != nil {
+		return
 	}
-	if len(res.Text) > len(emitted) && strings.HasPrefix(res.Text, emitted) {
-		writeChunk(res.Text[len(emitted):], "", nil, nil)
-	}
-	writeChunk("", "", &finishReason, usage)
 	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-	if flusher != nil {
-		flusher.Flush()
+	_ = http.NewResponseController(w).Flush()
+}
+
+type loopedCompletionStream struct {
+	w                 http.ResponseWriter
+	chat, started     bool
+	id, object, alias string
+	created           int64
+}
+
+func newLoopedCompletionStream(w http.ResponseWriter, seq int64, alias string, chat bool) loopedCompletionStream {
+	s := loopedCompletionStream{w: w, alias: alias, chat: chat, created: time.Now().Unix(), id: fmt.Sprintf("cmpl-%d", seq), object: "text_completion.chunk"}
+	if chat {
+		s.id = "chat" + s.id
+		s.object = "chat.completion.chunk"
 	}
+	return s
+}
+
+func (s *loopedCompletionStream) start() error {
+	if s.started {
+		return nil
+	}
+	s.started = true
+	h := s.w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	if h.Get("X-Eos-Latency-Ms") == "" {
+		h.Add("Trailer", "X-Eos-Latency-Ms, X-Eos-Tokens-Per-Sec")
+	}
+	s.w.WriteHeader(http.StatusOK)
+	if s.chat {
+		return s.chunk("", "assistant", nil, nil)
+	}
+	return nil
+}
+
+func (s *loopedCompletionStream) emit(text string) error {
+	if err := s.start(); err != nil {
+		return err
+	}
+	return s.chunk(text, "", nil, nil)
+}
+
+func (s *loopedCompletionStream) chunk(text, role string, finish *string, usage map[string]int) error {
+	choice := recurrentMoECompletionChoice(s.chat, true, text, finish)
+	if role != "" {
+		choice["delta"] = map[string]string{"role": role, "content": text}
+	}
+	if !s.chat {
+		choice["logprobs"] = nil
+	}
+	payload := map[string]any{"id": s.id, "object": s.object, "created": s.created, "model": s.alias, "choices": []map[string]any{choice}}
+	if usage != nil {
+		payload["usage"] = usage
+	}
+	return writeRecurrentMoEEvent(s.w, payload)
 }
 
 func (s *EmbedServer) routeLoopedLMRequest(native http.HandlerFunc) http.HandlerFunc {
