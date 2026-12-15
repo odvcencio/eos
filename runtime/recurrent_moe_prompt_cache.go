@@ -15,12 +15,16 @@ type recurrentMoEPromptSnapshot struct {
 }
 
 type recurrentMoEResidentSnapshot struct {
-	tokens   []int32
-	state    *RecurrentMoETextState
-	logits   []float32
-	device   *recurrentMoEDeviceDecode
-	capacity int
-	bytes    int
+	// A prompt-end readout can be projected again without retaining a
+	// vocabulary-sized logit vector. A partial block is retry-only.
+	promptEnd bool
+	exactOnly bool
+	tokens    []int32
+	state     *RecurrentMoETextState
+	logits    []float32
+	device    *recurrentMoEDeviceDecode
+	capacity  int
+	bytes     int
 }
 
 func (s *recurrentMoEResidentSnapshot) close() {
@@ -38,6 +42,7 @@ type recurrentMoEPromptCache struct {
 	// The serial serving slot exclusively owns one movable end-of-turn session.
 	archiveTokens int // optional per-request split from the shared tokenizer
 	moveOnly      bool
+	lastShort     []int32
 	shared        *recurrentMoESharedPrefix
 	resumed       int
 	full, prefix  recurrentMoEPromptSnapshot
@@ -53,6 +58,7 @@ func (c *recurrentMoEPromptCache) close() {
 	c.resPrefix.close()
 	c.full = recurrentMoEPromptSnapshot{}
 	c.prefix = recurrentMoEPromptSnapshot{}
+	c.lastShort = nil
 }
 
 func (c *recurrentMoEPromptCache) matchResident(prompt []int32, reqCap int, allowGrow bool) *recurrentMoEResidentSnapshot {
@@ -76,7 +82,10 @@ func (c *recurrentMoEPromptCache) matchResident(prompt []int32, reqCap int, allo
 		if best != nil && n <= len(best.tokens) {
 			continue
 		}
-		if n == len(prompt) && len(snap.logits) == 0 {
+		if snap.exactOnly && n != len(prompt) {
+			continue
+		}
+		if n == len(prompt) && len(snap.logits) == 0 && !snap.promptEnd {
 			continue
 		}
 		if slices.Equal(snap.tokens, prompt[:n]) {
@@ -84,6 +93,24 @@ func (c *recurrentMoEPromptCache) matchResident(prompt []int32, reqCap int, allo
 		}
 	}
 	return best
+}
+
+// Grow only a matching, exclusively owned GPU session. On failure takeResident
+// drops the undersized allocation before the ordinary cold prefill.
+func (c *recurrentMoEPromptCache) growForPrompt(m *RecurrentMoETextModel, prompt []int32, capacity int) {
+	s := &c.resFull
+	if capacity <= s.capacity || c.matchResident(prompt, capacity, true) != s {
+		return
+	}
+	// matchResident requires this interface for an undersized snapshot.
+	growable, ok := s.device.delta.(backend.RecurrentMoEGrowableKVSession)
+	target := m.residentPrefixAllocCap(capacity, c)
+	if !ok || target < capacity || m.residentSessionBytes(target) > c.limit {
+		return
+	}
+	if err := growable.GrowKV(target); err == nil {
+		s.capacity, s.bytes = target, m.residentSessionBytes(target)
+	}
 }
 
 // takeResident consumes the snapshot under the serial slot lock. A mismatch

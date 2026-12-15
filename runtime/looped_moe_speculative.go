@@ -182,6 +182,12 @@ func PromptLookupDraft(history []int, maxDraft, minMatch int) []int {
 
 // Generates greedily with speculation.
 func (m *LoopedMoEDecoder) GenerateSpeculative(state *LoopedMoEState, prompt []int, maxNewTokens int, eosTokens []int, cfg LoopedSpeculativeConfig) ([]int, LoopedSpeculativeStats, error) {
+	return m.generateSpeculative(state, prompt, maxNewTokens, eosTokens, cfg, nil)
+}
+
+// visit sees verified tokens only. A stop sequence or disconnect can end
+// generation before another draft or verifier step is launched.
+func (m *LoopedMoEDecoder) generateSpeculative(state *LoopedMoEState, prompt []int, maxNewTokens int, eosTokens []int, cfg LoopedSpeculativeConfig, visit func(int) (bool, error)) ([]int, LoopedSpeculativeStats, error) {
 	var stats LoopedSpeculativeStats
 	if m == nil {
 		return nil, stats, fmt.Errorf("nil looped MoE decoder")
@@ -214,6 +220,13 @@ func (m *LoopedMoEDecoder) GenerateSpeculative(state *LoopedMoEState, prompt []i
 	}
 	var out []int
 	for len(out) < maxNewTokens {
+		// The first choice is already verified. Let the client read it
+		// while the next draft is being prepared.
+		if visit != nil {
+			if stop, err := visit(expected); stop || err != nil {
+				return append(out, expected), stats, err
+			}
+		}
 		limit := min(draftLimit, maxNewTokens-len(out)-1)
 		if limit == 0 || isEOS(expected) {
 			return append(out, expected), stats, nil
@@ -254,6 +267,12 @@ func (m *LoopedMoEDecoder) GenerateSpeculative(state *LoopedMoEState, prompt []i
 				stats.Accepted++
 			}
 			out = append(out, expected)
+			if i > 0 && visit != nil {
+				stop, err := visit(expected)
+				if err != nil || stop {
+					return out, stats, err
+				}
+			}
 			if len(out) == maxNewTokens || isEOS(expected) {
 				return out, stats, nil
 			}

@@ -140,6 +140,7 @@ func runServe(args []string) error {
 	moeKVFormatFlag := fs.String("moe-kv-format", "fp32", "LoopedMoE KV cache format: fp32, q8, or q4")
 	moeNeedleFlag := fs.String("moe-needle", "", "optional .eosn v3 needle adapter for --moe-dir")
 	moeNeedleInfillOnly := fs.Bool("moe-needle-infill-only", false, "use --moe-needle only for fill-in-the-middle completions")
+	moePrefixCache := fs.Bool("moe-prefix-cache", false, "reuse one Mini prompt prefix across consecutive requests on CPU or CUDA")
 	moeSpeculativeFlag := fs.String("moe-speculative", "off", "LoopedMoE speculative decoding: off, prompt, loop, or auto")
 	warmup := fs.Bool("warmup", true, "warm up models before accepting HTTP requests")
 	// Preserve existing Qwen4 scripts after generalizing the backend name.
@@ -198,6 +199,9 @@ func runServe(args []string) error {
 		return fmt.Errorf("--moe-needle-infill-only requires --moe-needle")
 	}
 	moeBackendValue := strings.ToLower(strings.TrimSpace(*moeBackendFlag))
+	if *moePrefixCache && moeDirValue == "" {
+		return fmt.Errorf("--moe-prefix-cache requires --moe-dir")
+	}
 	if moeDirValue != "" {
 		packing, perr := parseMoEExpertFormat(*moeExpertFormatFlag)
 		if perr != nil {
@@ -225,6 +229,9 @@ func runServe(args []string) error {
 			return fmt.Errorf("detect --moe-dir %q: %w", moeDirValue, derr)
 		}
 		if class == eosruntime.InferenceClassRecurrentSparseMoE {
+			if *moePrefixCache {
+				return fmt.Errorf("--moe-prefix-cache is for Mini, use --recurrent-moe-prefix-cache-mib for Max")
+			}
 			if strings.TrimSpace(*moeNeedleFlag) != "" {
 				return fmt.Errorf("--moe-needle is a LoopedMoE (.eosn v3) adapter; use the RecurrentMoE serving flags for recurrent checkpoints")
 			}
@@ -686,6 +693,7 @@ func runServe(args []string) error {
 			MaxContext:       *maxLength,
 			Needle:           moeNeedleObj,
 			NeedleInfillOnly: *moeNeedleInfillOnly,
+			PrefixCache:      *moePrefixCache,
 			Speculative:      moeSpecCfg,
 			CloseDevice:      openedDev.Close,
 		}

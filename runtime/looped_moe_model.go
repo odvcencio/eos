@@ -993,8 +993,14 @@ func (m *LoopedMoEDecoder) physicalLayerForSlot(slot int) int {
 }
 
 func (m *LoopedMoEDecoder) NewState() *LoopedMoEState {
+	state, _ := m.newStateChecked()
+	return state
+}
+
+// Serving must not begin a fresh request on a previous client's GPU state.
+func (m *LoopedMoEDecoder) newStateChecked() (*LoopedMoEState, error) {
 	if m == nil {
-		return &LoopedMoEState{}
+		return &LoopedMoEState{}, nil
 	}
 	total := m.cfg.TotalLogicalLayers()
 	if total < 0 {
@@ -1047,9 +1053,9 @@ func (m *LoopedMoEDecoder) NewState() *LoopedMoEState {
 	state.kvRings = m.buildKVSlotSet(len(state.slots))
 	state.scratch = m.newLoopedScratch()
 	if m.gpuActive && m.deviceExec != nil {
-		_ = m.deviceExec.ResetLoopedStateGPU()
+		return state, m.deviceExec.ResetLoopedStateGPU()
 	}
-	return state
+	return state, nil
 }
 
 func (m *LoopedMoEDecoder) prefillPromptPrefix(state *LoopedMoEState, prefix []int) error {

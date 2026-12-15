@@ -69,7 +69,11 @@ func (m *RecurrentMoETextModel) residentPrefixAllocCap(reqCap int, cache *recurr
 	// If the backend supports GrowKV, start compact (next power of two >= reqCap)
 	// and grow dynamically on multi-turn expansion instead of pre-allocating 1M upfront.
 	if m.supportsGPUSparseIndexer() {
-		return nextResidentKVCap(reqCap, maxCap)
+		target := nextResidentKVCap(reqCap, maxCap)
+		if m.residentSessionBytes(target) > cache.limit {
+			return min(reqCap, maxCap)
+		}
+		return target
 	}
 	if maxCap <= reqCap {
 		return reqCap
@@ -94,6 +98,13 @@ func (m *RecurrentMoETextModel) prepareResidentPromptWithCache(ctx context.Conte
 
 func (m *RecurrentMoETextModel) prepareResidentPromptInterleaved(ctx context.Context, prompt []int32, capacity int, enableMTP bool,
 	cache *recurrentMoEPromptCache, betweenBlocks func()) (*RecurrentMoETextState, []float32, *recurrentMoEDeviceDecode, int, error) {
+	return m.prepareResidentReadout(ctx, prompt, capacity, enableMTP, cache, betweenBlocks, nil)
+}
+
+// Single-stream greedy serving can return just the device's first choice.
+// Sampling, constraints, scoring and cloneable caches still need all logits.
+func (m *RecurrentMoETextModel) prepareResidentReadout(ctx context.Context, prompt []int32, capacity int, enableMTP bool,
+	cache *recurrentMoEPromptCache, betweenBlocks func(), first *int32) (*RecurrentMoETextState, []float32, *recurrentMoEDeviceDecode, int, error) {
 	for _, layer := range m.layers {
 		if a := layer.attention; a != nil && capacity > m.residentAttentionLimit(a) {
 			return nil, nil, nil, 0, nil
@@ -106,6 +117,7 @@ func (m *RecurrentMoETextModel) prepareResidentPromptInterleaved(ctx context.Con
 	var device *recurrentMoEDeviceDecode
 	var stack backend.RecurrentMoEResidentPrefillSession
 	start := 0
+	retry := false
 	allocCap := capacity
 	maxAttn := m.residentMaxAttnLimit()
 	archiveCut := 0
@@ -133,23 +145,25 @@ func (m *RecurrentMoETextModel) prepareResidentPromptInterleaved(ctx context.Con
 				start, allocCap = len(resume.tokens), resume.capacity
 				cache.resumed = start
 			}
-		} else if resume := cache.takeResident(prompt, capacity); resume != nil {
-			// Movable snapshots have no logits, so a hit always
-			// leaves a nonempty suffix for the prefill stack.
-			st, ok := resume.device.routed.(backend.RecurrentMoEResidentPrefillSession)
-			if !ok {
-				resume.close()
-			} else {
-				ready, err := st.StartResidentPrefill()
-				if err != nil {
-					return nil, nil, resume.device, 0, err
-				}
-				if !ready {
+		} else {
+			cache.growForPrompt(m, prompt, capacity)
+			if resume := cache.takeResident(prompt, capacity); resume != nil {
+				st, ok := resume.device.routed.(backend.RecurrentMoEResidentPrefillSession)
+				if !ok {
 					resume.close()
 				} else {
-					state, device, stack = resume.state, resume.device, st
-					start, allocCap = len(resume.tokens), resume.capacity
-					cache.resumed = start
+					ready, err := st.StartResidentPrefill()
+					if err != nil {
+						return nil, nil, resume.device, 0, err
+					}
+					if !ready {
+						resume.close()
+					} else {
+						state, device, stack = resume.state, resume.device, st
+						start, allocCap = len(resume.tokens), resume.capacity
+						retry = start == len(prompt) && resume.promptEnd
+						cache.resumed = start
+					}
 				}
 			}
 		}
@@ -269,6 +283,20 @@ func (m *RecurrentMoETextModel) prepareResidentPromptInterleaved(ctx context.Con
 	cp, canRewind := device.delta.(recurrentMoEPromptCheckpointer)
 	if canRewind && cache != nil && (cache.shared == nil || start == 0) && cache.moveOnly && m.residentSessionBytes(allocCap) <= cache.limit {
 		cut = len(prompt) / m.prefillBlockSize * m.prefillBlockSize
+		if cache.shared == nil {
+			// Avoid a full recurrent-state transfer for one-off short
+			// requests. A repeated partial block is safe for exact retries
+			// only, since extending it changes the quantized reductions.
+			if cut == 0 {
+				if slices.Equal(cache.lastShort, prompt) {
+					cut = len(prompt)
+				} else {
+					cache.lastShort = slices.Clone(prompt)
+				}
+			} else {
+				cache.lastShort = nil
+			}
+		}
 		if archiveCut > 0 {
 			cut = archiveCut
 		}
@@ -449,11 +477,25 @@ func (m *RecurrentMoETextModel) prepareResidentPromptInterleaved(ctx context.Con
 			return nil, nil, device, 0, err
 		}
 	}
+	if !retry {
+		// A shared device may prefill another question before this request
+		// finishes. Each readout keeps its own immutable prompt state.
+		device.promptMixed = make([]float32, m.cfg.HiddenSize)
+		m.mixer.mix(lastStreams, device.promptMixed, nil)
+	}
+	if first != nil {
+		id, err := m.vocabHead.(recurrentMoEGreedyVocabHead).ForwardGreedyVocabHead(device.promptMixed)
+		if err != nil {
+			return nil, nil, device, 0, fmt.Errorf("select RecurrentMoE prompt token: %w", err)
+		}
+		if id < 0 || int(id) >= m.cfg.VocabSize {
+			return nil, nil, device, 0, fmt.Errorf("invalid RecurrentMoE prompt token %d", id)
+		}
+		*first = id
+		return state, nil, device, allocCap, nil
+	}
 	logits := make([]float32, m.cfg.VocabSize)
-	// A shared device may prefill another question before this request
-	// finishes. Each readout keeps its own immutable prompt state.
-	device.promptMixed = make([]float32, m.cfg.HiddenSize)
-	if err := m.projectLogits(logits, lastStreams, device.promptMixed); err != nil {
+	if err := m.projectMixed(logits, device.promptMixed); err != nil {
 		return nil, nil, device, 0, err
 	}
 	return state, logits, device, allocCap, nil

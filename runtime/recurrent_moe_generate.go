@@ -79,9 +79,20 @@ func (m *RecurrentMoETextModel) generateSerial(ctx context.Context, prompt []int
 			return jointResult, nil
 		}
 	}
+	var nextGreedy int32
+	var greedy *int32
+	if _, ok := m.vocabHead.(recurrentMoEGreedyVocabHead); ok && opts.Temperature <= 0 && opts.recurrentMoEGrammar == nil {
+		greedy = &nextGreedy
+	}
+	greedyPrompt := false
 	if m.residentPrefill && snapshot == nil {
 		enableMTP := mtpWidth > 0 && opts.Temperature <= 0 && limit >= 3 && (cache == nil || cache.limit <= 0)
-		state, logits, device, deviceCap, err = m.prepareResidentPromptWithCache(ctx, prompt, len(prompt)+limit-1, enableMTP, cache)
+		var first *int32
+		if !enableMTP && m.dflashSelector == nil && shared == nil && (cache == nil || cache.limit <= 0 || cache.moveOnly) {
+			first = greedy
+		}
+		state, logits, device, deviceCap, err = m.prepareResidentReadout(ctx, prompt, len(prompt)+limit-1, enableMTP, cache, nil, first)
+		greedyPrompt = first != nil && device != nil
 		if err != nil {
 			return GenerateResult{}, err
 		}
@@ -93,7 +104,7 @@ func (m *RecurrentMoETextModel) generateSerial(ctx context.Context, prompt []int
 			cache.rememberResident(m, prompt, state, logits, device, deviceCap, m.residentSessionBytes(deviceCap), true)
 		}
 	}
-	if logits == nil {
+	if logits == nil && !greedyPrompt {
 		state, logits, err = m.preparePrompt(ctx, prompt, cache, snapshot)
 		if err != nil {
 			return GenerateResult{}, err
@@ -124,11 +135,6 @@ func (m *RecurrentMoETextModel) generateSerial(ctx context.Context, prompt []int
 	rng := rand.New(rand.NewSource(opts.Seed))
 	var rawText strings.Builder
 	var cursor recurrentMoEStreamCursor
-	var nextGreedy int32
-	var greedy *int32
-	if _, ok := m.vocabHead.(recurrentMoEGreedyVocabHead); ok && opts.Temperature <= 0 && opts.recurrentMoEGrammar == nil {
-		greedy = &nextGreedy
-	}
 	var verifier backend.RecurrentMoEDraftSession
 	var dflashCtrl *recurrentMoEDFlashController
 	var history, pending []int32
@@ -262,7 +268,7 @@ func (m *RecurrentMoETextModel) generateSerial(ctx context.Context, prompt []int
 			if err != nil {
 				return result, err
 			}
-		} else if i == 0 || greedy == nil {
+		} else if (i == 0 && !greedyPrompt) || greedy == nil {
 			for id, value := range logits {
 				if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
 					return result, fmt.Errorf("RecurrentMoE vocabulary logit %d is non-finite", id)
@@ -302,9 +308,8 @@ func (m *RecurrentMoETextModel) generateSerial(ctx context.Context, prompt []int
 				len(pending) == 0 && (cache.moveOnly || len(result.GeneratedTokens) > 1) &&
 				state.position == len(prompt)+len(result.GeneratedTokens)-1 {
 				cachedTokens := prompt
+				promptEnd := false
 				if _, ok := device.delta.(recurrentMoEPromptCheckpointer); cache.moveOnly && ok {
-					// A short prompt without a complete block cannot be resumed
-					// without changing the quantized prefill partition.
 					if device.promptRestore == nil {
 						return result, nil
 					}
@@ -313,11 +318,16 @@ func (m *RecurrentMoETextModel) generateSerial(ctx context.Context, prompt []int
 					}
 					state = device.promptBoundary
 					cachedTokens = prompt[:state.position]
+					promptEnd = state.position == len(prompt)
 					device.promptRestore, device.promptBoundary = nil, nil
 				} else {
 					cachedTokens = append(slices.Clone(prompt), result.GeneratedTokens[:len(result.GeneratedTokens)-1]...)
 				}
 				if cache.rememberResident(m, cachedTokens, state, nil, device, deviceCap, m.residentSessionBytes(deviceCap), false) {
+					if promptEnd {
+						cache.resFull.promptEnd = true
+						cache.resFull.exactOnly = len(prompt)%m.prefillBlockSize != 0
+					}
 					device = nil
 				}
 			}
