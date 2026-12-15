@@ -1,0 +1,14 @@
+param eos: string = "/content/eos"
+param parent: string = "/content/control/aether-mini"
+param root: string = "/content/aether-mini"
+param steps: int = 352
+
+pipeline "aether_mini" {
+  exec "train" {
+    argv = ["python3", "scripts/colab/aether_mini_continue.py", "--stage", "train", "--eos", eos, "--parent", parent, "--root", root, "--steps", steps]
+  }
+  verify "evaluate" {
+    after train
+    argv = ["python3", "scripts/colab/aether_mini_continue.py", "--stage", "evaluate", "--eos", eos, "--parent", parent, "--root", root, "--steps", steps]
+  }
+}

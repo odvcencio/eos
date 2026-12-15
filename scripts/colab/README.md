@@ -73,6 +73,26 @@ Use a fresh output directory and a GPU with room for every expert bank. The comm
 
 Look in `report.json` for `vs_base` text, token counts and finish reasons. The summary reports end-to-end tokens/s over the request windows, estimated decode tokens/s between first and last visible chunks, median per-client speed and time to first token. Check `chunk_count_differs` for possible buffering. The GPU memory samples cover the whole device at the sampling times and can miss peaks. This benchmark uses plain completions without adapters or prefix caching.
 
+### Repeat training and speed checks with Eusocia
+
+Run these workflows inside Colab. Put the Python scripts and `.eus` files under `/content/workflow/scripts` with their original subdirectories. Keep weights, caches and run outputs outside `/content/workflow` because Eusocia reads the working directory to compute a digest when a run ends. Use a Linux Eusocia executable or replace `/content/eusocia` below with `buckley eusocia`. These workflows call the drivers directly and require no model provider credentials.
+
+Prepare the same two base caches as above. Put the Mini parent files in `/content/control/aether-mini` and the Max control in `/content/control/max-short/fit/adapter.json`. Keep the new Mini run in `/content/aether-mini`, with the prepared base in its `base` subdirectory. Run one workflow at a time.
+
+```bash
+set -eu
+cd /content/workflow
+/content/eusocia run --dir "$PWD" --backend json --no-cache scripts/colab/aether_max.eus
+/content/eusocia run --dir "$PWD" --backend json --no-cache --param steps=352 scripts/colab/aether_mini.eus
+/content/eusocia run --dir "$PWD" --backend json --no-cache scripts/colab/aether_speed.eus
+```
+
+- [Max](aether_max.eus) prepares records, collects traces, fits the copy head and evaluates both heads. Use `--param out=/content/another-max` for a fresh run. A failed trace blocks both fitting and evaluation.
+- [Mini](aether_mini.eus) trains, exports and compares the adapters. To resume after a lost runtime, restore the parent files, the child’s `mini.eosckpt` and `recipe.json`, and the same base at the same paths. Keep the original step target. Copy checkpoints to persistent private storage during training. Eusocia’s run journal alone cannot restore model state.
+- [Speed](aether_speed.eus) measures Max at 1, 2, 4, 8 and 16 clients, then compares Mini with parallel attention off and on. Both Mini runs use the same Q4 adapter. To compare builds, pass `--param baseline=/content/old-eos --param eos=/content/eos`. Use new `max_out` and `mini_out` paths on repeat runs. Change `adapter` too if you changed the Mini output directory.
+
+Read `/content/max-many/report.json` and `/content/mini-long/summary.json`. Mini runs three times on each of two code prompts and reports the median of the two warm runs. It checks exact prompt and output token IDs across both executables. The first difference fails the comparison. Inspect the individual JSON reports and logs in the output directory. The Mini buffer count excludes the resident experts and driver overhead. Keep all run artifacts and Eusocia history private.
+
 ---
 
 ## 1. Local Corpus Generation (`cmd/eos-code-corpus`)
