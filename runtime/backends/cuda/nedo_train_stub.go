@@ -23,6 +23,8 @@ func (e *NeDOTrainEngine) Close() error { return nil }
 
 func (e *NeDOTrainEngine) SetWeights([][]float32) error { return errNeDOTrainUnavailable }
 
+func (e *NeDOTrainEngine) SetDiagH([]float32) error { return errNeDOTrainUnavailable }
+
 func (e *NeDOTrainEngine) Forward(features []float32, segStart, rowPtr, colIdx []int32, d, vSum []float32) error {
 	return errNeDOTrainUnavailable
 }

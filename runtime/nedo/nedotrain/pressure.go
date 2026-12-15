@@ -147,23 +147,28 @@ func TrainPressureWarmStart(ctx context.Context, initial *nedo.Weights, samples 
 
 func pressureInput(config nedo.Config, sample PressureSample) (StepInput, float64) {
 	n := len(sample.RHS)
-	var squareSum float64
-	for _, rhs := range sample.RHS {
-		squareSum += float64(rhs) * float64(rhs)
-	}
-	normalization := math.Sqrt(squareSum / float64(n))
-	if normalization == 0 {
-		normalization = 1
-	}
 	in := StepInput{
 		GradCurr: make([]float32, 3*n), GradHist: make([]float32, config.KHis*3*n),
 		DXHist: make([]float32, config.KHis*3*n), ScalePrev: config.ScaleInit,
 		RowPtr: sample.RowPtr, ColIdx: sample.ColIdx,
 	}
-	for i, rhs := range sample.RHS {
-		in.GradCurr[3*i] = -float32(float64(rhs) / normalization)
+	return in, fillPressureGradient(in.GradCurr, sample.RHS)
+}
+
+// Only the first channel carries pressure. The other two start and stay zero.
+func fillPressureGradient(grad, rhs []float32) float64 {
+	var squareSum float64
+	for _, x := range rhs {
+		squareSum += float64(x) * float64(x)
 	}
-	return in, normalization
+	normalization := math.Sqrt(squareSum / float64(len(rhs)))
+	if normalization == 0 {
+		normalization = 1
+	}
+	for i, x := range rhs {
+		grad[3*i] = -float32(float64(x) / normalization)
+	}
+	return normalization
 }
 
 // The exact line minimizer rescales the model's direction in residual
@@ -171,7 +176,12 @@ func pressureInput(config nedo.Config, sample PressureSample) (StepInput, float6
 // pressure task and permits a fair teacher-free direction comparison.
 func pressureDirection(sample PressureSample, dx []float32, normalization float64) (p, response []float32, scale float32) {
 	n := len(sample.RHS)
-	p = make([]float32, n)
+	p, response = make([]float32, n), make([]float32, n)
+	return p, response, pressureDirectionInto(p, response, sample, dx, normalization)
+}
+
+func pressureDirectionInto(p, response []float32, sample PressureSample, dx []float32, normalization float64) float32 {
+	n := len(p)
 	var mean float64
 	for i := range p {
 		mean += float64(dx[3*i]) / float64(n)
@@ -179,7 +189,6 @@ func pressureDirection(sample PressureSample, dx []float32, normalization float6
 	for i := range p {
 		p[i] = float32(float64(dx[3*i]) - mean)
 	}
-	response = make([]float32, n)
 	sample.apply(response, p)
 	var dot, square float64
 	for i, x := range response {
@@ -187,9 +196,9 @@ func pressureDirection(sample PressureSample, dx []float32, normalization float6
 		square += float64(x) * float64(x)
 	}
 	if square > 1e-24 {
-		scale = float32(max(-1e6, min(dot/square, 1e6)))
+		return float32(max(-1e6, min(dot/square, 1e6)))
 	}
-	return
+	return 0
 }
 
 func pressureLoss(sample PressureSample, dx []float32, normalization float64, backward bool) (float64, []float32) {
@@ -214,15 +223,11 @@ func pressureLoss(sample PressureSample, dx []float32, normalization float64, ba
 
 func evaluatePressureLoss(weights *nedo.Weights, sample PressureSample) (float64, error) {
 	in, normalization := pressureInput(weights.Config, sample)
-	history, err := nedo.NewHistoryState(len(sample.RHS), weights.Config)
+	result, err := weights.ForwardCPU(in.GradCurr, in.GradHist, in.DXHist, in.ScalePrev, in.RowPtr, in.ColIdx)
 	if err != nil {
 		return 0, err
 	}
-	dx, err := weights.StepCPU(history, in.GradCurr, in.RowPtr, in.ColIdx)
-	if err != nil {
-		return 0, err
-	}
-	loss, _ := pressureLoss(sample, dx, normalization, false)
+	loss, _ := pressureLoss(sample, result.DXPred, normalization, false)
 	return loss, nil
 }
 
@@ -230,27 +235,57 @@ func evaluatePressureLoss(weights *nedo.Weights, sample PressureSample) (float64
 // component back to physical units. Accept the result only after a divergence
 // check and retain a conventional pressure projection to finish the solve.
 func PredictPressureWarmStart(weights *nedo.Weights, sample PressureSample) ([]float32, error) {
+	var ws PressureWorkspace
+	dst := make([]float32, len(sample.RHS))
+	if err := ws.PredictInto(dst, weights, sample); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// PressureWorkspace reuses inference buffers across pressure solves. Its zero
+// value is ready for use. Use one workspace per concurrent solver.
+type PressureWorkspace struct {
+	cpu                    nedo.CPUWorkspace
+	history                *nedo.HistoryState
+	gradient, dx, response []float32
+}
+
+// PredictInto writes a cold-history proposal to dst. Use one element per
+// pressure row, disjoint from the input. Check divergence before accepting it.
+func (ws *PressureWorkspace) PredictInto(dst []float32, weights *nedo.Weights, sample PressureSample) error {
 	if weights == nil || weights.Config.Arch != nedo.ArchV1 {
-		return nil, errors.New("nedotrain: pressure prediction requires NeDO v1 weights")
+		return errors.New("nedotrain: pressure prediction requires NeDO v1 weights")
 	}
 	if err := sample.validate(); err != nil {
-		return nil, err
+		return err
 	}
-	in, normalization := pressureInput(weights.Config, sample)
-	history, err := nedo.NewHistoryState(len(sample.RHS), weights.Config)
-	if err != nil {
-		return nil, err
+	n := len(sample.RHS)
+	if len(dst) != n {
+		return fmt.Errorf("nedotrain: pressure destination has %d rows, want %d", len(dst), n)
 	}
-	dx, err := weights.StepCPU(history, in.GradCurr, in.RowPtr, in.ColIdx)
-	if err != nil {
-		return nil, err
+	if ws.history == nil || ws.history.NumVerts != n || ws.history.KHis != weights.Config.KHis {
+		history, err := nedo.NewHistoryState(n, weights.Config)
+		if err != nil {
+			return err
+		}
+		ws.history = history
+		ws.gradient = make([]float32, 3*n)
+		ws.dx = make([]float32, 3*n)
+		ws.response = make([]float32, n)
 	}
-	p, _, scale := pressureDirection(sample, dx, normalization)
-	for i := range p {
-		p[i] = float32(float64(p[i]) * float64(scale) * normalization)
-		if !isFinite(float64(p[i])) {
-			return nil, errors.New("nedotrain: non-finite pressure prediction")
+	// StepCPUInto only advances the scale. No solver history is carried over.
+	ws.history.Scale = weights.Config.ScaleInit
+	normalization := fillPressureGradient(ws.gradient, sample.RHS)
+	if err := weights.StepCPUInto(ws.dx, &ws.cpu, ws.history, ws.gradient, sample.RowPtr, sample.ColIdx); err != nil {
+		return err
+	}
+	scale := pressureDirectionInto(dst, ws.response, sample, ws.dx, normalization)
+	for i, x := range dst {
+		dst[i] = float32(float64(x) * float64(scale) * normalization)
+		if !isFinite(float64(dst[i])) {
+			return errors.New("nedotrain: non-finite pressure prediction")
 		}
 	}
-	return p, nil
+	return nil
 }

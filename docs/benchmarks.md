@@ -1,6 +1,8 @@
 # Benchmarks
 
-Eos has three benchmark layers:
+The [SIDD denoiser benchmark](sidd-denoiser.md) measures native CUDA image restoration quality, batch-one latency, and device allocations.
+
+The embedding and runtime benchmark suite has three layers:
 
 - Go microbenchmarks for isolated runtime kernels and trainer math.
 - End-to-end training smokes for the native default embedding-model path.

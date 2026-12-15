@@ -31,7 +31,27 @@ var (
 	tagXNDO = [4]byte{'X', 'N', 'D', 'O'}
 )
 
-// Weights holds all 22 parameter tensors for a canonical NeDO v1 network in FP32.
+// Holds one aggregation layer tensors.
+type AggLayerWeights struct {
+	LNWeight []float32
+	LNBias   []float32
+	W1       []float32
+	B1       []float32
+	W2       []float32
+	B2       []float32
+}
+
+// Holds one aggregation layer offsets.
+type AggLayerOffsets struct {
+	LNWeight uint32
+	LNBias   uint32
+	W1       uint32
+	B1       uint32
+	W2       uint32
+	B2       uint32
+}
+
+// Weights holds all parameter tensors for a NeDO network in FP32.
 type Weights struct {
 	Config Config
 
@@ -46,6 +66,9 @@ type Weights struct {
 	AggB1       []float32 // [4*H]
 	AggW2       []float32 // [H, 4*H]
 	AggB2       []float32 // [H]
+
+	// Extra aggregation layers beyond first, for nedo_v2.
+	ExtraAgg []AggLayerWeights
 
 	DirLNWeight []float32 // [H]
 	DirLNBias   []float32 // [H]
@@ -77,6 +100,9 @@ type WeightOffsets struct {
 	AggW2       uint32
 	AggB2       uint32
 
+	// Extra aggregation offsets in TensorSpecs order.
+	ExtraAgg []AggLayerOffsets
+
 	DirLNWeight uint32
 	DirLNBias   uint32
 	DirW1       uint32
@@ -103,8 +129,36 @@ type MLLInfo struct {
 	ByteSize     int               `json:"byte_size"`
 }
 
+// Allocates missing extra aggregation layers.
+func (w *Weights) EnsureAggStorage() {
+	if w == nil {
+		return
+	}
+	want := w.Config.EffectiveAggLayers() - 1
+	if want < 0 {
+		want = 0
+	}
+	if len(w.ExtraAgg) == want {
+		return
+	}
+	next := make([]AggLayerWeights, want)
+	copy(next, w.ExtraAgg)
+	w.ExtraAgg = next
+}
+
+// Returns pointers for aggregation layer l.
+func (w *Weights) AggLayerPtrs(l int) (lnW, lnB, w1, b1, w2, b2 *[]float32) {
+	if l == 0 {
+		return &w.AggLNWeight, &w.AggLNBias, &w.AggW1, &w.AggB1, &w.AggW2, &w.AggB2
+	}
+	w.EnsureAggStorage()
+	layer := &w.ExtraAgg[l-1]
+	return &layer.LNWeight, &layer.LNBias, &layer.W1, &layer.B1, &layer.W2, &layer.B2
+}
+
 func (w *Weights) tensorPtrs() map[string]*[]float32 {
-	return map[string]*[]float32{
+	w.EnsureAggStorage()
+	m := map[string]*[]float32{
 		"enc.w1":          &w.EncW1,
 		"enc.b1":          &w.EncB1,
 		"enc.w2":          &w.EncW2,
@@ -128,9 +182,20 @@ func (w *Weights) tensorPtrs() map[string]*[]float32 {
 		"scale.w2":        &w.ScaleW2,
 		"scale.b2":        &w.ScaleB2,
 	}
+	for i := range w.ExtraAgg {
+		layer := &w.ExtraAgg[i]
+		prefix := fmt.Sprintf("agg.%d.", i+1)
+		m[prefix+"ln.weight"] = &layer.LNWeight
+		m[prefix+"ln.bias"] = &layer.LNBias
+		m[prefix+"w1"] = &layer.W1
+		m[prefix+"b1"] = &layer.B1
+		m[prefix+"w2"] = &layer.W2
+		m[prefix+"b2"] = &layer.B2
+	}
+	return m
 }
 
-// Validate checks config validity, exact element counts, and finiteness of all 22 tensors.
+// Checks tensor shapes, lengths, and finiteness.
 func (w *Weights) Validate() error {
 	if w == nil {
 		return fmt.Errorf("nedo: nil weights")
@@ -138,17 +203,105 @@ func (w *Weights) Validate() error {
 	if err := w.Config.Validate(); err != nil {
 		return err
 	}
-	ptrs := w.tensorPtrs()
-	for _, spec := range w.Config.TensorSpecs() {
-		dst := *ptrs[spec.Name]
-		want := spec.Elements()
+	// Allocation-free ordered checks over explicit fields: same tensor
+	// order, shapes, lengths, and non-finite detection as TensorSpecs,
+	// without building tensorPtrs/TensorSpec slices (or maps) per call.
+	// Hot path: w is called every inference iteration.
+	h := w.Config.LatentDim
+	f := w.Config.InputDim
+	h4 := 4 * h
+	aggIn := w.Config.AggInputDim()
+	dirOut := w.Config.DirOutDim()
+	check := func(name string, dst []float32, want, d0, d1 int) error {
 		if len(dst) != want {
-			return fmt.Errorf("nedo: tensor %q has %d elements, want %d for shape %v", spec.Name, len(dst), want, spec.Shape)
+			if d1 < 0 {
+				return fmt.Errorf("nedo: tensor %q has %d elements, want %d for shape [%d]", name, len(dst), want, d0)
+			}
+			return fmt.Errorf("nedo: tensor %q has %d elements, want %d for shape [%d %d]", name, len(dst), want, d0, d1)
 		}
 		for i, v := range dst {
 			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-				return fmt.Errorf("nedo: tensor %q[%d] is non-finite (%v)", spec.Name, i, v)
+				return fmt.Errorf("nedo: tensor %q[%d] is non-finite (%v)", name, i, v)
 			}
+		}
+		return nil
+	}
+	checks := [...]struct {
+		name string
+		dst  []float32
+		want int
+		d0   int
+		d1   int
+	}{
+		{"enc.w1", w.EncW1, h * f, h, f},
+		{"enc.b1", w.EncB1, h, h, -1},
+		{"enc.w2", w.EncW2, h * h, h, h},
+		{"enc.b2", w.EncB2, h, h, -1},
+		{"agg.ln.weight", w.AggLNWeight, aggIn, aggIn, -1},
+		{"agg.ln.bias", w.AggLNBias, aggIn, aggIn, -1},
+		{"agg.w1", w.AggW1, h4 * aggIn, h4, aggIn},
+		{"agg.b1", w.AggB1, h4, h4, -1},
+		{"agg.w2", w.AggW2, h * h4, h, h4},
+		{"agg.b2", w.AggB2, h, h, -1},
+		{"dir.ln.weight", w.DirLNWeight, h, h, -1},
+		{"dir.ln.bias", w.DirLNBias, h, h, -1},
+		{"dir.w1", w.DirW1, h * h, h, h},
+		{"dir.b1", w.DirB1, h, h, -1},
+		{"dir.w2", w.DirW2, dirOut * h, dirOut, h},
+		{"dir.b2", w.DirB2, dirOut, dirOut, -1},
+		{"scale.ln.weight", w.ScaleLNWeight, h, h, -1},
+		{"scale.ln.bias", w.ScaleLNBias, h, h, -1},
+		{"scale.w1", w.ScaleW1, h * h, h, h},
+		{"scale.b1", w.ScaleB1, h, h, -1},
+		{"scale.w2", w.ScaleW2, h, 1, h},
+		{"scale.b2", w.ScaleB2, 1, 1, -1},
+	}
+	for _, c := range checks {
+		if err := check(c.name, c.dst, c.want, c.d0, c.d1); err != nil {
+			return err
+		}
+	}
+	if wantExtra := w.Config.EffectiveAggLayers() - 1; len(w.ExtraAgg) != wantExtra {
+		return fmt.Errorf("nedo: ExtraAgg has %d layers, want %d", len(w.ExtraAgg), wantExtra)
+	}
+	for i := range w.ExtraAgg {
+		layer := &w.ExtraAgg[i]
+		n := i + 1
+		if err := checkAggExtraTensor(layer.LNWeight, aggIn, aggIn, -1, n, "ln.weight"); err != nil {
+			return err
+		}
+		if err := checkAggExtraTensor(layer.LNBias, aggIn, aggIn, -1, n, "ln.bias"); err != nil {
+			return err
+		}
+		if err := checkAggExtraTensor(layer.W1, h4*aggIn, h4, aggIn, n, "w1"); err != nil {
+			return err
+		}
+		if err := checkAggExtraTensor(layer.B1, h4, h4, -1, n, "b1"); err != nil {
+			return err
+		}
+		if err := checkAggExtraTensor(layer.W2, h*h4, h, h4, n, "w2"); err != nil {
+			return err
+		}
+		if err := checkAggExtraTensor(layer.B2, h, h, -1, n, "b2"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkAggExtraTensor(dst []float32, want, d0, d1, layer int, suffix string) error {
+	name := ""
+	if len(dst) != want {
+		name = fmt.Sprintf("agg.%d.%s", layer, suffix)
+		if d1 < 0 {
+			return fmt.Errorf("nedo: tensor %q has %d elements, want %d for shape [%d]", name, len(dst), want, d0)
+		}
+		return fmt.Errorf("nedo: tensor %q has %d elements, want %d for shape [%d %d]", name, len(dst), want, d0, d1)
+	}
+	for i, v := range dst {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			name = fmt.Sprintf("agg.%d.%s", layer, suffix)
+			return fmt.Errorf("nedo: tensor %q[%d] is non-finite (%v)", name, i, v)
 		}
 	}
 	return nil
@@ -160,6 +313,7 @@ func (w *Weights) Clone() *Weights {
 		return nil
 	}
 	out := &Weights{Config: w.Config}
+	out.EnsureAggStorage()
 	srcPtrs := w.tensorPtrs()
 	dstPtrs := out.tensorPtrs()
 	for name, src := range srcPtrs {
@@ -170,8 +324,7 @@ func (w *Weights) Clone() *Weights {
 	return out
 }
 
-// NewDeterministicWeights creates deterministic, well-conditioned test weights
-// for the given NeDO config using a reproducible SplitMix64 generator.
+// Creates deterministic test weights using SplitMix64.
 func NewDeterministicWeights(cfg Config, seed uint64) (*Weights, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -201,6 +354,8 @@ func NewDeterministicWeights(cfg Config, seed uint64) (*Weights, error) {
 	h := cfg.LatentDim
 	f := cfg.InputDim
 	h4 := 4 * h
+	aggIn := cfg.AggInputDim()
+	dirOut := cfg.DirOutDim()
 	invSqrt := func(fanIn int) float32 {
 		return float32(0.5 / math.Sqrt(float64(fanIn)))
 	}
@@ -213,9 +368,9 @@ func NewDeterministicWeights(cfg Config, seed uint64) (*Weights, error) {
 		EncW2: fill(h*h, invSqrt(h), 0),
 		EncB2: fill(h, 0.02, 0),
 
-		AggLNWeight: fill(h, 0.05, 1.0),
-		AggLNBias:   fill(h, 0.02, 0),
-		AggW1:       fill(h4*h, invSqrt(h), 0),
+		AggLNWeight: fill(aggIn, 0.05, 1.0),
+		AggLNBias:   fill(aggIn, 0.02, 0),
+		AggW1:       fill(h4*aggIn, invSqrt(aggIn), 0),
 		AggB1:       fill(h4, 0.02, 0),
 		AggW2:       fill(h*h4, invSqrt(h4), 0),
 		AggB2:       fill(h, 0.02, 0),
@@ -224,8 +379,8 @@ func NewDeterministicWeights(cfg Config, seed uint64) (*Weights, error) {
 		DirLNBias:   fill(h, 0.02, 0),
 		DirW1:       fill(h*h, invSqrt(h), 0),
 		DirB1:       fill(h, 0.02, 0),
-		DirW2:       fill(3*h, invSqrt(h), 0),
-		DirB2:       fill(3, 0.02, 0),
+		DirW2:       fill(dirOut*h, invSqrt(h), 0),
+		DirB2:       fill(dirOut, 0.02, 0),
 
 		ScaleLNWeight: fill(h, 0.05, 1.0),
 		ScaleLNBias:   fill(h, 0.02, 0),
@@ -234,14 +389,23 @@ func NewDeterministicWeights(cfg Config, seed uint64) (*Weights, error) {
 		ScaleW2:       fill(h, invSqrt(h)*0.5, 0),
 		ScaleB2:       fill(1, 0.05, 0),
 	}
+	w.EnsureAggStorage()
+	for l := 1; l < cfg.EffectiveAggLayers(); l++ {
+		lnW, lnB, w1, b1, w2, b2 := w.AggLayerPtrs(l)
+		*lnW = fill(aggIn, 0.05, 1.0)
+		*lnB = fill(aggIn, 0.02, 0)
+		*w1 = fill(h4*aggIn, invSqrt(aggIn), 0)
+		*b1 = fill(h4, 0.02, 0)
+		*w2 = fill(h*h4, invSqrt(h4), 0)
+		*b2 = fill(h, 0.02, 0)
+	}
 	if err := w.Validate(); err != nil {
 		return nil, err
 	}
 	return w, nil
 }
 
-// PackFlatWeights concatenates all 22 parameter tensors into a single contiguous
-// float32 slice for upload to one resident WebGPU storage buffer.
+// Packs tensors into one contiguous slice.
 func (w *Weights) PackFlatWeights() ([]float32, WeightOffsets, error) {
 	if err := w.Validate(); err != nil {
 		return nil, WeightOffsets{}, err
@@ -253,35 +417,48 @@ func (w *Weights) PackFlatWeights() ([]float32, WeightOffsets, error) {
 		flat = append(flat, src...)
 		return off
 	}
-	offs := WeightOffsets{
-		EncW1:         appendSlice(w.EncW1),
-		EncB1:         appendSlice(w.EncB1),
-		EncW2:         appendSlice(w.EncW2),
-		EncB2:         appendSlice(w.EncB2),
-		AggLNWeight:   appendSlice(w.AggLNWeight),
-		AggLNBias:     appendSlice(w.AggLNBias),
-		AggW1:         appendSlice(w.AggW1),
-		AggB1:         appendSlice(w.AggB1),
-		AggW2:         appendSlice(w.AggW2),
-		AggB2:         appendSlice(w.AggB2),
-		DirLNWeight:   appendSlice(w.DirLNWeight),
-		DirLNBias:     appendSlice(w.DirLNBias),
-		DirW1:         appendSlice(w.DirW1),
-		DirB1:         appendSlice(w.DirB1),
-		DirW2:         appendSlice(w.DirW2),
-		DirB2:         appendSlice(w.DirB2),
-		ScaleLNWeight: appendSlice(w.ScaleLNWeight),
-		ScaleLNBias:   appendSlice(w.ScaleLNBias),
-		ScaleW1:       appendSlice(w.ScaleW1),
-		ScaleB1:       appendSlice(w.ScaleB1),
-		ScaleW2:       appendSlice(w.ScaleW2),
-		ScaleB2:       appendSlice(w.ScaleB2),
+	var offs WeightOffsets
+	offs.EncW1 = appendSlice(w.EncW1)
+	offs.EncB1 = appendSlice(w.EncB1)
+	offs.EncW2 = appendSlice(w.EncW2)
+	offs.EncB2 = appendSlice(w.EncB2)
+	offs.AggLNWeight = appendSlice(w.AggLNWeight)
+	offs.AggLNBias = appendSlice(w.AggLNBias)
+	offs.AggW1 = appendSlice(w.AggW1)
+	offs.AggB1 = appendSlice(w.AggB1)
+	offs.AggW2 = appendSlice(w.AggW2)
+	offs.AggB2 = appendSlice(w.AggB2)
+	if len(w.ExtraAgg) > 0 {
+		offs.ExtraAgg = make([]AggLayerOffsets, len(w.ExtraAgg))
+		for i := range w.ExtraAgg {
+			layer := &w.ExtraAgg[i]
+			var eo AggLayerOffsets
+			eo.LNWeight = appendSlice(layer.LNWeight)
+			eo.LNBias = appendSlice(layer.LNBias)
+			eo.W1 = appendSlice(layer.W1)
+			eo.B1 = appendSlice(layer.B1)
+			eo.W2 = appendSlice(layer.W2)
+			eo.B2 = appendSlice(layer.B2)
+			offs.ExtraAgg[i] = eo
+		}
 	}
+	offs.DirLNWeight = appendSlice(w.DirLNWeight)
+	offs.DirLNBias = appendSlice(w.DirLNBias)
+	offs.DirW1 = appendSlice(w.DirW1)
+	offs.DirB1 = appendSlice(w.DirB1)
+	offs.DirW2 = appendSlice(w.DirW2)
+	offs.DirB2 = appendSlice(w.DirB2)
+	offs.ScaleLNWeight = appendSlice(w.ScaleLNWeight)
+	offs.ScaleLNBias = appendSlice(w.ScaleLNBias)
+	offs.ScaleW1 = appendSlice(w.ScaleW1)
+	offs.ScaleB1 = appendSlice(w.ScaleB1)
+	offs.ScaleW2 = appendSlice(w.ScaleW2)
+	offs.ScaleB2 = appendSlice(w.ScaleB2)
 	offs.TotalElements = uint32(len(flat))
 	return flat, offs, nil
 }
 
-// ToBackendTensors converts all 22 tensors into Eos runtime backend.Tensor maps.
+// Converts tensors into backend tensor map.
 func (w *Weights) ToBackendTensors(dtype string) (map[string]*backend.Tensor, error) {
 	if err := w.Validate(); err != nil {
 		return nil, err
@@ -290,9 +467,11 @@ func (w *Weights) ToBackendTensors(dtype string) (map[string]*backend.Tensor, er
 	if err != nil {
 		return nil, err
 	}
+	w.EnsureAggStorage()
 	ptrs := w.tensorPtrs()
-	out := make(map[string]*backend.Tensor, 22)
-	for _, spec := range w.Config.TensorSpecs() {
+	specs := w.Config.TensorSpecs()
+	out := make(map[string]*backend.Tensor, len(specs))
+	for _, spec := range specs {
 		vals := *ptrs[spec.Name]
 		switch canon {
 		case "fp32":
@@ -310,8 +489,7 @@ func (w *Weights) ToBackendTensors(dtype string) (map[string]*backend.Tensor, er
 	return out, nil
 }
 
-// FromBackendTensors constructs validated Weights from a map of named backend.Tensors.
-// If cfg is nil, Config is inferred from enc.w1's shape [H, InputDim].
+// Builds validated Weights from backend tensors.
 func FromBackendTensors(cfg *Config, tensors map[string]*backend.Tensor) (*Weights, error) {
 	if len(tensors) == 0 {
 		return nil, fmt.Errorf("nedo: empty tensor map")
@@ -327,6 +505,7 @@ func FromBackendTensors(cfg *Config, tensors map[string]*backend.Tensor) (*Weigh
 		return nil, err
 	}
 	w := &Weights{Config: resolved}
+	w.EnsureAggStorage()
 	ptrs := w.tensorPtrs()
 	for _, spec := range resolved.TensorSpecs() {
 		t, ok := tensors[spec.Name]
@@ -444,6 +623,7 @@ func LoadSafetensorsBytes(data []byte, cfg *Config) (*Weights, error) {
 	}
 
 	w := &Weights{Config: resolved}
+	w.EnsureAggStorage()
 	ptrs := w.tensorPtrs()
 	for _, spec := range resolved.TensorSpecs() {
 		entry, ok := entries[spec.Name]
@@ -509,6 +689,17 @@ func (w *Weights) EncodeSafetensors(dtype string) ([]byte, error) {
 			"scale_max":           strconv.FormatFloat(float64(scaleMax), 'g', -1, 32),
 			"dtype":               dtypeLabel,
 		},
+	}
+	if w.Config.IsV2() || w.Config.IsV3() || w.Config.IsV4() {
+		meta := headerObj["__metadata__"].(map[string]string)
+		meta["num_agg_layers"] = strconv.Itoa(w.Config.EffectiveAggLayers())
+		meta["laplacian_agg"] = strconv.FormatBool(w.Config.LaplacianAgg)
+		meta["local_scale"] = strconv.FormatBool(w.Config.LocalScale)
+		meta["global_context"] = strconv.FormatBool(w.Config.GlobalContext)
+		meta["local_scale_max"] = strconv.FormatFloat(float64(w.Config.LocalScaleMax), 'g', -1, 32)
+		meta["curvature_precond"] = strconv.FormatBool(w.Config.CurvaturePrecond)
+		meta["edge_weight_agg"] = strconv.FormatBool(w.Config.EdgeWeightAgg)
+		meta["residual_skip"] = strconv.FormatBool(w.Config.ResidualSkip)
 	}
 	var payload bytes.Buffer
 	for _, spec := range w.Config.TensorSpecs() {
@@ -636,6 +827,7 @@ func (w *Weights) EncodeMLL(dtype string) ([]byte, error) {
 	tensorScales := map[string]float32{}
 	var tensorRowScales map[string][]float32
 
+	w.EnsureAggStorage()
 	ptrs := w.tensorPtrs()
 	specs := w.Config.TensorSpecs()
 	// Sort tensor names lexicographically to match eosruntime.WeightFile canonical order.
@@ -801,12 +993,17 @@ func decodeMLLBytes(data []byte) (*Weights, MLLInfo, error) {
 		}
 	}
 	var cfgPtr *Config
+	var xndoRaw *Config
 	if body, ok := reader.Section(tagXNDO); ok {
 		parsed, err := ParseConfigJSON(body)
 		if err != nil {
 			return nil, MLLInfo{}, fmt.Errorf("nedo: parse XNDO config: %w", err)
 		}
 		cfgPtr = &parsed
+		var raw Config
+		if err := json.Unmarshal(body, &raw); err == nil {
+			xndoRaw = &raw
+		}
 	}
 
 	strgBody, ok := reader.Section(mll.TagSTRG)
@@ -853,8 +1050,67 @@ func decodeMLLBytes(data []byte) (*Weights, MLLInfo, error) {
 	if err != nil {
 		return nil, MLLInfo{}, err
 	}
+	// XNDO config JSON omits false nedo_v2/v3 booleans, which ParseConfigJSON
+	// would refill from defaults; tensor shapes (plus the raw XNDO values,
+	// where a 2*H width is ambiguous) are authoritative.
+	if resolved.Arch == ArchV2 || resolved.Arch == ArchV3 || resolved.Arch == ArchV4 {
+		h := resolved.LatentDim
+		if s, ok := shapes["agg.w1"]; ok && len(s) == 2 {
+			switch s[1] {
+			case 3 * h:
+				resolved.LaplacianAgg = true
+				resolved.GlobalContext = true
+			case 2 * h:
+				keepResolved := xndoRaw == nil && resolved.GlobalContext && !resolved.LaplacianAgg
+				if xndoRaw != nil && xndoRaw.LaplacianAgg != xndoRaw.GlobalContext {
+					resolved.LaplacianAgg = xndoRaw.LaplacianAgg
+					resolved.GlobalContext = xndoRaw.GlobalContext
+				} else if !keepResolved {
+					resolved.LaplacianAgg = true
+					resolved.GlobalContext = false
+				}
+			case h:
+				resolved.LaplacianAgg = false
+				resolved.GlobalContext = false
+			}
+		}
+		if s, ok := shapes["dir.w2"]; ok && len(s) >= 1 {
+			switch s[0] {
+			case 5:
+				resolved.LocalScale = true
+				resolved.ResidualSkip = true
+			case 4:
+				resolved.LocalScale = true
+				if resolved.Arch == ArchV4 {
+					resolved.ResidualSkip = false
+				}
+			case 3:
+				resolved.LocalScale = false
+				if resolved.Arch == ArchV4 {
+					resolved.ResidualSkip = false
+				}
+			}
+		}
+		if resolved.Arch == ArchV4 {
+			if s, ok := shapes["enc.w1"]; ok && len(s) == 2 && s[1] >= 7 {
+				resolved.CurvaturePrecond = (s[1]-7)%6 == 0 && s[1] == 3+6*resolved.KHis+4
+			}
+			if xndoRaw != nil {
+				resolved.EdgeWeightAgg = xndoRaw.EdgeWeightAgg
+			}
+		}
+		numAgg := 1
+		for {
+			if _, ok := shapes[fmt.Sprintf("agg.%d.w1", numAgg)]; !ok {
+				break
+			}
+			numAgg++
+		}
+		resolved.NumAggLayers = numAgg
+	}
 
 	w := &Weights{Config: resolved}
+	w.EnsureAggStorage()
 	ptrs := w.tensorPtrs()
 	for _, spec := range resolved.TensorSpecs() {
 		entry, ok := entries[spec.Name]
@@ -977,12 +1233,20 @@ func resolveConfigFromShapes(cfg *Config, shapeOf func(name string) ([]int, bool
 	}
 	h := encW1Shape[0]
 	inputDim := encW1Shape[1]
-	if inputDim < 3 || (inputDim-3)%6 != 0 {
-		return Config{}, fmt.Errorf("nedo: enc.w1 input dim %d is not 3 + 6*KHis", inputDim)
+	curvatureShape := false
+	kHis := 0
+	if inputDim >= 3 && (inputDim-3)%6 == 0 {
+		kHis = (inputDim - 3) / 6
+	} else if inputDim >= 7 && (inputDim-7)%6 == 0 {
+		kHis = (inputDim - 7) / 6
+		curvatureShape = true
+	} else {
+		return Config{}, fmt.Errorf("nedo: enc.w1 input dim %d is not 3 + 6*KHis (+4 with curvature)", inputDim)
 	}
 	resolved := DefaultConfig(h)
-	resolved.KHis = (inputDim - 3) / 6
+	resolved.KHis = kHis
 	resolved.InputDim = inputDim
+	resolved.CurvaturePrecond = curvatureShape
 
 	if meta != nil {
 		if v := meta["arch"]; v != "" {
@@ -1002,6 +1266,199 @@ func resolveConfigFromShapes(cfg *Config, shapeOf func(name string) ([]int, bool
 		}
 		if v, err := parseMetaF32(meta, "max_log_scale_delta"); err == nil && v > 0 {
 			resolved.MaxLogScaleDelta = v
+		}
+		if v, err := parseMetaF32(meta, "scale_min"); err == nil && v > 0 {
+			resolved.ScaleMin = v
+		}
+		if v, err := parseMetaF32(meta, "scale_max"); err == nil && v > 0 {
+			resolved.ScaleMax = v
+		}
+	}
+	globalContext := false
+	hasGlobalMeta := false
+	hasLapMeta := false
+	var edgeWeightAgg bool
+	hasEdgeMeta := false
+	var residualMeta bool
+	hasResidMeta := false
+	var curvatureMeta bool
+	hasCurvatureMeta := false
+	var localScaleMax float32
+	hasLocalScaleMax := false
+	if meta != nil {
+		if v, err := strconv.ParseBool(meta["global_context"]); err == nil {
+			globalContext = v
+			hasGlobalMeta = true
+		}
+		if v, err := strconv.ParseBool(meta["edge_weight_agg"]); err == nil {
+			if _, ok := meta["edge_weight_agg"]; ok && meta["edge_weight_agg"] != "" {
+				edgeWeightAgg = v
+				hasEdgeMeta = true
+			}
+		}
+		if v, err := strconv.ParseBool(meta["residual_skip"]); err == nil {
+			if _, ok := meta["residual_skip"]; ok && meta["residual_skip"] != "" {
+				residualMeta = v
+				hasResidMeta = true
+			}
+		}
+		if v, err := strconv.ParseBool(meta["curvature_precond"]); err == nil {
+			if _, ok := meta["curvature_precond"]; ok && meta["curvature_precond"] != "" {
+				curvatureMeta = v
+				hasCurvatureMeta = true
+			}
+		}
+		if v, err := parseMetaF32(meta, "local_scale_max"); err == nil {
+			localScaleMax = v
+			hasLocalScaleMax = true
+		}
+	}
+	laplacian := false
+	aggWidth := 0
+	hasAggWidth := false
+	if s, ok := shapeOf("agg.w1"); ok && len(s) == 2 {
+		aggWidth = s[1]
+		hasAggWidth = true
+		if s[1] == 2*h {
+			laplacian = true
+		}
+	}
+	localScale := false
+	dirOutShape := 0
+	hasDirShape := false
+	if s, ok := shapeOf("dir.w2"); ok && len(s) >= 1 {
+		dirOutShape = s[0]
+		hasDirShape = true
+		if s[0] == 4 || s[0] == 5 {
+			localScale = true
+		}
+	}
+	residualShape := hasDirShape && dirOutShape == 5
+
+	numAgg := 1
+	for {
+		if _, ok := shapeOf(fmt.Sprintf("agg.%d.w1", numAgg)); !ok {
+			break
+		}
+		numAgg++
+	}
+	if meta != nil {
+		if v, err := strconv.Atoi(meta["num_agg_layers"]); err == nil && v > 0 {
+			numAgg = v
+		}
+		if v, err := strconv.ParseBool(meta["laplacian_agg"]); err == nil {
+			laplacian = v
+			hasLapMeta = true
+		}
+		if v, err := strconv.ParseBool(meta["local_scale"]); err == nil {
+			localScale = v
+		}
+	}
+	if hasAggWidth {
+		switch aggWidth {
+		case 3 * h:
+			laplacian = true
+			globalContext = true
+		case 2 * h:
+			// Keep a meta-specified global-only or laplacian-only
+			// config; otherwise default the extra block to laplacian.
+			if !((hasGlobalMeta || hasLapMeta) && globalContext != laplacian) {
+				laplacian = true
+				globalContext = false
+			}
+		case h:
+			laplacian = false
+			globalContext = false
+		}
+	}
+	isV2 := laplacian || globalContext || localScale || numAgg > 1
+	if meta != nil && meta["arch"] == ArchV2 {
+		isV2 = true
+	}
+	isV3 := meta != nil && meta["arch"] == ArchV3
+	isV4 := resolved.Arch == ArchV4 || (meta != nil && meta["arch"] == ArchV4)
+	if !isV4 && !isV3 && resolved.Arch != ArchV3 && (residualShape || curvatureShape) {
+		isV4 = true
+	}
+	aggIsV3 := hasAggWidth && aggWidth == 3*h
+	switch {
+	case isV4:
+		v4 := DefaultConfigV4(h)
+		v4.KHis = kHis
+		v4.InputDim = inputDim
+		v4.CurvaturePrecond = curvatureShape
+		if hasDirShape {
+			v4.ResidualSkip = residualShape
+		} else if hasResidMeta {
+			v4.ResidualSkip = residualMeta
+		}
+		if hasEdgeMeta {
+			v4.EdgeWeightAgg = edgeWeightAgg
+		}
+		v4.NumAggLayers = numAgg
+		v4.LaplacianAgg = laplacian
+		v4.GlobalContext = globalContext
+		v4.LocalScale = localScale
+		if hasLocalScaleMax {
+			v4.LocalScaleMax = localScaleMax
+		}
+		if meta != nil {
+			v4.Activation = resolved.Activation
+			v4.LayerNormEps = resolved.LayerNormEps
+			v4.RMSEps = resolved.RMSEps
+			v4.MaxLogScaleDelta = resolved.MaxLogScaleDelta
+			if _, ok := meta["scale_init"]; ok {
+				v4.ScaleInit = resolved.ScaleInit
+			}
+			if _, ok := meta["scale_min"]; ok {
+				v4.ScaleMin = resolved.ScaleMin
+			}
+			if _, ok := meta["scale_max"]; ok {
+				v4.ScaleMax = resolved.ScaleMax
+			}
+			if hasCurvatureMeta && curvatureMeta && !curvatureShape {
+				v4.CurvaturePrecond = curvatureShape
+			}
+		}
+		resolved = v4
+	case resolved.Arch == ArchV3 || isV3:
+		resolved.Arch = ArchV3
+		resolved.NumAggLayers = numAgg
+		resolved.LaplacianAgg = laplacian
+		resolved.GlobalContext = globalContext
+		resolved.LocalScale = localScale
+		if hasLocalScaleMax {
+			resolved.LocalScaleMax = localScaleMax
+		} else {
+			resolved.LocalScaleMax = DefaultLocalScaleMaxV3
+		}
+	case resolved.Arch == ArchV2:
+		resolved.NumAggLayers = numAgg
+		resolved.LaplacianAgg = laplacian
+		resolved.GlobalContext = globalContext
+		resolved.LocalScale = localScale
+		if hasLocalScaleMax {
+			resolved.LocalScaleMax = localScaleMax
+		}
+	case aggIsV3 && (resolved.Arch == "" || resolved.Arch == ArchV1):
+		resolved.Arch = ArchV3
+		resolved.NumAggLayers = numAgg
+		resolved.LaplacianAgg = laplacian
+		resolved.GlobalContext = globalContext
+		resolved.LocalScale = localScale
+		if hasLocalScaleMax {
+			resolved.LocalScaleMax = localScaleMax
+		} else {
+			resolved.LocalScaleMax = DefaultLocalScaleMaxV3
+		}
+	case isV2 && (resolved.Arch == "" || resolved.Arch == ArchV1 || resolved.Arch == ArchV2):
+		resolved.Arch = ArchV2
+		resolved.NumAggLayers = numAgg
+		resolved.LaplacianAgg = laplacian
+		resolved.GlobalContext = globalContext
+		resolved.LocalScale = localScale
+		if hasLocalScaleMax {
+			resolved.LocalScaleMax = localScaleMax
 		}
 	}
 	if err := resolved.Validate(); err != nil {

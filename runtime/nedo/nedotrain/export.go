@@ -81,6 +81,7 @@ func roundTripFP16(w *nedo.Weights) (*nedo.Weights, error) {
 // nedo.ForwardCPU, so `eos-nedo verify` compares two separate code paths.
 func BuildGoldenFixture(w *nedo.Weights) (*GoldenFixture, error) {
 	const n = 12
+	kHis := w.Config.KHis
 	model, err := NewModel(w)
 	if err != nil {
 		return nil, err
@@ -94,9 +95,20 @@ func BuildGoldenFixture(w *nedo.Weights) (*GoldenFixture, error) {
 		}
 		return out
 	}
+	var diagH []float32
+	if w.Config.CurvaturePrecond || w.Config.EdgeWeightAgg {
+		diagH = make([]float32, n)
+		for i := range diagH {
+			if n == 1 {
+				diagH[i] = 1
+			} else {
+				diagH[i] = float32(1 + 99*float64(i)/float64(n-1))
+			}
+		}
+	}
 	in := StepInput{
-		GradCurr: randVec(3*n, 0.5), GradHist: randVec(9*n, 0.4), DXHist: randVec(9*n, 1e-4),
-		ScalePrev: w.Config.ScaleInit, RowPtr: rowPtr, ColIdx: colIdx,
+		GradCurr: randVec(3*n, 0.5), GradHist: randVec(kHis*3*n, 0.4), DXHist: randVec(kHis*3*n, 1e-4),
+		ScalePrev: w.Config.ScaleInit, DiagH: diagH, RowPtr: rowPtr, ColIdx: colIdx,
 	}
 	var ws Workspace
 	dx, sNew, err := model.Forward(&ws, in)
@@ -113,6 +125,16 @@ func BuildGoldenFixture(w *nedo.Weights) (*GoldenFixture, error) {
 			ExpectedDXPred: append([]float32(nil), dx...), ExpectedScale: sNew, ExpectedRMS: &rms,
 		},
 		ExpectedLogScaleDelta: ws.LogScaleDelta(cfg),
+	}
+	if diagH != nil {
+		gv, gerr := w.BuildGoldenVectorWithDiagH(in.GradCurr, in.GradHist, in.DXHist, in.ScalePrev, rowPtr, colIdx, diagH)
+		if gerr != nil {
+			return nil, gerr
+		}
+		gv.ExpectedDXPred = append([]float32(nil), dx...)
+		gv.ExpectedScale = sNew
+		gv.ExpectedRMS = &rms
+		fx.GoldenVector = gv
 	}
 
 	// FP16 round-trip drift on the same input.
@@ -136,8 +158,8 @@ func BuildGoldenFixture(w *nedo.Weights) (*GoldenFixture, error) {
 
 	// Three-step rollout: history shifting and scale chaining.
 	roll := StepInput{
-		GradHist: make([]float32, 9*n), DXHist: make([]float32, 9*n),
-		ScalePrev: w.Config.ScaleInit, RowPtr: rowPtr, ColIdx: colIdx,
+		GradHist: make([]float32, kHis*3*n), DXHist: make([]float32, kHis*3*n),
+		ScalePrev: w.Config.ScaleInit, DiagH: diagH, RowPtr: rowPtr, ColIdx: colIdx,
 	}
 	for k := 0; k < 3; k++ {
 		roll.GradCurr = randVec(3*n, 0.6/float64(k+1))
@@ -149,10 +171,12 @@ func BuildGoldenFixture(w *nedo.Weights) (*GoldenFixture, error) {
 			Iter: k, SPrev: roll.ScalePrev, GCurr: rowsOf3(roll.GradCurr), RMS: ws.rms,
 			L: ws.LogScaleDelta(cfg), SNew: sK, DXPred: rowsOf3(dxK),
 		})
-		copy(roll.GradHist[3*n:], roll.GradHist[:6*n])
-		copy(roll.GradHist[:3*n], roll.GradCurr)
-		copy(roll.DXHist[3*n:], roll.DXHist[:6*n])
-		copy(roll.DXHist[:3*n], dxK)
+		if kHis > 0 {
+			copy(roll.GradHist[3*n:], roll.GradHist[:(kHis-1)*3*n])
+			copy(roll.GradHist[:3*n], roll.GradCurr)
+			copy(roll.DXHist[3*n:], roll.DXHist[:(kHis-1)*3*n])
+			copy(roll.DXHist[:3*n], dxK)
+		}
 		roll.ScalePrev = sK
 	}
 	return fx, nil
@@ -186,9 +210,10 @@ func statArtifact(path string) (Artifact, error) {
 
 // ExportArtifacts writes the Eos bundle of a trained model to outDir:
 // nedo-H-fp32.safetensors, nedo-H-fp16.safetensors, nedo-H.config.json,
-// nedo-H-golden.json and nedo-H-report.json. It returns the files in that
-// order. The names and JSON layouts match the Python reference trainer, so
-// `eos-nedo verify|import` and the Colab notebook read either bundle.
+// nedo-H-golden.json and nedo-H-report.json (nedo_v2-H-* for nedo_v2). It
+// returns the files in that order. The names and JSON layouts match the
+// Python reference trainer, so `eos-nedo verify|import` and the Colab
+// notebook read either bundle.
 func ExportArtifacts(w *nedo.Weights, outDir string, stats *TrainStats, bench *Benchmarks) ([]Artifact, error) {
 	if err := w.Validate(); err != nil {
 		return nil, err
@@ -196,7 +221,11 @@ func ExportArtifacts(w *nedo.Weights, outDir string, stats *TrainStats, bench *B
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, err
 	}
-	prefix := filepath.Join(outDir, fmt.Sprintf("nedo-%d", w.Config.LatentDim))
+	prefixName := fmt.Sprintf("nedo-%d", w.Config.LatentDim)
+	if w.Config.Arch == nedo.ArchV2 || w.Config.Arch == nedo.ArchV3 || w.Config.Arch == nedo.ArchV4 {
+		prefixName = fmt.Sprintf("%s-%d", w.Config.Arch, w.Config.LatentDim)
+	}
+	prefix := filepath.Join(outDir, prefixName)
 	fp32Path, fp16Path := prefix+"-fp32.safetensors", prefix+"-fp16.safetensors"
 	cfgPath, goldenPath, reportPath := prefix+".config.json", prefix+"-golden.json", prefix+"-report.json"
 

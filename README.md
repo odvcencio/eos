@@ -13,7 +13,7 @@ The `eos` binary supports four main inference workloads.
 
 Pre-packed Qwen4-35B-A3B TQ3 expert weights and prebuilt binaries are published on Hugging Face at [`M31-Labs/Qwen4-35B-A3B-Eos-TQ3`](https://huggingface.co/M31-Labs/Qwen4-35B-A3B-Eos-TQ3).
 
-For a 500k-token evidence audit, see [Qwen4 adapter training and serving](docs/qwen4-intent.md).
+For a 500k-token evidence audit, see [Qwen4 adapter training and serving](docs/qwen4-intent.md). For cloth and tetrahedral simulation, see [running NeDO on CUDA](docs/nedo-cuda.md).
 
 ---
 
@@ -186,7 +186,7 @@ result, err := prog.Run(ctx, backend.Request{
 
 | Command Group | Commands |
 | --- | --- |
-| **Serving & Inference** | `eos serve`, `eos generate-lm`, `eos speech`, `eos embed`, `eos rerank`, `eos search-code`, `eos mcp` |
+| **Serving & Inference** | `eos serve`, `eos generate-lm`, `eos speech`, `eos embed`, `eos rerank`, `eos search-code`, `eos denoise-image`, `eos mcp` |
 | **Qwen4 & Packaging** | `eos qwen4 prepare`, `eos qwen4 prepare-mtp`, `eos bundle`, `eos pull`, `eos models`, `eos import-lm`, `eos import-pretrained-bert`, `eos export-mll`, `eos export-hf` |
 | **Compiler & Diagnostics** | `eos compile`, `eos graph`, `eos kernels`, `eos inspect`, `eos run`, `eos demo`, `eos doctor`, `eos backends`, `eos version` |
 | **Training & Evaluation** | `eos init-model`, `eos train-lm`, `eos train-mlm`, `eos train-embed`, `eos train-embed-fast`, `eos train-corpus`, `eos eval-lm`, `eos eval-code`, `eos eval-retrieval`, `eos eval-retrieval-turboquant` |

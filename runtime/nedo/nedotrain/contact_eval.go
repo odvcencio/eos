@@ -26,6 +26,15 @@ type ContactRollout struct {
 // RunContactRollouts evaluates every weight file with the same deterministic
 // held-out meshes, motions, solver budgets, and analytical contact projection.
 func RunContactRollouts(weights *nedo.Weights, smoke, legacyWarmStart bool) ([]ContactRollout, error) {
+	return RunContactRolloutsWithStep(weights, smoke, legacyWarmStart, (*nedo.Weights).StepCPU)
+}
+
+// RunContactRolloutsWithStep changes the proposal backend while preserving
+// contact truncation and the history of accepted displacements.
+func RunContactRolloutsWithStep(weights *nedo.Weights, smoke, legacyWarmStart bool, step EvalStep) ([]ContactRollout, error) {
+	if step == nil || weights == nil {
+		return nil, fmt.Errorf("nedotrain: weights and an evaluation step are required")
+	}
 	cases := []struct {
 		garment string
 		seed    uint64
@@ -73,9 +82,15 @@ func RunContactRollouts(weights *nedo.Weights, smoke, legacyWarmStart bool) ([]C
 					res.g32[i] = float32(v)
 				}
 				state.Scale = inst.SPrev
-				dx, err := weights.StepCPU(state, res.g32, mesh.RowPtr, mesh.ColIdx)
+				if weights.Config.CurvaturePrecond || weights.Config.EdgeWeightAgg {
+					state.DiagH = instanceDiagH(inst, inst.XCurr, state.DiagH)
+				}
+				dx, err := step(weights, state, res.g32, mesh.RowPtr, mesh.ColIdx)
 				if err != nil {
 					return nil, fmt.Errorf("contact rollout %s frame %d iteration %d: %w", test.garment, frame, iteration, err)
+				}
+				if len(dx) != len(res.g32) {
+					return nil, fmt.Errorf("nedotrain: invalid contact proposal length %d", len(dx))
 				}
 				res.sNew = state.Scale
 				res.dx = append(res.dx[:0], dx...)

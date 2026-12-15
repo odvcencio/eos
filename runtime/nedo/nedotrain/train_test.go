@@ -473,3 +473,686 @@ func TestFineTuneStartsFromSuppliedWeights(t *testing.T) {
 		t.Fatal("fine-tuning should update only the new model")
 	}
 }
+
+// TestTrainExpandedMultiPhysicsSmoke exercises expanded physics options.
+func TestTrainExpandedMultiPhysicsSmoke(t *testing.T) {
+	opt := smokeOptions(t, t.TempDir())
+	opt.Steps = 10
+	opt.LatentDim = 16
+	opt.StiffnessScaleMax = 100
+	opt.MassGradientMax = 100
+	opt.TetFraction = 0.5
+	opt.ContactTruncation = true
+	opt.ContactPenalty = 0.25
+	opt.SelfContact = true
+	w, stats, err := Train(context.Background(), opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.StepsCompleted != 10 || len(stats.LossLog) == 0 {
+		t.Fatalf("stats %+v", stats)
+	}
+	for _, rec := range stats.LossLog {
+		if !isFinite(rec.EnergyRatio) || !isFinite(rec.MeanEnergy) {
+			t.Fatalf("non-finite loss record %+v", rec)
+		}
+	}
+	for i, v := range flattenWeights(w) {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("weight %d is %v", i, v)
+		}
+	}
+}
+
+// TestModelV2BackwardMatchesFiniteDiff checks every nedo_v2 tensor gradient
+// against central finite differences of <upstream, dx>.
+func TestModelV2BackwardMatchesFiniteDiff(t *testing.T) {
+	cfg := nedo.DefaultConfigV2(16)
+	w, err := NewInitWeights(cfg, NewRNG(20261210))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 3 * cfg.LatentDim; i < 4*cfg.LatentDim; i++ {
+		if w.DirW2[i] != 0 {
+			t.Fatalf("dir.w2 local-scale row[%d] = %v, want 0 at init", i, w.DirW2[i])
+		}
+	}
+	model, err := NewModel(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 12
+	rowPtr, colIdx := BuildCSR(n, goldenTris, 3)
+	rng := NewRNG(777001)
+	randVec := func(m int, scale float64) []float32 {
+		out := make([]float32, m)
+		for i := range out {
+			out[i] = float32(scale * rng.Normal())
+		}
+		return out
+	}
+	in := StepInput{
+		GradCurr: randVec(3*n, 0.5), GradHist: randVec(cfg.KHis*3*n, 0.4), DXHist: randVec(cfg.KHis*3*n, 1e-4),
+		ScalePrev: cfg.ScaleInit, RowPtr: rowPtr, ColIdx: colIdx,
+	}
+	upstream := randVec(3*n, 1.0)
+	grads := NewZeroWeights(cfg)
+	var ws Workspace
+	if _, _, err := model.Forward(&ws, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Backward(&ws, in, upstream, grads); err != nil {
+		t.Fatal(err)
+	}
+
+	var wsFD Workspace
+	evalLoss := func() float64 {
+		dx, _, err := model.Forward(&wsFD, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var loss float64
+		for i := range dx {
+			loss += float64(upstream[i]) * float64(dx[i])
+		}
+		return loss
+	}
+
+	const eps = 1e-3
+	const absTol = 1e-6
+	maxRelErr := 0.0
+	maxViolation := 0.0
+	worst := ""
+	refs, grefs := tensorRefs(w), tensorRefs(grads)
+	if len(refs) != len(grefs) {
+		t.Fatalf("tensor count %d vs grads %d", len(refs), len(grefs))
+	}
+	for ti := range refs {
+		data, gdata := refs[ti].Data, grefs[ti].Data
+		if len(*data) != len(*gdata) {
+			t.Fatalf("tensor %s length %d vs grads %d", refs[ti].Name, len(*data), len(*gdata))
+		}
+		for j := range *data {
+			orig := (*data)[j]
+			(*data)[j] = orig + eps
+			model.Sync()
+			lp := evalLoss()
+			(*data)[j] = orig - eps
+			model.Sync()
+			lm := evalLoss()
+			(*data)[j] = orig
+			numeric := (lp - lm) / (2 * eps)
+			analytic := float64((*gdata)[j])
+			diff := math.Abs(analytic - numeric)
+			denom := math.Max(math.Abs(analytic), math.Abs(numeric))
+			if diff > absTol && denom > 0 {
+				if rel := diff / denom; rel > maxRelErr {
+					maxRelErr = rel
+				}
+			}
+			if violation := diff / (5e-3*denom + absTol); violation > maxViolation {
+				maxViolation = violation
+				worst = refs[ti].Name + "[" + itoa(j) + "] analytic=" + strconv.FormatFloat(analytic, 'g', -1, 64) + " numeric=" + strconv.FormatFloat(numeric, 'g', -1, 64)
+			}
+		}
+	}
+	model.Sync()
+	t.Logf("v2 finite differences: maxRelErr=%.3e maxViolation=%.3g worst=%s", maxRelErr, maxViolation, worst)
+	if maxRelErr >= 5e-3 {
+		t.Fatalf("maxRelErr %.3e >= 5e-3 (worst: %s)", maxRelErr, worst)
+	}
+	if maxViolation >= 1 {
+		t.Fatalf("finite-difference violation %.3g >= 1 (worst: %s)", maxViolation, worst)
+	}
+}
+
+// TestTrainV2SmokeWithEMA trains nedo_v2 briefly with EMA selection, checks
+// golden parity against nedo.ForwardCPU, and runs the frontier stress suite.
+func TestTrainV2SmokeWithEMA(t *testing.T) {
+	opt := smokeOptions(t, t.TempDir())
+	opt.Arch = nedo.ArchV2
+	opt.Steps = 15
+	opt.EMADecay = 0.99
+	opt.StiffnessScaleMax = 100
+	opt.MassGradientMax = 100
+	opt.TetFraction = 0.25
+	opt.ContactTruncation = true
+	opt.ContactPenalty = 0.35
+	opt.SelfContact = true
+	w, stats, err := Train(context.Background(), opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Config.Arch != nedo.ArchV2 || w.Config.KHis != nedo.MaxKHis || w.Config.EffectiveAggLayers() != 2 || !w.Config.LaplacianAgg || !w.Config.LocalScale {
+		t.Fatalf("unexpected v2 config %+v", w.Config)
+	}
+	if stats.StepsCompleted != 15 || len(stats.LossLog) == 0 {
+		t.Fatalf("stats %+v", stats)
+	}
+	for _, rec := range stats.LossLog {
+		if !isFinite(rec.EnergyRatio) || !isFinite(rec.MeanEnergy) {
+			t.Fatalf("non-finite loss record %+v", rec)
+		}
+	}
+	for i, v := range flattenWeights(w) {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("weight %d is %v", i, v)
+		}
+	}
+
+	// Golden parity: trainer forward (via the fixture) vs nedo.ForwardCPU.
+	fx, err := BuildGoldenFixture(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := w.ForwardCPU(fx.GradCurr, fx.GradHist, fx.DXHist, fx.ScalePrev, fx.CSRRowPtr, fx.CSRColIdx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var maxDX, maxDiff float64
+	for i := range res.DXPred {
+		maxDX = math.Max(maxDX, math.Abs(float64(fx.ExpectedDXPred[i])))
+		maxDiff = math.Max(maxDiff, math.Abs(float64(res.DXPred[i])-float64(fx.ExpectedDXPred[i])))
+	}
+	if maxDX == 0 {
+		t.Fatal("golden expected_dx_pred is all zero")
+	}
+	if rel := maxDiff / maxDX; rel > 1e-4 {
+		t.Fatalf("golden parity vs ForwardCPU: max diff %.3e is %.3e of max|dx|", maxDiff, rel)
+	}
+	if diff := math.Abs(float64(res.ScaleNew) - float64(fx.ExpectedScale)); diff > 1e-6*math.Max(1, math.Abs(float64(fx.ExpectedScale))) {
+		t.Fatalf("golden parity scale diff %v", diff)
+	}
+
+	fs, err := RunFrontierStressWithStep(w, true, (*nedo.Weights).StepCPU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fs.Stiffness1000x.Mu != 15000 || fs.Stiffness1000x.Lam != 30000 {
+		t.Fatalf("stiffness1000x mu/lam = %v/%v", fs.Stiffness1000x.Mu, fs.Stiffness1000x.Lam)
+	}
+	if fs.Anisotropic20x.Mu == 0 || fs.Anisotropic20x.Lam != 20*fs.Anisotropic20x.Mu {
+		t.Fatalf("anisotropic20x mu/lam = %v/%v", fs.Anisotropic20x.Mu, fs.Anisotropic20x.Lam)
+	}
+	if len(fs.LargeDT30Hz.Energy) != 31 || len(fs.TetBar192.NeDO.Energy) != 31 {
+		t.Fatalf("frontier curve lengths largeDT=%d tet=%d, want 31", len(fs.LargeDT30Hz.Energy), len(fs.TetBar192.NeDO.Energy))
+	}
+	if fs.TetBar192.NumVertices != 192 {
+		t.Fatalf("tetBar192 vertices = %d, want 192", fs.TetBar192.NumVertices)
+	}
+	for _, e := range fs.LargeDT30Hz.Energy {
+		if !isFinite(e) {
+			t.Fatalf("non-finite large-dt energy %v", e)
+		}
+	}
+	if len(fs.HardContactRollouts) == 0 {
+		t.Fatal("no hard contact rollouts")
+	}
+	for _, r := range fs.HardContactRollouts {
+		if !isFinite(r.MeanRelativeResidual) || !isFinite(r.MaxPenetration) {
+			t.Fatalf("non-finite contact rollout %+v", r)
+		}
+	}
+}
+
+// TestModelV3BackwardMatchesFiniteDiff checks every nedo_v3 tensor gradient
+// against central finite differences of <upstream, dx>.
+func TestModelV3BackwardMatchesFiniteDiff(t *testing.T) {
+	cfg := nedo.DefaultConfigV3(8)
+	cfg.GlobalContext = true
+	cfg.LaplacianAgg = true
+	cfg.LocalScale = true
+	cfg.LocalScaleMax = 4.0
+	w, err := NewInitWeights(cfg, NewRNG(20261211))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 3 * cfg.LatentDim; i < 4*cfg.LatentDim; i++ {
+		if w.DirW2[i] != 0 {
+			t.Fatalf("dir.w2 local-scale row[%d] = %v, want 0 at init", i, w.DirW2[i])
+		}
+	}
+	model, err := NewModel(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 12
+	rowPtr, colIdx := BuildCSR(n, goldenTris, 3)
+	rng := NewRNG(777002)
+	randVec := func(m int, scale float64) []float32 {
+		out := make([]float32, m)
+		for i := range out {
+			out[i] = float32(scale * rng.Normal())
+		}
+		return out
+	}
+	in := StepInput{
+		GradCurr: randVec(3*n, 0.5), GradHist: randVec(cfg.KHis*3*n, 0.4), DXHist: randVec(cfg.KHis*3*n, 1e-4),
+		ScalePrev: cfg.ScaleInit, RowPtr: rowPtr, ColIdx: colIdx,
+	}
+	upstream := randVec(3*n, 1.0)
+	grads := NewZeroWeights(cfg)
+	var ws Workspace
+	if _, _, err := model.Forward(&ws, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Backward(&ws, in, upstream, grads); err != nil {
+		t.Fatal(err)
+	}
+
+	var wsFD Workspace
+	evalLoss := func() float64 {
+		dx, _, err := model.Forward(&wsFD, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var loss float64
+		for i := range dx {
+			loss += float64(upstream[i]) * float64(dx[i])
+		}
+		return loss
+	}
+
+	const eps = 1e-3
+	const absTol = 1e-6
+	maxRelErr := 0.0
+	maxViolation := 0.0
+	worst := ""
+	refs, grefs := tensorRefs(w), tensorRefs(grads)
+	if len(refs) != len(grefs) {
+		t.Fatalf("tensor count %d vs grads %d", len(refs), len(grefs))
+	}
+	for ti := range refs {
+		data, gdata := refs[ti].Data, grefs[ti].Data
+		if len(*data) != len(*gdata) {
+			t.Fatalf("tensor %s length %d vs grads %d", refs[ti].Name, len(*data), len(*gdata))
+		}
+		for j := range *data {
+			orig := (*data)[j]
+			(*data)[j] = orig + eps
+			model.Sync()
+			lp := evalLoss()
+			(*data)[j] = orig - eps
+			model.Sync()
+			lm := evalLoss()
+			(*data)[j] = orig
+			numeric := (lp - lm) / (2 * eps)
+			analytic := float64((*gdata)[j])
+			diff := math.Abs(analytic - numeric)
+			denom := math.Max(math.Abs(analytic), math.Abs(numeric))
+			if diff > absTol && denom > 0 {
+				if rel := diff / denom; rel > maxRelErr {
+					maxRelErr = rel
+				}
+			}
+			if violation := diff / (5e-3*denom + absTol); violation > maxViolation {
+				maxViolation = violation
+				worst = refs[ti].Name + "[" + itoa(j) + "] analytic=" + strconv.FormatFloat(analytic, 'g', -1, 64) + " numeric=" + strconv.FormatFloat(numeric, 'g', -1, 64)
+			}
+		}
+	}
+	model.Sync()
+	t.Logf("v3 finite differences: maxRelErr=%.3e maxViolation=%.3g worst=%s", maxRelErr, maxViolation, worst)
+	if maxRelErr >= 5e-3 {
+		t.Fatalf("maxRelErr %.3e >= 5e-3 (worst: %s)", maxRelErr, worst)
+	}
+	if maxViolation >= 1 {
+		t.Fatalf("finite-difference violation %.3g >= 1 (worst: %s)", maxViolation, worst)
+	}
+}
+
+// Checks v4 tensor gradients against central finite differences.
+func TestModelV4BackwardMatchesFiniteDiff(t *testing.T) {
+	cfg := nedo.DefaultConfigV4(8)
+	w, err := NewInitWeights(cfg, NewRNG(20261212))
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := NewModel(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 12
+	rowPtr, colIdx := BuildCSR(n, goldenTris, 3)
+	rng := NewRNG(777003)
+	randVec := func(m int, scale float64) []float32 {
+		out := make([]float32, m)
+		for i := range out {
+			out[i] = float32(scale * rng.Normal())
+		}
+		return out
+	}
+	diagH := make([]float32, n)
+	for i := range diagH {
+		diagH[i] = float32(rng.Uniform(1, 100))
+	}
+	in := StepInput{
+		GradCurr: randVec(3*n, 0.5), GradHist: randVec(cfg.KHis*3*n, 0.4), DXHist: randVec(cfg.KHis*3*n, 1e-4),
+		ScalePrev: cfg.ScaleInit, DiagH: diagH, RowPtr: rowPtr, ColIdx: colIdx,
+	}
+	upstream := randVec(3*n, 1.0)
+	grads := NewZeroWeights(cfg)
+	var ws Workspace
+	if _, _, err := model.Forward(&ws, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Backward(&ws, in, upstream, grads); err != nil {
+		t.Fatal(err)
+	}
+	var wsFD Workspace
+	evalLoss := func() float64 {
+		dx, _, err := model.Forward(&wsFD, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var loss float64
+		for i := range dx {
+			loss += float64(upstream[i]) * float64(dx[i])
+		}
+		return loss
+	}
+	const eps = 3e-3
+	const absTol = 3e-5
+	maxRelErr := 0.0
+	maxViolation := 0.0
+	worst := ""
+	refs, grefs := tensorRefs(w), tensorRefs(grads)
+	if len(refs) != len(grefs) {
+		t.Fatalf("tensor count %d vs grads %d", len(refs), len(grefs))
+	}
+	for ti := range refs {
+		data, gdata := refs[ti].Data, grefs[ti].Data
+		if len(*data) != len(*gdata) {
+			t.Fatalf("tensor %s length %d vs grads %d", refs[ti].Name, len(*data), len(*gdata))
+		}
+		for j := range *data {
+			orig := (*data)[j]
+			(*data)[j] = orig + eps
+			model.Sync()
+			lp := evalLoss()
+			(*data)[j] = orig - eps
+			model.Sync()
+			lm := evalLoss()
+			(*data)[j] = orig
+			numeric := (lp - lm) / (2 * eps)
+			analytic := float64((*gdata)[j])
+			diff := math.Abs(analytic - numeric)
+			denom := math.Max(math.Abs(analytic), math.Abs(numeric))
+			if diff > absTol && denom > 0 {
+				if rel := diff / denom; rel > maxRelErr {
+					maxRelErr = rel
+				}
+			}
+			if violation := diff / (5e-3*denom + absTol); violation > maxViolation {
+				maxViolation = violation
+				worst = refs[ti].Name + "[" + itoa(j) + "] analytic=" + strconv.FormatFloat(analytic, 'g', -1, 64) + " numeric=" + strconv.FormatFloat(numeric, 'g', -1, 64)
+			}
+		}
+	}
+	model.Sync()
+	t.Logf("v4 finite differences: maxRelErr=%.3e maxViolation=%.3g worst=%s", maxRelErr, maxViolation, worst)
+	if maxRelErr >= 5e-3 {
+		t.Fatalf("maxRelErr %.3e >= 5e-3 (worst: %s)", maxRelErr, worst)
+	}
+	if maxViolation >= 1 {
+		t.Fatalf("finite-difference violation %.3g >= 1 (worst: %s)", maxViolation, worst)
+	}
+}
+
+// Checks curvature diagonal positivity and fixed handling.
+func TestComputeDiagHPositive(t *testing.T) {
+	sp, err := makeHangingSheet(6, 6, 15, 30, 1e-4, 0.5, 0.5, benchH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := make([]float32, sp.mesh.N)
+	out := ComputeDiagH(sp.xInit, sp.mesh, sp.mat, sp.masses, benchH, nil, dst)
+	if len(out) != sp.mesh.N || &out[0] != &dst[0] {
+		t.Fatalf("diag reuse failed: len=%d", len(out))
+	}
+	meanDiag := func(d []float32) float64 {
+		var s float64
+		c := 0
+		for i, v := range d {
+			if sp.mesh.Fixed[i] {
+				if v != 1.0 {
+					t.Fatalf("fixed vertex %d diag=%v, want 1", i, v)
+				}
+				continue
+			}
+			if !(v > 0) || math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("diag[%d]=%v not positive finite", i, v)
+			}
+			s += float64(v)
+			c++
+		}
+		return s / float64(c)
+	}
+	base := meanDiag(out)
+	sp2, err := makeHangingSheet(6, 6, 1500, 3000, 1e-2, 0.5, 0.5, benchH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2 := ComputeDiagH(sp2.xInit, sp2.mesh, sp2.mat, sp2.masses, benchH, nil, nil)
+	if stiff := meanDiag(out2); !(stiff > base) {
+		t.Fatalf("stiffer sheet mean diag %v <= base %v", stiff, base)
+	}
+	tm, err := buildTetBar(3, 3, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixedTet := make([]bool, tm.N)
+	for i := range fixedTet {
+		fixedTet[i] = tm.Rest[3*i+2] <= 1e-9
+	}
+	td := ComputeTetDiagH(tm.Rest, tm, 5e3, 1e4, benchH, fixedTet, nil)
+	if len(td) != tm.N {
+		t.Fatalf("tet diag len=%d", len(td))
+	}
+	for i, v := range td {
+		if fixedTet[i] && v != 1.0 {
+			t.Fatalf("fixed tet vertex %d diag=%v, want 1", i, v)
+		}
+		if !(v > 0) || math.IsNaN(float64(v)) {
+			t.Fatalf("tet diag[%d]=%v not positive", i, v)
+		}
+	}
+}
+
+// Checks hybrid NeDO-PCG energy reduction on a hanging sheet.
+func TestNeDOPCGHybridConverges(t *testing.T) {
+	cfg := nedo.DefaultConfigV4(16)
+	w, err := NewInitWeights(cfg, NewRNG(4242))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := makeHangingSheet(8, 8, 15, 30, 1e-4, 0.5, 0.5, benchH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curve, err := runNeDOPCGHybridSolver(w, sp.xInit, sp.energy(benchH), sp.mesh.RowPtr, sp.mesh.ColIdx, sp.mesh.Fixed, sp.masses, benchH, 30, (*nedo.Weights).StepCPU, sheetDiagProvider(sp, benchH))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(curve.Energy) != 31 || len(curve.GradNorm) != 31 {
+		t.Fatalf("curve lengths %d/%d, want 31", len(curve.Energy), len(curve.GradNorm))
+	}
+	for i, e := range curve.Energy {
+		if !isFinite(e) {
+			t.Fatalf("energy[%d]=%v not finite", i, e)
+		}
+	}
+	initE, finalE, _, finalRel := sweepPoint(curve)
+	if !(finalE < 0.9*initE) {
+		t.Fatalf("hybrid final energy %v not below 0.9*initial %v", finalE, initE)
+	}
+	if !(finalRel < 0.9) {
+		t.Fatalf("hybrid final rel residual %v >= 0.9", finalRel)
+	}
+}
+
+// Checks brief v4 training and golden-fixture parity.
+func TestTrainV4Smoke(t *testing.T) {
+	opt := smokeOptions(t, t.TempDir())
+	opt.Arch = nedo.ArchV4
+	opt.Steps = 5
+	opt.Workers = 2
+	opt.ContactTruncation = true
+	opt.ContactPenalty = 0.35
+	opt.SelfContact = true
+	opt.TetFraction = 0.25
+	w, stats, err := Train(context.Background(), opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !w.Config.CurvaturePrecond || !w.Config.EdgeWeightAgg || !w.Config.ResidualSkip || w.Config.InputDim != 31 {
+		t.Fatalf("unexpected v4 config %+v", w.Config)
+	}
+	if stats.StepsCompleted != 5 {
+		t.Fatalf("stats %+v", stats)
+	}
+	for i, v := range flattenWeights(w) {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("weight %d is %v", i, v)
+		}
+	}
+	fx, err := BuildGoldenFixture(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fx.DiagH) != 12 {
+		t.Fatalf("golden diag_h len=%d", len(fx.DiagH))
+	}
+	res, err := w.ForwardCPUWithDiagH(fx.GradCurr, fx.GradHist, fx.DXHist, fx.ScalePrev, fx.CSRRowPtr, fx.CSRColIdx, fx.DiagH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var maxDX, maxDiff float64
+	for i := range res.DXPred {
+		maxDX = math.Max(maxDX, math.Abs(float64(fx.ExpectedDXPred[i])))
+		maxDiff = math.Max(maxDiff, math.Abs(float64(res.DXPred[i])-float64(fx.ExpectedDXPred[i])))
+	}
+	if maxDX == 0 {
+		t.Fatal("golden dx all zero")
+	}
+	if rel := maxDiff / maxDX; rel > 1e-4 {
+		t.Fatalf("v4 golden parity rel diff %v", rel)
+	}
+}
+
+type fakeTrunkEngine struct {
+	diag []float32
+	fwd  int
+}
+
+func (f *fakeTrunkEngine) Name() string { return "fake" }
+func (f *fakeTrunkEngine) SetWeights([][]float32) error { return nil }
+func (f *fakeTrunkEngine) Forward(feat []float32, segStart, rowPtr, colIdx []int32, d, vSum []float32) error {
+	f.fwd++
+	clear(d)
+	for i := range vSum {
+		vSum[i] = 0.1
+	}
+	return nil
+}
+func (f *fakeTrunkEngine) Backward(gd, dVBar, grads []float32) error {
+	clear(grads)
+	return nil
+}
+func (f *fakeTrunkEngine) Close() error { return nil }
+func (f *fakeTrunkEngine) SetDiagH(d []float32) error {
+	f.diag = append(f.diag[:0], d...)
+	return nil
+}
+
+func TestTrainV4TrunkUnroll(t *testing.T) {
+	fake := &fakeTrunkEngine{}
+	opt := smokeOptions(t, t.TempDir())
+	opt.Arch = nedo.ArchV4
+	opt.UnrollSteps = 2
+	opt.Steps = 3
+	opt.Workers = 2
+	opt.Trunk = fake
+	if _, _, err := Train(context.Background(), opt); err != nil {
+		t.Fatal(err)
+	}
+	if fake.fwd != 6 {
+		t.Fatalf("trunk forwards=%d, want 6 (3 steps x 2 unroll)", fake.fwd)
+	}
+	if len(fake.diag) == 0 {
+		t.Fatal("diag setter not called")
+	}
+	for i, v := range fake.diag {
+		if !(v > 0) {
+			t.Fatalf("diag[%d]=%v", i, v)
+		}
+	}
+}
+
+// Checks v4 init benchmarks.
+func TestV4InitRunBenchmarksAndFrontierStress(t *testing.T) {
+	w, err := NewInitWeights(nedo.DefaultConfigV4(16), NewRNG(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := RunBenchmarks(w, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, err := RunFrontierStress(w, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCurve := func(name string, c SolverCurve) {
+		if len(c.Energy) == 0 || len(c.RelResidual) == 0 {
+			t.Fatalf("%s: empty curve", name)
+		}
+		for i, e := range c.Energy {
+			if !isFinite(e) {
+				t.Fatalf("%s energy[%d]=%v not finite", name, i, e)
+			}
+		}
+		for i, r := range c.RelResidual {
+			if !isFinite(r) {
+				t.Fatalf("%s rel residual[%d]=%v not finite", name, i, r)
+			}
+		}
+	}
+	checkPoint := func(name string, p StiffnessPoint) {
+		if !isFinite(p.EnergyInit) || !isFinite(p.EnergyFinal) || !isFinite(p.EnergyRatio) || !isFinite(p.FinalRelResidual) {
+			t.Fatalf("%s not finite %+v", name, p)
+		}
+	}
+	checkCurve("hanging_sheet", b.HangingSheet.NeDO)
+	checkCurve("tet_twist", b.TetTwist.NeDO)
+	checkCurve("large_dt_15hz", fs.LargeDT15Hz)
+	checkPoint("stiffness_1000x", fs.Stiffness1000x)
+	checkPoint("stiffness_10000x", fs.Stiffness10000x)
+	checkPoint("anisotropic_100x", fs.Anisotropic100x)
+	_, _, _, finalRel := sweepPoint(b.HangingSheet.NeDO)
+	if !(finalRel < 0.9) {
+		t.Fatalf("hanging_sheet final rel residual %v >= 0.9", finalRel)
+	}
+}
+
+func TestSampleSpawnScaleBracketsInit(t *testing.T) {
+	rng := NewRNG(42)
+	for i := 0; i < 64; i++ {
+		v := sampleSpawnScale(rng, 1e-4)
+		if v < 1e-5 || v > 2e-3 {
+			t.Fatalf("sampleSpawnScale(rng, 1e-4) = %v outside [1e-5, 2e-3]", v)
+		}
+	}
+	below, above := false, false
+	for i := 0; i < 64; i++ {
+		v := sampleSpawnScale(rng, 0.25)
+		if v < 0.024 || v > 0.80 {
+			t.Fatalf("sampleSpawnScale(rng, 0.25) = %v outside [0.024, 0.80]", v)
+		}
+		below = below || v < 0.25
+		above = above || v > 0.25
+	}
+	if !below || !above {
+		t.Fatalf("sampleSpawnScale(rng, 0.25) below=%v above=%v, want both", below, above)
+	}
+}

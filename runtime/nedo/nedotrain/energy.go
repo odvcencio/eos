@@ -326,6 +326,233 @@ func ClothEnergyGrad(grad, x, yTarget, masses []float64, mesh *Mesh, mat Materia
 	return total
 }
 
+// Returns analytical curvature diagonal bounds.
+func ComputeDiagH(x []float64, mesh *Mesh, mat Material, masses []float64, h float64, ctx *Contact, dst []float32) []float32 {
+	if mesh == nil {
+		n := len(x) / 3
+		dst = grow(dst, n)
+		invH2 := 0.0
+		if h > 0 {
+			invH2 = 1 / (h * h)
+		}
+		for i := 0; i < n; i++ {
+			v := 1e-6
+			if i < len(masses) {
+				v = math.Max(masses[i]*invH2, 1e-6)
+			}
+			dst[i] = float32(v)
+		}
+		return dst
+	}
+	n := mesh.N
+	if cap(dst) >= n {
+		dst = dst[:n]
+	} else {
+		dst = make([]float32, n)
+	}
+	invH2 := 0.0
+	if h > 0 {
+		invH2 = 1 / (h * h)
+	}
+	for i := 0; i < n; i++ {
+		if i < len(masses) {
+			dst[i] = float32(masses[i] * invH2)
+		} else {
+			dst[i] = 0
+		}
+	}
+	if mat.Mu != 0 || mat.Lam != 0 {
+		stiffFactor := mat.Mu + mat.Lam
+		for k := 0; k < len(mesh.Tris)/3; k++ {
+			t0, t1, t2 := int(mesh.Tris[3*k]), int(mesh.Tris[3*k+1]), int(mesh.Tris[3*k+2])
+			area := 0.0
+			if k < len(mesh.TriArea) {
+				area = mesh.TriArea[k]
+			}
+			stiff := area * stiffFactor
+			var b00, b01, b11 float64
+			if k < len(mesh.Bm00) {
+				b00 = mesh.Bm00[k]
+			}
+			if k < len(mesh.Bm01) {
+				b01 = mesh.Bm01[k]
+			}
+			if k < len(mesh.Bm11) {
+				b11 = mesh.Bm11[k]
+			}
+			dst[t1] += float32(stiff * (b00*b00 + b01*b01))
+			dst[t2] += float32(stiff * (b11 * b11))
+			s0 := b00
+			s1 := b01 + b11
+			dst[t0] += float32(stiff * (s0*s0 + s1*s1))
+		}
+	}
+	if mat.KB > 0 {
+		const eps = 1e-8
+		for k := 0; k < len(mesh.Hinges)/4; k++ {
+			h0, h1, h2, h3 := mesh.Hinges[4*k], mesh.Hinges[4*k+1], mesh.Hinges[4*k+2], mesh.Hinges[4*k+3]
+			x0, x1, x2, x3 := vec3(x, h0), vec3(x, h1), vec3(x, h2), vec3(x, h3)
+			e := sub3(x1, x0)
+			eLen := math.Sqrt(dot3(e, e) + eps*eps)
+			n1 := cross3(e, sub3(x2, x0))
+			n2 := cross3(sub3(x3, x0), e)
+			n1Sq := dot3(n1, n1) + eps*eps
+			n2Sq := dot3(n2, n2) + eps*eps
+			g2 := scale3(n1, -eLen/n1Sq)
+			g3 := scale3(n2, -eLen/n2Sq)
+			a01 := dot3(sub3(x1, x2), e) / (eLen * n1Sq)
+			a02 := dot3(sub3(x1, x3), e) / (eLen * n2Sq)
+			g0 := add3(scale3(n1, a01), scale3(n2, a02))
+			g1 := scale3(add3(add3(g0, g2), g3), -1)
+			kw := 0.0
+			if k < len(mesh.HingeWeight) {
+				kw = mat.KB * mesh.HingeWeight[k]
+			}
+			dst[h0] += float32(kw * dot3(g0, g0))
+			dst[h1] += float32(kw * dot3(g1, g1))
+			dst[h2] += float32(kw * dot3(g2, g2))
+			dst[h3] += float32(kw * dot3(g3, g3))
+		}
+	}
+	if ctx != nil {
+		if mat.KC > 0 {
+			for i := 0; i < n && 3*i+2 < len(x); i++ {
+				p := vec3(x, int32(i))
+				for c := 0; c < len(ctx.CapR); c++ {
+					d, _, _ := capsuleDistance(p, vec3(ctx.CapA, int32(c)), vec3(ctx.CapB, int32(c)), ctx.CapR[c])
+					if gap := mat.RC - d; gap > 0 {
+						dst[i] += float32(6 * mat.KC * gap)
+					}
+				}
+				if pen := mat.RC - (x[3*i+1] - ctx.FloorY); pen > 0 {
+					dst[i] += float32(6 * mat.KC * pen)
+				}
+			}
+			if mat.MuF > 0 {
+				epsU := math.Max(mat.EpsV*h, 1e-7)
+				for k, vi := range ctx.FricV {
+					if int(vi) < 0 || int(vi) >= n || k >= len(ctx.FricN) {
+						continue
+					}
+					nrm := vec3(ctx.FricNormal, int32(k))
+					rel := sub3(vec3(x, vi), vec3(ctx.FricRef, int32(k)))
+					uTan := sub3(rel, scale3(nrm, dot3(rel, nrm)))
+					uNorm := math.Sqrt(dot3(uTan, uTan) + 1e-20)
+					var slope float64
+					if uNorm < epsU {
+						slope = 2/epsU - uNorm/(epsU*epsU)
+					} else {
+						slope = 1 / uNorm
+					}
+					if slope > 0 && isFinite(slope) {
+						dst[vi] += float32(mat.MuF * ctx.FricN[k] * slope)
+					}
+				}
+			}
+		}
+		if mat.KSelf > 0 {
+			for k := 0; k < len(ctx.SelfPairs)/2; k++ {
+				pi, pj := ctx.SelfPairs[2*k], ctx.SelfPairs[2*k+1]
+				if int(pi) < 0 || int(pi) >= n || int(pj) < 0 || int(pj) >= n {
+					continue
+				}
+				diff := sub3(vec3(x, pi), vec3(x, pj))
+				d := math.Sqrt(dot3(diff, diff) + 1e-12)
+				if pen := mat.RSelf - d; pen > 0 {
+					b := float32(6 * mat.KSelf * pen)
+					dst[pi] += b
+					dst[pj] += b
+				}
+			}
+		}
+	}
+	for i := 0; i < n; i++ {
+		if mesh.HasFixed && i < len(mesh.Fixed) && mesh.Fixed[i] {
+			dst[i] = 1.0
+			continue
+		}
+		v := float64(dst[i])
+		if math.IsNaN(v) || v < 1e-6 {
+			dst[i] = 1e-6
+		} else if math.IsInf(v, 1) {
+			dst[i] = float32(math.MaxFloat32)
+		}
+	}
+	return dst
+}
+
+// Returns tet curvature diagonal bounds.
+func ComputeTetDiagH(x []float64, m *TetMesh, mu, lam, h float64, fixed []bool, dst []float32) []float32 {
+	if m == nil {
+		return dst
+	}
+	n := m.N
+	if cap(dst) >= n {
+		dst = dst[:n]
+	} else {
+		dst = make([]float32, n)
+	}
+	invH2 := 0.0
+	if h > 0 {
+		invH2 = 1 / (h * h)
+	}
+	for i := 0; i < n; i++ {
+		if i < len(m.Mass) {
+			dst[i] = float32(m.Mass[i] * invH2)
+		} else {
+			dst[i] = 0
+		}
+	}
+	if mu != 0 || lam != 0 {
+		for k := 0; k < len(m.Tets)/4; k++ {
+			v0, v1, v2, v3 := int(m.Tets[4*k]), int(m.Tets[4*k+1]), int(m.Tets[4*k+2]), int(m.Tets[4*k+3])
+			vol := 0.0
+			if k < len(m.Vol) {
+				vol = m.Vol[k]
+			}
+			stiff := vol * (mu + lam)
+			var b [9]float64
+			if 9*k+9 <= len(m.BmInv) {
+				copy(b[:], m.BmInv[9*k:9*k+9])
+			}
+			dst[v1] += float32(stiff * (b[0]*b[0] + b[1]*b[1] + b[2]*b[2]))
+			dst[v2] += float32(stiff * (b[3]*b[3] + b[4]*b[4] + b[5]*b[5]))
+			dst[v3] += float32(stiff * (b[6]*b[6] + b[7]*b[7] + b[8]*b[8]))
+			s0 := b[0] + b[3] + b[6]
+			s1 := b[1] + b[4] + b[7]
+			s2 := b[2] + b[5] + b[8]
+			dst[v0] += float32(stiff * (s0*s0 + s1*s1 + s2*s2))
+		}
+	}
+	for i := 0; i < n; i++ {
+		if i < len(fixed) && fixed[i] {
+			dst[i] = 1.0
+			continue
+		}
+		v := float64(dst[i])
+		if math.IsNaN(v) || v < 1e-6 {
+			dst[i] = 1e-6
+		} else if math.IsInf(v, 1) {
+			dst[i] = float32(math.MaxFloat32)
+		}
+	}
+	return dst
+}
+
+func instanceDiagH(inst *SimInstance, x []float64, dst []float32) []float32 {
+	if inst == nil {
+		return dst
+	}
+	if inst.Tet != nil {
+		var fixed []bool
+		if inst.Mesh != nil {
+			fixed = inst.Mesh.Fixed
+		}
+		return ComputeTetDiagH(x, inst.Tet, inst.TetMu, inst.TetLam, inst.H, fixed, dst)
+	}
+	return ComputeDiagH(x, inst.Mesh, inst.Mat, inst.Masses, inst.H, inst.Ctx, dst)
+}
+
 // TetMesh is a tetrahedral mesh with the rest data of the volumetric
 // Neo-Hookean potential. It is used only by the zero-shot tet benchmark.
 type TetMesh struct {

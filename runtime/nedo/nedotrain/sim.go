@@ -3,6 +3,8 @@ package nedotrain
 import (
 	"fmt"
 	"math"
+
+	"m31labs.dev/eos/runtime/nedo"
 )
 
 // Gravity is the acceleration of every simulation instance.
@@ -15,6 +17,9 @@ type SimInstance struct {
 	legacyWarmStart   bool
 	contactPenalty    float64
 	Mesh              *Mesh
+	Tet               *TetMesh
+	TetMu             float64
+	TetLam            float64
 	Motion            Motion
 	Mat               Material
 	Masses            []float64
@@ -31,11 +36,20 @@ type SimInstance struct {
 	GCurr               []float64 // [3N] dG/dX(XCurr), reused by the next iteration
 	GHist, DXHist       []float32 // [K*3N] slot 0 (most recent) first
 	SPrev               float32
+	DiagH               []float32 // [N] curvature diagonal for v4, filled before forward
 
 	Ctx              *Contact
 	CapACur, CapBCur []float64 // capsules at the end of the current timestep
 	CapR             []float64
 	FloorY           float64
+}
+
+// evalInstanceEnergyGrad dispatches by instance kind.
+func evalInstanceEnergyGrad(inst *SimInstance, grad, x []float64) float64 {
+	if inst.Tet != nil {
+		return TetEnergyGrad(grad, x, inst.YTarget, inst.Tet, inst.TetMu, inst.TetLam, inst.H, inst.Mesh.Fixed)
+	}
+	return ClothEnergyGrad(grad, x, inst.YTarget, inst.Masses, inst.Mesh, inst.Mat, inst.H, inst.Ctx)
 }
 
 // vbdGravityInit is the VBD adaptive gravity initialization. It returns the
@@ -146,17 +160,63 @@ type SpawnOptions struct {
 	ContactTruncation bool
 	legacyWarmStart   bool
 	ContactPenalty    float64
+	StiffnessScaleMax float64
+	MassGradientMax   float64
+	AnisoRatioMax     float64 // <=1 disables anisotropy randomization
+	DtScaleMax        float64 // <=1 disables timestep randomization
+	TetFraction       float64
+	KHis              int // history slots; <=0 means nedo.DefaultKHis
+}
+
+// anisoScale returns a log-uniform anisotropy factor in [1, maxRatio].
+func anisoScale(rng *RNG, maxRatio float64) float64 {
+	if maxRatio <= 1.0 {
+		return 1
+	}
+	return math.Pow(maxRatio, rng.Float64())
+}
+
+// randomizedDT returns base scaled log-uniformly within dtScaleMax, or fallback.
+func randomizedDT(rng *RNG, base, fallback, dtScaleMax float64) float64 {
+	if dtScaleMax <= 1.0 {
+		return fallback
+	}
+	if !(base > 0) {
+		base = fallback
+	}
+	if !(base > 0) {
+		return fallback
+	}
+	logMax := math.Log(dtScaleMax)
+	return base * math.Exp(rng.Uniform(-logMax, logMax))
+}
+
+// sampleSpawnScale returns a bracketed spawn scale.
+func sampleSpawnScale(rng *RNG, scaleInit float64) float64 {
+	if rng.Float64() >= 0.7 {
+		return scaleInit
+	}
+	if scaleInit <= 1e-3 {
+		return math.Pow(10, rng.Uniform(-5.0, -2.7))
+	}
+	return scaleInit * math.Pow(10, rng.Uniform(-1.0, 0.5))
 }
 
 // SpawnSim draws a new simulation instance: a garment from the library, a
 // character motion, and randomized material and solver settings (the ranges
 // of the Python spawn_sim_instance).
 func SpawnSim(rng *RNG, opt SpawnOptions) (*SimInstance, error) {
+	if opt.KHis <= 0 {
+		opt.KHis = nedo.DefaultKHis
+	}
 	if len(opt.Library) == 0 {
 		return nil, fmt.Errorf("nedotrain: SpawnSim needs a mesh library")
 	}
 	if len(opt.Horizons) == 0 {
 		return nil, fmt.Errorf("nedotrain: SpawnSim needs at least one horizon")
+	}
+	if opt.TetFraction > 0 && rng.Float64() < opt.TetFraction {
+		return spawnTetSim(rng, opt)
 	}
 	mesh := opt.Library[rng.Intn(len(opt.Library))]
 	motion := SampleMotion(rng)
@@ -172,16 +232,68 @@ func SpawnSim(rng *RNG, opt SpawnOptions) (*SimInstance, error) {
 	kBudget := []int{10, 20, 30}[rng.Intn(3)]
 	horizon := opt.Horizons[rng.Intn(len(opt.Horizons))]
 	h := opt.H
-	if r := rng.Float64(); r >= 0.85 {
+	if opt.StiffnessScaleMax > 1.0 {
+		if r := rng.Float64(); r >= 0.90 {
+			h = 1.0 / 30.0
+		} else if r >= 0.80 {
+			h = 1.0 / 60.0
+		} else if r >= 0.65 {
+			h = 1.0 / 120.0
+		}
+	} else if r := rng.Float64(); r >= 0.85 {
 		h = 1.0 / 60.0
 	} else if r >= 0.70 {
 		h = 1.0 / 120.0
 	}
+	h = randomizedDT(rng, opt.H, h, opt.DtScaleMax)
 
 	n := mesh.N
 	masses := make([]float64, n)
 	for i := range masses {
 		masses[i] = math.Max(mat.Rho*mesh.VertexArea[i], 1e-6)
+	}
+	if opt.StiffnessScaleMax > 1.0 {
+		scale := math.Pow(opt.StiffnessScaleMax, rng.Float64())
+		mat.Mu *= scale
+		mat.Lam *= scale
+		mat.KB *= math.Sqrt(scale)
+	}
+	mat.Lam *= anisoScale(rng, opt.AnisoRatioMax)
+	if opt.MassGradientMax > 1.0 {
+		yMin, yMax := math.Inf(1), math.Inf(-1)
+		for i := 0; i < n; i++ {
+			y := mesh.Rest[3*i+1]
+			if y < yMin {
+				yMin = y
+			}
+			if y > yMax {
+				yMax = y
+			}
+		}
+		ratio := math.Pow(opt.MassGradientMax, rng.Float64())
+		flip := rng.Intn(2) == 1
+		factors := make([]float64, n)
+		var sumF float64
+		for i := 0; i < n; i++ {
+			t := 0.0
+			if yMax > yMin {
+				t = (mesh.Rest[3*i+1] - yMin) / (yMax - yMin)
+			}
+			if flip {
+				t = 1 - t
+			}
+			factors[i] = 1.0 + (ratio-1.0)*t
+			sumF += factors[i]
+		}
+		meanF := 1.0
+		if n > 0 {
+			meanF = sumF / float64(n)
+		}
+		if meanF != 0 {
+			for i := range masses {
+				masses[i] *= factors[i] / meanF
+			}
+		}
 	}
 
 	// Start the motion at a random time so garments meet a moving body.
@@ -251,27 +363,25 @@ func SpawnSim(rng *RNG, opt SpawnOptions) (*SimInstance, error) {
 
 	ctx := BuildContact(xPrev, xInit, pose0.CapA, pose0.CapB, pose1.CapA, pose1.CapB, pose0.CapR, 0, mat, mesh, opt.SelfContact, rng)
 	gInit := make([]float64, 3*n)
-	eInit := ClothEnergyGrad(gInit, xInit, yTarget, masses, mesh, mat, h, ctx)
 
 	// Randomize the start scale so the scale head learns to grow and to shrink.
-	sSpawn := opt.ScaleInit
-	if rng.Float64() < 0.7 {
-		sSpawn = math.Pow(10, rng.Uniform(-5.0, -2.7))
-	}
+	sSpawn := sampleSpawnScale(rng, opt.ScaleInit)
 
-	return &SimInstance{
+	inst := &SimInstance{
 		contactTruncation: opt.ContactTruncation,
 		legacyWarmStart:   opt.legacyWarmStart,
 		contactPenalty:    opt.ContactPenalty,
 		Mesh:              mesh, Motion: motion, Mat: mat, Masses: masses,
 		H: h, KBudget: kBudget, Horizon: horizon, T0: t0,
 		XPrev: xPrev, VPrev: vPrev, APrev: aPrev,
-		XCurr: xInit, YTarget: yTarget, ECurr: eInit, GCurr: gInit,
-		GHist:  make([]float32, 9*n),
-		DXHist: make([]float32, 9*n),
+		XCurr: xInit, YTarget: yTarget, GCurr: gInit,
+		GHist:  make([]float32, opt.KHis*3*n),
+		DXHist: make([]float32, opt.KHis*3*n),
 		SPrev:  float32(sSpawn),
 		Ctx:    ctx, CapACur: pose1.CapA, CapBCur: pose1.CapB, CapR: pose0.CapR,
-	}, nil
+	}
+	inst.ECurr = evalInstanceEnergyGrad(inst, gInit, xInit)
+	return inst, nil
 }
 
 // Advance moves the instance from timestep t to t+1: it derives the new
@@ -303,12 +413,98 @@ func (s *SimInstance) Advance(selfContact bool, rng *RNG) {
 	xInit, yTarget := vbdGravityInit(s.XPrev, s.VPrev, s.APrev, s.H, Gravity)
 	applyPins(xInit, s.Mesh, &pose)
 	applyPins(yTarget, s.Mesh, &pose)
-	if s.contactTruncation && !s.legacyWarmStart {
+	if s.Tet == nil && s.contactTruncation && !s.legacyWarmStart {
 		recoverWarmStart(s.XPrev, xInit, s.Mesh.Fixed, capAPrev, capBPrev, s.CapACur, s.CapBCur, s.CapR, s.FloorY)
 	}
 	s.XCurr, s.YTarget = xInit, yTarget
 	s.SPrev = min(max(s.SPrev, 1e-6), 1.0)
-	s.Ctx = BuildContact(s.XPrev, s.XCurr, capAPrev, capBPrev, s.CapACur, s.CapBCur, s.CapR, s.FloorY, s.Mat, s.Mesh, selfContact, rng)
+	if s.Tet != nil {
+		s.Ctx = nil
+	} else {
+		s.Ctx = BuildContact(s.XPrev, s.XCurr, capAPrev, capBPrev, s.CapACur, s.CapBCur, s.CapR, s.FloorY, s.Mat, s.Mesh, selfContact, rng)
+	}
 	s.GCurr = make([]float64, 3*n)
-	s.ECurr = ClothEnergyGrad(s.GCurr, s.XCurr, s.YTarget, s.Masses, s.Mesh, s.Mat, s.H, s.Ctx)
+	s.ECurr = evalInstanceEnergyGrad(s, s.GCurr, s.XCurr)
+}
+
+// spawnTetSim draws a volumetric instance.
+func spawnTetSim(rng *RNG, opt SpawnOptions) (*SimInstance, error) {
+	if opt.KHis <= 0 {
+		opt.KHis = nedo.DefaultKHis
+	}
+	nx := 3 + rng.Intn(2)
+	ny := 3 + rng.Intn(2)
+	nz := 5 + rng.Intn(4)
+	tet, err := buildTetBar(nx, ny, nz)
+	if err != nil {
+		return nil, err
+	}
+	fixed := make([]bool, tet.N)
+	for i := range fixed {
+		if tet.Rest[3*i+2] <= 1e-9 {
+			fixed[i] = true
+		}
+	}
+	mesh := &Mesh{Name: "tet:bar", N: tet.N, Rest: tet.Rest, RowPtr: tet.RowPtr, ColIdx: tet.ColIdx, Fixed: fixed, HasFixed: true, PinMode: PinWorld}
+	mu := math.Pow(10, rng.Uniform(3.0, 5.0))
+	if opt.StiffnessScaleMax > 1.0 {
+		mu *= math.Pow(opt.StiffnessScaleMax, rng.Float64())
+	}
+	lam := rng.Uniform(2.0, 4.0) * mu
+	lam *= anisoScale(rng, opt.AnisoRatioMax)
+	kBudget := []int{10, 20, 30}[rng.Intn(3)]
+	horizon := opt.Horizons[rng.Intn(len(opt.Horizons))]
+	h := opt.H
+	if opt.StiffnessScaleMax > 1.0 {
+		if r := rng.Float64(); r >= 0.90 {
+			h = 1.0 / 30.0
+		} else if r >= 0.80 {
+			h = 1.0 / 60.0
+		} else if r >= 0.65 {
+			h = 1.0 / 120.0
+		}
+	} else if r := rng.Float64(); r >= 0.85 {
+		h = 1.0 / 60.0
+	} else if r >= 0.70 {
+		h = 1.0 / 120.0
+	}
+	h = randomizedDT(rng, opt.H, h, opt.DtScaleMax)
+	twist := rng.Uniform(-math.Pi/2, math.Pi/2)
+	waveAmp := rng.Uniform(0.005, 0.02)
+	xPrev := append([]float64(nil), tet.Rest...)
+	for i := 0; i < tet.N; i++ {
+		if fixed[i] {
+			continue
+		}
+		z := tet.Rest[3*i+2]
+		angle := twist * z
+		cosA, sinA := math.Cos(angle), math.Sin(angle)
+		x, y := tet.Rest[3*i], tet.Rest[3*i+1]
+		xPrev[3*i] = x*cosA - y*sinA + waveAmp*math.Sin(2*math.Pi*z)
+		xPrev[3*i+1] = x*sinA + y*cosA + 0.5*waveAmp*math.Cos(2*math.Pi*z)
+		xPrev[3*i+2] = z
+	}
+	vPrev := make([]float64, 3*tet.N)
+	aPrev := make([]float64, 3*tet.N)
+	xInit, yTarget := vbdGravityInit(xPrev, vPrev, aPrev, h, Gravity)
+	pose := noBodyPose()
+	applyPins(xInit, mesh, &pose)
+	applyPins(yTarget, mesh, &pose)
+	gInit := make([]float64, 3*tet.N)
+	eInit := TetEnergyGrad(gInit, xInit, yTarget, tet, mu, lam, h, fixed)
+	sSpawn := sampleSpawnScale(rng, opt.ScaleInit)
+	return &SimInstance{
+		contactTruncation: false,
+		legacyWarmStart:   opt.legacyWarmStart,
+		contactPenalty:    opt.ContactPenalty,
+		Mesh:              mesh, Tet: tet, TetMu: mu, TetLam: lam,
+		Mat:    Material{Rho: 1000.0, Mu: mu, Lam: lam},
+		Masses: append([]float64(nil), tet.Mass...),
+		H: h, KBudget: kBudget, Horizon: horizon,
+		XPrev: xPrev, VPrev: vPrev, APrev: aPrev,
+		XCurr: xInit, YTarget: yTarget, ECurr: eInit, GCurr: gInit,
+		GHist:  make([]float32, opt.KHis*3*tet.N),
+		DXHist: make([]float32, opt.KHis*3*tet.N),
+		SPrev:  float32(sSpawn),
+	}, nil
 }

@@ -32,7 +32,7 @@ func finishInstanceStep(inst *SimInstance, res *stepResult, cfg nedo.Config, bac
 		}
 	}
 	res.gNext = make([]float64, len(res.dx))
-	res.eNext = ClothEnergyGrad(res.gNext, res.xNext, inst.YTarget, inst.Masses, inst.Mesh, inst.Mat, inst.H, inst.Ctx)
+	res.eNext = evalInstanceEnergyGrad(inst, res.gNext, res.xNext)
 	if backward {
 		res.up = grow(res.up, len(res.dx))
 		for i, v := range res.gNext {

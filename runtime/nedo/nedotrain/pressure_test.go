@@ -84,3 +84,77 @@ func TestPressureWarmStartPostTraining(t *testing.T) {
 		t.Fatalf("pressure prediction failed: %v", err)
 	}
 }
+
+func TestPressureWorkspace(t *testing.T) {
+	weights, err := NewInitWeights(nedo.DefaultConfig(16), NewRNG(71))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ws PressureWorkspace
+	for _, sample := range []PressureSample{pressureFixture(4, .3), pressureFixture(4, 1.1), pressureFixture(6, 3.2), pressureFixture(4, .3)} {
+		in, norm := pressureInput(weights.Config, sample)
+		history, err := nedo.NewHistoryState(len(sample.RHS), weights.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		original, err := weights.StepCPU(history, in.GradCurr, in.RowPtr, in.ColIdx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, _, scale := pressureDirection(sample, original, norm)
+		for i, x := range want {
+			want[i] = float32(float64(x) * float64(scale) * norm)
+		}
+		got := make([]float32, len(want))
+		if err := ws.PredictInto(got, weights, sample); err != nil || !slices.Equal(got, want) {
+			t.Fatalf("different cold-history proposal, size %d: %v", len(got), err)
+		}
+		if allocs := testing.AllocsPerRun(5, func() {
+			if err := ws.PredictInto(got, weights, sample); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("warmed workspace allocated %.0f times", allocs)
+		}
+		if err := ws.PredictInto(got[1:], weights, sample); err == nil {
+			t.Fatal("accepted short output")
+		}
+		clear(sample.RHS)
+		if err := ws.PredictInto(got, weights, sample); err != nil || !slices.Equal(got, make([]float32, len(got))) {
+			t.Fatal("zero input retained earlier pressure", err)
+		}
+		if len(sample.Conductance) > 0 {
+			sample.Conductance[0] = -1
+		}
+		if err := ws.PredictInto(got, weights, sample); err == nil {
+			t.Fatal("accepted an invalid graph after reuse")
+		}
+	}
+}
+
+func BenchmarkPressurePrediction(b *testing.B) {
+	weights, err := NewInitWeights(nedo.DefaultConfig(16), NewRNG(71))
+	if err != nil {
+		b.Fatal(err)
+	}
+	sample := pressureFixture(8, 3.2)
+	b.Run("Fresh", func(b *testing.B) {
+		for b.Loop() {
+			if _, err := PredictPressureWarmStart(weights, sample); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Reuse", func(b *testing.B) {
+		var ws PressureWorkspace
+		dst := make([]float32, len(sample.RHS))
+		if err := ws.PredictInto(dst, weights, sample); err != nil {
+			b.Fatal(err)
+		}
+		for b.Loop() {
+			if err := ws.PredictInto(dst, weights, sample); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

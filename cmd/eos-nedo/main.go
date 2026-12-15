@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -58,7 +59,7 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		printUsage(stderr)
-		return fmt.Errorf("eos-nedo: missing subcommand or flags (try 'train', 'eval', 'import', 'verify', or 'inspect')")
+		return fmt.Errorf("eos-nedo: missing subcommand or flags (try 'train', 'eval', 'simulate', 'import', 'verify', or 'inspect')")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -77,6 +78,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runTrain(rest, stdout, stderr)
 	case "eval":
 		return runEval(rest, stdout, stderr)
+	case "simulate":
+		return runSimulate(rest, stdout, stderr)
 	case "import":
 		return runImport(rest, stdout, stderr)
 	case "verify":
@@ -88,14 +91,15 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return nil
 	default:
 		printUsage(stderr)
-		return fmt.Errorf("eos-nedo: unknown subcommand %q (want train, eval, import, verify, or inspect)", sub)
+		return fmt.Errorf("eos-nedo: unknown subcommand %q (want train, eval, simulate, import, verify, or inspect)", sub)
 	}
 }
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  eos-nedo train   [--latent-dim 96|32] [--steps N] [--output-dir <dir>] [--resume | --resume-from <checkpoint.gob> | --init-model <weights>] [--smoke] (run 'eos-nedo train -h' for all flags)")
-	fmt.Fprintln(w, "  eos-nedo eval    --model <model.mll|model.safetensors> [--config <config.json>] [--smoke] [--contact-rollouts] (writes benchmark JSON)")
+	fmt.Fprintln(w, "  eos-nedo eval    --model <model.mll|model.safetensors> [--device cpu|cuda] [--config <config.json>] [--smoke] [--contact-rollouts] [--frontier-stress] (writes benchmark JSON)")
+	fmt.Fprintln(w, "  eos-nedo simulate --model <weights> [--device cpu|cuda] [--mesh mesh.json | --side 32] [--colliders file.json] [--steps 10] [--iterations 4] [--positions]")
 	fmt.Fprintln(w, "  eos-nedo import  --safetensors <in.safetensors> [--config <config.json>] --out <out.mll> [--dtype fp32|fp16|q8] [--golden <golden.json>] [--tol <f32>] [--json]")
 	fmt.Fprintln(w, "  eos-nedo verify  --model <model.mll|model.safetensors> [--config <config.json>] --golden <golden.json> [--tol 1e-4] [--json]")
 	fmt.Fprintln(w, "  eos-nedo inspect --model <model.mll|model.safetensors> [--config <config.json>] [--json]")
@@ -212,31 +216,50 @@ func runImport(args []string, stdout, stderr io.Writer) error {
 }
 
 // runEval measures the deployed weights with the same solver cases used at train time.
-func runEval(args []string, stdout, stderr io.Writer) error {
+func runEval(args []string, stdout, stderr io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	model := fs.String("model", "", "sealed .mll or .safetensors weights")
 	config := fs.String("config", "", "optional config.json for safetensors")
 	smoke := fs.Bool("smoke", false, "use the small benchmark cases")
+	device := fs.String("device", "cpu", "backend for the learned proposal (cpu or cuda)")
 	contact := fs.Bool("contact-rollouts", false, "evaluate fixed held-out cloth rollouts with analytical contact truncation")
+	frontierStress := fs.Bool("frontier-stress", false, "also run the frontier stress evaluation (1000x stiffness, anisotropic 20x, 1/30s timestep, 192-vertex tet bar, hard contact rollouts)")
 	legacy := fs.Bool("legacy-contact-warm-start", false, "skip overlap recovery in contact rollouts for a baseline comparison")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *device != "cpu" && *device != "cuda" {
+		return fmt.Errorf("eval: invalid --device %q (want cpu or cuda)", *device)
+	}
 	if *model == "" || fs.NArg() != 0 {
-		return fmt.Errorf("usage: eos-nedo eval --model <path> [--config <path>] [--smoke] [--contact-rollouts]")
+		return fmt.Errorf("usage: eos-nedo eval --model <path> [--device cpu|cuda] [--config <path>] [--smoke] [--contact-rollouts] [--frontier-stress]")
 	}
 	weights, err := loadModelAuto(*model, *config)
 	if err != nil {
 		return err
 	}
-	bench, err := nedotrain.RunBenchmarks(weights, *smoke)
+	step := (*nedo.Weights).StepCPU
+	var accelerator string
+	if *device == "cuda" {
+		gpu := &cudaEvalStepper{}
+		defer func() { retErr = errors.Join(retErr, gpu.close()) }()
+		step, accelerator = gpu.step, *device
+	}
+	bench, err := nedotrain.RunBenchmarksWithStep(weights, *smoke, step)
 	if err != nil {
 		return err
 	}
 	var rollouts []nedotrain.ContactRollout
 	if *contact {
-		rollouts, err = nedotrain.RunContactRollouts(weights, *smoke, *legacy)
+		rollouts, err = nedotrain.RunContactRolloutsWithStep(weights, *smoke, *legacy, step)
+		if err != nil {
+			return err
+		}
+	}
+	var frontier *nedotrain.FrontierStress
+	if *frontierStress {
+		frontier, err = nedotrain.RunFrontierStressWithStep(weights, *smoke, step)
 		if err != nil {
 			return err
 		}
@@ -247,7 +270,9 @@ func runEval(args []string, stdout, stderr io.Writer) error {
 		Benchmarks             *nedotrain.Benchmarks      `json:"benchmarks"`
 		ContactRollouts        []nedotrain.ContactRollout `json:"contact_rollouts,omitempty"`
 		LegacyContactWarmStart bool                       `json:"legacy_contact_warm_start,omitempty"`
-	}{*model, *smoke, bench, rollouts, *legacy})
+		FrontierStress         *nedotrain.FrontierStress  `json:"frontier_stress,omitempty"`
+		Device                 string                     `json:"device,omitempty"`
+	}{Model: *model, Smoke: *smoke, Benchmarks: bench, ContactRollouts: rollouts, LegacyContactWarmStart: *legacy, FrontierStress: frontier, Device: accelerator})
 }
 
 func runVerify(args []string, stdout, stderr io.Writer) error {

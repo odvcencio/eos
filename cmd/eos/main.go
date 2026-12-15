@@ -272,6 +272,14 @@ func run(args []string) error {
 		return runInitModel(args[1:])
 	case "init-mirage":
 		return runInitMirage(args[1:])
+	case "pack-denoiser":
+		return runPackDenoiser(args[1:])
+	case "apply-denoiser-update":
+		return runApplyDenoiserUpdate(args[1:])
+	case "denoise-image":
+		return runDenoiseImage(args[1:])
+	case "bench-denoiser":
+		return runBenchDenoiser(args[1:])
 	case "init-train":
 		return runInitTrain(args[1:])
 	case "rename-embed":
@@ -336,6 +344,8 @@ func run(args []string) error {
 		return runGateRetrievalMetrics(args[1:])
 	case "gate-scoreboard", "gate-retrieval-scoreboard":
 		return runGateScoreboard(args[1:])
+	case "verify-physics":
+		return runVerifyPhysics(args[1:])
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
@@ -9485,6 +9495,11 @@ func printUsage() {
 	fmt.Println("  eos plan-multivector-storage [flags]")
 	fmt.Println("  eos init-model [flags] <artifact.mll>")
 	fmt.Println("  eos init-mirage [flags] <artifact.mll>")
+	fmt.Println("  eos pack-denoiser <weights.bin> <model.mll>")
+	fmt.Println("  eos apply-denoiser-update <base.mll> <camera.eos-update> <output.mll>")
+	fmt.Println("  eos denoise-image <model.mll> <input.png|input.jpg> <output.png>")
+	fmt.Println("  eos bench-denoiser [flags] <model.mll> <frames.rgb>")
+	fmt.Println("  " + verifyPhysicsUsage)
 	fmt.Println("  eos init-train [flags] <artifact.mll>")
 	fmt.Println("  eos rename-embed [--name <model-name>] [--max-seq N] <input.mll> <output.mll>")
 	fmt.Println("  eos train-tokenizer [flags] <artifact.mll> <corpus.txt>")
