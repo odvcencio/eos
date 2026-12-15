@@ -1,6 +1,7 @@
 package eosruntime
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
@@ -8,6 +9,54 @@ import (
 	"path/filepath"
 	"testing"
 )
+
+func TestRecurrentMoECodeBench(t *testing.T) {
+	dec, tok := newFakeRecurrentMoEBatchTestModel(t, &fakeRecurrentMoEBatchBackend{maxBatch: 1})
+	model := RecurrentMoEServerModel{Decoder: dec, Tokenizer: tok, Name: "max-test", ActiveBackend: "test_resident"}
+	task := CodeBenchTask{ID: "fill", Language: "python", Prefix: "abc", Reference: "d"}
+	opts := LoopedCodeBenchOptions{Tasks: []CodeBenchTask{task}, MaxGenTokens: 4}
+	got, execRep, err := RunRecurrentMoECodeBench(context.Background(), model, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ModelName != model.Name || got.Backend != model.ActiveBackend || len(got.Tasks) != 1 || got.ReferenceTokensEvaluated != 0 || got.ReferenceSkipped == "" || execRep != nil {
+		t.Fatalf("unexpected recurrent report: %+v", got)
+	}
+	ref, err := dec.Generate(context.Background(), tok.Encode(task.Prefix), GenerateOptions{MaxNewTokens: 4, Tokenizer: tok}, nil)
+	if err != nil || got.Tasks[0].BaselineGenerated != ref.GeneratedText || got.TokensPerSec <= 0 {
+		t.Fatalf("generation difference: got %+v reference %+v error %v", got, ref, err)
+	}
+	opts.MaxSeqLen = 4
+	if _, _, err := RunRecurrentMoECodeBench(context.Background(), model, opts); err == nil {
+		t.Fatal("accepted empty prompt budget")
+	}
+	opts.MaxSeqLen = 32
+	model.MaxContext = 4
+	if _, _, err := RunRecurrentMoECodeBench(context.Background(), model, opts); err == nil {
+		t.Fatal("ignored decoder context limit")
+	}
+	model.MaxContext = 32
+	opts.UseSpeculative = true
+	if _, _, err := RunRecurrentMoECodeBench(context.Background(), model, opts); err == nil {
+		t.Fatal("accepted looped speculation on recurrent model")
+	}
+}
+
+func TestMoECodeBenchPromptIsolation(t *testing.T) {
+	var prompt string
+	generate := func(_ context.Context, ids []int32, _ int) (loopedBenchGenResult, error) {
+		prompt = string(ids)
+		return loopedBenchGenResult{Text: "1"}, nil
+	}
+	task := CodeBenchTask{ID: "fill", Language: "python", Prefix: "x = ", Reference: "hidden", Suffix: "\n"}
+	opts := LoopedCodeBenchOptions{Tasks: []CodeBenchTask{task}, MaxGenTokens: 1}
+	if _, _, err := runMoECodeBench(context.Background(), nil, opts, "max", "cpu", generate, nil); err != nil {
+		t.Fatal(err)
+	}
+	if prompt != task.Prefix {
+		t.Fatalf("prompt %q includes content outside prefix", prompt)
+	}
+}
 
 func buildSyntheticLoopedCodeModelWeights(t *testing.T, seed int64) ([]byte, *HFBPETokenizer, DecoderConfig, map[string][]float32) {
 	t.Helper()

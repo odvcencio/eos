@@ -42,7 +42,7 @@ func v3TestUniformVec(rng *rand.Rand, n int, bound float32) []float32 {
 func v3TestDyadicVec(n int, seed int) []float32 {
 	v := make([]float32, n)
 	for i := range v {
-		k := ((i+seed*3)%15) - 7
+		k := ((i + seed*3) % 15) - 7
 		v[i] = float32(k) * 0.25
 	}
 	return v
@@ -627,10 +627,10 @@ func TestMoENeedleV3PEFTImport(t *testing.T) {
 	// Rank-2 dyadic values are exact in BF16, so the importer (which stores
 	// PEFT tensors as BF16) must reproduce them bit-for-bit. Distinct
 	// in/out dims per target catch A/B transposes.
-	aAttn := v3TestDyadicVec(2*6, 1) // attn_out layer 0: A is [rank=2, in=6]
-	bAttn := v3TestDyadicVec(4*2, 2) // B is [out=4, rank=2]
-	aMLP := v3TestDyadicVec(2*5, 3)  // mlp_parallel layer 1: A [2,5]
-	bMLP := v3TestDyadicVec(7*2, 4)  // B [7,2]
+	aAttn := v3TestDyadicVec(2*6, 1)   // attn_out layer 0: A is [rank=2, in=6]
+	bAttn := v3TestDyadicVec(4*2, 2)   // B is [out=4, rank=2]
+	aMLP := v3TestDyadicVec(2*5, 3)    // mlp_parallel layer 1: A [2,5]
+	bMLP := v3TestDyadicVec(7*2, 4)    // B [7,2]
 	aRouter := v3TestDyadicVec(2*8, 5) // router layer 2: A [2,8]
 	bRouter := v3TestDyadicVec(3*2, 6) // B [3,2]
 	routerBias := []float32{0.25, -0.5, 1}
@@ -877,6 +877,21 @@ func TestMoENeedleV3AttachDecoder(t *testing.T) {
 	t.Logf("attached vs baseline logits: maxAbsDiff=%.6f cosine=%.6f", diff, cos)
 	if diff <= 1e-3 {
 		t.Fatalf("attached logits should differ from the unattached baseline: maxAbsDiff=%g cosine=%g", diff, cos)
+	}
+
+	// A request can bypass both the LoRA projections and the router delta
+	// while the next infill still uses the original adapter.
+	for _, active := range []bool{false, false, true, true, false} {
+		if err := model.setNeedleActive(active); err != nil {
+			t.Fatal(err)
+		}
+		want := baseline
+		if active {
+			want = attached
+		}
+		if d := loopedMaxAbsDiff(runLoopedTokens(t, model, tokens), want); d != 0 {
+			t.Fatalf("needle active=%t max logits difference %g", active, d)
+		}
 	}
 
 	if err := model.DetachNeedle(); err != nil {

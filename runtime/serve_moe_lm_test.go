@@ -31,6 +31,48 @@ func buildLoopedServeTestTokenizer(t *testing.T) *HFBPETokenizer {
 	return tok
 }
 
+func TestServeLoopedMoEInfillOnly(t *testing.T) {
+	tok := buildLoopedServeTestTokenizer(t)
+	dec := buildLoopedServeTestDecoder(t)
+	model := LoopedMoEServerModel{Decoder: dec, Tokenizer: tok, NeedleInfillOnly: true}
+	if _, err := openLoopedMoELMSlots(map[string]LoopedMoEServerModel{"mini": model}); err == nil {
+		t.Fatal("accepted infill-only without an adapter")
+	}
+	model.Needle = &MoENeedleV3{}
+	slots, err := openLoopedMoELMSlots(map[string]LoopedMoEServerModel{"mini": model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := slots["mini"]
+	defer slot.close()
+	const fim = "<|fim_prefix|>a<|fim_suffix|>b<|fim_middle|>"
+	raw, _ := json.Marshal(tok.Encode(fim))
+	for _, tc := range []struct {
+		chat       bool
+		body, want string
+	}{
+		{false, `{"prompt":"a"}`, "false"},
+		{false, `{"prompt":"a","suffix":"b"}`, "true"},
+		{true, `{"messages":[{"role":"user","content":"` + fim + `"}]}`, "false"},
+		{false, `{"prompt":"` + fim + `"}`, "true"},
+		{false, `{"prompt":"<|fim_suffix|><|fim_prefix|><|fim_middle|>"}`, "false"},
+		{false, `{"prompt":` + string(raw) + `}`, "true"},
+		{false, `{"prompt":"` + fim + ` trailing"}`, "false"},
+	} {
+		path := "/v1/completions"
+		if tc.chat {
+			path = "/v1/chat/completions"
+		}
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		w := httptest.NewRecorder()
+		body := strings.TrimSuffix(tc.body, "}") + `,"max_tokens":1}`
+		(&EmbedServer{}).handleLoopedMoECompletion(w, req, "mini", slot, []byte(body))
+		if w.Code != http.StatusOK || w.Header().Get("X-Eos-Needle-Active") != tc.want || dec.needlePaused != (tc.want == "false") {
+			t.Fatalf("%s: status %d headers %v paused=%v body=%s", body, w.Code, w.Header(), dec.needlePaused, w.Body)
+		}
+	}
+}
+
 func TestServeLoopedMoEOpenAIEndpoints(t *testing.T) {
 	dec := buildLoopedServeTestDecoder(t)
 	tok := buildLoopedServeTestTokenizer(t)

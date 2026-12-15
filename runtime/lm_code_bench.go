@@ -278,6 +278,7 @@ type CodeBenchLangSummary struct {
 
 // CodeBenchReport summarizes multi-language surgical coding benchmark metrics.
 type CodeBenchReport struct {
+	ReferenceSkipped         string                          `json:"reference_skipped,omitempty"`
 	Status                   string                          `json:"status"`
 	ModelPath                string                          `json:"model_path,omitempty"`
 	BundleDir                string                          `json:"bundle_dir,omitempty"`
@@ -339,15 +340,15 @@ type CodeExecTaskResult struct {
 
 // Summarizes execution-checked coding results.
 type CodeExecReport struct {
-	Status          string               `json:"status"`
-	TasksEvaluated  int                  `json:"tasks_evaluated"`
-	CompileRate     float64              `json:"compile_rate"`
-	PassAt1         float64              `json:"pass@1"`
-	AvgTokS         float64              `json:"avg_tok_s"`
-	AvgTTFTMS       float64              `json:"avg_ttft_ms"`
-	DeltaPassAt1    float64              `json:"delta_pass@1,omitempty"`
-	Tasks           []CodeExecTaskResult `json:"tasks,omitempty"`
-	ElapsedSeconds  float64              `json:"elapsed_seconds"`
+	Status         string               `json:"status"`
+	TasksEvaluated int                  `json:"tasks_evaluated"`
+	CompileRate    float64              `json:"compile_rate"`
+	PassAt1        float64              `json:"pass@1"`
+	AvgTokS        float64              `json:"avg_tok_s"`
+	AvgTTFTMS      float64              `json:"avg_ttft_ms"`
+	DeltaPassAt1   float64              `json:"delta_pass@1,omitempty"`
+	Tasks          []CodeExecTaskResult `json:"tasks,omitempty"`
+	ElapsedSeconds float64              `json:"elapsed_seconds"`
 }
 
 // Configures looped MoE code benchmarking.
@@ -446,28 +447,28 @@ func RunCodeBench(opts CodeBenchOptions) (CodeBenchReport, error) {
 	}
 
 	type langAccum struct {
-		count        int
-		baseAST      int
-		guidedAST    int
-		basePat      int
-		guidedPat    int
-		refNLLSum    float64
-		refTokenSum  int
+		count       int
+		baseAST     int
+		guidedAST   int
+		basePat     int
+		guidedPat   int
+		refNLLSum   float64
+		refTokenSum int
 	}
 	byLang := make(map[string]*langAccum)
 	taskResults := make([]CodeBenchTaskResult, 0, len(tasks))
 
 	var (
-		totalBaseAST      int
-		totalGuidedAST    int
-		totalBasePat      int
-		totalGuidedPat    int
-		totalRefNLL       float64
-		totalRefTokens    int
-		totalGenTokens    int
-		totalGenSeconds   float64
-		kvCompSum         float64
-		kvCompCount       int
+		totalBaseAST    int
+		totalGuidedAST  int
+		totalBasePat    int
+		totalGuidedPat  int
+		totalRefNLL     float64
+		totalRefTokens  int
+		totalGenTokens  int
+		totalGenSeconds float64
+		kvCompSum       float64
+		kvCompCount     int
 	)
 
 	for _, task := range tasks {
@@ -1478,7 +1479,9 @@ func executeLoopedExecCode(ctx context.Context, dir, language, prefix, generated
 	}
 }
 
-func runLoopedExecTask(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenizer, task CodeExecTask, maxGen, maxContext int, temperature float64, topK int, topP float64, seed int64, useSpeculative bool, speculative LoopedSpeculativeConfig, timeout time.Duration) CodeExecTaskResult {
+type moeBenchGenerate func(ctx context.Context, prompt []int32, maxNew int) (loopedBenchGenResult, error)
+
+func runMoEExecTask(ctx context.Context, generate moeBenchGenerate, tok *HFBPETokenizer, task CodeExecTask, maxGen, maxContext int, timeout time.Duration) CodeExecTaskResult {
 	started := time.Now()
 	result := CodeExecTaskResult{
 		ID:       task.ID,
@@ -1496,11 +1499,14 @@ func runLoopedExecTask(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETok
 		promptText = "code"
 	}
 	promptIDs := loopedBenchEncode(tok, promptText)
+	if len(promptIDs) > maxContext-maxGen {
+		promptIDs = promptIDs[len(promptIDs)-(maxContext-maxGen):]
+	}
 	result.PromptTokens = len(promptIDs)
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	gen, err := loopedBenchGenerate(ctx, dec, tok, promptIDs, maxGen, temperature, topK, topP, seed, useSpeculative, speculative)
+	gen, err := generate(ctx, promptIDs, maxGen)
 	if err != nil {
 		result.Error = err.Error()
 		result.ExitCode = -1
@@ -1559,6 +1565,61 @@ func runLoopedExecTask(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETok
 
 // Runs looped decoder coding benchmarks.
 func RunLoopedMoECodeBench(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenizer, opts LoopedCodeBenchOptions) (CodeBenchReport, *CodeExecReport, error) {
+	if dec == nil {
+		return CodeBenchReport{}, nil, fmt.Errorf("nil looped MoE decoder")
+	}
+	name := strings.TrimSpace(dec.Config().ModelType)
+	if name == "" {
+		name = "looped_moe"
+	}
+	useSpec := opts.UseSpeculative || opts.EnableSpeculative || loopedSpeculativeEnabled(opts.Speculative)
+	generate := func(ctx context.Context, prompt []int32, maxNew int) (loopedBenchGenResult, error) {
+		return loopedBenchGenerate(ctx, dec, tok, prompt, maxNew, opts.Temperature, opts.TopK, opts.TopP, opts.Seed, useSpec, opts.Speculative)
+	}
+	return runMoECodeBench(ctx, tok, opts, name, string(InferenceClassLoopedHybridMoE), generate, dec)
+}
+
+// RunRecurrentMoECodeBench uses the loaded serving decoder, including its
+// resident device path. Generation does not expose teacher-forced logits.
+func RunRecurrentMoECodeBench(ctx context.Context, model RecurrentMoEServerModel, opts LoopedCodeBenchOptions) (CodeBenchReport, *CodeExecReport, error) {
+	if model.Decoder == nil || model.Tokenizer == nil {
+		return CodeBenchReport{}, nil, fmt.Errorf("recurrent MoE evaluation requires a decoder and tokenizer")
+	}
+	if opts.UseSpeculative || opts.EnableSpeculative || loopedSpeculativeEnabled(opts.Speculative) {
+		return CodeBenchReport{}, nil, fmt.Errorf("looped speculation is not supported for recurrent MoE evaluation")
+	}
+	if opts.MaxContext <= 0 {
+		opts.MaxContext = opts.MaxSeqLen
+	}
+	if model.MaxContext > 0 && (opts.MaxContext <= 0 || opts.MaxContext > model.MaxContext) {
+		opts.MaxContext = model.MaxContext
+	}
+	generate := func(ctx context.Context, prompt []int32, maxNew int) (loopedBenchGenResult, error) {
+		start := time.Now()
+		var first time.Duration
+		res, err := model.Decoder.Generate(ctx, prompt, GenerateOptions{
+			MaxNewTokens: maxNew, Tokenizer: model.Tokenizer, Temperature: opts.Temperature,
+			TopK: opts.TopK, TopP: opts.TopP, Seed: opts.Seed,
+		}, func(chunk string) error {
+			if first == 0 && chunk != "" {
+				first = time.Since(start)
+			}
+			return nil
+		})
+		if err != nil {
+			return loopedBenchGenResult{}, err
+		}
+		out := loopedBenchGenResult{Text: res.GeneratedText, PromptTokens: len(prompt),
+			Elapsed: time.Since(start), FirstToken: first, TokenIDs: make([]int, len(res.GeneratedTokens))}
+		for i, id := range res.GeneratedTokens {
+			out.TokenIDs[i] = int(id)
+		}
+		return out, nil
+	}
+	return runMoECodeBench(ctx, model.Tokenizer, opts, model.Name, model.ActiveBackend, generate, nil)
+}
+
+func runMoECodeBench(ctx context.Context, tok *HFBPETokenizer, opts LoopedCodeBenchOptions, modelName, activeBackend string, generate moeBenchGenerate, teacher *LoopedMoEDecoder) (CodeBenchReport, *CodeExecReport, error) {
 	started := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
@@ -1566,10 +1627,6 @@ func RunLoopedMoECodeBench(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBP
 	if err := ctx.Err(); err != nil {
 		return CodeBenchReport{}, nil, err
 	}
-	if dec == nil {
-		return CodeBenchReport{}, nil, fmt.Errorf("nil looped MoE decoder")
-	}
-	cfg := dec.Config()
 	maxGen := opts.MaxGenTokens
 	if maxGen <= 0 {
 		maxGen = opts.MaxNewTokens
@@ -1585,7 +1642,9 @@ func RunLoopedMoECodeBench(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBP
 		maxContext = 4096
 	}
 	useSpeculative := opts.UseSpeculative || opts.EnableSpeculative || loopedSpeculativeEnabled(opts.Speculative)
-	speculative := opts.Speculative
+	if maxGen >= maxContext {
+		return CodeBenchReport{}, nil, fmt.Errorf("generation budget %d leaves no prompt space in context %d", maxGen, maxContext)
+	}
 
 	execTasks := opts.ExecTasks
 	if len(execTasks) == 0 {
@@ -1645,16 +1704,20 @@ func RunLoopedMoECodeBench(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBP
 		if tok != nil {
 			promptText = formatCodeBenchPrompt(task, tok)
 		} else {
-			promptText = task.Prefix + task.Reference + task.Suffix
+			promptText = task.Prefix
 		}
 		promptIDs := loopedBenchEncode(tok, promptText)
 		if len(promptIDs) == 0 {
 			continue
 		}
-		refIDs := loopedBenchEncode(tok, task.Reference)
-		refNLL, refCount, err := evalLoopedTeacherForcedNLL(dec, promptIDs, refIDs, maxContext)
-		if err != nil {
-			return CodeBenchReport{}, nil, fmt.Errorf("task %s reference NLL: %w", task.ID, err)
+		var refNLL float64
+		var refCount int
+		if teacher != nil {
+			refIDs := loopedBenchEncode(tok, task.Reference)
+			refNLL, refCount, err = evalLoopedTeacherForcedNLL(teacher, promptIDs, refIDs, maxContext)
+			if err != nil {
+				return CodeBenchReport{}, nil, fmt.Errorf("task %s reference NLL: %w", task.ID, err)
+			}
 		}
 		var taskRefMeanNLL float64
 		if refCount > 0 {
@@ -1669,7 +1732,7 @@ func RunLoopedMoECodeBench(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBP
 		if len(genPromptIDs) == 0 {
 			genPromptIDs = promptIDs[len(promptIDs)-1:]
 		}
-		gen, err := loopedBenchGenerate(ctx, dec, tok, genPromptIDs, maxGen, opts.Temperature, opts.TopK, opts.TopP, opts.Seed, useSpeculative, speculative)
+		gen, err := generate(ctx, genPromptIDs, maxGen)
 		if err != nil {
 			return CodeBenchReport{}, nil, fmt.Errorf("task %s generate: %w", task.ID, err)
 		}
@@ -1757,14 +1820,10 @@ func RunLoopedMoECodeBench(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBP
 	if useSpeculative {
 		astLookaheadK = 4
 	}
-	modelName := strings.TrimSpace(cfg.ModelType)
-	if modelName == "" {
-		modelName = "looped_moe"
-	}
 	report := CodeBenchReport{
 		Status:                   "ok",
 		ModelName:                modelName,
-		Backend:                  string(InferenceClassLoopedHybridMoE),
+		Backend:                  activeBackend,
 		KVMode:                   KVCacheModeDense,
 		ASTLookaheadK:            astLookaheadK,
 		TasksEvaluated:           evaluated,
@@ -1781,6 +1840,9 @@ func RunLoopedMoECodeBench(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBP
 		ElapsedSeconds:           time.Since(started).Seconds(),
 	}
 
+	if teacher == nil {
+		report.ReferenceSkipped = "recurrent decoder does not expose teacher-forced logits"
+	}
 	if len(execTasks) == 0 {
 		return report, nil, nil
 	}
@@ -1794,7 +1856,10 @@ func RunLoopedMoECodeBench(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBP
 		if err := ctx.Err(); err != nil {
 			return report, nil, err
 		}
-		res := runLoopedExecTask(ctx, dec, tok, task, maxGen, maxContext, opts.Temperature, opts.TopK, opts.TopP, opts.Seed, useSpeculative, speculative, execTimeout)
+		res := runMoEExecTask(ctx, generate, tok, task, maxGen, maxContext, execTimeout)
+		if err := ctx.Err(); err != nil {
+			return report, nil, err
+		}
 		if res.Compiled {
 			compiledCount++
 		}

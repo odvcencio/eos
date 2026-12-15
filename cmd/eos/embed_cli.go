@@ -19,6 +19,7 @@ func runEmbed(args []string) error {
 	fs.SetOutput(os.Stderr)
 	modelRef := fs.String("model", "", "model alias (in ~/.eos/models) or path to .mll")
 	modelsDir := fs.String("models-dir", "", "local models directory override")
+	head := fs.String("projection-head", "", "sealed .mll projection head bound to the model (sets output dimension)")
 	var loraPaths csvStringFlag
 	fs.Var(&loraPaths, "lora", "optional .needle LoRA adapter path for decoder embedders (repeatable or comma-separated)")
 	role := fs.String("role", "", "embedding role (raw|query|document; default query for single text or document for batch/stdin)")
@@ -44,6 +45,7 @@ func runEmbed(args []string) error {
 		return err
 	}
 	opts := []eosruntime.OpenEmbedderOption{
+		eosruntime.WithProjectionHead(*head),
 		eosruntime.WithOutputDim(*dim),
 		eosruntime.WithMaxLength(*maxLength),
 		eosruntime.WithBatchSize(*batchSize),
@@ -110,6 +112,9 @@ func runEmbed(args []string) error {
 				"embedding":          vecs[i],
 				"dim":                len(vecs[i]),
 				"embedding_space_id": id.EmbeddingSpaceID,
+			}
+			if id.ProjectionSHA256 != "" {
+				rec["projection_sha256"] = id.ProjectionSHA256
 			}
 			lineBytes, err := json.Marshal(rec)
 			if err != nil {
@@ -178,6 +183,9 @@ func runEmbed(args []string) error {
 			"execution_mode":     rtInfo.ExecutionMode,
 			"elapsed_ms":         elapsedMS,
 			"embeddings":         vecs,
+		}
+		if id.ProjectionSHA256 != "" {
+			payload["projection_sha256"] = id.ProjectionSHA256
 		}
 		if rtInfo.BERTMemory != nil {
 			payload["bert_memory"] = rtInfo.BERTMemory

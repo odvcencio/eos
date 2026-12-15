@@ -16,6 +16,20 @@ import (
 
 type identityCodec struct{ windowSizes []int }
 
+func BenchmarkNeuCodecWaveform(b *testing.B) {
+	fft := newInverseCodecFFT()
+	scratch := new(NeuCodec).getScratch(chunkFrames)
+	spectrum := make([]float32, chunkFrames*2*codecBins)
+	for i := range spectrum {
+		spectrum[i] = float32(math.Sin(float64(i)))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		fft.waveform(spectrum, chunkFrames, scratch.columns)
+	}
+}
+
 func TestNeuTTSWAVPeakPreservesHeadroom(t *testing.T) {
 	quiet := []float32{0.2, -0.7}
 	if gain := protectWAVPeak(quiet); gain != 1 || !slices.Equal(quiet, []float32{0.2, -0.7}) {
@@ -161,7 +175,12 @@ func TestNeuTTSCodecOverlapAdd(t *testing.T) {
 			spectrum[frame*2*codecBins+bin] = float32(math.Inf(-1))
 		}
 	}
-	pcm := fft.waveform(spectrum, frames)
+	scratch := new(NeuCodec).getScratch(frames)
+	for i := range scratch.columns {
+		scratch.columns[i] = float32(math.NaN())
+	}
+	pcm := fft.waveform(spectrum, frames, scratch.columns)
+	clear(scratch.columns)
 	if len(pcm) != frames*FrameSamples {
 		t.Fatalf("got %d audio samples", len(pcm))
 	}
@@ -176,7 +195,7 @@ func TestNeuTTSCodecOverlapAdd(t *testing.T) {
 				energy += w * w
 			}
 		}
-		if math.Abs(float64(got)-sum/energy) > 1e-8 {
+		if !(math.Abs(float64(got)-sum/energy) <= 1e-8) {
 			t.Fatalf("sample %d: got %.9f, want %.9f", i, got, sum/energy)
 		}
 	}

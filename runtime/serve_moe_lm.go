@@ -26,16 +26,17 @@ func sampleLoopedTopK(res backend.LoopedTopKResult, temp float64, topK int, topP
 
 // Serves one Class 2 text decoder.
 type LoopedMoEServerModel struct {
-	Name          string
-	Decoder       *LoopedMoEDecoder
-	Tokenizer     *HFBPETokenizer
-	ActiveBackend string
-	ExpertFormat  string
-	KVFormat      LoopedKVFormat
-	MaxContext    int
-	Needle        *MoENeedleV3
-	Speculative   LoopedSpeculativeConfig
-	CloseDevice   func() error
+	Name             string
+	Decoder          *LoopedMoEDecoder
+	Tokenizer        *HFBPETokenizer
+	ActiveBackend    string
+	ExpertFormat     string
+	KVFormat         LoopedKVFormat
+	MaxContext       int
+	Needle           *MoENeedleV3
+	NeedleInfillOnly bool
+	Speculative      LoopedSpeculativeConfig
+	CloseDevice      func() error
 }
 
 type loopedMoELMSlot struct {
@@ -50,6 +51,7 @@ type loopedMoELMSlot struct {
 }
 
 type loopedGenerationOptions struct {
+	Infill         bool
 	MaxNewTokens   int
 	Temperature    float64
 	TopK           int
@@ -105,6 +107,9 @@ func openLoopedMoELMSlots(models map[string]LoopedMoEServerModel) (map[string]*l
 		}
 		if strings.TrimSpace(model.ActiveBackend) == "" {
 			model.ActiveBackend = "cpu"
+		}
+		if model.NeedleInfillOnly && model.Needle == nil {
+			return nil, fmt.Errorf("infill-only routing requires a needle for looped MoE LM %q", alias)
 		}
 		if model.Needle != nil {
 			if err := model.Decoder.AttachNeedle(model.Needle); err != nil {
@@ -818,6 +823,33 @@ func loopedGenerateTokens(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPE
 	return result, nil
 }
 
+// Only an actual prefix/suffix/middle token sequence ending in the FIM
+// marker is an infill request. Quoted markers in chat are never routed.
+func loopedInfillPrompt(tok *HFBPETokenizer, ids []int32) bool {
+	if tok == nil || len(ids) < 3 {
+		return false
+	}
+	middle, ok := tok.TokenID("<|fim_middle|>")
+	if !ok || ids[len(ids)-1] != middle {
+		return false
+	}
+	prefix, hasPrefix := tok.TokenID("<|fim_prefix|>")
+	suffix, hasSuffix := tok.TokenID("<|fim_suffix|>")
+	if !hasPrefix || !hasSuffix {
+		return false
+	}
+	seenPrefix := false
+	for _, id := range ids[:len(ids)-1] {
+		if id == prefix {
+			seenPrefix = true
+		}
+		if id == suffix && seenPrefix {
+			return true
+		}
+	}
+	return false
+}
+
 func (slot *loopedMoELMSlot) generate(ctx context.Context, promptIDs []int32, opts loopedGenerationOptions) (loopedGenerationResult, time.Duration, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -838,7 +870,14 @@ func (slot *loopedMoELMSlot) generate(ctx context.Context, promptIDs []int32, op
 		opts.Speculative = slot.model.Speculative
 		opts.UseSpeculative = true
 	}
-	res, err := loopedGenerateTokens(ctx, slot.model.Decoder, slot.model.Tokenizer, promptIDs, opts)
+	var res loopedGenerationResult
+	err := ctx.Err()
+	if err == nil && slot.model.NeedleInfillOnly {
+		err = slot.model.Decoder.setNeedleActive(opts.Infill)
+	}
+	if err == nil {
+		res, err = loopedGenerateTokens(ctx, slot.model.Decoder, slot.model.Tokenizer, promptIDs, opts)
+	}
 	slot.mu.Unlock()
 	elapsed := time.Since(start)
 	slot.totalNanos.Add(elapsed.Nanoseconds())
@@ -987,7 +1026,9 @@ func (s *EmbedServer) writeLoopedMoECompletion(w http.ResponseWriter, r *http.Re
 			maxNew = avail
 		}
 	}
+	infill := slot.model.NeedleInfillOnly && !params.Chat && loopedInfillPrompt(slot.model.Tokenizer, promptIDs)
 	res, elapsed, err := slot.generate(r.Context(), promptIDs, loopedGenerationOptions{
+		Infill:       infill,
 		MaxNewTokens: maxNew,
 		Temperature:  params.Temperature,
 		TopK:         params.TopK,
@@ -1005,6 +1046,9 @@ func (s *EmbedServer) writeLoopedMoECompletion(w http.ResponseWriter, r *http.Re
 	}
 	w.Header().Set("X-Eos-Backend", slot.backendName())
 	w.Header().Set("X-Eos-Model-Kind", string(InferenceClassLoopedHybridMoE))
+	if slot.model.Needle != nil {
+		w.Header().Set("X-Eos-Needle-Active", strconv.FormatBool(!slot.model.NeedleInfillOnly || infill))
+	}
 	w.Header().Set("X-Eos-Latency-Ms", strconv.FormatFloat(float64(elapsed.Microseconds())/1000.0, 'f', 3, 64))
 	var tokPerSec float64
 	if secs := elapsed.Seconds(); secs > 0 && len(res.TokenIDs) > 0 {

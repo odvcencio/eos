@@ -65,6 +65,7 @@ func runServe(args []string) error {
 	var upstreamSpecs repeatableStringFlag
 	var embedLoraPaths csvStringFlag
 	fs.Var(&modelSpecs, "model", "embedder model spec: <alias|path.mll> or <name=alias|path.mll> (repeatable)")
+	head := fs.String("projection-head", "", "sealed .mll projection head for a single explicit embedder")
 	fs.Var(&embedLoraPaths, "lora", "optional .needle LoRA adapter path for decoder embedders (repeatable or comma-separated)")
 	fs.Var(&lmSpecs, "lm", "causal LM spec: <alias|path.mll> or <name=alias|path.mll> (repeatable)")
 	fs.Var(&upstreamSpecs, "lm-upstream", "local OpenAI LM as alias=http://127.0.0.1:port (repeatable)")
@@ -138,6 +139,7 @@ func runServe(args []string) error {
 	moeExpertFormatFlag := fs.String("moe-expert-format", "tq3", "prepared LoopedMoE expert layout: tq3 or q4")
 	moeKVFormatFlag := fs.String("moe-kv-format", "fp32", "LoopedMoE KV cache format: fp32, q8, or q4")
 	moeNeedleFlag := fs.String("moe-needle", "", "optional .eosn v3 needle adapter for --moe-dir")
+	moeNeedleInfillOnly := fs.Bool("moe-needle-infill-only", false, "use --moe-needle only for fill-in-the-middle completions")
 	moeSpeculativeFlag := fs.String("moe-speculative", "off", "LoopedMoE speculative decoding: off, prompt, loop, or auto")
 	warmup := fs.Bool("warmup", true, "warm up models before accepting HTTP requests")
 	// Preserve existing Qwen4 scripts after generalizing the backend name.
@@ -192,6 +194,9 @@ func runServe(args []string) error {
 	var moeSpecCfg eosruntime.LoopedSpeculativeConfig
 	moeDirValue := strings.TrimSpace(*moeDirFlag)
 	moeAliasValue := strings.TrimSpace(*moeAliasFlag)
+	if *moeNeedleInfillOnly && strings.TrimSpace(*moeNeedleFlag) == "" {
+		return fmt.Errorf("--moe-needle-infill-only requires --moe-needle")
+	}
 	moeBackendValue := strings.ToLower(strings.TrimSpace(*moeBackendFlag))
 	if moeDirValue != "" {
 		packing, perr := parseMoEExpertFormat(*moeExpertFormatFlag)
@@ -507,6 +512,9 @@ func runServe(args []string) error {
 	}
 
 	opened := make(map[string]eosruntime.Embedder, len(resolvedModels))
+	if *head != "" && (len(resolvedModels) != 1 || len(modelSpecs) != 1 || strings.TrimSpace(*bundlePath) != "") {
+		return fmt.Errorf("--projection-head requires a single explicit --model without --bundle")
+	}
 	openedLMs := make(map[string]*eosruntime.PretrainedLMPackage, len(resolvedLMs))
 	openedRecurrentMoE := make(map[string]eosruntime.RecurrentMoEServerModel)
 	closeOpened := func() {
@@ -530,6 +538,7 @@ func runServe(args []string) error {
 		}
 	}
 	openOpts := []eosruntime.OpenEmbedderOption{
+		eosruntime.WithProjectionHead(*head),
 		eosruntime.WithMaxLength(*maxLength),
 		eosruntime.WithBatchSize(*batchSize),
 	}
@@ -668,16 +677,17 @@ func runServe(args []string) error {
 			*defaultModel = alias
 		}
 		openedLoopedMoE[alias] = eosruntime.LoopedMoEServerModel{
-			Name:          alias,
-			Decoder:       dec,
-			Tokenizer:     tok,
-			ActiveBackend: openedDev.ActiveBackend,
-			ExpertFormat:  string(moePacking),
-			KVFormat:      moeKVFmt,
-			MaxContext:    *maxLength,
-			Needle:        moeNeedleObj,
-			Speculative:   moeSpecCfg,
-			CloseDevice:   openedDev.Close,
+			Name:             alias,
+			Decoder:          dec,
+			Tokenizer:        tok,
+			ActiveBackend:    openedDev.ActiveBackend,
+			ExpertFormat:     string(moePacking),
+			KVFormat:         moeKVFmt,
+			MaxContext:       *maxLength,
+			Needle:           moeNeedleObj,
+			NeedleInfillOnly: *moeNeedleInfillOnly,
+			Speculative:      moeSpecCfg,
+			CloseDevice:      openedDev.Close,
 		}
 	}
 

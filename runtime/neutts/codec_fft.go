@@ -27,11 +27,14 @@ func newInverseCodecFFT() inverseCodecFFT {
 	return fft
 }
 
-func (fft *inverseCodecFFT) waveform(spectrum []float32, frames int) []float32 {
+// Reuse the convolution columns once the spectrum has been computed.
+// The returned samples outlive the scratch lease.
+func (fft *inverseCodecFFT) waveform(spectrum []float32, frames int, scratch []float32) []float32 {
 	const pad = (codecFFTSize - FrameSamples) / 2
-	size := (frames-1)*FrameSamples + codecFFTSize
-	output, envelope := make([]float32, size), make([]float32, size)
-	allSamples := make([][codecFFTSize]float32, frames)
+	size := frames * FrameSamples
+	output, envelope := make([]float32, size), scratch[:size]
+	clear(envelope)
+	allSamples := scratch[size:][:frames*codecFFTSize]
 	workers := min(frames, runtime.GOMAXPROCS(0))
 	run := func(first, last int) {
 		var bins [codecBins]complex64
@@ -43,7 +46,7 @@ func (fft *inverseCodecFFT) waveform(spectrum []float32, frames int) []float32 {
 				mag := min(float32(math.Exp(float64(logMag[i]))), 100)
 				bins[i] = complex(mag*float32(cosine), mag*float32(sine))
 			}
-			fft.frame(&allSamples[frame], &bins)
+			fft.frame((*[codecFFTSize]float32)(allSamples[frame*codecFFTSize:]), &bins)
 		}
 	}
 	if workers <= 1 {
@@ -62,17 +65,18 @@ func (fft *inverseCodecFFT) waveform(spectrum []float32, frames int) []float32 {
 		wg.Wait()
 	}
 	for frame := range frames {
-		start := frame * FrameSamples
-		for i, sample := range &allSamples[frame] {
+		start := frame*FrameSamples - pad
+		samples := allSamples[frame*codecFFTSize:][:codecFFTSize]
+		for i := max(0, -start); i < min(codecFFTSize, size-start); i++ {
 			w := fft.window[i]
-			output[start+i] += sample * w
+			output[start+i] += samples[i] * w
 			envelope[start+i] += w * w
 		}
 	}
-	for i := pad; i < size-pad; i++ {
+	for i := range output {
 		output[i] /= envelope[i]
 	}
-	return output[pad : size-pad]
+	return output
 }
 
 func (fft *inverseCodecFFT) frame(dst *[codecFFTSize]float32, bins *[codecBins]complex64) {
@@ -97,8 +101,8 @@ func (fft *inverseCodecFFT) frame(dst *[codecFFTSize]float32, bins *[codecBins]c
 	}
 	for i := range dst {
 		var sum float32
-		for residue, group := range &groups {
-			sum += real(group[i%codecRadix2] * fft.roots[(residue*i)%codecFFTSize])
+		for residue := range groups {
+			sum += real(groups[residue][i%codecRadix2] * fft.roots[(residue*i)%codecFFTSize])
 		}
 		dst[i] = sum / codecFFTSize
 	}

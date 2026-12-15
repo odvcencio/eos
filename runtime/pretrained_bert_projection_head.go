@@ -70,6 +70,9 @@ func (h PretrainedBERTProjectionHead) Validate() error {
 	if h.InputDim <= 0 || h.OutputDim <= 0 {
 		return fmt.Errorf("projection head dimensions must be positive, got input=%d output=%d", h.InputDim, h.OutputDim)
 	}
+	if h.InputDim > math.MaxInt/h.OutputDim {
+		return fmt.Errorf("projection head dimensions overflow: %d x %d", h.InputDim, h.OutputDim)
+	}
 	if len(h.Weights) != h.InputDim*h.OutputDim {
 		return fmt.Errorf("projection head weights length %d does not match input_dim*output_dim %d", len(h.Weights), h.InputDim*h.OutputDim)
 	}
@@ -85,15 +88,24 @@ func (h PretrainedBERTProjectionHead) Apply(vector []float32) ([]float32, error)
 	if err := h.Validate(); err != nil {
 		return nil, err
 	}
+	return h.applyValidated(vector, make([]float64, h.OutputDim))
+}
+
+// Sealed heads are validated at load. Walk the matrix in storage order
+// while preserving the accumulation order and precision of each column.
+func (h PretrainedBERTProjectionHead) applyValidated(vector []float32, sums []float64) ([]float32, error) {
 	if len(vector) != h.InputDim {
 		return nil, fmt.Errorf("projection head input dimension mismatch: got %d want %d", len(vector), h.InputDim)
 	}
-	out := make([]float32, h.OutputDim)
-	for j := 0; j < h.OutputDim; j++ {
-		var sum float64
-		for i, value := range vector {
-			sum += float64(value) * float64(h.Weights[i*h.OutputDim+j])
+	clear(sums)
+	for i, value := range vector {
+		row := h.Weights[i*h.OutputDim : (i+1)*h.OutputDim]
+		for j, weight := range row {
+			sums[j] += float64(value) * float64(weight)
 		}
+	}
+	out := make([]float32, h.OutputDim)
+	for j, sum := range sums {
 		out[j] = float32(sum)
 	}
 	return normalizeRetrievalVector(out), nil

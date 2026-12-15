@@ -16,6 +16,7 @@ func runSearchCode(args []string) error {
 	fs.SetOutput(os.Stderr)
 	modelRef := fs.String("model", "arctic-xs-q8", "model alias (e.g. eos-embed-static-256-q8, eos-embed-mini-3l-q8, arctic-xs-q8) or path to .mll embedder")
 	modelsDir := fs.String("models-dir", "", "local models directory override")
+	head := fs.String("projection-head", "", "sealed .mll projection head for both documents and queries")
 	dir := fs.String("dir", ".", "repository directory to index and search")
 	topK := fs.Int("top-k", 10, "number of top matches to return")
 	dim := fs.Int("dim", 0, "optional Matryoshka output dimension truncation (e.g. 64, 128, 256; 0 = model native)")
@@ -38,6 +39,9 @@ func runSearchCode(args []string) error {
 	}
 
 	normMode := strings.ToLower(strings.TrimSpace(*mode))
+	if normMode == "bm25" && *head != "" {
+		return fmt.Errorf("--projection-head requires dense or hybrid search")
+	}
 	ctx := context.Background()
 
 	var emb eosruntime.Embedder
@@ -47,7 +51,7 @@ func runSearchCode(args []string) error {
 		if resErr != nil {
 			return resErr
 		}
-		opts := []eosruntime.OpenEmbedderOption{eosruntime.WithBatchSize(64)}
+		opts := []eosruntime.OpenEmbedderOption{eosruntime.WithBatchSize(64), eosruntime.WithProjectionHead(*head)}
 		if *dim > 0 {
 			opts = append(opts, eosruntime.WithOutputDim(*dim))
 		}

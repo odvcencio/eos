@@ -117,6 +117,8 @@ type LoopedMoEDecoder struct {
 	needleMu          sync.RWMutex
 	needle            *MoENeedleV3
 	needleHandle      backend.MoELoRAHandle
+	needlePaused      bool
+	needleSyncNeeded  bool
 	attachedLoRA      []attachedLoRAProj
 	attachedSpec      MoENeedleV3Spec
 	routerBiasByLayer map[int][]float32
@@ -1218,9 +1220,37 @@ func (m *LoopedMoEDecoder) AttachNeedle(needle *MoENeedleV3) error {
 	m.attachedLoRA = attached
 	m.routerBiasByLayer = biasMap
 	m.needleHandle = handle
+	m.needlePaused, m.needleSyncNeeded = false, false
 	if oldHandle != nil {
 		_ = oldHandle.Release()
 	}
+	return nil
+}
+
+// setNeedleActive switches between the installed adapter and base weights
+// without re-uploading either. The serving slot serializes whole requests.
+func (m *LoopedMoEDecoder) setNeedleActive(active bool) error {
+	m.needleMu.Lock()
+	defer m.needleMu.Unlock()
+	if m.needle == nil {
+		return fmt.Errorf("no looped MoE needle installed")
+	}
+	if !m.needleSyncNeeded && m.needlePaused == !active {
+		return nil
+	}
+	if m.needleHandle != nil {
+		var handle backend.MoELoRAHandle
+		if active {
+			handle = m.needleHandle
+		}
+		if err := m.deviceExec.SetActiveLoopedLoRA(handle); err != nil {
+			// A device can switch handles before refreshing router biases.
+			// Require an explicit refresh before the next generation.
+			m.needleSyncNeeded = true
+			return fmt.Errorf("switch looped MoE needle: %w", err)
+		}
+	}
+	m.needlePaused, m.needleSyncNeeded = !active, false
 	return nil
 }
 
@@ -1234,6 +1264,7 @@ func (m *LoopedMoEDecoder) DetachNeedle() error {
 	oldHandle := m.needleHandle
 	m.needle = nil
 	m.needleHandle = nil
+	m.needlePaused, m.needleSyncNeeded = false, false
 	m.attachedLoRA = nil
 	m.routerBiasByLayer = nil
 	m.attachedSpec = MoENeedleV3Spec{}
@@ -1253,7 +1284,7 @@ func (m *LoopedMoEDecoder) DetachNeedle() error {
 }
 
 func (m *LoopedMoEDecoder) hasRouterBiasDelta(layer int) bool {
-	if m == nil || len(m.routerBiasByLayer) == 0 {
+	if m == nil || m.needlePaused || len(m.routerBiasByLayer) == 0 {
 		return false
 	}
 	if _, ok := m.routerBiasByLayer[layer]; ok {
@@ -1285,7 +1316,7 @@ func (m *LoopedMoEDecoder) routerBiasForLayer(state *LoopedMoEState, layer int, 
 }
 
 func (m *LoopedMoEDecoder) applyLoRA(state *LoopedMoEState, layer int, target backend.MoENeedleTarget, x, dst []float32) {
-	if m == nil || len(dst) == 0 || len(x) == 0 {
+	if m == nil || m.needlePaused || len(dst) == 0 || len(x) == 0 {
 		return
 	}
 	for idx := range m.attachedLoRA {
