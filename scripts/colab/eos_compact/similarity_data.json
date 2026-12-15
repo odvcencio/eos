@@ -1,0 +1,16 @@
+{
+  "stsb": {
+    "repo": "mteb/stsbenchmark-sts",
+    "rev": "96943a16ea6a35129e253c659081cb59daf81b30",
+    "path": "test.jsonl.gz",
+    "bytes": 63205,
+    "sha256": "524a75137d413dbfc40c3e84905f733714232647c3848521acb6bc375b834e1c"
+  },
+  "sickr": {
+    "repo": "mteb/sickr-sts",
+    "rev": "b93b4e08b707e9c9bc478e543495c3ced0b9d81e",
+    "path": "test.jsonl.gz",
+    "bytes": 174554,
+    "sha256": "92d0f895b7337345b96319b33ed0e327e924a96d4451737526fcdf225d981ae0"
+  }
+}

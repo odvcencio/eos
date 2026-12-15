@@ -23,7 +23,12 @@ func TestVulkanMatMul(t *testing.T) {
 		t.Skip("no Vulkan 1.1 compute device available")
 	}
 	t.Cleanup(accel.Close)
-	t.Logf("device: %s", accel.(interface{ DeviceName() string }).DeviceName())
+	device := accel.(interface {
+		DeviceName() string
+		DeviceType() string
+	})
+	hardware := device.DeviceType() == "integrated_gpu" || device.DeviceType() == "discrete_gpu" || device.DeviceType() == "virtual_gpu"
+	t.Logf("device: %s (%s)", device.DeviceName(), device.DeviceType())
 	registered, kind, err := backend.NewPreferredMatMulAccelerator(eosartifact.BackendVulkan)
 	if err != nil || registered == nil || kind != eosartifact.BackendVulkan {
 		t.Fatalf("registered factory returned %v, %q, %v", registered, kind, err)
@@ -105,7 +110,7 @@ func TestVulkanMatMul(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(res.Outputs) != 1 || !slices.Equal(res.Outputs[0].Shape, shape) || res.Outputs[0].DType != "f32" || len(res.Outputs[0].F32) != len(want) || res.Metadata["device_execution"] != true {
+			if len(res.Outputs) != 1 || !slices.Equal(res.Outputs[0].Shape, shape) || res.Outputs[0].DType != "f32" || len(res.Outputs[0].F32) != len(want) || res.Metadata["device_execution"] != hardware {
 				t.Fatalf("unexpected output for %v: %+v", shape, res)
 			}
 			var maxDiff float64
@@ -188,7 +193,7 @@ func TestVulkanMatMul(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if result.Metadata["device_execution"] != true || len(result.Outputs) != 1 ||
+				if result.Metadata["device_execution"] != hardware || len(result.Outputs) != 1 ||
 					!slices.EqualFunc(result.Outputs[0].F32, want, func(a, b float32) bool {
 						return math.Abs(float64(a-b)) < 1e-6
 					}) {

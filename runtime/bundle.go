@@ -392,9 +392,9 @@ type BundleFileEntry struct {
 }
 
 // BundleEscalationSpec optionally records a heavyweight fallback tier for hybrid consumer setups
-// (for example, local resident Qwen4 TQ3 on 16 GB GPU or an OpenAI-compatible upstream URL).
+// (for example, local resident RecurrentMoE TQ3 on 16 GB GPU or an OpenAI-compatible upstream URL).
 type BundleEscalationSpec struct {
-	Kind           string `json:"kind"` // "qwen4-tq3", "openai-upstream", "local-mll"
+	Kind           string `json:"kind"` // "recurrent-moe-tq3", "openai-upstream", "local-mll"
 	ModelRef       string `json:"model_ref,omitempty"`
 	Endpoint       string `json:"endpoint,omitempty"`
 	EstimatedVRAM  int64  `json:"estimated_vram_mib,omitempty"`

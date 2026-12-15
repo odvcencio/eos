@@ -740,6 +740,50 @@ func executeKernelOp(op eosartifact.KernelOp, locals map[string]*Tensor) (*Tenso
 		return binaryTensorOp(locals, op.Inputs, func(a, b float32) float32 { return a * b })
 	case "binary_div":
 		return binaryTensorOp(locals, op.Inputs, func(a, b float32) float32 { return a / b })
+	case "scalar_binary":
+		in, err := tensorByName(locals, op.Inputs, 0)
+		if err != nil {
+			return nil, err
+		}
+		return scalarBinaryTensor(in, op.Attributes)
+	case "tanh":
+		in, err := tensorByName(locals, op.Inputs, 0)
+		if err != nil {
+			return nil, err
+		}
+		return tanhTensor(in), nil
+	case "sign_ste":
+		in, err := tensorByName(locals, op.Inputs, 0)
+		if err != nil {
+			return nil, err
+		}
+		return signSTETensor(in), nil
+	case "token_interact":
+		in, err := tensorByName(locals, op.Inputs, 0)
+		if err != nil {
+			return nil, err
+		}
+		return tokenInteractTensor(in)
+	case "maxsim":
+		q, err := tensorByName(locals, op.Inputs, 0)
+		if err != nil {
+			return nil, err
+		}
+		d, err := tensorByName(locals, op.Inputs, 1)
+		if err != nil {
+			return nil, err
+		}
+		return maxsimTensor(q, d)
+	case "retention_loss":
+		student, err := tensorByName(locals, op.Inputs, 0)
+		if err != nil {
+			return nil, err
+		}
+		anchor, err := tensorByName(locals, op.Inputs, 1)
+		if err != nil {
+			return nil, err
+		}
+		return retentionLossTensor(student, anchor)
 	case "dequant":
 		in, err := tensorByName(locals, op.Inputs, 0)
 		if err != nil {
@@ -933,6 +977,224 @@ func binaryTensorOp(locals map[string]*Tensor, names []string, fn func(float32, 
 		out.F32[i] = fn(lhs.F32[i], rhs.F32[i])
 	}
 	return out, nil
+}
+
+func scalarBinaryTensor(in *Tensor, attrs map[string]string) (*Tensor, error) {
+	if in == nil {
+		return nil, fmt.Errorf("scalar_binary requires a tensor input")
+	}
+	opStr := attrs["op"]
+	if opStr == "" {
+		return nil, fmt.Errorf("scalar_binary requires an op attribute")
+	}
+	scalarText, ok := attrs["scalar"]
+	if !ok || scalarText == "" {
+		return nil, fmt.Errorf("scalar_binary requires a scalar attribute")
+	}
+	scalarValue, err := strconv.ParseFloat(scalarText, 32)
+	if err != nil {
+		return nil, fmt.Errorf("scalar_binary invalid scalar %q: %w", scalarText, err)
+	}
+	scalar := float32(scalarValue)
+	side := attrs["side"]
+	if side == "" {
+		side = "rhs"
+	}
+	if side != "lhs" && side != "rhs" {
+		return nil, fmt.Errorf("scalar_binary invalid side %q", side)
+	}
+	apply := func(a, b float32) (float32, error) {
+		switch opStr {
+		case "+":
+			return a + b, nil
+		case "-":
+			return a - b, nil
+		case "*":
+			return a * b, nil
+		case "/":
+			return a / b, nil
+		default:
+			return 0, fmt.Errorf("scalar_binary unsupported op %q", opStr)
+		}
+	}
+	out := in.Clone()
+	for i, x := range in.F32 {
+		var v float32
+		var err error
+		if side == "lhs" {
+			v, err = apply(scalar, x)
+		} else {
+			v, err = apply(x, scalar)
+		}
+		if err != nil {
+			return nil, err
+		}
+		out.F32[i] = v
+	}
+	return out, nil
+}
+
+func tanhTensor(in *Tensor) *Tensor {
+	out := in.Clone()
+	for i, x := range in.F32 {
+		out.F32[i] = float32(math.Tanh(float64(x)))
+	}
+	return out
+}
+
+func signSTETensor(in *Tensor) *Tensor {
+	out := in.Clone()
+	for i, x := range in.F32 {
+		if x >= 0 {
+			out.F32[i] = 1
+		} else {
+			out.F32[i] = -1
+		}
+	}
+	return out
+}
+
+func tokenInteractTensor(in *Tensor) (*Tensor, error) {
+	if in == nil {
+		return nil, fmt.Errorf("token_interact requires a tensor input")
+	}
+	if len(in.Shape) != 2 && len(in.Shape) != 3 {
+		return nil, fmt.Errorf("token_interact expects f*[T, D] or f*[B, T, D], got shape %v", in.Shape)
+	}
+	batches := 1
+	tokens := in.Shape[0]
+	dim := in.Shape[len(in.Shape)-1]
+	if len(in.Shape) == 3 {
+		batches = in.Shape[0]
+		tokens = in.Shape[1]
+	}
+	if dim <= 0 {
+		return nil, fmt.Errorf("token_interact feature dimension must be positive, got %d", dim)
+	}
+	if len(in.F32) != batches*tokens*dim {
+		return nil, fmt.Errorf("token_interact expects %d float values for shape %v, got %d", batches*tokens*dim, in.Shape, len(in.F32))
+	}
+	out := in.Clone()
+	for b := 0; b < batches; b++ {
+		base := b * tokens * dim
+		for d := 0; d < dim; d++ {
+			out.F32[base+d] = 0
+		}
+		for t := 1; t < tokens; t++ {
+			prevBase := base + (t-1)*dim
+			rowBase := base + t*dim
+			for d := 0; d < dim; d++ {
+				idx := ((d - 113) % dim + dim) % dim
+				out.F32[rowBase+d] = in.F32[prevBase+idx] * in.F32[rowBase+d]
+			}
+		}
+	}
+	return out, nil
+}
+
+func maxsimTensor(q, d *Tensor) (*Tensor, error) {
+	if q == nil || d == nil {
+		return nil, fmt.Errorf("maxsim requires query and document tensors")
+	}
+	if len(q.Shape) == 2 && len(d.Shape) == 2 {
+		tq, dim := q.Shape[0], q.Shape[1]
+		td, dDim := d.Shape[0], d.Shape[1]
+		if dim != dDim {
+			return nil, fmt.Errorf("maxsim feature dimension mismatch: %d vs %d", dim, dDim)
+		}
+		if len(q.F32) != tq*dim || len(d.F32) != td*dim {
+			return nil, fmt.Errorf("maxsim input size mismatch for shapes %v and %v", q.Shape, d.Shape)
+		}
+		out := NewTensorF32([]int{1}, []float32{0})
+		if tq == 0 || td == 0 {
+			return out, nil
+		}
+		total := 0.0
+		for t := 0; t < tq; t++ {
+			best := math.Inf(-1)
+			for tdRow := 0; tdRow < td; tdRow++ {
+				dot := 0.0
+				qBase := t * dim
+				dBase := tdRow * dim
+				for c := 0; c < dim; c++ {
+					dot += float64(q.F32[qBase+c]) * float64(d.F32[dBase+c])
+				}
+				if dot > best {
+					best = dot
+				}
+			}
+			total += best
+		}
+		out.F32[0] = float32(total / float64(tq))
+		return out, nil
+	}
+	if len(q.Shape) == 3 && len(d.Shape) == 3 {
+		queries, tq, dim := q.Shape[0], q.Shape[1], q.Shape[2]
+		nDocs, td, dDim := d.Shape[0], d.Shape[1], d.Shape[2]
+		if dim != dDim {
+			return nil, fmt.Errorf("maxsim feature dimension mismatch: %d vs %d", dim, dDim)
+		}
+		if len(q.F32) != queries*tq*dim || len(d.F32) != nDocs*td*dim {
+			return nil, fmt.Errorf("maxsim input size mismatch for shapes %v and %v", q.Shape, d.Shape)
+		}
+		out := NewTensorF32([]int{queries, nDocs}, make([]float32, queries*nDocs))
+		if tq == 0 || td == 0 {
+			return out, nil
+		}
+		for qi := 0; qi < queries; qi++ {
+			for ni := 0; ni < nDocs; ni++ {
+				total := 0.0
+				for t := 0; t < tq; t++ {
+					best := math.Inf(-1)
+					for tdRow := 0; tdRow < td; tdRow++ {
+						dot := 0.0
+						qBase := (qi*tq + t) * dim
+						dBase := (ni*td + tdRow) * dim
+						for c := 0; c < dim; c++ {
+							dot += float64(q.F32[qBase+c]) * float64(d.F32[dBase+c])
+						}
+						if dot > best {
+							best = dot
+						}
+					}
+					total += best
+				}
+				out.F32[qi*nDocs+ni] = float32(total / float64(tq))
+			}
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("maxsim expects f*[Tq, D] x f*[Td, D] or f*[Q, Tq, D] x f*[N, Td, D], got %v x %v", q.Shape, d.Shape)
+}
+
+func retentionLossTensor(student, anchor *Tensor) (*Tensor, error) {
+	if student == nil || anchor == nil {
+		return nil, fmt.Errorf("retention_loss requires student and anchor tensors")
+	}
+	if !student.EqualShape(anchor) {
+		return nil, fmt.Errorf("retention_loss shape mismatch %v vs %v", student.Shape, anchor.Shape)
+	}
+	if len(student.Shape) != 2 {
+		return nil, fmt.Errorf("retention_loss expects f*[T, D] or f*[B, D] tensors, got shape %v", student.Shape)
+	}
+	rows, dim := student.Shape[0], student.Shape[1]
+	if len(student.F32) != rows*dim || len(anchor.F32) != rows*dim {
+		return nil, fmt.Errorf("retention_loss input size mismatch for shape %v", student.Shape)
+	}
+	if rows == 0 {
+		return NewTensorF32([]int{1}, []float32{0}), nil
+	}
+	total := 0.0
+	for r := 0; r < rows; r++ {
+		rowSum := 0.0
+		base := r * dim
+		for c := 0; c < dim; c++ {
+			diff := float64(student.F32[base+c] - anchor.F32[base+c])
+			rowSum += diff * diff
+		}
+		total += rowSum
+	}
+	return NewTensorF32([]int{1}, []float32{float32(total / float64(rows))}), nil
 }
 
 func gatherTensor(table, indices *Tensor, outTypes ...eosartifact.ValueType) (*Tensor, error) {

@@ -1,0 +1,79 @@
+{
+  "simple": {
+    "repo": "wikimedia/wikipedia",
+    "rev": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+    "path": "20231101.simple/train-00000-of-00001.parquet",
+    "bytes": 156885218,
+    "sha256": "31bded16768a47c286becd292079122f5d7d4397a17b87d4250a00ccd581e6f0"
+  },
+  "wiki": {
+    "repo": "wikimedia/wikipedia",
+    "rev": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+    "path": "20231101.en/train-00000-of-00041.parquet",
+    "bytes": 420296449,
+    "sha256": "382e7f6f09e488b24793a7f7cfc659879d5a22da2cf2efec6491665f0c019677"
+  },
+  "edu": {
+    "repo": "HuggingFaceTB/smollm-corpus",
+    "rev": "3ba9d605774198c5868892d7a8deda78031a781f",
+    "path": "fineweb-edu-dedup/train-00000-of-00234.parquet",
+    "bytes": 2395121191,
+    "sha256": "220d0c36f13f24046f080dcd9a9339862d6a0e43f214dd430ed20552c265e309"
+  },
+  "cosmo": {
+    "repo": "HuggingFaceTB/smollm-corpus",
+    "rev": "3ba9d605774198c5868892d7a8deda78031a781f",
+    "path": "cosmopedia-v2/train-00000-of-00104.parquet",
+    "bytes": 1174424341,
+    "sha256": "5a25721146377d6e7f288c244e991df93e672b8cc3e535fd4aac5da4cdb1491d"
+  },
+  "stories": {
+    "repo": "roneneldan/TinyStories",
+    "rev": "f54c09fd23315a6f9c86f9dc80f725de7d8f9c64",
+    "path": "data/train-00000-of-00004-2d5a1467fff1081b.parquet",
+    "bytes": 248731111,
+    "sha256": "77cf780cebe52b6e83e3a2ac84bc56d8059363113e41d17a023f1d8b2ed0fc0b"
+  },
+  "goo": {
+    "repo": "sentence-transformers/gooaq",
+    "rev": "b089f728748a068b7bc5234e5bcf5b25e3c8279c",
+    "path": "pair/train-00000-of-00002.parquet",
+    "bytes": 306606760,
+    "sha256": "de4650e42d6a36a16195b64b2892622340f7af691f3c8c05a53e34fa262ee5dc"
+  },
+  "nq": {
+    "repo": "sentence-transformers/natural-questions",
+    "rev": "f9e894e1081e206e577b4eaa9ee6de2b06ae6f17",
+    "path": "pair/train-00000-of-00001.parquet",
+    "bytes": 43995757,
+    "sha256": "8cfb5e5a7cb1cd09dbb035a581aa42ce5db5852acb3e70f070d89d7035887de9"
+  },
+  "squad": {
+    "repo": "rajpurkar/squad",
+    "rev": "7b6d24c440a36b6815f21b70d25016731768db1f",
+    "path": "plain_text/train-00000-of-00001.parquet",
+    "bytes": 14458314,
+    "sha256": "ea7f52bac024f6b1bdc7aaa2a4ee302cba8c2fdc8d4a235cf18a9a5196b6175b"
+  },
+  "devsquad": {
+    "repo": "rajpurkar/squad",
+    "rev": "7b6d24c440a36b6815f21b70d25016731768db1f",
+    "path": "plain_text/validation-00000-of-00001.parquet",
+    "bytes": 1819889,
+    "sha256": "8c6646d36bd5a95061e076788cf3161d11f6f3e7d625dac7a83bbed0a49f69f7"
+  },
+  "talk": {
+    "repo": "HuggingFaceTB/smoltalk",
+    "rev": "5feaf2fd3ffca7c237fc38d1861bc30365d48ffa",
+    "path": "data/all/train-00000-of-00009.parquet",
+    "bytes": 222842864,
+    "sha256": "6e767604d8140cfaec65b5c56586d0a0df37a6b4124be6009aef943b21a376ce"
+  },
+  "chat": {
+    "repo": "HuggingFaceTB/smoltalk",
+    "rev": "5feaf2fd3ffca7c237fc38d1861bc30365d48ffa",
+    "path": "data/everyday-conversations/train-00000-of-00001.parquet",
+    "bytes": 946449,
+    "sha256": "32eec6e30ae3110302a70285a272088bd4f228026935dd8cb3efab90f9efb0f0"
+  }
+}

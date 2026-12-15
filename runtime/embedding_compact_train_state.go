@@ -2,6 +2,7 @@ package eosruntime
 
 import (
 	"fmt"
+	"math/rand"
 	"os"
 	"regexp"
 	"strconv"
@@ -10,7 +11,7 @@ import (
 	"m31labs.dev/eos/runtime/backend"
 )
 
-var compactLayerTensorNameRE = regexp.MustCompile(`^layer([0-9]+)_(attn_[qkvo]|ffn_(up|down))$`)
+var compactLayerTensorNameRE = regexp.MustCompile(`^layer([0-9]+)_(attn_[qkvo]|ffn_(up|down)|attention_conv_(base_kernel|kernel_proj)|mlp_conv_(base_kernel|kernel_proj))$`)
 
 // CompactEmbeddingTrainTensor is one named compact train-state tensor plus any
 // optimizer moments currently present in the checkpoint.
@@ -23,26 +24,34 @@ type CompactEmbeddingTrainTensor struct {
 
 // CompactEmbeddingTrainLayer is the typed per-layer compact_transformer_v1 state.
 type CompactEmbeddingTrainLayer struct {
-	Index           int
-	AttentionQuery  CompactEmbeddingTrainTensor
-	AttentionKey    CompactEmbeddingTrainTensor
-	AttentionValue  CompactEmbeddingTrainTensor
-	AttentionOutput CompactEmbeddingTrainTensor
-	FFNUp           CompactEmbeddingTrainTensor
-	FFNDown         CompactEmbeddingTrainTensor
+	Index                   int
+	AttentionQuery          CompactEmbeddingTrainTensor
+	AttentionKey            CompactEmbeddingTrainTensor
+	AttentionValue          CompactEmbeddingTrainTensor
+	AttentionOutput         CompactEmbeddingTrainTensor
+	FFNUp                   CompactEmbeddingTrainTensor
+	FFNDown                 CompactEmbeddingTrainTensor
+	AttentionConvBaseKernel *CompactEmbeddingTrainTensor
+	AttentionConvKernelProj *CompactEmbeddingTrainTensor
+	MLPConvBaseKernel       *CompactEmbeddingTrainTensor
+	MLPConvKernelProj       *CompactEmbeddingTrainTensor
 }
 
 // CompactEmbeddingTrainState is the structured state contract for
-// compact_transformer_v1 checkpoints. It is validation/loading only; compact
-// forward/backward training math remains unsupported.
+// compact_transformer_v1 checkpoints.
 type CompactEmbeddingTrainState struct {
-	Manifest         EmbeddingManifest
-	Config           EmbeddingTrainConfig
-	Step             int
-	TokenEmbedding   CompactEmbeddingTrainTensor
-	RoleEmbedding    *CompactEmbeddingTrainTensor
-	Layers           []CompactEmbeddingTrainLayer
-	OutputProjection *CompactEmbeddingTrainTensor
+	Manifest            EmbeddingManifest
+	Config              EmbeddingTrainConfig
+	Step                int
+	TokenEmbedding      CompactEmbeddingTrainTensor
+	RoleEmbedding       *CompactEmbeddingTrainTensor
+	Layers              []CompactEmbeddingTrainLayer
+	OutputProjection    *CompactEmbeddingTrainTensor
+	TapFusionFCWeight   *CompactEmbeddingTrainTensor
+	TapFusionFCBias     *CompactEmbeddingTrainTensor
+	TapFusionNormWeight *CompactEmbeddingTrainTensor
+	TapFusionNormBias   *CompactEmbeddingTrainTensor
+	TapFusionGate       *CompactEmbeddingTrainTensor
 }
 
 // LoadCompactEmbeddingTrainStateFromPackage reads a compact training package and
@@ -134,6 +143,9 @@ func LoadCompactEmbeddingTrainStateFromCheckpoint(checkpoint EmbeddingTrainCheck
 	if manifest.Tokenizer.VocabSize <= 0 {
 		return nil, fmt.Errorf("compact train state tokenizer.vocab_size must be positive")
 	}
+	if err := manifest.validateDFlash(); err != nil {
+		return nil, err
+	}
 	if err := validateCompactTrainTensorNames(manifest); err != nil {
 		return nil, err
 	}
@@ -157,7 +169,7 @@ func LoadCompactEmbeddingTrainStateFromCheckpoint(checkpoint EmbeddingTrainCheck
 		state.RoleEmbedding = &role
 	}
 	for i := 0; i < manifest.EncoderRepeats; i++ {
-		layer, err := loadCompactTrainLayer(checkpoint, i, manifest.ModelDim, manifest.FFNDim)
+		layer, err := loadCompactTrainLayer(checkpoint, i, manifest)
 		if err != nil {
 			return nil, err
 		}
@@ -180,6 +192,34 @@ func LoadCompactEmbeddingTrainStateFromCheckpoint(checkpoint EmbeddingTrainCheck
 		if checkpoint.Tensors["output_projection"] != nil {
 			return nil, fmt.Errorf("compact train state tensor %q is present but output_dim (%d) equals model_dim (%d)", "output_projection", manifest.OutputDim, manifest.ModelDim)
 		}
+	}
+	if len(manifest.DFlashTapLayerIDs) > 0 {
+		inDim := len(manifest.DFlashTapLayerIDs) * manifest.ModelDim
+		fcW, err := requireCompactTrainTensor(checkpoint, "dflash_tap_fusion_fc_weight", []int{manifest.ModelDim, inDim})
+		if err != nil {
+			return nil, err
+		}
+		fcB, err := requireCompactTrainTensor(checkpoint, "dflash_tap_fusion_fc_bias", []int{manifest.ModelDim})
+		if err != nil {
+			return nil, err
+		}
+		nW, err := requireCompactTrainTensor(checkpoint, "dflash_tap_fusion_norm_weight", []int{manifest.ModelDim})
+		if err != nil {
+			return nil, err
+		}
+		nB, err := requireCompactTrainTensor(checkpoint, "dflash_tap_fusion_norm_bias", []int{manifest.ModelDim})
+		if err != nil {
+			return nil, err
+		}
+		gate, err := requireCompactTrainTensor(checkpoint, "dflash_tap_fusion_gate", []int{manifest.ModelDim})
+		if err != nil {
+			return nil, err
+		}
+		state.TapFusionFCWeight = &fcW
+		state.TapFusionFCBias = &fcB
+		state.TapFusionNormWeight = &nW
+		state.TapFusionNormBias = &nB
+		state.TapFusionGate = &gate
 	}
 	return state, nil
 }
@@ -227,7 +267,8 @@ func validateCompactTrainTensorNames(manifest EmbeddingManifest) error {
 	return nil
 }
 
-func loadCompactTrainLayer(checkpoint EmbeddingTrainCheckpoint, index, modelDim, ffnDim int) (CompactEmbeddingTrainLayer, error) {
+func loadCompactTrainLayer(checkpoint EmbeddingTrainCheckpoint, index int, manifest EmbeddingManifest) (CompactEmbeddingTrainLayer, error) {
+	modelDim, ffnDim := manifest.ModelDim, manifest.FFNDim
 	layer := CompactEmbeddingTrainLayer{Index: index}
 	var err error
 	layer.AttentionQuery, err = requireCompactTrainTensor(checkpoint, compactLayerTensorName(index, "attn_q"), []int{modelDim, modelDim})
@@ -254,7 +295,71 @@ func loadCompactTrainLayer(checkpoint EmbeddingTrainCheckpoint, index, modelDim,
 	if err != nil {
 		return CompactEmbeddingTrainLayer{}, err
 	}
+	if manifest.DFlashConvKernelSize > 0 {
+		k := manifest.DFlashConvKernelSize
+		numGroups := modelDim / manifest.DFlashConvGroupSize
+		ab, err := requireCompactTrainTensor(checkpoint, compactLayerTensorName(index, "attention_conv_base_kernel"), []int{2, k, modelDim})
+		if err != nil {
+			return CompactEmbeddingTrainLayer{}, err
+		}
+		ap, err := requireCompactTrainTensor(checkpoint, compactLayerTensorName(index, "attention_conv_kernel_proj"), []int{modelDim, 2 * k * numGroups})
+		if err != nil {
+			return CompactEmbeddingTrainLayer{}, err
+		}
+		mb, err := requireCompactTrainTensor(checkpoint, compactLayerTensorName(index, "mlp_conv_base_kernel"), []int{2, k, modelDim})
+		if err != nil {
+			return CompactEmbeddingTrainLayer{}, err
+		}
+		mp, err := requireCompactTrainTensor(checkpoint, compactLayerTensorName(index, "mlp_conv_kernel_proj"), []int{modelDim, 2 * k * numGroups})
+		if err != nil {
+			return CompactEmbeddingTrainLayer{}, err
+		}
+		layer.AttentionConvBaseKernel = &ab
+		layer.AttentionConvKernelProj = &ap
+		layer.MLPConvBaseKernel = &mb
+		layer.MLPConvKernelProj = &mp
+	}
 	return layer, nil
+}
+
+// InitializeCompactDFlashWeights populates identity-initialized DFlash2 tensors
+// into a compact_transformer_v1 weight map according to manifest.
+func InitializeCompactDFlashWeights(manifest EmbeddingManifest, weights map[string]*backend.Tensor, seed int64) error {
+	manifest = manifest.normalized()
+	if err := manifest.validateDFlash(); err != nil {
+		return err
+	}
+	if !manifest.hasDFlash() {
+		return nil
+	}
+	if weights == nil {
+		return fmt.Errorf("weights map is required")
+	}
+	if manifest.DFlashConvKernelSize > 0 {
+		k := manifest.DFlashConvKernelSize
+		h := manifest.ModelDim
+		numGroups := h / manifest.DFlashConvGroupSize
+		bidi := manifest.dflashConvIsBidirectional()
+		for i := 0; i < manifest.EncoderRepeats; i++ {
+			for _, prefix := range []string{"attention_conv", "mlp_conv"} {
+				baseVals := initDFlashBaseKernel(k, h, bidi)
+				weights[compactLayerTensorName(i, prefix+"_base_kernel")] = backend.NewTensorF32([]int{2, k, h}, baseVals)
+				weights[compactLayerTensorName(i, prefix+"_kernel_proj")] = backend.NewTensorF32([]int{h, 2 * k * numGroups}, make([]float32, h*2*k*numGroups))
+			}
+		}
+	}
+	if len(manifest.DFlashTapLayerIDs) > 0 {
+		h := manifest.ModelDim
+		m := len(manifest.DFlashTapLayerIDs)
+		rng := rand.New(rand.NewSource(seed))
+		fcW, fcB, normW, normB, gate := initDFlashTapFusionTensors(h, m, rng)
+		weights["dflash_tap_fusion_fc_weight"] = backend.NewTensorF32([]int{h, m * h}, fcW)
+		weights["dflash_tap_fusion_fc_bias"] = backend.NewTensorF32([]int{h}, fcB)
+		weights["dflash_tap_fusion_norm_weight"] = backend.NewTensorF32([]int{h}, normW)
+		weights["dflash_tap_fusion_norm_bias"] = backend.NewTensorF32([]int{h}, normB)
+		weights["dflash_tap_fusion_gate"] = backend.NewTensorF32([]int{h}, gate)
+	}
+	return nil
 }
 
 func requireCompactTrainTensor(checkpoint EmbeddingTrainCheckpoint, name string, shape []int) (CompactEmbeddingTrainTensor, error) {

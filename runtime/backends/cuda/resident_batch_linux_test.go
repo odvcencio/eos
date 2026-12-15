@@ -17,9 +17,9 @@ import (
 	"m31labs.dev/turboquant"
 )
 
-func TestQwen4CUDABatchParity(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDABatchParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 2048
@@ -150,7 +150,7 @@ func TestQwen4CUDABatchParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("LoadIndexedAttention: %v", err)
 	}
-	if err := m.LoadDecodePLE(0, backend.Qwen4DecodePLEWeights{
+	if err := m.LoadDecodePLE(0, backend.RecurrentMoEDecodePLEWeights{
 		Key: q4(width, hidden), Value: q4(hidden, hidden), KeyNorm: normVec(width), QueryNorm: normVec(width),
 		ConvNorm: normVec(width), Conv: vec(pleKernel*width, 0.05), Kernel: pleKernel, NGram: pleNGram, Epsilon: 1e-6,
 	}); err != nil {
@@ -193,7 +193,7 @@ func TestQwen4CUDABatchParity(t *testing.T) {
 		if err != nil || !ready {
 			t.Fatalf("LoadIndexedAttentionContext: ready=%v err=%v", ready, err)
 		}
-		ready, err = s.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: init.pleH}}, true)
+		ready, err = s.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: init.pleH}}, true)
 		if err != nil || !ready {
 			t.Fatalf("StartRoutedDecode: ready=%v err=%v", ready, err)
 		}
@@ -257,7 +257,7 @@ func TestQwen4CUDABatchParity(t *testing.T) {
 		s1 := newSession(inits[i])
 		refLogits[i] = make([][]float32, steps)
 		for st := range steps {
-			res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+			res, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 				Session: s1, Input: inits[i].inputs[st], Rotary: inits[i].rotary[st],
 				Embeddings: [][]float32{inits[i].pleEmb[st]}, NeedLogits: true,
 			}})
@@ -280,9 +280,9 @@ func TestQwen4CUDABatchParity(t *testing.T) {
 		}
 		var maxDiff float64
 		for st := range steps {
-			items := make([]backend.Qwen4BatchStepItem, batch)
+			items := make([]backend.RecurrentMoEBatchStepItem, batch)
 			for i := range batch {
-				items[i] = backend.Qwen4BatchStepItem{
+				items[i] = backend.RecurrentMoEBatchStepItem{
 					Session:    sessions[i],
 					Input:      inits[i].inputs[st],
 					Rotary:     inits[i].rotary[st],
@@ -346,9 +346,9 @@ func TestQwen4CUDABatchParity(t *testing.T) {
 		for i := range 12 {
 			sessions[i] = newSession(inits[i])
 		}
-		items := make([]backend.Qwen4BatchStepItem, 12)
+		items := make([]backend.RecurrentMoEBatchStepItem, 12)
 		for i := range 12 {
-			items[i] = backend.Qwen4BatchStepItem{
+			items[i] = backend.RecurrentMoEBatchStepItem{
 				Session: sessions[i], Input: inits[i].inputs[0], Rotary: inits[i].rotary[0],
 				Embeddings: [][]float32{inits[i].pleEmb[0]}, NeedLogits: true,
 			}
@@ -377,9 +377,9 @@ func TestQwen4CUDABatchParity(t *testing.T) {
 	}
 }
 
-func TestQwen4CUDABatchProfile(t *testing.T) {
-	if os.Getenv("EOS_PROFILE_QWEN4") != "1" {
-		t.Skip("set EOS_PROFILE_QWEN4=1 to run Qwen4 batched CUDA profile")
+func TestRecurrentMoECUDABatchProfile(t *testing.T) {
+	if os.Getenv("EOS_PROFILE_RECURRENT_MOE") != "1" {
+		t.Skip("set EOS_PROFILE_RECURRENT_MOE=1 to run RecurrentMoE batched CUDA profile")
 	}
 	const (
 		hidden      = 2048
@@ -501,7 +501,7 @@ func TestQwen4CUDABatchProfile(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.LoadDecodePLE(0, backend.Qwen4DecodePLEWeights{
+	if err := m.LoadDecodePLE(0, backend.RecurrentMoEDecodePLEWeights{
 		Key: q4(width, hidden), Value: q4(hidden, hidden), KeyNorm: f32(width, 1), QueryNorm: f32(width, 1),
 		ConvNorm: f32(width, 1), Conv: f32(pleKernel*width, 0), Kernel: pleKernel, NGram: pleNGram, Epsilon: 1e-6,
 	}); err != nil {
@@ -536,7 +536,7 @@ func TestQwen4CUDABatchProfile(t *testing.T) {
 		if err != nil || !ready {
 			t.Fatalf("LoadIndexedAttentionContext: %v %v", ready, err)
 		}
-		ready, err = s.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: f32(width*(pleKernel-1)*pleNGram, 0)}}, true)
+		ready, err = s.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: f32(width*(pleKernel-1)*pleNGram, 0)}}, true)
 		if err != nil || !ready {
 			t.Fatalf("StartRoutedDecode: %v %v", ready, err)
 		}
@@ -554,9 +554,9 @@ func TestQwen4CUDABatchProfile(t *testing.T) {
 	}
 
 	for _, batch := range []int{1, 2, 3, 4, 6, 8, 12, 16} {
-		items := make([]backend.Qwen4BatchStepItem, batch)
+		items := make([]backend.RecurrentMoEBatchStepItem, batch)
 		for i := range batch {
-			items[i] = backend.Qwen4BatchStepItem{
+			items[i] = backend.RecurrentMoEBatchStepItem{
 				Session:    sessions[i],
 				Input:      inputs[i],
 				Rotary:     rotaries[i],
@@ -644,10 +644,10 @@ func TestQwen4CUDABatchProfile(t *testing.T) {
 
 	for _, batch := range []int{1, 2, 4, 6, 8, 12, 16} {
 		// Seed staging buffer via one StepResidentBatch call so pointers/routes are realistic!
-		items := make([]backend.Qwen4BatchStepItem, batch)
+		items := make([]backend.RecurrentMoEBatchStepItem, batch)
 		for i := range batch {
 			sessions[i].indexed.layers[3].position = past
-			items[i] = backend.Qwen4BatchStepItem{
+			items[i] = backend.RecurrentMoEBatchStepItem{
 				Session: sessions[i], Input: inputs[i], Rotary: rotaries[i], Embeddings: [][]float32{ples[i]},
 			}
 		}
@@ -849,9 +849,9 @@ func TestQwen4CUDABatchProfile(t *testing.T) {
 	}
 }
 
-func TestQwen4CUDAFP16StateParity(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDAFP16StateParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 2048
@@ -982,7 +982,7 @@ func TestQwen4CUDAFP16StateParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("LoadIndexedAttention: %v", err)
 	}
-	if err := m.LoadDecodePLE(0, backend.Qwen4DecodePLEWeights{
+	if err := m.LoadDecodePLE(0, backend.RecurrentMoEDecodePLEWeights{
 		Key: q4(width, hidden), Value: q4(hidden, hidden), KeyNorm: normVec(width), QueryNorm: normVec(width),
 		ConvNorm: normVec(width), Conv: vec(pleKernel*width, 0.05), Kernel: pleKernel, NGram: pleNGram, Epsilon: 1e-6,
 	}); err != nil {
@@ -1043,7 +1043,7 @@ func TestQwen4CUDAFP16StateParity(t *testing.T) {
 		if err != nil || !ready {
 			t.Fatalf("LoadIndexedAttentionContext: ready=%v err=%v", ready, err)
 		}
-		ready, err = s.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: init.pleH}}, true)
+		ready, err = s.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: init.pleH}}, true)
 		if err != nil || !ready {
 			t.Fatalf("StartRoutedDecode: ready=%v err=%v", ready, err)
 		}
@@ -1105,7 +1105,7 @@ func TestQwen4CUDAFP16StateParity(t *testing.T) {
 		fp32DeltaBytes, fp32KVBytes = s.bytes, s.indexed.bytes
 		fp32Logits[i] = make([][]float32, steps)
 		for st := range steps {
-			res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+			res, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 				Session: s, Input: inits[i].inputs[st], Rotary: inits[i].rotary[st],
 				Embeddings: [][]float32{inits[i].pleEmb[st]}, NeedLogits: true,
 			}})
@@ -1128,7 +1128,7 @@ func TestQwen4CUDAFP16StateParity(t *testing.T) {
 		fp16DeltaBytes, fp16KVBytes = s.bytes, s.indexed.bytes
 		fp16Ref[i] = make([][]float32, steps)
 		for st := range steps {
-			res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+			res, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 				Session: s, Input: inits[i].inputs[st], Rotary: inits[i].rotary[st],
 				Embeddings: [][]float32{inits[i].pleEmb[st]}, NeedLogits: true,
 			}})
@@ -1177,9 +1177,9 @@ func TestQwen4CUDAFP16StateParity(t *testing.T) {
 	}
 	var maxBatchDiff float64
 	for st := range steps {
-		items := make([]backend.Qwen4BatchStepItem, 8)
+		items := make([]backend.RecurrentMoEBatchStepItem, 8)
 		for i := range 8 {
-			items[i] = backend.Qwen4BatchStepItem{
+			items[i] = backend.RecurrentMoEBatchStepItem{
 				Session: batchSess[i], Input: inits[i].inputs[st], Rotary: inits[i].rotary[st],
 				Embeddings: [][]float32{inits[i].pleEmb[st]}, NeedLogits: true,
 			}
@@ -1212,7 +1212,7 @@ func TestQwen4CUDAFP16StateParity(t *testing.T) {
 	if err != nil || !ready {
 		t.Fatalf("LoadIndexedAttentionContext zero FP16: ready=%v err=%v", ready, err)
 	}
-	ready, err = sessZ.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true)
+	ready, err = sessZ.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true)
 	if err != nil || !ready {
 		t.Fatalf("StartRoutedDecode zero FP16: ready=%v err=%v", ready, err)
 	}
@@ -1231,7 +1231,7 @@ func TestQwen4CUDAFP16StateParity(t *testing.T) {
 	if sessZ.indexed.layers[3].position != promptLen {
 		t.Fatalf("FP16 prefill position = %d, want %d", sessZ.indexed.layers[3].position, promptLen)
 	}
-	resZ, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+	resZ, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 		Session: sessZ, Input: inits[0].inputs[0], Rotary: inits[0].rotary[0],
 		Embeddings: [][]float32{inits[0].pleEmb[0]}, NeedLogits: true,
 	}})
@@ -1246,9 +1246,9 @@ func TestQwen4CUDAFP16StateParity(t *testing.T) {
 	t.Logf("FP16 ForwardResidentPrefill (%d tokens) -> StepResidentBatch PASS, logit[0]=%.5f", promptLen, resZ[0].Logits[0])
 }
 
-func TestQwen4CUDACloneAndCopyFromParity(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDACloneAndCopyFromParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 2048
@@ -1378,7 +1378,7 @@ func TestQwen4CUDACloneAndCopyFromParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("LoadIndexedAttention: %v", err)
 	}
-	if err := m.LoadDecodePLE(0, backend.Qwen4DecodePLEWeights{
+	if err := m.LoadDecodePLE(0, backend.RecurrentMoEDecodePLEWeights{
 		Key: q4(width, hidden), Value: q4(hidden, hidden), KeyNorm: normVec(width), QueryNorm: normVec(width),
 		ConvNorm: normVec(width), Conv: vec(pleKernel*width, 0.05), Kernel: pleKernel, NGram: pleNGram, Epsilon: 1e-6,
 	}); err != nil {
@@ -1425,7 +1425,7 @@ func TestQwen4CUDACloneAndCopyFromParity(t *testing.T) {
 		if err != nil || !ready {
 			t.Fatalf("%s LoadIndexedAttentionContext: %v %v", label, ready, err)
 		}
-		ready, err = s0.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true)
+		ready, err = s0.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true)
 		if err != nil || !ready {
 			t.Fatalf("%s StartRoutedDecode: %v %v", label, ready, err)
 		}
@@ -1450,10 +1450,18 @@ func TestQwen4CUDACloneAndCopyFromParity(t *testing.T) {
 		}
 		cloneMs := float64(time.Since(cloneStart).Microseconds()) / 1000.0
 
+		bytesBeforeCheckpoint := m.Stats().TotalDeviceBufferBytes
+		restoreSlot0, err := sessions[0].CheckpointResidentPrompt()
+		if err != nil {
+			t.Fatalf("%s CheckpointResidentPrompt[0]: %v", label, err)
+		}
+		if got := m.Stats().TotalDeviceBufferBytes; got != bytesBeforeCheckpoint {
+			t.Fatalf("%s CheckpointResidentPrompt allocated bytes: before=%d after=%d", label, bytesBeforeCheckpoint, got)
+		}
 		// Step 1: identical input across all 8 -> bit-exact 0.0 logit parity.
-		items := make([]backend.Qwen4BatchStepItem, 8)
+		items := make([]backend.RecurrentMoEBatchStepItem, 8)
 		for i := range 8 {
-			items[i] = backend.Qwen4BatchStepItem{
+			items[i] = backend.RecurrentMoEBatchStepItem{
 				Session: sessions[i], Input: sharedIn, Rotary: sharedRot, Embeddings: sharedPLE, NeedLogits: true,
 			}
 		}
@@ -1473,6 +1481,7 @@ func TestQwen4CUDACloneAndCopyFromParity(t *testing.T) {
 			t.Fatalf("%s post-Clone maxDiff = %g, want 0", label, maxCloneDiff)
 		}
 
+		initialLogits0 := append([]float32(nil), res[0].Logits...)
 		// Diverge all 8 sessions for 3 steps with distinct inputs.
 		for range 3 {
 			for i := range 8 {
@@ -1536,6 +1545,30 @@ func TestQwen4CUDACloneAndCopyFromParity(t *testing.T) {
 			}
 		}
 
+		if err := restoreSlot0(); err != nil {
+			t.Fatalf("%s restore slot0: %v", label, err)
+		}
+		for i := range 8 {
+			items[i] = backend.RecurrentMoEBatchStepItem{
+				Session: sessions[i], Input: sharedIn, Rotary: sharedRot, Embeddings: sharedPLE, NeedLogits: true,
+			}
+		}
+		res, err = m.StepResidentBatch(items)
+		if err != nil {
+			t.Fatalf("%s StepResidentBatch post-restore: %v", label, err)
+		}
+		for j := range vocabSize {
+			got, want := res[0].Logits[j], initialLogits0[j]
+			if math.IsNaN(float64(got)) || math.IsInf(float64(got), 0) {
+				t.Fatalf("%s post-restore slot0 logit[%d] not finite: %v", label, j, got)
+			}
+			if math.Float32bits(got) != math.Float32bits(want) {
+				t.Fatalf("%s post-restore slot0 logit[%d] bits=%08x want %08x", label, j, math.Float32bits(got), math.Float32bits(want))
+			}
+		}
+		if err := restoreSlot0(); err == nil {
+			t.Fatal("reused a consumed prompt checkpoint")
+		}
 		for i := range 8 {
 			if err := sessions[i].Close(); err != nil {
 				t.Fatalf("%s close[%d]: %v", label, i, err)
@@ -1545,9 +1578,9 @@ func TestQwen4CUDACloneAndCopyFromParity(t *testing.T) {
 	}
 }
 
-func TestQwen4CUDATopKAndSkipReadoutParity(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDATopKAndSkipReadoutParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 2048
@@ -1566,7 +1599,7 @@ func TestQwen4CUDATopKAndSkipReadoutParity(t *testing.T) {
 		attnW       = 256
 		rotaryHalf  = 32
 		maxVisible  = 128
-		vocabSize   = 248320 // exact Qwen4-35B vocab size!
+		vocabSize   = 248320 // exact RecurrentMoE-35B vocab size!
 		prefillToks = 128
 		pleKernel   = 4
 		pleNGram    = 3
@@ -1676,7 +1709,7 @@ func TestQwen4CUDATopKAndSkipReadoutParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("LoadIndexedAttention: %v", err)
 	}
-	if err := m.LoadDecodePLE(0, backend.Qwen4DecodePLEWeights{
+	if err := m.LoadDecodePLE(0, backend.RecurrentMoEDecodePLEWeights{
 		Key: q4(width, hidden), Value: q4(hidden, hidden), KeyNorm: normVec(width), QueryNorm: normVec(width),
 		ConvNorm: normVec(width), Conv: vec(pleKernel*width, 0.05), Kernel: pleKernel, NGram: pleNGram, Epsilon: 1e-6,
 	}); err != nil {
@@ -1708,7 +1741,7 @@ func TestQwen4CUDATopKAndSkipReadoutParity(t *testing.T) {
 		if ok, err := s.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, maxVisible); err != nil || !ok {
 			t.Fatalf("LoadIndexedAttentionContext: %v %v", ok, err)
 		}
-		if ok, err := s.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
+		if ok, err := s.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
 			t.Fatalf("StartRoutedDecode: %v %v", ok, err)
 		}
 		if ok, err := s.StartResidentPrefill(); err != nil || !ok {
@@ -1735,11 +1768,11 @@ func TestQwen4CUDATopKAndSkipReadoutParity(t *testing.T) {
 
 		// 1. Test SkipReadout over 2 advance steps followed by TopK+SelectedLogits step vs full-logit ref.
 		for range 2 {
-			refItems := make([]backend.Qwen4BatchStepItem, batch)
-			skipItems := make([]backend.Qwen4BatchStepItem, batch)
+			refItems := make([]backend.RecurrentMoEBatchStepItem, batch)
+			skipItems := make([]backend.RecurrentMoEBatchStepItem, batch)
 			for b := range batch {
-				refItems[b] = backend.Qwen4BatchStepItem{Session: refSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple}
-				skipItems[b] = backend.Qwen4BatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, SkipReadout: true}
+				refItems[b] = backend.RecurrentMoEBatchStepItem{Session: refSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple}
+				skipItems[b] = backend.RecurrentMoEBatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, SkipReadout: true}
 			}
 			if _, err := m.StepResidentBatch(refItems); err != nil {
 				t.Fatalf("B=%d ref advance: %v", batch, err)
@@ -1750,11 +1783,11 @@ func TestQwen4CUDATopKAndSkipReadoutParity(t *testing.T) {
 		}
 
 		// 2. Step 3: full logits on ref vs TopK=64 + SelectedLogits on test!
-		refItems := make([]backend.Qwen4BatchStepItem, batch)
-		testItems := make([]backend.Qwen4BatchStepItem, batch)
+		refItems := make([]backend.RecurrentMoEBatchStepItem, batch)
+		testItems := make([]backend.RecurrentMoEBatchStepItem, batch)
 		for b := range batch {
-			refItems[b] = backend.Qwen4BatchStepItem{Session: refSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, NeedLogits: true}
-			testItems[b] = backend.Qwen4BatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, TopK: 64, SelectedLogits: selectedIDs}
+			refItems[b] = backend.RecurrentMoEBatchStepItem{Session: refSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, NeedLogits: true}
+			testItems[b] = backend.RecurrentMoEBatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, TopK: 64, SelectedLogits: selectedIDs}
 		}
 		refRes, err := m.StepResidentBatch(refItems)
 		if err != nil {
@@ -1839,8 +1872,8 @@ func TestQwen4CUDATopKAndSkipReadoutParity(t *testing.T) {
 		}
 
 		// 3. Measure timing comparison (warmed graphs): FullLogits vs TopK vs SkipReadout!
-		benchMode := func(build func(b int) backend.Qwen4BatchStepItem) float64 {
-			items := make([]backend.Qwen4BatchStepItem, batch)
+		benchMode := func(build func(b int) backend.RecurrentMoEBatchStepItem) float64 {
+			items := make([]backend.RecurrentMoEBatchStepItem, batch)
 			for b := range batch {
 				items[b] = build(b)
 			}
@@ -1857,23 +1890,23 @@ func TestQwen4CUDATopKAndSkipReadoutParity(t *testing.T) {
 			}
 			return float64(time.Since(start).Microseconds()) / (1000.0 * iters)
 		}
-		msFull := benchMode(func(b int) backend.Qwen4BatchStepItem {
-			return backend.Qwen4BatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, NeedLogits: true}
+		msFull := benchMode(func(b int) backend.RecurrentMoEBatchStepItem {
+			return backend.RecurrentMoEBatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, NeedLogits: true}
 		})
-		msTopK := benchMode(func(b int) backend.Qwen4BatchStepItem {
-			return backend.Qwen4BatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, TopK: 64}
+		msTopK := benchMode(func(b int) backend.RecurrentMoEBatchStepItem {
+			return backend.RecurrentMoEBatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, TopK: 64}
 		})
-		msSkip := benchMode(func(b int) backend.Qwen4BatchStepItem {
-			return backend.Qwen4BatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, SkipReadout: true}
+		msSkip := benchMode(func(b int) backend.RecurrentMoEBatchStepItem {
+			return backend.RecurrentMoEBatchStepItem{Session: testSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, SkipReadout: true}
 		})
 		t.Logf("B=%d (vocab=%d, logitCap=%d) PASS: Top-64/Selected/SkipReadout BIT-EXACT (0.0), logZErr=%.2e entErr=%.2e | FullLogits=%.2f ms vs GPU-Top64=%.2f ms vs SkipReadout=%.2f ms",
 			batch, vocabSize, m.batch.logitCap, maxLogZErr, maxEntErr, msFull, msTopK, msSkip)
 	}
 }
 
-func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDAMultiLoRAParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 2048
@@ -2015,7 +2048,7 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("LoadIndexedAttention: %v", err)
 	}
-	if err := m.LoadDecodePLE(0, backend.Qwen4DecodePLEWeights{
+	if err := m.LoadDecodePLE(0, backend.RecurrentMoEDecodePLEWeights{
 		Key: q4(width, hidden), Value: q4(hidden, hidden), KeyNorm: normVec(width), QueryNorm: normVec(width),
 		ConvNorm: normVec(width), Conv: vec(pleKernel*width, 0.05), Kernel: pleKernel, NGram: pleNGram, Epsilon: 1e-6,
 	}); err != nil {
@@ -2034,45 +2067,45 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 		t.Fatalf("EnableRoutedDecodeGraph: %v", err)
 	}
 
-	makeNeedle := func(id, digest string, bScale float32) backend.Qwen4LoRAWeights {
-		projs := make([]backend.Qwen4LoRAProjection, 0, numLayers*2)
+	makeNeedle := func(id, digest string, bScale float32) backend.RecurrentMoELoRAWeights {
+		projs := make([]backend.RecurrentMoELoRAProjection, 0, numLayers*2)
 		for l := range numLayers {
 			projs = append(projs,
-				backend.Qwen4LoRAProjection{
-					Layer: l, Target: backend.Qwen4LoRATargetAttnOut,
+				backend.RecurrentMoELoRAProjection{
+					Layer: l, Target: backend.RecurrentMoELoRATargetAttnOut,
 					InDim: valDim, OutDim: hidden, Rank: loraRank, Scale: 1.0,
 					A: bf16U16(loraRank*valDim, 0.08),
 					B: bf16U16(hidden*loraRank, bScale),
 				},
-				backend.Qwen4LoRAProjection{
-					Layer: l, Target: backend.Qwen4LoRATargetSharedDown,
+				backend.RecurrentMoELoRAProjection{
+					Layer: l, Target: backend.RecurrentMoELoRATargetSharedDown,
 					InDim: sharedWidth, OutDim: hidden, Rank: loraRank, Scale: 1.0,
 					A: bf16U16(loraRank*sharedWidth, 0.08),
 					B: bf16U16(hidden*loraRank, bScale),
 				},
 			)
 		}
-		return backend.Qwen4LoRAWeights{AdapterID: id, Digest: digest, Projections: projs}
+		return backend.RecurrentMoELoRAWeights{AdapterID: id, Digest: digest, Projections: projs}
 	}
 
-	hA, err := m.LoadQwen4LoRA(makeNeedle("needle-a", "sha256:aaa", 0.06))
+	hA, err := m.LoadRecurrentMoELoRA(makeNeedle("needle-a", "sha256:aaa", 0.06))
 	if err != nil {
-		t.Fatalf("LoadQwen4LoRA A: %v", err)
+		t.Fatalf("LoadRecurrentMoELoRA A: %v", err)
 	}
-	hB, err := m.LoadQwen4LoRA(makeNeedle("needle-b", "sha256:bbb", 0.06))
+	hB, err := m.LoadRecurrentMoELoRA(makeNeedle("needle-b", "sha256:bbb", 0.06))
 	if err != nil {
-		t.Fatalf("LoadQwen4LoRA B: %v", err)
+		t.Fatalf("LoadRecurrentMoELoRA B: %v", err)
 	}
-	hZero, err := m.LoadQwen4LoRA(makeNeedle("needle-zero", "sha256:000", 0.0))
+	hZero, err := m.LoadRecurrentMoELoRA(makeNeedle("needle-zero", "sha256:000", 0.0))
 	if err != nil {
-		t.Fatalf("LoadQwen4LoRA ZeroB: %v", err)
+		t.Fatalf("LoadRecurrentMoELoRA ZeroB: %v", err)
 	}
 	defer hB.Release()
 	defer hZero.Release()
 
 	// Check exact 4-layer size scales cleanly to 40-layer 5.31 MiB Path A budget.
 	perLayerKB := float64(hA.DeviceBytes()) / (1024.0 * float64(numLayers))
-	t.Logf("Loaded 4L rank-%d Qwen4 Needle = %.1f KiB (40L projected = %.2f MiB)", loraRank, float64(hA.DeviceBytes())/1024.0, perLayerKB*40.0/1024.0)
+	t.Logf("Loaded 4L rank-%d RecurrentMoE Needle = %.1f KiB (40L projected = %.2f MiB)", loraRank, float64(hA.DeviceBytes())/1024.0, perLayerKB*40.0/1024.0)
 
 	inputs := make([][]float32, 8)
 	for i := range 8 {
@@ -2090,7 +2123,7 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 		if ok, err := s.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, maxVisible); err != nil || !ok {
 			t.Fatalf("LoadIndexedAttentionContext: %v %v", ok, err)
 		}
-		if ok, err := s.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
+		if ok, err := s.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
 			t.Fatalf("StartRoutedDecode: %v %v", ok, err)
 		}
 		if ok, err := s.StartResidentPrefill(); err != nil || !ok {
@@ -2099,7 +2132,7 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 		return s
 	}
 
-	adapters := []backend.Qwen4LoRAHandle{nil, nil, hA, hA, hB, hB, hZero, hZero}
+	adapters := []backend.RecurrentMoELoRAHandle{nil, nil, hA, hA, hB, hB, hZero, hZero}
 
 	for _, fp16 := range []bool{false, true} {
 		label := "FP32"
@@ -2122,7 +2155,7 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 		for step := range 4 {
 			refLogits[step] = make([][]float32, 8)
 			for b := range 8 {
-				res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+				res, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 					Session: refSess[b], Input: inputs[b], Rotary: rot, Embeddings: ple, NeedLogits: true,
 				}})
 				if err != nil {
@@ -2157,7 +2190,7 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 
 		var capturedGraph uintptr
 		for step := range 4 {
-			items := make([]backend.Qwen4BatchStepItem, 8)
+			items := make([]backend.RecurrentMoEBatchStepItem, 8)
 			perm := make([]int, 8)
 			for i := range 8 {
 				if step == 3 {
@@ -2166,7 +2199,7 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 					perm[i] = i
 				}
 				orig := perm[i]
-				items[i] = backend.Qwen4BatchStepItem{
+				items[i] = backend.RecurrentMoEBatchStepItem{
 					Session: mixSess[orig], Input: inputs[orig], Rotary: rot, Embeddings: ple, NeedLogits: true,
 				}
 			}
@@ -2202,7 +2235,7 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 		sA := openBase()
 		_ = sZero.ActivateAdapter(hZero, 0)
 		_ = sA.ActivateAdapter(hA, 0)
-		res3, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{
+		res3, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{
 			{Session: sBase, Input: inputs[0], Rotary: rot, Embeddings: ple, NeedLogits: true},
 			{Session: sZero, Input: inputs[0], Rotary: rot, Embeddings: ple, NeedLogits: true},
 			{Session: sA, Input: inputs[0], Rotary: rot, Embeddings: ple, NeedLogits: true},
@@ -2244,7 +2277,7 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 		if got := clonedSess.AdapterIdentity(); got.AdapterID != "needle-a" || !got.Active {
 			t.Fatalf("%s Clone failed to preserve adapter provenance: %+v", label, got)
 		}
-		resClone, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{
+		resClone, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{
 			{Session: mixSess[2], Input: inputs[0], Rotary: rot, Embeddings: ple, NeedLogits: true},
 			{Session: mixSess[4], Input: inputs[0], Rotary: rot, Embeddings: ple, NeedLogits: true},
 			{Session: clonedSess, Input: inputs[0], Rotary: rot, Embeddings: ple, NeedLogits: true},
@@ -2268,12 +2301,12 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 
 		// 5. Measure warmed B=8 all-base graph[0] vs mixed-LoRA graph[1] latency!
 		base8 := make([]*deltaNetDecodeSession, 8)
-		baseItems := make([]backend.Qwen4BatchStepItem, 8)
-		mixItems := make([]backend.Qwen4BatchStepItem, 8)
+		baseItems := make([]backend.RecurrentMoEBatchStepItem, 8)
+		mixItems := make([]backend.RecurrentMoEBatchStepItem, 8)
 		for i := range 8 {
 			base8[i] = openBase()
-			baseItems[i] = backend.Qwen4BatchStepItem{Session: base8[i], Input: inputs[i], Rotary: rot, Embeddings: ple}
-			mixItems[i] = backend.Qwen4BatchStepItem{Session: mixSess[i], Input: inputs[i], Rotary: rot, Embeddings: ple}
+			baseItems[i] = backend.RecurrentMoEBatchStepItem{Session: base8[i], Input: inputs[i], Rotary: rot, Embeddings: ple}
+			mixItems[i] = backend.RecurrentMoEBatchStepItem{Session: mixSess[i], Input: inputs[i], Rotary: rot, Embeddings: ple}
 		}
 		_, _ = m.StepResidentBatch(baseItems)
 		_, _ = m.StepResidentBatch(mixItems)
@@ -2313,7 +2346,7 @@ func TestQwen4CUDAMultiLoRAParity(t *testing.T) {
 	if m.Stats().TotalDeviceBufferBytes != bytesWithA {
 		t.Fatalf("adapter freed prematurely while session held a lease!")
 	}
-	if _, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+	if _, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 		Session: sLive, Input: inputs[0], Rotary: rot, Embeddings: ple,
 	}}); err != nil {
 		t.Fatalf("step failed after caller Release() while session still held lease: %v", err)

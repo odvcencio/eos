@@ -76,6 +76,7 @@ type openEmbedderConfig struct {
 	maxLength int
 	batchSize int
 	hostOnly  bool
+	loraPaths []string
 }
 
 // WithRuntime supplies an explicit Runtime for BERT or legacy MLL embedders.
@@ -117,9 +118,22 @@ func WithBatchSize(batchSize int) OpenEmbedderOption {
 	}
 }
 
+// WithLoRAAdapters attaches one or more sealed .needle LoRA adapters when opening a decoder embedder.
+func WithLoRAAdapters(paths ...string) OpenEmbedderOption {
+	return func(cfg *openEmbedderConfig) {
+		for _, p := range paths {
+			if tr := strings.TrimSpace(p); tr != "" {
+				cfg.loraPaths = append(cfg.loraPaths, tr)
+			}
+		}
+	}
+}
+
 // OpenEmbedder inspects a sealed .mll file, verifies its MLL section digests,
-// auto-detects its package type (StaticEmbedder XSTE, PretrainedBERT XPBT, or
-// legacy sealed EmbeddingModel), and returns a concurrency-safe Embedder.
+// auto-detects its package type (StaticEmbedder XSTE, PretrainedBERT XPBT,
+// causal decoder LM XPLM, or legacy sealed EmbeddingModel), and returns a
+// concurrency-safe Embedder.
+// It also reads compact Omni .omni and .pyz archives without executing Python.
 // OpenEmbedder never falls back silently to hash embeddings on corrupt or unknown files.
 func OpenEmbedder(ctx context.Context, path string, opts ...OpenEmbedderOption) (Embedder, error) {
 	if ctx == nil {
@@ -157,6 +171,9 @@ func OpenEmbedder(ctx context.Context, path string, opts ...OpenEmbedderOption) 
 		return nil, err
 	}
 	if !eosartifact.IsMLLBytes(data) {
+		if isPackedOmni(path) {
+			return openOmniAdapter(data, cfg, batchSize)
+		}
 		return nil, fmt.Errorf("embedder %q is not an MLL file", path)
 	}
 	reader, err := mll.ReadBytes(data, mll.WithDigestVerification())
@@ -175,12 +192,27 @@ func OpenEmbedder(ctx context.Context, path string, opts ...OpenEmbedderOption) 
 		}
 		return openPretrainedBERTAdapter(ctx, path, pkgSHA, rt, cfg.outputDim, cfg.maxLength, batchSize)
 	}
+	if _, hasXPLM := reader.Section(tagXPLM); hasXPLM {
+		pkg, err := loadPretrainedLMPackageFromReader(path, pkgSHA, reader)
+		if err != nil {
+			return nil, err
+		}
+		return newDecoderEmbedderFromPackage(pkg, DecoderEmbedderOptions{
+			OutputDim: cfg.outputDim,
+			MaxLength: cfg.maxLength,
+			HostOnly:  cfg.hostOnly,
+			LoRAPaths: cfg.loraPaths,
+		})
+	}
+	if len(cfg.loraPaths) > 0 {
+		return nil, fmt.Errorf("LoRA adapters are only supported on decoder embedders (XPLM), not %q", path)
+	}
 
 	// Legacy sealed EmbeddingModel (XMTA with embedding_manifest) or sibling embedding bundle.
 	if reader.Profile() == mll.ProfileSealed {
 		body, hasXMTA := reader.Section(eosartifact.MLLTagXMTA)
 		if !hasXMTA {
-			return nil, fmt.Errorf("MLL file %q is not a supported embedder package (missing XSTE, XPBT, or XMTA)", path)
+			return nil, fmt.Errorf("MLL file %q is not a supported embedder package (missing XSTE, XPBT, XPLM, or XMTA)", path)
 		}
 		meta, err := eosartifact.DecodeMLLMetadata(body)
 		if err != nil {
@@ -416,10 +448,14 @@ func normalizeEmbedderRole(role string) (string, error) {
 	}
 }
 
+type staticBatchEmbedder interface {
+	EmbedBatch([]string) ([][]float32, error)
+}
+
 type staticEmbedderAdapter struct {
 	mu        sync.RWMutex
 	closed    bool
-	se        *StaticEmbedder
+	se        staticBatchEmbedder
 	batchSize int
 	identity  EmbedderIdentity
 }
@@ -433,6 +469,9 @@ func (a *staticEmbedderAdapter) Identity() EmbedderIdentity {
 }
 
 func (a *staticEmbedderAdapter) RuntimeInfo() EmbedderRuntimeInfo {
+	if a.identity.Kind == EmbedderKindOmni {
+		return EmbedderRuntimeInfo{ActiveBackend: "cpu_static", ExecutionMode: "omni_packed_cpu"}
+	}
 	return EmbedderRuntimeInfo{
 		ActiveBackend:       "cpu_static",
 		ExecutionMode:       "static_mll_cpu",
@@ -718,17 +757,17 @@ func defaultEmbedderRuntime(hostOnly bool) *Runtime {
 		eosartifact.BackendDirectML,
 		eosartifact.BackendWebGPU,
 	}
-	backends := make([]backend.Backend, 0, len(kinds))
+	var nativeBackends, hostBackends []backend.Backend
 	for _, kind := range kinds {
 		if !hostOnly {
 			if native := backend.DefaultBackend(kind); native != nil {
-				backends = append(backends, native)
+				nativeBackends = append(nativeBackends, native)
 				continue
 			}
 		}
-		backends = append(backends, embedderHostBackend{kind: kind})
+		hostBackends = append(hostBackends, embedderHostBackend{kind: kind})
 	}
-	return New(backends...)
+	return New(append(nativeBackends, hostBackends...)...)
 }
 
 type embedderHostBackend struct {
@@ -873,9 +912,6 @@ func EvaluateStaticEmbedderRetrieval(ctx context.Context, se *StaticEmbedder, cf
 	if se == nil {
 		return StaticRetrievalEvalReport{}, fmt.Errorf("static embedder is nil")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if cfg.OutputDim < 0 {
 		return StaticRetrievalEvalReport{}, fmt.Errorf("output_dim must be non-negative, got %d", cfg.OutputDim)
 	}
@@ -885,6 +921,13 @@ func EvaluateStaticEmbedderRetrieval(ctx context.Context, se *StaticEmbedder, cf
 		if err != nil {
 			return StaticRetrievalEvalReport{}, err
 		}
+	}
+	return evaluateStaticTextRetrieval(ctx, se, cfg)
+}
+
+func evaluateStaticTextRetrieval(ctx context.Context, se StaticTextEncoder, cfg StaticRetrievalEvalConfig) (StaticRetrievalEvalReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if cfg.TurboQuantBits != 0 {
 		if err := validateTurboQuantRetrievalBits([]int{cfg.TurboQuantBits}); err != nil {
@@ -1061,7 +1104,7 @@ func EvaluateStaticEmbedderRetrieval(ctx context.Context, se *StaticEmbedder, cf
 	return report, nil
 }
 
-func embedStaticRetrievalRecords(ctx context.Context, se *StaticEmbedder, records []retrievalTextRecord, batchSize int) ([]retrievalVectorRecord, error) {
+func embedStaticRetrievalRecords(ctx context.Context, se StaticTextEncoder, records []retrievalTextRecord, batchSize int) ([]retrievalVectorRecord, error) {
 	out := make([]retrievalVectorRecord, len(records))
 	needNorm := se.Config().DisableNormalize
 	for start := 0; start < len(records); start += batchSize {

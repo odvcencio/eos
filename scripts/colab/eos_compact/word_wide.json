@@ -1,0 +1,79 @@
+{
+  "sts12": {
+    "repo": "mteb/sts12-sts",
+    "rev": "3a51344839ec620dd3b753e0945bdf6c7e37af3e",
+    "path": "test.jsonl.gz",
+    "bytes": 118060,
+    "sha256": "948c9e948049722ea0772c5594d9e9d8f9bdae517bda705375f19f1876a0387a"
+  },
+  "sts13": {
+    "repo": "mteb/sts13-sts",
+    "rev": "f475812ca75868066186343ebf60e01f95c75164",
+    "path": "test.jsonl.gz",
+    "bytes": 60156,
+    "sha256": "961c21a8f1aeefcf7d4e337138180d567b9edf4cc3e2c198733a33cd847a5c35"
+  },
+  "sts14": {
+    "repo": "mteb/sts14-sts",
+    "rev": "8ab5e540b20b58d42fa6b944d3accee9df3fbaca",
+    "path": "test.jsonl.gz",
+    "bytes": 144667,
+    "sha256": "239c60ef0bce1198f98fb14c4f9d73df28fa354a40594fb999f26b5603ac6f2b"
+  },
+  "sts15": {
+    "repo": "mteb/sts15-sts",
+    "rev": "ae8e1ecbd3b3bcf5c1c8fd798290033715d98b93",
+    "path": "test.jsonl.gz",
+    "bytes": 116302,
+    "sha256": "157863b18d286dc75d5e0c53848583206c41964cc61583e6ed429457043fdcde"
+  },
+  "sts16": {
+    "repo": "mteb/sts16-sts",
+    "rev": "d8e3be175a943eecfea09c96795087771996197c",
+    "path": "test.jsonl.gz",
+    "bytes": 46198,
+    "sha256": "1faf8701bae236faf7e06111da6b9ebb03b08ffc5f230a45ce89ee2e92ec668d"
+  },
+  "banking77_test": {
+    "repo": "mteb/banking77",
+    "rev": "18072d2685ea682290f7b8924d94c62acc19c0b2",
+    "path": "data/test-00000-of-00001.parquet",
+    "bytes": 91367,
+    "sha256": "9575f636fdeae0c94a0f3f2d926ca8f9a2833b998cf94108936dfd5d72322bf9"
+  },
+  "banking77_train": {
+    "repo": "mteb/banking77",
+    "rev": "18072d2685ea682290f7b8924d94c62acc19c0b2",
+    "path": "data/train-00000-of-00001.parquet",
+    "bytes": 294377,
+    "sha256": "482d07d5f8027debcaca8fb3b8fa9da9d81a01318bba746eb36e5bb4fcd785af"
+  },
+  "emotion_test": {
+    "repo": "mteb/emotion",
+    "rev": "13535ec7ed83ac3920c40db3c3fd4133af55cc06",
+    "path": "data/test-00000-of-00001.parquet",
+    "bytes": 128983,
+    "sha256": "f4e190046ada6f7281ad69918f55785bdde29c1f05f93dbb2e3e04089e2b1905"
+  },
+  "emotion_train": {
+    "repo": "mteb/emotion",
+    "rev": "13535ec7ed83ac3920c40db3c3fd4133af55cc06",
+    "path": "data/train-00000-of-00001.parquet",
+    "bytes": 1033896,
+    "sha256": "9835e9bd07ec6baf83b8ba29e5164799c9a3935cb97704aba97a9dd3868664e1"
+  },
+  "tweet_sentiment_extraction_test": {
+    "repo": "mteb/tweet_sentiment_extraction",
+    "rev": "7261898ee3b9a739595e8dbf41df6b2332f429bb",
+    "path": "data/test-00000-of-00001.parquet",
+    "bytes": 239511,
+    "sha256": "97eaebcf51ee68ac4a1c0c1968474c5e66de9ac915968219db3166bc52ba9899"
+  },
+  "tweet_sentiment_extraction_train": {
+    "repo": "mteb/tweet_sentiment_extraction",
+    "rev": "7261898ee3b9a739595e8dbf41df6b2332f429bb",
+    "path": "data/train-00000-of-00001.parquet",
+    "bytes": 1857755,
+    "sha256": "28b47f8433a73db5cc9ffb3d73fd6eeeffe620d55d02ca7772c6f7747b9496fb"
+  }
+}

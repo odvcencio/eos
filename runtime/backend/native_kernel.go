@@ -41,12 +41,9 @@ func ExpectedKernelLaunchContract(kind eosartifact.BackendKind, kernel eosartifa
 	if kind != eosartifact.BackendCUDA && kind != eosartifact.BackendMetal {
 		return KernelLaunchContract{}, false
 	}
-	if len(kernel.Body) < 2 || kernel.Body[len(kernel.Body)-1].Op != "return" {
-		return KernelLaunchContract{}, false
-	}
 	var shape string
 	var args []KernelLaunchArg
-	switch kernel.Body[0].Op {
+	switch kernel.DirectKernelOp() {
 	case "normalize", "rmsnorm", "layernorm", "softmax":
 		shape = "row_wise"
 		args = []KernelLaunchArg{

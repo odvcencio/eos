@@ -1,0 +1,254 @@
+{
+  "english_corpus": {
+    "repo": "mteb/cqadupstack-english",
+    "rev": "fa6afc4ce926dafd42b7b7c0a19ae40c4632d895",
+    "path": "corpus.jsonl",
+    "bytes": 21516154,
+    "sha256": "a828d718c40dd436a3dfd5ab6f5991a59cbb2c43ec90e183f6a593c12835a686"
+  },
+  "english_rel": {
+    "repo": "mteb/cqadupstack-english",
+    "rev": "fa6afc4ce926dafd42b7b7c0a19ae40c4632d895",
+    "path": "qrels/test.tsv",
+    "bytes": 58782,
+    "sha256": "d9377c26abd502f470a5ff331e36209662fc5d091fe824201e663620b5434b6a"
+  },
+  "english_queries": {
+    "repo": "mteb/cqadupstack-english",
+    "rev": "fa6afc4ce926dafd42b7b7c0a19ae40c4632d895",
+    "path": "queries.jsonl",
+    "bytes": 125755,
+    "sha256": "f72b8201ab20147ace217555ebcc55af4a709406586d375abb4d4102633e76be"
+  },
+  "gaming_corpus": {
+    "repo": "mteb/cqadupstack-gaming",
+    "rev": "1c9769860b1d666aae049c6ba60d76ecb244253e",
+    "path": "corpus.jsonl",
+    "bytes": 24115962,
+    "sha256": "8d4b279e1c825c66385ffa02f80d1b40620eed162c9b8bd144e320924e041b6d"
+  },
+  "gaming_rel": {
+    "repo": "mteb/cqadupstack-gaming",
+    "rev": "1c9769860b1d666aae049c6ba60d76ecb244253e",
+    "path": "qrels/test.tsv",
+    "bytes": 35653,
+    "sha256": "a39736b2be1cf8922ed3a7c56017c02a5492131cc75156d77c6c3825124ba4dc"
+  },
+  "gaming_queries": {
+    "repo": "mteb/cqadupstack-gaming",
+    "rev": "1c9769860b1d666aae049c6ba60d76ecb244253e",
+    "path": "queries.jsonl",
+    "bytes": 124801,
+    "sha256": "c12f054cbb883f51859ed2ea1426390a743569355a5b71e0cf69edceec2e606c"
+  },
+  "physics_corpus": {
+    "repo": "mteb/cqadupstack-physics",
+    "rev": "9c2faaa08d173bccf24e1cc3fc1e39bf3caea961",
+    "path": "corpus.jsonl",
+    "bytes": 33339323,
+    "sha256": "82e45070b77af4f98d2c47c8afc44501f8b4543bd182a5ccab9cba26b3eb51ef"
+  },
+  "physics_rel": {
+    "repo": "mteb/cqadupstack-physics",
+    "rev": "9c2faaa08d173bccf24e1cc3fc1e39bf3caea961",
+    "path": "qrels/test.tsv",
+    "bytes": 29572,
+    "sha256": "3550c476a608c75550dfdda2a9d9551416f514660e6268b8153131d80df393df"
+  },
+  "physics_queries": {
+    "repo": "mteb/cqadupstack-physics",
+    "rev": "9c2faaa08d173bccf24e1cc3fc1e39bf3caea961",
+    "path": "queries.jsonl",
+    "bytes": 85847,
+    "sha256": "5d346ab87d6c1ba0611cdc26263db5f2ff6ca19718d7141e642b4f63fe37def3"
+  },
+  "unix_corpus": {
+    "repo": "mteb/cqadupstack-unix",
+    "rev": "3197b09145642430d9db451fcdc1e1987e54d74c",
+    "path": "corpus.jsonl",
+    "bytes": 49881412,
+    "sha256": "fd1c0922dc036962440cfc9d440574ca0e22bfcbc5f6059072e7339fdb8d569e"
+  },
+  "unix_rel": {
+    "repo": "mteb/cqadupstack-unix",
+    "rev": "3197b09145642430d9db451fcdc1e1987e54d74c",
+    "path": "qrels/test.tsv",
+    "bytes": 26039,
+    "sha256": "a7bd24ce081b0bb892602e9b0067017dc66fd03e7593563ad095cb3cd05e92ed"
+  },
+  "unix_queries": {
+    "repo": "mteb/cqadupstack-unix",
+    "rev": "3197b09145642430d9db451fcdc1e1987e54d74c",
+    "path": "queries.jsonl",
+    "bytes": 85363,
+    "sha256": "2ed3a6d73a03c06213e5f05f74126d7187528e9d26917d8562d312226947aea9"
+  },
+  "gis_corpus": {
+    "repo": "mteb/cqadupstack-gis",
+    "rev": "080d0534a7c9fa7b856e77b752c042a6ddbd9714",
+    "path": "corpus.jsonl",
+    "bytes": 39955855,
+    "sha256": "dad17e0c065599b52ec97f3bd1640c20c1d15d4a0668c880c4894bffe82f0e7b"
+  },
+  "gis_rel": {
+    "repo": "mteb/cqadupstack-gis",
+    "rev": "080d0534a7c9fa7b856e77b752c042a6ddbd9714",
+    "path": "qrels/test.tsv",
+    "bytes": 16724,
+    "sha256": "45a27e08f2371d72dcffff27a7d5d66e282fa2f022e6f46e2b7dc3f1dbf66b2e"
+  },
+  "gis_queries": {
+    "repo": "mteb/cqadupstack-gis",
+    "rev": "080d0534a7c9fa7b856e77b752c042a6ddbd9714",
+    "path": "queries.jsonl",
+    "bytes": 71898,
+    "sha256": "1849471231dd6b92161e6c1f4b8c363263155cbed3474158487e857d1dc513c5"
+  },
+  "programmers_corpus": {
+    "repo": "mteb/cqadupstack-programmers",
+    "rev": "339629ee116f204b54b1cfd50b9084199a6d415c",
+    "path": "corpus.jsonl",
+    "bytes": 35424817,
+    "sha256": "8ccab1a30048df7a873dcd1d41ee441f44cbbad430d427fc148051fe3836abd7"
+  },
+  "programmers_rel": {
+    "repo": "mteb/cqadupstack-programmers",
+    "rev": "339629ee116f204b54b1cfd50b9084199a6d415c",
+    "path": "qrels/test.tsv",
+    "bytes": 27053,
+    "sha256": "ed69afa873c64d34298792d694c82c4293e4b7e3c6ea3edc7a73662d4b0cba76"
+  },
+  "programmers_queries": {
+    "repo": "mteb/cqadupstack-programmers",
+    "rev": "339629ee116f204b54b1cfd50b9084199a6d415c",
+    "path": "queries.jsonl",
+    "bytes": 74379,
+    "sha256": "ffe238c984b80ac12be76af230835fe6412280b14ab9baa89e630d358bbc8426"
+  },
+  "stats_corpus": {
+    "repo": "mteb/cqadupstack-stats",
+    "rev": "6b474f6f6dca1fe17f197f04500b537417692250",
+    "path": "corpus.jsonl",
+    "bytes": 46674553,
+    "sha256": "aed80c72173ea443c8c5ee1f7c9a82d1470b7cd20e940435f71643047232feae"
+  },
+  "stats_rel": {
+    "repo": "mteb/cqadupstack-stats",
+    "rev": "6b474f6f6dca1fe17f197f04500b537417692250",
+    "path": "qrels/test.tsv",
+    "bytes": 13648,
+    "sha256": "819b62de1d83923cf83def7f161726e7bff88f69c0840cb391b50c2f7f0f89e8"
+  },
+  "stats_queries": {
+    "repo": "mteb/cqadupstack-stats",
+    "rev": "6b474f6f6dca1fe17f197f04500b537417692250",
+    "path": "queries.jsonl",
+    "bytes": 55708,
+    "sha256": "64234d6a4fe3539d0b85c554cbd1241574e5fdbe292d916c3be54ddd94358494"
+  },
+  "tex_corpus": {
+    "repo": "mteb/cqadupstack-tex",
+    "rev": "2b6f1e278efc77f54ab343b200f5fc7fcd2fc934",
+    "path": "corpus.jsonl",
+    "bytes": 93803215,
+    "sha256": "bd4de687fde897ccf6d69a75d6e48cb776f790b362d2791ed7ae4be316a03dc8"
+  },
+  "tex_rel": {
+    "repo": "mteb/cqadupstack-tex",
+    "rev": "2b6f1e278efc77f54ab343b200f5fc7fcd2fc934",
+    "path": "qrels/test.tsv",
+    "bytes": 80904,
+    "sha256": "ec6952e95a549782a8d3b304ef0effaf12f24c567a7cbc0ae9f6d6328a43ff04"
+  },
+  "tex_queries": {
+    "repo": "mteb/cqadupstack-tex",
+    "rev": "2b6f1e278efc77f54ab343b200f5fc7fcd2fc934",
+    "path": "queries.jsonl",
+    "bytes": 222524,
+    "sha256": "a5cda9e7e0479c2fe356f97edcc3056a778a120df47110154eb8145ef8d1ed74"
+  },
+  "mathematica_corpus": {
+    "repo": "mteb/cqadupstack-mathematica",
+    "rev": "fc1af0b6c82dfd3a2aabfb4d9606ba7226268f05",
+    "path": "corpus.jsonl",
+    "bytes": 20179408,
+    "sha256": "df548167e3440135e2e8edfaac8f52f4c55d43759bd4fe2f3c131b2511a6cfef"
+  },
+  "mathematica_rel": {
+    "repo": "mteb/cqadupstack-mathematica",
+    "rev": "fc1af0b6c82dfd3a2aabfb4d9606ba7226268f05",
+    "path": "qrels/test.tsv",
+    "bytes": 19779,
+    "sha256": "328d123124f9cffde8508a39c05954ec8dce81fd1eae8658b729022c374cd342"
+  },
+  "mathematica_queries": {
+    "repo": "mteb/cqadupstack-mathematica",
+    "rev": "fc1af0b6c82dfd3a2aabfb4d9606ba7226268f05",
+    "path": "queries.jsonl",
+    "bytes": 62531,
+    "sha256": "4d748c5b4febd4e08d7db8225eef61aea5811623a64689ffbee762fa39677917"
+  },
+  "wordpress_corpus": {
+    "repo": "mteb/cqadupstack-wordpress",
+    "rev": "6117bc4829afb46d0af6ad6106d1f942e1048281",
+    "path": "corpus.jsonl",
+    "bytes": 57032437,
+    "sha256": "089b11077372513eca8cc16653485aff1f232f8be18d8c6263be4b3b2bda0078"
+  },
+  "wordpress_rel": {
+    "repo": "mteb/cqadupstack-wordpress",
+    "rev": "6117bc4829afb46d0af6ad6106d1f942e1048281",
+    "path": "qrels/test.tsv",
+    "bytes": 11727,
+    "sha256": "bfd319c103eac106e054399160f874466a018b54548b6a474645ed80a2281b78"
+  },
+  "wordpress_queries": {
+    "repo": "mteb/cqadupstack-wordpress",
+    "rev": "6117bc4829afb46d0af6ad6106d1f942e1048281",
+    "path": "queries.jsonl",
+    "bytes": 42280,
+    "sha256": "aaa1339b6b322a94cc26f60d93fb833433629f9f587efc1a54439dc06eb0cb3c"
+  },
+  "webmasters_corpus": {
+    "repo": "mteb/cqadupstack-webmasters",
+    "rev": "c691d4af16c19a79df7ee93bfbd12cc186a5bc92",
+    "path": "corpus.jsonl",
+    "bytes": 13091333,
+    "sha256": "a9a6805b080fbee8d0b42d4a351db22dedd8e4dec33dc2ad70a293fa5d62155d"
+  },
+  "webmasters_rel": {
+    "repo": "mteb/cqadupstack-webmasters",
+    "rev": "c691d4af16c19a79df7ee93bfbd12cc186a5bc92",
+    "path": "qrels/test.tsv",
+    "bytes": 20452,
+    "sha256": "6b56b9ff5ee60346934d12453dab985648c01ad2b2c67abec1d225e08ecc28de"
+  },
+  "webmasters_queries": {
+    "repo": "mteb/cqadupstack-webmasters",
+    "rev": "c691d4af16c19a79df7ee93bfbd12cc186a5bc92",
+    "path": "queries.jsonl",
+    "bytes": 40914,
+    "sha256": "adcb482ace5bbae01d9199cb93cf411f99321274ef0408906128d35351bc26d4"
+  },
+  "cannot": {
+    "repo": "tum-nlp/cannot-dataset",
+    "rev": "b56975812b0bc997ef91f91969de84fe082c0650",
+    "path": "cannot_dataset_v1.1.tsv",
+    "bytes": 10406596,
+    "sha256": "e3d1c77ed05d4fc2174b7d6d784c5d0b80ec1412d6a18cb721a96a63380d533f"
+  },
+  "nevir_train": {
+    "repo": "orionweller/NevIR",
+    "rev": "6263585072ce3b435ed09658613553fbf4e74184",
+    "path": "train.jsonl",
+    "bytes": 1536840,
+    "sha256": "341a291bc603b8d70393568dcba939bffb8da699cced300f14ebddc94510a03d"
+  },
+  "nevir_validation": {
+    "repo": "orionweller/NevIR",
+    "rev": "6263585072ce3b435ed09658613553fbf4e74184",
+    "path": "validation.jsonl",
+    "bytes": 367595,
+    "sha256": "01915fa27134ceb0439abd61a7427bddf5b3be6356aaac962bef6520ab446ae4"
+  }
+}

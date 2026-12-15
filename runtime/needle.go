@@ -243,6 +243,8 @@ type NeedleSpec struct {
 	Tags             []string           `json:"tags,omitempty"`
 	BaseModel        string             `json:"base_model,omitempty"`
 	BaseGeometryHash string             `json:"base_geometry_hash,omitempty"`
+	TokenGate        *NeedleTokenGate   `json:"token_gate,omitempty"`
+	Completion       string             `json:"completion,omitempty"`
 	Rank             int                `json:"rank"`
 	Alpha            float32            `json:"alpha"`
 	Targets          []string           `json:"targets,omitempty"`

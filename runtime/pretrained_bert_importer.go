@@ -39,22 +39,32 @@ func normalizePretrainedBERTWeightDType(weightDType string) (string, error) {
 }
 
 type PretrainedBERTConfig struct {
-	Architectures          []string `json:"architectures,omitempty"`
-	ModelType              string   `json:"model_type,omitempty"`
-	VocabSize              int      `json:"vocab_size"`
-	HiddenSize             int      `json:"hidden_size"`
-	NumHiddenLayers        int      `json:"num_hidden_layers"`
-	NumAttentionHeads      int      `json:"num_attention_heads"`
-	IntermediateSize       int      `json:"intermediate_size"`
-	HiddenAct              string   `json:"hidden_act,omitempty"`
-	HiddenDropoutProb      float64  `json:"hidden_dropout_prob,omitempty"`
-	AttentionDropoutProb   float64  `json:"attention_probs_dropout_prob,omitempty"`
-	MaxPositionEmbeddings  int      `json:"max_position_embeddings"`
-	TypeVocabSize          int      `json:"type_vocab_size"`
-	LayerNormEps           float64  `json:"layer_norm_eps,omitempty"`
-	PositionEmbeddingType  string   `json:"position_embedding_type,omitempty"`
-	PadTokenID             int      `json:"pad_token_id,omitempty"`
-	BOSPositionEmbeddingID int      `json:"bos_token_id,omitempty"`
+	Architectures           []string `json:"architectures,omitempty"`
+	ModelType               string   `json:"model_type,omitempty"`
+	VocabSize               int      `json:"vocab_size"`
+	HiddenSize              int      `json:"hidden_size"`
+	NumHiddenLayers         int      `json:"num_hidden_layers"`
+	NumAttentionHeads       int      `json:"num_attention_heads"`
+	IntermediateSize        int      `json:"intermediate_size"`
+	HiddenAct               string   `json:"hidden_act,omitempty"`
+	HiddenDropoutProb       float64  `json:"hidden_dropout_prob,omitempty"`
+	AttentionDropoutProb    float64  `json:"attention_probs_dropout_prob,omitempty"`
+	MaxPositionEmbeddings   int      `json:"max_position_embeddings"`
+	TypeVocabSize           int      `json:"type_vocab_size"`
+	LayerNormEps            float64  `json:"layer_norm_eps,omitempty"`
+	PositionEmbeddingType   string   `json:"position_embedding_type,omitempty"`
+	PadTokenID              int      `json:"pad_token_id,omitempty"`
+	BOSPositionEmbeddingID  int      `json:"bos_token_id,omitempty"`
+	DFlashConvKernelSize    int      `json:"dflash_conv_kernel_size,omitempty"`
+	DFlashConvGroupSize     int      `json:"dflash_conv_group_size,omitempty"`
+	DFlashConvBidirectional *bool    `json:"dflash_conv_bidirectional,omitempty"`
+	DFlashTapLayerIDs       []int    `json:"dflash_tap_layer_ids,omitempty"`
+}
+
+// DFlashConvIsBidirectional reports whether DFlash dynamic convolution uses a
+// symmetric bidirectional kernel window (the encoder default when omitted).
+func (cfg PretrainedBERTConfig) DFlashConvIsBidirectional() bool {
+	return cfg.DFlashConvBidirectional == nil || *cfg.DFlashConvBidirectional
 }
 
 type PretrainedBERTTensorPlan struct {
@@ -265,6 +275,26 @@ func PlanPretrainedBERTImport(cfg PretrainedBERTConfig, modelName string) (Pretr
 			requiredBERTTensor(prefix+"output.dense.bias", rolePrefix+"output_bias", hidden),
 			requiredBERTTensor(prefix+"output.LayerNorm.weight", rolePrefix+"output_layernorm_weight", hidden),
 			requiredBERTTensor(prefix+"output.LayerNorm.bias", rolePrefix+"output_layernorm_bias", hidden),
+		)
+		if cfg.DFlashConvKernelSize > 0 {
+			k := cfg.DFlashConvKernelSize
+			numGroups := hidden / cfg.DFlashConvGroupSize
+			tensors = append(tensors,
+				requiredBERTTensor(prefix+"attention_conv.base_kernel", rolePrefix+"attention_conv_base_kernel", 2, k, hidden),
+				requiredBERTTensor(prefix+"attention_conv.kernel_proj.weight", rolePrefix+"attention_conv_kernel_proj_weight", 2*k*numGroups, hidden),
+				requiredBERTTensor(prefix+"mlp_conv.base_kernel", rolePrefix+"mlp_conv_base_kernel", 2, k, hidden),
+				requiredBERTTensor(prefix+"mlp_conv.kernel_proj.weight", rolePrefix+"mlp_conv_kernel_proj_weight", 2*k*numGroups, hidden),
+			)
+		}
+	}
+	if len(cfg.DFlashTapLayerIDs) > 0 {
+		tapInDim := len(cfg.DFlashTapLayerIDs) * hidden
+		tensors = append(tensors,
+			requiredBERTTensor("dflash_tap_fusion.fc.weight", "dflash_tap_fusion_fc_weight", hidden, tapInDim),
+			requiredBERTTensor("dflash_tap_fusion.fc.bias", "dflash_tap_fusion_fc_bias", hidden),
+			requiredBERTTensor("dflash_tap_fusion.norm.weight", "dflash_tap_fusion_norm_weight", hidden),
+			requiredBERTTensor("dflash_tap_fusion.norm.bias", "dflash_tap_fusion_norm_bias", hidden),
+			requiredBERTTensor("dflash_tap_fusion.gate", "dflash_tap_fusion_gate", hidden),
 		)
 	}
 	tensors = append(tensors,
@@ -552,10 +582,11 @@ func BuildPretrainedBERTWeightFileFromDecodedWithOptions(set PretrainedBERTDecod
 		if int64(len(tensor.Values)) != elements {
 			return WeightFile{}, PretrainedBERTWeightFileReport{}, fmt.Errorf("pretrained BERT tensor %q values=%d does not match shape elements=%d", tensor.Name, len(tensor.Values), elements)
 		}
-		// Keep 1D norm/bias tensors in f32 for accuracy; quantize 2D weight
-		// matrices and embedding tables to q8/q4 when requested.
+		// Keep 1D norm/bias and DFlash conv/tap-fusion control tensors in f32
+		// for accuracy; quantize 2D backbone weight matrices and embedding tables
+		// to q8/q4 when requested.
 		storageDType := "f32"
-		if len(shape) == 1 || normalizedDType == string(PretrainedBERTWeightDTypeF32) {
+		if len(shape) == 1 || normalizedDType == string(PretrainedBERTWeightDTypeF32) || isPretrainedBERTDFlashRole(tensor.Role) {
 			weights[tensor.Role] = backend.NewTensorF32(shape, tensor.Values)
 		} else {
 			quantized := append([]float32(nil), tensor.Values...)
@@ -952,6 +983,22 @@ func BuildPretrainedBERTEmbedderModule(plan PretrainedBERTImportPlan) (*eosartif
 		requiredRoles[rolePrefix+"output_bias"] = []int{hidden}
 		requiredRoles[rolePrefix+"output_layernorm_weight"] = []int{hidden}
 		requiredRoles[rolePrefix+"output_layernorm_bias"] = []int{hidden}
+		if plan.Config.DFlashConvKernelSize > 0 {
+			k := plan.Config.DFlashConvKernelSize
+			numGroups := hidden / plan.Config.DFlashConvGroupSize
+			requiredRoles[rolePrefix+"attention_conv_base_kernel"] = []int{2, k, hidden}
+			requiredRoles[rolePrefix+"attention_conv_kernel_proj_weight"] = []int{2 * k * numGroups, hidden}
+			requiredRoles[rolePrefix+"mlp_conv_base_kernel"] = []int{2, k, hidden}
+			requiredRoles[rolePrefix+"mlp_conv_kernel_proj_weight"] = []int{2 * k * numGroups, hidden}
+		}
+	}
+	if len(plan.Config.DFlashTapLayerIDs) > 0 {
+		tapInDim := len(plan.Config.DFlashTapLayerIDs) * hidden
+		requiredRoles["dflash_tap_fusion_fc_weight"] = []int{hidden, tapInDim}
+		requiredRoles["dflash_tap_fusion_fc_bias"] = []int{hidden}
+		requiredRoles["dflash_tap_fusion_norm_weight"] = []int{hidden}
+		requiredRoles["dflash_tap_fusion_norm_bias"] = []int{hidden}
+		requiredRoles["dflash_tap_fusion_gate"] = []int{hidden}
 	}
 	plannedRoles := map[string]PretrainedBERTTensorPlan{}
 	for _, tensor := range plan.Tensors {
@@ -1019,7 +1066,46 @@ func BuildPretrainedBERTEmbedderModule(plan PretrainedBERTImportPlan) (*eosartif
 			{rolePrefix + "output_layernorm_weight", []string{hiddenStr}},
 			{rolePrefix + "output_layernorm_bias", []string{hiddenStr}},
 		}
+		if plan.Config.DFlashConvKernelSize > 0 {
+			kStr := strconv.Itoa(plan.Config.DFlashConvKernelSize)
+			numGroupsStr := strconv.Itoa(2 * plan.Config.DFlashConvKernelSize * (hidden / plan.Config.DFlashConvGroupSize))
+			paramRoles = append(paramRoles,
+				struct {
+					role  string
+					shape []string
+				}{rolePrefix + "attention_conv_base_kernel", []string{"2", kStr, hiddenStr}},
+				struct {
+					role  string
+					shape []string
+				}{rolePrefix + "attention_conv_kernel_proj_weight", []string{numGroupsStr, hiddenStr}},
+				struct {
+					role  string
+					shape []string
+				}{rolePrefix + "mlp_conv_base_kernel", []string{"2", kStr, hiddenStr}},
+				struct {
+					role  string
+					shape []string
+				}{rolePrefix + "mlp_conv_kernel_proj_weight", []string{numGroupsStr, hiddenStr}},
+			)
+		}
 		for _, param := range paramRoles {
+			mod.Params = append(mod.Params, bertEmbeddingParam(param.role, param.shape...))
+			stepInputs = append(stepInputs, param.role)
+		}
+	}
+	if len(plan.Config.DFlashTapLayerIDs) > 0 {
+		tapInStr := strconv.Itoa(len(plan.Config.DFlashTapLayerIDs) * hidden)
+		tapParams := []struct {
+			role  string
+			shape []string
+		}{
+			{"dflash_tap_fusion_fc_weight", []string{hiddenStr, tapInStr}},
+			{"dflash_tap_fusion_fc_bias", []string{hiddenStr}},
+			{"dflash_tap_fusion_norm_weight", []string{hiddenStr}},
+			{"dflash_tap_fusion_norm_bias", []string{hiddenStr}},
+			{"dflash_tap_fusion_gate", []string{hiddenStr}},
+		}
+		for _, param := range tapParams {
 			mod.Params = append(mod.Params, bertEmbeddingParam(param.role, param.shape...))
 			stepInputs = append(stepInputs, param.role)
 		}
@@ -1047,21 +1133,34 @@ func BuildPretrainedBERTEmbedderModule(plan PretrainedBERTImportPlan) (*eosartif
 	if epsilon == 0 {
 		epsilon = 1e-12
 	}
+	stepAttrs := map[string]string{
+		"epsilon":             strconv.FormatFloat(epsilon, 'g', -1, 64),
+		"hidden_act":          hiddenAct,
+		"num_attention_heads": strconv.Itoa(plan.Config.NumAttentionHeads),
+		"num_hidden_layers":   strconv.Itoa(plan.Config.NumHiddenLayers),
+		"pooling":             pooling,
+		"normalization":       "l2",
+	}
+	if plan.Config.DFlashConvKernelSize > 0 {
+		stepAttrs["dflash_conv_kernel_size"] = strconv.Itoa(plan.Config.DFlashConvKernelSize)
+		stepAttrs["dflash_conv_group_size"] = strconv.Itoa(plan.Config.DFlashConvGroupSize)
+		stepAttrs["dflash_conv_bidirectional"] = strconv.FormatBool(plan.Config.DFlashConvIsBidirectional())
+	}
+	if len(plan.Config.DFlashTapLayerIDs) > 0 {
+		parts := make([]string, len(plan.Config.DFlashTapLayerIDs))
+		for i, id := range plan.Config.DFlashTapLayerIDs {
+			parts[i] = strconv.Itoa(id)
+		}
+		stepAttrs["dflash_tap_layer_ids"] = strings.Join(parts, ",")
+	}
 	mod.Steps = []eosartifact.Step{
 		{
-			Entry:   "bert_embed",
-			Kind:    eosartifact.StepBERTEmbedder,
-			Name:    "bert_embedder_reference",
-			Inputs:  stepInputs,
-			Outputs: []string{"embeddings"},
-			Attributes: map[string]string{
-				"epsilon":             strconv.FormatFloat(epsilon, 'g', -1, 64),
-				"hidden_act":          hiddenAct,
-				"num_attention_heads": strconv.Itoa(plan.Config.NumAttentionHeads),
-				"num_hidden_layers":   strconv.Itoa(plan.Config.NumHiddenLayers),
-				"pooling":             pooling,
-				"normalization":       "l2",
-			},
+			Entry:      "bert_embed",
+			Kind:       eosartifact.StepBERTEmbedder,
+			Name:       "bert_embedder_reference",
+			Inputs:     stepInputs,
+			Outputs:    []string{"embeddings"},
+			Attributes: stepAttrs,
 		},
 		{
 			Entry:   "bert_embed",
@@ -1235,7 +1334,40 @@ func (cfg PretrainedBERTConfig) Validate() error {
 	if cfg.PositionEmbeddingType != "" && cfg.PositionEmbeddingType != "absolute" {
 		return fmt.Errorf("unsupported position_embedding_type %q", cfg.PositionEmbeddingType)
 	}
+	if cfg.DFlashConvKernelSize < 0 {
+		return fmt.Errorf("dflash_conv_kernel_size must be non-negative, got %d", cfg.DFlashConvKernelSize)
+	}
+	if cfg.DFlashConvGroupSize < 0 {
+		return fmt.Errorf("dflash_conv_group_size must be non-negative, got %d", cfg.DFlashConvGroupSize)
+	}
+	if cfg.DFlashConvKernelSize > 0 {
+		if cfg.DFlashConvGroupSize <= 0 {
+			return fmt.Errorf("dflash_conv_group_size must be positive when dflash_conv_kernel_size=%d", cfg.DFlashConvKernelSize)
+		}
+		if cfg.HiddenSize%cfg.DFlashConvGroupSize != 0 {
+			return fmt.Errorf("hidden_size %d must be divisible by dflash_conv_group_size %d", cfg.HiddenSize, cfg.DFlashConvGroupSize)
+		}
+		if cfg.DFlashConvIsBidirectional() && cfg.DFlashConvKernelSize%2 == 0 {
+			return fmt.Errorf("bidirectional dflash_conv_kernel_size must be odd, got %d", cfg.DFlashConvKernelSize)
+		}
+	}
+	prevTap := -1
+	for _, layerID := range cfg.DFlashTapLayerIDs {
+		if layerID < 0 || layerID >= cfg.NumHiddenLayers {
+			return fmt.Errorf("dflash_tap_layer_ids element %d out of range [0, %d)", layerID, cfg.NumHiddenLayers)
+		}
+		if layerID <= prevTap {
+			return fmt.Errorf("dflash_tap_layer_ids must be strictly increasing, got %v", cfg.DFlashTapLayerIDs)
+		}
+		prevTap = layerID
+	}
 	return nil
+}
+
+func isPretrainedBERTDFlashRole(role string) bool {
+	return strings.Contains(role, "_attention_conv_") ||
+		strings.Contains(role, "_mlp_conv_") ||
+		strings.HasPrefix(role, "dflash_tap_fusion_")
 }
 
 func supportedBERTArchitecture(cfg PretrainedBERTConfig) (string, error) {

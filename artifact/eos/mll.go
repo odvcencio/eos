@@ -592,7 +592,7 @@ func eosDTypeToMLL(dtype string) (mll.DType, error) {
 		return mll.DTypeQ4, nil
 	case "q8":
 		return mll.DTypeQ8, nil
-	case "q2", "q_norm":
+	case "q1", "q2", "tq3", "q_norm":
 		return mll.DTypeU8, nil
 	default:
 		return mll.DTypeInvalid, fmt.Errorf("unsupported Eos dtype %q", dtype)

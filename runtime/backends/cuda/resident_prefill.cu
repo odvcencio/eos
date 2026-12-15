@@ -1,10 +1,13 @@
 #include <cuda_fp16.h>
+#include <stdint.h>
+
+#include "tq3_accumulate.cuh"
 
 // Fast multi-row-per-warp TQ3 matvec for short batches (decode/MTP verify: Routes <= 5).
 // Shares input vector loads across RowsPerWarp rows (up to 4), preloads weight words before
 // unpacking to maximize cold-HBM MLP (+16% on sm_120), preloads row norms once before the
 // K-group loop, and preserves exact tq3_row_dot accumulation order.
-template <int Routes, int RowsPerWarp = 2, bool RegisterPointers = false>
+template <int Routes, int RowsPerWarp = 2, bool RegisterPointers = false, bool Decode = true>
 static __device__ __forceinline__ void tq3_short_matvec(
     const unsigned char* __restrict__ bank, const float* __restrict__ input, float* __restrict__ output,
     const int* __restrict__ groups, const int* __restrict__ tokens, const float* __restrict__ centroids,
@@ -100,7 +103,7 @@ static __device__ __forceinline__ void tq3_short_matvec(
                         const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                         const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                         const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                        s0[r] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                        s0[r] = tq3_accumulate4<Decode>(s0[r], x, c0, c1, c2, c3, norm);
                     }
                 }
                 if (g4 + 4 < group_count) __syncwarp();
@@ -127,7 +130,7 @@ static __device__ __forceinline__ void tq3_short_matvec(
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    s0[r] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                    s0[r] = tq3_accumulate4<Decode>(s0[r], x, c0, c1, c2, c3, norm);
                 }
             }
         }
@@ -174,8 +177,8 @@ static __device__ __forceinline__ void tq3_short_matvec(
                         const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                         const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                         const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                        s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                        s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+                        s0[r] = tq3_accumulate4<Decode>(s0[r], x0, c0, c1, c2, c3, norm);
+                        s1[r] = tq3_accumulate4<Decode>(s1[r], x1, c0, c1, c2, c3, norm);
                     }
                 }
                 if (g4 + 4 < group_count) __syncwarp();
@@ -204,8 +207,8 @@ static __device__ __forceinline__ void tq3_short_matvec(
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                    s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+                    s0[r] = tq3_accumulate4<Decode>(s0[r], x0, c0, c1, c2, c3, norm);
+                    s1[r] = tq3_accumulate4<Decode>(s1[r], x1, c0, c1, c2, c3, norm);
                 }
             }
         }
@@ -259,9 +262,9 @@ static __device__ __forceinline__ void tq3_short_matvec(
                         const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                         const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                         const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                        s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                        s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
-                        s2[r] += (c0 * x2.x + c1 * x2.y + c2 * x2.z + c3 * x2.w) * norm;
+                        s0[r] = tq3_accumulate4<Decode>(s0[r], x0, c0, c1, c2, c3, norm);
+                        s1[r] = tq3_accumulate4<Decode>(s1[r], x1, c0, c1, c2, c3, norm);
+                        s2[r] = tq3_accumulate4<Decode>(s2[r], x2, c0, c1, c2, c3, norm);
                     }
                 }
                 if (g4 + 4 < group_count) __syncwarp();
@@ -291,9 +294,9 @@ static __device__ __forceinline__ void tq3_short_matvec(
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                    s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
-                    s2[r] += (c0 * x2.x + c1 * x2.y + c2 * x2.z + c3 * x2.w) * norm;
+                    s0[r] = tq3_accumulate4<Decode>(s0[r], x0, c0, c1, c2, c3, norm);
+                    s1[r] = tq3_accumulate4<Decode>(s1[r], x1, c0, c1, c2, c3, norm);
+                    s2[r] = tq3_accumulate4<Decode>(s2[r], x2, c0, c1, c2, c3, norm);
                 }
             }
         }
@@ -342,7 +345,7 @@ static __device__ __forceinline__ void tq3_short_matvec(
                 if (i < count) {
                     const int off = RegisterPointers ? rowOffsets[i] : sOffsets[i];
                     const float4 x = __ldg(input4 + off + vecOff);
-                    sum[i] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                    sum[i] = tq3_accumulate4<Decode>(sum[i], x, c0, c1, c2, c3, norm);
                 }
             }
         }
@@ -370,40 +373,78 @@ static __device__ __forceinline__ void tq3_codes_to_ozaki(
 }
 
 // Ozaki 2-slice FP16 Tensor Core TQ3 prefill GEMM:
-// - 256 threads (8 warps x 16 rows = 128 rows/CTA), Routes = 8 (1 N-tile) or 16 (2 N-tiles).
+// - 256 threads (8 warps x 16 rows = 128 rows/CTA), up to 32 routes in 8-route N-tiles.
 // - Uses native mma.sync.aligned.m16n8k16 on sm_80+ (2x Tensor Core throughput) and m16n8k8 on sm_75.
-// - Halves X global loads and FP32->Ozaki conversions vs 64 rows/CTA with the same 4-8 KB smem!
-template <int Routes>
+// - Halves activation loads and FP32-to-Ozaki conversions compared with 64 rows/CTA.
+template <int Routes, bool PreloadUVA = false, int RowsPerCTA = 128, bool ReuseUVA = false, int UVACols = 512, bool PackedB = false, bool FixedPackedTiles = false, bool VectorWeights = false>
 static __device__ __forceinline__ void tq3_tensor_gemm(
     const unsigned char* __restrict__ bank, const float* __restrict__ input, float* __restrict__ output,
     const int* __restrict__ groups, const int* __restrict__ tokens, const float* __restrict__ centroids,
-    int rows, int cols, int stride, int compact_norms, const int* __restrict__ active_groups) {
-    if (active_groups && blockIdx.y >= *active_groups) return;
-    const int tid = threadIdx.x; // 0..255
-    const int warp = tid >> 5;   // 0..7
+    int rows, int cols, int stride, int compact_norms, const int* __restrict__ active_groups,
+    const int* __restrict__ expert_offsets = nullptr, const int* __restrict__ expert_counts = nullptr,
+    uint4 (*sharedPacked)[36] = nullptr, const float4** sharedVectors = nullptr,
+    uint4* sharedNormRows = nullptr, float* sharedNormLUT = nullptr) {
+    if constexpr (!ReuseUVA) {
+        if (active_groups && blockIdx.y >= *active_groups) return;
+    }
+    constexpr int Threads = 2 * RowsPerCTA;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
     const int lane = tid & 31;
     const int groupID = lane >> 2; // 0..7
     const int laneInGrp = lane & 3; // 0..3
-    const int firstRow = blockIdx.x * 128;
+    const int firstRow = blockIdx.x * RowsPerCTA;
     if (firstRow >= rows) return;
 
-    const int* group = groups + 3 * blockIdx.y;
-    const int first = group[1], count = group[2];
-    const unsigned char* weight = bank + (size_t)group[0] * stride;
+    int expert, expertFirst, expertRoutes;
+    if constexpr (ReuseUVA) {
+        expert = blockIdx.y;
+        expertRoutes = expert_counts[expert];
+        if (expertRoutes == 0) return;
+        expertFirst = expert_offsets[expert];
+    } else {
+        const int* group = groups + 3 * blockIdx.y;
+        expert = group[0];
+        expertFirst = group[1];
+        expertRoutes = group[2];
+    }
+    const unsigned char* weight = bank + (size_t)expert * stride;
     const int rowPackedBytes = cols * 3 / 8;
     const unsigned char* norms = weight + (size_t)rows * rowPackedBytes;
     const int group_count = cols / 128;
-
-    __shared__ const float4* sVectors[Routes];
-    if (tid < Routes) {
-        if (tid < count) {
-            const int index = tokens ? tokens[first + tid] : first + tid;
-            sVectors[tid] = reinterpret_cast<const float4*>(input + (size_t)index * cols);
-        } else {
-            sVectors[tid] = nullptr;
+    const bool stagedNormGuard = cols == 2048 && rows == 1024 && compact_norms &&
+        firstRow + RowsPerCTA <= rows &&
+        (reinterpret_cast<uintptr_t>(norms + (size_t)firstRow * 16) & 15u) == 0;
+    bool useStagedNorms = false;
+    if constexpr (FixedPackedTiles) {
+        if (stagedNormGuard && sharedNormRows != nullptr && sharedNormLUT != nullptr) {
+            useStagedNorms = true;
+            if (tid < 128) {
+                sharedNormRows[tid] = __ldg(reinterpret_cast<const uint4*>(norms) + firstRow + tid);
+            }
+            if (tid < 256) {
+                sharedNormLUT[tid] = __ldg(centroids + 8 + tid);
+            }
         }
     }
-    __syncthreads();
+
+    // Fetch one compact Q3 row tile with contiguous UVA loads.
+    constexpr int PackedRowBytes = UVACols * 3 / 8;
+    constexpr int NormBytesPerRow = UVACols / 128;
+    constexpr int PackedVectors = RowsPerCTA * PackedRowBytes / sizeof(uint4);
+    constexpr int NormVectors = RowsPerCTA * NormBytesPerRow / sizeof(uint4);
+    __shared__ uint4 localPacked[PreloadUVA ? PackedVectors : 1];
+    __shared__ uint4 localNorms[PreloadUVA ? NormVectors : 1];
+    if constexpr (PreloadUVA) {
+        const uint4* source = reinterpret_cast<const uint4*>(weight + (size_t)firstRow * PackedRowBytes);
+        for (int i = tid; i < PackedVectors; i += Threads) {
+            localPacked[i] = __ldg(source + i);
+        }
+        if (tid < NormVectors) {
+            const uint4* sourceNorms = reinterpret_cast<const uint4*>(norms + (size_t)firstRow * NormBytesPerRow);
+            localNorms[tid] = __ldg(sourceNorms + tid);
+        }
+    }
 
     // Pack Ozaki 2-slice FP16 codebook into one 32-bit register (halves codebook shuffles!).
     const float cVal = __ldg(centroids + (lane & 7));
@@ -420,179 +461,338 @@ static __device__ __forceinline__ void tq3_tensor_gemm(
     const bool s2First = laneInGrp < 3;
 
     // Stage 128-element group of X in shared memory as 2-slice FP16 (padded stride 136 = 68 banks = 4 mod 32 -> 0 bank conflicts!).
-    __shared__ __align__(16) unsigned short xHi[Routes][136];
-    __shared__ __align__(16) unsigned short xLo[Routes][136];
+    __shared__ __align__(16) unsigned short xHi[Routes][PackedB ? 1 : 136];
+    __shared__ __align__(16) unsigned short xLo[Routes][PackedB ? 1 : 136];
+    __shared__ __align__(16) uint4 localXPacked[Routes][(PackedB && !FixedPackedTiles) ? 36 : 1];
+    uint4 (*xPacked)[36];
+    if constexpr (FixedPackedTiles) {
+        xPacked = sharedPacked;
+    } else {
+        xPacked = reinterpret_cast<uint4 (*)[36]>(localXPacked);
+    }
 
     const int r0 = firstRow + warp * 16 + groupID;
     const int r1 = r0 + 8;
     const int safeR0 = min(r0, rows - 1);
     const int safeR1 = min(r1, rows - 1);
-    const unsigned char* packed0 = weight + (size_t)safeR0 * rowPackedBytes;
-    const unsigned char* packed1 = weight + (size_t)safeR1 * rowPackedBytes;
+    const unsigned char* packed0 = PreloadUVA
+        ? reinterpret_cast<const unsigned char*>(localPacked) + (size_t)(safeR0 - firstRow) * PackedRowBytes
+        : weight + (size_t)safeR0 * rowPackedBytes;
+    const unsigned char* packed1 = PreloadUVA
+        ? reinterpret_cast<const unsigned char*>(localPacked) + (size_t)(safeR1 - firstRow) * PackedRowBytes
+        : weight + (size_t)safeR1 * rowPackedBytes;
 
-    constexpr int NTiles = Routes / 8; // 1 for Routes=8, 2 for Routes=16
-    float acc[NTiles][4] = {};
-
-    for (int g = 0; g < group_count; ++g) {
-        // Cooperatively load Routes x 128 floats into xHi/xLo using 256 threads + vectorized half2 STS.64.
-        for (int idx = tid; idx < Routes * 32; idx += 256) {
-            const int rIdx = idx >> 5;
-            const int vecIdx = idx & 31;
-            const int kOff = vecIdx * 4;
-            float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (rIdx < count) {
-                xv = __ldg(sVectors[rIdx] + g * 32 + vecIdx);
+    __shared__ const float4* localSVectors[FixedPackedTiles ? 1 : Routes];
+    const float4** sVectors;
+    if constexpr (FixedPackedTiles) {
+        sVectors = sharedVectors;
+    } else {
+        sVectors = localSVectors;
+    }
+    // Keep compact weights staged across route tiles for the same expert.
+    for (int offset = 0; offset < expertRoutes; offset += Routes) {
+        const int first = expertFirst + offset;
+        const int count = min(Routes, expertRoutes - offset);
+        if (tid < Routes) {
+            if (tid < count) {
+                const int index = tokens ? tokens[first + tid] : first + tid;
+                sVectors[tid] = reinterpret_cast<const float4*>(input + (size_t)index * cols);
+            } else {
+                sVectors[tid] = nullptr;
             }
-            const half2 h01 = __float22half2_rn(make_float2(xv.x, xv.y));
-            const half2 h23 = __float22half2_rn(make_float2(xv.z, xv.w));
-            const float2 f01 = __half22float2(h01);
-            const float2 f23 = __half22float2(h23);
-            const half2 l01 = __float22half2_rn(make_float2(xv.x - f01.x, xv.y - f01.y));
-            const half2 l23 = __float22half2_rn(make_float2(xv.z - f23.x, xv.w - f23.y));
-            *reinterpret_cast<uint2*>(&xHi[rIdx][kOff]) = make_uint2(
-                *reinterpret_cast<const unsigned int*>(&h01), *reinterpret_cast<const unsigned int*>(&h23));
-            *reinterpret_cast<uint2*>(&xLo[rIdx][kOff]) = make_uint2(
-                *reinterpret_cast<const unsigned int*>(&l01), *reinterpret_cast<const unsigned int*>(&l23));
+        }
+        unsigned int r0w0 = 0u, r0w1 = 0u, r0w2 = 0u;
+        unsigned int r1w0 = 0u, r1w1 = 0u, r1w2 = 0u;
+        // Four lanes cover one row. The fourth lane duplicates the last
+        // vector so that all loads stay within the 48-byte group.
+        uint4 row0, row1;
+        const int vectorLane = min(laneInGrp, 2);
+        if constexpr (VectorWeights) {
+            row0 = __ldg(reinterpret_cast<const uint4*>(packed0) + vectorLane);
+            row1 = __ldg(reinterpret_cast<const uint4*>(packed1) + vectorLane);
+        } else if constexpr (FixedPackedTiles) {
+            if (group_count > 0) {
+                const unsigned int* seedWords0 =
+                    reinterpret_cast<const unsigned int*>(packed0);
+                const unsigned int* seedWords1 =
+                    reinterpret_cast<const unsigned int*>(packed1);
+                r0w0 = __ldg(seedWords0 + laneInGrp * 3 + 0);
+                r0w1 = __ldg(seedWords0 + laneInGrp * 3 + 1);
+                r0w2 = __ldg(seedWords0 + laneInGrp * 3 + 2);
+                r1w0 = __ldg(seedWords1 + laneInGrp * 3 + 0);
+                r1w1 = __ldg(seedWords1 + laneInGrp * 3 + 1);
+                r1w2 = __ldg(seedWords1 + laneInGrp * 3 + 2);
+            }
         }
         __syncthreads();
 
-        const unsigned int* words0 = reinterpret_cast<const unsigned int*>(packed0 + g * 48);
-        const unsigned int* words1 = reinterpret_cast<const unsigned int*>(packed1 + g * 48);
-        const unsigned int r0w0 = __ldg(words0 + laneInGrp * 3 + 0);
-        const unsigned int r0w1 = __ldg(words0 + laneInGrp * 3 + 1);
-        const unsigned int r0w2 = __ldg(words0 + laneInGrp * 3 + 2);
-        const unsigned int r1w0 = __ldg(words1 + laneInGrp * 3 + 0);
-        const unsigned int r1w1 = __ldg(words1 + laneInGrp * 3 + 1);
-        const unsigned int r1w2 = __ldg(words1 + laneInGrp * 3 + 2);
-        const int groupBase = groupID * 4;
+        constexpr int NTiles = Routes / 8;
+        int liveTiles = NTiles;
+        if constexpr (!FixedPackedTiles) {
+            if constexpr (Routes > 16) {
+                liveTiles = min(NTiles, (count + 7) / 8);
+            } else if constexpr (PreloadUVA && NTiles == 2) {
+                liveTiles = count <= 8 ? 1 : NTiles;
+            }
+        }
+        float acc[NTiles][4] = {};
 
-        float gd[NTiles][4] = {};
-        #pragma unroll 1
-        for (int chunk = 0; chunk < 4; ++chunk) {
-            const int srcLane = groupBase + chunk;
-            const unsigned int a0w0 = __shfl_sync(0xffffffffu, r0w0, srcLane);
-            const unsigned int a0w1 = __shfl_sync(0xffffffffu, r0w1, srcLane);
-            const unsigned int a0w2 = __shfl_sync(0xffffffffu, r0w2, srcLane);
-            const unsigned int a1w0 = __shfl_sync(0xffffffffu, r1w0, srcLane);
-            const unsigned int a1w1 = __shfl_sync(0xffffffffu, r1w1, srcLane);
-            const unsigned int a1w2 = __shfl_sync(0xffffffffu, r1w2, srcLane);
-            const int chunkK = chunk * 32;
+        for (int g = 0; g < group_count; ++g) {
+            // Cooperatively load Routes x 128 floats into xHi/xLo using vectorized half2 STS.64.
+            if constexpr (FixedPackedTiles) {
+                uint4 tile[NTiles];
+                #pragma unroll
+                for (int nt = 0; nt < NTiles; ++nt) {
+                    const int rIdx = warp + nt * 8;
+                    const int vecIdx = lane;
+                    uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                    if (nt != NTiles - 1 || rIdx < count) {
+                        xv = __ldg(reinterpret_cast<const uint4*>(sVectors[rIdx]) + g * 32 + vecIdx);
+                    }
+                    tile[nt] = xv;
+                }
+                #pragma unroll
+                for (int nt = 0; nt < NTiles; ++nt) {
+                    const int rIdx = warp + nt * 8;
+                    const int vecIdx = lane;
+                    xPacked[rIdx][vecIdx] = tile[nt];
+                }
+            } else {
+                for (int idx = tid; idx < liveTiles * 8 * 32; idx += Threads) {
+                    const int rIdx = idx >> 5;
+                    const int vecIdx = idx & 31;
+                    if constexpr (PackedB) {
+                        uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                        if (rIdx < count) {
+                            xv = *(reinterpret_cast<const uint4*>(sVectors[rIdx]) + g * 32 + vecIdx);
+                        }
+                        xPacked[rIdx][vecIdx] = xv;
+                    } else {
+                        const int kOff = vecIdx * 4;
+                        float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        if (rIdx < count) {
+                            xv = __ldg(sVectors[rIdx] + g * 32 + vecIdx);
+                        }
+                        const half2 h01 = __float22half2_rn(make_float2(xv.x, xv.y));
+                        const half2 h23 = __float22half2_rn(make_float2(xv.z, xv.w));
+                        const float2 f01 = __half22float2(h01);
+                        const float2 f23 = __half22float2(h23);
+                        const half2 l01 = __float22half2_rn(make_float2(xv.x - f01.x, xv.y - f01.y));
+                        const half2 l23 = __float22half2_rn(make_float2(xv.z - f23.x, xv.w - f23.y));
+                        *reinterpret_cast<uint2*>(&xHi[rIdx][kOff]) = make_uint2(
+                            *reinterpret_cast<const unsigned int*>(&h01), *reinterpret_cast<const unsigned int*>(&h23));
+                        *reinterpret_cast<uint2*>(&xLo[rIdx][kOff]) = make_uint2(
+                            *reinterpret_cast<const unsigned int*>(&l01), *reinterpret_cast<const unsigned int*>(&l23));
+                    }
+                }
+            }
+            __syncthreads();
+
+            if constexpr (!FixedPackedTiles) {
+                const unsigned int* words0 = reinterpret_cast<const unsigned int*>(packed0 + g * 48);
+                const unsigned int* words1 = reinterpret_cast<const unsigned int*>(packed1 + g * 48);
+                r0w0 = PreloadUVA ? *(words0 + laneInGrp * 3 + 0) : __ldg(words0 + laneInGrp * 3 + 0);
+                r0w1 = PreloadUVA ? *(words0 + laneInGrp * 3 + 1) : __ldg(words0 + laneInGrp * 3 + 1);
+                r0w2 = PreloadUVA ? *(words0 + laneInGrp * 3 + 2) : __ldg(words0 + laneInGrp * 3 + 2);
+                r1w0 = PreloadUVA ? *(words1 + laneInGrp * 3 + 0) : __ldg(words1 + laneInGrp * 3 + 0);
+                r1w1 = PreloadUVA ? *(words1 + laneInGrp * 3 + 1) : __ldg(words1 + laneInGrp * 3 + 1);
+                r1w2 = PreloadUVA ? *(words1 + laneInGrp * 3 + 2) : __ldg(words1 + laneInGrp * 3 + 2);
+            }
+            const int groupBase = groupID * 4;
+
+            float gd[NTiles][4] = {};
+            #pragma unroll (VectorWeights ? 4 : 1)
+            for (int chunk = 0; chunk < 4; ++chunk) {
+                unsigned a0w0, a0w1, a0w2, a1w0, a1w1, a1w2;
+                if constexpr (VectorWeights) {
+                    // Recover each 96-bit chunk from three aligned uint4s.
+                    auto word = [](uint4 v, int index) {
+                        const int field = index & 3;
+                        const unsigned bits = field == 0 ? v.x : field == 1 ? v.y : field == 2 ? v.z : v.w;
+                        return __shfl_sync(0xffffffffu, bits, index >> 2, 4);
+                    };
+                    a0w0 = word(row0, 3 * chunk);
+                    a0w1 = word(row0, 3 * chunk + 1);
+                    a0w2 = word(row0, 3 * chunk + 2);
+                    a1w0 = word(row1, 3 * chunk);
+                    a1w1 = word(row1, 3 * chunk + 1);
+                    a1w2 = word(row1, 3 * chunk + 2);
+                } else {
+                    const int srcLane = groupBase + chunk;
+                    a0w0 = __shfl_sync(0xffffffffu, r0w0, srcLane);
+                    a0w1 = __shfl_sync(0xffffffffu, r0w1, srcLane);
+                    a0w2 = __shfl_sync(0xffffffffu, r0w2, srcLane);
+                    a1w0 = __shfl_sync(0xffffffffu, r1w0, srcLane);
+                    a1w1 = __shfl_sync(0xffffffffu, r1w1, srcLane);
+                    a1w2 = __shfl_sync(0xffffffffu, r1w2, srcLane);
+                }
+                const int chunkK = chunk * 32;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            // Two m16n8k16 steps per 32-element chunk (2x Tensor Core throughput on Ampere/Ada/Blackwell).
-            #pragma unroll
-            for (int pair = 0; pair < 2; ++pair) {
-                unsigned int c0a, c1a, c0b, c1b;
-                if (pair == 0) {
-                    c0a = a0w0 >> shift0;
-                    c1a = a1w0 >> shift0;
-                    c0b = __funnelshift_r(s1First ? a0w0 : a0w1, s1First ? a0w1 : 0u, shift1);
-                    c1b = __funnelshift_r(s1First ? a1w0 : a1w1, s1First ? a1w1 : 0u, shift1);
-                } else {
-                    c0a = __funnelshift_r(s2First ? a0w1 : a0w2, s2First ? a0w2 : 0u, shift2);
-                    c1a = __funnelshift_r(s2First ? a1w1 : a1w2, s2First ? a1w2 : 0u, shift2);
-                    c0b = a0w2 >> shift3;
-                    c1b = a1w2 >> shift3;
-                }
-                unsigned int a0Hi, a0Lo, a1Hi, a1Lo, a2Hi, a2Lo, a3Hi, a3Lo;
-                tq3_codes_to_ozaki(c0a, cPairBits, a0Hi, a0Lo);
-                tq3_codes_to_ozaki(c1a, cPairBits, a1Hi, a1Lo);
-                tq3_codes_to_ozaki(c0b, cPairBits, a2Hi, a2Lo);
-                tq3_codes_to_ozaki(c1b, cPairBits, a3Hi, a3Lo);
-                const int kOff0 = chunkK + pair * 16 + laneInGrp * 2;
-                const int kOff1 = kOff0 + 8;
+                // Two m16n8k16 steps per 32-element chunk (2x Tensor Core throughput on Ampere/Ada/Blackwell).
                 #pragma unroll
-                for (int nt = 0; nt < NTiles; ++nt) {
-                    const int bRoute = nt * 8 + groupID;
-                    const unsigned int b0Hi = *reinterpret_cast<const unsigned int*>(&xHi[bRoute][kOff0]);
-                    const unsigned int b1Hi = *reinterpret_cast<const unsigned int*>(&xHi[bRoute][kOff1]);
-                    const unsigned int b0Lo = *reinterpret_cast<const unsigned int*>(&xLo[bRoute][kOff0]);
-                    const unsigned int b1Lo = *reinterpret_cast<const unsigned int*>(&xLo[bRoute][kOff1]);
-                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
-                        : "r"(a0Hi), "r"(a1Hi), "r"(a2Hi), "r"(a3Hi), "r"(b0Hi), "r"(b1Hi));
-                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
-                        : "r"(a0Hi), "r"(a1Hi), "r"(a2Hi), "r"(a3Hi), "r"(b0Lo), "r"(b1Lo));
-                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
-                        : "r"(a0Lo), "r"(a1Lo), "r"(a2Lo), "r"(a3Lo), "r"(b0Hi), "r"(b1Hi));
+                for (int pair = 0; pair < 2; ++pair) {
+                    unsigned int c0a, c1a, c0b, c1b;
+                    if (pair == 0) {
+                        c0a = a0w0 >> shift0;
+                        c1a = a1w0 >> shift0;
+                        c0b = __funnelshift_r(s1First ? a0w0 : a0w1, s1First ? a0w1 : 0u, shift1);
+                        c1b = __funnelshift_r(s1First ? a1w0 : a1w1, s1First ? a1w1 : 0u, shift1);
+                    } else {
+                        c0a = __funnelshift_r(s2First ? a0w1 : a0w2, s2First ? a0w2 : 0u, shift2);
+                        c1a = __funnelshift_r(s2First ? a1w1 : a1w2, s2First ? a1w2 : 0u, shift2);
+                        c0b = a0w2 >> shift3;
+                        c1b = a1w2 >> shift3;
+                    }
+                    unsigned int a0Hi, a0Lo, a1Hi, a1Lo, a2Hi, a2Lo, a3Hi, a3Lo;
+                    tq3_codes_to_ozaki(c0a, cPairBits, a0Hi, a0Lo);
+                    tq3_codes_to_ozaki(c1a, cPairBits, a1Hi, a1Lo);
+                    tq3_codes_to_ozaki(c0b, cPairBits, a2Hi, a2Lo);
+                    tq3_codes_to_ozaki(c1b, cPairBits, a3Hi, a3Lo);
+                    const int kOff0 = chunkK + pair * 16 + laneInGrp * 2;
+                    const int kOff1 = kOff0 + 8;
+                    #pragma unroll
+                    for (int nt = 0; nt < NTiles; ++nt) {
+                        if (nt >= liveTiles) break;
+                        const int bRoute = nt * 8 + groupID;
+                        unsigned int b0Hi, b1Hi, b0Lo, b1Lo;
+                        if constexpr (PackedB) {
+                            const uint4 v = xPacked[bRoute][4 * (chunk * 2 + pair) + laneInGrp];
+                            b0Hi = v.x;
+                            b1Hi = v.y;
+                            b0Lo = v.z;
+                            b1Lo = v.w;
+                        } else {
+                            b0Hi = *reinterpret_cast<const unsigned int*>(&xHi[bRoute][kOff0]);
+                            b1Hi = *reinterpret_cast<const unsigned int*>(&xHi[bRoute][kOff1]);
+                            b0Lo = *reinterpret_cast<const unsigned int*>(&xLo[bRoute][kOff0]);
+                            b1Lo = *reinterpret_cast<const unsigned int*>(&xLo[bRoute][kOff1]);
+                        }
+                        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
+                            : "r"(a0Hi), "r"(a1Hi), "r"(a2Hi), "r"(a3Hi), "r"(b0Hi), "r"(b1Hi));
+                        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
+                            : "r"(a0Hi), "r"(a1Hi), "r"(a2Hi), "r"(a3Hi), "r"(b0Lo), "r"(b1Lo));
+                        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
+                            : "r"(a0Lo), "r"(a1Lo), "r"(a2Lo), "r"(a3Lo), "r"(b0Hi), "r"(b1Hi));
+                    }
                 }
-            }
 #else
-            #pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                unsigned int c0, c1;
-                if (sub == 0) {
-                    c0 = a0w0 >> shift0;
-                    c1 = a1w0 >> shift0;
-                } else if (sub == 1) {
-                    c0 = __funnelshift_r(s1First ? a0w0 : a0w1, s1First ? a0w1 : 0u, shift1);
-                    c1 = __funnelshift_r(s1First ? a1w0 : a1w1, s1First ? a1w1 : 0u, shift1);
-                } else if (sub == 2) {
-                    c0 = __funnelshift_r(s2First ? a0w1 : a0w2, s2First ? a0w2 : 0u, shift2);
-                    c1 = __funnelshift_r(s2First ? a1w1 : a1w2, s2First ? a1w2 : 0u, shift2);
-                } else {
-                    c0 = a0w2 >> shift3;
-                    c1 = a1w2 >> shift3;
-                }
-                unsigned int a0Hi, a0Lo, a1Hi, a1Lo;
-                tq3_codes_to_ozaki(c0, cPairBits, a0Hi, a0Lo);
-                tq3_codes_to_ozaki(c1, cPairBits, a1Hi, a1Lo);
-                const int kOff = chunkK + sub * 8 + laneInGrp * 2;
                 #pragma unroll
-                for (int nt = 0; nt < NTiles; ++nt) {
-                    const int bRoute = nt * 8 + groupID;
-                    const unsigned int bHi = *reinterpret_cast<const unsigned int*>(&xHi[bRoute][kOff]);
-                    const unsigned int bLo = *reinterpret_cast<const unsigned int*>(&xLo[bRoute][kOff]);
-                    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
-                        : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
-                        : "r"(a0Hi), "r"(a1Hi), "r"(bHi));
-                    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
-                        : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
-                        : "r"(a0Hi), "r"(a1Hi), "r"(bLo));
-                    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
-                        : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
-                        : "r"(a0Lo), "r"(a1Lo), "r"(bHi));
+                for (int sub = 0; sub < 4; ++sub) {
+                    unsigned int c0, c1;
+                    if (sub == 0) {
+                        c0 = a0w0 >> shift0;
+                        c1 = a1w0 >> shift0;
+                    } else if (sub == 1) {
+                        c0 = __funnelshift_r(s1First ? a0w0 : a0w1, s1First ? a0w1 : 0u, shift1);
+                        c1 = __funnelshift_r(s1First ? a1w0 : a1w1, s1First ? a1w1 : 0u, shift1);
+                    } else if (sub == 2) {
+                        c0 = __funnelshift_r(s2First ? a0w1 : a0w2, s2First ? a0w2 : 0u, shift2);
+                        c1 = __funnelshift_r(s2First ? a1w1 : a1w2, s2First ? a1w2 : 0u, shift2);
+                    } else {
+                        c0 = a0w2 >> shift3;
+                        c1 = a1w2 >> shift3;
+                    }
+                    unsigned int a0Hi, a0Lo, a1Hi, a1Lo;
+                    tq3_codes_to_ozaki(c0, cPairBits, a0Hi, a0Lo);
+                    tq3_codes_to_ozaki(c1, cPairBits, a1Hi, a1Lo);
+                    const int kOff = chunkK + sub * 8 + laneInGrp * 2;
+                    #pragma unroll
+                    for (int nt = 0; nt < NTiles; ++nt) {
+                        if (nt >= liveTiles) break;
+                        const int bRoute = nt * 8 + groupID;
+                        unsigned int bHi, bLo;
+                        if constexpr (PackedB) {
+                            const uint4 v = xPacked[bRoute][4 * (chunk * 2 + sub / 2) + laneInGrp];
+                            bHi = (sub & 1) ? v.y : v.x;
+                            bLo = (sub & 1) ? v.w : v.z;
+                        } else {
+                            bHi = *reinterpret_cast<const unsigned int*>(&xHi[bRoute][kOff]);
+                            bLo = *reinterpret_cast<const unsigned int*>(&xLo[bRoute][kOff]);
+                        }
+                        asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+                            : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
+                            : "r"(a0Hi), "r"(a1Hi), "r"(bHi));
+                        asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+                            : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
+                            : "r"(a0Hi), "r"(a1Hi), "r"(bLo));
+                        asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+                            : "+f"(gd[nt][0]), "+f"(gd[nt][1]), "+f"(gd[nt][2]), "+f"(gd[nt][3])
+                            : "r"(a0Lo), "r"(a1Lo), "r"(bHi));
+                    }
+                }
+#endif
+            }
+
+            if constexpr (VectorWeights) {
+                if (g + 1 < group_count) {
+                    const int vec = (g + 1) * 3 + vectorLane;
+                    row0 = __ldg(reinterpret_cast<const uint4*>(packed0) + vec);
+                    row1 = __ldg(reinterpret_cast<const uint4*>(packed1) + vec);
+                }
+            } else if constexpr (FixedPackedTiles) {
+                if (g + 1 < group_count) {
+                    const unsigned int* nextWords0 =
+                        reinterpret_cast<const unsigned int*>(packed0 + (g + 1) * 48);
+                    const unsigned int* nextWords1 =
+                        reinterpret_cast<const unsigned int*>(packed1 + (g + 1) * 48);
+                    r0w0 = __ldg(nextWords0 + laneInGrp * 3 + 0);
+                    r0w1 = __ldg(nextWords0 + laneInGrp * 3 + 1);
+                    r0w2 = __ldg(nextWords0 + laneInGrp * 3 + 2);
+                    r1w0 = __ldg(nextWords1 + laneInGrp * 3 + 0);
+                    r1w1 = __ldg(nextWords1 + laneInGrp * 3 + 1);
+                    r1w2 = __ldg(nextWords1 + laneInGrp * 3 + 2);
                 }
             }
-#endif
+            const int nIdx0 = safeR0 * group_count + g;
+            const int nIdx1 = safeR1 * group_count + g;
+            const float norm0 = useStagedNorms
+                ? sharedNormLUT[reinterpret_cast<const unsigned char*>(sharedNormRows)[(safeR0 - firstRow) * 16 + g]]
+                : PreloadUVA
+                ? __ldg(centroids + 8 + reinterpret_cast<const unsigned char*>(localNorms)[(safeR0 - firstRow) * NormBytesPerRow + g])
+                : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + nIdx0))
+                                 : __ldg(reinterpret_cast<const float*>(norms) + nIdx0));
+            const float norm1 = useStagedNorms
+                ? sharedNormLUT[reinterpret_cast<const unsigned char*>(sharedNormRows)[(safeR1 - firstRow) * 16 + g]]
+                : PreloadUVA
+                ? __ldg(centroids + 8 + reinterpret_cast<const unsigned char*>(localNorms)[(safeR1 - firstRow) * NormBytesPerRow + g])
+                : (compact_norms ? __ldg(centroids + 8 + __ldg(norms + nIdx1))
+                                 : __ldg(reinterpret_cast<const float*>(norms) + nIdx1));
+            #pragma unroll
+            for (int nt = 0; nt < NTiles; ++nt) {
+                if (nt >= liveTiles) break;
+                acc[nt][0] = __fmaf_rn(gd[nt][0], norm0, acc[nt][0]);
+                acc[nt][1] = __fmaf_rn(gd[nt][1], norm0, acc[nt][1]);
+                acc[nt][2] = __fmaf_rn(gd[nt][2], norm1, acc[nt][2]);
+                acc[nt][3] = __fmaf_rn(gd[nt][3], norm1, acc[nt][3]);
+            }
+            __syncthreads();
         }
 
-        const int nIdx0 = safeR0 * group_count + g;
-        const int nIdx1 = safeR1 * group_count + g;
-        const float norm0 = compact_norms ? __ldg(centroids + 8 + __ldg(norms + nIdx0))
-            : __ldg(reinterpret_cast<const float*>(norms) + nIdx0);
-        const float norm1 = compact_norms ? __ldg(centroids + 8 + __ldg(norms + nIdx1))
-            : __ldg(reinterpret_cast<const float*>(norms) + nIdx1);
         #pragma unroll
         for (int nt = 0; nt < NTiles; ++nt) {
-            acc[nt][0] = __fmaf_rn(gd[nt][0], norm0, acc[nt][0]);
-            acc[nt][1] = __fmaf_rn(gd[nt][1], norm0, acc[nt][1]);
-            acc[nt][2] = __fmaf_rn(gd[nt][2], norm1, acc[nt][2]);
-            acc[nt][3] = __fmaf_rn(gd[nt][3], norm1, acc[nt][3]);
+            if (nt >= liveTiles) break;
+            const int c0 = nt * 8 + laneInGrp * 2;
+            const int c1 = c0 + 1;
+            if (r0 < rows) {
+                if (c0 < count) output[(size_t)(first + c0) * rows + r0] = acc[nt][0];
+                if (c1 < count) output[(size_t)(first + c1) * rows + r0] = acc[nt][1];
+            }
+            if (r1 < rows) {
+                if (c0 < count) output[(size_t)(first + c0) * rows + r1] = acc[nt][2];
+                if (c1 < count) output[(size_t)(first + c1) * rows + r1] = acc[nt][3];
+            }
         }
-        __syncthreads();
-    }
-
-    #pragma unroll
-    for (int nt = 0; nt < NTiles; ++nt) {
-        const int c0 = nt * 8 + laneInGrp * 2;
-        const int c1 = c0 + 1;
-        if (r0 < rows) {
-            if (c0 < count) output[(size_t)(first + c0) * rows + r0] = acc[nt][0];
-            if (c1 < count) output[(size_t)(first + c1) * rows + r0] = acc[nt][1];
-        }
-        if (r1 < rows) {
-            if (c0 < count) output[(size_t)(first + c0) * rows + r1] = acc[nt][2];
-            if (c1 < count) output[(size_t)(first + c1) * rows + r1] = acc[nt][3];
-        }
+        if constexpr (!ReuseUVA) break;
     }
 }
 
@@ -600,7 +800,8 @@ extern "C" __global__ void eos_tq3_prefill_matvec(
     const unsigned char* bank, const float* input, float* output,
     const int* groups, const int* tokens, const float* centroids,
     int rows, int cols, int stride, int compact_norms, const int* active_groups) {
-    tq3_short_matvec<4, 1>(bank, input, output, groups, tokens, centroids,
+    // The generic prefill fallback keeps separate multiply and add rounding.
+    tq3_short_matvec<4, 1, false, false>(bank, input, output, groups, tokens, centroids,
                            rows, cols, stride, compact_norms, active_groups);
 }
 
@@ -618,6 +819,111 @@ extern "C" __global__ __launch_bounds__(256, 4) void eos_tq3_prefill_matvec16(
     int rows, int cols, int stride, int compact_norms, const int* active_groups) {
     tq3_tensor_gemm<16>(bank, input, output, groups, tokens, centroids,
                         rows, cols, stride, compact_norms, active_groups);
+}
+
+// The launcher checks the compact, aligned 512-wide down-bank layout.
+extern "C" __global__ __launch_bounds__(256, 4) void eos_tq3_prefill_matvec16_uva_down(
+    const unsigned char* bank, const float* input, float* output,
+    const int* groups, const int* tokens, const float* centroids,
+    int rows, int cols, int stride, int compact_norms, const int* active_groups) {
+    tq3_tensor_gemm<16, true>(bank, input, output, groups, tokens, centroids,
+                              rows, cols, stride, compact_norms, active_groups);
+}
+
+extern "C" __global__ __launch_bounds__(256, 3) void eos_tq3_prefill_matvec32(
+    const unsigned char* bank, const float* input, float* output,
+    const int* groups, const int* tokens, const float* centroids,
+    int rows, int cols, int stride, int compact_norms, const int* active_groups) {
+    tq3_tensor_gemm<32>(bank, input, output, groups, tokens, centroids,
+                        rows, cols, stride, compact_norms, active_groups);
+}
+
+template <bool VectorWeights>
+static __device__ __forceinline__ void tq3_prefill_packed_b32(
+    const unsigned char* bank, const float* input, float* output,
+    const int* groups, const int* tokens, const float* centroids,
+    int rows, int cols, int stride, int compact_norms, const int* active_groups) {
+#if __CUDA_ARCH__ >= 800
+    if (active_groups && blockIdx.y >= *active_groups) return;
+    __shared__ __align__(16) uint4 packed[32][36];
+    __shared__ const float4* vectors[32];
+    __shared__ __align__(16) uint4 normRows[128];
+    __shared__ __align__(16) float normLUT[256];
+    const int routeCount = groups[3 * blockIdx.y + 2];
+    if (routeCount <= 8) {
+        tq3_tensor_gemm<8, false, 128, false, 512, true, true, VectorWeights>(bank, input, output, groups, tokens, centroids,
+                            rows, cols, stride, compact_norms, active_groups, nullptr, nullptr, packed, vectors, normRows, normLUT);
+    } else if (routeCount <= 16) {
+        tq3_tensor_gemm<16, false, 128, false, 512, true, true, VectorWeights>(bank, input, output, groups, tokens, centroids,
+                            rows, cols, stride, compact_norms, active_groups, nullptr, nullptr, packed, vectors, normRows, normLUT);
+    } else if (routeCount <= 24) {
+        tq3_tensor_gemm<24, false, 128, false, 512, true, true, VectorWeights>(bank, input, output, groups, tokens, centroids,
+                            rows, cols, stride, compact_norms, active_groups, nullptr, nullptr, packed, vectors, normRows, normLUT);
+    } else {
+        tq3_tensor_gemm<32, false, 128, false, 512, true, true, VectorWeights>(bank, input, output, groups, tokens, centroids,
+                            rows, cols, stride, compact_norms, active_groups, nullptr, nullptr, packed, vectors, normRows, normLUT);
+    }
+#else
+    tq3_tensor_gemm<32, false, 128, false, 512, true>(bank, input, output, groups, tokens, centroids,
+                        rows, cols, stride, compact_norms, active_groups);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256, 3) void eos_tq3_prefill_gate_packed_b32(
+    const unsigned char* bank, const float* input, float* output,
+    const int* groups, const int* tokens, const float* centroids,
+    int rows, int cols, int stride, int compact_norms, const int* active_groups) {
+    tq3_prefill_packed_b32<true>(bank, input, output, groups, tokens, centroids,
+        rows, cols, stride, compact_norms, active_groups);
+}
+
+extern "C" __global__ __launch_bounds__(256, 3) void eos_tq3_prefill_down_packed_b32(
+    const unsigned char* bank, const float* input, float* output,
+    const int* groups, const int* tokens, const float* centroids,
+    int rows, int cols, int stride, int compact_norms, const int* active_groups) {
+    tq3_prefill_packed_b32<false>(bank, input, output, groups, tokens, centroids,
+        rows, cols, stride, compact_norms, active_groups);
+}
+
+extern "C" __global__ __launch_bounds__(256, 3) void eos_tq3_prefill_matvec32_uva_down(
+    const unsigned char* bank, const float* input, float* output,
+    const int* groups, const int* tokens, const float* centroids,
+    int rows, int cols, int stride, int compact_norms, const int* active_groups) {
+    tq3_tensor_gemm<32, true>(bank, input, output, groups, tokens, centroids,
+                              rows, cols, stride, compact_norms, active_groups);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void eos_tq3_prefill_matvec40(
+    const unsigned char* bank, const float* input, float* output,
+    const int* groups, const int* tokens, const float* centroids,
+    int rows, int cols, int stride, int compact_norms, const int* active_groups) {
+    tq3_tensor_gemm<40>(bank, input, output, groups, tokens, centroids,
+                        rows, cols, stride, compact_norms, active_groups);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void eos_tq3_prefill_matvec40_uva_down(
+    const unsigned char* bank, const float* input, float* output,
+    const int* groups, const int* tokens, const float* centroids,
+    int rows, int cols, int stride, int compact_norms, const int* active_groups) {
+    tq3_tensor_gemm<40, true>(bank, input, output, groups, tokens, centroids,
+                              rows, cols, stride, compact_norms, active_groups);
+}
+
+// Counts and offsets come from the same on-device grouping as gate/up.
+extern "C" __global__ __launch_bounds__(256, 2) void eos_tq3_prefill_uva_down_by_expert(
+        const unsigned char* bank, const float* input, float* output,
+        const int* offsets, const int* counts, const float* centroids,
+        int rows, int cols, int stride) {
+    tq3_tensor_gemm<40, true, 128, true>(
+        bank, input, output, nullptr, nullptr, centroids, rows, cols, stride, 1, nullptr, offsets, counts);
+}
+
+extern "C" __global__ __launch_bounds__(64, 4) void eos_tq3_prefill_uva_gate_by_expert(
+        const unsigned char* bank, const float* input, float* output,
+        const int* offsets, const int* counts, const int* tokens, const float* centroids,
+        int rows, int cols, int stride) {
+    tq3_tensor_gemm<40, true, 32, true, 2048>(
+        bank, input, output, nullptr, tokens, centroids, rows, cols, stride, 1, nullptr, offsets, counts);
 }
 
 extern "C" __global__ __launch_bounds__(128, 8) void eos_tq3_prefill_matvec_short(
@@ -745,7 +1051,7 @@ extern "C" __global__ void eos_tq3_prefill_gate_up_swiglu_batch(
                 const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                 const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                 const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                s0[r] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                s0[r] = tq3_accumulate4(s0[r], x, c0, c1, c2, c3, norm);
             }
         }
         #pragma unroll
@@ -780,8 +1086,8 @@ extern "C" __global__ void eos_tq3_prefill_gate_up_swiglu_batch(
                 const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                 const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                 const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+                s0[r] = tq3_accumulate4(s0[r], x0, c0, c1, c2, c3, norm);
+                s1[r] = tq3_accumulate4(s1[r], x1, c0, c1, c2, c3, norm);
             }
         }
         #pragma unroll
@@ -824,9 +1130,9 @@ extern "C" __global__ void eos_tq3_prefill_gate_up_swiglu_batch(
                 const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                 const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                 const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
-                s2[r] += (c0 * x2.x + c1 * x2.y + c2 * x2.z + c3 * x2.w) * norm;
+                s0[r] = tq3_accumulate4(s0[r], x0, c0, c1, c2, c3, norm);
+                s1[r] = tq3_accumulate4(s1[r], x1, c0, c1, c2, c3, norm);
+                s2[r] = tq3_accumulate4(s2[r], x2, c0, c1, c2, c3, norm);
             }
         }
         #pragma unroll
@@ -865,7 +1171,7 @@ extern "C" __global__ void eos_tq3_prefill_gate_up_swiglu_batch(
             for (int i = 0; i < 8; ++i) {
                 if (i < count) {
                     const float4 x = __ldg(input4 + sOffsets[i] + vecOff);
-                    sum[i] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                    sum[i] = tq3_accumulate4(sum[i], x, c0, c1, c2, c3, norm);
                 }
             }
         }
@@ -966,7 +1272,7 @@ extern "C" __global__ void eos_tq3_prefill_gate_up_swiglu_vec4(
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    s0[r] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                    s0[r] = tq3_accumulate4(s0[r], x, c0, c1, c2, c3, norm);
                 }
             }
             if (g4 + 4 < group_count) __syncwarp();
@@ -1008,8 +1314,8 @@ extern "C" __global__ void eos_tq3_prefill_gate_up_swiglu_vec4(
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                    s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+                    s0[r] = tq3_accumulate4(s0[r], x0, c0, c1, c2, c3, norm);
+                    s1[r] = tq3_accumulate4(s1[r], x1, c0, c1, c2, c3, norm);
                 }
             }
             if (g4 + 4 < group_count) __syncwarp();
@@ -1059,9 +1365,9 @@ extern "C" __global__ void eos_tq3_prefill_gate_up_swiglu_vec4(
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                    s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
-                    s2[r] += (c0 * x2.x + c1 * x2.y + c2 * x2.z + c3 * x2.w) * norm;
+                    s0[r] = tq3_accumulate4(s0[r], x0, c0, c1, c2, c3, norm);
+                    s1[r] = tq3_accumulate4(s1[r], x1, c0, c1, c2, c3, norm);
+                    s2[r] = tq3_accumulate4(s2[r], x2, c0, c1, c2, c3, norm);
                 }
             }
             if (g4 + 4 < group_count) __syncwarp();
@@ -1108,7 +1414,7 @@ extern "C" __global__ void eos_tq3_prefill_gate_up_swiglu_vec4(
                 for (int i = 0; i < 4; ++i) {
                     if (i < rem) {
                         const float4 x = __ldg(input4 + sOffsets[base + i] + vecOff);
-                        sum[i] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                        sum[i] = tq3_accumulate4(sum[i], x, c0, c1, c2, c3, norm);
                     }
                 }
             }
@@ -1212,7 +1518,7 @@ extern "C" __global__ void eos_tq3_prefill_matvec_batch_vec4(
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    s0[r] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                    s0[r] = tq3_accumulate4(s0[r], x, c0, c1, c2, c3, norm);
                 }
             }
             if (g4 + 4 < group_count) __syncwarp();
@@ -1256,8 +1562,8 @@ extern "C" __global__ void eos_tq3_prefill_matvec_batch_vec4(
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                    s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
+                    s0[r] = tq3_accumulate4(s0[r], x0, c0, c1, c2, c3, norm);
+                    s1[r] = tq3_accumulate4(s1[r], x1, c0, c1, c2, c3, norm);
                 }
             }
             if (g4 + 4 < group_count) __syncwarp();
@@ -1309,9 +1615,9 @@ extern "C" __global__ void eos_tq3_prefill_matvec_batch_vec4(
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    s0[r] += (c0 * x0.x + c1 * x0.y + c2 * x0.z + c3 * x0.w) * norm;
-                    s1[r] += (c0 * x1.x + c1 * x1.y + c2 * x1.z + c3 * x1.w) * norm;
-                    s2[r] += (c0 * x2.x + c1 * x2.y + c2 * x2.z + c3 * x2.w) * norm;
+                    s0[r] = tq3_accumulate4(s0[r], x0, c0, c1, c2, c3, norm);
+                    s1[r] = tq3_accumulate4(s1[r], x1, c0, c1, c2, c3, norm);
+                    s2[r] = tq3_accumulate4(s2[r], x2, c0, c1, c2, c3, norm);
                 }
             }
             if (g4 + 4 < group_count) __syncwarp();
@@ -1358,7 +1664,7 @@ extern "C" __global__ void eos_tq3_prefill_matvec_batch_vec4(
                 for (int i = 0; i < 4; ++i) {
                     if (i < rem) {
                         const float4 x = __ldg(input4 + sOffsets[base + i] + vecOff);
-                        sum[i] += (c0 * x.x + c1 * x.y + c2 * x.z + c3 * x.w) * norm;
+                        sum[i] = tq3_accumulate4(sum[i], x, c0, c1, c2, c3, norm);
                     }
                 }
             }
@@ -1402,6 +1708,48 @@ extern "C" __global__ void eos_tq3_route_groups(const int* counts, int* offsets,
         }
     }
     *active_groups = group;
+}
+
+extern "C" __global__ __launch_bounds__(256) void eos_tq3_route_groups_parallel(
+        const int* counts, int* offsets, int* groups, int* active_groups,
+        int experts, int routes_per_tile) {
+    const int expert = threadIdx.x;
+    const int lane = expert & 31, warp = expert >> 5;
+    const int routes = expert < experts ? counts[expert] : 0;
+    const int tiles = (routes + routes_per_tile - 1) / routes_per_tile;
+    int routesInclusive = routes, tilesInclusive = tiles;
+    #pragma unroll
+    for (int distance = 1; distance < 32; distance <<= 1) {
+        const int r = __shfl_up_sync(0xffffffffu, routesInclusive, distance);
+        const int g = __shfl_up_sync(0xffffffffu, tilesInclusive, distance);
+        if (lane >= distance) {
+            routesInclusive += r;
+            tilesInclusive += g;
+        }
+    }
+    __shared__ int2 warpTotals[8];
+    if (lane == 31) warpTotals[warp] = make_int2(routesInclusive, tilesInclusive);
+    __syncthreads();
+
+    int first = routesInclusive - routes;
+    int group = tilesInclusive - tiles;
+    for (int w = 0; w < warp; ++w) {
+        first += warpTotals[w].x;
+        group += warpTotals[w].y;
+    }
+    if (expert == experts - 1) *active_groups = group + tiles;
+    if (expert >= experts) return;
+
+    offsets[expert] = first;
+    const int end = first + routes;
+    while (first < end) {
+        const int count = min(routes_per_tile, end - first);
+        groups[3 * group] = expert;
+        groups[3 * group + 1] = first;
+        groups[3 * group + 2] = count;
+        first += count;
+        ++group;
+    }
 }
 
 // Routes can occupy any slot within one expert. Scatter maps results back to
@@ -1452,7 +1800,8 @@ extern "C" __global__ void eos_tq3_pack_short_routes(const int* ids, int* groups
     }
 }
 
-extern "C" __global__ void eos_tq3_prefill_reduce(const float* __restrict__ input, const int* __restrict__ order,
+template<bool Decode>
+__device__ __forceinline__ void eos_tq3_reduce_impl(const float* __restrict__ input, const int* __restrict__ order,
     const float* __restrict__ weights, float* __restrict__ output, const float* __restrict__ bias, int width, int top_k) {
     const int route = blockIdx.y * top_k;
     if ((width & 3) == 0 && ((((size_t)input | (size_t)output | (size_t)bias) & 15u) == 0)) {
@@ -1462,10 +1811,17 @@ extern "C" __global__ void eos_tq3_prefill_reduce(const float* __restrict__ inpu
         for (int i = route; i < route + top_k; ++i) {
             const float w = __ldg(weights + i);
             const float4 v = __ldg(reinterpret_cast<const float4*>(input + (size_t)__ldg(order + i) * width + col4));
-            sum.x += v.x * w;
-            sum.y += v.y * w;
-            sum.z += v.z * w;
-            sum.w += v.w * w;
+            if constexpr (Decode) {
+                sum.x = __fmaf_rn(v.x, w, sum.x);
+                sum.y = __fmaf_rn(v.y, w, sum.y);
+                sum.z = __fmaf_rn(v.z, w, sum.z);
+                sum.w = __fmaf_rn(v.w, w, sum.w);
+            } else {
+                sum.x += v.x * w;
+                sum.y += v.y * w;
+                sum.z += v.z * w;
+                sum.w += v.w * w;
+            }
         }
         if (bias != nullptr) {
             const float4 b = __ldg(reinterpret_cast<const float4*>(bias + (size_t)blockIdx.y * width + col4));
@@ -1480,8 +1836,25 @@ extern "C" __global__ void eos_tq3_prefill_reduce(const float* __restrict__ inpu
     const int column = blockIdx.x * blockDim.x + threadIdx.x;
     if (column >= width) return;
     float sum = 0.0f;
-    for (int i = route; i < route + top_k; ++i)
-        sum += __ldg(input + (size_t)__ldg(order + i) * width + column) * __ldg(weights + i);
+    for (int i = route; i < route + top_k; ++i) {
+        if constexpr (Decode) {
+            const float w = __ldg(weights + i);
+            const float v = __ldg(input + (size_t)__ldg(order + i) * width + column);
+            sum = __fmaf_rn(v, w, sum);
+        } else {
+            sum += __ldg(input + (size_t)__ldg(order + i) * width + column) * __ldg(weights + i);
+        }
+    }
     if (bias != nullptr) sum += __ldg(bias + (size_t)blockIdx.y * width + column);
     output[(size_t)blockIdx.y * width + column] = sum;
+}
+
+extern "C" __global__ void eos_tq3_prefill_reduce(const float* __restrict__ input, const int* __restrict__ order,
+    const float* __restrict__ weights, float* __restrict__ output, const float* __restrict__ bias, int width, int top_k) {
+    eos_tq3_reduce_impl<false>(input, order, weights, output, bias, width, top_k);
+}
+
+extern "C" __global__ void eos_tq3_batch_reduce(const float* __restrict__ input, const int* __restrict__ order,
+    const float* __restrict__ weights, float* __restrict__ output, const float* __restrict__ bias, int width, int top_k) {
+    eos_tq3_reduce_impl<true>(input, order, weights, output, bias, width, top_k);
 }

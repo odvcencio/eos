@@ -76,9 +76,9 @@ func cpuTestCosineAndRelDiff(got []float32, want []float64) (cos, relDiff float6
 	return dot / (math.Sqrt(na) * math.Sqrt(nb)), maxD / max(1e-6, maxR)
 }
 
-func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 2048
@@ -239,7 +239,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 	if err := m.LoadIndexedAttention(3, idxW); err != nil {
 		t.Fatalf("LoadIndexedAttention: %v", err)
 	}
-	if err := m.LoadDecodePLE(0, backend.Qwen4DecodePLEWeights{
+	if err := m.LoadDecodePLE(0, backend.RecurrentMoEDecodePLEWeights{
 		Key: q4(width, hidden), Value: q4(hidden, hidden),
 		KeyNorm: normVec(width), QueryNorm: normVec(width), ConvNorm: normVec(width),
 		Conv: vec(width*pleKernel, 0.2), NGram: pleNGram, Kernel: pleKernel, Epsilon: 1e-6,
@@ -402,7 +402,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 		cpuLayerOut[pos] = cpuTestQ4MatVec(idxW.Output, attnOut)
 	}
 
-	openSess := func(kvFmt backend.Qwen4KVFormat, initCap int) *deltaNetDecodeSession {
+	openSess := func(kvFmt backend.RecurrentMoEKVFormat, initCap int) *deltaNetDecodeSession {
 		if err := m.SetKVFormat(kvFmt); err != nil {
 			t.Fatalf("SetKVFormat(%s): %v", kvFmt, err)
 		}
@@ -414,7 +414,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 		if ok, err := s.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, initCap); err != nil || !ok {
 			t.Fatalf("LoadIndexedAttentionContext: %v %v", ok, err)
 		}
-		if ok, err := s.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
+		if ok, err := s.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
 			t.Fatalf("StartRoutedDecode: %v %v", ok, err)
 		}
 		if ok, err := s.StartResidentPrefill(); err != nil || !ok {
@@ -425,14 +425,14 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 
 	// Single-layer exact CPU float64 vs CUDA parity across ALL 4 KV formats through sparse boundary!
 	layerCases := []struct {
-		fmt        backend.Qwen4KVFormat
+		fmt        backend.RecurrentMoEKVFormat
 		minCos     float64
 		maxRelDiff float64
 	}{
-		{backend.Qwen4KVFP32, 0.9999, 2e-2},
-		{backend.Qwen4KVFP16, 0.9999, 2e-2},
-		{backend.Qwen4KVQ8, 0.9995, 3e-2},
-		{backend.Qwen4KVQ4, 0.985, 0.20},
+		{backend.RecurrentMoEKVFP32, 0.9999, 2e-2},
+		{backend.RecurrentMoEKVFP16, 0.9999, 2e-2},
+		{backend.RecurrentMoEKVQ8, 0.9995, 3e-2},
+		{backend.RecurrentMoEKVQ4, 0.985, 0.20},
 	}
 	for _, tc := range layerCases {
 		s := openSess(tc.fmt, 64)
@@ -473,7 +473,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 	lastStreams := make([]float32, width)
 
 	var fp32RefLogits []float32
-	for _, kvFmt := range []backend.Qwen4KVFormat{backend.Qwen4KVFP32, backend.Qwen4KVFP16, backend.Qwen4KVQ8, backend.Qwen4KVQ4} {
+	for _, kvFmt := range []backend.RecurrentMoEKVFormat{backend.RecurrentMoEKVFP32, backend.RecurrentMoEKVFP16, backend.RecurrentMoEKVQ8, backend.RecurrentMoEKVQ4} {
 		s := openSess(kvFmt, 64)
 		// Prefill chunk 1 = 32 tokens (uses splits=1 prefill path!), chunk 2 = 12 tokens (uses splits=8!)
 		if err := s.ForwardResidentPrefill(lastStreams, flatIn[:32*hidden], flatRot[:32*2*rotaryHalf], [][]float32{flatPLE[:32*hidden]}); err != nil {
@@ -484,7 +484,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 			s.Close()
 			t.Fatalf("[%s] ForwardResidentPrefill chunk2: %v", kvFmt, err)
 		}
-		res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		res, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 			Session: s, Input: inAll[totalTokens-1], Rotary: rotAll[totalTokens-1],
 			Embeddings: [][]float32{pleAll[totalTokens-1]}, NeedLogits: true, TopK: 16,
 		}})
@@ -492,7 +492,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 		if err != nil {
 			t.Fatalf("[%s] StepResidentBatch: %v", kvFmt, err)
 		}
-		if kvFmt == backend.Qwen4KVFP32 {
+		if kvFmt == backend.RecurrentMoEKVFP32 {
 			fp32RefLogits = res[0].Logits
 			t.Logf("CUDA 4L Full Stack [fp32] sparse (45 tok) PASS: greedy=%d logZ=%.4f", res[0].GreedyToken, res[0].LogZ)
 		} else {
@@ -502,7 +502,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 			}
 			cos, rel := cpuTestCosineAndRelDiff(res[0].Logits, ref64)
 			minC := 0.999
-			if kvFmt == backend.Qwen4KVQ4 {
+			if kvFmt == backend.RecurrentMoEKVQ4 {
 				minC = 0.985
 			}
 			if cos < minC {
@@ -515,7 +515,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 
 	// 3. GrowKV (8 -> 24 -> auto-grow 48) + Clone + CopyFrom (into smaller cap=8 target!) + B=3 StepResidentBatch!
 	// Use identical prefill chunking (8 + 16 + 20) on sStatic vs sGrow to verify GrowKV itself is bit-exact (0.0)!
-	sStatic := openSess(backend.Qwen4KVQ4, 64)
+	sStatic := openSess(backend.RecurrentMoEKVQ4, 64)
 	defer sStatic.Close()
 	if err := sStatic.ForwardResidentPrefill(lastStreams, flatIn[:8*hidden], flatRot[:8*2*rotaryHalf], [][]float32{flatPLE[:8*hidden]}); err != nil {
 		t.Fatalf("static q4 part1: %v", err)
@@ -526,7 +526,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 	if err := sStatic.ForwardResidentPrefill(lastStreams, flatIn[24*hidden:], flatRot[24*2*rotaryHalf:], [][]float32{flatPLE[24*hidden:]}); err != nil {
 		t.Fatalf("static q4 part3: %v", err)
 	}
-	resStatic, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+	resStatic, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 		Session: sStatic, Input: inAll[totalTokens-1], Rotary: rotAll[totalTokens-1],
 		Embeddings: [][]float32{pleAll[totalTokens-1]}, NeedLogits: true,
 	}})
@@ -534,7 +534,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 		t.Fatalf("static q4 decode: %v", err)
 	}
 
-	sGrow := openSess(backend.Qwen4KVQ4, 8)
+	sGrow := openSess(backend.RecurrentMoEKVQ4, 8)
 	defer sGrow.Close()
 	if err := sGrow.ForwardResidentPrefill(lastStreams, flatIn[:8*hidden], flatRot[:8*2*rotaryHalf], [][]float32{flatPLE[:8*hidden]}); err != nil {
 		t.Fatalf("grow part1: %v", err)
@@ -561,14 +561,14 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 	sClone := rawClone.(*deltaNetDecodeSession)
 	defer sClone.Close()
 
-	sCopyTarget := openSess(backend.Qwen4KVQ4, 8)
+	sCopyTarget := openSess(backend.RecurrentMoEKVQ4, 8)
 	defer sCopyTarget.Close()
 	if err := sCopyTarget.CopyFrom(sGrow); err != nil {
 		t.Fatalf("CopyFrom into cap=8 target (auto-grow): %v", err)
 	}
 
 	// Step all 3 in ONE CUDA-graphed B=3 batch!
-	resB3, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{
+	resB3, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{
 		{Session: sGrow, Input: inAll[totalTokens-1], Rotary: rotAll[totalTokens-1], Embeddings: [][]float32{pleAll[totalTokens-1]}, NeedLogits: true},
 		{Session: sClone, Input: inAll[totalTokens-1], Rotary: rotAll[totalTokens-1], Embeddings: [][]float32{pleAll[totalTokens-1]}, NeedLogits: true},
 		{Session: sCopyTarget, Input: inAll[totalTokens-1], Rotary: rotAll[totalTokens-1], Embeddings: [][]float32{pleAll[totalTokens-1]}, NeedLogits: true},
@@ -600,7 +600,7 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 		t.Fatalf("KVCapacity=%d want 131072", sGrow.KVCapacity())
 	}
 	// Verify post-131K-GrowKV decode step works cleanly via BOTH StepResidentBatch and ForwardRoutedDecodeGreedy!
-	if _, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+	if _, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 		Session: sGrow, Input: inAll[0], Rotary: rotAt(45), Embeddings: [][]float32{pleAll[0]},
 	}}); err != nil {
 		t.Fatalf("StepResidentBatch after GrowKV(131072): %v", err)
@@ -616,9 +616,9 @@ func TestQwen4CUDASparseIndexerKVFormatsAndGrowKV(t *testing.T) {
 		maxGrowDiff, maxCloneDiff, maxCopyDiff, float64(sGrow.indexed.bytes+sGrow.indexed.idxBytes)/(1024*1024))
 }
 
-func TestQwen4CUDA1MContextScalingAndNeedle(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDA1MContextScalingAndNeedle(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 2048
@@ -639,7 +639,7 @@ func TestQwen4CUDA1MContextScalingAndNeedle(t *testing.T) {
 		idxHeads    = 4
 		idxWidth    = 128
 		idxBlock    = 4
-		idxBudget   = 2048 // Real Qwen4-35B-A3B production sparse budget: Top-512 x 4-token blocks
+		idxBudget   = 2048 // Real RecurrentMoE-35B-A3B production sparse budget: Top-512 x 4-token blocks
 		maxVisible  = 1048576
 		vocabSize   = 2048
 		prefillToks = 32
@@ -780,7 +780,7 @@ func TestQwen4CUDA1MContextScalingAndNeedle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("LoadIndexedAttention: %v", err)
 	}
-	if err := m.LoadDecodePLE(0, backend.Qwen4DecodePLEWeights{
+	if err := m.LoadDecodePLE(0, backend.RecurrentMoEDecodePLEWeights{
 		Key: q4(width, hidden), Value: q4(hidden, hidden),
 		KeyNorm: normVec(width), QueryNorm: normVec(width), ConvNorm: normVec(width),
 		Conv: vec(width*pleKernel, 0.2), NGram: pleNGram, Kernel: pleKernel, Epsilon: 1e-6,
@@ -799,7 +799,7 @@ func TestQwen4CUDA1MContextScalingAndNeedle(t *testing.T) {
 	if err := m.EnableRoutedDecodeGraph(); err != nil {
 		t.Fatalf("EnableRoutedDecodeGraph: %v", err)
 	}
-	if err := m.SetKVFormat(backend.Qwen4KVQ4); err != nil {
+	if err := m.SetKVFormat(backend.RecurrentMoEKVQ4); err != nil {
 		t.Fatalf("SetKVFormat(q4): %v", err)
 	}
 
@@ -812,7 +812,7 @@ func TestQwen4CUDA1MContextScalingAndNeedle(t *testing.T) {
 	if ok, err := sess.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, maxVisible); err != nil || !ok {
 		t.Fatalf("LoadIndexedAttentionContext(1M Q4): %v %v", ok, err)
 	}
-	if ok, err := sess.StartRoutedDecode([]backend.Qwen4DecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
+	if ok, err := sess.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: make([]float32, width*(pleKernel-1)*pleNGram)}}, true); err != nil || !ok {
 		t.Fatalf("StartRoutedDecode: %v %v", ok, err)
 	}
 	if ok, err := sess.StartResidentPrefill(); err != nil || !ok {
@@ -883,7 +883,7 @@ func TestQwen4CUDA1MContextScalingAndNeedle(t *testing.T) {
 	sess.indexed.layers[3].position = 2048
 	for range 3 {
 		sess.indexed.layers[3].position = 2048
-		if _, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+		if _, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 			Session: sess, Input: inStep, Rotary: rotAt(2048), Embeddings: pleStep,
 		}}); err != nil {
 			t.Fatalf("warmup step: %v", err)
@@ -894,7 +894,7 @@ func TestQwen4CUDA1MContextScalingAndNeedle(t *testing.T) {
 		t0 := time.Now()
 		for range iters {
 			sess.indexed.layers[3].position = ctxPos
-			res, err := m.StepResidentBatch([]backend.Qwen4BatchStepItem{{
+			res, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
 				Session: sess, Input: inStep, Rotary: rotAt(ctxPos), Embeddings: pleStep,
 			}})
 			if err != nil {

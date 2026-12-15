@@ -10,6 +10,7 @@ import "C"
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -340,18 +341,22 @@ func getGenericBERTKernels(rt *deviceRuntime) (*bertGenericCachedKernels, error)
 }
 
 type genericBERTConfig struct {
-	layers        int
-	hidden        int
-	heads         int
-	headDim       int
-	intermediate  int
-	vocab         int
-	maxPositions  int
-	typeVocab     int
-	epsilon       float64
-	hiddenAct     string
-	pooling       string
-	normalization string
+	layers                  int
+	hidden                  int
+	heads                   int
+	headDim                 int
+	intermediate            int
+	vocab                   int
+	maxPositions            int
+	typeVocab               int
+	epsilon                 float64
+	hiddenAct               string
+	pooling                 string
+	normalization           string
+	dflashConvKernelSize    int
+	dflashConvGroupSize     int
+	dflashConvBidirectional bool
+	dflashTapLayerIDs       []int
 }
 
 type genericBERTWeightBinding struct {
@@ -379,7 +384,8 @@ func runGenericBERTCUDAWithMeta(rt *deviceRuntime, mod *eosartifact.Module, step
 	}
 
 	precision := resolveFastBERTPrecision(rt)
-	if precision == "bf16" || precision == "tf32" {
+	hasDFlash := cfg.dflashConvKernelSize > 0 || len(cfg.dflashTapLayerIDs) > 0
+	if !hasDFlash && (precision == "bf16" || precision == "tf32") {
 		out, usedFast, err := runFastBERTCUDA(rt, mod, cfg, inputs, precision)
 		if err != nil {
 			return nil, "", err
@@ -494,6 +500,53 @@ func runGenericBERTCUDAFP32WithConfig(rt *deviceRuntime, mod *eosartifact.Module
 		return nil, err
 	}
 
+	var dflashKernels *bertDFlashCachedKernels
+	var dflashDeltaBuf, dflashSide0Buf, dflashSide1Buf C.CUdeviceptr
+	if cfg.dflashConvKernelSize > 0 {
+		dflashKernels, err = getGenericBERTDFlashKernels(rt)
+		if err != nil {
+			return nil, err
+		}
+		numGroups := cfg.hidden / cfg.dflashConvGroupSize
+		deltaElems, err := checkedProduct("cuda generic BERT dflash delta", rows, 2*cfg.dflashConvKernelSize*numGroups)
+		if err != nil {
+			return nil, err
+		}
+		dflashDeltaBuf, err = rt.matMulScratchFloat32("bert_generic_dflash_delta", deltaElems)
+		if err != nil {
+			return nil, err
+		}
+		dflashSide0Buf, err = rt.matMulScratchFloat32("bert_generic_dflash_side0", hiddenElements)
+		if err != nil {
+			return nil, err
+		}
+		dflashSide1Buf, err = rt.matMulScratchFloat32("bert_generic_dflash_side1", hiddenElements)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var tapConcatBuf, tapProjBuf C.CUdeviceptr
+	if len(cfg.dflashTapLayerIDs) > 0 {
+		if dflashKernels == nil {
+			dflashKernels, err = getGenericBERTDFlashKernels(rt)
+			if err != nil {
+				return nil, err
+			}
+		}
+		tapElems, err := checkedProduct("cuda generic BERT dflash tap concat", rows, len(cfg.dflashTapLayerIDs)*cfg.hidden)
+		if err != nil {
+			return nil, err
+		}
+		tapConcatBuf, err = rt.matMulScratchFloat32("bert_generic_dflash_tap_concat", tapElems)
+		if err != nil {
+			return nil, err
+		}
+		tapProjBuf, err = rt.matMulScratchFloat32("bert_generic_dflash_tap_proj", hiddenElements)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if cfg.headDim > 256 {
 		return nil, fmt.Errorf("cuda generic BERT head_dim=%d exceeds maximum supported 256", cfg.headDim)
 	}
@@ -520,9 +573,24 @@ func runGenericBERTCUDAFP32WithConfig(rt *deviceRuntime, mod *eosartifact.Module
 	}
 	launched = true
 
+	perLayer := 16
+	if cfg.dflashConvKernelSize > 0 {
+		perLayer = 20
+	}
+	nextTapIdx := 0
 	cur, next := hiddenA, hiddenB
 	for layer := 0; layer < cfg.layers; layer++ {
-		base := 8 + layer*16
+		base := 8 + layer*perLayer
+		attnInBuf := cur
+		if cfg.dflashConvKernelSize > 0 {
+			if err := rt.runResidentBERTGEMM(cur, rows, cfg.hidden, weightName(base+17), dflashDeltaBuf, true); err != nil {
+				return nil, err
+			}
+			if err := rt.runBERTDFlashConvSideDevice(dflashKernels, cur, dflashDeltaBuf, maskBuf, weightName(base+16), dflashSide0Buf, batch, tokens, cfg.hidden, cfg.dflashConvKernelSize, cfg.dflashConvGroupSize, cfg.dflashConvBidirectional, 0); err != nil {
+				return nil, err
+			}
+			attnInBuf = dflashSide0Buf
+		}
 		for _, proj := range []struct {
 			weightIdx int
 			biasIdx   int
@@ -532,7 +600,7 @@ func runGenericBERTCUDAFP32WithConfig(rt *deviceRuntime, mod *eosartifact.Module
 			{base + 2, base + 3, kBuf},
 			{base + 4, base + 5, vBuf},
 		} {
-			if err := rt.runResidentBERTGEMM(cur, rows, cfg.hidden, weightName(proj.weightIdx), proj.out, true); err != nil {
+			if err := rt.runResidentBERTGEMM(attnInBuf, rows, cfg.hidden, weightName(proj.weightIdx), proj.out, true); err != nil {
 				return nil, err
 			}
 			if err := rt.runBERTBiasAddDevice(proj.out, weightName(proj.biasIdx), rows, cfg.hidden); err != nil {
@@ -575,11 +643,28 @@ func runGenericBERTCUDAFP32WithConfig(rt *deviceRuntime, mod *eosartifact.Module
 		if err := rt.runBERTBiasAddDevice(attentionProjectedBuf, weightName(base+7), rows, cfg.hidden); err != nil {
 			return nil, err
 		}
-		if err := rt.runBERTResidualAffineLayerNormDevice(attentionProjectedBuf, cur, weightName(base+8), weightName(base+9), attentionLayerBuf, rows, cfg.hidden, cfg.epsilon); err != nil {
+		attnOutMixedBuf := attentionProjectedBuf
+		if cfg.dflashConvKernelSize > 0 {
+			if err := rt.runBERTDFlashConvSideDevice(dflashKernels, attentionProjectedBuf, dflashDeltaBuf, maskBuf, weightName(base+16), dflashSide1Buf, batch, tokens, cfg.hidden, cfg.dflashConvKernelSize, cfg.dflashConvGroupSize, cfg.dflashConvBidirectional, 1); err != nil {
+				return nil, err
+			}
+			attnOutMixedBuf = dflashSide1Buf
+		}
+		if err := rt.runBERTResidualAffineLayerNormDevice(attnOutMixedBuf, cur, weightName(base+8), weightName(base+9), attentionLayerBuf, rows, cfg.hidden, cfg.epsilon); err != nil {
 			return nil, err
 		}
 
-		if err := rt.runResidentBERTGEMM(attentionLayerBuf, rows, cfg.hidden, weightName(base+10), intermediateBuf, true); err != nil {
+		mlpInBuf := attentionLayerBuf
+		if cfg.dflashConvKernelSize > 0 {
+			if err := rt.runResidentBERTGEMM(attentionLayerBuf, rows, cfg.hidden, weightName(base+19), dflashDeltaBuf, true); err != nil {
+				return nil, err
+			}
+			if err := rt.runBERTDFlashConvSideDevice(dflashKernels, attentionLayerBuf, dflashDeltaBuf, maskBuf, weightName(base+18), dflashSide0Buf, batch, tokens, cfg.hidden, cfg.dflashConvKernelSize, cfg.dflashConvGroupSize, cfg.dflashConvBidirectional, 0); err != nil {
+				return nil, err
+			}
+			mlpInBuf = dflashSide0Buf
+		}
+		if err := rt.runResidentBERTGEMM(mlpInBuf, rows, cfg.hidden, weightName(base+10), intermediateBuf, true); err != nil {
 			return nil, err
 		}
 		if err := rt.runBERTBiasAddDevice(intermediateBuf, weightName(base+11), rows, cfg.intermediate); err != nil {
@@ -595,7 +680,34 @@ func runGenericBERTCUDAFP32WithConfig(rt *deviceRuntime, mod *eosartifact.Module
 		if err := rt.runBERTBiasAddDevice(outputProjectedBuf, weightName(base+13), rows, cfg.hidden); err != nil {
 			return nil, err
 		}
-		if err := rt.runBERTResidualAffineLayerNormDevice(outputProjectedBuf, attentionLayerBuf, weightName(base+14), weightName(base+15), next, rows, cfg.hidden, cfg.epsilon); err != nil {
+		mlpOutMixedBuf := outputProjectedBuf
+		if cfg.dflashConvKernelSize > 0 {
+			if err := rt.runBERTDFlashConvSideDevice(dflashKernels, outputProjectedBuf, dflashDeltaBuf, maskBuf, weightName(base+18), dflashSide1Buf, batch, tokens, cfg.hidden, cfg.dflashConvKernelSize, cfg.dflashConvGroupSize, cfg.dflashConvBidirectional, 1); err != nil {
+				return nil, err
+			}
+			mlpOutMixedBuf = dflashSide1Buf
+		}
+		if err := rt.runBERTResidualAffineLayerNormDevice(mlpOutMixedBuf, attentionLayerBuf, weightName(base+14), weightName(base+15), next, rows, cfg.hidden, cfg.epsilon); err != nil {
+			return nil, err
+		}
+		if nextTapIdx < len(cfg.dflashTapLayerIDs) && layer == cfg.dflashTapLayerIDs[nextTapIdx] {
+			if err := rt.runBERTDFlashTapCopyDevice(dflashKernels, next, tapConcatBuf, rows, cfg.hidden, len(cfg.dflashTapLayerIDs), nextTapIdx); err != nil {
+				return nil, err
+			}
+			nextTapIdx++
+		}
+		cur, next = next, cur
+	}
+	if len(cfg.dflashTapLayerIDs) > 0 {
+		tapBase := 8 + cfg.layers*perLayer
+		tapInDim := len(cfg.dflashTapLayerIDs) * cfg.hidden
+		if err := rt.runResidentBERTGEMM(tapConcatBuf, rows, tapInDim, weightName(tapBase+0), tapProjBuf, true); err != nil {
+			return nil, err
+		}
+		if err := rt.runBERTBiasAddDevice(tapProjBuf, weightName(tapBase+1), rows, cfg.hidden); err != nil {
+			return nil, err
+		}
+		if err := rt.runBERTDFlashTapFusionDevice(dflashKernels, cur, tapProjBuf, weightName(tapBase+2), weightName(tapBase+3), weightName(tapBase+4), next, rows, cfg.hidden, cfg.epsilon); err != nil {
 			return nil, err
 		}
 		cur, next = next, cur
@@ -650,10 +762,60 @@ func parseAndValidateGenericBERTConfig(step eosartifact.Step, inputs []*backend.
 	if step.Kind != eosartifact.StepBERTEmbedder {
 		return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT executor supports only StepBERTEmbedder, got %s", step.Kind)
 	}
-	if len(inputs) < 24 || (len(inputs)-8)%16 != 0 {
-		return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT expects 8 + 16*layers inputs, got %d", len(inputs))
+	dflashKernel := 0
+	if raw := firstNonEmptyAttr(step.Attributes, "dflash_conv_kernel_size"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT invalid dflash_conv_kernel_size %q", raw)
+		}
+		dflashKernel = parsed
 	}
-	inferredLayers := (len(inputs) - 8) / 16
+	dflashGroup := 0
+	if raw := firstNonEmptyAttr(step.Attributes, "dflash_conv_group_size"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT invalid dflash_conv_group_size %q", raw)
+		}
+		dflashGroup = parsed
+	}
+	dflashBidi := true
+	if raw := firstNonEmptyAttr(step.Attributes, "dflash_conv_bidirectional"); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT invalid dflash_conv_bidirectional %q", raw)
+		}
+		dflashBidi = parsed
+	}
+	var tapLayerIDs []int
+	if raw := strings.TrimSpace(firstNonEmptyAttr(step.Attributes, "dflash_tap_layer_ids")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			parsed, err := strconv.Atoi(part)
+			if err != nil {
+				return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT invalid dflash_tap_layer_ids %q", raw)
+			}
+			tapLayerIDs = append(tapLayerIDs, parsed)
+		}
+		sort.Ints(tapLayerIDs)
+	}
+	perLayer := 16
+	if dflashKernel > 0 {
+		perLayer = 20
+		if dflashGroup <= 0 {
+			return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT dflash_conv_group_size must be positive when dflash_conv_kernel_size=%d", dflashKernel)
+		}
+	}
+	tapTensors := 0
+	if len(tapLayerIDs) > 0 {
+		tapTensors = 5
+	}
+	if len(inputs) < 8+perLayer+tapTensors || (len(inputs)-8-tapTensors)%perLayer != 0 {
+		return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT expects 8 + %d*layers + %d inputs, got %d", perLayer, tapTensors, len(inputs))
+	}
+	inferredLayers := (len(inputs) - 8 - tapTensors) / perLayer
 	layers := inferredLayers
 	if raw := firstNonEmptyAttr(step.Attributes, "num_hidden_layers", "layers"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -662,8 +824,15 @@ func parseAndValidateGenericBERTConfig(step eosartifact.Step, inputs []*backend.
 		}
 		layers = parsed
 	}
-	if len(inputs) != 8+layers*16 {
-		return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT expects %d inputs for %d layers, got %d", 8+layers*16, layers, len(inputs))
+	if len(inputs) != 8+layers*perLayer+tapTensors {
+		return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT expects %d inputs for %d layers, got %d", 8+layers*perLayer+tapTensors, layers, len(inputs))
+	}
+	prevTap := -1
+	for _, id := range tapLayerIDs {
+		if id < 0 || id >= layers || id <= prevTap {
+			return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT invalid dflash_tap_layer_ids %v for %d layers", tapLayerIDs, layers)
+		}
+		prevTap = id
 	}
 
 	headsRaw := firstNonEmptyAttr(step.Attributes, "num_attention_heads", "heads")
@@ -772,19 +941,27 @@ func parseAndValidateGenericBERTConfig(step eosartifact.Step, inputs []*backend.
 		}
 	}
 
+	if dflashKernel > 0 && hidden%dflashGroup != 0 {
+		return genericBERTConfig{}, nil, fmt.Errorf("cuda generic BERT hidden=%d must be divisible by dflash_conv_group_size=%d", hidden, dflashGroup)
+	}
+
 	cfg := genericBERTConfig{
-		layers:        layers,
-		hidden:        hidden,
-		heads:         heads,
-		headDim:       hidden / heads,
-		intermediate:  intermediate,
-		vocab:         vocab,
-		maxPositions:  maxPositions,
-		typeVocab:     typeVocab,
-		epsilon:       epsilon,
-		hiddenAct:     hiddenAct,
-		pooling:       pooling,
-		normalization: normalization,
+		layers:                  layers,
+		hidden:                  hidden,
+		heads:                   heads,
+		headDim:                 hidden / heads,
+		intermediate:            intermediate,
+		vocab:                   vocab,
+		maxPositions:            maxPositions,
+		typeVocab:               typeVocab,
+		epsilon:                 epsilon,
+		hiddenAct:               hiddenAct,
+		pooling:                 pooling,
+		normalization:           normalization,
+		dflashConvKernelSize:    dflashKernel,
+		dflashConvGroupSize:     dflashGroup,
+		dflashConvBidirectional: dflashBidi,
+		dflashTapLayerIDs:       tapLayerIDs,
 	}
 
 	type spec struct {
@@ -820,6 +997,26 @@ func parseAndValidateGenericBERTConfig(step eosartifact.Step, inputs []*backend.
 			spec{prefix + "output_bias", []int{hidden}, false, bertCUDAWeightDenseBias},
 			spec{prefix + "output_layernorm_weight", []int{hidden}, false, bertCUDAWeightVector},
 			spec{prefix + "output_layernorm_bias", []int{hidden}, false, bertCUDAWeightVector},
+		)
+		if dflashKernel > 0 {
+			numGroups := hidden / dflashGroup
+			projRows := 2 * dflashKernel * numGroups
+			expected = append(expected,
+				spec{prefix + "attention_conv_base_kernel", []int{2, dflashKernel, hidden}, false, bertCUDAWeightVector},
+				spec{prefix + "attention_conv_kernel_proj_weight", []int{projRows, hidden}, true, bertCUDAWeightDenseMatrix},
+				spec{prefix + "mlp_conv_base_kernel", []int{2, dflashKernel, hidden}, false, bertCUDAWeightVector},
+				spec{prefix + "mlp_conv_kernel_proj_weight", []int{projRows, hidden}, true, bertCUDAWeightDenseMatrix},
+			)
+		}
+	}
+	if len(tapLayerIDs) > 0 {
+		tapInDim := len(tapLayerIDs) * hidden
+		expected = append(expected,
+			spec{"dflash_tap_fusion_fc_weight", []int{hidden, tapInDim}, true, bertCUDAWeightDenseMatrix},
+			spec{"dflash_tap_fusion_fc_bias", []int{hidden}, false, bertCUDAWeightDenseBias},
+			spec{"dflash_tap_fusion_norm_weight", []int{hidden}, false, bertCUDAWeightVector},
+			spec{"dflash_tap_fusion_norm_bias", []int{hidden}, false, bertCUDAWeightVector},
+			spec{"dflash_tap_fusion_gate", []int{hidden}, false, bertCUDAWeightVector},
 		)
 	}
 

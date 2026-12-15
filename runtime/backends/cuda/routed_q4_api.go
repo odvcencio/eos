@@ -25,6 +25,8 @@ type RoutedQ4Stats struct {
 	VocabHeadEvaluations             uint64 `json:"vocab_head_evaluations,omitempty"`
 	VocabHeadGreedyEvaluations       uint64 `json:"vocab_head_greedy_evaluations,omitempty"`
 	PrefillExpertBlocks              uint64 `json:"prefill_expert_blocks,omitempty"`
+	PrefillUVASharedDownBanks        uint64 `json:"prefill_uva_shared_down_banks,omitempty"`
+	PrefillUVAStagedDownBanks        uint64 `json:"prefill_uva_staged_down_banks,omitempty"`
 	PrefillExpertTokens              uint64 `json:"prefill_expert_tokens,omitempty"`
 	ResidentDeltaNetBytes            uint64 `json:"resident_delta_net_bytes,omitempty"`
 	DeltaNetPrefillBlocks            uint64 `json:"delta_net_prefill_blocks,omitempty"`
@@ -64,20 +66,32 @@ type RoutedQ4Stats struct {
 	ResidentPrefillTokens            uint64 `json:"resident_prefill_tokens,omitempty"`
 	ResidentPrefillNanos             uint64 `json:"resident_prefill_nanos,omitempty"`
 	ResidentPrefillPLECalls          uint64 `json:"resident_prefill_ple_calls,omitempty"`
-	ResidentResidualMixBytes         uint64 `json:"resident_residual_mix_bytes,omitempty"`
-	ResidualMixBlocks                uint64 `json:"residual_mix_blocks,omitempty"`
-	ResidualMixTokens                uint64 `json:"residual_mix_tokens,omitempty"`
-	ResidualMixNanos                 uint64 `json:"residual_mix_nanos,omitempty"`
-	ResidentIndexedAttentionBytes    uint64 `json:"resident_indexed_attention_bytes,omitempty"`
-	IndexedAttentionBlocks           uint64 `json:"indexed_attention_blocks,omitempty"`
-	IndexedAttentionTokens           uint64 `json:"indexed_attention_tokens,omitempty"`
-	IndexedAttentionNanos            uint64 `json:"indexed_attention_nanos,omitempty"`
-	IndexedDecodeKVBytesUploaded     uint64 `json:"indexed_decode_kv_bytes_uploaded,omitempty"`
-	IndexedDecodeKVCalls             uint64 `json:"indexed_decode_kv_calls,omitempty"`
-	TQ3NormBytes                     int    `json:"tq3_norm_bytes,omitempty"`
-	CacheSlots                       int    `json:"cache_slots,omitempty"`
-	CacheBytes                       uint64 `json:"cache_bytes,omitempty"`
-	CacheHits                        uint64 `json:"cache_hits,omitempty"`
-	CacheMisses                      uint64 `json:"cache_misses,omitempty"`
-	CacheEvictions                   uint64 `json:"cache_evictions,omitempty"`
+	ResidentContinuationBlocks       uint64 `json:"resident_continuation_blocks,omitempty"`
+	ResidentContinuationTokens       uint64 `json:"resident_continuation_tokens,omitempty"`
+	ResidentContinuationNanos        uint64 `json:"resident_continuation_nanos,omitempty"`
+	// Joint blocks are physical measurements. The prefill and continuation
+	// token counters include their logical rows once the proposal is resolved.
+	ResidentJointBlocks           uint64 `json:"resident_joint_blocks,omitempty"`
+	ResidentJointTokens           uint64 `json:"resident_joint_tokens,omitempty"`
+	ResidentJointNanos            uint64 `json:"resident_joint_nanos,omitempty"`
+	ResidentJointAccepted         uint64 `json:"resident_joint_accepted,omitempty"`
+	ResidentJointRejected         uint64 `json:"resident_joint_rejected,omitempty"`
+	ResidentTurnHostBytes         uint64 `json:"resident_turn_delta_host_bytes,omitempty"`
+	ResidentTurnDeviceBytes       uint64 `json:"resident_turn_delta_device_bytes,omitempty"`
+	ResidentResidualMixBytes      uint64 `json:"resident_residual_mix_bytes,omitempty"`
+	ResidualMixBlocks             uint64 `json:"residual_mix_blocks,omitempty"`
+	ResidualMixTokens             uint64 `json:"residual_mix_tokens,omitempty"`
+	ResidualMixNanos              uint64 `json:"residual_mix_nanos,omitempty"`
+	ResidentIndexedAttentionBytes uint64 `json:"resident_indexed_attention_bytes,omitempty"`
+	IndexedAttentionBlocks        uint64 `json:"indexed_attention_blocks,omitempty"`
+	IndexedAttentionTokens        uint64 `json:"indexed_attention_tokens,omitempty"`
+	IndexedAttentionNanos         uint64 `json:"indexed_attention_nanos,omitempty"`
+	IndexedDecodeKVBytesUploaded  uint64 `json:"indexed_decode_kv_bytes_uploaded,omitempty"`
+	IndexedDecodeKVCalls          uint64 `json:"indexed_decode_kv_calls,omitempty"`
+	TQ3NormBytes                  int    `json:"tq3_norm_bytes,omitempty"`
+	CacheSlots                    int    `json:"cache_slots,omitempty"`
+	CacheBytes                    uint64 `json:"cache_bytes,omitempty"`
+	CacheHits                     uint64 `json:"cache_hits,omitempty"`
+	CacheMisses                   uint64 `json:"cache_misses,omitempty"`
+	CacheEvictions                uint64 `json:"cache_evictions,omitempty"`
 }

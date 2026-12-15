@@ -19,7 +19,7 @@ func runDistillCollect(args []string) error {
 	endpoint := fs.String("endpoint", "http://127.0.0.1:8000/v1/completions", "OpenAI-compatible endpoint URL or base URL")
 	endpointMode := fs.String("endpoint-mode", "auto", "OpenAI endpoint mode: auto, completions, or chat")
 	apiKey := fs.String("api-key", "", "optional Bearer API key (falls back to EOS_TEACHER_API_KEY env var)")
-	model := fs.String("model", "thinkingmachines/Inkling-2-Mini", "teacher model identifier")
+	model := fs.String("model", "", "teacher model identifier")
 	mode := fs.String("mode", eosruntime.DistillModeFIM, "collection mode: fim, instruct, or edit")
 	systemPrompt := fs.String("system-prompt", "", "optional system prompt when using chat completions")
 	workers := fs.Int("workers", 4, "concurrent worker goroutines")
@@ -39,7 +39,7 @@ func runDistillCollect(args []string) error {
 		return err
 	}
 	if strings.TrimSpace(*promptsPath) == "" || strings.TrimSpace(*outPath) == "" {
-		return fmt.Errorf("usage: eos distill-collect --prompts <prompts.jsonl> --out <distill.jsonl> [--endpoint http://127.0.0.1:8000/v1/completions] [--model thinkingmachines/Inkling-2-Mini] [--mode fim|instruct|edit] [--workers 4] [--top-logprobs 0] [--max-tokens 512] [--temperature 0] [--verify-ast] [--resume] [--json]")
+		return fmt.Errorf("usage: eos distill-collect --prompts <prompts.jsonl> --out <distill.jsonl> [--endpoint http://127.0.0.1:8000/v1/completions] [--model <model-id>] [--mode fim|instruct|edit] [--workers 4] [--top-logprobs 0] [--max-tokens 512] [--temperature 0] [--verify-ast] [--resume] [--json]")
 	}
 
 	rep, err := eosruntime.CollectTeacherDistillation(context.Background(), eosruntime.DistillCollectConfig{

@@ -245,6 +245,92 @@ func TestMirageV1ArtifactSurfaceRoundTrip(t *testing.T) {
 	}
 }
 
+func TestQ1MLLRoundTrip(t *testing.T) {
+	module := NewModule("q1_mll_smoke")
+	module.Params = []Param{
+		{
+			Name:    "weights",
+			Binding: "weights/weights",
+			Type: ValueType{
+				Kind:   ValueTensor,
+				Tensor: &TensorType{DType: "q1", Shape: []string{"1", "4"}},
+			},
+		},
+	}
+	module.Buffers = []Buffer{
+		{Name: "codes", DType: "q1", Shape: []string{"1", "4"}},
+	}
+	module.EntryPoints = []EntryPoint{
+		{
+			Name: "quantize",
+			Kind: EntryPointPipeline,
+			Outputs: []ValueBinding{
+				{Name: "codes", Type: ValueType{Kind: ValueTensor, Tensor: &TensorType{DType: "q1", Shape: []string{"1", "4"}}}},
+			},
+		},
+	}
+	data, err := EncodeMLL(module)
+	if err != nil {
+		t.Fatalf("EncodeMLL with q1: %v", err)
+	}
+	got, err := DecodeMLL(data)
+	if err != nil {
+		t.Fatalf("DecodeMLL with q1: %v", err)
+	}
+	if len(got.Params) != 1 || got.Params[0].Type.Tensor == nil || got.Params[0].Type.Tensor.DType != "q1" {
+		t.Fatalf("q1 param did not round-trip: %+v", got.Params)
+	}
+	if len(got.Buffers) != 1 || got.Buffers[0].DType != "q1" {
+		t.Fatalf("q1 buffer did not round-trip: %+v", got.Buffers)
+	}
+	if len(got.EntryPoints) != 1 || len(got.EntryPoints[0].Outputs) != 1 || got.EntryPoints[0].Outputs[0].Type.Tensor == nil || got.EntryPoints[0].Outputs[0].Type.Tensor.DType != "q1" {
+		t.Fatalf("q1 entry output did not round-trip: %+v", got.EntryPoints)
+	}
+}
+
+func TestTQ3MLLRoundTrip(t *testing.T) {
+	module := NewModule("tq3_mll_smoke")
+	module.Params = []Param{
+		{
+			Name:    "weights",
+			Binding: "weights/weights",
+			Type: ValueType{
+				Kind:   ValueTensor,
+				Tensor: &TensorType{DType: "tq3", Shape: []string{"1", "4"}},
+			},
+		},
+	}
+	module.Buffers = []Buffer{
+		{Name: "codes", DType: "tq3", Shape: []string{"1", "4"}},
+	}
+	module.EntryPoints = []EntryPoint{
+		{
+			Name: "quantize",
+			Kind: EntryPointPipeline,
+			Outputs: []ValueBinding{
+				{Name: "codes", Type: ValueType{Kind: ValueTensor, Tensor: &TensorType{DType: "tq3", Shape: []string{"1", "4"}}}},
+			},
+		},
+	}
+	data, err := EncodeMLL(module)
+	if err != nil {
+		t.Fatalf("EncodeMLL with tq3: %v", err)
+	}
+	got, err := DecodeMLL(data)
+	if err != nil {
+		t.Fatalf("DecodeMLL with tq3: %v", err)
+	}
+	if len(got.Params) != 1 || got.Params[0].Type.Tensor == nil || got.Params[0].Type.Tensor.DType != "tq3" {
+		t.Fatalf("tq3 param did not round-trip: %+v", got.Params)
+	}
+	if len(got.Buffers) != 1 || got.Buffers[0].DType != "tq3" {
+		t.Fatalf("tq3 buffer did not round-trip: %+v", got.Buffers)
+	}
+	if len(got.EntryPoints) != 1 || len(got.EntryPoints[0].Outputs) != 1 || got.EntryPoints[0].Outputs[0].Type.Tensor == nil || got.EntryPoints[0].Outputs[0].Type.Tensor.DType != "tq3" {
+		t.Fatalf("tq3 entry output did not round-trip: %+v", got.EntryPoints)
+	}
+}
+
 func TestValidateRejectsUnknownStepEntry(t *testing.T) {
 	module := NewModule("bad")
 	module.EntryPoints = []EntryPoint{

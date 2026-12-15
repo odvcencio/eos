@@ -881,9 +881,30 @@ func compactTrainStateCheckpointMaps(state *CompactEmbeddingTrainState) (map[str
 		add(layer.AttentionOutput)
 		add(layer.FFNUp)
 		add(layer.FFNDown)
+		for _, opt := range []*CompactEmbeddingTrainTensor{
+			layer.AttentionConvBaseKernel,
+			layer.AttentionConvKernelProj,
+			layer.MLPConvBaseKernel,
+			layer.MLPConvKernelProj,
+		} {
+			if opt != nil {
+				add(*opt)
+			}
+		}
 	}
 	if state.OutputProjection != nil {
 		add(*state.OutputProjection)
+	}
+	for _, opt := range []*CompactEmbeddingTrainTensor{
+		state.TapFusionFCWeight,
+		state.TapFusionFCBias,
+		state.TapFusionNormWeight,
+		state.TapFusionNormBias,
+		state.TapFusionGate,
+	} {
+		if opt != nil {
+			add(*opt)
+		}
 	}
 	if len(tensors) == 0 {
 		tensors = nil

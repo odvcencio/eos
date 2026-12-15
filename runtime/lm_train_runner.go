@@ -64,6 +64,7 @@ type TrainedWeightsBundle struct {
 
 // NativeLMTrainConfig configures native Go+CUDA causal / Looped+SWA TLM training.
 type NativeLMTrainConfig struct {
+	Device                  string // cuda (default), metal or vulkan
 	CorpusPaths             []string
 	TokenizerPath           string
 	InitHFDir               string
@@ -91,6 +92,16 @@ type NativeLMTrainConfig struct {
 	SlidingWindowSize       int
 	GlobalLayerStride       int
 	FinalLogitSoftcap       float64
+	UseQKNorm               bool
+	QATBits                 int
+	QATGroupSize            int
+	UseDocMask              bool
+	RoPEScale               float64
+	LRSchedule              string
+	WSDDecayFrac            float64
+	ValCorpusPaths          []string
+	EvalEvery               int
+	EvalBatches             int
 	LearningRate            float32
 	MinLearningRate         float32
 	WeightDecay             float32
@@ -110,25 +121,45 @@ type NativeLMTrainConfig struct {
 
 // NativeLMTrainReport summarizes a completed TLM training run and sealed .mll exports.
 type NativeLMTrainReport struct {
-	Status          string                    `json:"status"`
-	Steps           int                       `json:"steps"`
-	GlobalStep      int                       `json:"global_step"`
-	ResumeCursor    int64                     `json:"resume_cursor,omitempty"`
-	TokensProcessed int64                     `json:"tokens_processed"`
-	InitialLoss     float32                   `json:"initial_loss"`
-	FinalLoss       float32                   `json:"final_loss"`
-	FinalLR         float32                   `json:"final_lr"`
-	VocabSize       int                       `json:"vocab_size"`
-	LogicalLayers   int                       `json:"logical_layers"`
-	PackedSequences int                       `json:"packed_sequences"`
-	OutputPath      string                    `json:"output_path"`
-	OutputQ4Path    string                    `json:"output_q4_path,omitempty"`
-	HFExportDir     string                    `json:"hf_export_dir,omitempty"`
-	CheckpointPath  string                    `json:"checkpoint_path,omitempty"`
-	ImportReport    PretrainedLMImportReport  `json:"import_report"`
-	Q4ImportReport  *PretrainedLMImportReport `json:"q4_import_report,omitempty"`
-	HFExportReport  *ExportHFReport           `json:"hf_export_report,omitempty"`
-	ElapsedSeconds  float64                   `json:"elapsed_seconds"`
+	Device              string  `json:"device"`
+	MatMulCalls         int64   `json:"matmul_calls,omitempty"`
+	MatMulBoundCalls    int64   `json:"matmul_bound_calls,omitempty"`
+	MatMulUploadBytes   int64   `json:"matmul_upload_bytes,omitempty"`
+	MatMulDownloadBytes int64   `json:"matmul_download_bytes,omitempty"`
+	MatMulSeconds       float64 `json:"matmul_seconds,omitempty"`
+	DeviceName          string  `json:"device_name,omitempty"`
+	DeviceType          string  `json:"device_type,omitempty"`
+
+	Status                  string                    `json:"status"`
+	Steps                   int                       `json:"steps"`
+	GlobalStep              int                       `json:"global_step"`
+	ResumeCursor            int64                     `json:"resume_cursor,omitempty"`
+	TokensProcessed         int64                     `json:"tokens_processed"`
+	SessionSupervisedTokens int64                     `json:"session_supervised_tokens"`
+	SupervisedTokensPerSec  float64                   `json:"supervised_tokens_per_sec"`
+	SessionTokens           int64                     `json:"session_tokens,omitempty"`
+	TokensPerSec            float64                   `json:"tokens_per_sec,omitempty"`
+	InitialLoss             float32                   `json:"initial_loss"`
+	FinalLoss               float32                   `json:"final_loss"`
+	FinalValLoss            float32                   `json:"final_val_loss,omitempty"`
+	FinalValPPL             float64                   `json:"final_val_ppl,omitempty"`
+	BestValLoss             float32                   `json:"best_val_loss,omitempty"`
+	FinalLR                 float32                   `json:"final_lr"`
+	LRSchedule              string                    `json:"lr_schedule,omitempty"`
+	UseQKNorm               bool                      `json:"use_qk_norm,omitempty"`
+	QATBits                 int                       `json:"qat_bits,omitempty"`
+	UseDocMask              bool                      `json:"use_doc_mask,omitempty"`
+	VocabSize               int                       `json:"vocab_size"`
+	LogicalLayers           int                       `json:"logical_layers"`
+	PackedSequences         int                       `json:"packed_sequences"`
+	OutputPath              string                    `json:"output_path"`
+	OutputQ4Path            string                    `json:"output_q4_path,omitempty"`
+	HFExportDir             string                    `json:"hf_export_dir,omitempty"`
+	CheckpointPath          string                    `json:"checkpoint_path,omitempty"`
+	ImportReport            PretrainedLMImportReport  `json:"import_report"`
+	Q4ImportReport          *PretrainedLMImportReport `json:"q4_import_report,omitempty"`
+	HFExportReport          *ExportHFReport           `json:"hf_export_report,omitempty"`
+	ElapsedSeconds          float64                   `json:"elapsed_seconds"`
 }
 
 // NativeMLMTrainConfig configures bidirectional Masked Language Model pretraining on CUDA.
@@ -170,20 +201,20 @@ type NativeMLMTrainConfig struct {
 
 // NativeMLMTrainReport summarizes a completed bidirectional MLM pretraining run.
 type NativeMLMTrainReport struct {
-	Status           string  `json:"status"`
-	Steps            int     `json:"steps"`
-	TokensProcessed  int64   `json:"tokens_processed"`
-	MaskedTokens     int64   `json:"masked_tokens"`
-	ASTSpanSamples   int     `json:"ast_span_samples"`
-	InitialLoss      float32 `json:"initial_loss"`
-	FinalLoss        float32 `json:"final_loss"`
-	FinalLR          float32 `json:"final_lr"`
-	VocabSize        int     `json:"vocab_size"`
-	LogicalLayers    int     `json:"logical_layers"`
-	CheckpointPath   string  `json:"checkpoint_path,omitempty"`
-	WeightsPath      string  `json:"weights_path,omitempty"`
-	HFExportDir      string  `json:"hf_export_dir,omitempty"`
-	ElapsedSeconds   float64 `json:"elapsed_seconds"`
+	Status          string  `json:"status"`
+	Steps           int     `json:"steps"`
+	TokensProcessed int64   `json:"tokens_processed"`
+	MaskedTokens    int64   `json:"masked_tokens"`
+	ASTSpanSamples  int     `json:"ast_span_samples"`
+	InitialLoss     float32 `json:"initial_loss"`
+	FinalLoss       float32 `json:"final_loss"`
+	FinalLR         float32 `json:"final_lr"`
+	VocabSize       int     `json:"vocab_size"`
+	LogicalLayers   int     `json:"logical_layers"`
+	CheckpointPath  string  `json:"checkpoint_path,omitempty"`
+	WeightsPath     string  `json:"weights_path,omitempty"`
+	HFExportDir     string  `json:"hf_export_dir,omitempty"`
+	ElapsedSeconds  float64 `json:"elapsed_seconds"`
 }
 
 // NativeEmbedFastTrainConfig configures contrastive Matryoshka/TurboQuant embedder training
@@ -826,6 +857,144 @@ func cosineWarmupLR(baseLR, minLR float32, step, warmupSteps, totalSteps int) fl
 	return minLR + (baseLR-minLR)*float32(coeff)
 }
 
+// scheduledLR computes either standard cosine-with-warmup ("cosine") or
+// Warmup-Stable-Decay ("wsd") learning rate. WSD holds baseLR on a flat plateau
+// after warmup and decays smoothly over the final wsdDecayFrac of totalSteps,
+// making multi-session Colab runs and Q4-QAT cooldown branching effortless.
+func scheduledLR(schedule string, baseLR, minLR float32, step, warmupSteps, totalSteps int, wsdDecayFrac float64) float32 {
+	if strings.EqualFold(strings.TrimSpace(schedule), "wsd") {
+		if baseLR <= 0 {
+			return 1e-4
+		}
+		if minLR < 0 {
+			minLR = 0
+		}
+		if totalSteps <= 1 {
+			return baseLR
+		}
+		if warmupSteps > 0 && step < warmupSteps {
+			return baseLR * float32(step+1) / float32(warmupSteps)
+		}
+		if wsdDecayFrac < 0 {
+			wsdDecayFrac = 0
+		}
+		if wsdDecayFrac > 1 {
+			wsdDecayFrac = 1
+		}
+		decaySteps := int(math.Round(float64(totalSteps) * wsdDecayFrac))
+		maxDecay := totalSteps - warmupSteps
+		if decaySteps > maxDecay {
+			decaySteps = maxDecay
+		}
+		if decaySteps <= 0 {
+			return baseLR
+		}
+		decayStart := totalSteps - decaySteps
+		if step < decayStart {
+			return baseLR
+		}
+		var progress float64
+		if decaySteps <= 1 {
+			progress = 1.0
+		} else {
+			progress = float64(step-decayStart) / float64(decaySteps-1)
+		}
+		if progress < 0 {
+			progress = 0
+		}
+		if progress > 1 {
+			progress = 1
+		}
+		coeff := 0.5 * (1.0 + math.Cos(math.Pi*progress))
+		return minLR + (baseLR-minLR)*float32(coeff)
+	}
+	return cosineWarmupLR(baseLR, minLR, step, warmupSteps, totalSteps)
+}
+
+func computeBatchDocIDs(tokens []int32, batchSize, seqLen int, eosID int32) []int32 {
+	docIDs := make([]int32, batchSize*seqLen)
+	for b := 0; b < batchSize; b++ {
+		off := b * seqLen
+		var doc int32
+		for i := 0; i < seqLen; i++ {
+			docIDs[off+i] = doc
+			if tokens[off+i] == eosID {
+				doc++
+			}
+		}
+	}
+	return docIDs
+}
+
+type prefetchedLMBatch struct {
+	tokens     []int32
+	targets    []int32
+	docIDs     []int32
+	nextCursor int64
+	err        error
+}
+
+type lmBatchPrefetcher struct {
+	ch     chan prefetchedLMBatch
+	stopCh chan struct{}
+	doneCh chan struct{}
+}
+
+func startLMBatchPrefetcher(
+	startCursor int64,
+	batchSize, seqLen int,
+	useDocMask bool,
+	eosID int32,
+	readFn func(cursor int64) ([]int32, []int32, int64, error),
+) *lmBatchPrefetcher {
+	p := &lmBatchPrefetcher{
+		ch:     make(chan prefetchedLMBatch, 2),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+	}
+	go func() {
+		defer close(p.doneCh)
+		cur := startCursor
+		for {
+			toks, tgts, nextCur, err := readFn(cur)
+			var docs []int32
+			if err == nil && useDocMask {
+				docs = computeBatchDocIDs(toks, batchSize, seqLen, eosID)
+			}
+			item := prefetchedLMBatch{
+				tokens:     toks,
+				targets:    tgts,
+				docIDs:     docs,
+				nextCursor: nextCur,
+				err:        err,
+			}
+			select {
+			case p.ch <- item:
+				if err != nil {
+					return
+				}
+				cur = nextCur
+			case <-p.stopCh:
+				return
+			}
+		}
+	}()
+	return p
+}
+
+func (p *lmBatchPrefetcher) Next() (prefetchedLMBatch, error) {
+	item := <-p.ch
+	return item, item.err
+}
+
+func (p *lmBatchPrefetcher) Close() {
+	if p == nil {
+		return
+	}
+	close(p.stopCh)
+	<-p.doneCh
+}
+
 func computeLogicalLayers(numLayers, loopStart, loopEnd, loopPasses int) int {
 	if loopPasses <= 1 || loopEnd <= loopStart {
 		return numLayers
@@ -886,6 +1055,24 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 	}
 	if cfg.WarmupSteps <= 0 && cfg.Steps >= 10 {
 		cfg.WarmupSteps = max(1, cfg.Steps/10)
+	}
+	lrSchedule := strings.ToLower(strings.TrimSpace(cfg.LRSchedule))
+	if lrSchedule == "" {
+		lrSchedule = "cosine"
+	}
+	if lrSchedule != "cosine" && lrSchedule != "wsd" {
+		return NativeLMTrainReport{}, fmt.Errorf("unsupported lr_schedule %q (supported: cosine, wsd)", cfg.LRSchedule)
+	}
+	wsdDecayFrac := cfg.WSDDecayFrac
+	if lrSchedule == "wsd" && wsdDecayFrac < 0 {
+		wsdDecayFrac = 0.15
+	}
+	if cfg.QATBits != 0 && cfg.QATBits != 4 {
+		return NativeLMTrainReport{}, fmt.Errorf("unsupported qat_bits %d (supported: 0 or 4)", cfg.QATBits)
+	}
+	qatGroupSize := cfg.QATGroupSize
+	if cfg.QATBits == 4 && qatGroupSize <= 0 {
+		qatGroupSize = cfg.GroupSize
 	}
 	scheduleTotalSteps := cfg.TotalSteps
 	if scheduleTotalSteps <= 0 {
@@ -1011,15 +1198,21 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 		LoopPasses:              cfg.LoopPasses,
 		SlidingWindowSize:       cfg.SlidingWindowSize,
 		GlobalLayerStride:       cfg.GlobalLayerStride,
+		FinalLogitSoftcap:       float32(cfg.FinalLogitSoftcap),
+		UseQKNorm:               cfg.UseQKNorm,
+		QATBits:                 cfg.QATBits,
+		QATGroupSize:            qatGroupSize,
+		UseDocMask:              cfg.UseDocMask,
 		Causal:                  true,
 		UseRMSNorm:              true,
 		UseSwiGLU:               true,
 		UseBF16:                 cfg.UseBF16,
 		ActivationCheckpointing: cfg.ActivationCheckpointing,
-		UseCUDAGraph:            cfg.UseCUDAGraph && cfg.GradAccumSteps == 1,
+		UseCUDAGraph:            cfg.UseCUDAGraph,
 		TieEmbeddings:           cfg.TieEmbeddings,
 		NormEps:                 float32(normEps),
 		RoPEBase:                float32(ropeBase),
+		RoPEScale:               float32(cfg.RoPEScale),
 		LearningRate:            cfg.LearningRate,
 		WeightDecay:             cfg.WeightDecay,
 		Beta1:                   0.9,
@@ -1028,7 +1221,11 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 		MaxGradNorm:             cfg.MaxGradNorm,
 	}
 
-	engine, err := backend.NewFastTransformerEngine(engCfg)
+	device := cfg.Device
+	if device == "" {
+		device = "cuda"
+	}
+	engine, err := openCausalTrainEngine(device, engCfg, shuffleSeed)
 	if err != nil {
 		return NativeLMTrainReport{}, fmt.Errorf("init FastTransformerEngine: %w", err)
 	}
@@ -1067,27 +1264,105 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 		}
 	}
 
-	nextBatch := func() ([]int32, []int32, error) {
-		if shardDS != nil {
-			bTok, bTgt, nextCur, batchErr := shardDS.ReadBatch(cursor, cfg.BatchSize)
-			if batchErr != nil {
-				return nil, nil, batchErr
+	eosID, _, _ := resolveSpecialTokenIDs(tok)
+
+	// Optional held-out validation dataset for periodic EvalLoss checks.
+	var (
+		valShardDS   *TokenShardDataset
+		valPackedIn  []int32
+		valPackedTgt []int32
+		valNumSeqs   int
+	)
+	if len(cfg.ValCorpusPaths) > 0 {
+		if IsTokenShardCorpus(cfg.ValCorpusPaths) {
+			var valErr error
+			valShardDS, valErr = OpenTokenShardDataset(cfg.ValCorpusPaths, cfg.SeqLen, shuffleSeed+1009)
+			if valErr != nil {
+				return NativeLMTrainReport{}, fmt.Errorf("open val shard corpus: %w", valErr)
 			}
-			cursor = nextCur
-			return bTok, bTgt, nil
+			defer valShardDS.Close()
+			if valShardDS.VocabSize() != vocabSize {
+				return NativeLMTrainReport{}, fmt.Errorf("val shard vocab_size=%d mismatches tokenizer vocab_size=%d", valShardDS.VocabSize(), vocabSize)
+			}
+			valNumSeqs = int(min(valShardDS.TotalSequences(), int64(math.MaxInt32)))
+		} else {
+			valSamples, valErr := LoadCorpusSamples(cfg.ValCorpusPaths)
+			if valErr != nil {
+				return NativeLMTrainReport{}, fmt.Errorf("load val corpus: %w", valErr)
+			}
+			valPackedIn, valPackedTgt, valNumSeqs, valErr = packTLMSequences(valSamples, tok, cfg.SeqLen, cfg.MaskPrompt)
+			if valErr != nil {
+				return NativeLMTrainReport{}, fmt.Errorf("pack val corpus: %w", valErr)
+			}
 		}
-		bTok, bTgt, nextCur := gatherBatchSlice(packedIn, packedTgt, numSeqs, cfg.SeqLen, int(cursor), cfg.BatchSize)
-		cursor = int64(nextCur)
-		return bTok, bTgt, nil
+	}
+	evalBatches := cfg.EvalBatches
+	if evalBatches <= 0 {
+		evalBatches = 8
+	}
+	runValEval := func() (float32, float64, error) {
+		if valShardDS == nil && valNumSeqs == 0 {
+			return 0, 0, nil
+		}
+		var vCur int64
+		var lossSum float64
+		var validSum int
+		for eb := 0; eb < evalBatches; eb++ {
+			var bTok, bTgt []int32
+			if valShardDS != nil {
+				var err error
+				bTok, bTgt, vCur, err = valShardDS.ReadBatch(vCur, cfg.BatchSize)
+				if err != nil {
+					return 0, 0, err
+				}
+			} else {
+				var nextC int
+				bTok, bTgt, nextC = gatherBatchSlice(valPackedIn, valPackedTgt, valNumSeqs, cfg.SeqLen, int(vCur), cfg.BatchSize)
+				vCur = int64(nextC)
+			}
+			if cfg.UseDocMask {
+				docs := computeBatchDocIDs(bTok, cfg.BatchSize, cfg.SeqLen, eosID)
+				if err := engine.SetDocIDs(docs, cfg.BatchSize, cfg.SeqLen); err != nil {
+					return 0, 0, err
+				}
+			}
+			bloss, vcnt, err := engine.EvalLoss(bTok, bTgt, cfg.BatchSize, cfg.SeqLen)
+			if err != nil {
+				return 0, 0, err
+			}
+			if vcnt > 0 {
+				lossSum += float64(bloss) * float64(vcnt)
+				validSum += vcnt
+			}
+		}
+		if validSum == 0 {
+			return 0, 0, nil
+		}
+		meanNLL := lossSum / float64(validSum)
+		ppl := math.Exp(math.Min(meanNLL, 20.0))
+		return float32(meanNLL), ppl, nil
 	}
 
+	prefetcher := startLMBatchPrefetcher(cursor, cfg.BatchSize, cfg.SeqLen, cfg.UseDocMask, eosID, func(c int64) ([]int32, []int32, int64, error) {
+		if shardDS != nil {
+			return shardDS.ReadBatch(c, cfg.BatchSize)
+		}
+		bTok, bTgt, nextCur := gatherBatchSlice(packedIn, packedTgt, numSeqs, cfg.SeqLen, int(c), cfg.BatchSize)
+		return bTok, bTgt, int64(nextCur), nil
+	})
+	defer prefetcher.Close()
+
 	var initialLoss, finalLoss, finalLR float32
+	var finalValLoss, bestValLoss float32
+	var finalValPPL float64
+	hasValResult := false
 	trainStarted := time.Now()
 	stepsExecuted := 0
+	var sessionTokens, sessionSupervisedTokens int64
 	lastCompletedStep := startStep
 
 	for step := startStep; step < cfg.Steps; step++ {
-		lr := cosineWarmupLR(cfg.LearningRate, cfg.MinLearningRate, step, cfg.WarmupSteps, scheduleTotalSteps)
+		lr := scheduledLR(lrSchedule, cfg.LearningRate, cfg.MinLearningRate, step, cfg.WarmupSteps, scheduleTotalSteps, wsdDecayFrac)
 		finalLR = lr
 		if err := engine.SetLearningRate(lr); err != nil {
 			return NativeLMTrainReport{}, fmt.Errorf("step %d SetLearningRate: %w", step, err)
@@ -1095,16 +1370,29 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 
 		var stepLoss float32
 		if engCfg.UseCUDAGraph && cfg.GradAccumSteps == 1 {
-			bTok, bTgt, batchErr := nextBatch()
+			batch, batchErr := prefetcher.Next()
 			if batchErr != nil {
 				return NativeLMTrainReport{}, fmt.Errorf("step %d batch: %w", step, batchErr)
 			}
-			res, err := engine.TrainStep(bTok, bTgt, cfg.BatchSize, cfg.SeqLen)
+			cursor = batch.nextCursor
+			if cfg.UseDocMask {
+				if err := engine.SetDocIDs(batch.docIDs, cfg.BatchSize, cfg.SeqLen); err != nil {
+					return NativeLMTrainReport{}, fmt.Errorf("step %d SetDocIDs: %w", step, err)
+				}
+			}
+			res, err := engine.TrainStep(batch.tokens, batch.targets, cfg.BatchSize, cfg.SeqLen)
 			if err != nil {
 				return NativeLMTrainReport{}, fmt.Errorf("step %d TrainStep: %w", step, err)
 			}
 			stepLoss = res.Loss
-			tokensProcessed += int64(cfg.BatchSize * cfg.SeqLen)
+			for _, target := range batch.targets {
+				if target >= 0 {
+					sessionSupervisedTokens++
+				}
+			}
+			tokDelta := int64(cfg.BatchSize * cfg.SeqLen)
+			tokensProcessed += tokDelta
+			sessionTokens += tokDelta
 		} else {
 			if err := engine.ZeroGrads(); err != nil {
 				return NativeLMTrainReport{}, fmt.Errorf("step %d ZeroGrads: %w", step, err)
@@ -1112,17 +1400,26 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 			var lossSum float64
 			var validSum int
 			for acc := 0; acc < cfg.GradAccumSteps; acc++ {
-				bTok, bTgt, batchErr := nextBatch()
+				batch, batchErr := prefetcher.Next()
 				if batchErr != nil {
 					return NativeLMTrainReport{}, fmt.Errorf("step %d accum %d batch: %w", step, acc, batchErr)
 				}
-				microLoss, validCnt, err := engine.AccumulateGradients(bTok, bTgt, cfg.BatchSize, cfg.SeqLen)
+				cursor = batch.nextCursor
+				if cfg.UseDocMask {
+					if err := engine.SetDocIDs(batch.docIDs, cfg.BatchSize, cfg.SeqLen); err != nil {
+						return NativeLMTrainReport{}, fmt.Errorf("step %d accum %d SetDocIDs: %w", step, acc, err)
+					}
+				}
+				microLoss, validCnt, err := engine.AccumulateGradients(batch.tokens, batch.targets, cfg.BatchSize, cfg.SeqLen)
 				if err != nil {
 					return NativeLMTrainReport{}, fmt.Errorf("step %d accum %d: %w", step, acc, err)
 				}
 				lossSum += float64(microLoss) * float64(max(1, validCnt))
 				validSum += validCnt
-				tokensProcessed += int64(cfg.BatchSize * cfg.SeqLen)
+				sessionSupervisedTokens += int64(validCnt)
+				tokDelta := int64(cfg.BatchSize * cfg.SeqLen)
+				tokensProcessed += tokDelta
+				sessionTokens += tokDelta
 			}
 			gradScale := float32(1.0) / float32(cfg.GradAccumSteps)
 			if _, err := engine.StepOptimizer(gradScale); err != nil {
@@ -1144,10 +1441,25 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 			elapsed := time.Since(trainStarted)
 			tokPerSec := 0.0
 			if elapsed.Seconds() > 0 {
-				tokPerSec = float64(tokensProcessed) / elapsed.Seconds()
+				tokPerSec = float64(sessionTokens) / elapsed.Seconds()
 			}
 			fmt.Fprintf(os.Stderr, "[train-lm] step %d/%d loss=%.4f lr=%.2e tok/s=%.0f elapsed=%s\n",
 				step+1, scheduleTotalSteps, stepLoss, lr, tokPerSec, elapsed.Round(time.Millisecond))
+		}
+
+		if (valShardDS != nil || valNumSeqs > 0) && (step == cfg.Steps-1 || (cfg.EvalEvery > 0 && (step+1)%cfg.EvalEvery == 0)) {
+			vLoss, vPPL, valErr := runValEval()
+			if valErr != nil {
+				return NativeLMTrainReport{}, fmt.Errorf("step %d EvalLoss: %w", step, valErr)
+			}
+			finalValLoss = vLoss
+			finalValPPL = vPPL
+			if !hasValResult || vLoss < bestValLoss {
+				bestValLoss = vLoss
+				hasValResult = true
+			}
+			fmt.Fprintf(os.Stderr, "[train-lm] eval step %d/%d val_loss=%.4f val_ppl=%.2f best_val_loss=%.4f\n",
+				step+1, scheduleTotalSteps, vLoss, vPPL, bestValLoss)
 		}
 
 		if cfg.CheckpointOut != "" && cfg.CheckpointEvery > 0 && (step+1)%cfg.CheckpointEvery == 0 {
@@ -1198,7 +1510,6 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 		return NativeLMTrainReport{}, fmt.Errorf("ExportWeightsF32: %w", err)
 	}
 
-	eosID, _, _ := resolveSpecialTokenIDs(tok)
 	decCfg := DecoderConfig{
 		ModelType:             "eos_tlm",
 		VocabSize:             vocabSize,
@@ -1212,6 +1523,7 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 		RMSNormEps:            normEps,
 		RopeTheta:             ropeBase,
 		TieWordEmbeddings:     cfg.TieEmbeddings,
+		UseQKNorm:             cfg.UseQKNorm,
 		EOSTokenID:            &eosID,
 		EOSTokenIDs:           []int32{eosID},
 		LoopStart:             cfg.LoopStart,
@@ -1268,26 +1580,63 @@ func RunNativeLMTraining(cfg NativeLMTrainConfig) (NativeLMTrainReport, error) {
 		hfReport = &rep
 	}
 
+	sessionElapsed := time.Since(trainStarted).Seconds()
+	sessionTokPerSec := 0.0
+	if sessionElapsed > 0 {
+		sessionTokPerSec = float64(sessionTokens) / sessionElapsed
+	}
+
+	var calls, boundCalls, uploadBytes, downloadBytes int64
+	var matmulSeconds float64
+	var deviceName, deviceType string
+	if portable, ok := engine.(*deviceLM); ok {
+		stats := portable.device.Stats()
+		calls = stats.RunCalls
+		boundCalls = stats.BoundRightCalls + stats.BoundLeftCalls
+		uploadBytes = stats.UploadedBytes + stats.RunUploadedBytes
+		downloadBytes = stats.RunDownloadedBytes
+		matmulSeconds = float64(stats.RunNanos+stats.BindNanos) / 1e9
+		if id, ok := portable.device.(interface{ DeviceName() string }); ok {
+			deviceName = id.DeviceName()
+		}
+		if id, ok := portable.device.(interface{ DeviceType() string }); ok {
+			deviceType = id.DeviceType()
+		}
+	}
 	return NativeLMTrainReport{
-		Status:          "ok",
-		Steps:           stepsExecuted,
-		GlobalStep:      lastCompletedStep,
-		ResumeCursor:    cursor,
-		TokensProcessed: tokensProcessed,
-		InitialLoss:     initialLoss,
-		FinalLoss:       finalLoss,
-		FinalLR:         finalLR,
-		VocabSize:       vocabSize,
-		LogicalLayers:   computeLogicalLayers(cfg.NumLayers, cfg.LoopStart, cfg.LoopEnd, cfg.LoopPasses),
-		PackedSequences: numSeqs,
-		OutputPath:      cfg.OutPath,
-		OutputQ4Path:    cfg.OutQ4Path,
-		HFExportDir:     cfg.OutHFDir,
-		CheckpointPath:  cfg.CheckpointOut,
-		ImportReport:    importReport,
-		Q4ImportReport:  q4Report,
-		HFExportReport:  hfReport,
-		ElapsedSeconds:  time.Since(started).Seconds(),
+		Device: device, MatMulCalls: calls, MatMulBoundCalls: boundCalls,
+		MatMulUploadBytes: uploadBytes, MatMulDownloadBytes: downloadBytes, MatMulSeconds: matmulSeconds,
+		DeviceName: deviceName, DeviceType: deviceType,
+		SessionSupervisedTokens: sessionSupervisedTokens,
+		SupervisedTokensPerSec:  float64(sessionSupervisedTokens) / math.Max(sessionElapsed, 1e-9),
+		Status:                  "ok",
+		Steps:                   stepsExecuted,
+		GlobalStep:              lastCompletedStep,
+		ResumeCursor:            cursor,
+		TokensProcessed:         tokensProcessed,
+		SessionTokens:           sessionTokens,
+		TokensPerSec:            sessionTokPerSec,
+		InitialLoss:             initialLoss,
+		FinalLoss:               finalLoss,
+		FinalValLoss:            finalValLoss,
+		FinalValPPL:             finalValPPL,
+		BestValLoss:             bestValLoss,
+		FinalLR:                 finalLR,
+		LRSchedule:              lrSchedule,
+		UseQKNorm:               cfg.UseQKNorm,
+		QATBits:                 cfg.QATBits,
+		UseDocMask:              cfg.UseDocMask,
+		VocabSize:               vocabSize,
+		LogicalLayers:           computeLogicalLayers(cfg.NumLayers, cfg.LoopStart, cfg.LoopEnd, cfg.LoopPasses),
+		PackedSequences:         numSeqs,
+		OutputPath:              cfg.OutPath,
+		OutputQ4Path:            cfg.OutQ4Path,
+		HFExportDir:             cfg.OutHFDir,
+		CheckpointPath:          cfg.CheckpointOut,
+		ImportReport:            importReport,
+		Q4ImportReport:          q4Report,
+		HFExportReport:          hfReport,
+		ElapsedSeconds:          time.Since(started).Seconds(),
 	}, nil
 }
 
@@ -1346,6 +1695,9 @@ func loadHFSafeTensorsForEngine(dir string, cfg backend.FastTransformerConfig) (
 			prefix+"self_attn.o_proj.weight",
 			prefix+"mlp.down_proj.weight",
 		)
+		if cfg.UseQKNorm {
+			requested = append(requested, prefix+"self_attn.q_norm.weight", prefix+"self_attn.k_norm.weight")
+		}
 		if _, ok := collection.Tensors[prefix+"mlp.gate_up_proj.weight"]; ok {
 			requested = append(requested, prefix+"mlp.gate_up_proj.weight")
 		} else {
@@ -1428,6 +1780,14 @@ func loadHFSafeTensorsForEngine(dir string, cfg backend.FastTransformerConfig) (
 		}
 		if weights[engPrefix+"wdown"], err = checkTensor(hfPrefix+"mlp.down_proj.weight", d, ffn); err != nil {
 			return nil, err
+		}
+		if cfg.UseQKNorm {
+			if weights[engPrefix+"q_norm"], err = checkTensor(hfPrefix+"self_attn.q_norm.weight", headDim); err != nil {
+				return nil, err
+			}
+			if weights[engPrefix+"k_norm"], err = checkTensor(hfPrefix+"self_attn.k_norm.weight", headDim); err != nil {
+				return nil, err
+			}
 		}
 
 		if _, hasFused := loaded[hfPrefix+"mlp.gate_up_proj.weight"]; hasFused {
@@ -1871,18 +2231,18 @@ func RunNativeEmbedFastTraining(cfg NativeEmbedFastTrainConfig) (NativeEmbedFast
 			Version: "eos/trained-weights/v1",
 			Kind:    "embedder",
 			Config: map[string]any{
-				"vocab_size":             vocabSize,
-				"max_seq_len":            cfg.SeqLen,
-				"model_dim":              cfg.ModelDim,
-				"ffn_dim":                cfg.FFNDim,
-				"num_layers":             cfg.NumLayers,
-				"num_heads":              cfg.NumHeads,
-				"num_kv_heads":           cfg.NumKVHeads,
-				"use_rms_norm":           cfg.UseRMSNorm,
-				"use_swiglu":             cfg.UseSwiGLU,
-				"pooling":                cfg.Pooling,
-				"matryoshka_dims":        cfg.MatryoshkaDims,
-				"turboquant_noise_bits":  cfg.TurboQuantNoiseBits,
+				"vocab_size":            vocabSize,
+				"max_seq_len":           cfg.SeqLen,
+				"model_dim":             cfg.ModelDim,
+				"ffn_dim":               cfg.FFNDim,
+				"num_layers":            cfg.NumLayers,
+				"num_heads":             cfg.NumHeads,
+				"num_kv_heads":          cfg.NumKVHeads,
+				"use_rms_norm":          cfg.UseRMSNorm,
+				"use_swiglu":            cfg.UseSwiGLU,
+				"pooling":               cfg.Pooling,
+				"matryoshka_dims":       cfg.MatryoshkaDims,
+				"turboquant_noise_bits": cfg.TurboQuantNoiseBits,
 			},
 			TokenizerJSON: tokBytes,
 			Weights:       weights,

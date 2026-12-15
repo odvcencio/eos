@@ -19,6 +19,8 @@ func runEmbed(args []string) error {
 	fs.SetOutput(os.Stderr)
 	modelRef := fs.String("model", "", "model alias (in ~/.eos/models) or path to .mll")
 	modelsDir := fs.String("models-dir", "", "local models directory override")
+	var loraPaths csvStringFlag
+	fs.Var(&loraPaths, "lora", "optional .needle LoRA adapter path for decoder embedders (repeatable or comma-separated)")
 	role := fs.String("role", "", "embedding role (raw|query|document; default query for single text or document for batch/stdin)")
 	dim := fs.Int("dim", 0, "optional Matryoshka output prefix dimension")
 	maxLength := fs.Int("max-length", 0, "optional max sequence length override")
@@ -48,6 +50,9 @@ func runEmbed(args []string) error {
 	}
 	if *hostOnly {
 		opts = append(opts, eosruntime.WithHostOnly())
+	}
+	if len(loraPaths) > 0 {
+		opts = append(opts, eosruntime.WithLoRAAdapters(loraPaths...))
 	}
 	ctx := context.Background()
 	emb, err := eosruntime.OpenEmbedder(ctx, resolvedPath, opts...)

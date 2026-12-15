@@ -123,13 +123,14 @@ func lowerHIR(file *syntax.File) *hir.Module {
 func lowerMIR(file *syntax.File) *mir.Module {
 	mod := &mir.Module{Name: file.ModuleName}
 	kernels := callableNameSet(file, syntax.CallableKernel)
+	env := newModuleTypeEnv(file)
 	for _, decl := range file.Decls {
 		callable, ok := decl.(*syntax.CallableDecl)
 		if !ok {
 			continue
 		}
 		for _, stmt := range callable.Body {
-			mod.Ops = append(mod.Ops, collectOpsFromStmt(callable, stmt, kernels)...)
+			mod.Ops = append(mod.Ops, collectOpsFromStmt(callable, stmt, kernels, env.consts)...)
 		}
 	}
 	return mod
@@ -154,7 +155,7 @@ func lowerLIR(file *syntax.File, h *hir.Module, m *mir.Module) (*lir.Plan, error
 		if !ok || callable.Kind != syntax.CallableKernel {
 			continue
 		}
-		kernel, err := lowerKernelCallable(callable, kernelNames)
+		kernel, err := lowerKernelCallable(callable, kernelNames, env.consts)
 		if err != nil {
 			return nil, err
 		}
@@ -171,7 +172,7 @@ func lowerLIR(file *syntax.File, h *hir.Module, m *mir.Module) (*lir.Plan, error
 			plan.Buffers = appendIfMissingBuffer(plan.Buffers, bufferForValue(param.Name, lowerType(param.Type), true))
 		}
 		for _, stmt := range callable.Body {
-			steps, buffers, newKernels, err := lowerStmtToPlan(stmt, callable, local, kernelNames)
+			steps, buffers, newKernels, err := lowerStmtToPlan(stmt, callable, local, kernelNames, env.consts)
 			if err != nil {
 				return nil, err
 			}
@@ -225,10 +226,6 @@ func lowerArtifact(file *syntax.File, h *hir.Module, plan *lir.Plan) (*eosartifa
 		})
 	}
 	for _, kernel := range plan.Kernels {
-		variants, err := emitKernelVariants(kernel)
-		if err != nil {
-			return nil, fmt.Errorf("kernel %q: %w", kernel.Name, err)
-		}
 		out := eosartifact.Kernel{
 			Name: kernel.Name,
 			Hints: eosartifact.ScheduleHints{
@@ -240,7 +237,6 @@ func lowerArtifact(file *syntax.File, h *hir.Module, plan *lir.Plan) (*eosartifa
 				Halo:        append([]int(nil), kernel.Hints.Halo...),
 				Memory:      kernel.Hints.Memory,
 			},
-			Variants: variants,
 		}
 		for _, input := range kernel.Inputs {
 			out.Inputs = append(out.Inputs, lowerArtifactKernelValue(input))
@@ -251,6 +247,11 @@ func lowerArtifact(file *syntax.File, h *hir.Module, plan *lir.Plan) (*eosartifa
 		for _, op := range kernel.Body {
 			out.Body = append(out.Body, lowerArtifactKernelOp(op))
 		}
+		variants, err := emitKernelVariants(kernel, out.DirectKernelOp())
+		if err != nil {
+			return nil, fmt.Errorf("kernel %q: %w", kernel.Name, err)
+		}
+		out.Variants = variants
 		mod.Kernels = append(mod.Kernels, out)
 	}
 	mod.Steps = append(mod.Steps, plan.Steps...)
@@ -705,8 +706,8 @@ func (emitter kernelBackendEmitter) entry(kernel lir.Kernel) string {
 	return kernel.Name + "_" + emitter.suffix
 }
 
-func (emitter kernelBackendEmitter) source(kernel lir.Kernel) string {
-	if src, ok := emitNativeKernelSourceWithEmitter(emitter.native, kernel); ok {
+func (emitter kernelBackendEmitter) source(kernel lir.Kernel, directOp string) string {
+	if src, ok := emitNativeKernelSourceWithEmitter(emitter.native, kernel, directOp); ok {
 		return src
 	}
 	return emitGenericKernelSource(emitter, kernel)
@@ -1003,7 +1004,7 @@ var metalNativeEmitter = nativeKernelEmitter{
 // reality the way a metadata tag could.
 const ropeKernelABIVersion = "v2"
 
-func emitKernelVariants(kernel lir.Kernel) ([]eosartifact.KernelVariant, error) {
+func emitKernelVariants(kernel lir.Kernel, directOp string) ([]eosartifact.KernelVariant, error) {
 	meta := map[string]string{
 		"tile":         scheduleTileString(kernel.Hints.Tile),
 		"tile_2d":      scheduleTileString(kernel.Hints.Tile2D),
@@ -1013,13 +1014,13 @@ func emitKernelVariants(kernel lir.Kernel) ([]eosartifact.KernelVariant, error) 
 		"halo":         scheduleTileString(kernel.Hints.Halo),
 		"memory":       kernel.Hints.Memory,
 	}
-	if len(kernel.Body) > 0 && kernel.Body[0].Op == "rope" {
+	if directOp == "rope" {
 		meta["rope_abi"] = ropeKernelABIVersion
 	}
 	variants := make([]eosartifact.KernelVariant, 0, len(kernelBackendEmitters))
 	for _, emitter := range kernelBackendEmitters {
 		entry := emitter.entry(kernel)
-		source := emitter.source(kernel)
+		source := emitter.source(kernel, directOp)
 		abi, err := extractKernelABI(emitter.backend, entry, source)
 		if err != nil {
 			return nil, fmt.Errorf("%s variant: %w", emitter.backend, err)
@@ -1108,15 +1109,8 @@ func emitGenericKernelSource(emitter kernelBackendEmitter, kernel lir.Kernel) st
 	return b.String()
 }
 
-func emitNativeKernelSourceWithEmitter(emitter nativeKernelEmitter, kernel lir.Kernel) (string, bool) {
-	if len(kernel.Body) < 2 {
-		return "", false
-	}
-	op := kernel.Body[0]
-	if kernel.Body[len(kernel.Body)-1].Op != "return" {
-		return "", false
-	}
-	switch op.Op {
+func emitNativeKernelSourceWithEmitter(emitter nativeKernelEmitter, kernel lir.Kernel, directOp string) (string, bool) {
+	switch directOp {
 	case "normalize", "rmsnorm":
 		if len(kernel.Inputs) != 1 || len(kernel.Outputs) != 1 {
 			return "", false
@@ -1167,7 +1161,7 @@ func emitNativeKernelSourceWithEmitter(emitter nativeKernelEmitter, kernel lir.K
 		if emitter.binaryKernel == nil || emitter.binaryExpr == nil {
 			return "", false
 		}
-		return emitter.binaryKernel(kernel, emitter.binaryExpr(op.Op)), true
+		return emitter.binaryKernel(kernel, emitter.binaryExpr(directOp)), true
 	case "dequant":
 		if len(kernel.Inputs) != 1 || len(kernel.Outputs) != 1 {
 			return "", false
@@ -1183,7 +1177,7 @@ func emitNativeKernelSourceWithEmitter(emitter nativeKernelEmitter, kernel lir.K
 		if emitter.scoreKernel == nil {
 			return "", false
 		}
-		body, ok := emitter.scoreBodies[op.Op]
+		body, ok := emitter.scoreBodies[directOp]
 		if !ok {
 			return "", false
 		}
@@ -1527,38 +1521,104 @@ func callableNameSet(file *syntax.File, kind syntax.CallableKind) map[string]boo
 	return out
 }
 
-func collectOpsFromStmt(callable *syntax.CallableDecl, stmt syntax.Stmt, kernels map[string]bool) []mir.Op {
+func collectOpsFromStmt(callable *syntax.CallableDecl, stmt syntax.Stmt, kernels map[string]bool, consts map[string]string) []mir.Op {
 	switch s := stmt.(type) {
 	case *syntax.LetStmt:
-		return collectOpsFromExpr(callable.Name+"."+s.Name, s.Expr, []string{s.Name}, kernels)
+		return collectOpsFromExpr(callable.Name+"."+s.Name, s.Expr, []string{s.Name}, kernels, consts)
 	case *syntax.ReturnStmt:
 		exprs := returnStmtExprs(s)
 		results := callableResultFields(callable)
 		out := []mir.Op{}
 		for i := 0; i < len(exprs) && i < len(results); i++ {
-			out = append(out, collectOpsFromExpr(callable.Name+".return."+results[i].Name, exprs[i], []string{results[i].Name}, kernels)...)
+			out = append(out, collectOpsFromExpr(callable.Name+".return."+results[i].Name, exprs[i], []string{results[i].Name}, kernels, consts)...)
 		}
 		return out
 	case *syntax.ExprStmt:
-		return collectOpsFromExpr(callable.Name+".expr", s.Expr, nil, kernels)
+		return collectOpsFromExpr(callable.Name+".expr", s.Expr, nil, kernels, consts)
 	default:
 		return nil
 	}
 }
 
-func collectOpsFromExpr(name string, expr syntax.Expr, outputs []string, kernels map[string]bool) []mir.Op {
-	call, ok := expr.(*syntax.CallExpr)
-	if !ok {
+func collectOpsFromExpr(name string, expr syntax.Expr, outputs []string, kernels map[string]bool, consts map[string]string) []mir.Op {
+	switch e := expr.(type) {
+	case *syntax.CallExpr:
+		ops := []mir.Op{}
+		inputs := make([]string, 0, len(e.Args))
+		for i, arg := range e.Args {
+			switch arg.(type) {
+			case *syntax.IdentExpr, *syntax.NumberExpr, *syntax.StringExpr:
+				inputs = append(inputs, exprName(arg))
+			default:
+				temp := mirTempName(name, i, arg)
+				ops = append(ops, collectOpsFromExpr(name+".arg"+strconv.Itoa(i), arg, []string{temp}, kernels, consts)...)
+				inputs = append(inputs, temp)
+			}
+		}
+		ops = append(ops, mir.Op{
+			Name:    name,
+			Kind:    lowerOpKind(e, kernels),
+			Callee:  e.Callee,
+			Inputs:  inputs,
+			Outputs: append([]string(nil), outputs...),
+		})
+		return ops
+	case *syntax.BinaryExpr:
+		_, leftIsScalar := scalarExprValue(e.Left, consts)
+		_, rightIsScalar := scalarExprValue(e.Right, consts)
+		ops := []mir.Op{}
+		leftName := mirOperandName(name, "lhs", e.Left, &ops, kernels, consts)
+		rightName := mirOperandName(name, "rhs", e.Right, &ops, kernels, consts)
+		callee := binaryKernelName(e.Op)
+		if leftIsScalar || rightIsScalar {
+			callee = "scalar_binary"
+		}
+		ops = append(ops, mir.Op{
+			Name:    name,
+			Kind:    mir.OpPointwise,
+			Callee:  callee,
+			Inputs:  []string{leftName, rightName},
+			Outputs: append([]string(nil), outputs...),
+		})
+		return ops
+	default:
 		return nil
 	}
-	op := mir.Op{
-		Name:    name,
-		Kind:    lowerOpKind(call, kernels),
-		Callee:  call.Callee,
-		Inputs:  exprArgNames(call.Args),
-		Outputs: append([]string(nil), outputs...),
+}
+
+func mirOperandName(name, side string, expr syntax.Expr, ops *[]mir.Op, kernels map[string]bool, consts map[string]string) string {
+	switch expr.(type) {
+	case *syntax.IdentExpr, *syntax.NumberExpr, *syntax.StringExpr:
+		return exprName(expr)
+	default:
+		temp := sanitizeTempName(name + "_" + side + "_" + exprName(expr))
+		*ops = append(*ops, collectOpsFromExpr(name+"."+side, expr, []string{temp}, kernels, consts)...)
+		return temp
 	}
-	return []mir.Op{op}
+}
+
+func mirTempName(name string, index int, expr syntax.Expr) string {
+	return sanitizeTempName(fmt.Sprintf("%s_arg%d_%s", name, index, exprName(expr)))
+}
+
+func sanitizeTempName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return "temp"
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		out = "temp_" + out
+	}
+	return out
 }
 
 func lowerOpKind(call *syntax.CallExpr, kernels map[string]bool) mir.OpKind {
@@ -1584,8 +1644,18 @@ func lowerOpKind(call *syntax.CallExpr, kernels map[string]bool) mir.OpKind {
 		return mir.OpKVRead
 	case "kv_write":
 		return mir.OpKVWrite
-	case "dot", "cosine", "l2_distance":
+	case "dot", "cosine", "l2_distance", "maxsim":
 		return mir.OpScore
+	case "retention_loss":
+		return mir.OpReduce
+	case "softcap_swiglu":
+		return mir.OpPointwise
+	case "lora_linear":
+		return mir.OpMatMul
+	case "routed_topk", "kl_retention_loss":
+		return mir.OpReduce
+	case "tanh", "sign_ste", "token_interact":
+		return mir.OpPointwise
 	case "sparse_attention":
 		return mir.OpSparseAttention
 	case "turbo_sparse_attention":
@@ -1650,17 +1720,24 @@ func strconvSafeName(in string) string {
 type moduleTypeEnv struct {
 	params    map[string]hir.Type
 	callables map[string]*syntax.CallableDecl
+	consts    map[string]string
 }
 
 func newModuleTypeEnv(file *syntax.File) moduleTypeEnv {
 	env := moduleTypeEnv{
 		params:    map[string]hir.Type{},
 		callables: map[string]*syntax.CallableDecl{},
+		consts:    map[string]string{},
+	}
+	if file == nil {
+		return env
 	}
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *syntax.ParamDecl:
 			env.params[d.Name] = lowerType(d.Type)
+		case *syntax.ConstDecl:
+			env.consts[d.Name] = strings.TrimSpace(d.Value)
 		case *syntax.CallableDecl:
 			env.callables[d.Name] = d
 		}
@@ -1679,10 +1756,10 @@ func (e moduleTypeEnv) forCallable(callable *syntax.CallableDecl) map[string]hir
 	return out
 }
 
-func lowerStmtToPlan(stmt syntax.Stmt, callable *syntax.CallableDecl, env map[string]hir.Type, kernels map[string]bool) ([]eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
+func lowerStmtToPlan(stmt syntax.Stmt, callable *syntax.CallableDecl, env map[string]hir.Type, kernels map[string]bool, consts map[string]string) ([]eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
 	switch s := stmt.(type) {
 	case *syntax.LetStmt:
-		typ, steps, buffers, kernelsAdded, err := inferExprPlan(s.Expr, s.Name, callable, env, kernels)
+		typ, steps, buffers, kernelsAdded, err := inferExprPlan(s.Expr, s.Name, callable, env, kernels, consts)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1698,7 +1775,7 @@ func lowerStmtToPlan(stmt syntax.Stmt, callable *syntax.CallableDecl, env map[st
 		outputs := make([]string, 0, len(results))
 		for i := 0; i < len(exprs) && i < len(results); i++ {
 			name := results[i].Name
-			typ, exprSteps, exprBuffers, exprKernels, err := inferExprPlan(exprs[i], name, callable, env, kernels)
+			typ, exprSteps, exprBuffers, exprKernels, err := inferExprPlan(exprs[i], name, callable, env, kernels, consts)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -1714,7 +1791,7 @@ func lowerStmtToPlan(stmt syntax.Stmt, callable *syntax.CallableDecl, env map[st
 		steps = append(steps, eosartifact.Step{Kind: eosartifact.StepReturn, Outputs: outputs})
 		return withStepEntry(steps, callable.Name), buffers, kernelsAdded, nil
 	case *syntax.ExprStmt:
-		_, steps, buffers, kernelsAdded, err := inferExprPlan(s.Expr, "", callable, env, kernels)
+		_, steps, buffers, kernelsAdded, err := inferExprPlan(s.Expr, "", callable, env, kernels, consts)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1724,11 +1801,14 @@ func lowerStmtToPlan(stmt syntax.Stmt, callable *syntax.CallableDecl, env map[st
 	}
 }
 
-func inferExprPlan(expr syntax.Expr, output string, callable *syntax.CallableDecl, env map[string]hir.Type, kernels map[string]bool) (hir.Type, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
+func inferExprPlan(expr syntax.Expr, output string, callable *syntax.CallableDecl, env map[string]hir.Type, kernels map[string]bool, consts map[string]string) (hir.Type, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
 	switch e := expr.(type) {
 	case *syntax.IdentExpr:
 		typ, ok := env[e.Name]
 		if !ok {
+			if _, isConst := consts[e.Name]; isConst {
+				return scalarHIRType(), nil, nil, nil, nil
+			}
 			scope := "expression"
 			if callable != nil {
 				scope = callable.Name
@@ -1744,32 +1824,124 @@ func inferExprPlan(expr syntax.Expr, output string, callable *syntax.CallableDec
 		}
 		return typ, nil, nil, nil, nil
 	case *syntax.BinaryExpr:
-		leftType, err := inferExprType(e.Left, env)
-		if err != nil {
-			return hir.Type{}, nil, nil, nil, err
-		}
-		if output == "" {
-			return leftType, nil, nil, nil, nil
-		}
-		name := binaryKernelName(e.Op)
-		return leftType,
-			[]eosartifact.Step{{Kind: eosartifact.StepLaunchKernel, Name: name, Kernel: name, Inputs: []string{exprName(e.Left), exprName(e.Right)}, Outputs: []string{output}}},
-			[]lir.Buffer{bufferForValue(output, leftType, false)},
-			[]lir.Kernel{synthesizeBinaryKernel(e, leftType, env)},
-			nil
+		return inferBinaryExprPlan(e, output, callable, env, kernels, consts)
 	case *syntax.CallExpr:
-		return inferCallPlan(e, output, env, kernels)
+		return inferCallPlan(e, output, env, kernels, consts)
 	default:
 		return hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32"}}, nil, nil, nil, nil
 	}
 }
 
-func inferCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type, kernels map[string]bool) (hir.Type, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
+func inferBinaryExprPlan(e *syntax.BinaryExpr, output string, callable *syntax.CallableDecl, env map[string]hir.Type, kernels map[string]bool, consts map[string]string) (hir.Type, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
+	leftScalar, leftIsScalar := scalarExprValue(e.Left, consts)
+	rightScalar, rightIsScalar := scalarExprValue(e.Right, consts)
+	if leftIsScalar && rightIsScalar {
+		return hir.Type{}, nil, nil, nil, fmt.Errorf("binary operator %q requires a tensor operand", e.Op)
+	}
+	if leftIsScalar || rightIsScalar {
+		scalar := rightScalar
+		side := "rhs"
+		tensorExpr := e.Left
+		tensorSide := "lhs"
+		if leftIsScalar {
+			scalar = leftScalar
+			side = "lhs"
+			tensorExpr = e.Right
+			tensorSide = "rhs"
+		}
+		tensorType, tensorName, steps, buffers, newKernels, err := materializeBinaryOperand(tensorExpr, output, tensorSide, env, kernels, consts)
+		if err != nil {
+			return hir.Type{}, nil, nil, nil, err
+		}
+		if output == "" {
+			return tensorType, steps, buffers, newKernels, nil
+		}
+		kernelName := scalarBinaryKernelName(e.Op, side, scalar)
+		attrs := map[string]string{"op": e.Op, "scalar": scalar, "side": side}
+		steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: kernelName, Kernel: kernelName, Inputs: []string{tensorName}, Outputs: []string{output}, Attributes: attrs})
+		buffers = appendIfMissingBuffer(buffers, bufferForValue(output, tensorType, false))
+		newKernels = appendKernelsIfMissing(newKernels, synthesizeScalarBinaryKernel(e, tensorType, scalar, side))
+		return tensorType, steps, buffers, newKernels, nil
+	}
+	leftType, leftName, steps, buffers, newKernels, err := materializeBinaryOperand(e.Left, output, "lhs", env, kernels, consts)
+	if err != nil {
+		return hir.Type{}, nil, nil, nil, err
+	}
+	rightType, rightName, rightSteps, rightBuffers, rightKernels, err := materializeBinaryOperand(e.Right, output, "rhs", env, kernels, consts)
+	if err != nil {
+		return hir.Type{}, nil, nil, nil, err
+	}
+	_ = rightType
+	steps = append(steps, rightSteps...)
+	for _, buf := range rightBuffers {
+		buffers = appendIfMissingBuffer(buffers, buf)
+	}
+	newKernels = appendKernelsIfMissing(newKernels, rightKernels...)
+	if output == "" {
+		return leftType, steps, buffers, newKernels, nil
+	}
+	name := binaryKernelName(e.Op)
+	steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: name, Kernel: name, Inputs: []string{leftName, rightName}, Outputs: []string{output}})
+	buffers = appendIfMissingBuffer(buffers, bufferForValue(output, leftType, false))
+	newKernels = appendKernelsIfMissing(newKernels, synthesizeBinaryKernel(e, leftType, env, consts))
+	return leftType, steps, buffers, newKernels, nil
+}
+
+func materializeBinaryOperand(expr syntax.Expr, output, side string, env map[string]hir.Type, kernels map[string]bool, consts map[string]string) (hir.Type, string, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
+	if ident, ok := expr.(*syntax.IdentExpr); ok {
+		typ, found := env[ident.Name]
+		if !found {
+			if _, isConst := consts[ident.Name]; isConst {
+				return scalarHIRType(), ident.Name, nil, nil, nil, nil
+			}
+			return hir.Type{}, "", nil, nil, nil, fmt.Errorf("unknown identifier %q", ident.Name)
+		}
+		return typ, ident.Name, nil, nil, nil, nil
+	}
+	base := output
+	if base == "" {
+		base = "value"
+	}
+	temp := sanitizeTempName(fmt.Sprintf("%s_%s_%s", base, side, exprName(expr)))
+	typ, steps, buffers, newKernels, err := inferExprPlan(expr, temp, nil, env, kernels, consts)
+	if err != nil {
+		return hir.Type{}, "", nil, nil, nil, err
+	}
+	return typ, temp, steps, buffers, newKernels, nil
+}
+
+func scalarExprValue(expr syntax.Expr, consts map[string]string) (string, bool) {
+	switch e := expr.(type) {
+	case *syntax.NumberExpr:
+		text := strings.TrimSpace(e.Text)
+		if _, err := strconv.ParseFloat(text, 64); err != nil {
+			return "", false
+		}
+		return text, true
+	case *syntax.IdentExpr:
+		if text, ok := consts[e.Name]; ok {
+			text = strings.TrimSpace(text)
+			if _, err := strconv.ParseFloat(text, 64); err != nil {
+				return "", false
+			}
+			return text, true
+		}
+	}
+	return "", false
+}
+
+func scalarBinaryKernelName(op, side, scalar string) string {
+	suffix := sanitizeTempName(strings.ReplaceAll(scalar, ".", "_"))
+	suffix = strings.ReplaceAll(suffix, "-", "m")
+	return sanitizeTempName(fmt.Sprintf("scalar_binary_%s_%s_%s", sanitizeOp(op), side, suffix))
+}
+
+func inferCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type, kernels map[string]bool, consts map[string]string) (hir.Type, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
 	if !call.Intrinsic && call.Callee == "topk" {
 		if len(call.Args) != 2 {
 			return hir.Type{}, nil, nil, nil, fmt.Errorf("topk expects 2 args")
 		}
-		scoreType, scoreName, steps, buffers, newKernels, err := materializeCallArg(call.Args[0], output, call.Callee, 0, env, kernels)
+		scoreType, scoreName, steps, buffers, newKernels, err := materializeCallArg(call.Args[0], output, call.Callee, 0, env, kernels, consts)
 		if err != nil {
 			return hir.Type{}, nil, nil, nil, err
 		}
@@ -1800,10 +1972,10 @@ func inferCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type
 		return out, steps, buffers, newKernels, nil
 	}
 	if !call.Intrinsic && call.Callee == "sparse_attention" {
-		return inferSparseAttentionCallPlan(call, output, env, kernels)
+		return inferSparseAttentionCallPlan(call, output, env, kernels, consts)
 	}
 	if !call.Intrinsic && call.Callee == "turbo_sparse_attention" {
-		return inferTurboSparseAttentionCallPlan(call, output, env, kernels)
+		return inferTurboSparseAttentionCallPlan(call, output, env, kernels, consts)
 	}
 
 	inputs := make([]string, 0, len(call.Args))
@@ -1812,14 +1984,14 @@ func inferCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type
 	buffers := []lir.Buffer{}
 	newKernels := []lir.Kernel{}
 	for _, arg := range call.Args {
-		typ, err := inferExprType(arg, env)
+		typ, err := inferExprType(arg, env, consts)
 		if err != nil {
 			return hir.Type{}, nil, nil, nil, err
 		}
 		argTypes = append(argTypes, typ)
 	}
 	for i, arg := range call.Args {
-		_, name, argSteps, argBuffers, argKernels, err := materializeCallArg(arg, output, call.Callee, i, env, kernels)
+		_, name, argSteps, argBuffers, argKernels, err := materializeCallArg(arg, output, call.Callee, i, env, kernels, consts)
 		if err != nil {
 			return hir.Type{}, nil, nil, nil, err
 		}
@@ -1959,6 +2131,83 @@ func inferCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type
 		buffers = appendOutputBuffer(buffers, output, out)
 		newKernels = appendKernelsIfMissing(newKernels, synthesizeBuiltinKernel(call, argTypes, out))
 		return out, steps, buffers, newKernels, nil
+	case call.Callee == "maxsim":
+		out := hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32"}}
+		if len(argTypes) == 2 && isRank3HIRTensor(argTypes[0]) && isRank3HIRTensor(argTypes[1]) {
+			out.Tensor.Shape = []hir.DimExpr{{Name: argTypes[0].Tensor.Shape[0].Name}, {Name: argTypes[1].Tensor.Shape[0].Name}}
+		} else {
+			out.Tensor.Shape = []hir.DimExpr{{Name: "1"}}
+		}
+		steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: call.Callee, Kernel: call.Callee, Inputs: inputs, Outputs: maybeOutput(output)})
+		buffers = appendOutputBuffer(buffers, output, out)
+		newKernels = appendKernelsIfMissing(newKernels, synthesizeBuiltinKernel(call, argTypes, out))
+		return out, steps, buffers, newKernels, nil
+	case call.Callee == "retention_loss":
+		out := hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: "1"}}}}
+		steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: call.Callee, Kernel: call.Callee, Inputs: inputs, Outputs: maybeOutput(output)})
+		buffers = appendOutputBuffer(buffers, output, out)
+		newKernels = appendKernelsIfMissing(newKernels, synthesizeBuiltinKernel(call, argTypes, out))
+		return out, steps, buffers, newKernels, nil
+	case call.Callee == "softcap_swiglu":
+		var out hir.Type
+		if len(argTypes) > 0 {
+			out = argTypes[0]
+		}
+		tensorInputs := append([]string(nil), inputs[:prefixLen(2, len(inputs))]...)
+		attrs := scalarArgAttrs(call, []string{"gate_cap", "up_cap"})
+		steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: call.Callee, Kernel: call.Callee, Inputs: tensorInputs, Outputs: maybeOutput(output), Attributes: attrs})
+		buffers = appendOutputBuffer(buffers, output, out)
+		newKernels = appendKernelsIfMissing(newKernels, synthesizeTensorPrefixBuiltinKernel(call, argTypes, out, tensorInputs, attrs))
+		return out, steps, buffers, newKernels, nil
+	case call.Callee == "lora_linear":
+		out := hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: "1"}}}}
+		if len(argTypes) >= 2 && isRank2HIRTensor(argTypes[0]) && isRank2HIRTensor(argTypes[1]) {
+			out.Tensor.Shape = []hir.DimExpr{{Name: argTypes[0].Tensor.Shape[0].Name}, {Name: argTypes[1].Tensor.Shape[0].Name}}
+		}
+		tensorInputs := append([]string(nil), inputs[:prefixLen(4, len(inputs))]...)
+		attrs := scalarArgAttrs(call, []string{"scale"})
+		steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: call.Callee, Kernel: call.Callee, Inputs: tensorInputs, Outputs: maybeOutput(output), Attributes: attrs})
+		buffers = appendOutputBuffer(buffers, output, out)
+		newKernels = appendKernelsIfMissing(newKernels, synthesizeTensorPrefixBuiltinKernel(call, argTypes, out, tensorInputs, attrs))
+		return out, steps, buffers, newKernels, nil
+	case call.Callee == "routed_topk":
+		out := hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: "1"}, {Name: "k"}}}}
+		attrs := map[string]string{}
+		if len(call.Args) > 2 {
+			attrs["k"] = routedTopKDimExpr(call.Args[2], consts)
+		}
+		if len(call.Args) > 3 {
+			attrs["scale"] = exprName(call.Args[3])
+		}
+		if len(argTypes) > 0 && isRank2HIRTensor(argTypes[0]) {
+			kDim := "k"
+			if len(call.Args) > 2 {
+				kDim = routedTopKDimExpr(call.Args[2], consts)
+			}
+			out.Tensor.Shape = []hir.DimExpr{{Name: argTypes[0].Tensor.Shape[0].Name}, {Name: kDim}}
+		}
+		tensorInputs := append([]string(nil), inputs[:prefixLen(2, len(inputs))]...)
+		steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: call.Callee, Kernel: call.Callee, Inputs: tensorInputs, Outputs: maybeOutput(output), Attributes: attrs})
+		buffers = appendOutputBuffer(buffers, output, out)
+		newKernels = appendKernelsIfMissing(newKernels, synthesizeTensorPrefixBuiltinKernel(call, argTypes, out, tensorInputs, attrs))
+		return out, steps, buffers, newKernels, nil
+	case call.Callee == "kl_retention_loss":
+		out := hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: "1"}}}}
+		tensorInputs := append([]string(nil), inputs[:prefixLen(2, len(inputs))]...)
+		attrs := scalarArgAttrs(call, []string{"temperature"})
+		steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: call.Callee, Kernel: call.Callee, Inputs: tensorInputs, Outputs: maybeOutput(output), Attributes: attrs})
+		buffers = appendOutputBuffer(buffers, output, out)
+		newKernels = appendKernelsIfMissing(newKernels, synthesizeTensorPrefixBuiltinKernel(call, argTypes, out, tensorInputs, attrs))
+		return out, steps, buffers, newKernels, nil
+	case call.Callee == "tanh" || call.Callee == "sign_ste" || call.Callee == "token_interact":
+		var out hir.Type
+		if len(argTypes) > 0 {
+			out = argTypes[0]
+		}
+		steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: call.Callee, Kernel: call.Callee, Inputs: inputs, Outputs: maybeOutput(output)})
+		buffers = appendOutputBuffer(buffers, output, out)
+		newKernels = appendKernelsIfMissing(newKernels, synthesizeBuiltinKernel(call, argTypes, out))
+		return out, steps, buffers, newKernels, nil
 	default:
 		var out hir.Type
 		if len(argTypes) > 0 {
@@ -1976,7 +2225,7 @@ func inferCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type
 	}
 }
 
-func inferSparseAttentionCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type, kernels map[string]bool) (hir.Type, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
+func inferSparseAttentionCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type, kernels map[string]bool, consts map[string]string) (hir.Type, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
 	if len(call.Args) != 3 && len(call.Args) != 4 {
 		return hir.Type{}, nil, nil, nil, fmt.Errorf("sparse_attention expects query, key, value, and optional top_k literal")
 	}
@@ -1984,7 +2233,7 @@ func inferSparseAttentionCallPlan(call *syntax.CallExpr, output string, env map[
 	if err != nil {
 		return hir.Type{}, nil, nil, nil, err
 	}
-	argTypes, inputs, steps, buffers, newKernels, err := materializeTensorArgs(call.Args[:3], output, call.Callee, env, kernels)
+	argTypes, inputs, steps, buffers, newKernels, err := materializeTensorArgs(call.Args[:3], output, call.Callee, env, kernels, consts)
 	if err != nil {
 		return hir.Type{}, nil, nil, nil, err
 	}
@@ -2003,7 +2252,7 @@ func inferSparseAttentionCallPlan(call *syntax.CallExpr, output string, env map[
 	return out, steps, buffers, newKernels, nil
 }
 
-func inferTurboSparseAttentionCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type, kernels map[string]bool) (hir.Type, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
+func inferTurboSparseAttentionCallPlan(call *syntax.CallExpr, output string, env map[string]hir.Type, kernels map[string]bool, consts map[string]string) (hir.Type, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
 	if len(call.Args) != 5 && len(call.Args) != 6 && len(call.Args) != 8 {
 		return hir.Type{}, nil, nil, nil, fmt.Errorf("turbo_sparse_attention expects query, key coords, key norms, value coords, value norms, optional top_k literal, and optional route_block_size/route_top_blocks literals")
 	}
@@ -2011,7 +2260,7 @@ func inferTurboSparseAttentionCallPlan(call *syntax.CallExpr, output string, env
 	if err != nil {
 		return hir.Type{}, nil, nil, nil, err
 	}
-	argTypes, inputs, steps, buffers, newKernels, err := materializeTensorArgs(call.Args[:5], output, call.Callee, env, kernels)
+	argTypes, inputs, steps, buffers, newKernels, err := materializeTensorArgs(call.Args[:5], output, call.Callee, env, kernels, consts)
 	if err != nil {
 		return hir.Type{}, nil, nil, nil, err
 	}
@@ -2069,21 +2318,21 @@ func turboSparseAttentionAttrs(args []syntax.Expr, callee string) (map[string]st
 	}
 }
 
-func materializeTensorArgs(args []syntax.Expr, output, callee string, env map[string]hir.Type, kernels map[string]bool) ([]hir.Type, []string, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
+func materializeTensorArgs(args []syntax.Expr, output, callee string, env map[string]hir.Type, kernels map[string]bool, consts map[string]string) ([]hir.Type, []string, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
 	argTypes := make([]hir.Type, 0, len(args))
 	inputs := make([]string, 0, len(args))
 	steps := []eosartifact.Step{}
 	buffers := []lir.Buffer{}
 	newKernels := []lir.Kernel{}
 	for _, arg := range args {
-		typ, err := inferExprType(arg, env)
+		typ, err := inferExprType(arg, env, consts)
 		if err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
 		argTypes = append(argTypes, typ)
 	}
 	for i, arg := range args {
-		_, name, argSteps, argBuffers, argKernels, err := materializeCallArg(arg, output, callee, i, env, kernels)
+		_, name, argSteps, argBuffers, argKernels, err := materializeCallArg(arg, output, callee, i, env, kernels, consts)
 		if err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
@@ -2097,7 +2346,7 @@ func materializeTensorArgs(args []syntax.Expr, output, callee string, env map[st
 	return argTypes, inputs, steps, buffers, newKernels, nil
 }
 
-func inferSparseAttentionExprType(call *syntax.CallExpr, env map[string]hir.Type) (hir.Type, error) {
+func inferSparseAttentionExprType(call *syntax.CallExpr, env map[string]hir.Type, consts map[string]string) (hir.Type, error) {
 	if len(call.Args) != 3 && len(call.Args) != 4 {
 		return hir.Type{}, fmt.Errorf("sparse_attention expects query, key, value, and optional top_k literal")
 	}
@@ -2106,7 +2355,7 @@ func inferSparseAttentionExprType(call *syntax.CallExpr, env map[string]hir.Type
 	}
 	argTypes := make([]hir.Type, 0, 3)
 	for _, arg := range call.Args[:3] {
-		typ, err := inferExprType(arg, env)
+		typ, err := inferExprType(arg, env, consts)
 		if err != nil {
 			return hir.Type{}, err
 		}
@@ -2115,7 +2364,7 @@ func inferSparseAttentionExprType(call *syntax.CallExpr, env map[string]hir.Type
 	return sparseAttentionOutputType(argTypes)
 }
 
-func inferTurboSparseAttentionExprType(call *syntax.CallExpr, env map[string]hir.Type) (hir.Type, error) {
+func inferTurboSparseAttentionExprType(call *syntax.CallExpr, env map[string]hir.Type, consts map[string]string) (hir.Type, error) {
 	if len(call.Args) != 5 && len(call.Args) != 6 && len(call.Args) != 8 {
 		return hir.Type{}, fmt.Errorf("turbo_sparse_attention expects query, key coords, key norms, value coords, value norms, optional top_k literal, and optional route_block_size/route_top_blocks literals")
 	}
@@ -2124,7 +2373,7 @@ func inferTurboSparseAttentionExprType(call *syntax.CallExpr, env map[string]hir
 	}
 	argTypes := make([]hir.Type, 0, 5)
 	for _, arg := range call.Args[:5] {
-		typ, err := inferExprType(arg, env)
+		typ, err := inferExprType(arg, env, consts)
 		if err != nil {
 			return hir.Type{}, err
 		}
@@ -2175,22 +2424,41 @@ func turboSparseAttentionOutputType(argTypes []hir.Type) (hir.Type, error) {
 	return hir.Type{}, fmt.Errorf("turbo_sparse_attention query must be f*[Q, D] or f*[B, Q, D]")
 }
 
-func inferExprType(expr syntax.Expr, env map[string]hir.Type) (hir.Type, error) {
+func inferExprType(expr syntax.Expr, env map[string]hir.Type, consts map[string]string) (hir.Type, error) {
 	switch e := expr.(type) {
 	case *syntax.IdentExpr:
 		typ, ok := env[e.Name]
 		if !ok {
+			if _, isConst := consts[e.Name]; isConst {
+				return scalarHIRType(), nil
+			}
 			return hir.Type{}, fmt.Errorf("unknown identifier %q", e.Name)
 		}
 		return typ, nil
 	case *syntax.BinaryExpr:
-		return inferExprType(e.Left, env)
+		if _, leftIsScalar := scalarExprValue(e.Left, consts); leftIsScalar {
+			if _, rightIsScalar := scalarExprValue(e.Right, consts); rightIsScalar {
+				return scalarHIRType(), nil
+			}
+			return inferExprType(e.Right, env, consts)
+		}
+		if _, rightIsScalar := scalarExprValue(e.Right, consts); rightIsScalar {
+			return inferExprType(e.Left, env, consts)
+		}
+		leftType, err := inferExprType(e.Left, env, consts)
+		if err != nil {
+			return hir.Type{}, err
+		}
+		if isScalarHIRType(leftType) {
+			return inferExprType(e.Right, env, consts)
+		}
+		return leftType, nil
 	case *syntax.CallExpr:
 		if !e.Intrinsic && e.Callee == "topk" {
 			if len(e.Args) != 2 {
 				return hir.Type{}, fmt.Errorf("topk expects 2 args")
 			}
-			scoreType, err := inferExprType(e.Args[0], env)
+			scoreType, err := inferExprType(e.Args[0], env, consts)
 			if err != nil {
 				return hir.Type{}, err
 			}
@@ -2223,14 +2491,14 @@ func inferExprType(expr syntax.Expr, env map[string]hir.Type) (hir.Type, error) 
 			}
 		}
 		if !e.Intrinsic && e.Callee == "sparse_attention" {
-			return inferSparseAttentionExprType(e, env)
+			return inferSparseAttentionExprType(e, env, consts)
 		}
 		if !e.Intrinsic && e.Callee == "turbo_sparse_attention" {
-			return inferTurboSparseAttentionExprType(e, env)
+			return inferTurboSparseAttentionExprType(e, env, consts)
 		}
 		argTypes := make([]hir.Type, 0, len(e.Args))
 		for _, arg := range e.Args {
-			typ, err := inferExprType(arg, env)
+			typ, err := inferExprType(arg, env, consts)
 			if err != nil {
 				return hir.Type{}, err
 			}
@@ -2395,6 +2663,44 @@ func inferExprType(expr syntax.Expr, env map[string]hir.Type) (hir.Type, error) 
 					},
 				}, nil
 			}
+		case "tanh", "sign_ste", "token_interact":
+			if len(argTypes) == 1 {
+				return argTypes[0], nil
+			}
+		case "maxsim":
+			if len(argTypes) == 2 && isRank3HIRTensor(argTypes[0]) && isRank3HIRTensor(argTypes[1]) {
+				return hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: argTypes[0].Tensor.Shape[0].Name}, {Name: argTypes[1].Tensor.Shape[0].Name}}}}, nil
+			}
+			if len(argTypes) == 2 {
+				return hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: "1"}}}}, nil
+			}
+		case "retention_loss":
+			if len(argTypes) == 2 {
+				return hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: "1"}}}}, nil
+			}
+		case "softcap_swiglu":
+			if len(argTypes) == 4 {
+				return argTypes[0], nil
+			}
+		case "lora_linear":
+			if len(argTypes) == 5 && isRank2HIRTensor(argTypes[0]) && isRank2HIRTensor(argTypes[1]) {
+				return hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: argTypes[0].Tensor.Shape[0].Name}, {Name: argTypes[1].Tensor.Shape[0].Name}}}}, nil
+			}
+			if len(argTypes) == 5 {
+				return hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: "1"}}}}, nil
+			}
+		case "routed_topk":
+			if len(argTypes) == 4 && isRank2HIRTensor(argTypes[0]) {
+				kDim := routedTopKDimExpr(e.Args[2], consts)
+				return hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: argTypes[0].Tensor.Shape[0].Name}, {Name: kDim}}}}, nil
+			}
+			if len(argTypes) == 4 {
+				return hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: "1"}, {Name: "k"}}}}, nil
+			}
+		case "kl_retention_loss":
+			if len(argTypes) == 3 {
+				return hir.Type{Kind: hir.TypeTensor, Tensor: &hir.TensorType{DType: "f32", Shape: []hir.DimExpr{{Name: "1"}}}}, nil
+			}
 		case "softmax", "masked_softmax", "rope", "normalize", "rmsnorm", "layernorm", "gelu":
 			if len(argTypes) == 1 {
 				return argTypes[0], nil
@@ -2444,17 +2750,17 @@ func maybeOutput(name string) []string {
 	return []string{name}
 }
 
-func materializeCallArg(arg syntax.Expr, output, callee string, index int, env map[string]hir.Type, kernels map[string]bool) (hir.Type, string, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
+func materializeCallArg(arg syntax.Expr, output, callee string, index int, env map[string]hir.Type, kernels map[string]bool, consts map[string]string) (hir.Type, string, []eosartifact.Step, []lir.Buffer, []lir.Kernel, error) {
 	switch arg.(type) {
 	case *syntax.IdentExpr, *syntax.NumberExpr, *syntax.StringExpr:
-		typ, err := inferExprType(arg, env)
+		typ, err := inferExprType(arg, env, consts)
 		if err != nil {
 			return hir.Type{}, "", nil, nil, nil, err
 		}
 		return typ, exprName(arg), nil, nil, nil, nil
 	default:
 		name := tempValueName(output, callee, index, arg)
-		typ, steps, buffers, newKernels, err := inferExprPlan(arg, name, nil, env, kernels)
+		typ, steps, buffers, newKernels, err := inferExprPlan(arg, name, nil, env, kernels, consts)
 		if err != nil {
 			return hir.Type{}, "", nil, nil, nil, err
 		}
@@ -2554,14 +2860,14 @@ func lowerLIRValue(name string, typ hir.Type) lir.Value {
 	return lir.Value{Name: name, Kind: lir.ValueTensor, DType: dtype, Shape: shape}
 }
 
-func lowerKernelCallable(callable *syntax.CallableDecl, kernels map[string]bool) (lir.Kernel, error) {
+func lowerKernelCallable(callable *syntax.CallableDecl, kernels map[string]bool, consts map[string]string) (lir.Kernel, error) {
 	kernel := lir.Kernel{Name: callable.Name}
 	for _, param := range callable.Params {
 		kernel.Inputs = append(kernel.Inputs, lowerLIRValue(param.Name, lowerType(param.Type)))
 	}
 	resultName := resultNameForCallable(callable)
 	kernel.Outputs = append(kernel.Outputs, lowerLIRValue(resultName, lowerType(callable.Result)))
-	body, err := lowerKernelBody(callable, resultName, kernels)
+	body, err := lowerKernelBody(callable, resultName, kernels, consts)
 	if err != nil {
 		return lir.Kernel{}, err
 	}
@@ -2570,12 +2876,12 @@ func lowerKernelCallable(callable *syntax.CallableDecl, kernels map[string]bool)
 	return kernel, nil
 }
 
-func lowerKernelBody(callable *syntax.CallableDecl, resultName string, kernels map[string]bool) ([]lir.KernelOp, error) {
+func lowerKernelBody(callable *syntax.CallableDecl, resultName string, kernels map[string]bool, consts map[string]string) ([]lir.KernelOp, error) {
 	ops := []lir.KernelOp{}
 	for _, stmt := range callable.Body {
 		switch s := stmt.(type) {
 		case *syntax.LetStmt:
-			exprOps, err := lowerKernelExpr(s.Expr, s.Name, kernels)
+			exprOps, err := lowerKernelExpr(s.Expr, s.Name, kernels, consts)
 			if err != nil {
 				return nil, err
 			}
@@ -2585,14 +2891,14 @@ func lowerKernelBody(callable *syntax.CallableDecl, resultName string, kernels m
 				ops = append(ops, lir.KernelOp{Kind: lir.KernelOpReturn, Op: "return", Outputs: []string{ident.Name}})
 				continue
 			}
-			exprOps, err := lowerKernelExpr(s.Expr, resultName, kernels)
+			exprOps, err := lowerKernelExpr(s.Expr, resultName, kernels, consts)
 			if err != nil {
 				return nil, err
 			}
 			ops = append(ops, exprOps...)
 			ops = append(ops, lir.KernelOp{Kind: lir.KernelOpReturn, Op: "return", Outputs: []string{resultName}})
 		case *syntax.ExprStmt:
-			exprOps, err := lowerKernelExpr(s.Expr, "", kernels)
+			exprOps, err := lowerKernelExpr(s.Expr, "", kernels, consts)
 			if err != nil {
 				return nil, err
 			}
@@ -2602,11 +2908,35 @@ func lowerKernelBody(callable *syntax.CallableDecl, resultName string, kernels m
 	return ops, nil
 }
 
-func lowerKernelExpr(expr syntax.Expr, output string, kernels map[string]bool) ([]lir.KernelOp, error) {
+func lowerKernelExpr(expr syntax.Expr, output string, kernels map[string]bool, consts map[string]string) ([]lir.KernelOp, error) {
 	switch e := expr.(type) {
 	case *syntax.IdentExpr:
 		return nil, nil
 	case *syntax.BinaryExpr:
+		leftScalar, leftIsScalar := scalarExprValue(e.Left, consts)
+		rightScalar, rightIsScalar := scalarExprValue(e.Right, consts)
+		if leftIsScalar || rightIsScalar {
+			scalar := rightScalar
+			side := "rhs"
+			tensorExpr := e.Left
+			if leftIsScalar {
+				scalar = leftScalar
+				side = "lhs"
+				tensorExpr = e.Right
+			}
+			return []lir.KernelOp{{
+				Kind:    lir.KernelOpBuiltin,
+				Name:    output,
+				Op:      "scalar_binary",
+				Inputs:  []string{exprName(tensorExpr)},
+				Outputs: maybeOutput(output),
+				Attributes: map[string]string{
+					"op":     e.Op,
+					"scalar": scalar,
+					"side":   side,
+				},
+			}}, nil
+		}
 		return []lir.KernelOp{{
 			Kind:    lir.KernelOpPointwise,
 			Name:    output,
@@ -2634,8 +2964,12 @@ func kernelOpForCall(call *syntax.CallExpr, output string, kernels map[string]bo
 		attrs["num_attention_heads"] = fmt.Sprintf("%d", heads)
 	}
 	switch call.Callee {
-	case "normalize", "rmsnorm", "layernorm", "softmax", "masked_softmax", "dot", "cosine", "l2_distance", "mean_pool":
+	case "normalize", "rmsnorm", "layernorm", "softmax", "masked_softmax", "dot", "cosine", "l2_distance", "mean_pool", "maxsim", "retention_loss", "routed_topk", "kl_retention_loss":
 		kind = lir.KernelOpReduce
+	case "softcap_swiglu":
+		kind = lir.KernelOpPointwise
+	case "lora_linear":
+		kind = lir.KernelOpBuiltin
 	case "rope", "dequant", "gather", "kv_read", "kv_write":
 		kind = lir.KernelOpBuiltin
 	default:
@@ -2649,13 +2983,105 @@ func kernelOpForCall(call *syntax.CallExpr, output string, kernels map[string]bo
 	if call.Callee == "softmax" || call.Callee == "masked_softmax" {
 		attrs["axis"] = "-1"
 	}
+	inputs := exprArgNames(call.Args)
+	switch call.Callee {
+	case "softcap_swiglu":
+		if len(call.Args) > 2 {
+			inputs = exprArgNames(call.Args[:2])
+			for key, value := range scalarArgAttrs(call, []string{"gate_cap", "up_cap"}) {
+				attrs[key] = value
+			}
+		}
+	case "lora_linear":
+		if len(call.Args) > 4 {
+			inputs = exprArgNames(call.Args[:4])
+			for key, value := range scalarArgAttrs(call, []string{"scale"}) {
+				attrs[key] = value
+			}
+		}
+	case "routed_topk":
+		if len(call.Args) > 2 {
+			inputs = exprArgNames(call.Args[:2])
+			attrs["k"] = exprName(call.Args[2])
+			if len(call.Args) > 3 {
+				attrs["scale"] = exprName(call.Args[3])
+			}
+		}
+	case "kl_retention_loss":
+		if len(call.Args) > 2 {
+			inputs = exprArgNames(call.Args[:2])
+			for key, value := range scalarArgAttrs(call, []string{"temperature"}) {
+				attrs[key] = value
+			}
+		}
+	}
 	return lir.KernelOp{
 		Kind:       kind,
 		Name:       output,
 		Op:         opName,
-		Inputs:     exprArgNames(call.Args),
+		Inputs:     inputs,
 		Outputs:    maybeOutput(output),
 		Attributes: attrs,
+	}
+}
+
+func prefixLen(count, total int) int {
+	if count < total {
+		return count
+	}
+	return total
+}
+
+func scalarArgAttrs(call *syntax.CallExpr, names []string) map[string]string {
+	attrs := map[string]string{}
+	for i, name := range names {
+		idx := len(call.Args) - len(names) + i
+		if idx >= 0 && idx < len(call.Args) {
+			attrs[name] = exprName(call.Args[idx])
+		}
+	}
+	return attrs
+}
+
+func synthesizeTensorPrefixBuiltinKernel(call *syntax.CallExpr, argTypes []hir.Type, out hir.Type, tensorInputs []string, attrs map[string]string) lir.Kernel {
+	tensorCount := len(tensorInputs)
+	if tensorCount > len(argTypes) {
+		tensorCount = len(argTypes)
+	}
+	inputs := make([]lir.Value, 0, tensorCount)
+	tensorNames := make([]string, 0, tensorCount)
+	seen := map[string]bool{}
+	for i := 0; i < tensorCount; i++ {
+		name := sanitizeTempName(tensorInputs[i])
+		if seen[name] {
+			name = fmt.Sprintf("input%d", i)
+			for seen[name] {
+				name += "_"
+			}
+		}
+		seen[name] = true
+		tensorNames = append(tensorNames, name)
+		inputs = append(inputs, lowerLIRValue(name, argTypes[i]))
+	}
+	resultName := "result"
+	bodyOp := kernelOpForCall(call, resultName, nil)
+	bodyOp.Inputs = tensorNames
+	if bodyOp.Attributes == nil {
+		bodyOp.Attributes = map[string]string{}
+	}
+	for key, value := range attrs {
+		bodyOp.Attributes[key] = value
+	}
+	body := []lir.KernelOp{
+		bodyOp,
+		{Kind: lir.KernelOpReturn, Op: "return", Outputs: []string{resultName}},
+	}
+	return lir.Kernel{
+		Name:    call.Callee,
+		Inputs:  inputs,
+		Outputs: []lir.Value{lowerLIRValue(resultName, out)},
+		Hints:   scheduleHintsForKernel(call.Callee, body),
+		Body:    body,
 	}
 }
 
@@ -2683,9 +3109,9 @@ func synthesizeBuiltinKernel(call *syntax.CallExpr, argTypes []hir.Type, out hir
 	}
 }
 
-func synthesizeBinaryKernel(expr *syntax.BinaryExpr, out hir.Type, env map[string]hir.Type) lir.Kernel {
-	leftType, leftErr := inferExprType(expr.Left, env)
-	rightType, rightErr := inferExprType(expr.Right, env)
+func synthesizeBinaryKernel(expr *syntax.BinaryExpr, out hir.Type, env map[string]hir.Type, consts map[string]string) lir.Kernel {
+	leftType, leftErr := inferExprType(expr.Left, env, consts)
+	rightType, rightErr := inferExprType(expr.Right, env, consts)
 	inputs := []lir.Value{}
 	if leftErr == nil {
 		inputs = append(inputs, lowerLIRValue("lhs", leftType))
@@ -2710,6 +3136,32 @@ func synthesizeBinaryKernel(expr *syntax.BinaryExpr, out hir.Type, env map[strin
 	return lir.Kernel{
 		Name:    name,
 		Inputs:  inputs,
+		Outputs: []lir.Value{lowerLIRValue("result", out)},
+		Hints:   scheduleHintsForKernel(name, body),
+		Body:    body,
+	}
+}
+
+func synthesizeScalarBinaryKernel(expr *syntax.BinaryExpr, out hir.Type, scalar, side string) lir.Kernel {
+	name := scalarBinaryKernelName(expr.Op, side, scalar)
+	body := []lir.KernelOp{
+		{
+			Kind:    lir.KernelOpBuiltin,
+			Name:    "result",
+			Op:      "scalar_binary",
+			Inputs:  []string{"input"},
+			Outputs: []string{"result"},
+			Attributes: map[string]string{
+				"op":     expr.Op,
+				"scalar": scalar,
+				"side":   side,
+			},
+		},
+		{Kind: lir.KernelOpReturn, Op: "return", Outputs: []string{"result"}},
+	}
+	return lir.Kernel{
+		Name:    name,
+		Inputs:  []lir.Value{lowerLIRValue("input", out)},
 		Outputs: []lir.Value{lowerLIRValue("result", out)},
 		Hints:   scheduleHintsForKernel(name, body),
 		Body:    body,
@@ -2797,6 +3249,20 @@ func topKLiteralExpr(expr syntax.Expr) (int, bool) {
 		return 0, false
 	}
 	return value, true
+}
+
+func routedTopKDimExpr(expr syntax.Expr, consts map[string]string) string {
+	if text, ok := scalarExprValue(expr, consts); ok {
+		value, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+		if err == nil && value > 0 && value == float64(int(value)) {
+			return fmt.Sprintf("%d", int(value))
+		}
+		return "k"
+	}
+	if ident, ok := expr.(*syntax.IdentExpr); ok {
+		return ident.Name
+	}
+	return "k"
 }
 
 func compactMultiheadAttentionHeads(callee string) (int, bool) {

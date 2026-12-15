@@ -14,8 +14,11 @@ type cachedLoad struct {
 	native   map[string]backend.NativeKernelProgram
 }
 
-// Backend is a backend-owned host fallback executor for newly added GPU APIs
-// while their device runtimes are still being implemented.
+// KernelOverride can promote a kernel while preserving the host fallback for
+// operators and tensor layouts it does not handle.
+type KernelOverride func(context.Context, eosartifact.Kernel, []*backend.Tensor) (backend.KernelDispatchResult, bool, error)
+
+// Backend loads symbolic plans with optional native dispatch and host fallbacks.
 type Backend struct {
 	kind        eosartifact.BackendKind
 	label       string
@@ -23,10 +26,17 @@ type Backend struct {
 	loadCache   map[string]cachedLoad
 	cacheHits   int
 	cacheMisses int
+	kernel      KernelOverride
+	step        backend.StepDispatcher
 }
 
 func New(kind eosartifact.BackendKind, label string) *Backend {
-	return &Backend{kind: kind, label: label, loadCache: map[string]cachedLoad{}}
+	return NewWithDispatch(kind, label, nil, nil)
+}
+
+// NewWithDispatch keeps the normal plan loader and enables selected native ops.
+func NewWithDispatch(kind eosartifact.BackendKind, label string, kernel KernelOverride, step backend.StepDispatcher) *Backend {
+	return &Backend{kind: kind, label: label, loadCache: map[string]cachedLoad{}, kernel: kernel, step: step}
 }
 
 func (b *Backend) Kind() eosartifact.BackendKind {
@@ -67,7 +77,7 @@ func (b *Backend) load(_ context.Context, mod *eosartifact.Module, weights map[s
 	}
 	if cacheKey != "" {
 		if cached, ok := b.cachedLoad(cacheKey); ok {
-			return &executor{kind: b.kind, label: b.label, module: mod, weights: weights, compiled: cached.compiled, native: cached.native}, nil
+			return &executor{kind: b.kind, label: b.label, module: mod, weights: weights, compiled: cached.compiled, native: cached.native, kernel: b.kernel, step: b.step}, nil
 		}
 	}
 	compiled, err := backend.CompileVariants(mod, b.kind)
@@ -91,7 +101,7 @@ func (b *Backend) load(_ context.Context, mod *eosartifact.Module, weights map[s
 	if cacheKey != "" {
 		b.storeCachedLoad(cacheKey, cachedLoad{compiled: compiled, native: native})
 	}
-	return &executor{kind: b.kind, label: b.label, module: mod, weights: weights, compiled: compiled, native: native}, nil
+	return &executor{kind: b.kind, label: b.label, module: mod, weights: weights, compiled: compiled, native: native, kernel: b.kernel, step: b.step}, nil
 }
 
 func (b *Backend) cachedLoad(cacheKey string) (cachedLoad, bool) {
@@ -119,6 +129,8 @@ type executor struct {
 	weights  map[string]backend.WeightBinding
 	compiled map[string]backend.CompiledKernel
 	native   map[string]backend.NativeKernelProgram
+	kernel   KernelOverride
+	step     backend.StepDispatcher
 }
 
 func (e *executor) Backend() eosartifact.BackendKind {
@@ -129,7 +141,12 @@ func (e *executor) Run(ctx context.Context, req backend.Request) (backend.Result
 	return backend.ExecuteSymbolic(ctx, e.module, e.weights, e.compiled, e.dispatchKernel, e.dispatchStep, e.kind, req)
 }
 
-func (e *executor) dispatchKernel(_ context.Context, kernel eosartifact.Kernel, inputs []*backend.Tensor) (backend.KernelDispatchResult, error) {
+func (e *executor) dispatchKernel(ctx context.Context, kernel eosartifact.Kernel, inputs []*backend.Tensor) (backend.KernelDispatchResult, error) {
+	if e.kernel != nil {
+		if result, handled, err := e.kernel(ctx, kernel, inputs); handled || err != nil {
+			return result, err
+		}
+	}
 	prog, ok := e.native[kernel.Name]
 	if !ok {
 		return backend.KernelDispatchResult{}, fmt.Errorf("%s kernel %q is not compiled", e.label, kernel.Name)
@@ -150,7 +167,10 @@ func (e *executor) dispatchKernel(_ context.Context, kernel eosartifact.Kernel, 
 	}, nil
 }
 
-func (e *executor) dispatchStep(context.Context, eosartifact.Step, eosartifact.ValueType, []*backend.Tensor) (backend.StepDispatchResult, bool, error) {
+func (e *executor) dispatchStep(ctx context.Context, step eosartifact.Step, output eosartifact.ValueType, inputs []*backend.Tensor) (backend.StepDispatchResult, bool, error) {
+	if e.step != nil {
+		return e.step(ctx, step, output, inputs)
+	}
 	return backend.StepDispatchResult{}, false, nil
 }
 

@@ -31,17 +31,17 @@ import copy
 import hashlib
 import json
 import math
-import os
 import random
 import sys
-import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import save_file as save_safetensors
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
@@ -496,14 +496,43 @@ def build_model2vec_svd_init(
     return tok, projected, init_w
 
 
+def load_static_seed(path: Path, dim: int) -> tuple[Any, torch.Tensor, torch.Tensor]:
+    """Read a local WordPiece seed, keeping token IDs and effective weights intact."""
+    from safetensors.torch import load_file
+
+    meta = json.loads((path / "eos_static_embedder_weights.json").read_text(encoding="utf-8"))
+    vocab_path = path / "vocab.json"
+    st_path = path / "eos_static_embedder.safetensors"
+    if meta["vocab_sha256"] != sha256_file(vocab_path) or meta["safetensors_sha256"] != sha256_file(st_path):
+        raise ValueError("static seed SHA-256 mismatch")
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    vocab = json.loads(vocab_path.read_text(encoding="utf-8"))
+    if tokenizer.get_vocab() != vocab or set(vocab.values()) != set(range(len(vocab))):
+        raise ValueError("static seed tokenizer IDs differ from vocab.json")
+    tensors = load_file(str(st_path))
+    emb = tensors["token_embeddings.weight"].float()
+    weights = tensors["token_weights"].float()
+    if emb.shape != (len(vocab), dim) or weights.shape != (len(vocab),):
+        raise ValueError("invalid static seed shape, check --static-dim")
+    if not torch.isfinite(emb).all() or not torch.isfinite(weights).all() or (weights <= 0).any():
+        raise ValueError("expected finite seed tensors and positive token weights")
+    # StaticEmbedderStudent applies softplus on every forward pass.
+    return tokenizer, emb, weights + torch.log(-torch.expm1(-weights))
+
+
 def run_static_mode(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rows = load_teacher_cache(args.teacher_cache, max_rows=args.max_rows)
     dataset = TeacherDistillDataset(rows)
 
-    tokenizer, init_emb, init_w = build_model2vec_svd_init(
-        args.teacher_model, output_dim=args.static_dim, device=device
-    )
+    seed_hash = None
+    if args.static_init:
+        tokenizer, init_emb, init_w = load_static_seed(args.static_init, args.static_dim)
+        seed_hash = sha256_file(args.static_init / "eos_static_embedder_weights.json")
+    else:
+        tokenizer, init_emb, init_w = build_model2vec_svd_init(
+            args.teacher_model, output_dim=args.static_dim, device=device
+        )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token or "[PAD]"
 
@@ -517,9 +546,12 @@ def run_static_mode(args: argparse.Namespace) -> None:
         positives = [b["positive"] for b in batch]
         k = min(len(b["negatives"]) for b in batch)
         negs = [n for b in batch for n in b["negatives"][:k]]
-        q_tok = tokenizer(queries, padding=True, truncation=True, max_length=args.max_length, return_tensors="pt")
-        p_tok = tokenizer(positives, padding=True, truncation=True, max_length=args.max_length, return_tensors="pt")
-        n_tok = tokenizer(negs, padding=True, truncation=True, max_length=args.max_length, return_tensors="pt")
+        # Native static WordPiece pooling does not insert CLS or SEP.
+        opts = dict(padding=True, truncation=True, max_length=args.max_length,
+                    return_tensors="pt", add_special_tokens=args.static_init is None)
+        q_tok = tokenizer(queries, **opts)
+        p_tok = tokenizer(positives, **opts)
+        n_tok = tokenizer(negs, **opts)
         t_pos = torch.tensor([b["reranker_pos_logit"] for b in batch], dtype=torch.float32)
         t_negs = torch.tensor([b["reranker_neg_logits"][:k] for b in batch], dtype=torch.float32)
         return {
@@ -563,6 +595,8 @@ def run_static_mode(args: argparse.Namespace) -> None:
     global_step = 0
     if args.resume and ckpt_path.exists():
         ckpt = torch.load(ckpt_path, map_location=device)
+        if ckpt.get("static_seed_sha256") != seed_hash:
+            raise ValueError("checkpoint and --static-init refer to different seeds")
         student.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         if "scheduler" in ckpt:
@@ -627,6 +661,7 @@ def run_static_mode(args: argparse.Namespace) -> None:
                 "epoch": epoch,
                 "global_step": global_step,
                 "model": student.state_dict(),
+                "static_seed_sha256": seed_hash,
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
             },
@@ -656,6 +691,7 @@ def run_static_mode(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "schema": "eos.static_embedder.v1",
+                "static_seed_sha256": seed_hash,
                 "vocab_size": int(weights.shape[0]),
                 "embedding_dim": int(weights.shape[1]),
                 "matryoshka_dims": mrl_dims,
@@ -737,6 +773,285 @@ def resolve_prompts(
     return prompts
 
 
+class DFlashGroupedDynamicConv(nn.Module):
+    """Grouped dynamic token-mixing convolution wrapping a BERT sublayer input/output."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        kernel_size: int,
+        group_size: int,
+        bidirectional: bool = True,
+    ) -> None:
+        super().__init__()
+        if kernel_size <= 0:
+            raise ValueError(f"kernel_size must be positive, got {kernel_size}")
+        if group_size <= 0 or hidden_size % group_size != 0:
+            raise ValueError(
+                f"hidden_size={hidden_size} must be divisible by group_size={group_size}"
+            )
+        if bidirectional and kernel_size % 2 == 0:
+            raise ValueError(f"bidirectional kernel_size must be odd, got {kernel_size}")
+        self.hidden_size = hidden_size
+        self.kernel_size = kernel_size
+        self.group_size = group_size
+        self.num_groups = hidden_size // group_size
+        self.bidirectional = bidirectional
+        self.center = kernel_size // 2 if bidirectional else kernel_size - 1
+        self.base_kernel = nn.Parameter(torch.zeros(2, kernel_size, hidden_size))
+        with torch.no_grad():
+            self.base_kernel[:, self.center, :].fill_(1.0)
+        self.kernel_proj = nn.Linear(
+            hidden_size, 2 * kernel_size * self.num_groups, bias=False
+        )
+        nn.init.zeros_(self.kernel_proj.weight)
+
+    def compute_delta(self, ctrl: torch.Tensor) -> torch.Tensor:
+        batch, tokens, _ = ctrl.shape
+        return self.kernel_proj(ctrl).view(
+            batch, tokens, 2, self.kernel_size, self.num_groups
+        )
+
+    def apply_side(
+        self,
+        src: torch.Tensor,
+        raw_delta: torch.Tensor,
+        side: int,
+        attention_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        batch, tokens, hidden = src.shape
+        if attention_mask is None:
+            mask = torch.ones((batch, tokens, 1), dtype=src.dtype, device=src.device)
+        else:
+            mask = (attention_mask > 0).to(dtype=src.dtype).unsqueeze(-1)
+        masked_src = src * mask
+        acc = torch.zeros_like(src, dtype=torch.float32)
+        base = self.base_kernel[side].to(dtype=torch.float32)
+        side_delta = raw_delta[:, :, side, :, :].to(dtype=torch.float32)
+        for k in range(self.kernel_size):
+            offset = k - self.center
+            if offset == 0:
+                shifted = masked_src
+            elif offset < 0:
+                shift = -offset
+                shifted = (
+                    F.pad(masked_src[:, : tokens - shift, :], (0, 0, shift, 0))
+                    if shift < tokens
+                    else torch.zeros_like(masked_src)
+                )
+            else:
+                shifted = (
+                    F.pad(masked_src[:, offset:, :], (0, 0, 0, offset))
+                    if offset < tokens
+                    else torch.zeros_like(masked_src)
+                )
+            dg = side_delta[:, :, k, :].repeat_interleave(self.group_size, dim=-1)
+            weight = base[k].view(1, 1, hidden) + dg
+            acc = acc + weight * shifted.to(dtype=torch.float32)
+        return (acc * mask.to(dtype=torch.float32)).to(dtype=src.dtype)
+
+
+class DFlashTapFusion(nn.Module):
+    """Gated normalized multi-layer tap fusion initialized as an exact identity."""
+
+    def __init__(self, hidden_size: int, num_taps: int, layer_norm_eps: float = 1e-12) -> None:
+        super().__init__()
+        self.fc = nn.Linear(num_taps * hidden_size, hidden_size)
+        self.norm = nn.LayerNorm(hidden_size, eps=layer_norm_eps)
+        self.gate = nn.Parameter(torch.zeros(hidden_size))
+
+    def forward(
+        self, final_hidden: torch.Tensor, tapped: list[torch.Tensor]
+    ) -> torch.Tensor:
+        concat = torch.cat(tapped, dim=-1)
+        fused = self.norm(self.fc(concat))
+        return final_hidden + torch.tanh(self.gate) * fused
+
+
+class DFlashBertLayer(nn.Module):
+    """Wrap an HF BertLayer with optional DFlash2 dynamic input/output convolutions."""
+
+    def __init__(
+        self,
+        layer: nn.Module,
+        hidden_size: int,
+        conv_kernel_size: int,
+        conv_group_size: int,
+        conv_bidirectional: bool,
+    ) -> None:
+        super().__init__()
+        self.attention = layer.attention
+        self.intermediate = layer.intermediate
+        self.output = layer.output
+        self.dflash_enabled = True
+        if conv_kernel_size > 0:
+            self.attention_conv: DFlashGroupedDynamicConv | None = (
+                DFlashGroupedDynamicConv(
+                    hidden_size, conv_kernel_size, conv_group_size, conv_bidirectional
+                )
+            )
+            self.mlp_conv: DFlashGroupedDynamicConv | None = DFlashGroupedDynamicConv(
+                hidden_size, conv_kernel_size, conv_group_size, conv_bidirectional
+            )
+        else:
+            self.attention_conv = None
+            self.mlp_conv = None
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        extended_attention_mask: torch.Tensor | None,
+        token_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        use_conv = self.dflash_enabled and self.attention_conv is not None and self.mlp_conv is not None
+        if use_conv:
+            assert self.attention_conv is not None and self.mlp_conv is not None
+            attn_delta = self.attention_conv.compute_delta(hidden_states)
+            attn_in = self.attention_conv.apply_side(hidden_states, attn_delta, 0, token_mask)
+        else:
+            attn_delta = None
+            attn_in = hidden_states
+
+        self_out, _ = self.attention.self(attn_in, attention_mask=extended_attention_mask)
+        attn_proj = self.attention.output.dropout(self.attention.output.dense(self_out))
+        if use_conv and attn_delta is not None:
+            assert self.attention_conv is not None
+            attn_proj = self.attention_conv.apply_side(attn_proj, attn_delta, 1, token_mask)
+        attention_layer = self.attention.output.LayerNorm(attn_proj + hidden_states)
+
+        if use_conv:
+            assert self.mlp_conv is not None
+            mlp_delta = self.mlp_conv.compute_delta(attention_layer)
+            mlp_in = self.mlp_conv.apply_side(attention_layer, mlp_delta, 0, token_mask)
+        else:
+            mlp_delta = None
+            mlp_in = attention_layer
+
+        inter = self.intermediate(mlp_in)
+        out_proj = self.output.dropout(self.output.dense(inter))
+        if use_conv and mlp_delta is not None:
+            assert self.mlp_conv is not None
+            out_proj = self.mlp_conv.apply_side(out_proj, mlp_delta, 1, token_mask)
+        return self.output.LayerNorm(out_proj + attention_layer)
+
+
+class DFlashBertModel(nn.Module):
+    """HF BertModel wrapper supporting DFlash2 dynamic convolutions and tap fusion."""
+
+    def __init__(
+        self,
+        bert: nn.Module,
+        conv_kernel_size: int = 0,
+        conv_group_size: int = 32,
+        conv_bidirectional: bool = True,
+        tap_layer_ids: list[int] | None = None,
+    ) -> None:
+        super().__init__()
+        self.bert = bert
+        self.config = bert.config
+        self.dflash_conv_kernel_size = conv_kernel_size
+        self.dflash_conv_group_size = conv_group_size
+        self.dflash_conv_bidirectional = conv_bidirectional
+        self.dflash_tap_layer_ids = list(tap_layer_ids or [])
+        self.dflash_enabled = True
+        self._gradient_checkpointing = False
+        self._gc_kwargs: dict[str, Any] = {"use_reentrant": False}
+
+        hidden_size = int(bert.config.hidden_size)
+        num_layers = int(bert.config.num_hidden_layers)
+        if conv_kernel_size > 0 and hidden_size % conv_group_size != 0:
+            raise ValueError(
+                f"hidden_size={hidden_size} must be divisible by dflash_conv_group_size={conv_group_size}"
+            )
+        prev_tap = -1
+        for tid in self.dflash_tap_layer_ids:
+            if tid < 0 or tid >= num_layers or tid <= prev_tap:
+                raise ValueError(
+                    f"dflash_tap_layers must be strictly increasing in [0, {num_layers}), got {self.dflash_tap_layer_ids}"
+                )
+            prev_tap = tid
+
+        for i in range(len(self.bert.encoder.layer)):
+            self.bert.encoder.layer[i] = DFlashBertLayer(
+                self.bert.encoder.layer[i],
+                hidden_size=hidden_size,
+                conv_kernel_size=conv_kernel_size,
+                conv_group_size=conv_group_size,
+                conv_bidirectional=conv_bidirectional,
+            )
+
+        if self.dflash_tap_layer_ids:
+            eps = float(getattr(bert.config, "layer_norm_eps", 1e-12))
+            self.dflash_tap_fusion: DFlashTapFusion | None = DFlashTapFusion(
+                hidden_size=hidden_size,
+                num_taps=len(self.dflash_tap_layer_ids),
+                layer_norm_eps=eps,
+            )
+        else:
+            self.dflash_tap_fusion = None
+
+    def set_dflash_enabled(self, enabled: bool) -> None:
+        self.dflash_enabled = enabled
+        for layer in self.bert.encoder.layer:
+            if isinstance(layer, DFlashBertLayer):
+                layer.dflash_enabled = enabled
+
+    def unfreeze_dflash_params(self) -> None:
+        for layer in self.bert.encoder.layer:
+            if isinstance(layer, DFlashBertLayer):
+                if layer.attention_conv is not None:
+                    layer.attention_conv.requires_grad_(True)
+                if layer.mlp_conv is not None:
+                    layer.mlp_conv.requires_grad_(True)
+        if self.dflash_tap_fusion is not None:
+            self.dflash_tap_fusion.requires_grad_(True)
+
+    def gradient_checkpointing_enable(
+        self, gradient_checkpointing_kwargs: dict[str, Any] | None = None
+    ) -> None:
+        self._gradient_checkpointing = True
+        if gradient_checkpointing_kwargs:
+            self._gc_kwargs = dict(gradient_checkpointing_kwargs)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        token_type_ids: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> SimpleNamespace:
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids)
+        if token_type_ids is None:
+            token_type_ids = torch.zeros_like(input_ids)
+        hidden_states = self.bert.embeddings(
+            input_ids=input_ids, token_type_ids=token_type_ids
+        )
+        extended_attention_mask = (
+            1.0 - attention_mask[:, None, None, :].to(dtype=hidden_states.dtype)
+        ) * torch.finfo(hidden_states.dtype).min
+
+        tap_set = set(self.dflash_tap_layer_ids)
+        tapped: list[torch.Tensor] = []
+        for idx, layer in enumerate(self.bert.encoder.layer):
+            if self._gradient_checkpointing and self.training:
+                hidden_states = torch_checkpoint(
+                    layer,
+                    hidden_states,
+                    extended_attention_mask,
+                    attention_mask,
+                    **self._gc_kwargs,
+                )
+            else:
+                hidden_states = layer(hidden_states, extended_attention_mask, attention_mask)
+            if self.dflash_enabled and idx in tap_set:
+                tapped.append(hidden_states)
+
+        if self.dflash_enabled and self.dflash_tap_fusion is not None:
+            hidden_states = self.dflash_tap_fusion(hidden_states, tapped)
+        return SimpleNamespace(last_hidden_state=hidden_states)
+
+
 class LoRALinear(nn.Module):
     """A frozen linear layer plus a trainable low-rank update."""
 
@@ -810,21 +1125,26 @@ def encode_anchor(
 ) -> torch.Tensor:
     was_training = model.training
     enabled = [adapter.enabled for adapter in adapters.values()]
+    was_dflash = getattr(model, "dflash_enabled", None)
     try:
         model.eval()
         for adapter in adapters.values():
             adapter.enabled = False
+        if isinstance(model, DFlashBertModel):
+            model.set_dflash_enabled(False)
         return torch.cat([encode_embeddings(model, batch, pooling) for batch in token_batches])
     finally:
         for adapter, was_enabled in zip(adapters.values(), enabled):
             adapter.enabled = was_enabled
+        if isinstance(model, DFlashBertModel) and was_dflash is not None:
+            model.set_dflash_enabled(was_dflash)
         model.train(was_training)
 
 
 def save_eos_bert_model(model: nn.Module, export_dir: Path) -> None:
     """Write weights and config for the Eos BERT importer."""
     cfg = model.config
-    cfg_dict = {
+    cfg_dict: dict[str, Any] = {
         "architectures": ["BertModel"],
         "model_type": "bert",
         "vocab_size": int(cfg.vocab_size),
@@ -841,6 +1161,12 @@ def save_eos_bert_model(model: nn.Module, export_dir: Path) -> None:
         "position_embedding_type": "absolute",
         "pad_token_id": int(getattr(cfg, "pad_token_id", 0) or 0),
     }
+    if getattr(model, "dflash_conv_kernel_size", 0) > 0:
+        cfg_dict["dflash_conv_kernel_size"] = int(model.dflash_conv_kernel_size)
+        cfg_dict["dflash_conv_group_size"] = int(model.dflash_conv_group_size)
+        cfg_dict["dflash_conv_bidirectional"] = bool(model.dflash_conv_bidirectional)
+    if getattr(model, "dflash_tap_layer_ids", None):
+        cfg_dict["dflash_tap_layer_ids"] = [int(i) for i in model.dflash_tap_layer_ids]
     (export_dir / "config.json").write_text(
         json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8"
     )
@@ -851,7 +1177,11 @@ def save_eos_bert_model(model: nn.Module, export_dir: Path) -> None:
         clean_name = name[5:] if name.startswith("bert.") else name
         if clean_name == "embeddings.position_ids":
             continue
-        state[clean_name] = tensor.detach().cpu().float().contiguous()
+        value = tensor.detach().cpu().float().contiguous()
+        # The native BERT reader expects a separate tensor for each logical layer.
+        if getattr(cfg, "share_encoder_layers", False) and clean_name.startswith("encoder.layer."):
+            value = value.clone()
+        state[clean_name] = value
 
     save_safetensors(state, str(export_dir / "model.safetensors"))
 
@@ -937,6 +1267,17 @@ def export_transformer_snapshot(
     )
 
 
+def share_encoder_layers(model: nn.Module) -> None:
+    """Train one block across all logical layers of a fresh Omni seed."""
+    cfg = model.config
+    if cfg.model_type != "bert" or not getattr(cfg, "omni_seed", False) or cfg.num_hidden_layers < 2:
+        raise ValueError("--share-encoder-layers requires a fresh multi-layer BERT from build_omni_seed.py")
+    layers = model.encoder.layer
+    for i in range(1, len(layers)):
+        layers[i] = layers[0]
+    cfg.share_encoder_layers = True
+
+
 def run_mini_mode(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rows = load_teacher_cache(args.teacher_cache, max_rows=args.max_rows)
@@ -950,9 +1291,26 @@ def run_mini_mode(args: argparse.Namespace) -> None:
     if args.num_layers > 0 and args.num_layers < config.num_hidden_layers:
         config.num_hidden_layers = args.num_layers
     model = AutoModel.from_pretrained(args.student_model, config=config)
+    if args.share_encoder_layers:
+        share_encoder_layers(model)
     prompts = resolve_prompts(
         args.student_model, args.auto_prompts, args.query_prefix, args.document_prefix
     )
+    tap_layer_ids: list[int] = []
+    if args.dflash_tap_layers:
+        tap_layer_ids = sorted(
+            {int(tok.strip()) for tok in args.dflash_tap_layers.split(",") if tok.strip()}
+        )
+    if args.dflash_conv_kernel_size > 0 or tap_layer_ids:
+        if is_qwen3 or args.export_format != "hf_bert":
+            raise ValueError("DFlash2 modules in mini mode require an hf_bert BERT student")
+        model = DFlashBertModel(
+            model,
+            conv_kernel_size=args.dflash_conv_kernel_size,
+            conv_group_size=args.dflash_conv_group_size,
+            conv_bidirectional=not args.dflash_conv_causal,
+            tap_layer_ids=tap_layer_ids,
+        )
     if args.lora_r > 0:
         model.float()
     model.to(device)
@@ -968,10 +1326,13 @@ def run_mini_mode(args: argparse.Namespace) -> None:
             )
         targets = [name.strip() for name in target_spec.split(",") if name.strip()]
         adapters = inject_lora(model, args.lora_r, args.lora_alpha, targets)
+        if isinstance(model, DFlashBertModel):
+            model.unfreeze_dflash_params()
 
     anchor_model = None
     if args.anchor_weight > 0:
-        anchor_model = model if adapters else copy.deepcopy(model).requires_grad_(False).eval()
+        has_adapters = bool(adapters) or isinstance(model, DFlashBertModel)
+        anchor_model = model if has_adapters else copy.deepcopy(model).requires_grad_(False).eval()
 
     if is_qwen3 or (args.gradient_checkpointing and adapters):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -1038,6 +1399,7 @@ def run_mini_mode(args: argparse.Namespace) -> None:
             {
                 "epoch": ep,
                 "step_in_epoch": step_in_ep,
+                "share_encoder_layers": args.share_encoder_layers,
                 "done_epoch": done_ep,
                 "global_step": global_step,
                 "model": model.state_dict(),
@@ -1050,6 +1412,8 @@ def run_mini_mode(args: argparse.Namespace) -> None:
 
     if args.resume and ckpt_path.exists():
         ckpt = torch.load(ckpt_path, map_location="cpu")
+        if ckpt.get("share_encoder_layers", False) != args.share_encoder_layers:
+            raise ValueError("checkpoint disagrees with --share-encoder-layers")
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         if "scheduler" in ckpt:
@@ -1193,6 +1557,9 @@ def parse_args() -> argparse.Namespace:
         help="Layer cap. Defaults to 6 in legacy mini mode and full depth for LoRA or decoder export. Use 0 for full depth.",
     )
     parser.add_argument("--static-dim", type=int, default=256)
+    parser.add_argument("--static-init", type=Path, help="Local static_export from build_omni_seed.py")
+    parser.add_argument("--share-encoder-layers", action="store_true",
+                        help="Train one shared block in a fresh Omni BERT seed, expanded on export")
     parser.add_argument(
         "--pooling", choices=("masked_mean", "cls", "last_token"),
         help="Defaults to masked_mean for mini and last_token for qwen3.",
@@ -1208,6 +1575,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lora-alpha", type=float, default=16.0, help="Scale the LoRA update by alpha divided by rank.")
     parser.add_argument("--lora-targets", help="Comma-separated linear layer names or suffixes. Defaults depend on the model.")
     parser.add_argument("--anchor-weight", type=float, default=0.0, help="Weight of the frozen warm-start embedding loss.")
+    parser.add_argument("--dflash-conv-kernel-size", type=int, default=0, help="DFlash2 grouped dynamic convolution kernel size (0 disables).")
+    parser.add_argument("--dflash-conv-group-size", type=int, default=32, help="Channel group size for DFlash2 grouped dynamic convolutions.")
+    parser.add_argument("--dflash-conv-causal", action="store_true", help="Use causal window instead of bidirectional symmetric window.")
+    parser.add_argument("--dflash-tap-layers", default="", help="Comma-separated 0-based encoder layer indices for gated tap fusion.")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--max-length", type=int, default=256)
@@ -1237,6 +1608,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--save-every-steps", type=int, default=500, help="Atomic mid-epoch checkpoint interval in steps (0 disables).")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if args.static_init and args.mode != "static":
+        parser.error("--static-init requires --mode static")
     if args.lora_r < 0:
         parser.error("--lora-r must be non-negative")
     qwen3 = args.mode == "qwen3"
@@ -1249,6 +1622,11 @@ def parse_args() -> argparse.Namespace:
     if args.num_layers is None:
         full_depth = qwen3 or args.lora_r > 0 or args.export_format == "hf_decoder"
         args.num_layers = 0 if full_depth else 6
+    if args.share_encoder_layers and (
+        args.mode != "mini" or args.export_format != "hf_bert" or args.lora_r
+        or args.dflash_conv_kernel_size or args.dflash_tap_layers
+    ):
+        parser.error("--share-encoder-layers requires full-parameter mini training without DFlash")
     return args
 
 

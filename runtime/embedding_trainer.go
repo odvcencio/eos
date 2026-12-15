@@ -382,6 +382,12 @@ type embeddingSequenceState struct {
 	ffnResidualBinding  string
 	projected           []float32
 	projectedBinding    string
+	attnDelta           []float32
+	attnIn              []float32
+	attnOutputPreConv   []float32
+	mlpDelta            []float32
+	mlpIn               []float32
+	ffnOutputPreConv    []float32
 	normalized          []float32
 	pooled              []float32
 	skipUnboundActAccel bool
@@ -425,10 +431,13 @@ type embeddingSequenceState struct {
 }
 
 type embeddingEncodedSequence struct {
-	layers []*embeddingSequenceState
-	pooled []float32
-	tokens []int32
-	role   int32
+	layers      []*embeddingSequenceState
+	pooled      []float32
+	finalHidden []float32
+	tapCache    dflashTapFusionCache
+	tapEnabled  bool
+	tokens      []int32
+	role        int32
 }
 
 func (s *embeddingEncodedSequence) finalLayer() *embeddingSequenceState {
@@ -451,20 +460,24 @@ type embeddingForwardWeights struct {
 }
 
 type compactEmbeddingForwardLayer struct {
-	attnQName      string
-	attnKName      string
-	attnVName      string
-	attnOName      string
-	ffnUpName      string
-	ffnDownName    string
-	attnQ          *backend.Tensor
-	attnK          *backend.Tensor
-	attnV          *backend.Tensor
-	attnO          *backend.Tensor
-	ffnUp          *backend.Tensor
-	ffnDown        *backend.Tensor
-	attentionHeads int
-	headDim        int
+	attnQName          string
+	attnKName          string
+	attnVName          string
+	attnOName          string
+	ffnUpName          string
+	ffnDownName        string
+	attnQ              *backend.Tensor
+	attnK              *backend.Tensor
+	attnV              *backend.Tensor
+	attnO              *backend.Tensor
+	ffnUp              *backend.Tensor
+	ffnDown            *backend.Tensor
+	attnConvBaseKernel *backend.Tensor
+	attnConvKernelProj *backend.Tensor
+	mlpConvBaseKernel  *backend.Tensor
+	mlpConvKernelProj  *backend.Tensor
+	attentionHeads     int
+	headDim            int
 }
 
 type compactEmbeddingForwardWeights struct {
@@ -473,6 +486,11 @@ type compactEmbeddingForwardWeights struct {
 	layers               []compactEmbeddingForwardLayer
 	outputProjectionName string
 	outputProjection     *backend.Tensor
+	tapFCWeight          *backend.Tensor
+	tapFCBias            *backend.Tensor
+	tapNormWeight        *backend.Tensor
+	tapNormBias          *backend.Tensor
+	tapGate              *backend.Tensor
 }
 
 func compactTrainForwardConfigurationEqual(current, next *compactEmbeddingForwardWeights) bool {
@@ -510,12 +528,16 @@ func compactTrainTensorShapeEqual(left, right *backend.Tensor) bool {
 }
 
 type compactEmbeddingGradLayer struct {
-	attnQ   []float32
-	attnK   []float32
-	attnV   []float32
-	attnO   []float32
-	ffnUp   []float32
-	ffnDown []float32
+	attnQ              []float32
+	attnK              []float32
+	attnV              []float32
+	attnO              []float32
+	ffnUp              []float32
+	ffnDown            []float32
+	attnConvBaseKernel []float32
+	attnConvKernelProj []float32
+	mlpConvBaseKernel  []float32
+	mlpConvKernelProj  []float32
 }
 
 type compactEmbeddingGradState struct {
@@ -523,6 +545,11 @@ type compactEmbeddingGradState struct {
 	role             []float32
 	layers           []compactEmbeddingGradLayer
 	outputProjection []float32
+	tapFCWeight      []float32
+	tapFCBias        []float32
+	tapNormWeight    []float32
+	tapNormBias      []float32
+	tapGate          []float32
 }
 
 type embeddingTrainerParams struct {
@@ -1328,9 +1355,30 @@ func compactTrainStateOptimizerItems(state *CompactEmbeddingTrainState) []*Compa
 			&layer.FFNUp,
 			&layer.FFNDown,
 		)
+		for _, opt := range []*CompactEmbeddingTrainTensor{
+			layer.AttentionConvBaseKernel,
+			layer.AttentionConvKernelProj,
+			layer.MLPConvBaseKernel,
+			layer.MLPConvKernelProj,
+		} {
+			if opt != nil {
+				items = append(items, opt)
+			}
+		}
 	}
 	if state.OutputProjection != nil {
 		items = append(items, state.OutputProjection)
+	}
+	for _, opt := range []*CompactEmbeddingTrainTensor{
+		state.TapFusionFCWeight,
+		state.TapFusionFCBias,
+		state.TapFusionNormWeight,
+		state.TapFusionNormBias,
+		state.TapFusionGate,
+	} {
+		if opt != nil {
+			items = append(items, opt)
+		}
 	}
 	return items
 }
@@ -3347,12 +3395,16 @@ func (t *EmbeddingTrainer) exportCompactInferenceWeights() (map[string]*backend.
 		return nil, fmt.Errorf("compact embedding trainer is not initialized")
 	}
 	out := map[string]*backend.Tensor{}
-	add := func(item CompactEmbeddingTrainTensor) error {
+	add := func(item CompactEmbeddingTrainTensor, optionalModuleParam bool) error {
 		if item.Name == "" || item.Tensor == nil {
 			return nil
 		}
 		param, err := requireModuleTensorParam(t.module, item.Name)
 		if err != nil {
+			if optionalModuleParam {
+				out[item.Name] = tensorAsMasterF32(item.Tensor).Clone()
+				return nil
+			}
 			return err
 		}
 		tensor, err := exportTensorForParam(param, item.Tensor)
@@ -3362,11 +3414,11 @@ func (t *EmbeddingTrainer) exportCompactInferenceWeights() (map[string]*backend.
 		out[item.Name] = tensor
 		return nil
 	}
-	if err := add(t.compactState.TokenEmbedding); err != nil {
+	if err := add(t.compactState.TokenEmbedding, false); err != nil {
 		return nil, err
 	}
 	if t.compactState.RoleEmbedding != nil {
-		if err := add(*t.compactState.RoleEmbedding); err != nil {
+		if err := add(*t.compactState.RoleEmbedding, false); err != nil {
 			return nil, err
 		}
 	}
@@ -3379,14 +3431,39 @@ func (t *EmbeddingTrainer) exportCompactInferenceWeights() (map[string]*backend.
 			layer.FFNUp,
 			layer.FFNDown,
 		} {
-			if err := add(item); err != nil {
+			if err := add(item, false); err != nil {
 				return nil, err
+			}
+		}
+		for _, opt := range []*CompactEmbeddingTrainTensor{
+			layer.AttentionConvBaseKernel,
+			layer.AttentionConvKernelProj,
+			layer.MLPConvBaseKernel,
+			layer.MLPConvKernelProj,
+		} {
+			if opt != nil {
+				if err := add(*opt, true); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 	if t.compactState.OutputProjection != nil {
-		if err := add(*t.compactState.OutputProjection); err != nil {
+		if err := add(*t.compactState.OutputProjection, false); err != nil {
 			return nil, err
+		}
+	}
+	for _, opt := range []*CompactEmbeddingTrainTensor{
+		t.compactState.TapFusionFCWeight,
+		t.compactState.TapFusionFCBias,
+		t.compactState.TapFusionNormWeight,
+		t.compactState.TapFusionNormBias,
+		t.compactState.TapFusionGate,
+	} {
+		if opt != nil {
+			if err := add(*opt, true); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil
@@ -3744,7 +3821,7 @@ func newCompactEmbeddingGradState(state *CompactEmbeddingTrainState) *compactEmb
 		grads.role = make([]float32, tensorDataLen(state.RoleEmbedding.Tensor))
 	}
 	for i, layer := range state.Layers {
-		grads.layers[i] = compactEmbeddingGradLayer{
+		gl := compactEmbeddingGradLayer{
 			attnQ:   make([]float32, tensorDataLen(layer.AttentionQuery.Tensor)),
 			attnK:   make([]float32, tensorDataLen(layer.AttentionKey.Tensor)),
 			attnV:   make([]float32, tensorDataLen(layer.AttentionValue.Tensor)),
@@ -3752,9 +3829,37 @@ func newCompactEmbeddingGradState(state *CompactEmbeddingTrainState) *compactEmb
 			ffnUp:   make([]float32, tensorDataLen(layer.FFNUp.Tensor)),
 			ffnDown: make([]float32, tensorDataLen(layer.FFNDown.Tensor)),
 		}
+		if layer.AttentionConvBaseKernel != nil {
+			gl.attnConvBaseKernel = make([]float32, tensorDataLen(layer.AttentionConvBaseKernel.Tensor))
+		}
+		if layer.AttentionConvKernelProj != nil {
+			gl.attnConvKernelProj = make([]float32, tensorDataLen(layer.AttentionConvKernelProj.Tensor))
+		}
+		if layer.MLPConvBaseKernel != nil {
+			gl.mlpConvBaseKernel = make([]float32, tensorDataLen(layer.MLPConvBaseKernel.Tensor))
+		}
+		if layer.MLPConvKernelProj != nil {
+			gl.mlpConvKernelProj = make([]float32, tensorDataLen(layer.MLPConvKernelProj.Tensor))
+		}
+		grads.layers[i] = gl
 	}
 	if state.OutputProjection != nil {
 		grads.outputProjection = make([]float32, tensorDataLen(state.OutputProjection.Tensor))
+	}
+	if state.TapFusionFCWeight != nil {
+		grads.tapFCWeight = make([]float32, tensorDataLen(state.TapFusionFCWeight.Tensor))
+	}
+	if state.TapFusionFCBias != nil {
+		grads.tapFCBias = make([]float32, tensorDataLen(state.TapFusionFCBias.Tensor))
+	}
+	if state.TapFusionNormWeight != nil {
+		grads.tapNormWeight = make([]float32, tensorDataLen(state.TapFusionNormWeight.Tensor))
+	}
+	if state.TapFusionNormBias != nil {
+		grads.tapNormBias = make([]float32, tensorDataLen(state.TapFusionNormBias.Tensor))
+	}
+	if state.TapFusionGate != nil {
+		grads.tapGate = make([]float32, tensorDataLen(state.TapFusionGate.Tensor))
 	}
 	return grads
 }
@@ -3770,9 +3875,30 @@ func compactEmbeddingGradSlices(grads *compactEmbeddingGradState) [][]float32 {
 	for i := range grads.layers {
 		layer := grads.layers[i]
 		slices = append(slices, layer.attnQ, layer.attnK, layer.attnV, layer.attnO, layer.ffnUp, layer.ffnDown)
+		for _, opt := range [][]float32{
+			layer.attnConvBaseKernel,
+			layer.attnConvKernelProj,
+			layer.mlpConvBaseKernel,
+			layer.mlpConvKernelProj,
+		} {
+			if len(opt) > 0 {
+				slices = append(slices, opt)
+			}
+		}
 	}
 	if len(grads.outputProjection) > 0 {
 		slices = append(slices, grads.outputProjection)
+	}
+	for _, opt := range [][]float32{
+		grads.tapFCWeight,
+		grads.tapFCBias,
+		grads.tapNormWeight,
+		grads.tapNormBias,
+		grads.tapGate,
+	} {
+		if len(opt) > 0 {
+			slices = append(slices, opt)
+		}
 	}
 	return slices
 }
@@ -3796,9 +3922,30 @@ func snapshotCompactEmbeddingTrainTensors(state *CompactEmbeddingTrainState) []e
 			layer.FFNUp.Tensor,
 			layer.FFNDown.Tensor,
 		)
+		for _, opt := range []*CompactEmbeddingTrainTensor{
+			layer.AttentionConvBaseKernel,
+			layer.AttentionConvKernelProj,
+			layer.MLPConvBaseKernel,
+			layer.MLPConvKernelProj,
+		} {
+			if opt != nil {
+				tensors = append(tensors, opt.Tensor)
+			}
+		}
 	}
 	if state.OutputProjection != nil {
 		tensors = append(tensors, state.OutputProjection.Tensor)
+	}
+	for _, opt := range []*CompactEmbeddingTrainTensor{
+		state.TapFusionFCWeight,
+		state.TapFusionFCBias,
+		state.TapFusionNormWeight,
+		state.TapFusionNormBias,
+		state.TapFusionGate,
+	} {
+		if opt != nil {
+			tensors = append(tensors, opt.Tensor)
+		}
 	}
 	return snapshotEmbeddingTrainTensors(tensors...)
 }
@@ -3814,7 +3961,33 @@ func (t *EmbeddingTrainer) backpropCompactEncodedSequence(seq *embeddingEncodedS
 	if err != nil {
 		return err
 	}
+	var gradTaps [][]float32
+	tapSlotForLayer := map[int]int{}
+	if seq.tapEnabled && forward.tapFCWeight != nil {
+		d := forward.token.Shape[1]
+		var nextGradHidden []float32
+		nextGradHidden, gradTaps = dflashTapFusionBackward(
+			gradHidden,
+			seq.tapCache,
+			len(seq.tokens),
+			d,
+			forward.tapFCWeight.F32,
+			forward.tapNormWeight.F32,
+			grads.tapFCWeight,
+			grads.tapFCBias,
+			grads.tapNormWeight,
+			grads.tapNormBias,
+			grads.tapGate,
+		)
+		gradHidden = nextGradHidden
+		for m, lid := range t.manifest.DFlashTapLayerIDs {
+			tapSlotForLayer[lid] = m
+		}
+	}
 	for layerIndex := len(seq.layers) - 1; layerIndex >= 0; layerIndex-- {
+		if slot, ok := tapSlotForLayer[layerIndex]; ok && slot < len(gradTaps) {
+			addFloat32Slice(gradHidden, gradTaps[slot])
+		}
 		gradHidden, err = t.backpropCompactLayer(seq.layers[layerIndex], gradHidden, forward.layers[layerIndex], &grads.layers[layerIndex])
 		if err != nil {
 			return err
@@ -3836,11 +4009,15 @@ func (t *EmbeddingTrainer) backpropCompactFinalOutput(seq *embeddingEncodedSeque
 	if last == nil || len(last.tokens) == 0 {
 		return nil, fmt.Errorf("compact final output requires a non-empty final layer")
 	}
-	seqLen := len(last.tokens)
-	if len(last.projected)%seqLen != 0 {
-		return nil, fmt.Errorf("compact final hidden size %d does not divide sequence length %d", len(last.projected), seqLen)
+	finalHidden := seq.finalHidden
+	if len(finalHidden) == 0 {
+		finalHidden = last.projected
 	}
-	modelDim := len(last.projected) / seqLen
+	seqLen := len(last.tokens)
+	if len(finalHidden)%seqLen != 0 {
+		return nil, fmt.Errorf("compact final hidden size %d does not divide sequence length %d", len(finalHidden), seqLen)
+	}
+	modelDim := len(finalHidden) / seqLen
 	outDim := modelDim
 	if outputProjection != nil {
 		if len(outputProjection.Shape) != 2 || outputProjection.Shape[0] != modelDim {
@@ -3855,17 +4032,17 @@ func (t *EmbeddingTrainer) backpropCompactFinalOutput(seq *embeddingEncodedSeque
 		return nil, fmt.Errorf("compact final output has zero active rows")
 	}
 
-	normalized := make([]float32, len(last.projected))
+	normalized := make([]float32, len(finalHidden))
 	norms := make([]float32, seqLen)
 	for row := 0; row < seqLen; row++ {
 		base := row * modelDim
-		norm := vectorNorm(last.projected[base : base+modelDim])
+		norm := vectorNorm(finalHidden[base : base+modelDim])
 		norms[row] = norm
 		if norm == 0 {
 			continue
 		}
 		for col := 0; col < modelDim; col++ {
-			normalized[base+col] = last.projected[base+col] / norm
+			normalized[base+col] = finalHidden[base+col] / norm
 		}
 	}
 
@@ -3949,6 +4126,31 @@ func (t *EmbeddingTrainer) backpropCompactLayer(state *embeddingSequenceState, g
 	gradFFNOutput := gradFFNResidual
 	gradHidden := append([]float32(nil), gradFFNResidual...)
 
+	useMLPConv := layer.mlpConvBaseKernel != nil && layer.mlpConvKernelProj != nil && len(state.mlpDelta) > 0 && t.manifest.DFlashConvKernelSize > 0
+	var gradMLPDelta []float32
+	if useMLPConv {
+		kSize := t.manifest.DFlashConvKernelSize
+		gSize := t.manifest.DFlashConvGroupSize
+		bidi := t.manifest.dflashConvIsBidirectional()
+		gradMLPDelta = make([]float32, len(state.mlpDelta))
+		gradFFNOutput = dflashConvBackwardSide(
+			gradFFNResidual,
+			state.ffnOutputPreConv,
+			state.mlpDelta,
+			state.mask,
+			1,
+			seqLen,
+			d,
+			kSize,
+			gSize,
+			bidi,
+			forwardMatMulHostData(layer.mlpConvBaseKernel),
+			1,
+			gradLayer.mlpConvBaseKernel,
+			gradMLPDelta,
+		)
+	}
+
 	gradFFNDownStep := make([]float32, h*d)
 	if out, ok := t.tryTrainerMatMul(state.activated, seqLen, h, gradFFNOutput, seqLen, d, true, false); ok {
 		copy(gradFFNDownStep, out)
@@ -3975,18 +4177,53 @@ func (t *EmbeddingTrainer) backpropCompactLayer(state *embeddingSequenceState, g
 			fillGELUBackwardMul(gradActivated[base:base+h], gradActivatedPre[base:base+h], state.ffnHidden[base:base+h], fastGELU)
 		}
 	}
+	mlpInput := state.hidden
+	if len(state.mlpIn) > 0 {
+		mlpInput = state.mlpIn
+	}
 	gradFFNUpStep := make([]float32, d*h)
-	if out, ok := t.tryTrainerMatMul(state.hidden, seqLen, d, gradActivated, seqLen, h, true, false); ok {
+	if out, ok := t.tryTrainerMatMul(mlpInput, seqLen, d, gradActivated, seqLen, h, true, false); ok {
 		copy(gradFFNUpStep, out)
 	} else {
-		fillHostMatMulTranspose(state.hidden, seqLen, d, gradActivated, seqLen, h, true, false, gradFFNUpStep)
+		fillHostMatMulTranspose(mlpInput, seqLen, d, gradActivated, seqLen, h, true, false, gradFFNUpStep)
 	}
 	addFloat32Slice(gradLayer.ffnUp, gradFFNUpStep)
 	gradHiddenFromFFN := make([]float32, seqLen*d)
 	if err := t.fillWeightTransposeMatMul(gradActivated, seqLen, h, layer.ffnUpName, layer.ffnUp, "compact_ffn_up_host_fallback", gradHiddenFromFFN); err != nil {
 		return nil, err
 	}
-	addFloat32Slice(gradHidden, gradHiddenFromFFN)
+	if useMLPConv {
+		kSize := t.manifest.DFlashConvKernelSize
+		gSize := t.manifest.DFlashConvGroupSize
+		bidi := t.manifest.dflashConvIsBidirectional()
+		gradFromSide0 := dflashConvBackwardSide(
+			gradHiddenFromFFN,
+			state.hidden,
+			state.mlpDelta,
+			state.mask,
+			1,
+			seqLen,
+			d,
+			kSize,
+			gSize,
+			bidi,
+			forwardMatMulHostData(layer.mlpConvBaseKernel),
+			0,
+			gradLayer.mlpConvBaseKernel,
+			gradMLPDelta,
+		)
+		addFloat32Slice(gradHidden, gradFromSide0)
+
+		projCols := 2 * kSize * (d / gSize)
+		gradProjStep := make([]float32, d*projCols)
+		fillHostMatMulTranspose(state.hidden, seqLen, d, gradMLPDelta, seqLen, projCols, true, false, gradProjStep)
+		addFloat32Slice(gradLayer.mlpConvKernelProj, gradProjStep)
+		gradCtrl := make([]float32, seqLen*d)
+		fillHostMatMulTranspose(gradMLPDelta, seqLen, projCols, forwardMatMulHostData(layer.mlpConvKernelProj), d, projCols, false, true, gradCtrl)
+		addFloat32Slice(gradHidden, gradCtrl)
+	} else {
+		addFloat32Slice(gradHidden, gradHiddenFromFFN)
+	}
 
 	gradAttnResidual := make([]float32, seqLen*d)
 	if out, ok := t.tryLayerNormBackwardRows(gradHidden, state.hidden, state.attnResidual, seqLen, d, state.hiddenBinding, state.attnResidualBinding); ok {
@@ -4004,6 +4241,31 @@ func (t *EmbeddingTrainer) backpropCompactLayer(state *embeddingSequenceState, g
 	}
 	gradAttnOutput := gradAttnResidual
 	gradInput := append([]float32(nil), gradAttnResidual...)
+
+	useAttnConv := layer.attnConvBaseKernel != nil && layer.attnConvKernelProj != nil && len(state.attnDelta) > 0 && t.manifest.DFlashConvKernelSize > 0
+	var gradAttnDelta []float32
+	if useAttnConv {
+		kSize := t.manifest.DFlashConvKernelSize
+		gSize := t.manifest.DFlashConvGroupSize
+		bidi := t.manifest.dflashConvIsBidirectional()
+		gradAttnDelta = make([]float32, len(state.attnDelta))
+		gradAttnOutput = dflashConvBackwardSide(
+			gradAttnResidual,
+			state.attnOutputPreConv,
+			state.attnDelta,
+			state.mask,
+			1,
+			seqLen,
+			d,
+			kSize,
+			gSize,
+			bidi,
+			forwardMatMulHostData(layer.attnConvBaseKernel),
+			1,
+			gradLayer.attnConvBaseKernel,
+			gradAttnDelta,
+		)
+	}
 
 	gradAttnOStep := make([]float32, d*d)
 	if out, ok := t.tryTrainerMatMul(state.attnMixed, seqLen, d, gradAttnOutput, seqLen, d, true, false); ok {
@@ -4064,47 +4326,85 @@ func (t *EmbeddingTrainer) backpropCompactLayer(state *embeddingSequenceState, g
 		}
 	}
 
+	attnInput := state.input
+	if len(state.attnIn) > 0 {
+		attnInput = state.attnIn
+	}
 	gradAttnQStep := make([]float32, d*d)
-	if out, ok := t.tryTrainerMatMul(state.input, seqLen, d, gradQ, seqLen, d, true, false); ok {
+	if out, ok := t.tryTrainerMatMul(attnInput, seqLen, d, gradQ, seqLen, d, true, false); ok {
 		copy(gradAttnQStep, out)
 	} else {
-		fillHostMatMulTranspose(state.input, seqLen, d, gradQ, seqLen, d, true, false, gradAttnQStep)
+		fillHostMatMulTranspose(attnInput, seqLen, d, gradQ, seqLen, d, true, false, gradAttnQStep)
 	}
 	addFloat32Slice(gradLayer.attnQ, gradAttnQStep)
 	gradAttnKStep := make([]float32, d*d)
-	if out, ok := t.tryTrainerMatMul(state.input, seqLen, d, gradK, seqLen, d, true, false); ok {
+	if out, ok := t.tryTrainerMatMul(attnInput, seqLen, d, gradK, seqLen, d, true, false); ok {
 		copy(gradAttnKStep, out)
 	} else {
-		fillHostMatMulTranspose(state.input, seqLen, d, gradK, seqLen, d, true, false, gradAttnKStep)
+		fillHostMatMulTranspose(attnInput, seqLen, d, gradK, seqLen, d, true, false, gradAttnKStep)
 	}
 	addFloat32Slice(gradLayer.attnK, gradAttnKStep)
 	gradAttnVStep := make([]float32, d*d)
-	if out, ok := t.tryTrainerMatMul(state.input, seqLen, d, gradV, seqLen, d, true, false); ok {
+	if out, ok := t.tryTrainerMatMul(attnInput, seqLen, d, gradV, seqLen, d, true, false); ok {
 		copy(gradAttnVStep, out)
 	} else {
-		fillHostMatMulTranspose(state.input, seqLen, d, gradV, seqLen, d, true, false, gradAttnVStep)
+		fillHostMatMulTranspose(attnInput, seqLen, d, gradV, seqLen, d, true, false, gradAttnVStep)
 	}
 	addFloat32Slice(gradLayer.attnV, gradAttnVStep)
 
+	gradAttnIn := make([]float32, seqLen*d)
 	gradInputStep := make([]float32, seqLen*d)
 	if err := t.fillWeightTransposeMatMul(gradQ, seqLen, d, layer.attnQName, layer.attnQ, "compact_attention_query_host_fallback", gradInputStep); err != nil {
 		return nil, err
 	}
-	addFloat32Slice(gradInput, gradInputStep)
+	addFloat32Slice(gradAttnIn, gradInputStep)
 	for i := range gradInputStep {
 		gradInputStep[i] = 0
 	}
 	if err := t.fillWeightTransposeMatMul(gradK, seqLen, d, layer.attnKName, layer.attnK, "compact_attention_key_host_fallback", gradInputStep); err != nil {
 		return nil, err
 	}
-	addFloat32Slice(gradInput, gradInputStep)
+	addFloat32Slice(gradAttnIn, gradInputStep)
 	for i := range gradInputStep {
 		gradInputStep[i] = 0
 	}
 	if err := t.fillWeightTransposeMatMul(gradV, seqLen, d, layer.attnVName, layer.attnV, "compact_attention_value_host_fallback", gradInputStep); err != nil {
 		return nil, err
 	}
-	addFloat32Slice(gradInput, gradInputStep)
+	addFloat32Slice(gradAttnIn, gradInputStep)
+
+	if useAttnConv {
+		kSize := t.manifest.DFlashConvKernelSize
+		gSize := t.manifest.DFlashConvGroupSize
+		bidi := t.manifest.dflashConvIsBidirectional()
+		gradFromSide0 := dflashConvBackwardSide(
+			gradAttnIn,
+			state.input,
+			state.attnDelta,
+			state.mask,
+			1,
+			seqLen,
+			d,
+			kSize,
+			gSize,
+			bidi,
+			forwardMatMulHostData(layer.attnConvBaseKernel),
+			0,
+			gradLayer.attnConvBaseKernel,
+			gradAttnDelta,
+		)
+		addFloat32Slice(gradInput, gradFromSide0)
+
+		projCols := 2 * kSize * (d / gSize)
+		gradProjStep := make([]float32, d*projCols)
+		fillHostMatMulTranspose(state.input, seqLen, d, gradAttnDelta, seqLen, projCols, true, false, gradProjStep)
+		addFloat32Slice(gradLayer.attnConvKernelProj, gradProjStep)
+		gradCtrl := make([]float32, seqLen*d)
+		fillHostMatMulTranspose(gradAttnDelta, seqLen, projCols, forwardMatMulHostData(layer.attnConvKernelProj), d, projCols, false, true, gradCtrl)
+		addFloat32Slice(gradInput, gradCtrl)
+	} else {
+		addFloat32Slice(gradInput, gradAttnIn)
+	}
 	return gradInput, nil
 }
 
@@ -4195,9 +4495,36 @@ func (t *EmbeddingTrainer) applyCompactOptimizerUpdates(grads *compactEmbeddingG
 		if err := apply(&layer.FFNDown, gradLayer.ffnDown); err != nil {
 			return err
 		}
+		for _, pair := range []struct {
+			item *CompactEmbeddingTrainTensor
+			grad []float32
+		}{
+			{layer.AttentionConvBaseKernel, gradLayer.attnConvBaseKernel},
+			{layer.AttentionConvKernelProj, gradLayer.attnConvKernelProj},
+			{layer.MLPConvBaseKernel, gradLayer.mlpConvBaseKernel},
+			{layer.MLPConvKernelProj, gradLayer.mlpConvKernelProj},
+		} {
+			if err := apply(pair.item, pair.grad); err != nil {
+				return err
+			}
+		}
 	}
 	if t.compactState.OutputProjection != nil {
 		if err := apply(t.compactState.OutputProjection, grads.outputProjection); err != nil {
+			return err
+		}
+	}
+	for _, pair := range []struct {
+		item *CompactEmbeddingTrainTensor
+		grad []float32
+	}{
+		{t.compactState.TapFusionFCWeight, grads.tapFCWeight},
+		{t.compactState.TapFusionFCBias, grads.tapFCBias},
+		{t.compactState.TapFusionNormWeight, grads.tapNormWeight},
+		{t.compactState.TapFusionNormBias, grads.tapNormBias},
+		{t.compactState.TapFusionGate, grads.tapGate},
+	} {
+		if err := apply(pair.item, pair.grad); err != nil {
 			return err
 		}
 	}
@@ -4497,7 +4824,7 @@ type compactPackedForwardBucket struct {
 }
 
 func (t *EmbeddingTrainer) tryEncodeCompactSequenceInputsPacked(inputs []embeddingSequenceInput, forward *embeddingForwardWeights, captureBindings bool) ([]*embeddingEncodedSequence, bool, error) {
-	if t == nil || !t.isCompactTrainer() || t.compactForwardAccel == nil || forward == nil || forward.compact == nil || len(inputs) == 0 {
+	if t == nil || !t.isCompactTrainer() || t.manifest.hasDFlash() || t.compactForwardAccel == nil || forward == nil || forward.compact == nil || len(inputs) == 0 {
 		return nil, false, nil
 	}
 	t.compactForwardTrainer.AttemptedCalls++
@@ -9099,7 +9426,7 @@ func (t *EmbeddingTrainer) prepareCompactForwardWeights() *compactEmbeddingForwa
 		forward.role = tensorAsMasterF32(state.RoleEmbedding.Tensor)
 	}
 	for i, layer := range state.Layers {
-		forward.layers[i] = compactEmbeddingForwardLayer{
+		cl := compactEmbeddingForwardLayer{
 			attnQName:      layer.AttentionQuery.Name,
 			attnKName:      layer.AttentionKey.Name,
 			attnVName:      layer.AttentionValue.Name,
@@ -9115,10 +9442,30 @@ func (t *EmbeddingTrainer) prepareCompactForwardWeights() *compactEmbeddingForwa
 			attentionHeads: state.Manifest.AttentionHeads,
 			headDim:        state.Manifest.HeadDim,
 		}
+		if layer.AttentionConvBaseKernel != nil {
+			cl.attnConvBaseKernel = tensorAsMasterF32(layer.AttentionConvBaseKernel.Tensor)
+		}
+		if layer.AttentionConvKernelProj != nil {
+			cl.attnConvKernelProj = tensorAsMasterF32(layer.AttentionConvKernelProj.Tensor)
+		}
+		if layer.MLPConvBaseKernel != nil {
+			cl.mlpConvBaseKernel = tensorAsMasterF32(layer.MLPConvBaseKernel.Tensor)
+		}
+		if layer.MLPConvKernelProj != nil {
+			cl.mlpConvKernelProj = tensorAsMasterF32(layer.MLPConvKernelProj.Tensor)
+		}
+		forward.layers[i] = cl
 	}
 	if state.OutputProjection != nil {
 		forward.outputProjectionName = state.OutputProjection.Name
 		forward.outputProjection = tensorAsMasterF32(state.OutputProjection.Tensor)
+	}
+	if state.TapFusionFCWeight != nil {
+		forward.tapFCWeight = tensorAsMasterF32(state.TapFusionFCWeight.Tensor)
+		forward.tapFCBias = tensorAsMasterF32(state.TapFusionFCBias.Tensor)
+		forward.tapNormWeight = tensorAsMasterF32(state.TapFusionNormWeight.Tensor)
+		forward.tapNormBias = tensorAsMasterF32(state.TapFusionNormBias.Tensor)
+		forward.tapGate = tensorAsMasterF32(state.TapFusionGate.Tensor)
 	}
 	t.compactForwardCache = forward
 	t.forwardDirty = false
@@ -9468,6 +9815,11 @@ func (t *EmbeddingTrainer) encodeCompactSequence(tokens, mask []int32, role int3
 		tokens: append([]int32(nil), tokens...),
 		role:   role,
 	}
+	tapSet := map[int]bool{}
+	for _, lid := range t.manifest.DFlashTapLayerIDs {
+		tapSet[lid] = true
+	}
+	tapped := make([][]float32, 0, len(tapSet))
 	current := input
 	for i, layer := range forward.layers {
 		state, err := t.encodeCompactLayer(tokens, mask, current, layer)
@@ -9476,11 +9828,35 @@ func (t *EmbeddingTrainer) encodeCompactSequence(tokens, mask []int32, role int3
 		}
 		encoded.layers = append(encoded.layers, state)
 		current = state.projected
+		if tapSet[i] {
+			snap := make([]float32, len(current))
+			copy(snap, current)
+			tapped = append(tapped, snap)
+		}
 	}
 	if len(encoded.layers) == 0 {
 		return nil, fmt.Errorf("encoder produced zero layers")
 	}
-	outputRows, err := t.compactFinalOutputRows(current, len(tokens), d, forward.outputProjection)
+	finalHidden := current
+	if len(tapped) > 0 && forward.tapFCWeight != nil {
+		fused, tapCache := dflashTapFusionForward(
+			current,
+			tapped,
+			len(tokens),
+			d,
+			forward.tapFCWeight.F32,
+			forward.tapFCBias.F32,
+			forward.tapNormWeight.F32,
+			forward.tapNormBias.F32,
+			forward.tapGate.F32,
+			1e-12,
+		)
+		finalHidden = fused
+		encoded.tapCache = tapCache
+		encoded.tapEnabled = true
+	}
+	encoded.finalHidden = finalHidden
+	outputRows, err := t.compactFinalOutputRows(finalHidden, len(tokens), d, forward.outputProjection)
 	if err != nil {
 		return nil, err
 	}
@@ -9531,21 +9907,34 @@ func (t *EmbeddingTrainer) encodeCompactLayer(tokens, mask []int32, input []floa
 		normalized:   make([]float32, len(tokens)*d),
 		pooled:       make([]float32, d),
 	}
-	if !t.fillCompactForwardQKVMatMul(state, len(tokens), d, layer) {
-		if out, ok := t.tryForwardWeightMatMul(input, len(tokens), d, layer.attnQName, layer.attnQ, d); ok {
+	useAttnConv := layer.attnConvBaseKernel != nil && layer.attnConvKernelProj != nil && t.manifest.DFlashConvKernelSize > 0
+	attnInput := input
+	if useAttnConv {
+		kSize := t.manifest.DFlashConvKernelSize
+		gSize := t.manifest.DFlashConvGroupSize
+		bidi := t.manifest.dflashConvIsBidirectional()
+		projCols := 2 * kSize * (d / gSize)
+		state.attnDelta = make([]float32, len(tokens)*projCols)
+		fillHostMatMul(input, len(tokens), d, forwardMatMulHostData(layer.attnConvKernelProj), projCols, state.attnDelta)
+		attnInput = dflashConvForwardSide(input, state.attnDelta, mask, 1, len(tokens), d, kSize, gSize, bidi, forwardMatMulHostData(layer.attnConvBaseKernel), 0)
+		state.attnIn = attnInput
+	}
+	if !useAttnConv && t.fillCompactForwardQKVMatMul(state, len(tokens), d, layer) {
+	} else {
+		if out, ok := t.tryForwardWeightMatMul(attnInput, len(tokens), d, layer.attnQName, layer.attnQ, d); ok {
 			copy(state.attnQ, out)
 		} else {
-			fillHostMatMul(input, len(tokens), d, forwardMatMulHostData(layer.attnQ), d, state.attnQ)
+			fillHostMatMul(attnInput, len(tokens), d, forwardMatMulHostData(layer.attnQ), d, state.attnQ)
 		}
-		if out, ok := t.tryForwardWeightMatMul(input, len(tokens), d, layer.attnKName, layer.attnK, d); ok {
+		if out, ok := t.tryForwardWeightMatMul(attnInput, len(tokens), d, layer.attnKName, layer.attnK, d); ok {
 			copy(state.attnK, out)
 		} else {
-			fillHostMatMul(input, len(tokens), d, forwardMatMulHostData(layer.attnK), d, state.attnK)
+			fillHostMatMul(attnInput, len(tokens), d, forwardMatMulHostData(layer.attnK), d, state.attnK)
 		}
-		if out, ok := t.tryForwardWeightMatMul(input, len(tokens), d, layer.attnVName, layer.attnV, d); ok {
+		if out, ok := t.tryForwardWeightMatMul(attnInput, len(tokens), d, layer.attnVName, layer.attnV, d); ok {
 			copy(state.attnV, out)
 		} else {
-			fillHostMatMul(input, len(tokens), d, forwardMatMulHostData(layer.attnV), d, state.attnV)
+			fillHostMatMul(attnInput, len(tokens), d, forwardMatMulHostData(layer.attnV), d, state.attnV)
 		}
 	}
 	fillCompactMultiHeadAttention(state, len(tokens), d, heads, headDim, mask)
@@ -9554,6 +9943,13 @@ func (t *EmbeddingTrainer) encodeCompactLayer(tokens, mask []int32, input []floa
 	} else {
 		fillHostMatMul(state.attnMixed, len(tokens), d, forwardMatMulHostData(layer.attnO), d, state.attnOutput)
 	}
+	if useAttnConv {
+		kSize := t.manifest.DFlashConvKernelSize
+		gSize := t.manifest.DFlashConvGroupSize
+		bidi := t.manifest.dflashConvIsBidirectional()
+		state.attnOutputPreConv = append([]float32(nil), state.attnOutput...)
+		state.attnOutput = dflashConvForwardSide(state.attnOutputPreConv, state.attnDelta, mask, 1, len(tokens), d, kSize, gSize, bidi, forwardMatMulHostData(layer.attnConvBaseKernel), 1)
+	}
 	for i := range state.attnOutput {
 		state.attnResidual[i] = state.attnOutput[i] + input[i]
 	}
@@ -9561,16 +9957,35 @@ func (t *EmbeddingTrainer) encodeCompactLayer(tokens, mask []int32, input []floa
 		base := row * d
 		layerNormRow(state.hidden[base:base+d], state.attnResidual[base:base+d])
 	}
-	if out, ok := t.tryForwardWeightMatMul(state.hidden, len(tokens), d, layer.ffnUpName, layer.ffnUp, h); ok {
+	useMLPConv := layer.mlpConvBaseKernel != nil && layer.mlpConvKernelProj != nil && t.manifest.DFlashConvKernelSize > 0
+	mlpInput := state.hidden
+	if useMLPConv {
+		kSize := t.manifest.DFlashConvKernelSize
+		gSize := t.manifest.DFlashConvGroupSize
+		bidi := t.manifest.dflashConvIsBidirectional()
+		projCols := 2 * kSize * (d / gSize)
+		state.mlpDelta = make([]float32, len(tokens)*projCols)
+		fillHostMatMul(state.hidden, len(tokens), d, forwardMatMulHostData(layer.mlpConvKernelProj), projCols, state.mlpDelta)
+		mlpInput = dflashConvForwardSide(state.hidden, state.mlpDelta, mask, 1, len(tokens), d, kSize, gSize, bidi, forwardMatMulHostData(layer.mlpConvBaseKernel), 0)
+		state.mlpIn = mlpInput
+	}
+	if out, ok := t.tryForwardWeightMatMul(mlpInput, len(tokens), d, layer.ffnUpName, layer.ffnUp, h); ok {
 		copy(state.ffnHidden, out)
 	} else {
-		fillHostMatMul(state.hidden, len(tokens), d, forwardMatMulHostData(layer.ffnUp), h, state.ffnHidden)
+		fillHostMatMul(mlpInput, len(tokens), d, forwardMatMulHostData(layer.ffnUp), h, state.ffnHidden)
 	}
 	fillGELUForward(state.activated, state.ffnHidden, fastGELUEnabled())
 	if out, ok := t.tryForwardWeightMatMul(state.activated, len(tokens), h, layer.ffnDownName, layer.ffnDown, d); ok {
 		copy(state.ffnOutput, out)
 	} else {
 		fillHostMatMul(state.activated, len(tokens), h, forwardMatMulHostData(layer.ffnDown), d, state.ffnOutput)
+	}
+	if useMLPConv {
+		kSize := t.manifest.DFlashConvKernelSize
+		gSize := t.manifest.DFlashConvGroupSize
+		bidi := t.manifest.dflashConvIsBidirectional()
+		state.ffnOutputPreConv = append([]float32(nil), state.ffnOutput...)
+		state.ffnOutput = dflashConvForwardSide(state.ffnOutputPreConv, state.mlpDelta, mask, 1, len(tokens), d, kSize, gSize, bidi, forwardMatMulHostData(layer.mlpConvBaseKernel), 1)
 	}
 	for i := range state.ffnOutput {
 		state.ffnResidual[i] = state.ffnOutput[i] + state.hidden[i]

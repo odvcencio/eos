@@ -11,13 +11,34 @@ import (
 // EosGrammar returns the tree-sitter grammar for the Eos source language.
 func EosGrammar() *grammargen.Grammar {
 	g := grammargen.NewGrammar("eos")
+	delimitedItems := func(item string) *grammargen.Rule {
+		return grammargen.Seq(
+			grammargen.CommaSep1(grammargen.Sym(item)),
+			grammargen.Optional(grammargen.Str(",")),
+		)
+	}
 
 	g.Define("source_file", grammargen.Repeat(grammargen.Sym("_declaration")))
 
 	g.Define("_declaration", grammargen.Choice(
+		grammargen.Sym("const_declaration"),
 		grammargen.Sym("param_declaration"),
 		grammargen.Sym("kernel_declaration"),
 		grammargen.Sym("pipeline_declaration"),
+	))
+
+	g.Define("const_declaration", grammargen.Seq(
+		grammargen.Str("const"),
+		grammargen.Field("name", grammargen.Sym("identifier")),
+		grammargen.Optional(grammargen.Seq(
+			grammargen.Str(":"),
+			grammargen.Field("type", grammargen.Sym("type_reference")),
+		)),
+		grammargen.Str("="),
+		grammargen.Field("value", grammargen.Choice(
+			grammargen.Sym("number"),
+			grammargen.Sym("unary_expression"),
+		)),
 	))
 
 	g.Define("param_declaration", grammargen.Seq(
@@ -26,7 +47,7 @@ func EosGrammar() *grammargen.Grammar {
 		grammargen.Str(":"),
 		grammargen.Field("type", grammargen.Sym("type_reference")),
 		grammargen.Field("binding", grammargen.Sym("weight_annotation")),
-		grammargen.Optional(grammargen.Field("trainable", grammargen.Sym("trainable_annotation"))),
+		grammargen.Repeat(grammargen.Sym("param_modifier")),
 	))
 
 	g.Define("kernel_declaration", grammargen.Seq(
@@ -52,13 +73,13 @@ func EosGrammar() *grammargen.Grammar {
 
 	g.Define("parameter_list", grammargen.Seq(
 		grammargen.Str("("),
-		grammargen.Optional(grammargen.CommaSep1(grammargen.Sym("field"))),
+		grammargen.Optional(delimitedItems("field")),
 		grammargen.Str(")"),
 	))
 
 	g.Define("result_list", grammargen.Seq(
 		grammargen.Str("("),
-		grammargen.CommaSep1(grammargen.Sym("field")),
+		delimitedItems("field"),
 		grammargen.Str(")"),
 	))
 
@@ -81,7 +102,7 @@ func EosGrammar() *grammargen.Grammar {
 
 	g.Define("dimension", grammargen.Choice(
 		grammargen.Sym("identifier"),
-		grammargen.Sym("number"),
+		grammargen.Sym("integer"),
 	))
 
 	g.Define("weight_annotation", grammargen.Seq(
@@ -92,9 +113,49 @@ func EosGrammar() *grammargen.Grammar {
 		grammargen.Str(")"),
 	))
 
+	g.Define("param_modifier", grammargen.Choice(
+		grammargen.Sym("trainable_annotation"),
+		grammargen.Sym("ste_annotation"),
+		grammargen.Sym("frozen_annotation"),
+		grammargen.Sym("lora_annotation"),
+		grammargen.Sym("quant_annotation"),
+	))
+
 	g.Define("trainable_annotation", grammargen.Seq(
 		grammargen.Str("@"),
 		grammargen.Str("trainable"),
+	))
+
+	g.Define("ste_annotation", grammargen.Seq(
+		grammargen.Str("@"),
+		grammargen.Str("ste"),
+	))
+
+	g.Define("frozen_annotation", grammargen.Seq(
+		grammargen.Str("@"),
+		grammargen.Str("frozen"),
+	))
+
+	g.Define("lora_annotation", grammargen.Seq(
+		grammargen.Str("@"),
+		grammargen.Str("lora"),
+		grammargen.Str("("),
+		grammargen.Optional(delimitedItems("lora_arg")),
+		grammargen.Str(")"),
+	))
+
+	g.Define("lora_arg", grammargen.Seq(
+		grammargen.Field("key", grammargen.Sym("identifier")),
+		grammargen.Str("="),
+		grammargen.Field("value", grammargen.Sym("number")),
+	))
+
+	g.Define("quant_annotation", grammargen.Seq(
+		grammargen.Str("@"),
+		grammargen.Str("quant"),
+		grammargen.Str("("),
+		grammargen.Field("scheme", grammargen.Sym("string_literal")),
+		grammargen.Str(")"),
 	))
 
 	g.Define("block", grammargen.Seq(
@@ -173,13 +234,18 @@ func EosGrammar() *grammargen.Grammar {
 
 	g.Define("argument_list", grammargen.Seq(
 		grammargen.Str("("),
-		grammargen.Optional(grammargen.CommaSep1(grammargen.Sym("_expression"))),
+		grammargen.Optional(delimitedItems("_expression")),
 		grammargen.Str(")"),
 	))
 
 	g.Define("arrow", grammargen.Token(grammargen.Seq(grammargen.Str("-"), grammargen.Str(">"))))
 	g.Define("identifier", grammargen.Pat(`[A-Za-z_][A-Za-z0-9_]*`))
-	g.Define("number", grammargen.Token(grammargen.Pat(`[0-9]+(\.[0-9]+)?`)))
+	g.Define("integer", grammargen.Token(grammargen.Pat(`[0-9]+`)))
+	g.Define("float_literal", grammargen.Token(grammargen.Pat(`[0-9]+\.[0-9]+`)))
+	g.Define("number", grammargen.Choice(
+		grammargen.Sym("integer"),
+		grammargen.Sym("float_literal"),
+	))
 	g.Define("string_literal", grammargen.Token(grammargen.Seq(
 		grammargen.Str(`"`),
 		grammargen.Pat(`([^"\\]|\\.)*`),

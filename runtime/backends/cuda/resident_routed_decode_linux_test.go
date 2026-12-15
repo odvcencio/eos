@@ -9,9 +9,9 @@ import (
 	"unsafe"
 )
 
-func TestQwen4CUDADeviceRouteSelection(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDADeviceRouteSelection(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const experts, top, threads = 11, 8, 16
 	r, err := newRoutedWorkspace(0, 128, 128, top, false)
@@ -22,7 +22,7 @@ func TestQwen4CUDADeviceRouteSelection(t *testing.T) {
 	var kernel uintptr
 	var input, status uint64
 	if err := r.withContext(func() error {
-		if err := r.loadPrefillKernels(prefillKernel{"eos_qwen4_route_decode", &kernel}); err != nil {
+		if err := r.loadPrefillKernels(prefillKernel{"eos_rmoe_route_decode", &kernel}); err != nil {
 			return err
 		}
 		return r.allocatePrefillBuffers(prefillBuffer{&input, experts}, prefillBuffer{&status, 1})
@@ -85,9 +85,9 @@ func TestQwen4CUDADeviceRouteSelection(t *testing.T) {
 	}
 }
 
-func TestQwen4CUDAWarpRouteSelectionMatchesSort(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDAWarpRouteSelectionMatchesSort(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const experts, top = 256, 8
 	r, err := newRoutedWorkspace(0, 128, 128, top, false)
@@ -98,8 +98,8 @@ func TestQwen4CUDAWarpRouteSelectionMatchesSort(t *testing.T) {
 	var generic, warp uintptr
 	var input, status uint64
 	if err := r.withContext(func() error {
-		if err := r.loadPrefillKernels(prefillKernel{"eos_qwen4_route_decode", &generic},
-			prefillKernel{"eos_qwen4_route_top8", &warp}); err != nil {
+		if err := r.loadPrefillKernels(prefillKernel{"eos_rmoe_route_decode", &generic},
+			prefillKernel{"eos_rmoe_route_top8", &warp}); err != nil {
 			return err
 		}
 		return r.allocatePrefillBuffers(prefillBuffer{&input, experts}, prefillBuffer{&status, 1})

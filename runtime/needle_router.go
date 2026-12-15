@@ -991,7 +991,7 @@ func loadNeedleSpecAndBytes(path string) (NeedleSpec, int64, error) {
 	n, readErr := f.Read(hdr[:])
 	_ = f.Close()
 	if readErr == nil && n == 8 && string(hdr[0:4]) == needleFileMagic && binary.LittleEndian.Uint32(hdr[4:8]) == needleV2FileVersion {
-		v2, err := LoadQwen4NeedleV2(path)
+		v2, err := LoadRecurrentMoENeedleV2(path)
 		if err != nil {
 			return NeedleSpec{}, 0, err
 		}
@@ -2117,7 +2117,7 @@ func dequantizeRowQ8(dst []float32, src []int8, scale float32) {
 	}
 }
 
-func dotProductInt8(a, b []int8) int32 {
+func dotProductInt8Scalar(a, b []int8) int32 {
 	n := len(a)
 	if n == 0 || len(b) != n {
 		return 0

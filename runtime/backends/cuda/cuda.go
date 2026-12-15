@@ -418,8 +418,9 @@ func (e *executor) dispatchKernel(_ context.Context, kernel eosartifact.Kernel, 
 func (e *executor) dispatchStep(_ context.Context, step eosartifact.Step, outputType eosartifact.ValueType, inputs []*backend.Tensor) (backend.StepDispatchResult, bool, error) {
 	switch step.Kind {
 	case eosartifact.StepBERTEmbedder:
+		hasDFlash := (step.Attributes["dflash_conv_kernel_size"] != "" && step.Attributes["dflash_conv_kernel_size"] != "0") || strings.TrimSpace(step.Attributes["dflash_tap_layer_ids"]) != ""
 		genericMode := bertCUDAGenericGateMode()
-		if genericMode == bertGenericGateForced || (genericMode == bertGenericGateAuto && e.device != nil && !bertCUDA12LayerHiddenGateEnabled()) {
+		if (hasDFlash && e.device != nil) || genericMode == bertGenericGateForced || (genericMode == bertGenericGateAuto && e.device != nil && !bertCUDA12LayerHiddenGateEnabled()) {
 			if e.device == nil {
 				return backend.StepDispatchResult{}, true, fmt.Errorf("cuda generic BERT executor requested but device runtime is unavailable")
 			}

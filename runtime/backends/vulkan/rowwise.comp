@@ -1,0 +1,77 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float src[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float dst[]; };
+layout(push_constant) uniform Layout {
+    uint rows, unused, cols, seqLen, mode, padding;
+} p;
+
+shared float partial[64];
+
+float reduceRow(float value, bool maximum) {
+    uint lane = gl_LocalInvocationID.x;
+    partial[lane] = value;
+    barrier();
+    for (uint stride = 32; stride > 0; stride >>= 1) {
+        if (lane < stride)
+            partial[lane] = maximum ? max(partial[lane], partial[lane + stride]) : partial[lane] + partial[lane + stride];
+        barrier();
+    }
+    float result = partial[0];
+    barrier();
+    return result;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    uint base = row * p.cols;
+    if (p.mode == 3) {
+        float pos = float(row % p.seqLen);
+        for (uint c = lane * 2; c < p.cols; c += 128) {
+            if (c + 1 == p.cols) {
+                dst[base+c] = src[base+c];
+            } else {
+                float angle = pos / pow(10000.0, float(c) / float(p.cols));
+                float a = src[base+c], b = src[base+c+1];
+                dst[base+c] = a*cos(angle) - b*sin(angle);
+                dst[base+c+1] = a*sin(angle) + b*cos(angle);
+            }
+        }
+        return;
+    }
+    if (p.mode == 0) {
+        float maxAbs = 0.0;
+        for (uint c = lane; c < p.cols; c += 64) maxAbs = max(maxAbs, abs(src[base+c]));
+        float scale = reduceRow(maxAbs, true);
+        float squares = 0.0;
+        if (scale > 0.0) {
+            for (uint c = lane; c < p.cols; c += 64) {
+                float x = src[base+c] / scale;
+                squares += x * x;
+            }
+        }
+        float norm = sqrt(reduceRow(squares, false));
+        for (uint c = lane; c < p.cols; c += 64)
+            dst[base+c] = norm == 0.0 ? src[base+c] : (src[base+c] / scale) / norm;
+    } else if (p.mode == 1) {
+        float sum = 0.0;
+        for (uint c = lane; c < p.cols; c += 64) sum += src[base+c];
+        float mean = reduceRow(sum, false) / float(p.cols);
+        float variance = 0.0;
+        for (uint c = lane; c < p.cols; c += 64) {
+            float centered = src[base+c] - mean;
+            variance += centered * centered;
+        }
+        float inv = inversesqrt(reduceRow(variance, false) / float(p.cols) + 1e-5);
+        for (uint c = lane; c < p.cols; c += 64) dst[base+c] = (src[base+c] - mean) * inv;
+    } else {
+        float v = uintBitsToFloat(0xff800000u);
+        for (uint c = lane; c < p.cols; c += 64) v = max(v, src[base+c]);
+        float maxValue = reduceRow(v, true);
+        float sum = 0.0;
+        for (uint c = lane; c < p.cols; c += 64) sum += exp(src[base+c] - maxValue);
+        float inv = 1.0 / reduceRow(sum, false);
+        for (uint c = lane; c < p.cols; c += 64) dst[base+c] = exp(src[base+c] - maxValue) * inv;
+    }
+}

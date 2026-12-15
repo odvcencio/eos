@@ -91,7 +91,7 @@ func TestNVFP4QuantizationAndMatVec(t *testing.T) {
 	gotExactB := make([]float32, rows)
 	MatVecNVFP4(gotB, nvB, xF32)
 	MatVecNVFP4(gotExactB, nvExactF32, xF32)
-	var m backend.Qwen4DFlashMatrix
+	var m backend.RecurrentMoEDFlashMatrix
 	m.NVFP4 = nvB
 	if !m.IsNVFP4() {
 		t.Fatalf("expected IsNVFP4() = true")

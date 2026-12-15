@@ -14,9 +14,9 @@ import (
 	"m31labs.dev/turboquant"
 )
 
-func TestQwen4CUDAIndexedAttentionDevicePosition(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDAIndexedAttentionDevicePosition(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const hidden, heads, kvHeads, width, half, past, capacity = 128, 2, 1, 256, 32, 7, 12
 	rng := rand.New(rand.NewSource(59))

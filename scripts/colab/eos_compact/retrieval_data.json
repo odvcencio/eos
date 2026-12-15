@@ -1,0 +1,128 @@
+{
+  "queries": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 29902737,
+    "sha256": "6e2078407a5a4766056f2104a36773861679987a55ed2210ea74f0ade36ce267"
+  },
+  "pairs": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "bert-ensemble-margin-mse/train-00000-of-00004.parquet",
+    "bytes": 281102531,
+    "sha256": "382162e76d09ac4651458026babd06de605dc897a73f814e5a895213ecdfb15a"
+  },
+  "nq": {
+    "repo": "sentence-transformers/natural-questions",
+    "rev": "f9e894e1081e206e577b4eaa9ee6de2b06ae6f17",
+    "path": "pair/train-00000-of-00001.parquet",
+    "bytes": 43995757,
+    "sha256": "8cfb5e5a7cb1cd09dbb035a581aa42ce5db5852acb3e70f070d89d7035887de9"
+  },
+  "goo": {
+    "repo": "sentence-transformers/gooaq",
+    "rev": "b089f728748a068b7bc5234e5bcf5b25e3c8279c",
+    "path": "pair/train-00000-of-00002.parquet",
+    "bytes": 306606760,
+    "sha256": "de4650e42d6a36a16195b64b2892622340f7af691f3c8c05a53e34fa262ee5dc"
+  },
+  "stack": {
+    "repo": "sentence-transformers/stackexchange-duplicates",
+    "rev": "1c9657aec12d9e101667bb9593efcc623c4a68ff",
+    "path": "title-title-pair/train-00000-of-00001.parquet",
+    "bytes": 25068596,
+    "sha256": "3f712c7636d78b998ff4c29a9f7d8bccaef27bf6318d060891a155d87783c2fe"
+  },
+  "passages0": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00000-of-00007.parquet",
+    "bytes": 238015524,
+    "sha256": "fe08f97565b012921ab13ab6a9d6c27e13ce4743804fca631ee94ef3322ec9e2"
+  },
+  "passages1": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00001-of-00007.parquet",
+    "bytes": 239744380,
+    "sha256": "95e97e79bab6d9c40cfcb3bf9f1d21a1326860149a5a2b545afe81f33648f008"
+  },
+  "passages2": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00002-of-00007.parquet",
+    "bytes": 242007381,
+    "sha256": "8f90f06a6bb1f008817308d7142fb2cd7420955511606b488c461ba623402087"
+  },
+  "passages3": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00003-of-00007.parquet",
+    "bytes": 242752380,
+    "sha256": "cef033c167eab2e93c6d98af816e283460cdf01bfce3dfd235cd5f88a29150d5"
+  },
+  "passages4": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00004-of-00007.parquet",
+    "bytes": 245397947,
+    "sha256": "a061b8e6192a331dff59e09355236d365171408767b716c6b4b3a97d7fd3512a"
+  },
+  "passages5": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00005-of-00007.parquet",
+    "bytes": 241134130,
+    "sha256": "81fe99942d14f202453259a638be78ecb4ee2aa1b044a58fca25a1131975d16e"
+  },
+  "passages6": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00006-of-00007.parquet",
+    "bytes": 239916372,
+    "sha256": "0f1998bc1e9f302f4a5c0c82dda3db7f680bb2793b6ad15da5bbf4b429edc61a"
+  },
+  "nli": {
+    "repo": "sentence-transformers/all-nli",
+    "rev": "d482672c8e74ce18da116f430137434ba2e52fab",
+    "path": "triplet/train-00000-of-00001.parquet",
+    "bytes": 38396324,
+    "sha256": "f9aeca80b1bda983ee316f854ebc37af8341877fb932dd6a2c6aba978ad112a5"
+  },
+  "nli_dev": {
+    "repo": "sentence-transformers/all-nli",
+    "rev": "d482672c8e74ce18da116f430137434ba2e52fab",
+    "path": "triplet/dev-00000-of-00001.parquet",
+    "bytes": 782233,
+    "sha256": "c267496435885e724abc71e53669fae59db875bfa13389eab8f9b0b2dfb2b32e"
+  },
+  "titles": {
+    "repo": "sentence-transformers/s2orc",
+    "rev": "8cfc394e83b2ebfcf38f90b508aea383df742439",
+    "path": "title-abstract-pair/train-00000-of-00062.parquet",
+    "bytes": 309460586,
+    "sha256": "478f672f38d16fcb43cf39551d5353ffa81b9382c75fff923b1877aab0f8d124"
+  },
+  "quora": {
+    "repo": "sentence-transformers/quora-duplicates",
+    "rev": "41f699770310302022a4dd75d4cf903bfef9ea46",
+    "path": "triplet/train-00000-of-00001.parquet",
+    "bytes": 10954551,
+    "sha256": "8384b7dd169e39fe0434d644e959c6349b4fbecde00f95cd5f43d856c1da4a6d"
+  },
+  "csn": {
+    "repo": "sentence-transformers/codesearchnet",
+    "rev": "079a958b01dc87cf07b66a68414c4b4196d889cc",
+    "path": "pair/train-00000-of-00003.parquet",
+    "bytes": 163150283,
+    "sha256": "79d5fd686ca19018f4cf748a8b99b793b0c74aa475f153c98a6fd66ac02046b1"
+  },
+  "amazon": {
+    "repo": "sentence-transformers/amazon-qa",
+    "rev": "614a80086ee434a4fdbb8629f07c6c2374df840b",
+    "path": "pair/train-00000-of-00002.parquet",
+    "bytes": 208313525,
+    "sha256": "cda588c69c1058f8fd319f70b4f99ff987db76dc5f0931f12fe86d5326576f76"
+  }
+}

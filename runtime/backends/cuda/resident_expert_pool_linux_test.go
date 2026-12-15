@@ -13,8 +13,8 @@ import (
 )
 
 func TestResidentExpertBankPoolSwitch(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const width = backend.RoutedTQ3GroupSize
 	const layers, sharedDown = 40, 16

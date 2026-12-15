@@ -79,9 +79,13 @@ type EmbeddingManifest struct {
 	FFNResidual           bool              `json:"ffn_residual,omitempty"`
 	FFNLayerNorm          bool              `json:"ffn_layernorm,omitempty"`
 	ProjectionParam       string            `json:"projection_param,omitempty"`
-	OutputProjectionParam string            `json:"output_projection_param,omitempty"`
-	PostPoolTransform     string            `json:"post_pool_transform,omitempty"`
-	Tokenizer             TokenizerManifest `json:"tokenizer,omitempty"`
+	OutputProjectionParam   string            `json:"output_projection_param,omitempty"`
+	PostPoolTransform       string            `json:"post_pool_transform,omitempty"`
+	DFlashConvKernelSize    int               `json:"dflash_conv_kernel_size,omitempty"`
+	DFlashConvGroupSize     int               `json:"dflash_conv_group_size,omitempty"`
+	DFlashConvBidirectional *bool             `json:"dflash_conv_bidirectional,omitempty"`
+	DFlashTapLayerIDs       []int             `json:"dflash_tap_layer_ids,omitempty"`
+	Tokenizer               TokenizerManifest `json:"tokenizer,omitempty"`
 }
 
 // EmbeddingModel is a manifest-backed embedding serving handle.
@@ -175,7 +179,7 @@ func (m EmbeddingManifest) nameOrDefault() string {
 }
 
 func (m EmbeddingManifest) mllValues() map[string]authoredManifestValue {
-	return map[string]authoredManifestValue{
+	values := map[string]authoredManifestValue{
 		"name":                    authoredString(m.Name),
 		"pooled_entry":            authoredString(m.PooledEntry),
 		"batch_entry":             authoredString(m.BatchEntry),
@@ -221,6 +225,21 @@ func (m EmbeddingManifest) mllValues() map[string]authoredManifestValue {
 		"tokenizer.eos_id":        authoredInt(int64(m.Tokenizer.EOSID)),
 		"tokenizer.unknown_id":    authoredInt(int64(m.Tokenizer.UnknownID)),
 	}
+	if m.DFlashConvKernelSize > 0 {
+		values["dflash_conv_kernel_size"] = authoredInt(int64(m.DFlashConvKernelSize))
+		values["dflash_conv_group_size"] = authoredInt(int64(m.DFlashConvGroupSize))
+	}
+	if m.DFlashConvBidirectional != nil {
+		values["dflash_conv_bidirectional"] = authoredString(strconv.FormatBool(*m.DFlashConvBidirectional))
+	}
+	if len(m.DFlashTapLayerIDs) > 0 {
+		parts := make([]string, len(m.DFlashTapLayerIDs))
+		for i, id := range m.DFlashTapLayerIDs {
+			parts[i] = strconv.Itoa(id)
+		}
+		values["dflash_tap_layer_ids"] = authoredString(strings.Join(parts, ","))
+	}
+	return values
 }
 
 func embeddingManifestFromDoc(doc authoredManifestDoc) (EmbeddingManifest, error) {
@@ -444,6 +463,39 @@ func embeddingManifestFromDoc(doc authoredManifestDoc) (EmbeddingManifest, error
 		return EmbeddingManifest{}, err
 	} else {
 		manifest.Tokenizer.UnknownID = int32(value)
+	}
+	if value, ok, err := doc.int("dflash_conv_kernel_size"); err != nil {
+		return EmbeddingManifest{}, err
+	} else if ok {
+		manifest.DFlashConvKernelSize = int(value)
+	}
+	if value, ok, err := doc.int("dflash_conv_group_size"); err != nil {
+		return EmbeddingManifest{}, err
+	} else if ok {
+		manifest.DFlashConvGroupSize = int(value)
+	}
+	if value, ok, err := doc.string("dflash_conv_bidirectional"); err != nil {
+		return EmbeddingManifest{}, err
+	} else if ok && strings.TrimSpace(value) != "" {
+		parsed, parseErr := strconv.ParseBool(strings.TrimSpace(value))
+		if parseErr != nil {
+			return EmbeddingManifest{}, fmt.Errorf("parse dflash_conv_bidirectional %q: %w", value, parseErr)
+		}
+		manifest.DFlashConvBidirectional = &parsed
+	}
+	if value, ok, err := doc.string("dflash_tap_layer_ids"); err != nil {
+		return EmbeddingManifest{}, err
+	} else if ok && strings.TrimSpace(value) != "" {
+		parts := strings.Split(value, ",")
+		ids := make([]int, 0, len(parts))
+		for _, part := range parts {
+			id, convErr := strconv.Atoi(strings.TrimSpace(part))
+			if convErr != nil {
+				return EmbeddingManifest{}, fmt.Errorf("parse dflash_tap_layer_ids %q: %w", value, convErr)
+			}
+			ids = append(ids, id)
+		}
+		manifest.DFlashTapLayerIDs = ids
 	}
 	return manifest, nil
 }
@@ -1056,6 +1108,9 @@ func (m EmbeddingManifest) ValidateModule(mod *eosartifact.Module) error {
 	if err := m.validateArchitectureMetadata(); err != nil {
 		return err
 	}
+	if err := m.validateDFlash(); err != nil {
+		return err
+	}
 	if err := m.validatePostPoolTransformDeclaration(); err != nil {
 		return err
 	}
@@ -1181,6 +1236,53 @@ func (m EmbeddingManifest) validateArchitectureMetadata() error {
 		}
 	} else if m.ArchitectureVersion == EmbeddingArchitectureCompactTransformerV1 && m.OutputDim != m.ModelDim {
 		return fmt.Errorf("output_projection_param is required when architecture_version=%q and output_dim (%d) differs from model_dim (%d)", m.ArchitectureVersion, m.OutputDim, m.ModelDim)
+	}
+	return nil
+}
+
+func (m EmbeddingManifest) hasDFlash() bool {
+	return m.DFlashConvKernelSize > 0 || len(m.DFlashTapLayerIDs) > 0
+}
+
+func (m EmbeddingManifest) dflashConvIsBidirectional() bool {
+	return m.DFlashConvBidirectional == nil || *m.DFlashConvBidirectional
+}
+
+func (m EmbeddingManifest) validateDFlash() error {
+	if m.DFlashConvKernelSize < 0 {
+		return fmt.Errorf("dflash_conv_kernel_size must be non-negative, got %d", m.DFlashConvKernelSize)
+	}
+	if m.DFlashConvGroupSize < 0 {
+		return fmt.Errorf("dflash_conv_group_size must be non-negative, got %d", m.DFlashConvGroupSize)
+	}
+	if m.DFlashConvKernelSize > 0 {
+		if m.ArchitectureVersion != EmbeddingArchitectureCompactTransformerV1 {
+			return fmt.Errorf("dflash_conv_kernel_size requires architecture_version=%q", EmbeddingArchitectureCompactTransformerV1)
+		}
+		if m.DFlashConvGroupSize <= 0 {
+			return fmt.Errorf("dflash_conv_group_size must be positive when dflash_conv_kernel_size=%d", m.DFlashConvKernelSize)
+		}
+		if m.ModelDim <= 0 || m.ModelDim%m.DFlashConvGroupSize != 0 {
+			return fmt.Errorf("model_dim %d must be divisible by dflash_conv_group_size %d", m.ModelDim, m.DFlashConvGroupSize)
+		}
+		if m.dflashConvIsBidirectional() && m.DFlashConvKernelSize%2 == 0 {
+			return fmt.Errorf("bidirectional dflash_conv_kernel_size must be odd, got %d", m.DFlashConvKernelSize)
+		}
+	}
+	if len(m.DFlashTapLayerIDs) > 0 {
+		if m.ArchitectureVersion != EmbeddingArchitectureCompactTransformerV1 {
+			return fmt.Errorf("dflash_tap_layer_ids requires architecture_version=%q", EmbeddingArchitectureCompactTransformerV1)
+		}
+		prev := -1
+		for _, id := range m.DFlashTapLayerIDs {
+			if id < 0 || id >= m.EncoderRepeats {
+				return fmt.Errorf("dflash_tap_layer_ids element %d out of range [0, %d)", id, m.EncoderRepeats)
+			}
+			if id <= prev {
+				return fmt.Errorf("dflash_tap_layer_ids must be strictly increasing, got %v", m.DFlashTapLayerIDs)
+			}
+			prev = id
+		}
 	}
 	return nil
 }

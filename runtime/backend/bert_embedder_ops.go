@@ -2,7 +2,9 @@ package backend
 
 import (
 	"fmt"
+	"math"
 	"strconv"
+	"strings"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
 )
@@ -12,28 +14,56 @@ func bertEmbedderTensor(inputs []*Tensor, outputType eosartifact.ValueType, attr
 	if err != nil {
 		return nil, err
 	}
-	expected := 8 + cfg.NumHiddenLayers*16
+	perLayer := 16
+	if cfg.DFlashConvKernelSize > 0 {
+		perLayer = 20
+	}
+	tapTensors := 0
+	if len(cfg.DFlashTapLayerIDs) > 0 {
+		tapTensors = 5
+	}
+	expected := 8 + cfg.NumHiddenLayers*perLayer + tapTensors
 	if len(inputs) != expected {
 		return nil, fmt.Errorf("bert_embedder expects %d tensors for %d layers, got %d", expected, cfg.NumHiddenLayers, len(inputs))
 	}
-	return BERTEmbedderReferenceWithPooling(
+	layerEnd := 8 + cfg.NumHiddenLayers*perLayer
+	return BERTEmbedderReferenceWithOptions(
 		inputs[0], inputs[1], inputs[2],
 		inputs[3], inputs[4], inputs[5], inputs[6], inputs[7],
-		inputs[8:],
-		cfg.NumHiddenLayers, cfg.NumAttentionHeads, cfg.Epsilon, cfg.HiddenAct, cfg.Pooling, outputType,
+		inputs[8:layerEnd],
+		cfg.NumHiddenLayers, cfg.NumAttentionHeads, cfg.Epsilon, cfg.HiddenAct, cfg.Pooling,
+		BERTEmbedderDFlashOptions{
+			ConvKernelSize:    cfg.DFlashConvKernelSize,
+			ConvGroupSize:     cfg.DFlashConvGroupSize,
+			ConvBidirectional: cfg.DFlashConvBidirectional,
+			TapLayerIDs:       cfg.DFlashTapLayerIDs,
+			TapWeights:        inputs[layerEnd:],
+		},
+		outputType,
 	)
 }
 
 type bertEmbedderConfig struct {
-	NumHiddenLayers   int
-	NumAttentionHeads int
-	Epsilon           float64
-	HiddenAct         string
-	Pooling           string
+	NumHiddenLayers         int
+	NumAttentionHeads       int
+	Epsilon                 float64
+	HiddenAct               string
+	Pooling                 string
+	DFlashConvKernelSize    int
+	DFlashConvGroupSize     int
+	DFlashConvBidirectional bool
+	DFlashTapLayerIDs       []int
 }
 
 func bertEmbedderConfigFromAttrs(attrs map[string]string) (bertEmbedderConfig, error) {
-	cfg := bertEmbedderConfig{NumHiddenLayers: 1, NumAttentionHeads: 1, Epsilon: 1e-12, HiddenAct: "gelu", Pooling: "masked_mean"}
+	cfg := bertEmbedderConfig{
+		NumHiddenLayers:         1,
+		NumAttentionHeads:       1,
+		Epsilon:                 1e-12,
+		HiddenAct:               "gelu",
+		Pooling:                 "masked_mean",
+		DFlashConvBidirectional: true,
+	}
 	if attrs == nil {
 		return cfg, nil
 	}
@@ -67,6 +97,49 @@ func bertEmbedderConfigFromAttrs(attrs map[string]string) (bertEmbedderConfig, e
 	if attrs["pooling"] != "" {
 		cfg.Pooling = attrs["pooling"]
 	}
+	if attrs["dflash_conv_kernel_size"] != "" {
+		k, err := strconv.Atoi(attrs["dflash_conv_kernel_size"])
+		if err != nil || k < 0 {
+			return cfg, fmt.Errorf("bert_embedder dflash_conv_kernel_size %q is invalid", attrs["dflash_conv_kernel_size"])
+		}
+		cfg.DFlashConvKernelSize = k
+	}
+	if attrs["dflash_conv_group_size"] != "" {
+		g, err := strconv.Atoi(attrs["dflash_conv_group_size"])
+		if err != nil || g < 0 {
+			return cfg, fmt.Errorf("bert_embedder dflash_conv_group_size %q is invalid", attrs["dflash_conv_group_size"])
+		}
+		cfg.DFlashConvGroupSize = g
+	}
+	if attrs["dflash_conv_bidirectional"] != "" {
+		bidi, err := strconv.ParseBool(attrs["dflash_conv_bidirectional"])
+		if err != nil {
+			return cfg, fmt.Errorf("bert_embedder dflash_conv_bidirectional %q is invalid", attrs["dflash_conv_bidirectional"])
+		}
+		cfg.DFlashConvBidirectional = bidi
+	}
+	if attrs["dflash_tap_layer_ids"] != "" {
+		parts := strings.Split(attrs["dflash_tap_layer_ids"], ",")
+		ids := make([]int, 0, len(parts))
+		prev := -1
+		for _, part := range parts {
+			id, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil || id < 0 || id >= cfg.NumHiddenLayers || id <= prev {
+				return cfg, fmt.Errorf("bert_embedder dflash_tap_layer_ids %q is invalid", attrs["dflash_tap_layer_ids"])
+			}
+			ids = append(ids, id)
+			prev = id
+		}
+		cfg.DFlashTapLayerIDs = ids
+	}
+	if cfg.DFlashConvKernelSize > 0 {
+		if cfg.DFlashConvGroupSize <= 0 {
+			return cfg, fmt.Errorf("bert_embedder dflash_conv_group_size must be positive when dflash_conv_kernel_size=%d", cfg.DFlashConvKernelSize)
+		}
+		if cfg.DFlashConvBidirectional && cfg.DFlashConvKernelSize%2 == 0 {
+			return cfg, fmt.Errorf("bert_embedder bidirectional dflash_conv_kernel_size must be odd, got %d", cfg.DFlashConvKernelSize)
+		}
+	}
 	if cfg.HiddenAct != "gelu" {
 		return cfg, fmt.Errorf("bert_embedder unsupported hidden_act %q; only gelu is supported", cfg.HiddenAct)
 	}
@@ -74,6 +147,16 @@ func bertEmbedderConfigFromAttrs(attrs map[string]string) (bertEmbedderConfig, e
 		return cfg, fmt.Errorf("bert_embedder unsupported pooling %q; supported values are masked_mean and cls", cfg.Pooling)
 	}
 	return cfg, nil
+}
+
+// BERTEmbedderDFlashOptions configures optional DFlash2 grouped dynamic
+// convolutions and gated multi-layer tap fusion on BERTEmbedderReferenceWithOptions.
+type BERTEmbedderDFlashOptions struct {
+	ConvKernelSize    int
+	ConvGroupSize     int
+	ConvBidirectional bool
+	TapLayerIDs       []int
+	TapWeights        []*Tensor
 }
 
 // BERTEmbedderReference composes BERT embeddings, every configured encoder
@@ -106,6 +189,28 @@ func BERTEmbedderReferenceWithPooling(
 	epsilon float64,
 	hiddenAct string,
 	pooling string,
+	outTypes ...eosartifact.ValueType,
+) (*Tensor, error) {
+	return BERTEmbedderReferenceWithOptions(
+		inputIDs, attentionMask, tokenTypeIDs,
+		tokenEmbeddings, positionEmbeddings, tokenTypeEmbeddings, embeddingLayerNormWeight, embeddingLayerNormBias,
+		layerWeights, numHiddenLayers, numAttentionHeads, epsilon, hiddenAct, pooling,
+		BERTEmbedderDFlashOptions{}, outTypes...,
+	)
+}
+
+// BERTEmbedderReferenceWithOptions composes BERT embeddings, every configured
+// encoder layer (optionally augmented with DFlash2 grouped dynamic convolutions
+// and gated multi-layer tap fusion), sentence pooling, and row L2 normalization.
+func BERTEmbedderReferenceWithOptions(
+	inputIDs, attentionMask, tokenTypeIDs *Tensor,
+	tokenEmbeddings, positionEmbeddings, tokenTypeEmbeddings, embeddingLayerNormWeight, embeddingLayerNormBias *Tensor,
+	layerWeights []*Tensor,
+	numHiddenLayers, numAttentionHeads int,
+	epsilon float64,
+	hiddenAct string,
+	pooling string,
+	dflash BERTEmbedderDFlashOptions,
 	outTypes ...eosartifact.ValueType,
 ) (*Tensor, error) {
 	if inputIDs == nil || attentionMask == nil || tokenTypeIDs == nil {
@@ -141,8 +246,22 @@ func BERTEmbedderReferenceWithPooling(
 	if numHiddenLayers <= 0 {
 		return nil, fmt.Errorf("bert_embedder num_hidden_layers must be positive, got %d", numHiddenLayers)
 	}
-	if len(layerWeights) != numHiddenLayers*16 {
-		return nil, fmt.Errorf("bert_embedder expects %d encoder layer tensors, got %d", numHiddenLayers*16, len(layerWeights))
+	perLayer := 16
+	if dflash.ConvKernelSize > 0 {
+		perLayer = 20
+	}
+	if len(layerWeights) != numHiddenLayers*perLayer {
+		return nil, fmt.Errorf("bert_embedder expects %d encoder layer tensors, got %d", numHiddenLayers*perLayer, len(layerWeights))
+	}
+	if len(dflash.TapLayerIDs) > 0 && len(dflash.TapWeights) != 5 {
+		return nil, fmt.Errorf("bert_embedder expects 5 dflash_tap_fusion tensors, got %d", len(dflash.TapWeights))
+	}
+	prevTap := -1
+	for _, id := range dflash.TapLayerIDs {
+		if id < 0 || id >= numHiddenLayers || id <= prevTap {
+			return nil, fmt.Errorf("bert_embedder invalid dflash_tap_layer_ids %v", dflash.TapLayerIDs)
+		}
+		prevTap = id
 	}
 	if pooling == "" {
 		pooling = "masked_mean"
@@ -158,9 +277,27 @@ func BERTEmbedderReferenceWithPooling(
 	if err != nil {
 		return nil, err
 	}
+	var tapped [][]float32
+	if len(dflash.TapLayerIDs) > 0 {
+		tapped = make([][]float32, 0, len(dflash.TapLayerIDs))
+	}
+	nextTapIdx := 0
+	projector := defaultBERTDenseProjector()
 	for layer := 0; layer < numHiddenLayers; layer++ {
-		base := layer * 16
-		hiddenStates, err = BERTEncoderLayerReference(
+		base := layer * perLayer
+		var layerDFlash *bertDFlashConvParams
+		if dflash.ConvKernelSize > 0 {
+			layerDFlash = &bertDFlashConvParams{
+				KernelSize:     dflash.ConvKernelSize,
+				GroupSize:      dflash.ConvGroupSize,
+				Bidirectional:  dflash.ConvBidirectional,
+				AttnBaseKernel: layerWeights[base+16],
+				AttnKernelProj: layerWeights[base+17],
+				MLPBaseKernel:  layerWeights[base+18],
+				MLPKernelProj:  layerWeights[base+19],
+			}
+		}
+		hiddenStates, err = bertEncoderLayerReferenceWithProjectorAndDFlash(
 			hiddenStates, attentionMask,
 			layerWeights[base+0], layerWeights[base+1],
 			layerWeights[base+2], layerWeights[base+3],
@@ -170,10 +307,21 @@ func BERTEmbedderReferenceWithPooling(
 			layerWeights[base+10], layerWeights[base+11],
 			layerWeights[base+12], layerWeights[base+13],
 			layerWeights[base+14], layerWeights[base+15],
-			numAttentionHeads, epsilon, hiddenAct,
+			numAttentionHeads, epsilon, hiddenAct, projector, layerDFlash,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("bert_embedder encoder layer %d: %w", layer, err)
+		}
+		if nextTapIdx < len(dflash.TapLayerIDs) && layer == dflash.TapLayerIDs[nextTapIdx] {
+			snap := make([]float32, len(hiddenStates.F32))
+			copy(snap, hiddenStates.F32)
+			tapped = append(tapped, snap)
+			nextTapIdx++
+		}
+	}
+	if len(dflash.TapLayerIDs) > 0 {
+		if err := applyBERTTapFusion(hiddenStates, tapped, dflash.TapWeights, epsilon); err != nil {
+			return nil, err
 		}
 	}
 	var pooled *Tensor
@@ -237,6 +385,51 @@ func validateBERTEmbedderOutputType(shape []int, outTypes ...eosartifact.ValueTy
 	}
 	if len(tensorType.Shape) != 0 && len(tensorType.Shape) != len(shape) {
 		return fmt.Errorf("bert_embedder output rank %d does not match shape %v", len(tensorType.Shape), shape)
+	}
+	return nil
+}
+
+func applyBERTTapFusion(hiddenStates *Tensor, tapped [][]float32, tapWeights []*Tensor, epsilon float64) error {
+	if len(tapWeights) != 5 {
+		return fmt.Errorf("bert_embedder dflash_tap_fusion expects 5 tensors, got %d", len(tapWeights))
+	}
+	batch, tokens, hidden := hiddenStates.Shape[0], hiddenStates.Shape[1], hiddenStates.Shape[2]
+	rows := batch * tokens
+	tapCount := len(tapped)
+	inDim := tapCount * hidden
+	fcWeight, fcBias := tapWeights[0], tapWeights[1]
+	normWeight, normBias, gate := tapWeights[2], tapWeights[3], tapWeights[4]
+	if err := validateBERTDenseParam("dflash_tap_fusion fc", fcWeight, fcBias, inDim, hidden); err != nil {
+		return err
+	}
+	if err := validateBERTLayerNormParam("dflash_tap_fusion norm_weight", normWeight, hidden); err != nil {
+		return err
+	}
+	if err := validateBERTLayerNormParam("dflash_tap_fusion norm_bias", normBias, hidden); err != nil {
+		return err
+	}
+	if err := validateBERTLayerNormParam("dflash_tap_fusion gate", gate, hidden); err != nil {
+		return err
+	}
+	concat := make([]float32, rows*inDim)
+	for r := 0; r < rows; r++ {
+		dstRow := concat[r*inDim : (r+1)*inDim]
+		srcOff := r * hidden
+		for m, tap := range tapped {
+			copy(dstRow[m*hidden:(m+1)*hidden], tap[srcOff:srcOff+hidden])
+		}
+	}
+	proj := denseHF(concat, rows, inDim, fcWeight, fcBias)
+	normed := layerNormAffine(proj, rows, hidden, normWeight, normBias, epsilon)
+	gates := make([]float32, hidden)
+	for d := 0; d < hidden; d++ {
+		gates[d] = float32(math.Tanh(float64(gate.F32[d])))
+	}
+	for r := 0; r < rows; r++ {
+		base := r * hidden
+		for d := 0; d < hidden; d++ {
+			hiddenStates.F32[base+d] += gates[d] * normed[base+d]
+		}
 	}
 	return nil
 }

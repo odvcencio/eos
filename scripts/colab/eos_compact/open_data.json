@@ -1,0 +1,30 @@
+{
+  "open_nq": {
+    "repo": "google-research-datasets/nq_open",
+    "rev": "5dd9790a83002ad084ddeb7c420dc716852c6f28",
+    "path": "nq_open/train-00000-of-00001.parquet",
+    "bytes": 4464642,
+    "sha256": "25d3a544324f900b31ebc05a3a5686bdd5b9b42738133500675c3f20eee7d83a"
+  },
+  "open_nq_dev": {
+    "repo": "google-research-datasets/nq_open",
+    "rev": "5dd9790a83002ad084ddeb7c420dc716852c6f28",
+    "path": "nq_open/validation-00000-of-00001.parquet",
+    "bytes": 213603,
+    "sha256": "b074bed0bccb56fa1551a8ac1c9c51ce89bc11c7fbb6a9c713b2c33a98531e12"
+  },
+  "trivia": {
+    "repo": "mandarjoshi/trivia_qa",
+    "rev": "0f7faf33a3908546c6fd5b73a660e0f8ff173c2f",
+    "path": "rc.nocontext/train-00000-of-00001.parquet",
+    "bytes": 55391498,
+    "sha256": "455223e4a3ba6977611914d96b1b812fe19a6cd4ea3aef4df381f093b297670c"
+  },
+  "trivia_dev": {
+    "repo": "mandarjoshi/trivia_qa",
+    "rev": "0f7faf33a3908546c6fd5b73a660e0f8ff173c2f",
+    "path": "rc.nocontext/validation-00000-of-00001.parquet",
+    "bytes": 7335321,
+    "sha256": "48a5005c0eb4f8a4ae5b9868644297fd5bf1e694aeb3dc9c8ab958cac0d5b201"
+  }
+}

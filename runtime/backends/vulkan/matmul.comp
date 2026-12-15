@@ -7,6 +7,7 @@ layout(set = 0, binding = 1, std430) readonly buffer Right { float rhs[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer Output { float result[]; };
 layout(push_constant) uniform Layout {
     uint rows, inner, cols, rhsBatchStride, transposeLeft, transposeRight;
+    float outputScale;
 } p;
 
 shared float leftTile[8][8];
@@ -31,5 +32,5 @@ void main() {
         barrier();
     }
     if (row < p.rows && col < p.cols)
-        result[(batch * p.rows + row) * p.cols + col] = sum;
+        result[(batch * p.rows + row) * p.cols + col] = sum * p.outputScale;
 }

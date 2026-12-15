@@ -1,0 +1,578 @@
+#version 450
+
+// Looped MoE Vulkan 1.1 compute shader: inference and LoRA training.
+// Pure portable Vulkan 1.1 GLSL: no 64-bit integer extensions.
+// 8 std430 storage buffers, 64-byte push constants, local_size_x=128.
+// Push params: op,a,b,c,d,e,f,g,h,i,j,k,l,m,n,o (16 words).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer Buf0 { uint b0[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer Buf1 { uint b1[]; };
+layout(set = 0, binding = 2, std430) coherent  buffer Buf2 { uint b2[]; };
+layout(set = 0, binding = 3, std430) coherent  buffer Buf3 { uint b3[]; };
+layout(set = 0, binding = 4, std430) coherent  buffer Buf4 { uint b4[]; };
+layout(set = 0, binding = 5, std430) coherent  buffer Buf5 { uint b5[]; };
+layout(set = 0, binding = 6, std430) readonly  buffer Buf6 { uint b6[]; };
+layout(set = 0, binding = 7, std430) coherent  buffer Buf7 { uint b7[]; };
+
+layout(push_constant) uniform Params {
+    uint op;
+    uint a, b, c, d, e, f, g;
+    uint h, i, j, k, l, m, n, o;
+} p;
+
+shared float shRed[128];
+shared float shMid[128];
+shared float shScalar;
+shared float shMaxScore;
+shared float shDenom;
+
+float Rf0(uint idx) { return uintBitsToFloat(b0[idx]); }
+float Rf1(uint idx) { return uintBitsToFloat(b1[idx]); }
+float Rf2(uint idx) { return uintBitsToFloat(b2[idx]); }
+float Rf3(uint idx) { return uintBitsToFloat(b3[idx]); }
+float Rf4(uint idx) { return uintBitsToFloat(b4[idx]); }
+float Rf5(uint idx) { return uintBitsToFloat(b5[idx]); }
+float Rf6(uint idx) { return uintBitsToFloat(b6[idx]); }
+float Rf7(uint idx) { return uintBitsToFloat(b7[idx]); }
+void Wf2(uint idx, float v) { b2[idx] = floatBitsToUint(v); }
+void Wf3(uint idx, float v) { b3[idx] = floatBitsToUint(v); }
+void Wf4(uint idx, float v) { b4[idx] = floatBitsToUint(v); }
+void Wf5(uint idx, float v) { b5[idx] = floatBitsToUint(v); }
+void Wf7(uint idx, float v) { b7[idx] = floatBitsToUint(v); }
+
+float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
+float siluf(float x) { return x * sigmoidf(x); }
+
+// softcap op helper: cap*tanh(x/cap), cap<=0 disables.
+float softcapf(float x, float cap) {
+    if (cap > 0.0) return cap * tanh(x / cap);
+    return x;
+}
+
+float bf16_from_word(uint w, uint flatIdx) {
+    if ((flatIdx & 1u) == 0u) return uintBitsToFloat((w & 0xffffu) << 16);
+    return uintBitsToFloat(w & 0xffff0000u);
+}
+float bf0(uint flatIdx) { return bf16_from_word(b0[flatIdx >> 1u], flatIdx); }
+float bf1(uint flatIdx) { return bf16_from_word(b1[flatIdx >> 1u], flatIdx); }
+
+float reduce_sum_128(float v, uint tid) {
+    shRed[tid] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) shRed[tid] += shRed[tid + s];
+        barrier();
+    }
+    return shRed[0];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gx = gl_WorkGroupID.x;
+    uint gy = gl_WorkGroupID.y;
+
+    // op 0: rms_norm. b0=x, b1=weight(optional), b4=out.
+    // a=len, b=epsBits, c=hasWeight, d=inOff, e=outOff. Grid=(1,tokens).
+    if (p.op == 0u) {
+        float sq = 0.0;
+        for (uint idx = tid; idx < p.a; idx += 128u) {
+            float v = Rf0(p.d + gy * p.a + idx);
+            sq += v * v;
+        }
+        float total = reduce_sum_128(sq, tid);
+        if (tid == 0u) shScalar = inversesqrt(total / float(max(p.a, 1u)) + uintBitsToFloat(p.b));
+        barrier();
+        float sc = shScalar;
+        for (uint idx = tid; idx < p.a; idx += 128u) {
+            float w = (p.c != 0u) ? Rf1(idx) : 1.0;
+            Wf4(p.e + gy * p.a + idx, Rf0(p.d + gy * p.a + idx) * sc * w);
+        }
+        return;
+    }
+
+    // op 1: block_attn_res. b0=streams[nStreams,hidden], b1=query, b4=out, b5=scoreScratch.
+    // a=hidden, b=nStreams, c=queryOff, d=streamsOff, e=outOff, f=scaleBits.
+    // scores=softmax(query.stream/sqrt(hidden)); out=sum_i score_i*stream_i.
+    if (p.op == 1u) {
+        float scale = uintBitsToFloat(p.f);
+        if (scale == 0.0) scale = inversesqrt(float(max(p.a, 1u)));
+        for (uint s = 0u; s < p.b; ++s) {
+            float part = 0.0;
+            for (uint idx = tid; idx < p.a; idx += 128u) {
+                part += Rf1(p.c + idx) * Rf0(p.d + s * p.a + idx);
+            }
+            float total = reduce_sum_128(part, tid);
+            if (tid == 0u) Wf5(s, total * scale);
+            barrier();
+        }
+        if (tid == 0u) {
+            float mx = -1e30;
+            for (uint s = 0u; s < p.b; ++s) mx = max(mx, Rf5(s));
+            float den = 0.0;
+            for (uint s = 0u; s < p.b; ++s) den += exp(Rf5(s) - mx);
+            shMaxScore = mx;
+            shDenom = den;
+        }
+        barrier();
+        for (uint idx = tid; idx < p.a; idx += 128u) {
+            float acc = 0.0;
+            if (shDenom > 0.0) {
+                for (uint s = 0u; s < p.b; ++s) {
+                    acc += (exp(Rf5(s) - shMaxScore) / shDenom) * Rf0(p.d + s * p.a + idx);
+                }
+            }
+            Wf4(p.e + idx, acc);
+        }
+        return;
+    }
+
+    // op 2: q4_matvec. b0=packedQ4(codes words then f32 scales), b1=x, b4=out.
+    // a=rows, b=cols, c=xOff, d=outOff, e=accumulate. Grid=(rows,tokens).
+    if (p.op == 2u) {
+        uint row = gx;
+        uint wordsPerRow = (p.b + 7u) / 8u;
+        uint nGroups = (p.b + 63u) / 64u;
+        uint scalesBase = p.a * wordsPerRow;
+        float part = 0.0;
+        for (uint idx = tid; idx < p.b; idx += 128u) {
+            uint w = b0[row * wordsPerRow + (idx >> 3u)];
+            uint nib = (w >> ((idx & 7u) * 4u)) & 15u;
+            float qv = float(int(nib) - 8);
+            float sc = uintBitsToFloat(b0[scalesBase + row * nGroups + (idx >> 6u)]);
+            part += qv * sc * Rf1(p.c + gy * p.b + idx);
+        }
+        float total = reduce_sum_128(part, tid);
+        if (tid == 0u) {
+            uint oi = p.d + gy * p.a + row;
+            float base = (p.e != 0u) ? Rf4(oi) : 0.0;
+            Wf4(oi, base + total);
+        }
+        return;
+    }
+
+    // op 3: f32_matvec. b0=W[rows,cols], b1=x, b4=out.
+    // a=rows, b=cols, c=xOff, d=outOff, e=accumulate. Grid=(rows,tokens).
+    if (p.op == 3u) {
+        uint row = gx;
+        float part = 0.0;
+        for (uint idx = tid; idx < p.b; idx += 128u) {
+            part += Rf0(row * p.b + idx) * Rf1(p.c + gy * p.b + idx);
+        }
+        float total = reduce_sum_128(part, tid);
+        if (tid == 0u) {
+            uint oi = p.d + gy * p.a + row;
+            float base = (p.e != 0u) ? Rf4(oi) : 0.0;
+            Wf4(oi, base + total);
+        }
+        return;
+    }
+
+    // op 4: lora_apply_bf16. b0=A[rank,inDim]bf16, b1=B[outDim,rank]bf16, b2=x, b4=out.
+    // a=inDim, b=outDim, c=rank, d=scaleBits, e=xOff, f=outOff, g=accumulate.
+    // Grid=(outDim,tokens). rank must be <=128.
+    if (p.op == 4u) {
+        if (tid < p.c) {
+            float s = 0.0;
+            uint bo = p.e + gy * p.a;
+            for (uint i2 = 0u; i2 < p.a; ++i2) s += bf0(tid * p.a + i2) * Rf2(bo + i2);
+            shMid[tid] = s;
+        }
+        barrier();
+        float part = 0.0;
+        for (uint r = tid; r < p.c; r += 128u) part += bf1(gx * p.c + r) * shMid[r];
+        float total = reduce_sum_128(part, tid);
+        if (tid == 0u) {
+            uint oi = p.f + gy * p.b + gx;
+            float base = (p.g != 0u) ? Rf4(oi) : 0.0;
+            Wf4(oi, base + uintBitsToFloat(p.d) * total);
+        }
+        return;
+    }
+
+    // op 5: lora_apply_f32. b0=A[rank,inDim], b1=B[outDim,rank], b2=x, b4=out.
+    // Params and grid as op 4. rank must be <=128.
+    if (p.op == 5u) {
+        if (tid < p.c) {
+            float s = 0.0;
+            uint bo = p.e + gy * p.a;
+            for (uint i2 = 0u; i2 < p.a; ++i2) s += Rf0(tid * p.a + i2) * Rf2(bo + i2);
+            shMid[tid] = s;
+        }
+        barrier();
+        float part = 0.0;
+        for (uint r = tid; r < p.c; r += 128u) part += Rf1(gx * p.c + r) * shMid[r];
+        float total = reduce_sum_128(part, tid);
+        if (tid == 0u) {
+            uint oi = p.f + gy * p.b + gx;
+            float base = (p.g != 0u) ? Rf4(oi) : 0.0;
+            Wf4(oi, base + uintBitsToFloat(p.d) * total);
+        }
+        return;
+    }
+
+    // op 6: message_gate. b0=old, b1=newVal, b2=gateLogits, b4=out.
+    // a=len, c=oldOff, d=newOff, e=gateOff, f=outOff.
+    // out = sigmoid(gate)*newVal + (1-sigmoid(gate))*old.
+    if (p.op == 6u) {
+        uint idx = gx * 128u + tid;
+        if (idx < p.a) {
+            float g = sigmoidf(Rf2(p.e + idx));
+            Wf4(p.f + idx, g * Rf1(p.d + idx) + (1.0 - g) * Rf0(p.c + idx));
+        }
+        return;
+    }
+
+    // op 7: l2_clip. b0=x, b4=out. a=len, b=maxNormBits, d=inOff, e=outOff.
+    // Scales x down when its L2 norm exceeds maxNorm (0 disables clipping).
+    if (p.op == 7u) {
+        float sq = 0.0;
+        for (uint idx = tid; idx < p.a; idx += 128u) {
+            float v = Rf0(p.d + gy * p.a + idx);
+            sq += v * v;
+        }
+        float total = reduce_sum_128(sq, tid);
+        if (tid == 0u) {
+            float mx = uintBitsToFloat(p.b);
+            float nrm = sqrt(total);
+            shScalar = (mx > 0.0 && nrm > mx) ? (mx / nrm) : 1.0;
+        }
+        barrier();
+        float sc = shScalar;
+        for (uint idx = tid; idx < p.a; idx += 128u) {
+            Wf4(p.e + gy * p.a + idx, Rf0(p.d + gy * p.a + idx) * sc);
+        }
+        return;
+    }
+
+    // op 8: short_conv. b0=seq[seqLen,dim], b1=weights[dim,kernel], b4=out[dim].
+    // a=dim, b=seqLen, c=kernel, d=seqOff, e=weightOff, f=outOff.
+    // Causal depthwise conv at the last position; tap 0 is oldest.
+    if (p.op == 8u) {
+        uint idx = gx * 128u + tid;
+        if (idx < p.a && p.c > 0u && p.b > 0u) {
+            float acc = 0.0;
+            for (uint t = 0u; t < p.c; ++t) {
+                int srcPos = int(p.b) - 1 - int(p.c - 1u - t);
+                if (srcPos >= 0) {
+                    acc += Rf1(p.e + idx * p.c + t) * Rf0(p.d + uint(srcPos) * p.a + idx);
+                }
+            }
+            Wf4(p.f + idx, acc);
+        }
+        return;
+    }
+
+    // op 9: ring_kv_attention.
+    // b0=Q[heads*headDim], b1=Kring, b2=Vring, b3=sinkLogits[heads],
+    // b4=out[heads*headDim], b5=relTable[relExtent+1,headDim], b6=gateLogits[heads],
+    // b7=scoreScratch[cap+1].
+    // a=heads, b=kvHeads, c=headDim, d=cap, e=seqLen, f=ringStart, g=kvFormat
+    // (0=fp32 ring, 1=q4 ring), h=scaleBits, i=relExtent, j=flags(bit0 sink,
+    // bit1 rel-pos, bit2 sigmoid gate), k=qkClipBits, l=relClipBits,
+    // m=relScaleBits, n=qOff, o=outOff. Grid=(heads,1).
+    if (p.op == 9u) {
+        if (p.d == 0u || p.c == 0u || p.a == 0u) return;
+        uint head = gx;
+        uint kvHead = 0u;
+        if (p.b > 0u && p.a >= p.b && p.a / p.b > 0u) kvHead = head / (p.a / p.b);
+        else if (p.b > 0u) kvHead = head % p.b;
+        float scale = uintBitsToFloat(p.h);
+        if (scale == 0.0) scale = inversesqrt(float(p.c));
+        float qkClip = uintBitsToFloat(p.k);
+        float relClip = uintBitsToFloat(p.l);
+        float relScale = uintBitsToFloat(p.m);
+        uint wordsPerRow = (p.c + 7u) / 8u;
+        uint nGroups = (p.c + 63u) / 64u;
+        uint q4ScalesBase = p.d * p.b * wordsPerRow;
+        if (tid == 0u) {
+            float sinkVal = ((p.j & 1u) != 0u) ? Rf3(head) : -1e30;
+            float mx = sinkVal;
+            for (uint i2 = 0u; i2 < p.e; ++i2) {
+                uint phys = (p.f + i2) % p.d;
+                uint flatRow = phys * p.b + kvHead;
+                float score = 0.0;
+                for (uint dd = 0u; dd < p.c; ++dd) {
+                    float qv = Rf0(p.n + head * p.c + dd);
+                    float kv = 0.0;
+                    if (p.g == 1u) {
+                        uint w = b1[flatRow * wordsPerRow + (dd >> 3u)];
+                        uint nib = (w >> ((dd & 7u) * 4u)) & 15u;
+                        float sc = uintBitsToFloat(b1[q4ScalesBase + flatRow * nGroups + (dd >> 6u)]);
+                        kv = float(int(nib) - 8) * sc;
+                    } else {
+                        kv = Rf1(flatRow * p.c + dd);
+                    }
+                    score += qv * kv;
+                }
+                score *= scale;
+                if (qkClip > 0.0) score = clamp(score, -qkClip, qkClip);
+                if ((p.j & 2u) != 0u && p.i > 0u) {
+                    uint dist = p.e - 1u - i2;
+                    if (dist > p.i) dist = p.i;
+                    float rel = 0.0;
+                    for (uint dd = 0u; dd < p.c; ++dd) {
+                        rel += Rf0(p.n + head * p.c + dd) * Rf5(dist * p.c + dd);
+                    }
+                    rel *= relScale;
+                    if (relClip > 0.0) rel = clamp(rel, -relClip, relClip);
+                    score += rel;
+                }
+                Wf7(i2, score);
+                mx = max(mx, score);
+            }
+            float den = 0.0;
+            for (uint i2 = 0u; i2 < p.e; ++i2) den += exp(Rf7(i2) - mx);
+            if ((p.j & 1u) != 0u) den += exp(sinkVal - mx);
+            shMaxScore = mx;
+            shDenom = den;
+        }
+        barrier();
+        float gateMul = 1.0;
+        if ((p.j & 4u) != 0u) gateMul = sigmoidf(Rf6(head));
+        for (uint dd = tid; dd < p.c; dd += 128u) {
+            float acc = 0.0;
+            if (shDenom > 0.0) {
+                for (uint i2 = 0u; i2 < p.e; ++i2) {
+                    uint phys = (p.f + i2) % p.d;
+                    uint flatRow = phys * p.b + kvHead;
+                    float wgt = exp(Rf7(i2) - shMaxScore) / shDenom;
+                    float vv = 0.0;
+                    if (p.g == 1u) {
+                        uint w = b2[flatRow * wordsPerRow + (dd >> 3u)];
+                        uint nib = (w >> ((dd & 7u) * 4u)) & 15u;
+                        float sc = uintBitsToFloat(b2[q4ScalesBase + flatRow * nGroups + (dd >> 6u)]);
+                        vv = float(int(nib) - 8) * sc;
+                    } else {
+                        vv = Rf2(flatRow * p.c + dd);
+                    }
+                    acc += wgt * vv;
+                }
+            }
+            Wf4(p.o + head * p.c + dd, acc * gateMul);
+        }
+        return;
+    }
+
+    // op 10: biased_topk. b0=scores[numExperts], b1=bias(optional), b4=ids, b5=weights.
+    // a=numExperts, b=topK, c=hasBias, d=normalize, e=mode(0=softmax,1=sigmoid),
+    // f=routeScaleBits. Selection score is score+bias; ties keep the lower id.
+    if (p.op == 10u) {
+        if (tid == 0u && p.a > 0u && p.b > 0u) {
+            float rscale = uintBitsToFloat(p.f);
+            if (rscale == 0.0) rscale = 1.0;
+            float mx = -1e30;
+            for (uint e2 = 0u; e2 < p.a; ++e2) {
+                float adj = Rf0(e2) + ((p.c != 0u) ? Rf1(e2) : 0.0);
+                mx = max(mx, adj);
+            }
+            float den = 0.0;
+            for (uint e2 = 0u; e2 < p.a; ++e2) {
+                float adj = Rf0(e2) + ((p.c != 0u) ? Rf1(e2) : 0.0);
+                den += exp(adj - mx);
+            }
+            if (den == 0.0) den = 1.0;
+            for (uint kk = 0u; kk < p.b; ++kk) {
+                float best = -1e30;
+                uint bestIdx = 0u;
+                for (uint e2 = 0u; e2 < p.a; ++e2) {
+                    bool picked = false;
+                    for (uint q2 = 0u; q2 < kk; ++q2) {
+                        if (b4[q2] == e2) picked = true;
+                    }
+                    if (picked) continue;
+                    float adj = Rf0(e2) + ((p.c != 0u) ? Rf1(e2) : 0.0);
+                    float sel = (p.e == 1u) ? sigmoidf(adj) : adj;
+                    if (sel > best) {
+                        best = sel;
+                        bestIdx = e2;
+                    }
+                }
+                float adj = Rf0(bestIdx) + ((p.c != 0u) ? Rf1(bestIdx) : 0.0);
+                float wgt = (p.e == 1u) ? sigmoidf(adj) : (exp(adj - mx) / den);
+                b4[kk] = bestIdx;
+                Wf5(kk, wgt);
+            }
+            if (p.d != 0u && p.e == 0u) {
+                float psum = 0.0;
+                for (uint kk = 0u; kk < p.b; ++kk) psum += Rf5(kk);
+                if (psum > 0.0) {
+                    for (uint kk = 0u; kk < p.b; ++kk) Wf5(kk, Rf5(kk) / psum);
+                }
+            }
+            for (uint kk = 0u; kk < p.b; ++kk) Wf5(kk, Rf5(kk) * rscale);
+        }
+        return;
+    }
+
+    // op 11: softcap. b0=x, b4=out. a=len, b=capBits, c=mode(0=tanh,1=clamp),
+    // d=inOff, e=outOff. cap<=0 is the identity.
+    if (p.op == 11u) {
+        uint idx = gx * 128u + tid;
+        if (idx < p.a) {
+            float cap = uintBitsToFloat(p.b);
+            float v = Rf0(p.d + idx);
+            float r = v;
+            if (cap > 0.0) {
+                r = (p.c == 1u) ? clamp(v, -cap, cap) : softcapf(v, cap);
+            }
+            Wf4(p.e + idx, r);
+        }
+        return;
+    }
+
+    // op 12: swiglu. b0=gateUp[2*width], b4=out[width].
+    // a=width, b=gateSoftcapBits, c=upSoftcapBits, d=inOff, e=outOff.
+    // out = silu(softcap(gate)) * softcap(up).
+    if (p.op == 12u) {
+        uint idx = gx * 128u + tid;
+        if (idx < p.a) {
+            float gv = softcapf(Rf0(p.d + idx), uintBitsToFloat(p.b));
+            float uv = softcapf(Rf0(p.d + p.a + idx), uintBitsToFloat(p.c));
+            Wf4(p.e + idx, siluf(gv) * uv);
+        }
+        return;
+    }
+
+    // op 13: argmax. b0=logits, b4=indices[1], b5=values[1](optional).
+    // a=len, b=writeValue, c=softcapBits, d=inOff, e=indexOff.
+    // Softcap (when >0) is applied before comparing; ties keep the lower id.
+    if (p.op == 13u) {
+        if (tid == 0u && p.a > 0u) {
+            float cap = uintBitsToFloat(p.c);
+            float best = -1e30;
+            uint bestIdx = 0u;
+            for (uint i2 = 0u; i2 < p.a; ++i2) {
+                float v = softcapf(Rf0(p.d + i2), cap);
+                if (v > best) {
+                    best = v;
+                    bestIdx = i2;
+                }
+            }
+            b4[p.e] = bestIdx;
+            if (p.b != 0u) Wf5(0u, best);
+        }
+        return;
+    }
+
+    // op 14: add_scaled. b0=x, b1=y, b4=out.
+    // a=len, b=alphaBits, c=betaBits, d=xOff, e=yOff, f=outOff.
+    if (p.op == 14u) {
+        uint idx = gx * 128u + tid;
+        if (idx < p.a) {
+            Wf4(p.f + idx, uintBitsToFloat(p.b) * Rf0(p.d + idx) + uintBitsToFloat(p.c) * Rf1(p.e + idx));
+        }
+        return;
+    }
+
+    // op 15: moe_reduce. b0=expertOuts[topK,hidden], b1=weights[topK], b2=bias(optional).
+    // a=hidden, b=topK, c=hasBias, d=inOff, e=weightOff, f=outOff, g=biasOff.
+    if (p.op == 15u) {
+        uint idx = gx * 128u + tid;
+        if (idx < p.a) {
+            float acc = (p.c != 0u) ? Rf2(p.g + idx) : 0.0;
+            for (uint kk = 0u; kk < p.b; ++kk) {
+                acc += Rf1(p.e + kk) * Rf0(p.d + kk * p.a + idx);
+            }
+            Wf4(p.f + idx, acc);
+        }
+        return;
+    }
+
+    // op 16: lora_fwd_batch (training). b0=x[batch,inDim], b1=A[rank,inDim],
+    // b2=B[outDim,rank], b4=dst[batch,outDim] (accumulated).
+    // a=batch, b=inDim, c=outDim, d=rank, e=scaleBits. Grid=(outDim,batch).
+    if (p.op == 16u) {
+        if (tid < p.d) {
+            float s = 0.0;
+            for (uint i2 = 0u; i2 < p.b; ++i2) s += Rf1(tid * p.b + i2) * Rf0(gy * p.b + i2);
+            shMid[tid] = s;
+        }
+        barrier();
+        float part = 0.0;
+        for (uint r = tid; r < p.d; r += 128u) part += Rf2(gx * p.d + r) * shMid[r];
+        float total = reduce_sum_128(part, tid);
+        if (tid == 0u) {
+            uint oi = gy * p.c + gx;
+            Wf4(oi, Rf4(oi) + uintBitsToFloat(p.e) * total);
+        }
+        return;
+    }
+
+    // op 17: lora_bwd_db (training). b0=x, b1=dy, b2=A, b4=dB (accumulated).
+    // dB[out,rank] += scale * dy[out] * (A x)[rank], summed over batch (gy).
+    // a=batch, b=inDim, c=outDim, d=rank, e=scaleBits. Grid=(outDim*rank,batch).
+    if (p.op == 17u) {
+        uint oo = gx / max(p.d, 1u);
+        uint rr = gx % max(p.d, 1u);
+        float part = 0.0;
+        for (uint i2 = tid; i2 < p.b; i2 += 128u) {
+            part += Rf2(rr * p.b + i2) * Rf0(gy * p.b + i2);
+        }
+        float total = reduce_sum_128(part, tid);
+        if (tid == 0u) {
+            Wf4(gx, Rf4(gx) + uintBitsToFloat(p.e) * Rf1(gy * p.c + oo) * total);
+        }
+        return;
+    }
+
+    // op 18: lora_bwd_da (training). b0=x, b1=dy, b2=B, b4=dA (accumulated).
+    // dMid = scale * B^T dy; dA[rank,in] += dMid[rank] * x[in], summed over batch.
+    // a=batch, b=inDim, c=outDim, d=rank, e=scaleBits. Grid=(rank*inDim,batch).
+    if (p.op == 18u) {
+        uint rr = gx / max(p.b, 1u);
+        uint ii = gx % max(p.b, 1u);
+        float part = 0.0;
+        for (uint o2 = tid; o2 < p.c; o2 += 128u) {
+            part += Rf2(o2 * p.d + rr) * Rf1(gy * p.c + o2);
+        }
+        float total = reduce_sum_128(part, tid);
+        if (tid == 0u) {
+            Wf4(gx, Rf4(gx) + uintBitsToFloat(p.e) * total * Rf0(gy * p.b + ii));
+        }
+        return;
+    }
+
+    // op 19: lora_bwd_dx (training). b1=dy, b2=A, b3=B, b4=dx (accumulated).
+    // dx[in] += scale * A^T (B^T dy), per batch element (gy).
+    // a=batch, b=inDim, c=outDim, d=rank, e=scaleBits. Grid=(inDim,batch).
+    if (p.op == 19u) {
+        uint ii = gx;
+        float part = 0.0;
+        for (uint r = tid; r < p.d; r += 128u) {
+            float dm = 0.0;
+            for (uint o2 = 0u; o2 < p.c; ++o2) dm += Rf3(o2 * p.d + r) * Rf1(gy * p.c + o2);
+            part += Rf2(r * p.b + ii) * dm;
+        }
+        float total = reduce_sum_128(part, tid);
+        if (tid == 0u) {
+            uint oi = gy * p.b + ii;
+            Wf4(oi, Rf4(oi) + uintBitsToFloat(p.e) * total);
+        }
+        return;
+    }
+
+    // op 20: adamw_update (training). b0=param, b1=grad, b2=m, b3=v, b4=paramOut.
+    // a=len, b=lrBits, c=beta1Bits, d=beta2Bits, e=epsBits, f=weightDecayBits,
+    // g=invBiasCorr1Bits, h=invBiasCorr2Bits. Grid=(ceil(len/128),1).
+    // m and v are updated in place; paramOut may alias b0.
+    if (p.op == 20u) {
+        uint idx = gx * 128u + tid;
+        if (idx < p.a) {
+            float gv = Rf1(idx);
+            float beta1 = uintBitsToFloat(p.c);
+            float beta2 = uintBitsToFloat(p.d);
+            float nm = beta1 * Rf2(idx) + (1.0 - beta1) * gv;
+            float nv = beta2 * Rf3(idx) + (1.0 - beta2) * gv * gv;
+            float mhat = nm * uintBitsToFloat(p.g);
+            float vhat = nv * uintBitsToFloat(p.h);
+            float pold = Rf0(idx);
+            float upd = uintBitsToFloat(p.b) * (mhat / (sqrt(max(vhat, 0.0)) + uintBitsToFloat(p.e))
+                + uintBitsToFloat(p.f) * pold);
+            Wf3(idx, nv);
+            Wf2(idx, nm);
+            Wf4(idx, pold - upd);
+        }
+        return;
+    }
+}

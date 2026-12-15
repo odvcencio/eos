@@ -360,8 +360,10 @@ func main() {
 
 	commands := []commandRecord{}
 	scoreCommand := []string{
-		"python3",
-		"scripts/score_teacher_with_vector_cache.py",
+		"ferrous-wheel",
+		"run",
+		"scripts/score_teacher_with_vector_cache.fw",
+		"--",
 		"--hard-negatives", hardNegativePath,
 		"--dataset-dir", datasetDir,
 		"--doc-vectors", docVectorPath,

@@ -518,9 +518,13 @@ func (lt *FastCublasLt) MatMulBF16ToF32(stream uintptr, a, b, c uint64, m, n, k 
 }
 
 // MatMulTF32 computes row-major C[M,N] = alpha * opA(A) @ opB(B) + beta * C[M,N]
-// with FP32 inputs/output using TF32 Tensor Cores.
+// with FP32 inputs/output using TF32 Tensor Cores on Ampere+ (SM 8.0+) or IEEE FP32 on Turing/older.
 func (lt *FastCublasLt) MatMulTF32(stream uintptr, a, b, c uint64, m, n, k int, transA, transB bool, alpha, beta float32) error {
-	return lt.matMul(stream, a, b, c, m, n, k, transA, transB, alpha, beta, C.CUDA_R_32F, C.CUDA_R_32F, C.CUDA_R_32F, C.CUBLAS_COMPUTE_32F_FAST_TF32)
+	computeType := C.cublasComputeType_t(C.CUBLAS_COMPUTE_32F_FAST_TF32)
+	if lt != nil && lt.rt != nil && lt.rt.ptr != nil && lt.rt.ptr.major < 8 {
+		computeType = C.CUBLAS_COMPUTE_32F
+	}
+	return lt.matMul(stream, a, b, c, m, n, k, transA, transB, alpha, beta, C.CUDA_R_32F, C.CUDA_R_32F, C.CUDA_R_32F, computeType)
 }
 
 // MatMulF32Pedantic computes row-major C[M,N] = alpha * opA(A) @ opB(B) + beta * C[M,N]

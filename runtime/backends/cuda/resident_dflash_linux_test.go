@@ -17,9 +17,9 @@ import (
 	"m31labs.dev/turboquant"
 )
 
-func TestQwen4CUDADFlash2ParityAndLifecycle(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDADFlash2ParityAndLifecycle(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 2048
@@ -76,11 +76,11 @@ func TestQwen4CUDADFlash2ParityAndLifecycle(t *testing.T) {
 		}
 		return out
 	}
-	dfBF16Mat := func(rows, cols int, scale float32) backend.Qwen4DFlashMatrix {
-		return backend.Qwen4DFlashMatrix{Rows: rows, Cols: cols, BF16: bf16(rows*cols, scale)}
+	dfBF16Mat := func(rows, cols int, scale float32) backend.RecurrentMoEDFlashMatrix {
+		return backend.RecurrentMoEDFlashMatrix{Rows: rows, Cols: cols, BF16: bf16(rows*cols, scale)}
 	}
-	dfQ4Mat := func(rows, cols int) backend.Qwen4DFlashMatrix {
-		return backend.Qwen4DFlashMatrix{Rows: rows, Cols: cols, Q4: q4(rows, cols)}
+	dfQ4Mat := func(rows, cols int) backend.RecurrentMoEDFlashMatrix {
+		return backend.RecurrentMoEDFlashMatrix{Rows: rows, Cols: cols, Q4: q4(rows, cols)}
 	}
 
 	packing := backend.ExpertTQ3
@@ -216,7 +216,7 @@ func TestQwen4CUDADFlash2ParityAndLifecycle(t *testing.T) {
 		dfSelRank   = 256
 		dfSelTopK   = 16
 	)
-	dfCfg := backend.Qwen4DFlashConfig{
+	dfCfg := backend.RecurrentMoEDFlashConfig{
 		HiddenSize:       hidden,
 		NumLayers:        dfNumLayers,
 		NumHeads:         dfHeads,
@@ -236,18 +236,18 @@ func TestQwen4CUDADFlash2ParityAndLifecycle(t *testing.T) {
 		SelectorTopK:     dfSelTopK,
 	}
 	convDeltaRows := 2 * dfConvK * (hidden / dfConvG)
-	dfWeights := backend.Qwen4DFlashWeights{
+	dfWeights := backend.RecurrentMoEDFlashWeights{
 		Config:             dfCfg,
 		FC:                 dfBF16Mat(hidden, len(dfCfg.TargetLayerIDs)*hidden, 0.03),
 		HiddenNorm:         normVec(hidden),
 		FinalNorm:          normVec(hidden),
 		SelectorHiddenProj: dfBF16Mat(dfSelRank, hidden, 0.03),
-		Layers:             make([]backend.Qwen4DFlashLayerWeights, dfNumLayers),
+		Layers:             make([]backend.RecurrentMoEDFlashLayerWeights, dfNumLayers),
 	}
 	for l := range dfNumLayers {
 		// Layer 0 BF16, Layer 1 Q4 to test both weight paths in one test!
 		if l == 0 {
-			dfWeights.Layers[l] = backend.Qwen4DFlashLayerWeights{
+			dfWeights.Layers[l] = backend.RecurrentMoEDFlashLayerWeights{
 				InputNorm:    normVec(hidden),
 				PostAttnNorm: normVec(hidden),
 				QNorm:        normVec(dfHeadDim),
@@ -265,7 +265,7 @@ func TestQwen4CUDADFlash2ParityAndLifecycle(t *testing.T) {
 				DownProj:     dfBF16Mat(hidden, dfInter, 0.03),
 			}
 		} else {
-			dfWeights.Layers[l] = backend.Qwen4DFlashLayerWeights{
+			dfWeights.Layers[l] = backend.RecurrentMoEDFlashLayerWeights{
 				InputNorm:    normVec(hidden),
 				PostAttnNorm: normVec(hidden),
 				QNorm:        normVec(dfHeadDim),
@@ -284,8 +284,8 @@ func TestQwen4CUDADFlash2ParityAndLifecycle(t *testing.T) {
 			}
 		}
 	}
-	if err := m.LoadQwen4DFlash(dfWeights); err != nil {
-		t.Fatalf("LoadQwen4DFlash: %v", err)
+	if err := m.LoadRecurrentMoEDFlash(dfWeights); err != nil {
+		t.Fatalf("LoadRecurrentMoEDFlash: %v", err)
 	}
 
 	rawSess, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
@@ -528,16 +528,16 @@ func TestQwen4CUDADFlash2ParityAndLifecycle(t *testing.T) {
 	t.Logf("CUDA DFlash2 full lifecycle + BF16/Q4 + verify(n=8) + rollback + Clone + CopyFrom + window-wrap + GreedyTC8 + TopK16TC8 PASS (accepted=%d)", len(accepted))
 }
 
-func TestQwen4CUDAShadowPingPongVerifyN8(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDAShadowPingPongVerifyN8(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	runShadowPingPongParityTest(t, 512)
 }
 
-func TestQwen4CUDAPingPongOverflowAllocationParity(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDAPingPongOverflowAllocationParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	runShadowPingPongParityTest(t, 10)
 }
@@ -546,9 +546,9 @@ func runShadowPingPongParityTest(t *testing.T, prefillToks int) {
 	t.Helper()
 	runSequence := func(pingPong bool) ([]int32, []int32, []int32, error) {
 		if pingPong {
-			_ = os.Unsetenv("EOS_QWEN4_PING_PONG")
+			_ = os.Unsetenv("EOS_RECURRENT_MOE_PING_PONG")
 		} else {
-			t.Setenv("EOS_QWEN4_PING_PONG", "0")
+			t.Setenv("EOS_RECURRENT_MOE_PING_PONG", "0")
 		}
 		const (
 			hidden      = 512
@@ -802,9 +802,9 @@ func runShadowPingPongParityTest(t *testing.T, prefillToks int) {
 	t.Logf("Shadow-Bank DeltaNet Verify (n=6 full accept + n=8 partial rollback + sync) 100%% bit-exact PASS (got3=%d)", got3[0])
 }
 
-func TestQwen4CUDADFlash2GPUSelectorAndShortVocab(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDADFlash2GPUSelectorAndShortVocab(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 512
@@ -843,8 +843,8 @@ func TestQwen4CUDADFlash2GPUSelectorAndShortVocab(t *testing.T) {
 		}
 		return out
 	}
-	dfBF16Mat := func(rows, cols int, scale float32) backend.Qwen4DFlashMatrix {
-		return backend.Qwen4DFlashMatrix{Rows: rows, Cols: cols, BF16: bf16(rows*cols, scale)}
+	dfBF16Mat := func(rows, cols int, scale float32) backend.RecurrentMoEDFlashMatrix {
+		return backend.RecurrentMoEDFlashMatrix{Rows: rows, Cols: cols, BF16: bf16(rows*cols, scale)}
 	}
 
 	packing := backend.ExpertTQ3
@@ -880,19 +880,19 @@ func TestQwen4CUDADFlash2GPUSelectorAndShortVocab(t *testing.T) {
 		t.Fatalf("LoadQ4VocabHead: %v", err)
 	}
 
-	dfCfg := backend.Qwen4DFlashConfig{
+	dfCfg := backend.RecurrentMoEDFlashConfig{
 		HiddenSize: hidden, IntermediateSize: 256, NumLayers: 1, NumHeads: 4, NumKVHeads: 2, HeadDim: 64,
 		RMSNormEps: 1e-6, RoPETheta: 10000, BlockSize: blockSize, SlidingWindow: 64,
 		ConvKernelSize: 0, ConvGroupSize: 16, TargetLayerIDs: []int{0},
 		SelectorRank: dfRank, SelectorTopK: dfTopK, OutputMultiplier: 1.0, MaskTokenID: 1,
 	}
-	w := backend.Qwen4DFlashWeights{
+	w := backend.RecurrentMoEDFlashWeights{
 		Config:             dfCfg,
 		FC:                 dfBF16Mat(hidden, hidden, 0.05),
 		HiddenNorm:         vec(hidden, 0.5),
 		FinalNorm:          vec(hidden, 0.5),
 		SelectorHiddenProj: dfBF16Mat(dfRank, hidden, 0.1),
-		Layers: []backend.Qwen4DFlashLayerWeights{{
+		Layers: []backend.RecurrentMoEDFlashLayerWeights{{
 			InputNorm: vec(hidden, 0.5), PostAttnNorm: vec(hidden, 0.5),
 			QNorm: vec(64, 0.5), KNorm: vec(64, 0.5),
 			QProj: dfBF16Mat(256, hidden, 0.05), KProj: dfBF16Mat(128, hidden, 0.05),
@@ -900,14 +900,14 @@ func TestQwen4CUDADFlash2GPUSelectorAndShortVocab(t *testing.T) {
 			GateProj: dfBF16Mat(256, hidden, 0.05), UpProj: dfBF16Mat(256, hidden, 0.05), DownProj: dfBF16Mat(hidden, 256, 0.05),
 		}},
 	}
-	if err := m.LoadQwen4DFlash(w); err != nil {
-		t.Fatalf("LoadQwen4DFlash: %v", err)
+	if err := m.LoadRecurrentMoEDFlash(w); err != nil {
+		t.Fatalf("LoadRecurrentMoEDFlash: %v", err)
 	}
 
 	predCB := bf16(vocabSize*dfRank, 0.2)
 	succCB := bf16(vocabSize*dfRank, 0.2)
-	if err := m.LoadQwen4DFlashSelectorCodebooks(vocabSize, dfRank, dfTopK, 1.0, predCB, succCB); err != nil {
-		t.Fatalf("LoadQwen4DFlashSelectorCodebooks: %v", err)
+	if err := m.LoadRecurrentMoEDFlashSelectorCodebooks(vocabSize, dfRank, dfTopK, 1.0, predCB, succCB); err != nil {
+		t.Fatalf("LoadRecurrentMoEDFlashSelectorCodebooks: %v", err)
 	}
 
 	raw, err := m.StartZeroDeltaNetDecode([]int{0})
@@ -1037,15 +1037,15 @@ func TestQwen4CUDADFlash2GPUSelectorAndShortVocab(t *testing.T) {
 	t.Logf("CUDA DFlash2 Pinned-UVA GPU Selector & Short-Vocab (256->%d) 100%% exact PASS (greedy=%v)", vocabSize, gotSub)
 }
 
-func TestQwen4CUDADFlash2OverlapCommitParity(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDADFlash2OverlapCommitParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	runWithOverlap := func(enableOverlap bool, draft []int32, discover bool) ([]int32, []float32, []float32, error) {
 		if !enableOverlap {
-			t.Setenv("EOS_QWEN4_DFLASH_NO_OVERLAP", "1")
+			t.Setenv("EOS_RECURRENT_MOE_DFLASH_NO_OVERLAP", "1")
 		} else {
-			t.Setenv("EOS_QWEN4_DFLASH_NO_OVERLAP", "0")
+			t.Setenv("EOS_RECURRENT_MOE_DFLASH_NO_OVERLAP", "0")
 		}
 		const (
 			hidden      = 512
@@ -1163,24 +1163,24 @@ func TestQwen4CUDADFlash2OverlapCommitParity(t *testing.T) {
 		if err := m.LoadGreedyReadout(mixW(false)); err != nil {
 			return nil, nil, nil, err
 		}
-		dfCfg := backend.Qwen4DFlashConfig{
+		dfCfg := backend.RecurrentMoEDFlashConfig{
 			HiddenSize: hidden, IntermediateSize: 256, NumLayers: 1, NumHeads: 4, NumKVHeads: 2, HeadDim: 64,
 			RMSNormEps: 1e-6, RoPETheta: 10000, BlockSize: blockSize, SlidingWindow: 8,
 			TargetLayerIDs: []int{1, 2}, SelectorRank: 64, SelectorTopK: 16, OutputMultiplier: 1.0, MaskTokenID: 1,
 		}
-		if err := m.LoadQwen4DFlash(backend.Qwen4DFlashWeights{
-			Config: dfCfg, FC: backend.Qwen4DFlashMatrix{Rows: hidden, Cols: 2 * hidden, BF16: bf16(hidden*2*hidden, 0.05)},
+		if err := m.LoadRecurrentMoEDFlash(backend.RecurrentMoEDFlashWeights{
+			Config: dfCfg, FC: backend.RecurrentMoEDFlashMatrix{Rows: hidden, Cols: 2 * hidden, BF16: bf16(hidden*2*hidden, 0.05)},
 			HiddenNorm: normVec(hidden), FinalNorm: normVec(hidden),
-			SelectorHiddenProj: backend.Qwen4DFlashMatrix{Rows: 64, Cols: hidden, BF16: bf16(64*hidden, 0.05)},
-			Layers: []backend.Qwen4DFlashLayerWeights{{
+			SelectorHiddenProj: backend.RecurrentMoEDFlashMatrix{Rows: 64, Cols: hidden, BF16: bf16(64*hidden, 0.05)},
+			Layers: []backend.RecurrentMoEDFlashLayerWeights{{
 				InputNorm: normVec(hidden), PostAttnNorm: normVec(hidden), QNorm: normVec(64), KNorm: normVec(64),
-				QProj: backend.Qwen4DFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
-				KProj: backend.Qwen4DFlashMatrix{Rows: 128, Cols: hidden, BF16: bf16(128*hidden, 0.05)},
-				VProj: backend.Qwen4DFlashMatrix{Rows: 128, Cols: hidden, BF16: bf16(128*hidden, 0.05)},
-				OProj: backend.Qwen4DFlashMatrix{Rows: hidden, Cols: 256, BF16: bf16(hidden*256, 0.05)},
-				GateProj: backend.Qwen4DFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
-				UpProj: backend.Qwen4DFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
-				DownProj: backend.Qwen4DFlashMatrix{Rows: hidden, Cols: 256, BF16: bf16(hidden*256, 0.05)},
+				QProj: backend.RecurrentMoEDFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
+				KProj: backend.RecurrentMoEDFlashMatrix{Rows: 128, Cols: hidden, BF16: bf16(128*hidden, 0.05)},
+				VProj: backend.RecurrentMoEDFlashMatrix{Rows: 128, Cols: hidden, BF16: bf16(128*hidden, 0.05)},
+				OProj: backend.RecurrentMoEDFlashMatrix{Rows: hidden, Cols: 256, BF16: bf16(hidden*256, 0.05)},
+				GateProj: backend.RecurrentMoEDFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
+				UpProj: backend.RecurrentMoEDFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
+				DownProj: backend.RecurrentMoEDFlashMatrix{Rows: hidden, Cols: 256, BF16: bf16(hidden*256, 0.05)},
 			}},
 		}); err != nil {
 			return nil, nil, nil, err
@@ -1296,9 +1296,9 @@ func TestQwen4CUDADFlash2OverlapCommitParity(t *testing.T) {
 	t.Logf("CUDA DFlash2 Overlapped Layer-35 Tap-Commit vs Sequential PASS (partial window-wrap maxHid=%g maxLog=%g; full-accept 100%% bit-exact across %d logits + %d proj)", maxHidDiff, maxLogDiff, len(wantFullLog), len(wantFullHid))
 }
 
-func TestQwen4CUDATreeVerify1ForkParity(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDATreeVerify1ForkParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden      = 512
@@ -1314,7 +1314,7 @@ func TestQwen4CUDATreeVerify1ForkParity(t *testing.T) {
 		prefillToks = 128
 		blockSize   = 8
 	)
-	newTreeModel := func(t *testing.T, kvFmt backend.Qwen4KVFormat) (*ResidentExperts, *deltaNetDecodeSession, func([]float32, int) []float32) {
+	newTreeModel := func(t *testing.T, kvFmt backend.RecurrentMoEKVFormat) (*ResidentExperts, *deltaNetDecodeSession, func([]float32, int) []float32) {
 		t.Helper()
 		spec := turboquant.NewHadamardRoundsWithSeed(backend.RoutedTQ3GroupSize, 3, 3, 77).Spec()
 		rng := rand.New(rand.NewSource(7070))
@@ -1437,27 +1437,27 @@ func TestQwen4CUDATreeVerify1ForkParity(t *testing.T) {
 				t.Fatalf("SetKVFormat(%s): %v", kvFmt, err)
 			}
 		}
-		dfCfg := backend.Qwen4DFlashConfig{
+		dfCfg := backend.RecurrentMoEDFlashConfig{
 			HiddenSize: hidden, IntermediateSize: 256, NumLayers: 1, NumHeads: 4, NumKVHeads: 2, HeadDim: 64,
 			RMSNormEps: 1e-6, RoPETheta: 10000, BlockSize: blockSize, SlidingWindow: 64,
 			TargetLayerIDs: []int{1, 2}, SelectorRank: 64, SelectorTopK: 16, OutputMultiplier: 1.0, MaskTokenID: 1,
 		}
-		if err := m.LoadQwen4DFlash(backend.Qwen4DFlashWeights{
-			Config: dfCfg, FC: backend.Qwen4DFlashMatrix{Rows: hidden, Cols: 2 * hidden, BF16: bf16(hidden*2*hidden, 0.05)},
+		if err := m.LoadRecurrentMoEDFlash(backend.RecurrentMoEDFlashWeights{
+			Config: dfCfg, FC: backend.RecurrentMoEDFlashMatrix{Rows: hidden, Cols: 2 * hidden, BF16: bf16(hidden*2*hidden, 0.05)},
 			HiddenNorm: normVec(hidden), FinalNorm: normVec(hidden),
-			SelectorHiddenProj: backend.Qwen4DFlashMatrix{Rows: 64, Cols: hidden, BF16: bf16(64*hidden, 0.05)},
-			Layers: []backend.Qwen4DFlashLayerWeights{{
+			SelectorHiddenProj: backend.RecurrentMoEDFlashMatrix{Rows: 64, Cols: hidden, BF16: bf16(64*hidden, 0.05)},
+			Layers: []backend.RecurrentMoEDFlashLayerWeights{{
 				InputNorm: normVec(hidden), PostAttnNorm: normVec(hidden), QNorm: normVec(64), KNorm: normVec(64),
-				QProj: backend.Qwen4DFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
-				KProj: backend.Qwen4DFlashMatrix{Rows: 128, Cols: hidden, BF16: bf16(128*hidden, 0.05)},
-				VProj: backend.Qwen4DFlashMatrix{Rows: 128, Cols: hidden, BF16: bf16(128*hidden, 0.05)},
-				OProj: backend.Qwen4DFlashMatrix{Rows: hidden, Cols: 256, BF16: bf16(hidden*256, 0.05)},
-				GateProj: backend.Qwen4DFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
-				UpProj: backend.Qwen4DFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
-				DownProj: backend.Qwen4DFlashMatrix{Rows: hidden, Cols: 256, BF16: bf16(hidden*256, 0.05)},
+				QProj: backend.RecurrentMoEDFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
+				KProj: backend.RecurrentMoEDFlashMatrix{Rows: 128, Cols: hidden, BF16: bf16(128*hidden, 0.05)},
+				VProj: backend.RecurrentMoEDFlashMatrix{Rows: 128, Cols: hidden, BF16: bf16(128*hidden, 0.05)},
+				OProj: backend.RecurrentMoEDFlashMatrix{Rows: hidden, Cols: 256, BF16: bf16(hidden*256, 0.05)},
+				GateProj: backend.RecurrentMoEDFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
+				UpProj: backend.RecurrentMoEDFlashMatrix{Rows: 256, Cols: hidden, BF16: bf16(256*hidden, 0.05)},
+				DownProj: backend.RecurrentMoEDFlashMatrix{Rows: hidden, Cols: 256, BF16: bf16(hidden*256, 0.05)},
 			}},
 		}); err != nil {
-			t.Fatalf("LoadQwen4DFlash: %v", err)
+			t.Fatalf("LoadRecurrentMoEDFlash: %v", err)
 		}
 		raw, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
 		if err != nil {
@@ -1514,7 +1514,7 @@ func TestQwen4CUDATreeVerify1ForkParity(t *testing.T) {
 	anchorEmb := gVec(hidden)
 	maskEmb := gVec(hidden)
 
-	runLinearSeqOracle := func(kvFmt backend.Qwen4KVFormat, pathIdx []int) ([]int32, int32, []int32, []float32, []float32) {
+	runLinearSeqOracle := func(kvFmt backend.RecurrentMoEKVFormat, pathIdx []int) ([]int32, int32, []int32, []float32, []float32) {
 		_, sess, rotAt := newTreeModel(t, kvFmt)
 		seqIn := make([]float32, 0, len(pathIdx)*hidden)
 		seqRot := make([]float32, 0, len(pathIdx)*2*rotaryHalf)
@@ -1542,7 +1542,7 @@ func TestQwen4CUDATreeVerify1ForkParity(t *testing.T) {
 		return toks, followAcc[0], dIDs, dLog, dHid
 	}
 
-	for _, kvFmt := range []backend.Qwen4KVFormat{backend.Qwen4KVFP32, backend.Qwen4KVFP16, backend.Qwen4KVQ8} {
+	for _, kvFmt := range []backend.RecurrentMoEKVFormat{backend.RecurrentMoEKVFP32, backend.RecurrentMoEKVFP16, backend.RecurrentMoEKVQ8} {
 		toksA, folA, dIDsA, dLogA, dHidA := runLinearSeqOracle(kvFmt, []int{0, 1, 2, 3})
 		toksB, folB, dIDsB, dLogB, dHidB := runLinearSeqOracle(kvFmt, []int{0, 1, 5, 6, 7})
 		if toksA[0] != toksB[0] || toksA[1] != toksB[1] {
@@ -1559,7 +1559,7 @@ func TestQwen4CUDATreeVerify1ForkParity(t *testing.T) {
 				flatIn = append(flatIn, nodeInputs[i]...)
 				flatRot = append(flatRot, rotAt(nodeInputs[i], 4+int(depths[i]))...)
 			}
-			gotAcc, err := sess.VerifyResidentDraftTree(flatIn, flatRot, nil, backend.Qwen4DraftTree{
+			gotAcc, err := sess.VerifyResidentDraftTree(flatIn, flatRot, nil, backend.RecurrentMoEDraftTree{
 				Tokens: treeTokens, Parents: parents, Depths: depths,
 			})
 			if err != nil {

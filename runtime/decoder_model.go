@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -1359,6 +1359,7 @@ type ASTCandidateScorer interface {
 
 // GenerateOptions controls autoregressive sampling, stopping, and KV caching.
 type GenerateOptions struct {
+	recurrentMoEGrammar      *recurrentMoEGrammar
 	MaxNewTokens     int
 	Temperature      float64
 	TopK             int
@@ -1548,22 +1549,12 @@ func applyASTCandidateLookahead(
 		return logits
 	}
 
-	cands := make([]tokenProb, len(logits))
-	for i, v := range logits {
-		cands[i] = tokenProb{id: int32(i), prob: float64(v)}
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].prob != cands[j].prob {
-			return cands[i].prob > cands[j].prob
-		}
-		return cands[i].id < cands[j].id
-	})
-	top := cands[:k]
+	top := topLogits(logits, k, 1)
 
 	candIDs := make([]int32, len(generated)+1)
 	copy(candIDs, generated)
 	candTexts := make([]string, k)
-	minTopLogit := float32(top[k-1].prob)
+	minTopLogit := float32(top[k-1].score)
 	for i, c := range top {
 		candIDs[len(generated)] = c.id
 		if _, isEOS := stopSet[c.id]; isEOS {
@@ -1618,11 +1609,6 @@ func trimStopString(text string, stops []string) (string, bool) {
 	return text, false
 }
 
-type tokenProb struct {
-	id   int32
-	prob float64
-}
-
 func sampleLogits(logits []float32, temperature float64, topK int, topP float64, rng *rand.Rand) int32 {
 	n := len(logits)
 	if n == 0 {
@@ -1641,69 +1627,10 @@ func sampleLogits(logits []float32, temperature float64, topK int, topP float64,
 	}
 
 	invTemp := 1.0 / temperature
-	var cands []tokenProb
+	var cands []scoredID
 
 	if topK > 0 && topK < n {
-		// O(V log K) min-heap selection avoids allocating and sorting 248k entries on every token.
-		cands = make([]tokenProb, 0, topK)
-		worse := func(a, b tokenProb) bool {
-			if a.prob != b.prob {
-				return a.prob < b.prob
-			}
-			return a.id > b.id
-		}
-		siftUp := func(idx int) {
-			for idx > 0 {
-				parent := (idx - 1) >> 1
-				if !worse(cands[idx], cands[parent]) {
-					break
-				}
-				cands[idx], cands[parent] = cands[parent], cands[idx]
-				idx = parent
-			}
-		}
-		siftDown := func(idx int) {
-			for {
-				left := idx*2 + 1
-				if left >= len(cands) {
-					break
-				}
-				smallest := left
-				if right := left + 1; right < len(cands) && worse(cands[right], cands[left]) {
-					smallest = right
-				}
-				if !worse(cands[smallest], cands[idx]) {
-					break
-				}
-				cands[idx], cands[smallest] = cands[smallest], cands[idx]
-				idx = smallest
-			}
-		}
-		for i := 0; i < topK; i++ {
-			cands = append(cands, tokenProb{id: int32(i), prob: float64(logits[i])})
-			siftUp(i)
-		}
-		minProb := cands[0].prob
-		minID := cands[0].id
-		for i := topK; i < n; i++ {
-			v := float64(logits[i])
-			if v < minProb || (v == minProb && int32(i) > minID) {
-				continue
-			}
-			cands[0] = tokenProb{id: int32(i), prob: v}
-			siftDown(0)
-			minProb = cands[0].prob
-			minID = cands[0].id
-		}
-		for i := range cands {
-			cands[i].prob *= invTemp
-		}
-		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].prob != cands[j].prob {
-				return cands[i].prob > cands[j].prob
-			}
-			return cands[i].id < cands[j].id
-		})
+		cands = topLogits(logits, topK, invTemp)
 	} else {
 		maxRaw := float64(logits[0])
 		for i := 1; i < n; i++ {
@@ -1713,44 +1640,39 @@ func sampleLogits(logits []float32, temperature float64, topK int, topP float64,
 		}
 		// Keep only entries within 30 nats of max scaled logit (exp(-30) < 1e-13).
 		rawCutoff := maxRaw - 30.0*temperature
-		cands = make([]tokenProb, 0, min(n, 256))
+		cands = make([]scoredID, 0, min(n, 256))
 		for i, v := range logits {
 			if float64(v) >= rawCutoff {
-				cands = append(cands, tokenProb{id: int32(i), prob: float64(v) * invTemp})
+				cands = append(cands, scoredID{id: int32(i), score: float64(v) * invTemp})
 			}
 		}
 	}
 
-	maxLogit := cands[0].prob
+	maxLogit := cands[0].score
 	for _, c := range cands[1:] {
-		if c.prob > maxLogit {
-			maxLogit = c.prob
+		if c.score > maxLogit {
+			maxLogit = c.score
 		}
 	}
 	var sum float64
 	for i := range cands {
-		p := math.Exp(cands[i].prob - maxLogit)
-		cands[i].prob = p
+		p := math.Exp(cands[i].score - maxLogit)
+		cands[i].score = p
 		sum += p
 	}
 	invSum := 1.0 / sum
 	for i := range cands {
-		cands[i].prob *= invSum
+		cands[i].score *= invSum
 	}
 
 	if topP > 0 && topP < 1.0 {
 		if topK <= 0 || topK >= n {
-			sort.Slice(cands, func(i, j int) bool {
-				if cands[i].prob != cands[j].prob {
-					return cands[i].prob > cands[j].prob
-				}
-				return cands[i].id < cands[j].id
-			})
+			slices.SortFunc(cands, rankScore)
 		}
 		cum := 0.0
 		cutoff := len(cands)
 		for i, c := range cands {
-			cum += c.prob
+			cum += c.score
 			if cum >= topP {
 				cutoff = i + 1
 				break
@@ -1759,17 +1681,17 @@ func sampleLogits(logits []float32, temperature float64, topK int, topP float64,
 		cands = cands[:cutoff]
 		var renorm float64
 		for _, c := range cands {
-			renorm += c.prob
+			renorm += c.score
 		}
 		for i := range cands {
-			cands[i].prob /= renorm
+			cands[i].score /= renorm
 		}
 	}
 
 	r := rng.Float64()
 	cum := 0.0
 	for _, c := range cands {
-		cum += c.prob
+		cum += c.score
 		if r <= cum {
 			return c.id
 		}

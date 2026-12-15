@@ -2,6 +2,7 @@ package eosruntime
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -728,4 +729,159 @@ func TestPackTLMSequences_StringBoundaryMaskingChatMLAndMultiTokenFIM(t *testing
 			t.Fatalf("expected completion token %d at boundary %d, got %d", compIDs[0], len(promptIDs)-1, tgt[len(promptIDs)-1])
 		}
 	})
+}
+
+func TestScheduledLR_WSDAndCosine(t *testing.T) {
+	// step is 0-indexed [0, totalSteps).
+	// Cosine: step 9 (10th warmup step) -> peak, step 99 (final) -> minLR.
+	if got := scheduledLR("cosine", 1e-3, 1e-4, 9, 10, 100, 0.2); math.Abs(float64(got-1e-3)) > 1e-6 {
+		t.Fatalf("cosine warmup end = %g want 1e-3", got)
+	}
+	if got := scheduledLR("cosine", 1e-3, 1e-4, 99, 10, 100, 0.2); math.Abs(float64(got-1e-4)) > 1e-6 {
+		t.Fatalf("cosine end = %g want 1e-4", got)
+	}
+
+	// WSD (warmup=10, total=100, decayFrac=0.2 -> decayStart=80):
+	// Step 4 (5th of 10) -> 0.5 * peak
+	if got := scheduledLR("wsd", 1e-3, 1e-4, 4, 10, 100, 0.2); math.Abs(float64(got-5e-4)) > 1e-6 {
+		t.Fatalf("wsd warmup mid = %g want 5e-4", got)
+	}
+	// Step 50 (plateau) -> exact peak
+	if got := scheduledLR("wsd", 1e-3, 1e-4, 50, 10, 100, 0.2); math.Abs(float64(got-1e-3)) > 1e-6 {
+		t.Fatalf("wsd plateau = %g want 1e-3", got)
+	}
+	// Step 79 (last plateau step before decayStart=80) -> exact peak
+	if got := scheduledLR("wsd", 1e-3, 1e-4, 79, 10, 100, 0.2); math.Abs(float64(got-1e-3)) > 1e-6 {
+		t.Fatalf("wsd pre-decay = %g want 1e-3", got)
+	}
+	// Step 90 (mid decay) -> strictly between minLR and peak
+	if got := scheduledLR("wsd", 1e-3, 1e-4, 90, 10, 100, 0.2); got <= 1e-4 || got >= 1e-3 {
+		t.Fatalf("wsd mid decay = %g expected strictly in (1e-4, 1e-3)", got)
+	}
+	// Step 99 (final) -> minLR
+	if got := scheduledLR("wsd", 1e-3, 1e-4, 99, 10, 100, 0.2); math.Abs(float64(got-1e-4)) > 1e-6 {
+		t.Fatalf("wsd end = %g want 1e-4", got)
+	}
+	// WSD with decayFrac <= 0 holds constant peak across entire plateau.
+	if got := scheduledLR("wsd", 1e-3, 1e-4, 99, 10, 100, 0.0); math.Abs(float64(got-1e-3)) > 1e-6 {
+		t.Fatalf("wsd no-decay plateau end = %g want 1e-3", got)
+	}
+}
+
+func TestComputeBatchDocIDs(t *testing.T) {
+	// 2 sequences of length 6, EOS = 0.
+	in := []int32{
+		5, 6, 0, 7, 8, 9, // doc 0: [5,6,0], doc 1: [7,8,9]
+		0, 2, 0, 3, 0, 4, // doc 0: [0], doc 1: [2,0], doc 2: [3,0], doc 3: [4]
+	}
+	got := computeBatchDocIDs(in, 2, 6, 0)
+	want := []int32{
+		0, 0, 0, 1, 1, 1,
+		0, 1, 1, 2, 2, 3,
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("docIDs[%d] = %d want %d (got=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestRunNativeLMTraining_QKNormSoftcapQATDocMaskWSDAndValEval(t *testing.T) {
+	tmp := t.TempDir()
+	trainPath := filepath.Join(tmp, "train.jsonl")
+	valPath := filepath.Join(tmp, "val.jsonl")
+	var sb strings.Builder
+	for i := 0; i < 40; i++ {
+		sb.WriteString(`{"text":"package main\nfunc add(a, b int) int { return a + b }\n"}` + "\n")
+		sb.WriteString(`{"text":"package main\nfunc mul(a, b int) int { return a * b }\n"}` + "\n")
+	}
+	if err := os.WriteFile(trainPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write train corpus: %v", err)
+	}
+	if err := os.WriteFile(valPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write val corpus: %v", err)
+	}
+
+	outQ4 := filepath.Join(tmp, "mini-qat-q4.mll")
+	outQ8 := filepath.Join(tmp, "mini-qat-q8.mll")
+	rep, err := RunNativeLMTraining(NativeLMTrainConfig{
+		CorpusPaths:       []string{trainPath},
+		ValCorpusPaths:    []string{valPath},
+		OutPath:           outQ8,
+		OutQ4Path:         outQ4,
+		ModelName:         "mini-qat-test",
+		VocabSize:         320,
+		ModelDim:          64,
+		FFNDim:            128,
+		NumLayers:         4,
+		LoopStart:         1,
+		LoopEnd:           3,
+		LoopPasses:        2,
+		SlidingWindowSize: 16,
+		GlobalLayerStride: 2,
+		NumQHeads:         2,
+		NumKVHeads:        1,
+		TieEmbeddings:     true,
+		UseQKNorm:         true,
+		FinalLogitSoftcap: 30.0,
+		QATBits:           4,
+		QATGroupSize:      64,
+		UseDocMask:        true,
+		UseBF16:           true,
+		UseCUDAGraph:      true,
+		SeqLen:            32,
+		BatchSize:         2,
+		GradAccumSteps:    2,
+		Steps:             10,
+		WarmupSteps:       2,
+		LRSchedule:        "wsd",
+		WSDDecayFrac:      0.3,
+		LearningRate:      5e-3,
+		EvalEvery:         5,
+		EvalBatches:       2,
+		WeightFormat:      WeightFormatQ8,
+		GroupSize:         64,
+	})
+	if err != nil {
+		if isCUDAUnavailableErr(err) {
+			t.Skipf("CUDA unavailable: %v", err)
+		}
+		t.Fatalf("RunNativeLMTraining: %v", err)
+	}
+	if !rep.UseQKNorm || !rep.UseDocMask || rep.QATBits != 4 || rep.LRSchedule != "wsd" {
+		t.Fatalf("unexpected report flags: %+v", rep)
+	}
+	if rep.FinalValLoss <= 0 || rep.BestValLoss <= 0 || rep.FinalValPPL <= 1.0 {
+		t.Fatalf("expected valid validation metrics, got valLoss=%.4f bestVal=%.4f ppl=%.4f",
+			rep.FinalValLoss, rep.BestValLoss, rep.FinalValPPL)
+	}
+	if rep.FinalLoss >= rep.InitialLoss {
+		t.Fatalf("expected training loss to decrease: init=%.4f final=%.4f", rep.InitialLoss, rep.FinalLoss)
+	}
+
+	// Verify exported Q4 .mll loads cleanly, preserves UseQKNorm + FinalLogitSoftcap, and runs TQ4 KV prefill.
+	pkg, err := LoadPretrainedLMPackage(outQ4)
+	if err != nil {
+		t.Fatalf("LoadPretrainedLMPackage(%s): %v", outQ4, err)
+	}
+	defer pkg.Model.Close()
+	if !pkg.Config.UseQKNorm || pkg.Config.FinalLogitSoftcap != 30.0 {
+		t.Fatalf("exported Q4 config lost QK-Norm/Softcap: %+v", pkg.Config)
+	}
+	kv, err := pkg.Model.NewKVCache(KVCacheModeTurboQuant, 4, 64)
+	if err != nil {
+		t.Fatalf("NewKVCache TQ4: %v", err)
+	}
+	logits, err := pkg.Model.Prefill([]int32{1, 2, 3, 4}, kv)
+	if err != nil {
+		t.Fatalf("Prefill: %v", err)
+	}
+	if len(logits) != pkg.Config.VocabSize {
+		t.Fatalf("logits len=%d want %d", len(logits), pkg.Config.VocabSize)
+	}
+	for i, v := range logits {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || math.Abs(float64(v)) > 30.01 {
+			t.Fatalf("logit[%d]=%g violated softcap(30) or finiteness", i, v)
+		}
+	}
 }

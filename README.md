@@ -1,62 +1,118 @@
 # Eos
 
-Eos is an inference-first GPU language and runtime stack. It compiles `.eos` source into backend-neutral `.mll` execution plans for GPU-accelerated embedding, reranking, retrieval-time scoring, and decode-time inference. The same artifact and entrypoint contract targets five backend names; CUDA and Metal run on-device today, and Vulkan, DirectML, and WebGPU currently execute through a host fallback (see Status).
+**Eos** is an inference-first GPU language (`.eos` → `.mll`) and single-binary native Go runtime across **NVIDIA CUDA (`sm_80`–`sm_120`)**, **Apple Silicon Metal 4**, **Vulkan 1.1**, **DirectML**, and **WebGPU (WGSL/WASM)** — with zero Python, PyTorch, or external C++ inference engine dependencies at runtime.
 
-- **Inference-first product surface** with `kernel` and `pipeline` abstractions
-- **Two-stage IR pipeline in active use**: HIR (typed), then LIR (scheduled). A third level, MIR, exists as a package and is built during compilation, but LIR currently lowers from the syntax tree and HIR, not from MIR.
-- **Portable artifact format** (`.mll`): compile once, deploy anywhere the backend has a device path or a host fallback
-- **Backend surface for five targets**: CUDA and Metal execute on-device through CGo (native CUDA/nvrtc/cuBLAS linkage on Linux, Metal/MetalPerformanceShaders on Apple). Vulkan, DirectML, and WebGPU currently share a host-fallback implementation while device runtimes are built.
-- **First-class KV cache**: `kv_cache` type with `kv_read`/`kv_write` for autoregressive decoding
-- **TurboQuant-native direction**: Eos is designed to consume and emit quantized tensors and quantized vectors without repacking through a separate framework
-- **Schedule hints**: `tile`, `vector_width`, `subgroup`, memory classes -- backend-neutral, lowered late
-- **Hybrid runtime**: backend-native execution where promoted kernels exist, host reference execution where they do not yet
-- **Go-authored tree-sitter grammar**: Eos source parsing is backed by gotreesitter, while the compiler keeps its source-oriented AST
-- **Go compiler and runtime core, CGo for GPU device access**: the compiler, IR, artifact format, and CLI are pure Go. CUDA and Metal device execution link through CGo. The repository also carries about 90 Python scripts under `scripts/` for dataset preparation, training orchestration, and parity oracles; Python is not required to build or run the Go toolchain, but it is used by parts of the training and evaluation pipeline.
+[Aether Mini and Max](docs/tiny-machine-moe-classes.md) use the looped and recurrent mixture-of-experts runtimes, respectively. To estimate model memory before loading weights, see [consumer hardware bundles](docs/consumer-hardware-bundling.md).
 
-## Product direction
+The `eos` binary supports four main inference workloads.
 
-The near-term target is an inference-first product surface for embedding, reranking, retrieval-time scoring, decode, and CorkScrewDB integration. Eos also owns the native training path needed to produce those default artifacts, so model authors do not need to train in Python, export through another format, and deploy through a separate runtime.
+1. **1M-Context TurboQuant MoE LLM Serving (`eos serve`)** — native 40-layer **Qwen4-35B-A3B** (`30` Gated DeltaNet + `10` block-sparse Indexed Attention layers, `256` experts/layer, `top_k=8`, `160M`-row offline `q4row` Per-Layer Embeddings, `248,320` vocab) running fully offline from 3-bit TurboQuant (`tq3g128-v1`) banks, `q4` KV (`6.25 KiB/token` → 1M context in ~6.1 GiB), multi-turn prefix caching, native **DFlash2 Block-Diffusion**, **Stock Qwen4 MTP**, & **Prompt Lookup** speculative decoding, adaptive Test-Time Compute (`-off` / `-auto` / `-think` / `-max`), and 5.31 MiB BF16 multi-LoRA adapters.
+2. **Portable Causal LM Serving (`eos generate-lm`, `eos serve`)** — backend-portable `.mll` Q4/Q8 decoder execution across CUDA, Metal, and Vulkan.
+3. **Native Low-Latency Speech Synthesis (`eos speech`)** — OpenAI-compatible streaming **NeuTTS Air** + **NeuCodec** CUDA/CPU TTS with voice packs and optional LoRA adapters.
+4. **TurboQuant Embeddings, Reranking & CorkScrewDB Integration (`eos compile`, `eos train-embed`, `eos bundle`)** — consumer-GPU trainable embeddings, sparse lexical encoders, rerankers, sealed `.mll` artifacts, and single-file `.eos-bundle` consumer packages.
 
-The credible long-context wedge is the best local long-context embedder: consumer-GPU trainable, compressed for local serving, sealed as `.mll`, and strong on long-document retrieval. The target and scorecard are tracked in [docs/local-long-context-embedder-wedge.md](docs/local-long-context-embedder-wedge.md), with lower-level sparse attention success criteria in [docs/consumer-subquadratic-gpu-spec.md](docs/consumer-subquadratic-gpu-spec.md).
+Pre-packed Qwen4-35B-A3B TQ3 expert weights and prebuilt binaries are published on Hugging Face at [`M31-Labs/Qwen4-35B-A3B-Eos-TQ3`](https://huggingface.co/M31-Labs/Qwen4-35B-A3B-Eos-TQ3).
 
-## Agent Skill
+For a 500k-token evidence audit, see [Qwen4 adapter training and serving](docs/qwen4-intent.md).
 
-Agents working with Eos should use the [using-manta](https://github.com/odvcencio/m31labs-skills/blob/main/skills/using-manta/SKILL.md) skill. The skill is still published under the former project name while the runtime, CLI, and module path have moved to Eos.
+---
 
-Current embedder work is focused on retrieval-aligned training, not pairwise-only wins. The alignment harness now supports source-aware hard-negative scheduling, promotion gates over full retrieval scoreboards, recall@100 guardrails, grouped hard-negative InfoNCE, hybrid InfoNCE, and teacher-score distillation over mined candidate groups. The current nDCG best is the teacher-distilled hybrid follow-up with grouped weight `0.05`, teacher weight `0.20`, LR `0.000010`, NF-biased model-hard mining, and `nfcorpus=3` source bias during training; macro nDCG@10 improves from `0.145568` to `0.147862` against the previous best while staying inside the nDCG and recall@100 floors.
+## Verified Live Performance (Qwen4-35B-A3B · Real Weights)
 
-These deltas are internal candidate-over-candidate progress, not an absolute quality claim. Against the BM25 baseline in the same harness, the native encoder currently trails on all three tracked BEIR sets (`ndcg@10`, latest full-control eval): SciFact BM25 `0.6618` vs. native `0.5645`; NfCorpus BM25 `0.3045` vs. native `0.2057`; FiQA BM25 `0.2321` vs. native `0.1213`. Closing that gap is the open problem, not a solved one.
+All numbers below are live end-to-end `/v1/chat/completions` SSE measurements on real Qwen4-35B-A3B weights (`tq3g128-v1` log8 routed experts, `q4row` offline PLE, `--qwen4-kv-format q4`, `--max-length 1048576`):
 
-That means the language and runtime should bias toward:
+| Hardware / Backend | Workload | Context | Prefill / TTFT | Live Decode | RSS / Footprint | Accuracy |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Apple M4 Pro (48 GiB · Metal 4)** | **Native DFlash2 (`blk=8`, BF16)** (Math / Structured) | Live SSE | Native Metal 4 | **129.5 – 155.1 tok/s** | +0.74 GiB weights | **AL=5.91–7.06** (exact greedy) |
+| **Apple M4 Pro (48 GiB · Metal 4)** | **Native DFlash2 (`blk=6`, BF16)** (GLSL / Code) | Live SSE | Native Metal 4 | **69.9 – 74.4 tok/s** | +0.74 GiB weights | **AL=2.77–2.97** (exact greedy) |
+| **Apple M4 Pro (48 GiB · Metal 4)** | Standard `q4` KV (4K → 64K NIAH) | 4.7K – 74.9K | **406–413 tok/s** | **63.7–64.5 tok/s** (flat O(1)) | 5.04–5.30 GiB | **100% PASS** |
+| **Apple M4 Pro (48 GiB · Metal 4)** | Multi-turn Prefix Cache Hit (32K → 36K) | 42.3K | **12.26s** (**3,449 tok/s eff**) | **64.3 tok/s** | 5.26 GiB | **100% PASS** |
+| **Apple M4 Pro (48 GiB · Metal 4)** | **Stock Qwen4 `MTP-1`** (Code / 32K NIAH) | 30 – 37.5K | 401.7 tok/s @ 37.5K | **73.9 – 77.0 tok/s** | 5.77–6.26 GiB | **100% PASS** (75.1% accept) |
+| **Apple M4 Pro (48 GiB · Metal 4)** | **Prompt Lookup** (`--qwen4-prompt-lookup`) | 37.5K | 409.5 tok/s | **79.1 tok/s** | 4.97 GiB | **100% PASS** (0 extra weights) |
+| **NVIDIA RTX 5070 Ti (16 GiB · CUDA `sm_120`)** | Resident Single-Stream + Native DFlash2 | Resident | Native `sm_120` PTX | **100+ tok/s** base · **5.68 ms/r** DFlash2 | 11.48 GiB experts (0 spills) | `7.91e-6` DFlash2 parity |
 
-- quantized weights and quantized vectors as first-class runtime values
-- low-friction query-time embedding and scoring entrypoints
-- rerank/select entrypoints that can return ids directly
-- inference kernels that can consume TurboQuant-native layouts directly
-- portable `.mll` artifacts that CorkScrewDB can load without rewriting host code
-- sealed MLL package exports that carry model definition, weights, tokenizer, memory plan, and metadata together
+On Apple M4 Pro Metal 4 kernel microbenchmarks (`vocab=248,320`, `TQ3-log8`): `B=1` reaches **76.7–79.0 tok/s**, `B=8` reaches **207.5 tok/s** (**279.8 tok/s** TTC shared-prefix), and `B=16` reaches **251.9 tok/s** (**335.5 tok/s** TTC shared-prefix). On RTX 5070 Ti (`sm_120`, 0 spills across all 5 active `.ptx` modules): 40L `B=8` batch profile is **12.33 ms** (`649 tok/s` agg) and full 248,320-vocab 395M DFlash2 BF16 drafting runs in **5.68 ms/round**. See [docs/qwen4-serving.md](docs/qwen4-serving.md) for the complete breakdown.
 
-## Training A CorkScrew Embedding
+---
 
-The default CorkScrew embedding model is intended to be born from this repository's own pipeline: local BEIR data, Eos-native training, Eos retrieval evaluation, sealed `.mll` export, and optional CorkScrew asset installation.
+## Install & Build
 
 ```bash
-EOS_REPO_ROOT=$PWD \
-EOS_INSTALL_CORKSCREW=1 \
-ferrous-wheel run scripts/train_manta_embed_v1_shipping_pipeline.fw
-```
+# Pure Go build (compiler, tooling, host runtime)
+CGO_ENABLED=0 go build ./cmd/eos
 
-The shipping pipeline trains a mixed pretraining + BEIR Stage A model, mines model-hard negatives from that candidate, builds a FiQA-weighted BEIR fine-tune set, trains Stage B from the Stage A trainable package, and gates the final sealed artifact on SciFact, NfCorpus, and FiQA retrieval `ndcg@10`.
+# Full native GPU build (CUDA on Linux, Metal 4 on macOS, Vulkan 1.1 on Linux/Windows)
+CGO_ENABLED=1 go build -o eos ./cmd/eos
 
-## Install
-
-```bash
+# Or install directly
 go install m31labs.dev/eos/cmd/eos@latest
 ```
 
-## Quick Start
+Inspect detected GPUs, drivers, and dedicated decoder support:
 
-Write a `.eos` source file:
+```bash
+eos doctor
+eos backends --json
+```
+
+---
+
+## Quick Starts
+
+### 1. Serve Qwen4-35B-A3B at 1M Context (Fully Offline)
+
+```bash
+eos_cache="$PWD/eos-qwen4-cache"
+
+# Download pre-packed TQ3 experts from Hugging Face and pack dense + q4row PLE locally
+hf download M31-Labs/Qwen4-35B-A3B-Eos-TQ3 --local-dir "$eos_cache/c06f0c19d9411aba77f8d5948f69ae825c7161cb"
+eos qwen4 prepare --cache "$eos_cache" --dense-only --ngram-on-disk
+
+# Standard 1M-context server with q4 KV + 4 GiB multi-turn prefix cache
+eos serve \
+  --listen 127.0.0.1:8080 \
+  --qwen4-cache "$eos_cache" \
+  --qwen4-expert-format tq3 \
+  --qwen4-expert-storage gpu \
+  --qwen4-tq3-norm-bytes 1 \
+  --qwen4-profile resident \
+  --qwen4-kv-format q4 \
+  --qwen4-prefix-cache-mib 4096 \
+  --max-length 1048576
+```
+
+For peak single-stream reasoning throughput (up to **129.5–155.1 tok/s** on Apple M4 Pro), download the Apache-2.0 [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) checkpoint and pass `--qwen4-dflash-dir "$dflash_dir" --qwen4-dflash-format bf16` (works with `--qwen4-prefix-cache-mib`!). Alternatively, use Stock Qwen4 MTP (`--qwen4-mtp-cache "$eos_cache" --qwen4-mtp-tokens 1`) or zero-extra-weight `--qwen4-prompt-lookup`. Full guide: [docs/qwen4-serving.md](docs/qwen4-serving.md).
+
+### 2. Serve Portable Causal LMs (`generate-lm` / `serve`)
+
+```bash
+eos generate-lm --backend metal --model model-q4.mll --prompt "The capital of France is"
+eos serve --lm-backend vulkan --lm local=model-q4.mll --listen 127.0.0.1:8080
+```
+
+### Reuse embeddings for repeated inputs
+
+```sh
+eos serve --model search=internal/eosfind/refined.omni --embedding-cache-mib 16
+```
+
+The cache shares a budget across the server's embedding models. It keeps native vectors and hashes of the exact input bytes in memory. A hit requires the same model alias and role. Requested output dimensions are applied after lookup. Entries expire on eviction or restart. Leave the cache disabled (the default) for sensitive inputs or workloads with few repeats.
+
+### 3. Native Streaming Speech Synthesis (`eos speech`)
+
+```bash
+eos speech \
+  --listen 127.0.0.1:8090 \
+  --lm air-q8.mll \
+  --codec codec-fp32.safetensors \
+  --voice-pack voice.json
+```
+
+Full audio guide: [docs/neutts-air-if2112.md](docs/neutts-air-if2112.md).
+
+### 4. Compile & Run `.eos` GPU Programs (`.eos` → `.mll`)
+
+Write a backend-neutral `.eos` source file:
 
 ```eos
 param token_embedding: f16[V, D] @weight("weights/token_embedding")
@@ -73,199 +129,36 @@ pipeline embed(tokens: i32[T]) -> f16[T, E] {
 }
 ```
 
-Compile and run:
+Compile, inspect, and execute:
 
 ```bash
 eos compile embed.eos embed.mll
-eos run embed.mll embed
-```
-
-Inspect compiler output while developing:
-
-```bash
 eos compile --bundle bundle/ embed.eos embed.mll
 eos graph --format dot embed.eos > graph.dot
 eos kernels --backend webgpu --out kernels/ embed.mll
-eos doctor
+eos run embed.mll embed
 ```
 
-Or use the built-in demo:
+Or run built-in demos: `eos demo tiny_embed`, `eos demo tiny_decode`, `eos demo tiny_score`, `eos demo tiny_rerank`, `eos demo tiny_select`.
 
-```bash
-eos demo tiny_embed
-eos demo tiny_decode
-eos demo tiny_score
-eos demo tiny_rerank
-eos demo tiny_select
-```
+---
 
-## Language
+## Architecture & Backends
 
-### Declarations
+- **Compiler & IR**: Go-authored tree-sitter grammar (`gotreesitter`) → typed HIR → scheduled LIR → portable `.mll` execution artifacts with late backend lowering (`tile`, `vector_width`, `subgroup`, memory classes — no CUDA-only concepts leak upward).
+- **Five GPU Backends**:
+  - **CUDA (`sm_80`–`sm_120`)**: Native PTX/NVRTC + cuBLAS, 0-spill resident Qwen4 TQ3 MoE, Gated DeltaNet, sparse Indexed Attention, native DFlash2 block-diffusion drafter (`recurrent_moe_dflash.ptx` + INT8 TC8 VocabHead), Stock MTP, Multi-LoRA, and NeuCodec CUDA kernels.
+  - **Apple Silicon Metal 4**: Dual-library concurrent single-command-buffer dispatch, pure-ALU FP16 polynomial TQ3 + `simdgroup_half8x8` tensor-core MoE, native DFlash2 block-diffusion drafter (fused pending context commit + GPU selector projection), GQA-8 Split-K FlashDecoding, multi-TG 1M-context radix Top-K, zero-replay O(1) draft rollback, and fused lazy Stock MTP.
+  - **Vulkan 1.1**: Native SPIR-V compute pipelines (Linux & Windows) + portable Q4/Q8 decoder.
+  - **WebGPU**: Naga-validated WGSL compute shaders (`GOOS=js GOARCH=wasm`).
+  - **DirectML / Host Reference**: Portable host reference fallback for exact differential parity testing.
+- **First-Class Quantization & Packaging**: Native TurboQuant (`tq3g128-v1` 3-bit Hadamard experts, `q4`/`q8` KV caches, `q4row` PLE tables), sealed `.mll` weight-carrying artifacts, and single-file `.eos-bundle` consumer distributions (`docs/consumer-hardware-bundling.md`).
 
-**Parameters** bind external weights with shape and dtype:
-
-```eos
-param wq: f16[D, D] @weight("weights/wq")
-```
-
-**Kernels** define fused compute regions:
-
-```eos
-kernel l2_normalize(x: f16[T, E]) -> f16[T, E] {
-    return normalize(x)
-}
-```
-
-**Pipelines** orchestrate steps including intrinsics, kernel calls, and KV cache operations:
-
-```eos
-pipeline decode_step(x: f16[T, D], cache: kv_cache) -> f16[T, D] {
-    let q = @matmul(x, wq)
-    let q2 = rope(q)
-    let past = kv_read(cache)
-    kv_write(cache, q2)
-    return softmax(q2 + past)
-}
-```
-
-### Types
-
-| Type | Description |
-|------|-------------|
-| `f16[D1, D2, ...]` | Half-precision tensor with symbolic shape |
-| `f32[D1, D2, ...]` | Single-precision tensor |
-| `i32[D1, ...]` | Integer tensor |
-| `q4[D1, D2, ...]` | 4-bit quantized tensor/value buffer |
-| `q8[D1, D2, ...]` | 8-bit quantized tensor/value buffer |
-| `q_norm[D1, D2, ...]` | Log-quantized norm sidecar for TurboQuant blocks |
-| `kv_cache` | Mutable key-value cache for autoregressive decoding |
-
-Dimensions are symbolic (`T`, `D`, `V`, `E`) and resolved at load time.
-
-Quantized inference dtypes such as `q4[...]` and `q8[...]` are part of the active Eos surface. The current bootstrap runtime can consume them directly for quantized scoring paths, and the next step is richer TurboQuant block-format coverage.
-
-### Operations
-
-**Intrinsics** (prefixed with `@`) dispatch to backend libraries:
-
-| Intrinsic | Signature | Backend dispatch |
-|-----------|-----------|-----------------|
-| `@matmul(a, b)` | `f16[M,K] x f16[K,N] -> f16[M,N]` | cuBLAS / MPS |
-
-**Built-in functions**:
-
-| Function | Description |
-|----------|-------------|
-| `gather(table, indices)` | Lookup rows by index |
-| `softmax(x)` | Row-wise softmax |
-| `normalize(x)` | L2 normalization per row |
-| `rmsnorm(x)` | RMS normalization per row |
-| `rope(x)` | Rotary position embeddings |
-| `dequant(x)` | Dequantization conversion |
-| `dot(query, docs)` | Row-wise dot product scoring |
-| `cosine(query, docs)` | Row-wise cosine scoring |
-| `l2_distance(query, docs)` | Row-wise distance scoring |
-| `topk(scores, k)` | Return top-`k` indices from a score vector |
-| `sparse_attention(q, k, v, top_k)` | Top-`k` sparse attention over dense Q/K/V tensors |
-| `turbo_sparse_attention(q, kc, kn, vc, vn, top_k[, route_block_size, route_top_blocks])` | Sparse attention over TurboQuant-compressed K/V tensors, optionally routed through top-scoring key blocks |
-| `kv_read(cache)` | Read from KV cache |
-| `kv_write(cache, value)` | Write to KV cache |
-
-**Binary operators**: `+`, `-`, `*`, `/` (element-wise on tensors).
-
-### Statements
-
-```eos
-let result = @matmul(x, w)    // local binding
-return softmax(result)         // return value
-kv_write(cache, value)         // expression statement (side effect)
-```
-
-## Compilation Pipeline
-
-```
-.eos source
-  |  Parse (gotreesitter grammar)
-  v
-Syntax AST
-  |  Semantic analysis (type check, scope, constraints)
-  v
-HIR -- source-oriented, fully typed, symbolic shapes
-  |
-  v
-MIR -- tensor-semantic operations (gather, matmul, softmax, ...)
-  |
-  v
-LIR -- scheduled plan: buffers, kernels, schedule hints, storage classes
-  |
-  v
-.mll artifact -- backend-neutral plan with CUDA, Metal, Vulkan, DirectML, and WebGPU kernel variants
-```
-
-### Intermediate representations
-
-**HIR** preserves source structure with full type information. Parameters carry binding paths, entry points distinguish kernels from pipelines, types include symbolic shape dimensions.
-
-**MIR** classifies operations semantically: `gather`, `matmul`, `softmax`, `rope`, `kv_read`, `kv_write`, `kernel_call`, `pointwise`, `reduce`, `dequant`. Backend-neutral.
-
-**LIR** is a scheduled execution plan. Buffers have storage classes (`device_local`, `host_visible`, `unified`). Kernels have schedule hints (`tile`, `vector_width`, `subgroup`, `memory`). All concepts are backend-neutral -- `tile` not `blockDim`, `subgroup` not `warp`.
-
-### Schedule hints
-
-Hints guide backend-specific lowering without leaking backend concepts into the IR:
-
-| Operation | Tile | Vector Width | Subgroup | Memory |
-|-----------|------|-------------|----------|--------|
-| softmax | [64] | 1 | yes | workgroup_local |
-| normalize | [128] | 4 | yes | workgroup_local |
-| rope | [128] | 2 | yes | -- |
-| binary ops | [128] | 4 | -- | -- |
-
-These map to thread blocks, threadgroups, workgroups, or backend graph dispatches at the backend level.
-
-## Artifact Format
-
-The `.mll` artifact carries a Eos execution plan:
-
-```json
-{
-  "version": "manta/v0alpha1",
-  "name": "tiny_embed",
-  "params": [{"name": "token_embedding", "binding": "weights/token_embedding", ...}],
-  "entry_points": [{"name": "embed", "kind": "pipeline", ...}],
-  "requirements": {"supported_backends": ["cuda", "metal", "vulkan", "directml", "webgpu"]},
-  "buffers": [{"name": "hidden", "dtype": "f16", "storage_class": "device_local", ...}],
-  "kernels": [{"name": "l2_normalize", "variants": [
-    {"backend": "cuda", "entry": "l2_normalize_cuda", "source": "..."},
-    {"backend": "metal", "entry": "l2_normalize_metal", "source": "..."},
-    {"backend": "vulkan", "entry": "l2_normalize_vulkan", "source": "..."},
-    {"backend": "directml", "entry": "l2_normalize_directml", "source": "..."},
-    {"backend": "webgpu", "entry": "l2_normalize_webgpu", "source": "..."}
-  ], ...}],
-  "steps": [
-    {"kind": "gather", "inputs": ["token_embedding", "tokens"], "outputs": ["hidden"]},
-    {"kind": "matmul", "inputs": ["hidden", "projection"], "outputs": ["projected"]},
-    {"kind": "launch_kernel", "kernel": "l2_normalize", "inputs": ["projected"], "outputs": ["result"]},
-    {"kind": "return", "outputs": ["embeddings"]}
-  ]
-}
-```
-
-Artifacts are validated on load: all referenced buffers, kernels, and entry points must exist, I/O flows must be consistent, and kernel variants must be present for all declared backends.
-
-Current artifact and package schema identifiers still use the legacy `manta/*`
-prefix for compatibility with previously sealed packages. Treat those strings
-as wire-format names, not the public project or module name.
-
-## Runtime
-
-### Loading and executing
+### Go Runtime API
 
 ```go
 import (
-    eosartifact "m31labs.dev/eos/artifact/eos"
-    "m31labs.dev/eos/runtime"
+    runtime "m31labs.dev/eos/runtime"
     "m31labs.dev/eos/runtime/backend"
     "m31labs.dev/eos/runtime/backends/cuda"
     "m31labs.dev/eos/runtime/backends/directml"
@@ -285,129 +178,76 @@ result, err := prog.Run(ctx, backend.Request{
     Entry:  "embed",
     Inputs: map[string]any{"tokens": []int32{1, 42, 7}},
 })
-
-output := result.Outputs["embeddings"]
 ```
 
-The runtime tries each backend in registration order. The first backend that can load the module is selected. Weight bindings are validated against the module's parameter declarations.
+---
 
-For promoted kernel classes, the runtime can compile and launch backend-native kernels. Where a kernel shape has not been promoted yet, the backend still owns execution but may fall back to the host reference path. This keeps the runtime honest while Eos grows.
+## CLI Reference
 
-### Backend interface
+| Command Group | Commands |
+| --- | --- |
+| **Serving & Inference** | `eos serve`, `eos generate-lm`, `eos speech`, `eos embed`, `eos rerank`, `eos search-code`, `eos mcp` |
+| **Qwen4 & Packaging** | `eos qwen4 prepare`, `eos qwen4 prepare-mtp`, `eos bundle`, `eos pull`, `eos models`, `eos import-lm`, `eos import-pretrained-bert`, `eos export-mll`, `eos export-hf` |
+| **Compiler & Diagnostics** | `eos compile`, `eos graph`, `eos kernels`, `eos inspect`, `eos run`, `eos demo`, `eos doctor`, `eos backends`, `eos version` |
+| **Training & Evaluation** | `eos init-model`, `eos train-lm`, `eos train-mlm`, `eos train-embed`, `eos train-embed-fast`, `eos train-corpus`, `eos eval-lm`, `eos eval-code`, `eos eval-retrieval`, `eos eval-retrieval-turboquant` |
 
-```go
-type Backend interface {
-    Kind() eosartifact.BackendKind
-    CanLoad(mod *eosartifact.Module) bool
-    Load(ctx context.Context, mod *eosartifact.Module, weights map[string]WeightBinding) (Executor, error)
-}
+For dense causal LM pretraining and supervised fine-tuning, `eos train-lm --device metal` and `--device vulkan` run FP32 dense projections and their gradients through the selected Eos GPU backend. Attention, normalization, the loss and AdamW run on the host. Use a cgo-enabled build on Apple Silicon for Metal or Linux/Windows with a Vulkan compute driver. The JSON report includes the device, matrix dispatch count, session loss-bearing token count and throughput. On Metal and Vulkan it also includes bound matrix dispatches, upload and download bytes, and time spent binding and executing matrix operations. Matrix counters cover the entire run, including validation. CUDA remains the default.
 
-type Executor interface {
-    Backend() eosartifact.BackendKind
-    Run(ctx context.Context, req Request) (Result, error)
-}
-```
+Train on a text corpus and export initial fine-tuning weights with `--out-hf base-hf --quant f32`. For supervised fine-tuning, use the same model dimensions with `--init-hf base-hf --corpus chat.jsonl --mask-prompt` and a new output path. Each ChatML JSONL row supplies a `text` field containing the prompt, the assistant marker and its answer. The shared packer masks the prompt for next-token loss. Metal and Vulkan also share a checkpoint format for weights and AdamW state. Use `--resume-schedule` with the checkpoint sidecar to continue the same schedule and dataset cursor.
 
-### Execution trace
+---
 
-Every execution returns a trace of steps with kernel variant information:
+## Ferrous Wheel (`.fw`) Workflows
 
-```go
-for _, step := range result.Trace {
-    fmt.Printf("%s: %s (variant: %s)\n", step.Kind, step.Name, step.Variant)
-}
-// gather: gather (variant: )
-// matmul: matmul (variant: )
-// launch_kernel: l2_normalize (variant: l2_normalize_cuda)
-// return: return (variant: )
-```
-
-Outputs also carry backend launch metadata such as the selected kernel entry, launch API, tile-derived launch shape, and whether execution ran on device or through backend-owned host fallback.
-
-## Deployment targets
-
-Eos is being shaped around two concrete deployment targets:
-
-1. standalone inference binaries written in Go
-2. CorkScrewDB as a runtime host for embedding, reranking, and quantized vector-aware scoring
-
-That means `.mll` artifacts should be good at:
-
-- `embed(tokens) -> embeddings`
-- `score(query, docs) -> scores`
-- `rerank(query, docs) -> top_ids`
-- `decode_step(x, cache) -> logits`
-
-and eventually:
-
-- consuming quantized vector collections directly
-- producing TurboQuant-native outputs without post-hoc repacking
-
-## CLI
-
-```
-eos compile <source.eos> [output.mll]             Compile .eos source to a Eos artifact
-eos compile --bundle <dir> <source.eos> [output] Write an artifact plus graph/kernel sidecars
-eos graph [--format json|dot] <source|artifact>  Inspect compiler or artifact graph structure
-eos kernels [--backend b] [--out dir] <input>    Extract backend kernel sources and manifest
-eos doctor                                       Report runtime, backend, tool, and env facts
-eos init-model [flags] <artifact.mll>             Create the default quantized embedding training package
-eos train-corpus [flags] <artifact.mll> <corpus>  Train tokenizer, mine pairs, and fit the embedder
-eos tokenize-embed <artifact.mll> <text> <tokens> Convert text JSONL to reusable token JSONL
-eos train-embed [flags] <artifact.mll> <train>    Fit an initialized package on token or text JSONL
-eos train-embed --eval-only <artifact.mll> <eval> Evaluate a package without optimizer steps
-eos train-embed --no-tokenizer <artifact.mll> <tokens> Force token JSONL beside a tokenizer
-eos eval-retrieval [flags] <artifact.mll> <beir>  Score BEIR-style retrieval with Eos embeddings
-eos eval-retrieval-bm25 [flags] <beir>            Score the same retrieval files with BM25
-eos compare-train-metrics <current> [baseline]    Summarize training metrics JSON and deltas
-eos diagnose-train-metrics <metrics.json>        Explain backend use and transfer pressure
-eos gate-train-metrics [flags] <metrics.json>    Enforce quality and efficiency thresholds
-eos export-mll <artifact.mll> [output.mll]        Seal an artifact package into a weight-carrying MLL file
-eos inspect <artifact.mll>                        Inspect and verify an artifact package
-eos run <artifact.mll> [entry]                    Load and execute an artifact entry point
-eos demo [tiny_embed|tiny_decode|tiny_score]      Run a built-in preset module
-eos version                                      Print version
-```
-
-See [docs/inspection.md](docs/inspection.md) for the inspection bundle layout
-and JSON/DOT surfaces.
-
-Before a candidate run, use `ferrous-wheel run scripts/verify_manta_production.fw` to preflight the local `.mll` training, eval-only, sealed export, and inspect path.
-
-For production-grade `eos-embed-v1` candidate training, use `scripts/acquire_manta_embed_v1_datasets.fw` followed by `scripts/train_manta_embed_v1_candidate.fw`; they record dataset hashes, repo provenance, eval-only gates, sealed export, and artifact hashes. See `docs/production-embedding.md`.
-
-For the local long-context embedder wedge scoreboard, run `scripts/score_manta_embed_v1_baselines.fw` against a sealed candidate plus pairwise, hard, retrieval, and optional long-document eval sets. It writes `scoreboard.tsv` and `scoreboard.json` under `runs/<run-id>/`. See `docs/benchmarks.md` and `docs/local-long-context-embedder-wedge.md`.
-
-## Design Constraints
-
-- **No CUDA-only concepts leak upward.** The MIR and LIR use `tile`, `subgroup`, `vector`, and abstract memory classes. Backend-specific mapping happens only during kernel source emission.
-- **Same source, same artifact, same runtime contract** across all backends.
-
-## Status
-
-The compiler, IR pipeline, artifact format, semantic analysis, runtime, and CLI are functional. CUDA executes promoted kernel classes on device on Linux, Metal has the matching Apple device path, and Vulkan, DirectML, and WebGPU now have artifact/compiler/runtime surfaces that execute through backend-owned host fallback while device runtimes land. The retrieval surface includes direct quantized scoring plus `topk`-based reranking.
-
-## Development
+Eos uses [Ferrous Wheel](https://github.com/odvcencio/ferrous-wheel) (`.fw`) for native Go workflow, benchmark, packaging, and evaluation scripts rather than Python glue.
 
 ```bash
-CGO_ENABLED=0 go test ./artifact/eos ./cmd/eos ./compiler ./models ./runtime ./runtime/backend ./runtime/backends/cuda ./runtime/backends/metal ./runtime/backends/vulkan ./runtime/backends/directml ./runtime/backends/webgpu ./syntax
-go build ./cmd/eos/
-```
+# Live Qwen4 long-context (4K–128K NIAH), multi-turn prefix cache, and MTP parity benchmark
+ferrous-wheel run scripts/bench_qwen4_long_context.fw -- --url http://127.0.0.1:8080 --contexts 4k,16k,32k,64k --multi-turn
 
-CUDA-backed runtime tests require a working CUDA device and should be run separately from the no-cgo public gate.
+# Package Qwen4 TQ3 expert banks + binaries + SHA256SUMS for Hugging Face release
+ferrous-wheel run scripts/package_qwen4_tq3.fw -- --cache "$PWD/eos-qwen4-cache" --out "$PWD/dist/qwen4-tq3"
 
-## Benchmarks
+# Benchmark native NeuTTS Air streaming speech synthesis
+ferrous-wheel run scripts/bench_neutts_air_eos.fw -- --url http://127.0.0.1:8090
 
-Eos keeps reproducible perf checks as Ferrous Wheel workflows.
-
-```bash
+# Core Go / CUDA microbenchmarks & sparse-attention scaling
 EOS_BENCH_ROOT=$PWD ferrous-wheel run scripts/bench.fw
-EOS_BENCH_ROOT=$PWD EOS_BENCH_CUDA=1 ferrous-wheel run scripts/bench.fw
-EOS_BENCH_ROOT=$PWD EOS_BENCH_MODEL_ASSETS=/path/to/assets/eos-embed-v1 ferrous-wheel run scripts/bench.fw
+ferrous-wheel run scripts/bench_sparse_attention.fw
 ```
 
-Historical pre-S3 `eos-embed-v1` CUDA smoke baseline: `845.15` train examples/s and `865437.87` train pairs/s on batch `1024`, with the grouped CUDA training path enabled. These numbers are stale for current S3 throughput. See `docs/benchmarks.md` and `docs/eos-training-inference-performance-plan.md` for the full profile, evidence boundaries, and next perf targets.
+See [scripts/README.md](scripts/README.md) for the complete index of all `.fw` workflows.
+
+---
+
+## Documentation
+
+- [docs/qwen4-serving.md](docs/qwen4-serving.md) — Qwen4-35B-A3B 1M-context serving, Stock MTP, Prompt Lookup, TTC, and live benchmarks
+- [docs/qwen4-tq3-format.md](docs/qwen4-tq3-format.md) — Binary specification for 3-bit TurboQuant (`tq3g128-v1`) routed expert banks
+- [docs/neutts-air-if2112.md](docs/neutts-air-if2112.md) — Native NeuTTS Air + NeuCodec speech synthesis guide
+- [docs/consumer-hardware-bundling.md](docs/consumer-hardware-bundling.md) — `.eos-bundle` consumer hardware packaging and distribution
+- [docs/inspection.md](docs/inspection.md) — Compiler inspection bundles, JSON/DOT graph surfaces, and kernel extraction
+- [docs/benchmarks.md](docs/benchmarks.md) — Benchmark methodology and embedder scoreboards
+- [scripts/README.md](scripts/README.md) — Ferrous Wheel (`.fw`) workflow index
+
+---
+
+## Testing & Verification
+
+```bash
+# Public no-cgo test suite (compiler, artifact format, CLI, policy gates, host runtime)
+CGO_ENABLED=0 go test . ./artifact/eos ./cmd/eos ./compiler ./models ./runtime ./runtime/backend ./runtime/backends/... ./syntax
+
+# Cross-platform compiled GPU plan parity (requires cgo + CUDA/Metal/Vulkan driver)
+go test ./runtime/backends -run TestCrossPlatformCompiledGPUPlan -v
+
+# Native CUDA Qwen4 tests (Linux + NVIDIA GPU)
+EOS_TEST_QWEN4_CUDA=1 go test -count=1 -run 'TestQwen4' ./runtime/backends/cuda
+
+# Native Metal 4 Qwen4 parity & profile tests (macOS Apple Silicon)
+go test -v -count=1 -run 'TestQwen4Metal' ./runtime/backends/metal
+```
 
 ## License
 
-Eos is open source under the Apache License, Version 2.0. See `LICENSE` and `NOTICE`.
+Eos is open source under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

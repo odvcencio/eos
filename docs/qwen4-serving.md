@@ -22,6 +22,9 @@ Pre-packed 3-bit TurboQuant (`tq3g128-v1`) routed expert banks and prebuilt bina
 
 ## Quick Start
 
+For the experimental six-field audit adapter, shared 500k-token archives
+and the paired accuracy benchmark, see [Qwen4 evidence tuning](qwen4-intent.md).
+
 ### 1. Prepare an offline cache
 
 ```bash
@@ -86,7 +89,7 @@ eos serve \
 - `--qwen4-dflash-tree off|auto|1fork` (`off` by default): enables 1-fork / 2-branch confidence-triggered speculative tree verification across shadow DeltaNet & sparse/sliding KV banks.
 - `--qwen4-batch-dflash`: enables round-robin DFlash2 speculation across concurrent active continuous-batching scheduler requests.
 - `--qwen4-shared-format bf16|q4|nvfp4` (`bf16` by default): selects the resident shared-expert weight format on GPU (`nvfp4` targets Blackwell `sm_120a` tensor cores).
-- `--qwen4-expert-uva-layers N` (`-1` auto by default) & `--qwen4-expert-uva-banks M` (`0` = use `--qwen4-expert-uva-layers`): on CUDA, places routed-expert banks into zero-copy pinned-host UVA memory instead of VRAM in **`down`-first** order (`102.8 MiB` `down` banks from trailing layers downward before `205.5 MiB` `gate_up` banks in TQ3-log8). `-1` automatically spills just enough banks when CUDA free VRAM at startup is below `need + 3.875 GiB` (no spill on 24–96 GiB cards; auto-spills `8` `down` banks = `0.77 GiB` on 16 GiB Windows WDDM so all `40` `gate_up` banks stay in GDDR7), while `uva-layers=0` forces all 80 banks into VRAM and `uva-banks=M` pins an explicit bank count.
+- `--qwen4-expert-uva-layers N` (`-1` auto by default) & `--qwen4-expert-uva-banks M` (`0` = use `--qwen4-expert-uva-layers`): on CUDA, places routed-expert banks into zero-copy pinned-host UVA memory instead of VRAM in **`down`-first** order (`98 MiB` `down` banks from trailing layers downward before `196 MiB` `gate_up` banks in TQ3-log8). `-1` automatically spills just enough banks when CUDA free VRAM at startup is below `need + 3.875 GiB` (no spill on 24–96 GiB cards; auto-spills `8` `down` banks = `0.77 GiB` on 16 GiB Windows WDDM so all `40` `gate_up` banks stay in GDDR7), while `uva-layers=0` forces all 80 banks into VRAM and `uva-banks=M` pins an explicit bank count.
 - Use `--qwen4-dflash-block 8` (default) for math, reasoning, and structured output (**129.5–155.1 tok/s** on Apple M4 Pro), or `--qwen4-dflash-block 6` for open-ended code/GLSL authoring (**74.4 tok/s** on Apple M4 Pro).
 
 ### 4. Serve with Stock Qwen4 MTP or Prompt Lookup Speculative Decoding
@@ -139,6 +142,501 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 Inspect runtime telemetry (resident expert bytes, KV format, sparse indexer status, MTP draft/acceptance stats) at `GET /v1/info`.
+
+## Scoring and streaming
+
+`POST /v1/score` returns natural log probabilities in request order. With
+`continuations`, each choice must append one distinct token without changing
+the input tokens. Without choices, the server scores each input token after
+the first. Omitting `score_mode` or setting it to `"reference"` selects the
+original token-by-token calculation.
+
+To score up to 32 choices with one resident prefill, use a model configured
+for resident prefill and request `"score_mode":"resident"`.
+
+```json
+{
+  "model": "qwen4-35b-a3b",
+  "input": "Choose a letter.\n",
+  "continuations": ["A", "B", "C", "D"],
+  "score_mode": "resident"
+}
+```
+
+**Resident scoring is approximate.** Quantized prefill can reorder close
+choices. Use the reference mode for comparable evaluation scores. The
+resident mode requires continuations and does not silently switch to
+reference scoring.
+
+With continuous batching, `--qwen4-interleave-prefill` advances existing
+streams once between prompt blocks while admitting another request. It is
+off by default. It can shorten the longest pause while increasing the number
+of smaller pauses and delaying the arriving prompt's first token. The
+scheduler skips this step while a speculative verifier is active.
+
+Qwen4 accepts `response_format` set to `{"type":"text"}` and `tool_choice`
+set to `"auto"` or `"none"`. With `"none"`, the server omits tool definitions
+and leaves generated tool tags in the text.
+
+### One continuing conversation
+
+For a **single serial session**, start a resident server with
+`--qwen4-continuation-cache --qwen4-prefix-cache-mib 3584 --qwen4-max-batch 1`.
+This example budget covers the estimated Q4 session state at 524,288 tokens.
+The budget limits which sessions can be retained. It does not reserve VRAM
+or guarantee that a particular device can load this configuration.
+
+Send the full conversation each turn. The slot checks the exact token prefix
+and transfers ownership of its previous device session to the incoming
+request. CUDA saves the recurrent state, convolution history and partial
+index sums on the host at the last full prefill block. After generation EOS
+rewinds to that boundary. The next call replays the partial block and the
+assistant reply as serialized by the client. This preserves the cold prefill
+partition even if the reply tokenizes differently. CUDA prompts shorter than
+one block are not retained.
+KV rows and completed index keys stay on device. Backends without checkpoint
+support can reuse an exact end-of-turn prefix only.
+
+The response header `X-Eos-Cached-Prompt-Tokens` reports how many input
+tokens were reused. A divergent prompt, an exact repeat without cached logits
+or a request exceeding the retained capacity starts fresh. Failed generations
+may discard the session. This mode is opt-in. It supports one history per model
+slot, requires resident prefill, disables continuous batching, and excludes
+MTP and DFlash. The shared-prefix option below adds a second agent.
+
+For a dedicated WSL server configured for 500k tokens,
+add the flags above and run the following from the checkout. The probe uses
+the original archive, appends five messages of about 1,000 tokens each, and
+checks the resident prefill counter, the key and the host-clock upper estimate
+on every turn. The earlier answer also appears in history, so the follow-ups
+measure reuse and response consistency. Use the evidence evaluation below
+for independent retrieval.
+
+```sh
+python3 scripts/bench_qwen4_continuation_wsl.py --output turns.jsonl
+```
+
+### Two agents on one CUDA archive
+
+On a dedicated resident CUDA server with DFlash and MTP disabled, add
+`--qwen4-shared-prefix --qwen4-continuation-cache --qwen4-prefix-cache-mib 3584 --qwen4-max-batch 1`.
+The batch limit controls the number of physical GPU sessions in this mode.
+Two requests may be in progress. Extra requests wait for an admission slot.
+
+1. Send one common prompt to establish the archive. EOS retains the last
+   complete prefill block boundary that fits the budget.
+2. Send the full conversation with each independent continuation. Both
+   requests must begin with the identical cached tokens, fit the allocated
+   capacity and leave at least one new token. Use the same model and response
+   format on all requests because the chat template affects the prefix.
+3. Check `X-Eos-Cached-Prompt-Tokens` on each response. The retained boundary
+   stays fixed through subsequent turns. The private suffix is prefilled
+   again on each request.
+
+The server interleaves decode in eight-token turns while a sibling waits.
+It stores the shared KV rows and completed index blocks once on the GPU.
+On handoff it copies only the branch's suffix, recurrent state, PLE history
+and partial index sums to host memory. This consumes host bandwidth in
+proportion to suffix length. The two agents share one GPU execution stream
+and may both stream responses before either finishes. An incompatible
+request gets HTTP 409 while another branch is suspended. Once idle the slot
+can replace the archive on a cache miss. Use this opt-in mode for trusted
+clients on a dedicated model slot.
+
+Run the following against a fresh server with the 500k configuration.
+The test checks the resident token counter, agent-specific answers, stream
+overlap, a normal stop on each branch, and identical content and reasoning
+on serial replays.
+
+```sh
+python3 scripts/bench_qwen4_agents_wsl.py --output runs/agents
+```
+
+On a 16 GiB RTX 5070 Ti with 30 UVA banks and DFlash off, the
+496,832-token NIAH request passed with a cold TTFT of 130.77 seconds.
+The branches reused 496,640 tokens each and prefilled 770 tokens in
+total. Their first tokens arrived in 0.29 and 0.63 seconds. The streams
+overlapped for at least 2.17 seconds. Both ended normally with the requested
+key and their respective ticket numbers. These are single-run timings.
+
+### Constrained output
+
+For greedy decoding, a named strict `json_schema` response format masks
+invalid token continuations. EOS emits compact JSON objects with sorted
+keys. Every object must declare `properties`, require every property and
+set `additionalProperties` to false. Supported values are nested objects,
+arrays with one item schema, strings including string enums, integers,
+booleans and null. Unsupported constraints, open-ended `json_object`,
+stop strings, explicit thinking, sampling and test-time compute are rejected.
+The grammar is bounded by size and depth. Serial CUDA serving with
+`--qwen4-prompt-lookup --qwen4-max-batch 1` and the prefix cache disabled
+can verify repeated text speculatively. A private copy of the grammar
+checks every accepted token and the bonus token. If any token violates
+the grammar or crosses the end of the object, EOS rewinds the host and
+device state and uses scalar masked logits. Batched, DFlash and MTP
+requests retain scalar constrained decoding. In a 5070 Ti check with
+DFlash off, prompt lookup reproduced all 40 reference evidence answers
+exactly. The verifier processed 341 draft blocks. Six separate JSON
+copy prompts also passed. This checks correctness only.
+
+```json
+{
+  "model": "qwen4-35b-a3b",
+  "messages": [{"role":"user","content":"Return the sum of 12 and 7 as quantity."}],
+  "temperature": 0,
+  "max_tokens": 64,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "sum",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"quantity": {"type": "integer"}},
+        "required": ["quantity"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+Chat also supports `tool_choice: "required"` and named function choices
+such as `{"type":"function","function":{"name":"lookup"}}`. Supply up to
+32 functions with parameter schemas in the same subset. Forced mode returns
+one call with validated arguments and finish reason `tool_calls`. The client
+executes the function. Do not combine forced tools with a response schema.
+For both constraints, the server buffers SSE output until the object closes.
+If the token limit interrupts the object, HTTP 422 is returned before any
+stream data. Free text and automatic tool parsing retain normal streaming.
+
+### Evidence evaluation
+
+Run against a local server with enough context. Choose new seeds for a
+held-out run and keep them fixed across conditions. The oracle sees only
+three relevant records. Direct and evidence-first prompts see the same
+archive with near-matching inventory codes and superseded or rejected facts.
+A pass requires the correct sum and all three distinct integer record IDs,
+with no extra fields or prose. The output file must be new. A failed case
+produces a nonzero exit status and is included in the summary.
+
+```sh
+python3 scripts/eval_qwen4_evidence.py --constrained --lines 180,900,3600 \
+  --seeds 3107,6043,7919 --output evidence.jsonl
+```
+
+Run `--styles direct,staged,linked,linked-staged` to isolate two interventions.
+The staged schema asks for the assignment, code, baseline and adjustment
+before the total. The scorer checks each intermediate value against its
+source line. Linked modes first select the project assignment and all records
+with its exact inventory code, including rejected and superseded entries.
+This is a task-specific retrieval baseline. Its input token count and
+accuracy must be reported separately from full-archive results. The linked
+retrieval step runs in the Python harness outside the timed HTTP request.
+
+### Held-out evidence and tool use
+
+Use a fresh output directory and a local server. The evidence split fixes
+40 training, 40 development and 200 test examples before evaluation. Each
+training trace is rescored against its source before it can enter the
+training set. `specialists` fits a pairwise logistic record selector and
+a three-way softmax tool router. These small JSON models run in the Python
+client. The underlying Qwen4 weights stay frozen.
+
+```sh
+dir=$(mktemp -d runs/heldout-XXXXXXXX)
+for split in manifest train test; do
+  python3 scripts/eval_qwen4_holdout.py --split "$split" --output "$dir/$split.jsonl"
+done
+python3 scripts/eval_qwen4_holdout.py --split specialists --output "$dir"
+python3 scripts/eval_qwen4_holdout.py --split report --output "$dir"
+```
+
+The short evidence task starts with five linked records. The selector
+keeps the assignment and the two highest-ranked records. Both arms count
+exact, grounded first attempts. The separate checked score permits a
+calculator to replace the sum only after all six extracted fields match
+the source. The tool task requires the function name and its integer
+argument to match exactly. It uses 30 training and 60 test requests with
+different phrasings and IDs. In the routed arm the client supplies the
+predicted function as a named choice.
+
+In the short held-out test, linked records yielded 199/200 correct
+answers. The trained selector yielded 200/200 before arithmetic correction.
+The unconditional tool router regressed from 60/60 to 50/60 on the separate
+tool suite. Keep model choice as the default. The following optional
+experiment uses 30 fresh phrasings and lets the model decide whenever the
+router's softmax score is below 0.9 or the winning tool lacks a matching
+content word. These scores are uncalibrated. In the transfer test the
+router forced 17 choices and deferred 13 to Qwen4. Both this policy and
+Qwen4 alone answered 30/30 correctly.
+
+```sh
+python3 scripts/eval_qwen4_transfer.py --weights "$dir/tools.json" --output "$dir/transfer"
+```
+
+For the shared archive, start a fresh two-agent CUDA server as above.
+
+```sh
+python3 scripts/eval_qwen4_shared_archive.py --train "$dir/train.jsonl" --output "$dir/archive"
+```
+
+This second test uses a distinct seed domain and 200 projects in one
+shuffled archive. The first 20 queries measure unassisted reading. All 200
+queries then receive a copy of the learned selector's three source records
+next to the question, in addition to the full archive. The scorer uses the
+original archive and checks that the actual prefill count agrees with
+the reuse headers. The reported Wilson intervals are descriptive for these
+synthetic cases. The questions share an archive and a task template.
+
+On the 16 GiB RTX 5070 Ti with 30 UVA banks, Q4 KV, 1,024-token
+prefill blocks and DFlash off, the first 507,569-token question established
+a 506,880-token shared prefix. Unaided reading answered 6 of 20 questions
+correctly. With three selected records repeated near the question, the same
+20 questions and all 180 additional questions passed. Each answer had the
+correct three source IDs, inventory code, operands and sum. The two clients
+saw a median of 2.81 seconds and a 95th percentile of 3.94 seconds per
+assisted HTTP request, excluding client-side retrieval. The resident prefill
+counter advanced by 675,792 tokens for 111,682,512 submitted prompt tokens
+across the 220 requests.
+
+### Training and testing a native numeric readout
+
+This experiment freezes the Qwen4 backbone. It trains a rank-four update to
+the ten digit rows of the vocabulary head and a separate attention head for
+copying numbers. Both run inside the serial greedy decoder on the host. CUDA
+computes the Qwen4 hidden states. The default readout is unchanged unless
+you load an adapter. Use a dedicated slot because the adapter applies to
+all grammar-constrained requests on that slot.
+
+The attention query comes from the final mixed hidden state. Keys describe
+the surrounding tokens of each number and relative matches to recent
+numbers in the prompt and generated answer. The key features mask the
+numeric values. The head scores every numeric span and a learned choice to
+leave generation to Qwen4. Its training labels identify the source for each
+of six copied fields and leave the sum to the model. There is no runtime
+calculator, external record selector, answer retry or prompt augmentation.
+This is a specialized extension of the decoder for numeric evidence tasks.
+
+Start with the verified `train.jsonl` from the held-out experiment above.
+Preparation checks the original prompt hashes, reconstructs each answer
+from its source records, and shuffles the records into a new archive with
+160 distractor projects and 15,200 filler lines. Reserve two independent
+archives before training. These commands use Bash and an EOS binary built
+with the Qwen4 CUDA backend.
+
+```bash
+run=$(mktemp -d runs/native-XXXXXXXX)
+python3 scripts/prepare_qwen4_trajectories.py --train "$dir/train.jsonl" --output "$run/teacher.json"
+for split in dev test; do
+  python3 scripts/eval_qwen4_native.py --freeze "native-$split-v1" --manifest "$run/$split.json"
+done
+export EOS_QWEN4_GRAPH_FORK=1 EOS_QWEN4_STAGE_UVA_DOWN=1
+qwen=(eos serve --listen 127.0.0.1:8080 --qwen4-cache "$eos_cache"
+  --qwen4-expert-format tq3 --qwen4-expert-storage gpu --qwen4-tq3-norm-bytes 1
+  --qwen4-profile resident --qwen4-prefill-block 1024 --qwen4-prefill-expert-tile 40
+  --qwen4-expert-uva-banks 30 --qwen4-fp16-state all --qwen4-kv-format q4
+  --qwen4-shared-format nvfp4 --max-length 524288 --qwen4-prefix-cache-mib 3584
+  --qwen4-continuation-cache --qwen4-shared-prefix --qwen4-max-batch 1)
+"${qwen[@]}" --qwen4-trace-in "$run/teacher.json" --qwen4-trace-out "$run/states.jsonl"
+python3 scripts/train_qwen4_native.py --train "$dir/train.jsonl" --trace "$run/states.jsonl" \
+  --output "$run/fit" --device cuda
+```
+
+Trace mode exits without starting HTTP. It saves hidden states immediately
+before each target digit under teacher forcing. Training uses PyTorch with
+32 trajectories for fitting and eight for checkpoint selection. The trainer
+exports `lora.json` for the digit update alone, `adapter.json` for hidden-state
+attention and `with_query.json` for an experimental variant with recent
+output token features. The attention variants include the digit update
+only when it improves validation cross-entropy. See `fit/metrics.json` for
+that decision and the zero-hidden-state control.
+
+Start a fresh server for each measurement. Use `"${qwen[@]}"` for the
+baseline or append `--qwen4-evidence-adapter "$run/fit/adapter.json"`
+or `--qwen4-evidence-adapter "$run/fit/lora.json"` for the other arms.
+Keep DFlash and MTP off. Run one evaluation per server in a second shell
+with the same `run` path, changing the output directory for each arm.
+
+```bash
+python3 scripts/eval_qwen4_native.py --manifest "$run/dev.json" --count 24 --output "$run/dev"
+python3 scripts/eval_qwen4_native.py --manifest "$run/test.json" --output "$run/adapter"
+python3 scripts/eval_qwen4_native.py --manifest "$run/test.json" \
+  --compare "$run/base" "$run/lora" "$run/adapter"
+```
+
+Each arm sends the same unabridged archive, question and strict output
+schema. The first request populates the prefix cache. After confirming
+reuse, two clients ask independent questions. The paired audit checks
+prompt hashes, lengths, cache reuse and model IDs, then rescores all seven
+fields against the original facts. The 200 cases share a synthetic archive
+and one question format. They measure generalization to new records and
+questions within that format.
+
+For a separate stress test, freeze `native-rephrase-v1` and
+`native-ticket-v1` and evaluate each with `--count 24`. Both use the next
+24 projects in the development archive. The first shortens the question.
+The second also appends an unrelated four-digit ticket number. These
+probes can reuse the development server after the initial 24 queries.
+
+To train against irrelevant numbers in the question, add `--max-shift 3`
+to the training command and choose a fresh output directory. This changes
+only pointer supervision. It simulates zero to three intervening numbers by
+shifting the recency features for prompt matches. The previously generated
+numbers keep their original positions. The same hidden state and label
+are reused for each shift, so these are augmented examples, not additional
+independent trajectories. The checkpoint minimizes the highest validation
+loss across shifts. Evaluate the new `adapter.json` on a fresh server with
+the independent `native-robust-v1` manifest. It contains 50 questions per
+shift. The unrelated ticket IDs are drawn without excluding real project
+numbers.
+
+#### RTX 5070 Ti results on the frozen native test
+
+The following measurements used the same 507,579-token prompts, Q4 KV,
+30 pinned UVA banks, DFlash off and the configuration above. Each row used
+a fresh server, one cold request and 199 warm requests sharing 506,880
+tokens. Times cover the whole HTTP response. They include client wait time
+and are single-run observations.
+
+| Decoder | All seven fields correct | Correct sum | Warm median | Warm p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 | 62/200 | 94/200 | 2.70 s | 2.94 s |
+| Digit LoRA | 66/200 | 95/200 | 2.57 s | 2.72 s |
+| Digit LoRA and hidden-state copy head | 200/200 | 200/200 | 3.60 s | 3.98 s |
+
+The copy head used 191 features and 391,168 learned coefficients. The
+rank-four update added 8,232 parameters. The main test contains no exact
+training evidence records. Four project names also appear in the training
+archive. On the remaining 196 cases the three decoders scored 60, 64 and
+196 respectively. The initial copy head scored 24/24 on the shorter
+questions and 0/24 after the ticket number was appended. Those probes
+motivated training with shifted recency features.
+
+With `--max-shift 3`, the revised head scored 24/24 on both development
+probes. It scored **198/200** on the fresh `native-robust-v1` archive
+(507,574 to 507,597 tokens). Scores for zero, one, two and three tickets
+were 50/50, 50/50, 48/50 and 50/50. In both misses the model followed
+a ticket number that also identified another real project in the archive.
+It answered four of six such collisions correctly. Both training runs
+produced identical digit LoRA weights. The two heads were tested on
+different held-out archives, so only the development probes are paired
+between the heads.
+
+### Three-hop string evidence
+
+`--qwen4-semantic-adapter` loads a separate experimental copy head. Each
+question follows a project to a qualified code symbol, that symbol to a
+maintainer, and the maintainer to a release date. Each link has a competing
+obsolete or rejected record. Exact scoring requires the three references
+and all three values. The schema contains six unrestricted strings. It
+supplies no answer choices.
+
+The decoder uses the last paragraph of the user message as the question.
+Each earlier line can contribute references, dotted or scoped code symbols,
+title-case phrases and numeric dates. The head projects the current Qwen4
+hidden state onto span type, surrounding words and equality with mentions
+in the question and previously generated values. It masks the literal span
+values in the learned keys. A token trie combines the mass of matching
+prefixes during generation. The decoder tokenizes required JSON keys and
+opening quotes as in training. This prevents a single token from consuming
+both the quote and part of a value before the head can score it. A confident
+copy ends at a legal, unambiguous delimiter. The language model continues
+when the head abstains. Weights are tied to the base model revision.
+
+Use a dedicated serial resident server, greedy decoding, the flat string
+schema and a blank line before the question. Keep MTP and DFlash off.
+The numeric and semantic adapters are mutually exclusive. This prototype
+targets one-line records with copyable text. The benchmark tests transfer
+to different layouts with the same roles and status vocabulary. It does
+not evaluate code execution, arbitrary prose comprehension or free-form
+reasoning.
+
+To reproduce the Colab L4 experiment, set `eos_cache` and define the Bash
+`qwen` array as above, changing `--qwen4-shared-format` to `bf16`. Keep the
+1,024-token blocks and both exported environment variables. The data builder
+writes separate training, development, test and replication archives. The
+teacher forces verified answers, with 40 training chains for fitting and
+eight for checkpoint selection. Removing link features creates an extra
+abstention example for every training state. The trainer updates a single
+projection matrix while keeping the Qwen4 checkpoint frozen.
+
+```bash
+run=$(mktemp -d runs/semantic-XXXXXXXX)
+python3 scripts/qwen4_semantic_data.py --output "$run/data"
+"${qwen[@]}" --qwen4-trace-in "$run/data/teacher.json" --qwen4-trace-out "$run/states.jsonl"
+python3 scripts/train_qwen4_semantic.py --manifest "$run/data/train.json" \
+  --trace "$run/states.jsonl" --output "$run/fit" --device cuda
+"${qwen[@]}" --qwen4-semantic-adapter "$run/fit/adapter.json"
+```
+
+Run this client in another shell with the same `run` path. Start a fresh
+server for each arm. For the baseline omit the adapter and set the output
+to `"$run/base"`. For development use `dev.json` and a separate directory.
+
+```bash
+python3 scripts/eval_qwen4_semantic.py --manifest "$run/data/test.json" --output "$run/adapted"
+```
+
+Each request includes the complete archive and the question. The client
+warms the shared prefix, verifies reuse, then runs two concurrent clients
+against one decoder. A response passes only if all six strings match and
+generation stops normally. An incomplete constrained response (HTTP 422)
+counts as one failed attempt. Other server failures abort the evaluation.
+
+On the first 200 held-out questions, base Qwen4 got 0 complete answers
+right. Two responses were incomplete and counted as misses. The original
+head got 169 right (84.5%). We investigated abstention after seeing those
+results. The calibration below uses only the 24 development chains. It
+adds the same vector to every span type, shifting the copy scores relative
+to abstention while preserving the ranking among spans.
+
+Stop the server before collecting the development states.
+
+```bash
+"${qwen[@]}" --qwen4-trace-in "$run/data/dev_teacher.json" \
+  --qwen4-trace-out "$run/dev-states.jsonl"
+python3 scripts/calibrate_qwen4_semantic.py --manifest "$run/data/dev.json" \
+  --trace "$run/dev-states.jsonl" --adapter "$run/fit/adapter.json" --output "$run/calibrated"
+"${qwen[@]}" --qwen4-semantic-adapter "$run/calibrated/adapter.json"
+```
+
+Evaluate on the separate replication archive. Then restart the server with
+`"$run/fit/adapter.json"` and repeat the same command with the output path
+changed to `"$run/original_eval"`. The two runs share the same questions
+and decoding settings. Each starts with an empty prefix cache.
+
+```bash
+python3 scripts/eval_qwen4_semantic.py --manifest "$run/data/replication.json" \
+  --output "$run/calibrated_eval"
+```
+
+The replication used new facts and references with the same three layouts
+and question template. The original and calibrated heads saw identical
+506,259–506,261-token prompts. Each run reused 505,856 prefix tokens after
+the first request. We restarted the original arm on another L4 after a
+disconnect. All 183 responses saved before the disconnect matched the
+rerun exactly. Only the complete runs count below.
+
+| Replication layout | Original head | Calibrated head |
+| --- | ---: | ---: |
+| Table | 63/67 | 67/67 |
+| JSON | 63/67 | 67/67 |
+| Reverse-order prose | 64/66 | 66/66 |
+| All | 190/200 (95%) | 200/200 (100%) |
+
+Calibration corrected ten answers and lost none. All ten errors started
+at the binding reference. The original head also scored higher on this
+archive than on the first one, so the paired gain is five percentage
+points. Each set of 200 questions shares one synthetic archive.
+
+The L4 fit used 288 teacher states and a 65,536-parameter head. Validation
+gave both heads 48/48 correct source choices and 48/48 correct abstentions.
+Replacing each hidden state with the training mean for its field still
+gave 48/48 source choices. Removing the question and output links gave 0/48.
+These tests measure EOS-assisted copying along explicit links in a fixed
+field order. They give no estimate of unaided reasoning accuracy on general
+500k-token documents.
 
 ## Test-Time Compute (TTC) & Multi-LoRA Aliases
 
@@ -224,7 +722,7 @@ Measured live via `/v1/chat/completions` on `g4-standard-48` (`NVIDIA RTX PRO 60
 
 ### Windows 11 WSL2 RTX 5070 Ti (16 GiB WDDM · Bank-Granular Pinned-UVA Sweep)
 
-On 16 GiB Windows GPUs where desktop WDDM reserves ~1.3–2.0 GiB of VRAM, leaving all 80 TQ3 banks (`11.48 GiB`) plus dense/KV/DFlash2 in VRAM causes silent WDDM thrashing (`29.57 tok/s`). Spilling only trailing **`down` banks** (`102.8 MiB` each) into pinned-host UVA keeps all 40 wide `gate_up` banks in GDDR7 and unlocks **3.55× higher throughput** on Windows (`shared=nvfp4`, `--qwen4-dflash-vocab-limit 65536 --qwen4-dflash-block 8`):
+On 16 GiB Windows GPUs where desktop WDDM reserves ~1.3–2.0 GiB of VRAM, leaving all 80 TQ3 banks (`11.48 GiB`) plus dense/KV/DFlash2 in VRAM causes silent WDDM thrashing (`29.57 tok/s`). Spilling only trailing **`down` banks** (`98 MiB` each) into pinned-host UVA keeps all 40 wide `gate_up` banks in GDDR7 and unlocks **3.55× higher throughput** on Windows (`shared=nvfp4`, `--qwen4-dflash-vocab-limit 65536 --qwen4-dflash-block 8`):
 
 | Config (`uva` / `dflash`) | Non-Warmup Avg | `math` | `glsl` | `counting` | `verbatim` | VRAM Used / Free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

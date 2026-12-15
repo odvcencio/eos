@@ -1,0 +1,48 @@
+{"question":"What's the capital city of France?","context":"","answer":"Paris","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"I'm heading to Japan soon — which city is its capital?","context":"","answer":"Tokyo","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"Tell me Canada's capital, please.","context":"","answer":"Ottawa","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"Australia's capital is on the tip of my tongue — what is it?","context":"","answer":"Canberra","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"For a quiz I'm doing, what is Portugal's capital?","context":"","answer":"Lisbon","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"What city serves as Spain's capital?","context":"","answer":"Madrid","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"Italy — what's its capital city called?","context":"","answer":"Rome","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"I need Egypt's capital for my travel notes.","context":"","answer":"Cairo","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"A country whose capital is Paris would be which one?","context":"","answer":"France","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"Thinking of Tokyo: which country has that as its capital?","context":"","answer":"Japan","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"Ottawa being a capital points to which nation?","context":"","answer":"Canada","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"Canberra is the capital of where, exactly?","context":"","answer":"Australia","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"If Lisbon is a capital city, which country does it belong to?","context":"","answer":"Portugal","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"Madrid — capital of which country am I forgetting?","context":"","answer":"Spain","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"Rome is the capital in which European country?","context":"","answer":"Italy","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"Cairo serves as capital for which country?","context":"","answer":"Egypt","aliases":[],"tags":["geography"],"kind":"informal"}
+{"question":"What's the chemical symbol for gold?","context":"","answer":"Au","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Au stands for which element?","context":"","answer":"Gold","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"How do you write iron as a chemical symbol?","context":"","answer":"Fe","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Fe is the symbol — which element is that?","context":"","answer":"Iron","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"How many protons would I find in the nucleus of oxygen?","context":"","answer":"8","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Element number 8 is called what?","context":"","answer":"Oxygen","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Give me the symbol for silver, from the periodic table.","context":"","answer":"Ag","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Ag represents which chemical element?","context":"","answer":"Silver","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"What's the atomic number assigned to carbon?","context":"","answer":"6","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Which element sits at atomic number 26?","context":"","answer":"Iron","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"How is sodium written in chemical shorthand?","context":"","answer":"Na","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Na — that's the symbol for which element?","context":"","answer":"Sodium","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"I want the symbol for potassium.","context":"","answer":"K","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"K denotes what element, in chemistry notation?","context":"","answer":"Potassium","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Remind me of hydrogen’s atomic number.","context":"","answer":"1","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Element 1 on the periodic table is which?","context":"","answer":"Hydrogen","aliases":[],"tags":["elements"],"kind":"informal"}
+{"question":"Lowest one wins here: 14, 7, and 29 — which is smallest?","context":"","answer":"7","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"Pick the biggest number out of 3, 18, 9, and 42.","context":"","answer":"42","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"From 88, 45, 12, 67, and 30, tell me the minimum.","context":"","answer":"12","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"What comes out highest among 5, 99, and 23?","context":"","answer":"99","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"I keep mixing these up — is the least of 50, 51, 49, 52, 48, 53 what?","context":"","answer":"48","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"0, 1, 2 — give me the maximum please.","context":"","answer":"2","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"Which of 73, 19, 84, and 26 is the smallest?","context":"","answer":"19","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"The largest value in 31, 14, 59, 8, and 20 is what?","context":"","answer":"59","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"Just the minimum from 6, 17, and 28, thanks.","context":"","answer":"6","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"Out of 40, 39, 41, and 38, which number is the max?","context":"","answer":"41","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"Find the lowest number in this set: 95, 94, 96, 93, 92.","context":"","answer":"92","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"10, 20, 30, 40, 50, 60 — what's the greatest one?","context":"","answer":"60","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"Minimum value only, for 27, 13, and 45.","context":"","answer":"13","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"Among 77, 66, 88, and 55, max is which?","context":"","answer":"88","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"What is the least number in 34, 21, 56, and 9?","context":"","answer":"9","aliases":[],"tags":["ordering"],"kind":"informal"}
+{"question":"23, 24, 25, 26 — report the highest number.","context":"","answer":"26","aliases":[],"tags":["ordering"],"kind":"informal"}

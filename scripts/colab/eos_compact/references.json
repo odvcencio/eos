@@ -1,0 +1,116 @@
+{
+  "minilm": {
+    "repo": "sentence-transformers/all-MiniLM-L6-v2",
+    "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    "files": {
+      "config.json": "72b987fd805cfa2b58c4c8c952b274a11bfd5a00",
+      "model.safetensors": "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db",
+      "special_tokens_map.json": "e7b0375001f109a6b8873d756ad4f7bbb15fbaa5",
+      "tokenizer.json": "cb202bfe2e3c98645018a6d12f182a434c9d3e02",
+      "tokenizer_config.json": "c79f2b6a0cea6f4b564fed1938984bace9d30ff0",
+      "vocab.txt": "fb140275c155a9c7c5a3b3e0e77a9e839594a938"
+    }
+  },
+  "bge": {
+    "repo": "BAAI/bge-base-en-v1.5",
+    "revision": "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a",
+    "files": {
+      "config.json": "09a8200d8a549a3b9dba53b67156ca26810cc720",
+      "model.safetensors": "c7c1988aae201f80cf91a5dbbd5866409503b89dcaba877ca6dba7dd0a5167d7",
+      "special_tokens_map.json": "a8b3208c2884c4efb86e49300fdd3dc877220cdf",
+      "tokenizer.json": "688882a79f44442ddc1f60d70334a7ff5df0fb47",
+      "tokenizer_config.json": "37fca74771bc76a8e01178ce3a6055a0995f8093",
+      "vocab.txt": "fb140275c155a9c7c5a3b3e0e77a9e839594a938"
+    }
+  },
+  "qwen": {
+    "repo": "Qwen/Qwen3-Embedding-0.6B",
+    "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+    "files": {
+      "config.json": "cef2749ee93607b8f9a58ec72f4f6bfaf874e71d",
+      "generation_config.json": "d46f1983345269c582611bbedb3ca0a13f8e5f7b",
+      "merges.txt": "31349551d90c7606f325fe0f11bbb8bd5fa0d7c7",
+      "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+      "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+      "tokenizer_config.json": "7345216a0785dc7086e8c245b2a9d3896ce2b756",
+      "vocab.json": "4783fe10ac3adce15ac8f358ef5462739852c569"
+    }
+  },
+  "smol": {
+    "repo": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+    "files": {
+      "config.json": "36293b6099200eb8aeb55ae2c01bca2ba46d80d0",
+      "generation_config.json": "da6c4d71a43aa7e6f785bdbb28ea5025438a73fa",
+      "merges.txt": "69503b13f727ba3812b6803e97442a6de05ef5eb",
+      "model.safetensors": "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c",
+      "special_tokens_map.json": "44719d2e365acac0637fd25a3acf46494ca45940",
+      "tokenizer.json": "f922b1797f0c88e71addc8393787831f2477a4bd",
+      "tokenizer_config.json": "8c7b22013909450429303ed10be4398bd63f5457",
+      "vocab.json": "0ad5ecc2035b7031b88afb544ee95e2d49baa484"
+    }
+  },
+  "qwenlm": {
+    "repo": "Qwen/Qwen3-0.6B",
+    "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+    "files": {
+      "config.json": "f5c3703b78ae2a478ae15b247e9f855e0ce2107b",
+      "generation_config.json": "20a8a9156fc8c3f25295ca067f61fdf120d517c5",
+      "merges.txt": "31349551d90c7606f325fe0f11bbb8bd5fa0d7c7",
+      "model.safetensors": "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b",
+      "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+      "tokenizer_config.json": "417d038a63fa3de29cfde265caedae14d1a58d92",
+      "vocab.json": "4783fe10ac3adce15ac8f358ef5462739852c569"
+    }
+  },
+  "cross": {
+    "repo": "cross-encoder/ms-marco-MiniLM-L6-v2",
+    "revision": "233902d25c440f23af6f7d6e94d2946bac0bee0a",
+    "files": {
+      "config.json": "88bc4f74b33a2073abc9a66cb532b889448ac3ed",
+      "model.safetensors": "821d1aa69520101d6e0737f78a042ae25b19e5cb9160701909d10434f4aeb0ae",
+      "special_tokens_map.json": "7520992f25914d962f0e2fd0e0566fc33d19ec59",
+      "tokenizer.json": "688882a79f44442ddc1f60d70334a7ff5df0fb47",
+      "tokenizer_config.json": "a2435fedfac32b9ad70f052d4f84007730cd3109",
+      "vocab.txt": "fb140275c155a9c7c5a3b3e0e77a9e839594a938"
+    }
+  },
+  "bgecross": {
+    "repo": "BAAI/bge-reranker-base",
+    "revision": "2cfc18c9415c912f9d8155881c133215df768a70",
+    "files": {
+      "config.json": "ff248a5f7d76e27b10778b3c593c9fba1df4c448",
+      "model.safetensors": "ced967c45fd1902eb92716c9ceeca7c95a936770ea9db611f5a841b926e33fbd",
+      "sentencepiece.bpe.model": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+      "special_tokens_map.json": "68171d1ff68b731a33d119708476692c094a466b",
+      "tokenizer.json": "9eb652ac4e40cc093272bbbe0f55d521cf67570060227109b5cdc20945a4489e",
+      "tokenizer_config.json": "059214673d9d6d2ee319411e2ffec8c024b816d5"
+    }
+  },
+  "potion2": {
+    "repo": "minishlab/potion-base-2M",
+    "revision": "389b9f64be5aa4ae7a6bc6fe95ef20ce485ae5da",
+    "files": {
+      "config.json": "ac35da8f2afd40514eeae1fba5eb0187c34bba5e",
+      "model.safetensors": "f95ffde02ad06f63ae38eb9d400038cd5ccaf8411ec3cb650c6025113f96cbb8",
+      "tokenizer.json": "3e511f68ccf95c33b9ffd214a94c6d25bdb3034f"
+    }
+  },
+  "potion8": {
+    "repo": "minishlab/potion-base-8M",
+    "revision": "bf8b056651a2c21b8d2565580b8569da283cab23",
+    "files": {
+      "config.json": "7df26884a1aaaefbd7a30b37c32a25477cfb4c0e",
+      "model.safetensors": "f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2",
+      "tokenizer.json": "3e511f68ccf95c33b9ffd214a94c6d25bdb3034f"
+    }
+  },
+  "staticmrl": {
+    "repo": "sentence-transformers/static-retrieval-mrl-en-v1",
+    "revision": "f60985c706f192d45d218078e49e5a8b6f15283a",
+    "files": {
+      "0_StaticEmbedding/model.safetensors": "164fc63ee9f9267be7378fcbd7df99d09788a2f45244c92aa99ae5a574925716",
+      "0_StaticEmbedding/tokenizer.json": "688882a79f44442ddc1f60d70334a7ff5df0fb47"
+    }
+  }
+}

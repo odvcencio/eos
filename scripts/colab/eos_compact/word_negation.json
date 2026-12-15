@@ -1,0 +1,30 @@
+{
+  "neg_corpus": {
+    "repo": "mteb/NevIR",
+    "rev": "0f4ef239f108fc7fbe7146e73377a60f625e489f",
+    "path": "corpus/test-00000-of-00001.parquet",
+    "bytes": 893410,
+    "sha256": "9e715e5b229d88c235de01af78d5204957ef0861088751eed0d0e299d209306b"
+  },
+  "neg_qrels": {
+    "repo": "mteb/NevIR",
+    "rev": "0f4ef239f108fc7fbe7146e73377a60f625e489f",
+    "path": "qrels/test-00000-of-00001.parquet",
+    "bytes": 31056,
+    "sha256": "ec8877b92360d6d2d4d27c2085ddca124fbb20b4bcfc82300e21a203ab93807a"
+  },
+  "neg_queries": {
+    "repo": "mteb/NevIR",
+    "rev": "0f4ef239f108fc7fbe7146e73377a60f625e489f",
+    "path": "queries/test-00000-of-00001.parquet",
+    "bytes": 105762,
+    "sha256": "9152d9ad5ed992a6ddba90ec9304efb84a9673191dfe119e48f1d0adecd7e95c"
+  },
+  "neg_top_ranked": {
+    "repo": "mteb/NevIR",
+    "rev": "0f4ef239f108fc7fbe7146e73377a60f625e489f",
+    "path": "top_ranked/test-00000-of-00001.parquet",
+    "bytes": 34006,
+    "sha256": "5128b0a23a101e8e9cdcf2910efc6166d8f1bcae8c89f84fc41d221f6bb9dc74"
+  }
+}

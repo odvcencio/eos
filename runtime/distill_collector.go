@@ -33,7 +33,7 @@ type DistillCollectConfig struct {
 	Endpoint       string
 	EndpointMode   string // "", "auto", "completions", "chat"
 	APIKey         string // defaults to EOS_TEACHER_API_KEY env var when empty
-	Model          string // e.g. "thinkingmachines/Inkling-2-Mini" or "inkling-2-mini"
+	Model          string // OpenAI model identifier
 	Mode           string // "fim", "instruct", "edit"
 	SystemPrompt   string
 	Workers        int

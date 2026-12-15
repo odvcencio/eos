@@ -838,12 +838,12 @@ func (e *EscalatingDelegateEngine) Delegate(ctx context.Context, req DelegateReq
 		}
 		return res, nil
 
-	case "qwen4-tq3":
+	case "recurrent-moe-tq3":
 		if strings.TrimSpace(e.escalation.Endpoint) != "" {
 			rawOut, patch, escErr := e.escalateOpenAIHTTP(ctx, req, localResp)
 			escMs := round2(elapsedMs(escStart))
 			res := EscalatingDelegateResult{
-				Tier:                "qwen4-tq3",
+				Tier:                "recurrent-moe-tq3",
 				Escalated:           true,
 				Patch:               patch,
 				LocalResult:         localResp,

@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"m31labs.dev/eos/internal/qwen4checkpoint"
+	"m31labs.dev/eos/internal/moecheckpoint"
 	eosruntime "m31labs.dev/eos/runtime"
 )
 
@@ -755,8 +755,8 @@ func runFoundryWatch(args []string) error {
 	return watcher.Run(ctx)
 }
 
-func runPackQwen4Needle(args []string) error {
-	fs := flag.NewFlagSet("pack-qwen4-needle", flag.ContinueOnError)
+func runPackRecurrentMoENeedle(args []string) error {
+	fs := flag.NewFlagSet("pack-recurrent-moe-needle", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var langList csvStringFlag
 	var tagList csvStringFlag
@@ -765,8 +765,14 @@ func runPackQwen4Needle(args []string) error {
 
 	adapterDir := fs.String("adapter", "", "Hugging Face PEFT LoRA adapter directory (adapter_config.json + adapter_model.safetensors)")
 	outPath := fs.String("out", "", "output .eosn v2 needle file path")
-	qwen4Cache := fs.String("qwen4-cache", "", "optional prepared Qwen4 checkpoint cache to derive live geometry config")
-	qwen4CheckpointName := fs.String("qwen4-checkpoint", "stock", "Qwen4 checkpoint variant when --qwen4-cache is set: stock or obliterated")
+	recurrentMoECache := fs.String("recurrent-moe-cache", "", "optional prepared RecurrentMoE checkpoint cache to derive live geometry config")
+	fs.Func("qwen4-cache", "prepared stock Qwen4 cache root", func(root string) error {
+		cp, _ := legacyQwenCheckpoint("stock")
+		*recurrentMoECache = legacyQwenDir(root, cp.Revision)
+		return nil
+	})
+	recurrentMoEModel := fs.String("recurrent-moe-model", "", "optional checkpoint model owner/repo[@rev] for RecurrentMoE")
+	recurrentMoERevision := fs.String("recurrent-moe-revision", "", "optional checkpoint revision for RecurrentMoE")
 	needleID := fs.String("id", "", "needle identifier (defaults to output filename stem or adapter dir name)")
 	needleName := fs.String("name", "", "human-readable needle name")
 	desc := fs.String("desc", "", "needle task description")
@@ -781,22 +787,18 @@ func runPackQwen4Needle(args []string) error {
 		return err
 	}
 	if strings.TrimSpace(*adapterDir) == "" || strings.TrimSpace(*outPath) == "" {
-		return fmt.Errorf("usage: eos pack-qwen4-needle --adapter <peft-dir> --out <name.eosn> [--qwen4-cache dir] [--id name] [--lang go] [--tags a,b] [--desc text] [--activation-policy alora|full] [--activation-suffix text] [--verify-ast] [--verify-cmd cmd] [--json]")
+		return fmt.Errorf("usage: eos pack-recurrent-moe-needle --adapter <peft-dir> --out <name.eosn> [--recurrent-moe-cache dir] [--recurrent-moe-model owner/repo] [--recurrent-moe-revision rev] [--id name] [--lang go] [--tags a,b] [--desc text] [--activation-policy alora|full] [--activation-suffix text] [--verify-ast] [--verify-cmd cmd] [--json]")
 	}
 	policy := strings.ToLower(strings.TrimSpace(*activationPolicy))
 	if policy != "alora" && policy != "full" {
 		return fmt.Errorf("--activation-policy must be alora or full")
 	}
 
-	cfg := eosruntime.DefaultQwen435BTextConfig()
-	if strings.TrimSpace(*qwen4Cache) != "" {
-		ckpt, err := qwen4checkpoint.Resolve(*qwen4CheckpointName)
+	cfg := eosruntime.ReferenceRecurrentMoETextConfig()
+	if strings.TrimSpace(*recurrentMoECache) != "" {
+		src, err := moecheckpoint.OpenRecurrent(context.Background(), moecheckpoint.OpenOptions{Model: *recurrentMoEModel, Revision: *recurrentMoERevision, Dir: *recurrentMoECache})
 		if err != nil {
-			return err
-		}
-		src, err := qwen4checkpoint.OpenCheckpoint(context.Background(), *qwen4Cache, ckpt)
-		if err != nil {
-			return fmt.Errorf("open Qwen4 cache for geometry: %w", err)
+			return fmt.Errorf("open RecurrentMoE cache for geometry: %w", err)
 		}
 		cfg = src.Config
 	}
@@ -809,7 +811,7 @@ func runPackQwen4Needle(args []string) error {
 	if name == "" {
 		name = id
 	}
-	override := eosruntime.Qwen4NeedleV2Spec{
+	override := eosruntime.RecurrentMoENeedleV2Spec{
 		NeedleSpec: eosruntime.NeedleSpec{
 			ID:          id,
 			Name:        name,
@@ -827,11 +829,11 @@ func runPackQwen4Needle(args []string) error {
 		ActivationSuffix: *activationSuffix,
 	}
 
-	pkg, err := eosruntime.ImportQwen4NeedleV2FromPEFT(*adapterDir, cfg, override)
+	pkg, err := eosruntime.ImportRecurrentMoENeedleV2FromPEFT(*adapterDir, cfg, override)
 	if err != nil {
 		return err
 	}
-	if err := eosruntime.SaveQwen4NeedleV2(*outPath, pkg); err != nil {
+	if err := eosruntime.SaveRecurrentMoENeedleV2(*outPath, pkg); err != nil {
 		return err
 	}
 	st, statErr := os.Stat(*outPath)
@@ -856,7 +858,7 @@ func runPackQwen4Needle(args []string) error {
 			"payload_sha256":    pkg.PayloadSHA256,
 		})
 	}
-	fmt.Printf("packed Qwen4 needle %q -> %s (%d bytes, projections=%d, rank=%d, alpha=%g, policy=%s, sha256=%s)\n",
+	fmt.Printf("packed RecurrentMoE needle %q -> %s (%d bytes, projections=%d, rank=%d, alpha=%g, policy=%s, sha256=%s)\n",
 		pkg.Spec.ID, *outPath, fileBytes, len(pkg.Tensors), pkg.Spec.Rank, pkg.Spec.Alpha, pkg.Spec.ActivationPolicy, pkg.PayloadSHA256[:16])
 	return nil
 }

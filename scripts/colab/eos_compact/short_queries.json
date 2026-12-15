@@ -1,0 +1,59 @@
+{
+  "reported": [
+    ["find a quiet electric car","battery powered vehicles","How to caramelize onions"]
+  ],
+  "different_topic": [
+    ["best time planting tomatoes garden","warm nights after frost helps seedlings thrive","bicycle tires need regular air pressure checks"],
+    ["easy pasta sauce weeknight dinner","simmer crushed tomatoes garlic olive oil briefly","mountain trails offer scenic summer hiking routes"],
+    ["how strengthen puppy recall training","reward returning quickly with tasty treats consistently","glass windows reflect morning sunlight brightly outside"],
+    ["budget friendly beach vacation spots","quiet coastal towns offer affordable summer stays","library shelves hold thousands donated old books"],
+    ["why sourdough bread rises naturally","wild yeast produces gases inside fermented dough","ocean waves crash against rocky shoreline cliffs"],
+    ["best shoes muddy hiking trails","deep treads grip slippery wet forest paths","paint colors brighten small bedroom walls nicely"],
+    ["how prune roses spring correctly","cut stems above outward buds at angle","train stations announce arriving evening passenger services"],
+    ["quick breakfast oats overnight ideas","chill rolled grains milk berries till morning","garden compost enriches soil vegetable beds seasonally"],
+    ["how repair leaky faucet washer","shut water supply replace worn rubber seal","photographers capture portraits using natural window light"],
+    ["childrens books bedtime animal stories","gentle tales feature rabbits exploring moonlit meadows","software updates improve phone battery performance daily"],
+    ["how grow herbs kitchen windowsill","basil thrives where sunlight shines most hours","farmers market sells honey jams fresh flowers"],
+    ["ways organize small pantry shelves","clear bins group spices pastas baking supplies","volcano eruptions reshape surrounding island landscapes dramatically"],
+    ["best podcasts comedy improvisation fans","quick witted performers invent hilarious scenes live","an express train departs every hour"],
+    ["how photograph sunset beach easily","lower horizon placement balances sky sea colors","antiques dealers appraise vintage furniture auction collections"],
+    ["beginner guitar chords practice routine","repeat finger placements slowly until transitions smooth","weather forecasts predict coastal storms approaching landfall"],
+    ["how make lemonade summer refreshing","stir lemon juice sugar water add ice","museum exhibits showcase ancient pottery artifacts worldwide"]
+  ],
+  "same_topic": [
+    ["how quiet squeaky bedroom door","apply lubricant spray to door hinges","paint bedroom door bright blue color"],
+    ["best waterproof beach shoes kids","kids water sandals dry quickly summer","buy beach toys for kids summer"],
+    ["easy tomato pasta dinner tonight","simmer tomatoes garlic pasta olive oil","bake tomato bread slices oven today"],
+    ["warm winter hat for dog","fleece dog hat keeps ears warm","dog food keeps belly full winter"],
+    ["quiet alarm clock without light","silent vibrating alarm with a dark display","bright alarm clock lights bedroom loudly"],
+    ["how fold fitted bed sheet","tuck corner elastic under opposite corner","wash bed sheets with mild detergent"],
+    ["simple pancake recipe for breakfast","whisk flour eggs milk pan fry","buy pancake mix at grocery store"],
+    ["train puppy to sit down","reward puppy treats when sitting calmly","puppy runs around dog park happily"],
+    ["keep houseplants watered during vacation","water houseplants deeply before leaving home","buy new houseplants for sunny windowsill"],
+    ["remove coffee stain from shirt","blot coffee stain with cold water","drink fresh coffee from clean mug"],
+    ["organize messy garage tools storage","hang tools neatly on garage wall pegboard","park messy cars inside garage overnight"],
+    ["fun rainy day games children indoors","children play board games indoors together","children splash puddles outside raining heavily"],
+    ["choose ripe avocado at store","ripe avocado feels slightly soft gently","avocado toast tastes great for breakfast"],
+    ["pitch a tent before sunset","erecting a shelter while there's still daylight","sunset campsite photographs from inside a tent"],
+    ["make homemade lemonade for party","squeeze lemons sugar water stir well","buy lemonade bottles at party store"],
+    ["pack suitcase for winter trip","pack warm sweaters coats winter suitcase","unpack summer clothes from suitcase storage"]
+  ],
+  "word_order": [
+    ["Who gave Alice a book?","Bob gave Alice a book.","Alice gave Bob a book."],
+    ["Who did the dog chase?","The dog chased the cat.","The cat chased the dog."],
+    ["Who called the teacher?","The student called the teacher.","The teacher called the student."],
+    ["Who followed the cook?","The baker followed the cook.","The cook followed the baker."],
+    ["Who did the mother hug?","The mother hugged the child.","The child hugged the mother."],
+    ["Who read the author a story?","The editor read the author a story.","The author read the editor a story."],
+    ["Who did the farmer visit?","The farmer visited the vet.","The vet visited the farmer."],
+    ["Who opened the gate for the guard?","The driver opened the gate for the guard.","The guard opened the gate for the driver."],
+    ["What came before lunch?","Chess came before lunch.","Lunch came before chess."],
+    ["Who carried the boy?","The man carried the boy.","The boy carried the man."],
+    ["Who waved to the baby?","The sister waved to the baby.","The baby waved to the sister."],
+    ["Who thanked the singer?","The dancer thanked the singer.","The singer thanked the dancer."],
+    ["Who found the bee?","The child found the bee.","The bee found the child."],
+    ["Who taught Lee today?","Pat taught Lee today.","Lee taught Pat today."],
+    ["Who pushed the toddler?","The teenager pushed the toddler.","The toddler pushed the teenager."],
+    ["Who invited Mark to dinner?","Sarah invited Mark to dinner.","Mark invited Sarah to dinner."]
+  ]
+}

@@ -64,6 +64,8 @@ func parseWithTreeSitter(moduleName string, src []byte) (*File, []Diagnostic) {
 
 func (l *cstLowerer) lowerDecl(n *gotreesitter.Node) Decl {
 	switch l.Type(n) {
+	case "const_declaration":
+		return l.lowerConstDecl(n)
 	case "param_declaration":
 		return l.lowerParamDecl(n)
 	case "kernel_declaration":
@@ -99,12 +101,289 @@ func (l *cstLowerer) lowerParamDecl(n *gotreesitter.Node) Decl {
 	if !ok {
 		return nil
 	}
-	return &ParamDecl{
-		Name:      l.Text(nameNode),
-		Type:      typ,
-		Binding:   binding,
-		Trainable: l.Field(n, "trainable") != nil,
-		Span:      spanOf(n),
+	decl := &ParamDecl{
+		Name:    l.Text(nameNode),
+		Type:    typ,
+		Binding: binding,
+		Span:    spanOf(n),
+	}
+	l.lowerParamModifiers(n, decl)
+	return decl
+}
+
+// Populates param modifier flags and annotation values.
+func (l *cstLowerer) lowerParamModifiers(n *gotreesitter.Node, decl *ParamDecl) {
+	for i := 0; i < n.NamedChildCount(); i++ {
+		child := n.NamedChild(i)
+		if child.IsExtra() {
+			continue
+		}
+		var candidates []*gotreesitter.Node
+		switch l.Type(child) {
+		case "param_modifier":
+			for j := 0; j < child.NamedChildCount(); j++ {
+				candidates = append(candidates, child.NamedChild(j))
+			}
+			if len(candidates) == 0 {
+				candidates = append(candidates, child)
+			}
+		case "trainable_annotation", "ste_annotation", "frozen_annotation", "lora_annotation", "quant_annotation":
+			candidates = append(candidates, child)
+		default:
+			continue
+		}
+		for _, cand := range candidates {
+			l.applyParamModifier(decl, cand)
+		}
+	}
+	// Fallback for grammars/csts that expose the modifier only via the
+	// legacy trainable field rather than as a named child above.
+	if !decl.Trainable {
+		if trainableNode := l.Field(n, "trainable"); trainableNode != nil {
+			decl.Trainable = true
+		}
+	}
+}
+
+func (l *cstLowerer) applyParamModifier(decl *ParamDecl, cand *gotreesitter.Node) {
+	switch l.paramModifierKind(cand) {
+	case "trainable":
+		if decl.Trainable {
+			l.errorf(cand, "duplicate @trainable modifier on param %q", decl.Name)
+			return
+		}
+		decl.Trainable = true
+	case "ste":
+		if decl.STE {
+			l.errorf(cand, "duplicate @ste modifier on param %q", decl.Name)
+			return
+		}
+		decl.STE = true
+	case "frozen":
+		if decl.Frozen {
+			l.errorf(cand, "duplicate @frozen modifier on param %q", decl.Name)
+			return
+		}
+		decl.Frozen = true
+	case "lora":
+		l.applyLoRAAnnotation(decl, cand)
+	case "quant":
+		l.applyQuantAnnotation(decl, cand)
+	}
+}
+
+// Applies a @lora annotation.
+func (l *cstLowerer) applyLoRAAnnotation(decl *ParamDecl, cand *gotreesitter.Node) {
+	if decl.HasLoRA {
+		l.errorf(cand, "duplicate @lora modifier on param %q", decl.Name)
+		return
+	}
+	decl.HasLoRA = true
+	decl.LoRARank = 16
+	seenRank, seenAlpha, alphaSet := false, false, false
+	applyArg := func(node *gotreesitter.Node, key, raw string) {
+		switch key {
+		case "rank":
+			if seenRank {
+				l.errorf(node, "duplicate @lora rank argument on param %q", decl.Name)
+				return
+			}
+			seenRank = true
+			rank, err := strconv.Atoi(raw)
+			if err != nil || rank <= 0 {
+				l.errorf(node, "@lora rank must be a positive integer, got %q on param %q", raw, decl.Name)
+				return
+			}
+			decl.LoRARank = rank
+		case "alpha":
+			if seenAlpha {
+				l.errorf(node, "duplicate @lora alpha argument on param %q", decl.Name)
+				return
+			}
+			seenAlpha = true
+			alpha, err := strconv.ParseFloat(raw, 64)
+			if err != nil || alpha <= 0 {
+				l.errorf(node, "@lora alpha must be a positive number, got %q on param %q", raw, decl.Name)
+				return
+			}
+			decl.LoRAAlpha = alpha
+			alphaSet = true
+		default:
+			l.errorf(node, "@lora unknown argument %q on param %q (want rank or alpha)", key, decl.Name)
+		}
+	}
+	foundArg := false
+	for i := 0; i < cand.NamedChildCount(); i++ {
+		arg := cand.NamedChild(i)
+		if arg.IsExtra() || l.Type(arg) != "lora_arg" {
+			continue
+		}
+		foundArg = true
+		keyNode := l.Field(arg, "key")
+		if keyNode == nil {
+			keyNode = firstNamedChildOfType(l.Walker, arg, "identifier")
+		}
+		valueNode := l.Field(arg, "value")
+		if valueNode == nil {
+			valueNode = firstNamedChildOfType(l.Walker, arg, "number")
+		}
+		if keyNode == nil || valueNode == nil {
+			l.errorf(arg, "malformed @lora argument on param %q", decl.Name)
+			continue
+		}
+		applyArg(arg, strings.TrimSpace(l.Text(keyNode)), strings.TrimSpace(l.Text(valueNode)))
+	}
+	if !foundArg {
+		text := strings.TrimSpace(l.Text(cand))
+		open := strings.Index(text, "(")
+		closeIdx := strings.LastIndex(text, ")")
+		if open >= 0 && closeIdx > open {
+			inner := strings.TrimSpace(text[open+1 : closeIdx])
+			for _, part := range strings.Split(inner, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				kv := strings.SplitN(part, "=", 2)
+				if len(kv) != 2 {
+					l.errorf(cand, "malformed @lora argument %q on param %q", part, decl.Name)
+					continue
+				}
+				applyArg(cand, strings.TrimSpace(kv[0]), strings.TrimSpace(kv[1]))
+			}
+		}
+	}
+	if !alphaSet {
+		decl.LoRAAlpha = float64(decl.LoRARank)
+	}
+}
+
+// Applies a @quant annotation.
+func (l *cstLowerer) applyQuantAnnotation(decl *ParamDecl, cand *gotreesitter.Node) {
+	if decl.QuantScheme != "" {
+		l.errorf(cand, "duplicate @quant modifier on param %q", decl.Name)
+		return
+	}
+	var scheme string
+	schemeNode := l.Field(cand, "scheme")
+	if schemeNode == nil {
+		schemeNode = firstNamedChildOfType(l.Walker, cand, "string_literal")
+	}
+	if schemeNode != nil {
+		value, ok := l.unquoteEosString(schemeNode)
+		if !ok {
+			return
+		}
+		scheme = value
+	} else {
+		text := strings.TrimSpace(l.Text(cand))
+		start := strings.Index(text, "\"")
+		end := strings.LastIndex(text, "\"")
+		if start < 0 || end <= start {
+			l.errorf(cand, "@quant scheme must be a string literal on param %q", decl.Name)
+			return
+		}
+		value, err := strconv.Unquote(text[start : end+1])
+		if err != nil {
+			l.errorf(cand, "@quant scheme must be a string literal on param %q", decl.Name)
+			return
+		}
+		scheme = value
+	}
+	if strings.TrimSpace(scheme) == "" {
+		l.errorf(cand, "@quant scheme must not be empty on param %q", decl.Name)
+		return
+	}
+	decl.QuantScheme = scheme
+}
+
+// Classifies a modifier annotation node.
+func (l *cstLowerer) paramModifierKind(cand *gotreesitter.Node) string {
+	switch l.Type(cand) {
+	case "trainable_annotation":
+		return "trainable"
+	case "ste_annotation":
+		return "ste"
+	case "frozen_annotation":
+		return "frozen"
+	case "lora_annotation":
+		return "lora"
+	case "quant_annotation":
+		return "quant"
+	}
+	if l.Type(cand) == "param_modifier" {
+		for j := 0; j < cand.NamedChildCount(); j++ {
+			if kind := l.paramModifierKind(cand.NamedChild(j)); kind != "" {
+				return kind
+			}
+		}
+		text := strings.TrimSpace(l.Text(cand))
+		switch {
+		case strings.HasPrefix(text, "@lora"):
+			return "lora"
+		case strings.HasPrefix(text, "@quant"):
+			return "quant"
+		case strings.Contains(text, "trainable"):
+			return "trainable"
+		case strings.Contains(text, "ste"):
+			return "ste"
+		case strings.Contains(text, "frozen"):
+			return "frozen"
+		}
+	}
+	return ""
+}
+
+func (l *cstLowerer) lowerConstDecl(n *gotreesitter.Node) Decl {
+	nameNode := l.Field(n, "name")
+	valueNode := l.Field(n, "value")
+	if nameNode == nil || valueNode == nil {
+		l.errorf(n, "malformed const declaration")
+		return nil
+	}
+	decl := &ConstDecl{
+		Name: l.Text(nameNode),
+		Span: spanOf(n),
+	}
+	if typeNode := l.Field(n, "type"); typeNode != nil {
+		typ, ok := l.lowerType(typeNode)
+		if !ok {
+			return nil
+		}
+		decl.Type = typ
+		decl.HasType = true
+	}
+	value, ok := l.constValueText(valueNode)
+	if !ok {
+		return nil
+	}
+	decl.Value = value
+	return decl
+}
+
+// Flattens a const value node.
+func (l *cstLowerer) constValueText(n *gotreesitter.Node) (string, bool) {
+	if n == nil {
+		return "", false
+	}
+	switch l.Type(n) {
+	case "number", "integer", "float_literal":
+		return l.Text(n), true
+	case "unary_expression":
+		opNode := l.Field(n, "operator")
+		operandNode := l.Field(n, "operand")
+		if opNode == nil || l.Text(opNode) != "-" || operandNode == nil {
+			l.errorf(n, "unsupported const value %q", l.Text(n))
+			return "", false
+		}
+		operand, ok := l.constValueText(operandNode)
+		if !ok {
+			return "", false
+		}
+		return "-" + operand, true
+	default:
+		l.errorf(n, "unsupported const value %q", l.Text(n))
+		return "", false
 	}
 }
 
@@ -246,9 +525,13 @@ func (l *cstLowerer) lowerStmt(n *gotreesitter.Node) Stmt {
 }
 
 func (l *cstLowerer) lowerExprList(n *gotreesitter.Node) []Expr {
-	exprs := []Expr{}
+	var exprs []Expr
 	for i := 0; i < n.NamedChildCount(); i++ {
-		expr := l.lowerExpr(n.NamedChild(i))
+		child := n.NamedChild(i)
+		if child.IsExtra() {
+			continue
+		}
+		expr := l.lowerExpr(child)
 		if expr != nil {
 			exprs = append(exprs, expr)
 		}
@@ -308,18 +591,12 @@ func (l *cstLowerer) lowerCallExpr(n *gotreesitter.Node, intrinsic bool) Expr {
 		l.errorf(n, "malformed call expression")
 		return nil
 	}
-	call := &CallExpr{
+	return &CallExpr{
 		Callee:    l.Text(calleeNode),
 		Intrinsic: intrinsic,
+		Args:      l.lowerExprList(argsNode),
 		Span:      spanOf(n),
 	}
-	for i := 0; i < argsNode.NamedChildCount(); i++ {
-		arg := l.lowerExpr(argsNode.NamedChild(i))
-		if arg != nil {
-			call.Args = append(call.Args, arg)
-		}
-	}
-	return call
 }
 
 func (l *cstLowerer) collectParseErrors(n *gotreesitter.Node) bool {

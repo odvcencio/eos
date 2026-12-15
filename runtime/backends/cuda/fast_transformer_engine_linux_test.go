@@ -2323,3 +2323,903 @@ func TestFastTransformerDistillConvergence(t *testing.T) {
 		})
 	}
 }
+
+
+func hostFlashAttnDocRef(q, k, v, dOut []float32, docIDs []int32, B, T, numQHeads, numKVHeads, headDim int, scale float32, causal bool, windowSize int) (out, dQ, dK, dV []float32) {
+	out = make([]float32, len(q))
+	dQ = make([]float32, len(q))
+	dK = make([]float32, len(k))
+	dV = make([]float32, len(v))
+	groupSize := numQHeads / numKVHeads
+
+	inWin := func(b, qp, kp int) bool {
+		ok := true
+		if causal {
+			ok = kp <= qp && (windowSize <= 0 || kp >= qp-windowSize+1)
+		} else if windowSize > 0 {
+			halfW := windowSize >> 1
+			ok = kp >= qp-halfW && kp <= qp+halfW
+		}
+		if ok && len(docIDs) > 0 {
+			ok = docIDs[b*T+qp] == docIDs[b*T+kp]
+		}
+		return ok
+	}
+
+	for b := 0; b < B; b++ {
+		for h := 0; h < numQHeads; h++ {
+			kvHead := h / groupSize
+			for qp := 0; qp < T; qp++ {
+				qBase := ((b*T+qp)*numQHeads + h) * headDim
+				scores := make([]float64, T)
+				maxS := math.Inf(-1)
+				for kp := 0; kp < T; kp++ {
+					if !inWin(b, qp, kp) {
+						scores[kp] = math.Inf(-1)
+						continue
+					}
+					kvBase := ((b*T+kp)*numKVHeads + kvHead) * headDim
+					var dot float64
+					for d := 0; d < headDim; d++ {
+						dot += float64(q[qBase+d]) * float64(k[kvBase+d])
+					}
+					s := dot * float64(scale)
+					scores[kp] = s
+					if s > maxS {
+						maxS = s
+					}
+				}
+				if math.IsInf(maxS, -1) {
+					continue
+				}
+				probs := make([]float64, T)
+				var sumExp float64
+				for kp := 0; kp < T; kp++ {
+					if math.IsInf(scores[kp], -1) {
+						continue
+					}
+					p := math.Exp(scores[kp] - maxS)
+					probs[kp] = p
+					sumExp += p
+				}
+				for kp := 0; kp < T; kp++ {
+					if probs[kp] == 0 {
+						continue
+					}
+					probs[kp] /= sumExp
+					kvBase := ((b*T+kp)*numKVHeads + kvHead) * headDim
+					for d := 0; d < headDim; d++ {
+						out[qBase+d] += float32(probs[kp] * float64(v[kvBase+d]))
+					}
+				}
+				var dRow float64
+				for d := 0; d < headDim; d++ {
+					dRow += float64(dOut[qBase+d]) * float64(out[qBase+d])
+				}
+				for kp := 0; kp < T; kp++ {
+					if probs[kp] == 0 {
+						continue
+					}
+					kvBase := ((b*T+kp)*numKVHeads + kvHead) * headDim
+					var dp float64
+					for d := 0; d < headDim; d++ {
+						dp += float64(dOut[qBase+d]) * float64(v[kvBase+d])
+						dV[kvBase+d] += float32(probs[kp] * float64(dOut[qBase+d]))
+					}
+					ds := probs[kp] * (dp - dRow) * float64(scale)
+					for d := 0; d < headDim; d++ {
+						dQ[qBase+d] += float32(ds * float64(k[kvBase+d]))
+						dK[kvBase+d] += float32(ds * float64(q[qBase+d]))
+					}
+				}
+			}
+		}
+	}
+	return out, dQ, dK, dV
+}
+
+func TestFastTransformerTensorCoreAttnAndDocMaskParity(t *testing.T) {
+	k := requireFastKernels(t)
+	defer k.Close()
+
+	rng := rand.New(rand.NewSource(707))
+	cases := []struct {
+		name       string
+		b, t       int
+		qh, kvh, d int
+		causal     bool
+		window     int
+		useDocMask bool
+	}{
+		{"Bidir_D32_T32_NoMask", 4, 32, 4, 4, 32, false, 0, false},
+		{"Causal_D64_T73_GQA6_DocMask", 2, 73, 12, 2, 64, true, 0, true},
+		{"Causal_D64_T97_SWA32_GQA6_DocMask", 2, 97, 24, 4, 64, true, 32, true},
+		{"Bidir_D64_T53_SWA16_GQA4_DocMask", 2, 53, 8, 2, 64, false, 16, true},
+		{"Causal_D128_T69_GQA4_DocMask", 1, 69, 8, 2, 128, true, 0, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scale := float32(1.0 / math.Sqrt(float64(tc.d)))
+			qN := tc.b * tc.t * tc.qh * tc.d
+			kvN := tc.b * tc.t * tc.kvh * tc.d
+			lseN := tc.b * tc.qh * tc.t
+
+			qHost := hostRandF32(rng, qN, 0.6)
+			kHost := hostRandF32(rng, kvN, 0.6)
+			vHost := hostRandF32(rng, kvN, 0.6)
+			dOutHost := hostRandF32(rng, qN, 0.5)
+
+			var docIDs []int32
+			var dDocIDs uint64
+			if tc.useDocMask {
+				docIDs = make([]int32, tc.b*tc.t)
+				for b := 0; b < tc.b; b++ {
+					doc := int32(0)
+					for s := 0; s < tc.t; s++ {
+						if s > 0 && (s%17 == 0 || s%29 == 0) {
+							doc++
+						}
+						docIDs[b*tc.t+s] = doc
+					}
+				}
+				var err error
+				dDocIDs, err = k.UploadI32(docIDs)
+				if err != nil {
+					t.Fatalf("UploadI32 docIDs: %v", err)
+				}
+				defer k.Free(dDocIDs)
+			}
+
+			wantOut, wantDQ, wantDK, wantDV := hostFlashAttnDocRef(
+				hostRoundBF16(qHost), hostRoundBF16(kHost), hostRoundBF16(vHost), hostRoundBF16(dOutHost),
+				docIDs, tc.b, tc.t, tc.qh, tc.kvh, tc.d, scale, tc.causal, tc.window,
+			)
+
+			dQ := uploadAsBF16(t, k, qHost)
+			dK := uploadAsBF16(t, k, kHost)
+			dV := uploadAsBF16(t, k, vHost)
+			dOut, _ := k.AllocBF16(qN)
+			dOutGrad := uploadAsBF16(t, k, dOutHost)
+			dLSE, _ := k.AllocF32(lseN)
+			dRow, _ := k.AllocF32(lseN)
+			dDQ, _ := k.AllocF32(qN)
+			dDK, _ := k.AllocF32(kvN)
+			dDV, _ := k.AllocF32(kvN)
+			defer func() {
+				k.Free(dQ)
+				k.Free(dK)
+				k.Free(dV)
+				k.Free(dOut)
+				k.Free(dOutGrad)
+				k.Free(dLSE)
+				k.Free(dRow)
+				k.Free(dDQ)
+				k.Free(dDK)
+				k.Free(dDV)
+			}()
+
+			if !k.useTensorCoreAttn(true, tc.d) {
+				t.Skipf("Tensor Core FlashAttention disabled on this GPU (major=%d)", k.rt.ptr.major)
+			}
+			if err := k.FlashAttnFwdWindowDoc(0, dQ, dK, dV, dOut, dLSE, 0, dDocIDs, tc.b, tc.t, tc.qh, tc.kvh, tc.d, scale, tc.causal, tc.window, true); err != nil {
+				t.Fatalf("FlashAttnFwdWindowDoc: %v", err)
+			}
+			if err := k.FlashAttnBwdWindowDoc(0, dQ, dK, dV, dOut, dOutGrad, dLSE, dRow, dDQ, dDK, dDV, 0, dDocIDs, tc.b, tc.t, tc.qh, tc.kvh, tc.d, scale, tc.causal, tc.window, true); err != nil {
+				t.Fatalf("FlashAttnBwdWindowDoc: %v", err)
+			}
+			if err := k.Sync(); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+
+			gotOut := downloadFromBF16(t, k, dOut, qN)
+			gotDQ := make([]float32, qN)
+			gotDK := make([]float32, kvN)
+			gotDV := make([]float32, kvN)
+			_ = k.DownloadF32(gotDQ, dDQ)
+			_ = k.DownloadF32(gotDK, dDK)
+			_ = k.DownloadF32(gotDV, dDV)
+
+			eOut, _ := assertMaxAbsRel(t, tc.name+"_Out", gotOut, wantOut, 1.5e-2, 2.5e-2)
+			eDQ, _ := assertMaxAbsRel(t, tc.name+"_dQ", gotDQ, wantDQ, 2e-2, 3e-2)
+			eDK, _ := assertMaxAbsRel(t, tc.name+"_dK", gotDK, wantDK, 2e-2, 3e-2)
+			eDV, _ := assertMaxAbsRel(t, tc.name+"_dV", gotDV, wantDV, 2e-2, 3e-2)
+			t.Logf("%s TC-BF16 maxAbs vs host F64: out=%.2e dQ=%.2e dK=%.2e dV=%.2e", tc.name, eOut, eDQ, eDK, eDV)
+		})
+	}
+}
+
+func TestFastTransformerSoftcapQKNormDocMaskAndEvalLoss(t *testing.T) {
+	cfg := FastTransformerConfig{
+		VocabSize: 32, MaxSeqLen: 12, MaxBatchSize: 2, ModelDim: 32, FFNDim: 64,
+		NumLayers: 3, LoopStart: 1, LoopEnd: 2, LoopPasses: 2,
+		SlidingWindowSize: 5, GlobalLayerStride: 2,
+		NumQHeads: 4, NumKVHeads: 2,
+		Causal: true, UseRMSNorm: true, UseSwiGLU: true, UseBF16: false,
+		UseQKNorm: true, FinalLogitSoftcap: 15.0, UseDocMask: true,
+		ActivationCheckpointing: true, TieEmbeddings: true, VocabChunkSize: 13,
+	}
+	eng := requireFastEngine(t, cfg)
+	defer eng.Close()
+	eng.pedanticF32 = true
+
+	// Amplify weights slightly so softcap tanh(z/15) is strongly non-linear and QK-norm gradients are active.
+	baseP, err := eng.ReadMasterParams()
+	if err != nil {
+		t.Fatalf("ReadMasterParams: %v", err)
+	}
+	for i := range baseP {
+		if i < eng.decayCutoff {
+			baseP[i] *= 4.0
+		} else {
+			baseP[i] = 0.8 + 0.4*float32(i%5)/4.0
+		}
+	}
+	if err := eng.WriteMasterParams(baseP); err != nil {
+		t.Fatalf("WriteMasterParams: %v", err)
+	}
+
+	B, T := 2, 12
+	tokens := make([]int32, B*T)
+	targets := make([]int32, B*T)
+	docIDs := make([]int32, B*T)
+	for b := 0; b < B; b++ {
+		for s := 0; s < T; s++ {
+			tokens[b*T+s] = int32((b*5 + s*3) % 30)
+			targets[b*T+s] = int32((b*7 + s*5 + 1) % 30)
+			docIDs[b*T+s] = int32(s / 6) // 2 packed documents per sequence
+		}
+	}
+	if err := eng.SetDocIDs(docIDs, B, T); err != nil {
+		t.Fatalf("SetDocIDs: %v", err)
+	}
+
+	loss, err := eng.ComputeGradients(tokens, targets, B, T)
+	if err != nil {
+		t.Fatalf("ComputeGradients: %v", err)
+	}
+	grads, err := eng.ReadGradSlab()
+	if err != nil {
+		t.Fatalf("ReadGradSlab: %v", err)
+	}
+
+	// EvalLoss must match ComputeGradients loss to <1e-5 and MUST NOT modify gradSlab.
+	evalLoss, evalValid, err := eng.EvalLoss(tokens, targets, B, T)
+	if err != nil {
+		t.Fatalf("EvalLoss: %v", err)
+	}
+	if evalValid != B*T {
+		t.Fatalf("EvalLoss valid=%d want %d", evalValid, B*T)
+	}
+	if diff := math.Abs(float64(evalLoss - loss)); diff > 1e-5 {
+		t.Fatalf("EvalLoss mismatch: got=%.6f want=%.6f diff=%.2e", evalLoss, loss, diff)
+	}
+	gradsAfterEval, _ := eng.ReadGradSlab()
+	for i := range grads {
+		if gradsAfterEval[i] != grads[i] {
+			t.Fatalf("EvalLoss mutated gradSlab[%d]: before=%g after=%g", i, grads[i], gradsAfterEval[i])
+		}
+	}
+
+	// Finite-difference check across QK-norm weights, looped layer weights, and final_norm/tok_embed under softcap=15 + doc_mask.
+	probes := []string{
+		"tok_embed",
+		"layer.0.q_norm", "layer.0.k_norm", "layer.0.wq",
+		"layer.1.q_norm", "layer.1.k_norm", "layer.1.wk", "layer.1.wgate_up",
+		"layer.2.q_norm", "layer.2.wo",
+		"final_norm_w",
+	}
+	eps := float32(2e-3)
+	maxRel := 0.0
+	for _, pname := range probes {
+		off, sz, ok := eng.ParamOffset(pname)
+		if !ok || sz == 0 {
+			t.Fatalf("missing param %q", pname)
+		}
+		idx := off
+		bestAbs := -1.0
+		for k := 0; k < sz; k++ {
+			a := math.Abs(float64(grads[off+k]))
+			if a > bestAbs {
+				bestAbs = a
+				idx = off + k
+			}
+		}
+		orig := baseP[idx]
+		baseP[idx] = orig + eps
+		_ = eng.WriteMasterParams(baseP)
+		lPlus, _, err := eng.EvalLoss(tokens, targets, B, T)
+		if err != nil {
+			t.Fatalf("lPlus %s: %v", pname, err)
+		}
+		baseP[idx] = orig - eps
+		_ = eng.WriteMasterParams(baseP)
+		lMinus, _, err := eng.EvalLoss(tokens, targets, B, T)
+		if err != nil {
+			t.Fatalf("lMinus %s: %v", pname, err)
+		}
+		baseP[idx] = orig
+		_ = eng.WriteMasterParams(baseP)
+
+		fd := float64(lPlus-lMinus) / float64(2*eps)
+		analytic := float64(grads[idx])
+		absErr := math.Abs(fd - analytic)
+		rel := absErr / math.Max(math.Max(math.Abs(fd), math.Abs(analytic)), 1e-4)
+		if math.Abs(analytic) >= 5e-2 && rel > maxRel {
+			maxRel = rel
+		}
+		if absErr > 5e-4 && rel > 3e-3 {
+			t.Fatalf("%s[%d] Softcap+QKNorm+DocMask FD mismatch: analytic=%.6f fd=%.6f abs=%.2e rel=%.2e",
+				pname, idx-off, analytic, fd, absErr, rel)
+		}
+		t.Logf("%s[%d]: analytic=%.6f fd=%.6f rel=%.2e", pname, idx-off, analytic, fd, rel)
+	}
+	t.Logf("Softcap(15)+QKNorm+DocMask+Looped2+SWA FD check passed (maxRel=%.2e, evalLoss=%.6f)", maxRel, evalLoss)
+}
+
+func TestFastTransformerQATQ4ShadowAndConvergence(t *testing.T) {
+	// Verify QATFakeQuantQ4 kernel matches exact Eos group-64 offset-binary Q4 grid [-7..+7].
+	k := requireFastKernels(t)
+	defer k.Close()
+
+	rng := rand.New(rand.NewSource(404))
+	n := 4 * 64
+	src := hostRandF32(rng, n, 1.5)
+	want := make([]float32, n)
+	for g := 0; g < n; g += 64 {
+		var maxAbs float32
+		for i := g; i < g+64; i++ {
+			a := float32(math.Abs(float64(src[i])))
+			if a > maxAbs {
+				maxAbs = a
+			}
+		}
+		scale := maxAbs / 7.0
+		for i := g; i < g+64; i++ {
+			if scale == 0 {
+				want[i] = 0
+				continue
+			}
+			q := float32(math.Round(float64(src[i] / scale)))
+			if q > 7 {
+				q = 7
+			} else if q < -7 {
+				q = -7
+			}
+			want[i] = q * scale
+		}
+	}
+
+	dSrc, _ := k.UploadF32(src)
+	dDstF32, _ := k.AllocF32(n)
+	dDstBF16, _ := k.AllocBF16(n)
+	defer func() {
+		k.Free(dSrc)
+		k.Free(dDstF32)
+		k.Free(dDstBF16)
+	}()
+	if err := k.QATFakeQuantQ4(0, dSrc, dDstF32, n, 64, false); err != nil {
+		t.Fatalf("QATFakeQuantQ4 F32: %v", err)
+	}
+	if err := k.QATFakeQuantQ4(0, dSrc, dDstBF16, n, 64, true); err != nil {
+		t.Fatalf("QATFakeQuantQ4 BF16: %v", err)
+	}
+	_ = k.Sync()
+
+	gotF32 := make([]float32, n)
+	_ = k.DownloadF32(gotF32, dDstF32)
+	assertMaxAbsRel(t, "QATQ4_F32", gotF32, want, 1e-6, 1e-6)
+	gotBF16 := downloadFromBF16(t, k, dDstBF16, n)
+	assertMaxAbsRel(t, "QATQ4_BF16", gotBF16, hostRoundBF16(want), 1e-2, 1e-2)
+
+	// Full-engine BF16 + QAT-Q4 + QK-Norm + Softcap + CUDA Graph convergence check.
+	cfg := FastTransformerConfig{
+		VocabSize: 64, MaxSeqLen: 16, MaxBatchSize: 2, ModelDim: 64, FFNDim: 128,
+		NumLayers: 2, NumQHeads: 4, NumKVHeads: 2,
+		Causal: true, UseRMSNorm: true, UseSwiGLU: true, UseBF16: true,
+		UseQKNorm: true, FinalLogitSoftcap: 30.0, QATBits: 4, QATGroupSize: 64,
+		UseCUDAGraph: true, TieEmbeddings: true, LearningRate: 5e-3,
+	}
+	eng := requireFastEngine(t, cfg)
+	defer eng.Close()
+
+	B, T := 2, 16
+	tokens := make([]int32, B*T)
+	targets := make([]int32, B*T)
+	for i := range tokens {
+		tok := int32((i * 5) % 48)
+		tokens[i] = tok
+		targets[i] = (tok + 1) % 48
+	}
+
+	var firstLoss, lastLoss float32
+	for step := 1; step <= 25; step++ {
+		res, err := eng.TrainStep(tokens, targets, B, T)
+		if err != nil {
+			t.Fatalf("QAT-Q4 TrainStep %d: %v", step, err)
+		}
+		if step == 1 {
+			firstLoss = res.Loss
+		}
+		lastLoss = res.Loss
+	}
+	if lastLoss >= firstLoss*0.55 {
+		t.Fatalf("expected QAT-Q4 convergence: first=%.4f last=%.4f", firstLoss, lastLoss)
+	}
+	t.Logf("QAT-Q4 BF16+QKNorm+Softcap+Graph converged: step1=%.4f -> step25=%.4f", firstLoss, lastLoss)
+}
+
+func TestFastTransformerTensorCoreAttnBenchmark(t *testing.T) {
+	k := requireFastKernels(t)
+	defer k.Close()
+	if !k.useTensorCoreAttn(true, 64) {
+		t.Skip("Tensor Core FlashAttention disabled on this GPU")
+	}
+
+	// Benchmark needle-538m attention geometry: Q=24, KV=4, headDim=64, causal + SWA=1024.
+	shapes := []struct {
+		name   string
+		b, t   int
+		window int
+	}{
+		{"Needle538M_B4_T1024_Global", 4, 1024, 0},
+		{"Needle538M_B2_T2048_Global", 2, 2048, 0},
+		{"Needle538M_B2_T2048_SWA1024", 2, 2048, 1024},
+	}
+
+	rng := rand.New(rand.NewSource(999))
+	for _, sh := range shapes {
+		qh, kvh, hd := 24, 4, 64
+		scale := float32(1.0 / math.Sqrt(float64(hd)))
+		qN := sh.b * sh.t * qh * hd
+		kvN := sh.b * sh.t * kvh * hd
+		lseN := sh.b * qh * sh.t
+
+		dQ := uploadAsBF16(t, k, hostRandF32(rng, qN, 0.5))
+		dK := uploadAsBF16(t, k, hostRandF32(rng, kvN, 0.5))
+		dV := uploadAsBF16(t, k, hostRandF32(rng, kvN, 0.5))
+		dOut, _ := k.AllocBF16(qN)
+		dOutGrad := uploadAsBF16(t, k, hostRandF32(rng, qN, 0.5))
+		dLSE, _ := k.AllocF32(lseN)
+		dRow, _ := k.AllocF32(lseN)
+		dDQ, _ := k.AllocF32(qN)
+		dDK, _ := k.AllocF32(kvN)
+		dDV, _ := k.AllocF32(kvN)
+
+		benchPair := func(forceScalar bool) (fwdMs, bwdMs float64) {
+			if forceScalar {
+				t.Setenv("EOS_FAST_ATTN_SCALAR", "1")
+			} else {
+				t.Setenv("EOS_FAST_ATTN_SCALAR", "0")
+			}
+			// Warmup
+			for w := 0; w < 3; w++ {
+				_ = k.FlashAttnFwdWindowDoc(0, dQ, dK, dV, dOut, dLSE, 0, 0, sh.b, sh.t, qh, kvh, hd, scale, true, sh.window, true)
+				_ = k.FlashAttnBwdWindowDoc(0, dQ, dK, dV, dOut, dOutGrad, dLSE, dRow, dDQ, dDK, dDV, 0, 0, sh.b, sh.t, qh, kvh, hd, scale, true, sh.window, true)
+			}
+			_ = k.Sync()
+
+			const iters = 10
+			t0 := time.Now()
+			for i := 0; i < iters; i++ {
+				_ = k.FlashAttnFwdWindowDoc(0, dQ, dK, dV, dOut, dLSE, 0, 0, sh.b, sh.t, qh, kvh, hd, scale, true, sh.window, true)
+			}
+			_ = k.Sync()
+			fwdMs = float64(time.Since(t0).Microseconds()) / (1000.0 * iters)
+
+			t1 := time.Now()
+			for i := 0; i < iters; i++ {
+				_ = k.FlashAttnBwdWindowDoc(0, dQ, dK, dV, dOut, dOutGrad, dLSE, dRow, dDQ, dDK, dDV, 0, 0, sh.b, sh.t, qh, kvh, hd, scale, true, sh.window, true)
+			}
+			_ = k.Sync()
+			bwdMs = float64(time.Since(t1).Microseconds()) / (1000.0 * iters)
+			return fwdMs, bwdMs
+		}
+
+		tcFwd, tcBwd := benchPair(false)
+		scFwd, scBwd := benchPair(true)
+		t.Logf("%s: TC=(fwd %.3fms bwd %.3fms tot %.3fms) vs Scalar=(fwd %.3fms bwd %.3fms tot %.3fms) -> speedup fwd=%.2fx bwd=%.2fx total=%.2fx",
+			sh.name, tcFwd, tcBwd, tcFwd+tcBwd, scFwd, scBwd, scFwd+scBwd,
+			scFwd/tcFwd, scBwd/tcBwd, (scFwd+scBwd)/(tcFwd+tcBwd))
+
+		k.Free(dQ)
+		k.Free(dK)
+		k.Free(dV)
+		k.Free(dOut)
+		k.Free(dOutGrad)
+		k.Free(dLSE)
+		k.Free(dRow)
+		k.Free(dDQ)
+		k.Free(dDK)
+		k.Free(dDV)
+	}
+}
+
+func TestFastTransformerResidualRMSNormParity(t *testing.T) {
+	k := requireFastKernels(t)
+	defer k.Close()
+
+	rng := rand.New(rand.NewSource(808))
+	shapes := []struct {
+		name string
+		rows int
+		dim  int
+	}{
+		{"D64", 19, 64},
+		{"D192", 29, 192},
+		{"D1536_Needle538M", 37, 1536},
+		{"D4352_NoSmemFallback", 7, 4352},
+	}
+
+	eps := float32(1e-6)
+	for _, sh := range shapes {
+		for _, bf16 := range []bool{false, true} {
+			mode := "F32"
+			if bf16 {
+				mode = "BF16"
+			}
+			for _, inplace := range []bool{false, true} {
+				alias := "OutOfPlace"
+				if inplace {
+					alias = "InPlace"
+				}
+				t.Run(fmt.Sprintf("%s_%s_%s", sh.name, mode, alias), func(t *testing.T) {
+					n := sh.rows * sh.dim
+					xHost := hostRandF32(rng, n, 1.2)
+					resHost := hostRandF32(rng, n, 1.2)
+					wHost := hostRandF32(rng, sh.dim, 1.0)
+
+					var dX, dRes, dW, dRefRes, dRefNorm, dFusedRes, dFusedNorm uint64
+					if bf16 {
+						dX = uploadAsBF16(t, k, xHost)
+						dRes = uploadAsBF16(t, k, resHost)
+						dW = uploadAsBF16(t, k, wHost)
+						dRefRes, _ = k.AllocBF16(n)
+						dRefNorm, _ = k.AllocBF16(n)
+						dFusedNorm, _ = k.AllocBF16(n)
+						if inplace {
+							dFusedRes = uploadAsBF16(t, k, xHost)
+						} else {
+							dFusedRes, _ = k.AllocBF16(n)
+						}
+					} else {
+						dX, _ = k.UploadF32(xHost)
+						dRes, _ = k.UploadF32(resHost)
+						dW, _ = k.UploadF32(wHost)
+						dRefRes, _ = k.AllocF32(n)
+						dRefNorm, _ = k.AllocF32(n)
+						dFusedNorm, _ = k.AllocF32(n)
+						if inplace {
+							dFusedRes, _ = k.UploadF32(xHost)
+						} else {
+							dFusedRes, _ = k.AllocF32(n)
+						}
+					}
+					dRefInv, _ := k.AllocF32(sh.rows)
+					dFusedInv, _ := k.AllocF32(sh.rows)
+					defer func() {
+						k.Free(dX)
+						k.Free(dRes)
+						k.Free(dW)
+						k.Free(dRefRes)
+						k.Free(dRefNorm)
+						k.Free(dFusedRes)
+						k.Free(dFusedNorm)
+						k.Free(dRefInv)
+						k.Free(dFusedInv)
+					}()
+
+					// Separate Add + RMSNormFwd reference
+					if err := k.Add(0, dX, dRes, dRefRes, n, bf16); err != nil {
+						t.Fatalf("Add: %v", err)
+					}
+					if err := k.RMSNormFwd(0, dRefRes, dW, dRefNorm, dRefInv, sh.rows, sh.dim, eps, bf16); err != nil {
+						t.Fatalf("RMSNormFwd: %v", err)
+					}
+
+					// Fused ResidualRMSNormFwd
+					xIn := dX
+					if inplace {
+						xIn = dFusedRes
+					}
+					if err := k.ResidualRMSNormFwd(0, xIn, dRes, dW, dFusedRes, dFusedNorm, dFusedInv, sh.rows, sh.dim, eps, bf16); err != nil {
+						t.Fatalf("ResidualRMSNormFwd: %v", err)
+					}
+					if err := k.Sync(); err != nil {
+						t.Fatalf("Sync: %v", err)
+					}
+
+					var gotRes, wantRes, gotNorm, wantNorm []float32
+					if bf16 {
+						gotRes = downloadFromBF16(t, k, dFusedRes, n)
+						wantRes = downloadFromBF16(t, k, dRefRes, n)
+						gotNorm = downloadFromBF16(t, k, dFusedNorm, n)
+						wantNorm = downloadFromBF16(t, k, dRefNorm, n)
+					} else {
+						gotRes = make([]float32, n)
+						wantRes = make([]float32, n)
+						gotNorm = make([]float32, n)
+						wantNorm = make([]float32, n)
+						_ = k.DownloadF32(gotRes, dFusedRes)
+						_ = k.DownloadF32(wantRes, dRefRes)
+						_ = k.DownloadF32(gotNorm, dFusedNorm)
+						_ = k.DownloadF32(wantNorm, dRefNorm)
+					}
+					gotInv := make([]float32, sh.rows)
+					wantInv := make([]float32, sh.rows)
+					_ = k.DownloadF32(gotInv, dFusedInv)
+					_ = k.DownloadF32(wantInv, dRefInv)
+
+					tol := 1e-6
+					if bf16 {
+						tol = 1e-2
+					}
+					eRes, _ := assertMaxAbsRel(t, "resOut_vs_separate", gotRes, wantRes, tol, tol)
+					eNorm, _ := assertMaxAbsRel(t, "normOut_vs_separate", gotNorm, wantNorm, tol, tol)
+					eInv, _ := assertMaxAbsRel(t, "invRms_vs_separate", gotInv, wantInv, tol, tol)
+					t.Logf("%s_%s_%s vs separate Add+RMSNorm: resOut=%.2e normOut=%.2e invRms=%.2e", sh.name, mode, alias, eRes, eNorm, eInv)
+				})
+			}
+		}
+	}
+
+	// Verify buildRoPETables linear scaling math: pos/2.0 at RoPEScale=2.0 matches pos at RoPEScale=1.0 for even positions.
+	t.Run("RoPEScaleTableMath", func(t *testing.T) {
+		cos1, sin1 := buildRoPETables(16, 64, 1e6, 1.0)
+		cosDef, sinDef := buildRoPETables(16, 64, 1e6, 0.0)
+		assertMaxAbsRel(t, "RoPEScaleDefaultCos", cosDef, cos1, 0, 0)
+		assertMaxAbsRel(t, "RoPEScaleDefaultSin", sinDef, sin1, 0, 0)
+
+		cos2, sin2 := buildRoPETables(32, 64, 1e6, 2.0)
+		halfDim := 32
+		for p := 0; p < 16; p++ {
+			for i := 0; i < halfDim; i++ {
+				if diff := math.Abs(float64(cos2[(2*p)*halfDim+i] - cos1[p*halfDim+i])); diff > 1e-6 {
+					t.Fatalf("cos2[2*%d,%d] != cos1[%d,%d]: diff=%.2e", p, i, p, i, diff)
+				}
+				if diff := math.Abs(float64(sin2[(2*p)*halfDim+i] - sin1[p*halfDim+i])); diff > 1e-6 {
+					t.Fatalf("sin2[2*%d,%d] != sin1[%d,%d]: diff=%.2e", p, i, p, i, diff)
+				}
+			}
+		}
+	})
+
+	// Full-engine FP32 FD gradient check with UseRMSNorm=true & RoPEScale=2.0 (both ActCkpt=false and ActCkpt=true).
+	for _, ckpt := range []bool{false, true} {
+		name := "EngineFD_RMSNorm_RoPEScale2_NoCkpt"
+		if ckpt {
+			name = "EngineFD_RMSNorm_RoPEScale2_ActCkpt"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := FastTransformerConfig{
+				VocabSize: 32, MaxSeqLen: 12, MaxBatchSize: 2, ModelDim: 32, FFNDim: 64,
+				NumLayers: 3, LoopStart: 1, LoopEnd: 2, LoopPasses: 2,
+				SlidingWindowSize: 5, GlobalLayerStride: 2,
+				NumQHeads: 4, NumKVHeads: 2,
+				Causal: true, UseRMSNorm: true, UseSwiGLU: true, UseBF16: false,
+				UseQKNorm: true, FinalLogitSoftcap: 20.0,
+				RoPEBase: 10000.0, RoPEScale: 2.0,
+				ActivationCheckpointing: ckpt, TieEmbeddings: true, VocabChunkSize: 13,
+			}
+			eng := requireFastEngine(t, cfg)
+			defer eng.Close()
+			eng.pedanticF32 = true
+
+			baseP, err := eng.ReadMasterParams()
+			if err != nil {
+				t.Fatalf("ReadMasterParams: %v", err)
+			}
+			for i := range baseP {
+				if i < eng.decayCutoff {
+					baseP[i] *= 4.0
+				} else {
+					baseP[i] = 0.8 + 0.4*float32(i%5)/4.0
+				}
+			}
+			if err := eng.WriteMasterParams(baseP); err != nil {
+				t.Fatalf("WriteMasterParams: %v", err)
+			}
+
+			B, T := 2, 8
+			tokens := make([]int32, B*T)
+			targets := make([]int32, B*T)
+			for i := range tokens {
+				tokens[i] = int32((i*3 + 1) % 30)
+				targets[i] = int32((i*5 + 2) % 30)
+			}
+
+			// Verify RoPEScale=2.0 genuinely changes hidden states vs RoPEScale=1.0 on identical weights.
+			if !ckpt {
+				cfg1 := cfg
+				cfg1.RoPEScale = 1.0
+				eng1 := requireFastEngine(t, cfg1)
+				defer eng1.Close()
+				eng1.pedanticF32 = true
+				_ = eng1.WriteMasterParams(baseP)
+				h2, err := eng.ForwardHidden(tokens, B, T)
+				if err != nil {
+					t.Fatalf("ForwardHidden(RoPEScale=2): %v", err)
+				}
+				h1, err := eng1.ForwardHidden(tokens, B, T)
+				if err != nil {
+					t.Fatalf("ForwardHidden(RoPEScale=1): %v", err)
+				}
+				maxDiff := 0.0
+				for i := range h2 {
+					if d := math.Abs(float64(h2[i] - h1[i])); d > maxDiff {
+						maxDiff = d
+					}
+				}
+				if maxDiff < 1e-3 {
+					t.Fatalf("expected RoPEScale=2.0 to alter hidden states vs RoPEScale=1.0, maxDiff=%.2e", maxDiff)
+				}
+			}
+
+			if _, err := eng.ComputeGradients(tokens, targets, B, T); err != nil {
+				t.Fatalf("ComputeGradients: %v", err)
+			}
+			grads, err := eng.ReadGradSlab()
+			if err != nil {
+				t.Fatalf("ReadGradSlab: %v", err)
+			}
+
+			probes := []string{
+				"tok_embed",
+				"layer.0.norm1_w", "layer.0.norm2_w", "layer.0.wq", "layer.0.wo", "layer.0.wdown",
+				"layer.1.norm1_w", "layer.1.norm2_w", "layer.1.wq", "layer.1.wgate_up", "layer.1.wdown",
+				"layer.2.norm1_w", "layer.2.norm2_w", "layer.2.wo", "layer.2.wdown",
+				"final_norm_w",
+			}
+			epsFD := float32(2e-3)
+			maxRel := 0.0
+			for _, pname := range probes {
+				off, sz, ok := eng.ParamOffset(pname)
+				if !ok || sz == 0 {
+					t.Fatalf("missing param %q", pname)
+				}
+				idx := off
+				bestAbs := -1.0
+				for j := 0; j < sz; j++ {
+					a := math.Abs(float64(grads[off+j]))
+					if a > bestAbs {
+						bestAbs = a
+						idx = off + j
+					}
+				}
+				orig := baseP[idx]
+				baseP[idx] = orig + epsFD
+				_ = eng.WriteMasterParams(baseP)
+				lPlus, _, err := eng.EvalLoss(tokens, targets, B, T)
+				if err != nil {
+					t.Fatalf("lPlus %s: %v", pname, err)
+				}
+				baseP[idx] = orig - epsFD
+				_ = eng.WriteMasterParams(baseP)
+				lMinus, _, err := eng.EvalLoss(tokens, targets, B, T)
+				if err != nil {
+					t.Fatalf("lMinus %s: %v", pname, err)
+				}
+				baseP[idx] = orig
+				_ = eng.WriteMasterParams(baseP)
+
+				fd := float64(lPlus-lMinus) / float64(2*epsFD)
+				analytic := float64(grads[idx])
+				absErr := math.Abs(fd - analytic)
+				rel := absErr / math.Max(math.Max(math.Abs(fd), math.Abs(analytic)), 1e-4)
+				if math.Abs(analytic) >= 5e-2 && rel > maxRel {
+					maxRel = rel
+				}
+				if absErr > 5e-4 && rel > 3e-3 {
+					t.Fatalf("%s[%d] FD mismatch (ckpt=%v): analytic=%.6f fd=%.6f abs=%.2e rel=%.2e",
+						pname, idx-off, ckpt, analytic, fd, absErr, rel)
+				}
+			}
+			t.Logf("%s passed (maxRel=%.2e)", name, maxRel)
+		})
+	}
+}
+
+func TestFastTransformerNeedle538MTrainStepBenchmark(t *testing.T) {
+	cases := []struct {
+		name      string
+		b, seqLen int
+		ropeScale float32
+		warm      int
+		runs      int
+	}{
+		{
+			name:      "Needle538M_B2_T1024_BF16_ActCkpt_QATQ4_Graph",
+			b:         2,
+			seqLen:    1024,
+			ropeScale: 1.0,
+			warm:      3,
+			runs:      5,
+		},
+		{
+			name:      "Needle538M_B1_T2048_BF16_ActCkpt_QATQ4_RoPEScale2_Graph",
+			b:         1,
+			seqLen:    2048,
+			ropeScale: 2.0,
+			warm:      3,
+			runs:      5,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := FastTransformerConfig{
+				VocabSize:               32768,
+				MaxSeqLen:               tc.seqLen,
+				MaxBatchSize:            tc.b,
+				ModelDim:                1536,
+				FFNDim:                  4096,
+				NumLayers:               20,
+				LoopStart:               4,
+				LoopEnd:                 16,
+				LoopPasses:              3,
+				NumQHeads:               24,
+				NumKVHeads:              4,
+				SlidingWindowSize:       1024,
+				GlobalLayerStride:       4,
+				FinalLogitSoftcap:       30.0,
+				Causal:                  true,
+				UseRMSNorm:              true,
+				UseSwiGLU:               true,
+				UseQKNorm:               true,
+				UseBF16:                 true,
+				ActivationCheckpointing: true,
+				UseCUDAGraph:            true,
+				TieEmbeddings:           true,
+				NormEps:                 1e-6,
+				RoPEBase:                1e6,
+				RoPEScale:               tc.ropeScale,
+				QATBits:                 4,
+				QATGroupSize:            64,
+				VocabChunkSize:          2048,
+				LearningRate:            3e-4,
+				WeightDecay:             0.1,
+				MaxGradNorm:             1.0,
+			}
+
+			eng := requireFastEngine(t, cfg)
+			defer eng.Close()
+
+			wb, gb, cb, sb := eng.SlabBytes()
+			totMiB := float64(wb+gb+cb+sb) / (1 << 20)
+			n := tc.b * tc.seqLen
+			tokens := make([]int32, n)
+			targets := make([]int32, n)
+			for i := 0; i < n; i++ {
+				tokens[i] = int32((i*17 + 3) % cfg.VocabSize)
+				targets[i] = int32((i*17 + 4) % cfg.VocabSize)
+			}
+
+			for i := 0; i < tc.warm; i++ {
+				res, err := eng.TrainStep(tokens, targets, tc.b, tc.seqLen)
+				if err != nil {
+					t.Fatalf("warmup step %d: %v", i+1, err)
+				}
+				if math.IsNaN(float64(res.Loss)) || math.IsInf(float64(res.Loss), 0) {
+					t.Fatalf("non-finite warmup loss: %v", res.Loss)
+				}
+			}
+
+			start := time.Now()
+			var lastRes FastTransformerStepResult
+			for i := 0; i < tc.runs; i++ {
+				res, err := eng.TrainStep(tokens, targets, tc.b, tc.seqLen)
+				if err != nil {
+					t.Fatalf("timed step %d: %v", i+1, err)
+				}
+				lastRes = res
+			}
+			elapsed := time.Since(start)
+			msPerStep := float64(elapsed.Nanoseconds()) / float64(tc.runs) / 1e6
+			tokPerSec := float64(n*tc.runs) / elapsed.Seconds()
+
+			t.Logf("%s: %.2f ms/step | %.0f tok/s | params=%d | logicalLayers=%d | graphReplay=%v | slabs(W=%.1f G=%.1f C=%.1f S=%.1f Total=%.1f MiB) | loss=%.4f",
+				tc.name, msPerStep, tokPerSec, eng.TotalParams(), cfg.LogicalLayers(), lastRes.GraphReplay,
+				float64(wb)/(1<<20), float64(gb)/(1<<20), float64(cb)/(1<<20), float64(sb)/(1<<20), totMiB, lastRes.Loss)
+		})
+	}
+}

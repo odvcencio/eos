@@ -1,4 +1,4 @@
-//go:build !linux || (!amd64 && !arm64)
+//go:build !((linux && (amd64 || arm64)) || (windows && amd64))
 
 package cuda
 
@@ -19,6 +19,10 @@ func NewRoutedQ4WithCache(device, hidden, width, topK int, cacheBytes int64) (*R
 }
 
 func (*RoutedQ4) Forward(dst, input, weights []float32, pages []backend.Q4ExpertPage) error {
+	return fmt.Errorf("CUDA expert paging is unavailable")
+}
+
+func (*RoutedQ4) SetSoftcaps(float32, float32) error {
 	return fmt.Errorf("CUDA expert paging is unavailable")
 }
 

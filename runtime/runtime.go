@@ -111,7 +111,10 @@ func (rt *Runtime) Load(ctx context.Context, mod *eosartifact.Module, opts ...Lo
 	var loadFailures []backendLoadFailure
 	for _, candidate := range rt.backends {
 		kind := candidate.Kind()
-		strict := requireBackend != "" && kind == requireBackend
+		if requireBackend != "" && kind != requireBackend {
+			continue
+		}
+		strict := requireBackend != ""
 		if !candidate.CanLoad(mod) {
 			if strict {
 				return nil, fmt.Errorf("eos-runtime: required backend %q rejected module %q: unsupported backend (refusing to fall back; see %s / WithRequireBackend)", kind, mod.Name, EnvRequireBackend)

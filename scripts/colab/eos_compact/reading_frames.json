@@ -1,0 +1,318 @@
+{
+  "training": [
+    [
+      "The visitor registration desk assigned {name} the accession number {value}.",
+      "What accession number was assigned to {name}?",
+      "Which accession number did {name} receive?",
+      "code"
+    ],
+    [
+      "{name} was given the online display name {value} for the community forum.",
+      "What online display name was given to {name}?",
+      "Which display name did {name} receive?",
+      "phrase"
+    ],
+    [
+      "For the workshop, the label on the folder for {name} read {value}.",
+      "What did the folder label for {name} read?",
+      "What label was placed on {name}'s folder?",
+      "phrase"
+    ],
+    [
+      "The meeting for {name} will be held at {value}.",
+      "Where will {name}'s meeting be held?",
+      "At what venue will {name} meet?",
+      "place"
+    ],
+    [
+      "A shipping reference of {value} was attached to the parcel collected by {name}.",
+      "What shipping reference was attached to {name}'s parcel?",
+      "Which reference number accompanied the parcel collected by {name}?",
+      "code"
+    ],
+    [
+      "{name} chose {value} as a handle for the gaming lobby.",
+      "What handle did {name} choose?",
+      "Which gaming handle belongs to {name}?",
+      "phrase"
+    ],
+    [
+      "The library card issued to {name} bears the number {value}.",
+      "What number appears on {name}'s library card?",
+      "Which number was issued to {name} on the library card?",
+      "code"
+    ],
+    [
+      "During the tour, {name} was stationed at {value}.",
+      "Where was {name} stationed during the tour?",
+      "At which location was {name} placed for the tour?",
+      "place"
+    ],
+    [
+      "{value} is the caption written beneath the photograph of {name} in the exhibition program.",
+      "What caption appears beneath {name}'s photograph?",
+      "Which caption was written for {name}'s photograph?",
+      "phrase"
+    ],
+    [
+      "The technician entered {value} as the device code registered to {name}.",
+      "What device code was registered to {name}?",
+      "Which code did the technician enter for {name}?",
+      "code"
+    ],
+    [
+      "{name}'s appointment on {value} was confirmed by the clinic receptionist.",
+      "On what date was {name}'s appointment confirmed?",
+      "When is {name}'s appointment scheduled?",
+      "date"
+    ],
+    [
+      "The host directed {name} to the waiting area marked {value}.",
+      "Where was {name} directed by the host?",
+      "Which waiting area was {name} sent to?",
+      "place"
+    ],
+    [
+      "A loyalty membership under the name {value} was created for {name}.",
+      "Under what name was {name}'s loyalty membership created?",
+      "Which membership name was created for {name}?",
+      "phrase"
+    ],
+    [
+      "{name} recorded the interview on {value}.",
+      "On what date did {name} record the interview?",
+      "When was the interview recorded by {name}?",
+      "date"
+    ],
+    [
+      "The codeword shared privately with {name} was {value}.",
+      "What codeword was shared with {name}?",
+      "Which codeword did {name} receive privately?",
+      "code"
+    ],
+    [
+      "In the signup sheet, {name} is listed under the team name {value}.",
+      "Under what team name is {name} listed?",
+      "Which team name appears beside {name} on the signup sheet?",
+      "phrase"
+    ],
+    [
+      "The package addressed to {name} was delivered to {value}.",
+      "To what place was {name}'s package delivered?",
+      "Where was the package for {name} delivered?",
+      "place"
+    ],
+    [
+      "Before the presentation, {name} was assigned seat block {value}.",
+      "What seat block was assigned to {name}?",
+      "Which seat block did {name} receive before the presentation?",
+      "code"
+    ],
+    [
+      "The certificate awarded to {name} is dated {value}.",
+      "What date appears on {name}'s certificate?",
+      "On what date was {name} awarded the certificate?",
+      "date"
+    ],
+    [
+      "{name} selected {value} as the title for the portfolio folder.",
+      "What title did {name} select for the portfolio folder?",
+      "Which title was chosen by {name} for the folder?",
+      "phrase"
+    ],
+    [
+      "At check-in, {name}'s wristband was printed with {value}.",
+      "What was printed on {name}'s wristband at check-in?",
+      "Which marking appeared on the wristband given to {name}?",
+      "code"
+    ],
+    [
+      "The receptionist told {name} to wait in {value}.",
+      "Where did the receptionist tell {name} to wait?",
+      "In which place was {name} told to wait?",
+      "place"
+    ],
+    [
+      "{name} submitted the application form on {value}.",
+      "On what date did {name} submit the application form?",
+      "When did {name} submit the application?",
+      "date"
+    ],
+    [
+      "The anonymous feedback form completed by {name} carried the reference {value}.",
+      "What reference did {name}'s feedback form carry?",
+      "Which reference appears on the form completed by {name}?",
+      "code"
+    ]
+  ],
+  "challenge": [
+    {
+      "statement": "The meeting code for {name} is {value}.",
+      "ask": "What is the meeting code for {name}?",
+      "values": [
+        "KX-482",
+        "M7-209",
+        "QR-731",
+        "ZP-615",
+        "B38-HR",
+        "T9-864",
+        "DL-527",
+        "W14-KN"
+      ]
+    },
+    {
+      "statement": "{name} keeps a folded map in {value}.",
+      "ask": "Where does {name} keep a folded map?",
+      "values": [
+        "the left coat pocket",
+        "a canvas tote bag",
+        "the top desk drawer",
+        "a blue backpack",
+        "the front zip pouch",
+        "a wooden shelf",
+        "the glove compartment",
+        "a leather wallet"
+      ]
+    },
+    {
+      "statement": "{name} borrowed {value} from the library.",
+      "ask": "What did {name} borrow from the library?",
+      "values": [
+        "a history atlas",
+        "a poetry collection",
+        "a field guide",
+        "a cookbook",
+        "a travel memoir",
+        "a science textbook",
+        "a short story anthology",
+        "a geography journal"
+      ]
+    },
+    {
+      "statement": "The small parcel waiting for {name} is labeled {value}.",
+      "ask": "What is labeled on the small parcel waiting for {name}?",
+      "values": [
+        "A-17 shelf",
+        "Box 42",
+        "Parcel 8",
+        "Bin R-3",
+        "Tag 19",
+        "Crate 26",
+        "Folder 11",
+        "Slot D-5"
+      ]
+    },
+    {
+      "statement": "{name} wrote the number {value} on the whiteboard.",
+      "ask": "What number did {name} write on the whiteboard?",
+      "values": [
+        "4729",
+        "3158",
+        "6047",
+        "1883",
+        "5296",
+        "7431",
+        "2604",
+        "9375"
+      ]
+    },
+    {
+      "statement": "{name} placed the spare keys beside {value}.",
+      "ask": "Beside what did {name} place the spare keys?",
+      "values": [
+        "the ceramic mug",
+        "the notebook",
+        "the reading glasses",
+        "the umbrella",
+        "the plant pot",
+        "the kitchen timer",
+        "the letter opener",
+        "the wallet"
+      ]
+    },
+    {
+      "statement": "The ferry ticket held by {name} shows departure {value}.",
+      "ask": "What departure does the ferry ticket held by {name} show?",
+      "values": [
+        "07:40",
+        "09:15",
+        "11:05",
+        "13:50",
+        "15:25",
+        "17:10",
+        "18:45",
+        "20:30"
+      ]
+    },
+    {
+      "statement": "{name} measured the ribbon and cut it to {value}.",
+      "ask": "To what length did {name} cut the ribbon?",
+      "values": [
+        "36 centimeters",
+        "48 centimeters",
+        "52 centimeters",
+        "61 centimeters",
+        "74 centimeters",
+        "83 centimeters",
+        "95 centimeters",
+        "110 centimeters"
+      ]
+    },
+    {
+      "statement": "The note pinned above the desk for {name} reads {value}.",
+      "ask": "What does the note pinned above the desk for {name} read?",
+      "values": [
+        "Call at noon",
+        "Bring the tape",
+        "Water the fern",
+        "Check the latch",
+        "Pack the charger",
+        "Sort the receipts",
+        "Open the vent",
+        "Mind the step"
+      ]
+    },
+    {
+      "statement": "{name} chose the middle seat numbered {value}.",
+      "ask": "What number is the middle seat chosen by {name}?",
+      "values": [
+        "B-14",
+        "C-07",
+        "D-22",
+        "E-09",
+        "F-31",
+        "G-18",
+        "H-26",
+        "J-04"
+      ]
+    },
+    {
+      "statement": "{name} wrapped the gift with {value} on top.",
+      "ask": "What did {name} put on top of the wrapped gift?",
+      "values": [
+        "a silver bow",
+        "a paper star",
+        "a dried flower",
+        "a small bell",
+        "a fabric rosette",
+        "a wooden tag",
+        "a pine sprig",
+        "a ribbon curl"
+      ]
+    },
+    {
+      "statement": "The secret phrase in the puzzle for {name} is {value}.",
+      "ask": "Which phrase was used for {name}'s puzzle?",
+      "values": [
+        "river stone",
+        "paper lantern",
+        "quiet harbor",
+        "pocket compass",
+        "garden gate",
+        "winter kettle",
+        "meadow path",
+        "copper key"
+      ]
+    }
+  ]
+}
