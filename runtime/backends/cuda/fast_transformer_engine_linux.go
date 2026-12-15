@@ -161,6 +161,20 @@ static int eosFastEngMemcpyDtoH(EosCudaRuntime* rt, void* dst, CUdeviceptr src, 
 	return 0;
 }
 
+static int eosFastEngMemcpyDtoDAsync(EosCudaRuntime* rt, CUdeviceptr dst, CUdeviceptr src, size_t bytes, CUstream stream, char** err) {
+	CUresult res = cuCtxSetCurrent(rt->ctx);
+	if (res != CUDA_SUCCESS) {
+		*err = eosFastEngDupCuError("cuCtxSetCurrent", res);
+		return 1;
+	}
+	res = cuMemcpyDtoDAsync(dst, src, bytes, stream);
+	if (res != CUDA_SUCCESS) {
+		*err = eosFastEngDupCuError("cuMemcpyDtoDAsync", res);
+		return 1;
+	}
+	return 0;
+}
+
 static int eosFastEngEventRecord(EosCudaRuntime* rt, CUevent ev, CUstream stream, char** err) {
 	CUresult res = cuCtxSetCurrent(rt->ctx);
 	if (res != CUDA_SUCCESS) {
@@ -299,6 +313,7 @@ type FastTransformerConfig struct {
 	TieEmbeddings           bool
 	NormEps                 float32
 	RoPEBase                float32
+	RoPEScale               float32
 	LearningRate            float32
 	WeightDecay             float32
 	Beta1                   float32
@@ -311,6 +326,14 @@ type FastTransformerConfig struct {
 	LoopPasses              int
 	SlidingWindowSize       int
 	GlobalLayerStride       int
+	FinalLogitSoftcap       float32
+	UseQKNorm               bool
+	UseQ4Base               bool
+	Q4GroupSize             int
+	EmbeddingOnly           bool
+	QATBits                 int
+	QATGroupSize            int
+	UseDocMask              bool
 	LoRARank                int
 	LoRAAlpha               float32
 	LoRATargets             string
@@ -389,6 +412,36 @@ type fastLayerParamRanges struct {
 	norm1B  fastParamRange
 	norm2W  fastParamRange
 	norm2B  fastParamRange
+	qNormW  fastParamRange // per-head QK-RMSNorm [headDim] (when UseQKNorm)
+	kNormW  fastParamRange // per-head QK-RMSNorm [headDim] (when UseQKNorm)
+}
+
+type fastQ4ParamRange struct {
+	dataOff    int
+	scaleOff   int // float32 element offset
+	rows       int
+	cols       int
+	dataBytes  int
+	scaleElems int
+}
+
+type fastLayerQ4Ranges struct {
+	wq      fastQ4ParamRange
+	wk      fastQ4ParamRange
+	wv      fastQ4ParamRange
+	wo      fastQ4ParamRange
+	wGateUp fastQ4ParamRange
+	w1      fastQ4ParamRange
+	wDown   fastQ4ParamRange
+}
+
+// FastQ4Weight holds row-major group-quantized Q4 weights for frozen-base QLoRA training.
+type FastQ4Weight struct {
+	Rows      int
+	Cols      int
+	GroupSize int
+	Q4        []byte
+	Scales    []float32
 }
 
 type fastLoRATargets struct {
@@ -420,20 +473,24 @@ type fastLayerLoRARanges struct {
 }
 
 type fastLayerActBufs struct {
-	n1      C.CUdeviceptr
-	q       C.CUdeviceptr
-	k       C.CUdeviceptr
-	v       C.CUdeviceptr
-	attnOut C.CUdeviceptr
-	hMid    C.CUdeviceptr
-	n2      C.CUdeviceptr
-	ffnPre  C.CUdeviceptr
-	ffnAct  C.CUdeviceptr
-	invRms1 C.CUdeviceptr
-	mean1   C.CUdeviceptr
-	invRms2 C.CUdeviceptr
-	mean2   C.CUdeviceptr
-	lse     C.CUdeviceptr
+	n1       C.CUdeviceptr
+	qPreNorm C.CUdeviceptr
+	kPreNorm C.CUdeviceptr
+	invRmsQ  C.CUdeviceptr
+	invRmsK  C.CUdeviceptr
+	q        C.CUdeviceptr
+	k        C.CUdeviceptr
+	v        C.CUdeviceptr
+	attnOut  C.CUdeviceptr
+	hMid     C.CUdeviceptr
+	n2       C.CUdeviceptr
+	ffnPre   C.CUdeviceptr
+	ffnAct   C.CUdeviceptr
+	invRms1  C.CUdeviceptr
+	mean1    C.CUdeviceptr
+	invRms2  C.CUdeviceptr
+	mean2    C.CUdeviceptr
+	lse      C.CUdeviceptr
 }
 
 type fastGraphKey struct {
@@ -499,6 +556,7 @@ type FastTransformerEngine struct {
 	mSlab         C.CUdeviceptr
 	vSlab         C.CUdeviceptr
 	bf16Params    C.CUdeviceptr
+	qatF32Params  C.CUdeviceptr
 	cosTable      C.CUdeviceptr
 	sinTable      C.CUdeviceptr
 	devStep       C.CUdeviceptr
@@ -507,6 +565,7 @@ type FastTransformerEngine struct {
 	devNormSq     C.CUdeviceptr
 	devTokens     C.CUdeviceptr
 	devTargets    C.CUdeviceptr
+	devDocIDs     C.CUdeviceptr
 	devLoss       C.CUdeviceptr
 	devValidCount C.CUdeviceptr
 
@@ -546,6 +605,7 @@ type FastTransformerEngine struct {
 	// Pinned host staging buffers.
 	pinnedTokens     unsafe.Pointer
 	pinnedTargets    unsafe.Pointer
+	pinnedDocIDs     unsafe.Pointer
 	pinnedLoss       unsafe.Pointer
 	pinnedValidCount unsafe.Pointer
 	maxTokens        int
@@ -587,6 +647,18 @@ type FastTransformerEngine struct {
 	loraDTmp    C.CUdeviceptr
 	loraHalfTmp C.CUdeviceptr
 	dNormDummy  C.CUdeviceptr
+
+	// Frozen Q4 base weight slabs (allocated when cfg.UseQ4Base).
+	slabQ4Data   C.CUdeviceptr
+	slabQ4Scales C.CUdeviceptr
+	q4DataBytes  int
+	q4ScaleElems int
+	q4ParamMap   map[string]fastQ4ParamRange
+	layerQ4s     []fastLayerQ4Ranges
+	tokEmbedQ4   fastQ4ParamRange
+	lmHeadQ4     fastQ4ParamRange
+	dDequantW    C.CUdeviceptr
+	dHiddenF32   C.CUdeviceptr
 }
 
 func parseLoRATargets(targets string) (fastLoRATargets, error) {
@@ -660,6 +732,12 @@ func normalizeFastConfig(cfg FastTransformerConfig) (FastTransformerConfig, erro
 	if cfg.RoPEBase <= 0 {
 		cfg.RoPEBase = 10000.0
 	}
+	if math.IsNaN(float64(cfg.RoPEScale)) || math.IsInf(float64(cfg.RoPEScale), 0) || cfg.RoPEScale < 0 {
+		return cfg, fmt.Errorf("invalid RoPEScale %v", cfg.RoPEScale)
+	}
+	if cfg.RoPEScale == 0 {
+		cfg.RoPEScale = 1.0
+	}
 	if cfg.LearningRate <= 0 {
 		cfg.LearningRate = 1e-3
 	}
@@ -687,6 +765,20 @@ func normalizeFastConfig(cfg FastTransformerConfig) (FastTransformerConfig, erro
 	if cfg.GlobalLayerStride < 0 {
 		return cfg, fmt.Errorf("GlobalLayerStride must be >= 0, got %d", cfg.GlobalLayerStride)
 	}
+	if cfg.FinalLogitSoftcap < 0 || math.IsNaN(float64(cfg.FinalLogitSoftcap)) || math.IsInf(float64(cfg.FinalLogitSoftcap), 0) {
+		return cfg, fmt.Errorf("invalid FinalLogitSoftcap %v", cfg.FinalLogitSoftcap)
+	}
+	if cfg.QATBits != 0 && cfg.QATBits != 4 {
+		return cfg, fmt.Errorf("unsupported QATBits %d (supported: 0 or 4)", cfg.QATBits)
+	}
+	if cfg.QATBits == 4 {
+		if cfg.QATGroupSize <= 0 {
+			cfg.QATGroupSize = 64
+		}
+		if cfg.QATGroupSize%32 != 0 {
+			return cfg, fmt.Errorf("QATGroupSize %d must be divisible by 32", cfg.QATGroupSize)
+		}
+	}
 	if cfg.LoRARank < 0 || cfg.LoRARank > 64 {
 		return cfg, fmt.Errorf("LoRARank must be in [0, 64], got %d", cfg.LoRARank)
 	}
@@ -701,6 +793,14 @@ func normalizeFastConfig(cfg FastTransformerConfig) (FastTransformerConfig, erro
 		}
 		if cfg.LoRAAlpha <= 0 {
 			cfg.LoRAAlpha = float32(cfg.LoRARank) * 2
+		}
+	}
+	if cfg.UseQ4Base {
+		if cfg.LoRARank <= 0 {
+			return cfg, fmt.Errorf("UseQ4Base requires LoRARank > 0")
+		}
+		if cfg.Q4GroupSize <= 0 {
+			cfg.Q4GroupSize = 64
 		}
 	}
 	return cfg, nil
@@ -719,6 +819,10 @@ func NewFastTransformerEngine(cfg FastTransformerConfig) (*FastTransformerEngine
 	}
 	if rt == nil {
 		return nil, fmt.Errorf("cuda runtime unavailable")
+	}
+	if cfg.UseBF16 && rt.ptr != nil && rt.ptr.major < 8 {
+		fmt.Fprintf(os.Stderr, "[eos] GPU SM %d.%d < 8.0 (BF16 unsupported); falling back to FP32 compute\n", rt.ptr.major, rt.ptr.minor)
+		cfg.UseBF16 = false
 	}
 
 	lt, err := NewFastCublasLt(rt)
@@ -811,32 +915,78 @@ func (e *FastTransformerEngine) allocDeviceBytes(bytes int) (C.CUdeviceptr, erro
 	return ptr, nil
 }
 
+func (e *FastTransformerEngine) allocQ4Param(name string, rows, cols int) fastQ4ParamRange {
+	if e.q4ParamMap == nil {
+		e.q4ParamMap = make(map[string]fastQ4ParamRange)
+	}
+	bytesPerRow := (cols + 1) / 2
+	groupsPerRow := (cols + e.cfg.Q4GroupSize - 1) / e.cfg.Q4GroupSize
+	dataBytes := rows * bytesPerRow
+	scaleElems := rows * groupsPerRow
+	r := fastQ4ParamRange{
+		dataOff:    e.q4DataBytes,
+		scaleOff:   e.q4ScaleElems,
+		rows:       rows,
+		cols:       cols,
+		dataBytes:  dataBytes,
+		scaleElems: scaleElems,
+	}
+	e.q4ParamMap[name] = r
+	e.q4DataBytes = alignUp(e.q4DataBytes+dataBytes, 256)
+	e.q4ScaleElems = alignUp(e.q4ScaleElems+scaleElems, 128)
+	return r
+}
+
 func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 	cfg := e.cfg
 	d := cfg.ModelDim
 	ffn := cfg.FFNDim
 
 	e.layerParams = make([]fastLayerParamRanges, cfg.NumLayers)
-	for l := 0; l < cfg.NumLayers; l++ {
-		lp := &e.layerParams[l]
-		lp.wq = e.allocParam(fmt.Sprintf("layer.%d.wq", l), e.qDim*d)
-		lp.wk = e.allocParam(fmt.Sprintf("layer.%d.wk", l), e.kvDim*d)
-		lp.wv = e.allocParam(fmt.Sprintf("layer.%d.wv", l), e.kvDim*d)
-		lp.wo = e.allocParam(fmt.Sprintf("layer.%d.wo", l), d*e.qDim)
-		if cfg.UseSwiGLU {
-			lp.wGateUp = e.allocParam(fmt.Sprintf("layer.%d.wgate_up", l), 2*ffn*d)
-		} else {
-			lp.w1 = e.allocParam(fmt.Sprintf("layer.%d.w1", l), ffn*d)
+	if cfg.UseQ4Base {
+		e.layerQ4s = make([]fastLayerQ4Ranges, cfg.NumLayers)
+		for l := 0; l < cfg.NumLayers; l++ {
+			lq := &e.layerQ4s[l]
+			lq.wq = e.allocQ4Param(fmt.Sprintf("layer.%d.wq", l), e.qDim, d)
+			lq.wk = e.allocQ4Param(fmt.Sprintf("layer.%d.wk", l), e.kvDim, d)
+			lq.wv = e.allocQ4Param(fmt.Sprintf("layer.%d.wv", l), e.kvDim, d)
+			lq.wo = e.allocQ4Param(fmt.Sprintf("layer.%d.wo", l), d, e.qDim)
+			if cfg.UseSwiGLU {
+				lq.wGateUp = e.allocQ4Param(fmt.Sprintf("layer.%d.wgate_up", l), 2*ffn, d)
+			} else {
+				lq.w1 = e.allocQ4Param(fmt.Sprintf("layer.%d.w1", l), ffn, d)
+			}
+			lq.wDown = e.allocQ4Param(fmt.Sprintf("layer.%d.wdown", l), d, ffn)
 		}
-		lp.wDown = e.allocParam(fmt.Sprintf("layer.%d.wdown", l), d*ffn)
-	}
-	e.tokEmbed = e.allocParam("tok_embed", cfg.VocabSize*d)
-	if cfg.TieEmbeddings {
-		e.lmHead = e.tokEmbed
+		e.tokEmbedQ4 = e.allocQ4Param("tok_embed", cfg.VocabSize, d)
+		if cfg.TieEmbeddings {
+			e.lmHeadQ4 = e.tokEmbedQ4
+		} else if !cfg.EmbeddingOnly {
+			e.lmHeadQ4 = e.allocQ4Param("lm_head", cfg.VocabSize, d)
+		}
+		e.decayCutoff = 0
 	} else {
-		e.lmHead = e.allocParam("lm_head", cfg.VocabSize*d)
+		for l := 0; l < cfg.NumLayers; l++ {
+			lp := &e.layerParams[l]
+			lp.wq = e.allocParam(fmt.Sprintf("layer.%d.wq", l), e.qDim*d)
+			lp.wk = e.allocParam(fmt.Sprintf("layer.%d.wk", l), e.kvDim*d)
+			lp.wv = e.allocParam(fmt.Sprintf("layer.%d.wv", l), e.kvDim*d)
+			lp.wo = e.allocParam(fmt.Sprintf("layer.%d.wo", l), d*e.qDim)
+			if cfg.UseSwiGLU {
+				lp.wGateUp = e.allocParam(fmt.Sprintf("layer.%d.wgate_up", l), 2*ffn*d)
+			} else {
+				lp.w1 = e.allocParam(fmt.Sprintf("layer.%d.w1", l), ffn*d)
+			}
+			lp.wDown = e.allocParam(fmt.Sprintf("layer.%d.wdown", l), d*ffn)
+		}
+		e.tokEmbed = e.allocParam("tok_embed", cfg.VocabSize*d)
+		if cfg.TieEmbeddings {
+			e.lmHead = e.tokEmbed
+		} else if !cfg.EmbeddingOnly {
+			e.lmHead = e.allocParam("lm_head", cfg.VocabSize*d)
+		}
+		e.decayCutoff = e.totalParams
 	}
-	e.decayCutoff = e.totalParams
 
 	for l := 0; l < cfg.NumLayers; l++ {
 		lp := &e.layerParams[l]
@@ -847,6 +997,10 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 		lp.norm2W = e.allocParam(fmt.Sprintf("layer.%d.norm2_w", l), d)
 		if !cfg.UseRMSNorm {
 			lp.norm2B = e.allocParam(fmt.Sprintf("layer.%d.norm2_b", l), d)
+		}
+		if cfg.UseQKNorm {
+			lp.qNormW = e.allocParam(fmt.Sprintf("layer.%d.q_norm", l), e.headDim)
+			lp.kNormW = e.allocParam(fmt.Sprintf("layer.%d.k_norm", l), e.headDim)
 		}
 	}
 	e.finalNormW = e.allocParam("final_norm_w", d)
@@ -876,6 +1030,7 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 	mOff := -1
 	vOff := -1
 	bf16Off := -1
+	qatF32Off := -1
 	if isLoRA {
 		if cfg.UseBF16 {
 			bf16Off = allocW(e.totalParams * 2)
@@ -888,6 +1043,8 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 		vOff = allocW(e.totalParams * 4)
 		if cfg.UseBF16 {
 			bf16Off = allocW(e.totalParams * 2)
+		} else if cfg.QATBits == 4 {
+			qatF32Off = allocW(e.totalParams * 4)
 		}
 	}
 	cosOff := allocW(ropeElems * 4)
@@ -898,6 +1055,10 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 	normSqOff := allocW(4)
 	tokensOff := allocW(maxN * 4)
 	targetsOff := allocW(maxN * 4)
+	docIDsOff := -1
+	if cfg.UseDocMask {
+		docIDsOff = allocW(maxN * 4)
+	}
 	lossOff := allocW(4)
 	validCntOff := allocW(4)
 	baseWeightsBytes := alignUp(wOff, 256)
@@ -919,6 +1080,9 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 	if bf16Off >= 0 {
 		e.bf16Params = e.slabWeights + C.CUdeviceptr(bf16Off)
 	}
+	if qatF32Off >= 0 {
+		e.qatF32Params = e.slabWeights + C.CUdeviceptr(qatF32Off)
+	}
 	e.cosTable = e.slabWeights + C.CUdeviceptr(cosOff)
 	e.sinTable = e.slabWeights + C.CUdeviceptr(sinOff)
 	e.devStep = e.slabWeights + C.CUdeviceptr(stepOff)
@@ -927,6 +1091,9 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 	e.devNormSq = e.slabWeights + C.CUdeviceptr(normSqOff)
 	e.devTokens = e.slabWeights + C.CUdeviceptr(tokensOff)
 	e.devTargets = e.slabWeights + C.CUdeviceptr(targetsOff)
+	if docIDsOff >= 0 {
+		e.devDocIDs = e.slabWeights + C.CUdeviceptr(docIDsOff)
+	}
 	e.devLoss = e.slabWeights + C.CUdeviceptr(lossOff)
 	e.devValidCount = e.slabWeights + C.CUdeviceptr(validCntOff)
 
@@ -1001,6 +1168,23 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 		}
 		e.gradSlab = e.slabGrads
 	}
+	if cfg.UseQ4Base {
+		if e.q4DataBytes > 0 {
+			e.slabQ4Data, err = e.allocDeviceBytes(e.q4DataBytes)
+			if err != nil {
+				return fmt.Errorf("alloc slabQ4Data (%d bytes): %w", e.q4DataBytes, err)
+			}
+			e.weightsBytes += e.q4DataBytes
+		}
+		if e.q4ScaleElems > 0 {
+			scaleBytes := alignUp(e.q4ScaleElems*4, 256)
+			e.slabQ4Scales, err = e.allocDeviceBytes(scaleBytes)
+			if err != nil {
+				return fmt.Errorf("alloc slabQ4Scales (%d bytes): %w", scaleBytes, err)
+			}
+			e.weightsBytes += scaleBytes
+		}
+	}
 
 	// Helper for allocating layer activation structs inside a slab.
 	ffnPreCols := ffn
@@ -1008,7 +1192,7 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 		ffnPreCols = 2 * ffn
 	}
 	allocLayerActs := func(allocFn func(int) int, basePtr *C.CUdeviceptr) fastLayerActBufs {
-		return fastLayerActBufs{
+		bufs := fastLayerActBufs{
 			n1:      C.CUdeviceptr(allocFn(maxN * d * actElemBytes)),
 			q:       C.CUdeviceptr(allocFn(maxN * e.qDim * actElemBytes)),
 			k:       C.CUdeviceptr(allocFn(maxN * e.kvDim * actElemBytes)),
@@ -1024,9 +1208,16 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 			mean2:   C.CUdeviceptr(allocFn(maxN * 4)),
 			lse:     C.CUdeviceptr(allocFn(lseElems * 4)),
 		}
+		if cfg.UseQKNorm {
+			bufs.qPreNorm = C.CUdeviceptr(allocFn(maxN * e.qDim * actElemBytes))
+			bufs.kPreNorm = C.CUdeviceptr(allocFn(maxN * e.kvDim * actElemBytes))
+			bufs.invRmsQ = C.CUdeviceptr(allocFn(maxN * cfg.NumQHeads * 4))
+			bufs.invRmsK = C.CUdeviceptr(allocFn(maxN * cfg.NumKVHeads * 4))
+		}
+		return bufs
 	}
 	resolveLayerActs := func(base C.CUdeviceptr, rel fastLayerActBufs) fastLayerActBufs {
-		return fastLayerActBufs{
+		out := fastLayerActBufs{
 			n1:      base + rel.n1,
 			q:       base + rel.q,
 			k:       base + rel.k,
@@ -1042,6 +1233,13 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 			mean2:   base + rel.mean2,
 			lse:     base + rel.lse,
 		}
+		if cfg.UseQKNorm {
+			out.qPreNorm = base + rel.qPreNorm
+			out.kPreNorm = base + rel.kPreNorm
+			out.invRmsQ = base + rel.invRmsQ
+			out.invRmsK = base + rel.invRmsK
+		}
+		return out
 	}
 
 	// Slab 3: Layer-Input Checkpoints (plus per-layer acts if !ActivationCheckpointing).
@@ -1108,10 +1306,41 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 	finalInvRmsOff := allocS(maxN * 4)
 	finalMeanOff := allocS(maxN * 4)
 	dFinalNormOutOff := allocS(maxN * d * actElemBytes)
-	chunkLogitsOff := allocS(maxN * cfg.VocabChunkSize * actElemBytes)
-	ceRowMaxOff := allocS(maxN * 4)
-	ceRowSumExpOff := allocS(maxN * 4)
-	ceTargetLogitOff := allocS(maxN * 4)
+	chunkLogitsOff := -1
+	ceRowMaxOff := -1
+	ceRowSumExpOff := -1
+	ceTargetLogitOff := -1
+	if !cfg.EmbeddingOnly {
+		chunkLogitsOff = allocS(maxN * cfg.VocabChunkSize * actElemBytes)
+		ceRowMaxOff = allocS(maxN * 4)
+		ceRowSumExpOff = allocS(maxN * 4)
+		ceTargetLogitOff = allocS(maxN * 4)
+	}
+	dDequantWOff := -1
+	if cfg.UseQ4Base {
+		maxLinearElems := e.qDim * d
+		if e.kvDim*d > maxLinearElems {
+			maxLinearElems = e.kvDim * d
+		}
+		ffnMul := 1
+		if cfg.UseSwiGLU {
+			ffnMul = 2
+		}
+		if ffnMul*ffn*d > maxLinearElems {
+			maxLinearElems = ffnMul * ffn * d
+		}
+		if d*ffn > maxLinearElems {
+			maxLinearElems = d * ffn
+		}
+		if !cfg.TieEmbeddings && !cfg.EmbeddingOnly && cfg.VocabSize*d > maxLinearElems {
+			maxLinearElems = cfg.VocabSize * d
+		}
+		dDequantWOff = allocS(maxLinearElems * actElemBytes)
+	}
+	dHiddenF32Off := -1
+	if cfg.UseBF16 && e.qDim < d {
+		dHiddenF32Off = allocS(maxN * d * 4)
+	}
 	loraTmpOff := -1
 	loraDTmpOff := -1
 	loraHalfTmpOff := -1
@@ -1161,10 +1390,18 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 	e.finalInvRms = e.slabScratch + C.CUdeviceptr(finalInvRmsOff)
 	e.finalMean = e.slabScratch + C.CUdeviceptr(finalMeanOff)
 	e.dFinalNormOut = e.slabScratch + C.CUdeviceptr(dFinalNormOutOff)
-	e.chunkLogits = e.slabScratch + C.CUdeviceptr(chunkLogitsOff)
-	e.ceRowMax = e.slabScratch + C.CUdeviceptr(ceRowMaxOff)
-	e.ceRowSumExp = e.slabScratch + C.CUdeviceptr(ceRowSumExpOff)
-	e.ceTargetLogit = e.slabScratch + C.CUdeviceptr(ceTargetLogitOff)
+	if chunkLogitsOff >= 0 {
+		e.chunkLogits = e.slabScratch + C.CUdeviceptr(chunkLogitsOff)
+		e.ceRowMax = e.slabScratch + C.CUdeviceptr(ceRowMaxOff)
+		e.ceRowSumExp = e.slabScratch + C.CUdeviceptr(ceRowSumExpOff)
+		e.ceTargetLogit = e.slabScratch + C.CUdeviceptr(ceTargetLogitOff)
+	}
+	if dDequantWOff >= 0 {
+		e.dDequantW = e.slabScratch + C.CUdeviceptr(dDequantWOff)
+	}
+	if dHiddenF32Off >= 0 {
+		e.dHiddenF32 = e.slabScratch + C.CUdeviceptr(dHiddenF32Off)
+	}
 	if loraTmpOff >= 0 {
 		e.loraTmp = e.slabScratch + C.CUdeviceptr(loraTmpOff)
 	}
@@ -1185,6 +1422,11 @@ func (e *FastTransformerEngine) buildLayoutAndAllocate() error {
 	}
 	if C.eosFastEngAllocPinned(e.rt.ptr, C.size_t(maxN*4), &e.pinnedTargets, &errStr) != 0 {
 		return cStringError(errStr)
+	}
+	if cfg.UseDocMask {
+		if C.eosFastEngAllocPinned(e.rt.ptr, C.size_t(maxN*4), &e.pinnedDocIDs, &errStr) != 0 {
+			return cStringError(errStr)
+		}
 	}
 	if C.eosFastEngAllocPinned(e.rt.ptr, C.size_t(4), &e.pinnedLoss, &errStr) != 0 {
 		return cStringError(errStr)
@@ -1221,22 +1463,30 @@ func (e *FastTransformerEngine) initParametersAndTables() error {
 		}
 		for l := 0; l < cfg.NumLayers; l++ {
 			lp := &e.layerParams[l]
-			initNormalBF16(lp.wq, stdProj)
-			initNormalBF16(lp.wk, stdProj)
-			initNormalBF16(lp.wv, stdProj)
-			initNormalBF16(lp.wo, stdOut)
-			if cfg.UseSwiGLU {
-				initNormalBF16(lp.wGateUp, stdProj)
-			} else {
-				initNormalBF16(lp.w1, stdProj)
+			if !cfg.UseQ4Base {
+				initNormalBF16(lp.wq, stdProj)
+				initNormalBF16(lp.wk, stdProj)
+				initNormalBF16(lp.wv, stdProj)
+				initNormalBF16(lp.wo, stdOut)
+				if cfg.UseSwiGLU {
+					initNormalBF16(lp.wGateUp, stdProj)
+				} else {
+					initNormalBF16(lp.w1, stdProj)
+				}
+				initNormalBF16(lp.wDown, stdOut)
 			}
-			initNormalBF16(lp.wDown, stdOut)
 			initOnesBF16(lp.norm1W)
 			initOnesBF16(lp.norm2W)
+			if cfg.UseQKNorm {
+				initOnesBF16(lp.qNormW)
+				initOnesBF16(lp.kNormW)
+			}
 		}
-		initNormalBF16(e.tokEmbed, 0.02)
-		if !cfg.TieEmbeddings {
-			initNormalBF16(e.lmHead, 0.02)
+		if !cfg.UseQ4Base {
+			initNormalBF16(e.tokEmbed, 0.02)
+			if !cfg.TieEmbeddings && !cfg.EmbeddingOnly {
+				initNormalBF16(e.lmHead, 0.02)
+			}
 		}
 		initOnesBF16(e.finalNormW)
 		if err := e.copyUint16ToDevice(e.bf16Params, bf16Host); err != nil {
@@ -1256,22 +1506,30 @@ func (e *FastTransformerEngine) initParametersAndTables() error {
 		}
 		for l := 0; l < cfg.NumLayers; l++ {
 			lp := &e.layerParams[l]
-			initNormal(lp.wq, stdProj)
-			initNormal(lp.wk, stdProj)
-			initNormal(lp.wv, stdProj)
-			initNormal(lp.wo, stdOut)
-			if cfg.UseSwiGLU {
-				initNormal(lp.wGateUp, stdProj)
-			} else {
-				initNormal(lp.w1, stdProj)
+			if !cfg.UseQ4Base {
+				initNormal(lp.wq, stdProj)
+				initNormal(lp.wk, stdProj)
+				initNormal(lp.wv, stdProj)
+				initNormal(lp.wo, stdOut)
+				if cfg.UseSwiGLU {
+					initNormal(lp.wGateUp, stdProj)
+				} else {
+					initNormal(lp.w1, stdProj)
+				}
+				initNormal(lp.wDown, stdOut)
 			}
-			initNormal(lp.wDown, stdOut)
 			initOnes(lp.norm1W)
 			initOnes(lp.norm2W)
+			if cfg.UseQKNorm {
+				initOnes(lp.qNormW)
+				initOnes(lp.kNormW)
+			}
 		}
-		initNormal(e.tokEmbed, 0.02)
-		if !cfg.TieEmbeddings {
-			initNormal(e.lmHead, 0.02)
+		if !cfg.UseQ4Base {
+			initNormal(e.tokEmbed, 0.02)
+			if !cfg.TieEmbeddings && !cfg.EmbeddingOnly {
+				initNormal(e.lmHead, 0.02)
+			}
 		}
 		initOnes(e.finalNormW)
 		if err := e.WriteMasterParams(params); err != nil {
@@ -1302,22 +1560,17 @@ func (e *FastTransformerEngine) initParametersAndTables() error {
 			return err
 		}
 	}
+	if cfg.UseDocMask {
+		if err := e.kernels.ZeroF32(cs, uint64(e.devDocIDs), e.maxTokens); err != nil {
+			return err
+		}
+	}
 	if err := e.rt.copyFloat32ToBuffer(e.devLR, []float32{cfg.LearningRate}); err != nil {
 		return err
 	}
 
 	// Precompute RoPE cos/sin tables [MaxSeqLen, headDim/2] in FP32.
-	halfDim := e.headDim / 2
-	cosData := make([]float32, cfg.MaxSeqLen*halfDim)
-	sinData := make([]float32, cfg.MaxSeqLen*halfDim)
-	for pos := 0; pos < cfg.MaxSeqLen; pos++ {
-		for i := 0; i < halfDim; i++ {
-			freq := 1.0 / math.Pow(float64(cfg.RoPEBase), float64(2*i)/float64(e.headDim))
-			theta := float64(pos) * freq
-			cosData[pos*halfDim+i] = float32(math.Cos(theta))
-			sinData[pos*halfDim+i] = float32(math.Sin(theta))
-		}
-	}
+	cosData, sinData := buildRoPETables(cfg.MaxSeqLen, e.headDim, cfg.RoPEBase, cfg.RoPEScale)
 	if err := e.rt.copyFloat32ToBuffer(e.cosTable, cosData); err != nil {
 		return err
 	}
@@ -1325,6 +1578,26 @@ func (e *FastTransformerEngine) initParametersAndTables() error {
 		return err
 	}
 	return e.rt.synchronize()
+}
+
+func buildRoPETables(maxSeqLen, headDim int, ropeBase, ropeScale float32) ([]float32, []float32) {
+	halfDim := headDim / 2
+	cosData := make([]float32, maxSeqLen*halfDim)
+	sinData := make([]float32, maxSeqLen*halfDim)
+	scale := float64(ropeScale)
+	if scale <= 0 {
+		scale = 1.0
+	}
+	for pos := 0; pos < maxSeqLen; pos++ {
+		scaledPos := float64(pos) / scale
+		for i := 0; i < halfDim; i++ {
+			freq := 1.0 / math.Pow(float64(ropeBase), float64(2*i)/float64(headDim))
+			theta := scaledPos * freq
+			cosData[pos*halfDim+i] = float32(math.Cos(theta))
+			sinData[pos*halfDim+i] = float32(math.Sin(theta))
+		}
+	}
+	return cosData, sinData
 }
 
 // Close releases all captured CUDA graphs, pinned host buffers, streams, events, 4 slabs, kernels, and cublasLt.
@@ -1347,12 +1620,14 @@ func (e *FastTransformerEngine) Close() {
 		}
 		C.eosFastEngFreePinned(e.rt.ptr, e.pinnedTokens)
 		C.eosFastEngFreePinned(e.rt.ptr, e.pinnedTargets)
+		C.eosFastEngFreePinned(e.rt.ptr, e.pinnedDocIDs)
 		C.eosFastEngFreePinned(e.rt.ptr, e.pinnedLoss)
 		C.eosFastEngFreePinned(e.rt.ptr, e.pinnedValidCount)
 		C.eosFastEngFreePinned(e.rt.ptr, e.pinnedTeacherIDs)
 		C.eosFastEngFreePinned(e.rt.ptr, e.pinnedTeacherProbs)
 		e.pinnedTokens = nil
 		e.pinnedTargets = nil
+		e.pinnedDocIDs = nil
 		e.pinnedLoss = nil
 		e.pinnedValidCount = nil
 		e.pinnedTeacherIDs = nil
@@ -1399,6 +1674,16 @@ func (e *FastTransformerEngine) Close() {
 			_ = e.rt.freeBuffer(e.slabWeights)
 			e.slabWeights = 0
 		}
+		if e.slabQ4Data != 0 {
+			_ = e.rt.freeBuffer(e.slabQ4Data)
+			e.slabQ4Data = 0
+		}
+		if e.slabQ4Scales != 0 {
+			_ = e.rt.freeBuffer(e.slabQ4Scales)
+			e.slabQ4Scales = 0
+		}
+		e.dDequantW = 0
+		e.dHiddenF32 = 0
 	}
 	if e.kernels != nil {
 		e.kernels.Close()
@@ -1485,6 +1770,24 @@ func (e *FastTransformerEngine) ReadMasterParams() ([]float32, error) {
 	return out, nil
 }
 
+func (e *FastTransformerEngine) applyQATShadow(stream C.CUstream) error {
+	if e.cfg.QATBits != 4 || e.cfg.LoRARank > 0 || e.masterParams == 0 {
+		return nil
+	}
+	s := uintptr(unsafe.Pointer(stream))
+	if e.cfg.UseBF16 {
+		return e.kernels.QATFakeQuantQ4(s, uint64(e.masterParams), uint64(e.bf16Params), e.decayCutoff, e.cfg.QATGroupSize, true)
+	}
+	if e.qatF32Params == 0 {
+		return nil
+	}
+	var errStr *C.char
+	if C.eosFastEngMemcpyDtoDAsync(e.rt.ptr, e.qatF32Params, e.masterParams, C.size_t(e.totalParams*4), stream, &errStr) != 0 {
+		return cStringError(errStr)
+	}
+	return e.kernels.QATFakeQuantQ4(s, uint64(e.masterParams), uint64(e.qatF32Params), e.decayCutoff, e.cfg.QATGroupSize, false)
+}
+
 func (e *FastTransformerEngine) WriteMasterParams(params []float32) error {
 	if len(params) != e.totalParams {
 		return fmt.Errorf("WriteMasterParams len=%d want %d", len(params), e.totalParams)
@@ -1501,6 +1804,15 @@ func (e *FastTransformerEngine) WriteMasterParams(params []float32) error {
 	}
 	if e.cfg.UseBF16 {
 		if err := e.kernels.F32ToBF16(uintptr(unsafe.Pointer(e.computeStream)), uint64(e.masterParams), uint64(e.bf16Params), e.totalParams); err != nil {
+			return err
+		}
+		if err := e.applyQATShadow(e.computeStream); err != nil {
+			return err
+		}
+		return e.rt.synchronize()
+	}
+	if e.qatF32Params != 0 {
+		if err := e.applyQATShadow(e.computeStream); err != nil {
 			return err
 		}
 		return e.rt.synchronize()
@@ -1575,7 +1887,41 @@ func (e *FastTransformerEngine) weightPtr(r fastParamRange) C.CUdeviceptr {
 	if e.cfg.UseBF16 {
 		return e.bf16Params + C.CUdeviceptr(r.offset*2)
 	}
+	if e.qatF32Params != 0 {
+		return e.qatF32Params + C.CUdeviceptr(r.offset*4)
+	}
 	return e.masterParams + C.CUdeviceptr(r.offset*4)
+}
+
+func (e *FastTransformerEngine) linearWeightPtr(stream C.CUstream, r fastParamRange, q4 fastQ4ParamRange) (C.CUdeviceptr, error) {
+	if !e.cfg.UseQ4Base {
+		return e.weightPtr(r), nil
+	}
+	s := uintptr(unsafe.Pointer(stream))
+	if err := e.kernels.DequantQ4(
+		s,
+		uint64(e.slabQ4Data)+uint64(q4.dataOff),
+		uint64(e.slabQ4Scales)+uint64(q4.scaleOff*4),
+		uint64(e.dDequantW),
+		q4.rows,
+		q4.cols,
+		e.cfg.Q4GroupSize,
+		e.cfg.UseBF16,
+	); err != nil {
+		return 0, err
+	}
+	return e.dDequantW, nil
+}
+
+func (e *FastTransformerEngine) copyBytesToDevice(dst C.CUdeviceptr, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var errStr *C.char
+	if C.eosFastEngMemcpyHtoD(e.rt.ptr, dst, unsafe.Pointer(&data[0]), C.size_t(len(data)), &errStr) != 0 {
+		return cStringError(errStr)
+	}
+	return nil
 }
 
 func (e *FastTransformerEngine) gradPtr(r fastParamRange) C.CUdeviceptr {
@@ -1638,6 +1984,37 @@ func (e *FastTransformerEngine) validateBatchShape(batchSize, seqLen int) error 
 	}
 	if seqLen <= 0 || seqLen > e.cfg.MaxSeqLen {
 		return fmt.Errorf("seqLen=%d out of range [1, %d]", seqLen, e.cfg.MaxSeqLen)
+	}
+	return nil
+}
+
+// SetDocIDs uploads per-token document IDs [batchSize*seqLen] for document-isolated
+// packed sequence attention when UseDocMask is enabled.
+func (e *FastTransformerEngine) SetDocIDs(docIDs []int32, batchSize, seqLen int) error {
+	if e == nil || e.rt == nil {
+		return fmt.Errorf("FastTransformerEngine is closed")
+	}
+	if !e.cfg.UseDocMask || e.devDocIDs == 0 {
+		return nil
+	}
+	if err := e.validateBatchShape(batchSize, seqLen); err != nil {
+		return err
+	}
+	n := batchSize * seqLen
+	if len(docIDs) != n {
+		return fmt.Errorf("docIDs len=%d want %d", len(docIDs), n)
+	}
+	hostDocs := unsafe.Slice((*int32)(e.pinnedDocIDs), n)
+	copy(hostDocs, docIDs)
+	var errStr *C.char
+	if C.eosFastEngMemcpyHtoDAsync(e.rt.ptr, e.devDocIDs, e.pinnedDocIDs, C.size_t(n*4), e.transferStream, &errStr) != 0 {
+		return cStringError(errStr)
+	}
+	if C.eosFastEngEventRecord(e.rt.ptr, e.transferEvent, e.transferStream, &errStr) != 0 {
+		return cStringError(errStr)
+	}
+	if C.eosFastEngStreamWaitEvent(e.rt.ptr, e.computeStream, e.transferEvent, &errStr) != 0 {
+		return cStringError(errStr)
 	}
 	return nil
 }
@@ -1771,9 +2148,25 @@ func (e *FastTransformerEngine) applyLoRABackwardSlice(stream C.CUstream, src2D,
 	return e.applyLoRABackward(stream, e.loraHalfTmp, x, dX, mod, n)
 }
 
-func (e *FastTransformerEngine) forwardLayer(stream C.CUstream, logicalIdx, physIdx, batchSize, seqLen int, hIn C.CUdeviceptr, acts fastLayerActBufs, hOut C.CUdeviceptr) error {
+func (e *FastTransformerEngine) forwardLayer(
+	stream C.CUstream,
+	logicalIdx, physIdx, batchSize, seqLen int,
+	hIn C.CUdeviceptr,
+	acts fastLayerActBufs,
+	hOut C.CUdeviceptr,
+	skipNorm1 bool,
+	fuseNextNorm bool,
+	nextNormW fastParamRange,
+	nextNormOut C.CUdeviceptr,
+	nextInvRms C.CUdeviceptr,
+	recomputeOnly bool,
+) error {
 	cfg := e.cfg
 	lp := &e.layerParams[physIdx]
+	var lq4 fastLayerQ4Ranges
+	if cfg.UseQ4Base {
+		lq4 = e.layerQ4s[physIdx]
+	}
 	var ll fastLayerLoRARanges
 	if cfg.LoRARank > 0 {
 		ll = e.layerLoRAs[physIdx]
@@ -1784,28 +2177,56 @@ func (e *FastTransformerEngine) forwardLayer(stream C.CUstream, logicalIdx, phys
 	bf16 := cfg.UseBF16
 	s := uintptr(unsafe.Pointer(stream))
 
-	// 1. Pre-Attention Norm
-	if err := e.forwardNorm(stream, hIn, lp.norm1W, lp.norm1B, acts.n1, acts.invRms1, acts.mean1, n); err != nil {
-		return err
+	// 1. Pre-Attention Norm (skipped when previous layer fused FFN residual + this layer's RMSNorm1).
+	if !skipNorm1 {
+		if err := e.forwardNorm(stream, hIn, lp.norm1W, lp.norm1B, acts.n1, acts.invRms1, acts.mean1, n); err != nil {
+			return err
+		}
 	}
 	// 2. Q, K, V projections
-	if err := e.gemmAct(stream, acts.n1, e.weightPtr(lp.wq), acts.q, n, e.qDim, d, false, true, 1.0, 0.0); err != nil {
+	qTarget := acts.q
+	kTarget := acts.k
+	if cfg.UseQKNorm {
+		qTarget = acts.qPreNorm
+		kTarget = acts.kPreNorm
+	}
+	wqPtr, err := e.linearWeightPtr(stream, lp.wq, lq4.wq)
+	if err != nil {
 		return err
 	}
-	if err := e.applyLoRAForward(stream, acts.n1, acts.q, ll.q, n); err != nil {
+	if err := e.gemmAct(stream, acts.n1, wqPtr, qTarget, n, e.qDim, d, false, true, 1.0, 0.0); err != nil {
 		return err
 	}
-	if err := e.gemmAct(stream, acts.n1, e.weightPtr(lp.wk), acts.k, n, e.kvDim, d, false, true, 1.0, 0.0); err != nil {
+	if err := e.applyLoRAForward(stream, acts.n1, qTarget, ll.q, n); err != nil {
 		return err
 	}
-	if err := e.applyLoRAForward(stream, acts.n1, acts.k, ll.k, n); err != nil {
+	wkPtr, err := e.linearWeightPtr(stream, lp.wk, lq4.wk)
+	if err != nil {
 		return err
 	}
-	if err := e.gemmAct(stream, acts.n1, e.weightPtr(lp.wv), acts.v, n, e.kvDim, d, false, true, 1.0, 0.0); err != nil {
+	if err := e.gemmAct(stream, acts.n1, wkPtr, kTarget, n, e.kvDim, d, false, true, 1.0, 0.0); err != nil {
+		return err
+	}
+	if err := e.applyLoRAForward(stream, acts.n1, kTarget, ll.k, n); err != nil {
+		return err
+	}
+	wvPtr, err := e.linearWeightPtr(stream, lp.wv, lq4.wv)
+	if err != nil {
+		return err
+	}
+	if err := e.gemmAct(stream, acts.n1, wvPtr, acts.v, n, e.kvDim, d, false, true, 1.0, 0.0); err != nil {
 		return err
 	}
 	if err := e.applyLoRAForward(stream, acts.n1, acts.v, ll.v, n); err != nil {
 		return err
+	}
+	if cfg.UseQKNorm {
+		if err := e.kernels.RMSNormFwd(s, uint64(acts.qPreNorm), uint64(e.weightPtr(lp.qNormW)), uint64(acts.q), uint64(acts.invRmsQ), n*cfg.NumQHeads, e.headDim, cfg.NormEps, bf16); err != nil {
+			return err
+		}
+		if err := e.kernels.RMSNormFwd(s, uint64(acts.kPreNorm), uint64(e.weightPtr(lp.kNormW)), uint64(acts.k), uint64(acts.invRmsK), n*cfg.NumKVHeads, e.headDim, cfg.NormEps, bf16); err != nil {
+			return err
+		}
 	}
 	// 3. RoPE on Q, K (in-place)
 	if err := e.kernels.RoPEFwd(s, uint64(acts.q), uint64(acts.q), uint64(e.cosTable), uint64(e.sinTable), batchSize, seqLen, cfg.NumQHeads, e.headDim, 0, bf16); err != nil {
@@ -1814,29 +2235,43 @@ func (e *FastTransformerEngine) forwardLayer(stream C.CUstream, logicalIdx, phys
 	if err := e.kernels.RoPEFwd(s, uint64(acts.k), uint64(acts.k), uint64(e.cosTable), uint64(e.sinTable), batchSize, seqLen, cfg.NumKVHeads, e.headDim, 0, bf16); err != nil {
 		return err
 	}
-	// 4. FlashAttention-2 (with optional SWA per logical layer)
+	// 4. FlashAttention-2 (with optional SWA per logical layer and optional doc_id boundary isolation)
 	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
 	windowSize := cfg.WindowForLayer(logicalIdx)
-	if err := e.kernels.FlashAttnFwdWindow(s, uint64(acts.q), uint64(acts.k), uint64(acts.v), uint64(acts.attnOut), uint64(acts.lse), 0, batchSize, seqLen, cfg.NumQHeads, cfg.NumKVHeads, e.headDim, attnScale, cfg.Causal, windowSize, bf16); err != nil {
+	if err := e.kernels.FlashAttnFwdWindowDoc(s, uint64(acts.q), uint64(acts.k), uint64(acts.v), uint64(acts.attnOut), uint64(acts.lse), 0, uint64(e.devDocIDs), batchSize, seqLen, cfg.NumQHeads, cfg.NumKVHeads, e.headDim, attnScale, cfg.Causal, windowSize, bf16); err != nil {
 		return err
 	}
-	// 5. Output projection + residual add -> hMid
-	if err := e.gemmAct(stream, acts.attnOut, e.weightPtr(lp.wo), acts.hMid, n, d, e.qDim, false, true, 1.0, 0.0); err != nil {
+	// 5. Output projection + residual add -> hMid, fused with Pre-FFN RMSNorm when UseRMSNorm is enabled.
+	woPtr, err := e.linearWeightPtr(stream, lp.wo, lq4.wo)
+	if err != nil {
+		return err
+	}
+	if err := e.gemmAct(stream, acts.attnOut, woPtr, acts.hMid, n, d, e.qDim, false, true, 1.0, 0.0); err != nil {
 		return err
 	}
 	if err := e.applyLoRAForward(stream, acts.attnOut, acts.hMid, ll.o, n); err != nil {
 		return err
 	}
-	if err := e.kernels.AddInplace(s, uint64(acts.hMid), uint64(hIn), n*d, bf16); err != nil {
-		return err
-	}
-	// 6. Pre-FFN Norm
-	if err := e.forwardNorm(stream, acts.hMid, lp.norm2W, lp.norm2B, acts.n2, acts.invRms2, acts.mean2, n); err != nil {
-		return err
+	if cfg.UseRMSNorm {
+		if err := e.kernels.ResidualRMSNormFwd(s, uint64(acts.hMid), uint64(hIn), uint64(e.weightPtr(lp.norm2W)), uint64(acts.hMid), uint64(acts.n2), uint64(acts.invRms2), n, d, cfg.NormEps, bf16); err != nil {
+			return err
+		}
+	} else {
+		if err := e.kernels.AddInplace(s, uint64(acts.hMid), uint64(hIn), n*d, bf16); err != nil {
+			return err
+		}
+		// 6. Pre-FFN Norm
+		if err := e.forwardNorm(stream, acts.hMid, lp.norm2W, lp.norm2B, acts.n2, acts.invRms2, acts.mean2, n); err != nil {
+			return err
+		}
 	}
 	// 7. FFN (SwiGLU or GELU) + residual add -> hOut
 	if cfg.UseSwiGLU {
-		if err := e.gemmAct(stream, acts.n2, e.weightPtr(lp.wGateUp), acts.ffnPre, n, 2*ffn, d, false, true, 1.0, 0.0); err != nil {
+		wGateUpPtr, err := e.linearWeightPtr(stream, lp.wGateUp, lq4.wGateUp)
+		if err != nil {
+			return err
+		}
+		if err := e.gemmAct(stream, acts.n2, wGateUpPtr, acts.ffnPre, n, 2*ffn, d, false, true, 1.0, 0.0); err != nil {
 			return err
 		}
 		if err := e.applyLoRAForwardSlice(stream, acts.n2, acts.ffnPre, ll.gate, n, 2*ffn, 0); err != nil {
@@ -1850,7 +2285,11 @@ func (e *FastTransformerEngine) forwardLayer(stream C.CUstream, logicalIdx, phys
 			return err
 		}
 	} else {
-		if err := e.gemmAct(stream, acts.n2, e.weightPtr(lp.w1), acts.ffnPre, n, ffn, d, false, true, 1.0, 0.0); err != nil {
+		w1Ptr, err := e.linearWeightPtr(stream, lp.w1, lq4.w1)
+		if err != nil {
+			return err
+		}
+		if err := e.gemmAct(stream, acts.n2, w1Ptr, acts.ffnPre, n, ffn, d, false, true, 1.0, 0.0); err != nil {
 			return err
 		}
 		if err := e.applyLoRAForward(stream, acts.n2, acts.ffnPre, ll.gate, n); err != nil {
@@ -1860,11 +2299,21 @@ func (e *FastTransformerEngine) forwardLayer(stream C.CUstream, logicalIdx, phys
 			return err
 		}
 	}
-	if err := e.gemmAct(stream, acts.ffnAct, e.weightPtr(lp.wDown), hOut, n, d, ffn, false, true, 1.0, 0.0); err != nil {
+	if recomputeOnly {
+		return nil
+	}
+	wDownPtr, err := e.linearWeightPtr(stream, lp.wDown, lq4.wDown)
+	if err != nil {
+		return err
+	}
+	if err := e.gemmAct(stream, acts.ffnAct, wDownPtr, hOut, n, d, ffn, false, true, 1.0, 0.0); err != nil {
 		return err
 	}
 	if err := e.applyLoRAForward(stream, acts.ffnAct, hOut, ll.down, n); err != nil {
 		return err
+	}
+	if fuseNextNorm && cfg.UseRMSNorm {
+		return e.kernels.ResidualRMSNormFwd(s, uint64(hOut), uint64(acts.hMid), uint64(e.weightPtr(nextNormW)), uint64(hOut), uint64(nextNormOut), uint64(nextInvRms), n, d, cfg.NormEps, bf16)
 	}
 	return e.kernels.AddInplace(s, uint64(hOut), uint64(acts.hMid), n*d, bf16)
 }
@@ -1873,6 +2322,10 @@ func (e *FastTransformerEngine) backwardLayer(stream C.CUstream, logicalIdx, phy
 	cfg := e.cfg
 	isLoRA := cfg.LoRARank > 0
 	lp := &e.layerParams[physIdx]
+	var lq4 fastLayerQ4Ranges
+	if cfg.UseQ4Base {
+		lq4 = e.layerQ4s[physIdx]
+	}
 	var ll fastLayerLoRARanges
 	if isLoRA {
 		ll = e.layerLoRAs[physIdx]
@@ -1885,7 +2338,11 @@ func (e *FastTransformerEngine) backwardLayer(stream C.CUstream, logicalIdx, phy
 	s := uintptr(unsafe.Pointer(stream))
 
 	// 1. FFN backward (input grad is in e.dH)
-	if err := e.gemmAct(stream, e.dH, e.weightPtr(lp.wDown), e.dFfnAct, n, ffn, d, false, false, 1.0, 0.0); err != nil {
+	wDownPtr, err := e.linearWeightPtr(stream, lp.wDown, lq4.wDown)
+	if err != nil {
+		return err
+	}
+	if err := e.gemmAct(stream, e.dH, wDownPtr, e.dFfnAct, n, ffn, d, false, false, 1.0, 0.0); err != nil {
 		return err
 	}
 	if isLoRA {
@@ -1903,7 +2360,11 @@ func (e *FastTransformerEngine) backwardLayer(stream C.CUstream, logicalIdx, phy
 		if err := e.kernels.SwiGLUBwd(s, uint64(e.dFfnAct), uint64(acts.ffnPre), uint64(upPtr), uint64(e.dFfnPre), uint64(dUpPtr), n, ffn, 2*ffn, bf16); err != nil {
 			return err
 		}
-		if err := e.gemmAct(stream, e.dFfnPre, e.weightPtr(lp.wGateUp), e.dN, n, d, 2*ffn, false, false, 1.0, 0.0); err != nil {
+		wGateUpPtr, err := e.linearWeightPtr(stream, lp.wGateUp, lq4.wGateUp)
+		if err != nil {
+			return err
+		}
+		if err := e.gemmAct(stream, e.dFfnPre, wGateUpPtr, e.dN, n, d, 2*ffn, false, false, 1.0, 0.0); err != nil {
 			return err
 		}
 		if isLoRA {
@@ -1922,7 +2383,11 @@ func (e *FastTransformerEngine) backwardLayer(stream C.CUstream, logicalIdx, phy
 		if err := e.kernels.GELUBwd(s, uint64(e.dFfnAct), uint64(acts.ffnPre), uint64(e.dFfnPre), n*ffn, bf16); err != nil {
 			return err
 		}
-		if err := e.gemmAct(stream, e.dFfnPre, e.weightPtr(lp.w1), e.dN, n, d, ffn, false, false, 1.0, 0.0); err != nil {
+		w1Ptr, err := e.linearWeightPtr(stream, lp.w1, lq4.w1)
+		if err != nil {
+			return err
+		}
+		if err := e.gemmAct(stream, e.dFfnPre, w1Ptr, e.dN, n, d, ffn, false, false, 1.0, 0.0); err != nil {
 			return err
 		}
 		if isLoRA {
@@ -1945,7 +2410,11 @@ func (e *FastTransformerEngine) backwardLayer(stream C.CUstream, logicalIdx, phy
 	}
 
 	// 3. Attention backward (input grad is in e.dHNext)
-	if err := e.gemmAct(stream, e.dHNext, e.weightPtr(lp.wo), e.dAttnOut, n, e.qDim, d, false, false, 1.0, 0.0); err != nil {
+	woPtr, err := e.linearWeightPtr(stream, lp.wo, lq4.wo)
+	if err != nil {
+		return err
+	}
+	if err := e.gemmAct(stream, e.dHNext, woPtr, e.dAttnOut, n, e.qDim, d, false, false, 1.0, 0.0); err != nil {
 		return err
 	}
 	if isLoRA {
@@ -1959,7 +2428,7 @@ func (e *FastTransformerEngine) backwardLayer(stream C.CUstream, logicalIdx, phy
 	}
 	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
 	windowSize := cfg.WindowForLayer(logicalIdx)
-	if err := e.kernels.FlashAttnBwdWindow(s, uint64(acts.q), uint64(acts.k), uint64(acts.v), uint64(acts.attnOut), uint64(e.dAttnOut), uint64(acts.lse), uint64(e.dRowScratch), uint64(e.dQF32), uint64(e.dKF32), uint64(e.dVF32), 0, batchSize, seqLen, cfg.NumQHeads, cfg.NumKVHeads, e.headDim, attnScale, cfg.Causal, windowSize, bf16); err != nil {
+	if err := e.kernels.FlashAttnBwdWindowDoc(s, uint64(acts.q), uint64(acts.k), uint64(acts.v), uint64(acts.attnOut), uint64(e.dAttnOut), uint64(acts.lse), uint64(e.dRowScratch), uint64(e.dQF32), uint64(e.dKF32), uint64(e.dVF32), 0, uint64(e.devDocIDs), batchSize, seqLen, cfg.NumQHeads, cfg.NumKVHeads, e.headDim, attnScale, cfg.Causal, windowSize, bf16); err != nil {
 		return err
 	}
 	if bf16 {
@@ -1979,15 +2448,41 @@ func (e *FastTransformerEngine) backwardLayer(stream C.CUstream, logicalIdx, phy
 	if err := e.kernels.RoPEBwd(s, uint64(e.dKAct), uint64(e.dKAct), uint64(e.cosTable), uint64(e.sinTable), batchSize, seqLen, cfg.NumKVHeads, e.headDim, 0, bf16); err != nil {
 		return err
 	}
+	if cfg.UseQKNorm {
+		dqW := uint64(e.gradPtr(lp.qNormW))
+		dkW := uint64(e.gradPtr(lp.kNormW))
+		if isLoRA {
+			dqW = uint64(e.dNormDummy)
+			dkW = uint64(e.dNormDummy)
+		}
+		if err := e.kernels.RMSNormBwd(s, uint64(e.dQAct), uint64(acts.qPreNorm), uint64(e.weightPtr(lp.qNormW)), uint64(acts.invRmsQ), uint64(e.dQAct), dqW, n*cfg.NumQHeads, e.headDim, bf16); err != nil {
+			return err
+		}
+		if err := e.kernels.RMSNormBwd(s, uint64(e.dKAct), uint64(acts.kPreNorm), uint64(e.weightPtr(lp.kNormW)), uint64(acts.invRmsK), uint64(e.dKAct), dkW, n*cfg.NumKVHeads, e.headDim, bf16); err != nil {
+			return err
+		}
+	}
 
 	// dN1 = dQ @ Wq + dK @ Wk + dV @ Wv
-	if err := e.gemmAct(stream, e.dQAct, e.weightPtr(lp.wq), e.dN, n, d, e.qDim, false, false, 1.0, 0.0); err != nil {
+	wqPtr, err := e.linearWeightPtr(stream, lp.wq, lq4.wq)
+	if err != nil {
 		return err
 	}
-	if err := e.gemmAct(stream, e.dKAct, e.weightPtr(lp.wk), e.dN, n, d, e.kvDim, false, false, 1.0, 1.0); err != nil {
+	if err := e.gemmAct(stream, e.dQAct, wqPtr, e.dN, n, d, e.qDim, false, false, 1.0, 0.0); err != nil {
 		return err
 	}
-	if err := e.gemmAct(stream, e.dVAct, e.weightPtr(lp.wv), e.dN, n, d, e.kvDim, false, false, 1.0, 1.0); err != nil {
+	wkPtr, err := e.linearWeightPtr(stream, lp.wk, lq4.wk)
+	if err != nil {
+		return err
+	}
+	if err := e.gemmAct(stream, e.dKAct, wkPtr, e.dN, n, d, e.kvDim, false, false, 1.0, 1.0); err != nil {
+		return err
+	}
+	wvPtr, err := e.linearWeightPtr(stream, lp.wv, lq4.wv)
+	if err != nil {
+		return err
+	}
+	if err := e.gemmAct(stream, e.dVAct, wvPtr, e.dN, n, d, e.kvDim, false, false, 1.0, 1.0); err != nil {
 		return err
 	}
 	if isLoRA {
@@ -2023,8 +2518,25 @@ func (e *FastTransformerEngine) runForwardBackbone(stream C.CUstream, batchSize,
 	cfg := e.cfg
 	n := batchSize * seqLen
 	s := uintptr(unsafe.Pointer(stream))
-	if err := e.kernels.EmbedGatherFwd(s, uint64(e.devTokens), uint64(e.weightPtr(e.tokEmbed)), uint64(e.layerIn[0]), n, cfg.ModelDim, cfg.VocabSize, cfg.UseBF16); err != nil {
-		return err
+	if cfg.UseQ4Base {
+		if err := e.kernels.EmbedGatherQ4(
+			s,
+			uint64(e.devTokens),
+			uint64(e.slabQ4Data)+uint64(e.tokEmbedQ4.dataOff),
+			uint64(e.slabQ4Scales)+uint64(e.tokEmbedQ4.scaleOff*4),
+			uint64(e.layerIn[0]),
+			n,
+			cfg.ModelDim,
+			cfg.VocabSize,
+			cfg.Q4GroupSize,
+			cfg.UseBF16,
+		); err != nil {
+			return err
+		}
+	} else {
+		if err := e.kernels.EmbedGatherFwd(s, uint64(e.devTokens), uint64(e.weightPtr(e.tokEmbed)), uint64(e.layerIn[0]), n, cfg.ModelDim, cfg.VocabSize, cfg.UseBF16); err != nil {
+			return err
+		}
 	}
 	logicalLayers := len(e.schedule)
 	for l := 0; l < logicalLayers; l++ {
@@ -2037,9 +2549,31 @@ func (e *FastTransformerEngine) runForwardBackbone(stream C.CUstream, batchSize,
 		if !cfg.ActivationCheckpointing {
 			acts = e.layerActs[l]
 		}
-		if err := e.forwardLayer(stream, l, physIdx, batchSize, seqLen, e.layerIn[l], acts, hOut); err != nil {
+		skipNorm1 := cfg.UseRMSNorm && l > 0
+		fuseNextNorm := cfg.UseRMSNorm
+		var nextNormW fastParamRange
+		var nextNormOut, nextInvRms C.CUdeviceptr
+		if fuseNextNorm {
+			if l+1 < logicalLayers {
+				nextActs := e.layerActs[0]
+				if !cfg.ActivationCheckpointing {
+					nextActs = e.layerActs[l+1]
+				}
+				nextNormW = e.layerParams[e.schedule[l+1]].norm1W
+				nextNormOut = nextActs.n1
+				nextInvRms = nextActs.invRms1
+			} else {
+				nextNormW = e.finalNormW
+				nextNormOut = e.finalNormOut
+				nextInvRms = e.finalInvRms
+			}
+		}
+		if err := e.forwardLayer(stream, l, physIdx, batchSize, seqLen, e.layerIn[l], acts, hOut, skipNorm1, fuseNextNorm, nextNormW, nextNormOut, nextInvRms, false); err != nil {
 			return err
 		}
+	}
+	if cfg.UseRMSNorm && logicalLayers > 0 {
+		return nil
 	}
 	return e.forwardNorm(stream, e.finalPreNorm, e.finalNormW, e.finalNormB, e.finalNormOut, e.finalInvRms, e.finalMean, n)
 }
@@ -2050,6 +2584,9 @@ func (e *FastTransformerEngine) runChunkedCEAndBackward(stream C.CUstream, batch
 
 func (e *FastTransformerEngine) runChunkedCEAndBackwardCore(stream C.CUstream, batchSize, seqLen, topK int, distillAlpha float32, zeroGrads bool) error {
 	cfg := e.cfg
+	if cfg.EmbeddingOnly || cfg.UseQ4Base {
+		return fmt.Errorf("cross-entropy LM head disabled (EmbeddingOnly=%t UseQ4Base=%t)", cfg.EmbeddingOnly, cfg.UseQ4Base)
+	}
 	n := batchSize * seqLen
 	d := cfg.ModelDim
 	bf16 := cfg.UseBF16
@@ -2089,7 +2626,7 @@ func (e *FastTransformerEngine) runChunkedCEAndBackwardCore(stream C.CUstream, b
 		if err := e.gemmAct(stream, e.finalNormOut, wSlice, e.chunkLogits, n, vc, d, false, true, 1.0, 0.0); err != nil {
 			return err
 		}
-		if err := e.kernels.CEChunkStats(s, uint64(e.chunkLogits), uint64(e.devTargets), uint64(e.ceRowMax), uint64(e.ceRowSumExp), uint64(e.ceTargetLogit), uint64(e.devValidCount), n, vStart, vc, cfg.VocabSize, vStart == 0, bf16); err != nil {
+		if err := e.kernels.CEChunkStatsSoftcap(s, uint64(e.chunkLogits), uint64(e.devTargets), uint64(e.ceRowMax), uint64(e.ceRowSumExp), uint64(e.ceTargetLogit), uint64(e.devValidCount), n, vStart, vc, cfg.VocabSize, cfg.FinalLogitSoftcap, vStart == 0, bf16); err != nil {
 			return err
 		}
 	}
@@ -2110,11 +2647,11 @@ func (e *FastTransformerEngine) runChunkedCEAndBackwardCore(stream C.CUstream, b
 			return err
 		}
 		if useDistill {
-			if err := e.kernels.CEChunkDistillGrad(s, uint64(e.chunkLogits), uint64(e.devTargets), uint64(e.dTeacherIDs), uint64(e.dTeacherProbs), uint64(e.ceRowMax), uint64(e.ceRowSumExp), uint64(e.ceTargetLogit), uint64(e.devValidCount), uint64(e.devLoss), n, vStart, vc, cfg.VocabSize, topK, distillAlpha, vStart == 0, bf16); err != nil {
+			if err := e.kernels.CEChunkDistillGradSoftcap(s, uint64(e.chunkLogits), uint64(e.devTargets), uint64(e.dTeacherIDs), uint64(e.dTeacherProbs), uint64(e.ceRowMax), uint64(e.ceRowSumExp), uint64(e.ceTargetLogit), uint64(e.devValidCount), uint64(e.devLoss), n, vStart, vc, cfg.VocabSize, topK, distillAlpha, cfg.FinalLogitSoftcap, vStart == 0, bf16); err != nil {
 				return err
 			}
 		} else {
-			if err := e.kernels.CEChunkGrad(s, uint64(e.chunkLogits), uint64(e.devTargets), uint64(e.ceRowMax), uint64(e.ceRowSumExp), uint64(e.ceTargetLogit), uint64(e.devValidCount), uint64(e.devLoss), n, vStart, vc, cfg.VocabSize, vStart == 0, bf16); err != nil {
+			if err := e.kernels.CEChunkGradSoftcap(s, uint64(e.chunkLogits), uint64(e.devTargets), uint64(e.ceRowMax), uint64(e.ceRowSumExp), uint64(e.ceTargetLogit), uint64(e.devValidCount), uint64(e.devLoss), n, vStart, vc, cfg.VocabSize, cfg.FinalLogitSoftcap, vStart == 0, bf16); err != nil {
 				return err
 			}
 		}
@@ -2145,7 +2682,7 @@ func (e *FastTransformerEngine) runChunkedCEAndBackwardCore(stream C.CUstream, b
 				hOut = e.layerIn[l+1]
 			}
 			// Recompute logical step l forward activations into shared Slab 4 scratch.
-			if err := e.forwardLayer(stream, l, physIdx, batchSize, seqLen, e.layerIn[l], acts, hOut); err != nil {
+			if err := e.forwardLayer(stream, l, physIdx, batchSize, seqLen, e.layerIn[l], acts, hOut, false, false, fastParamRange{}, 0, 0, true); err != nil {
 				return err
 			}
 		} else {
@@ -2207,7 +2744,7 @@ func (e *FastTransformerEngine) runOptimizerStep(stream C.CUstream, gradScale fl
 		}
 		normPtr = uint64(e.devNormSq)
 	}
-	return e.kernels.AdamWSlabStepWithLR(
+	if err := e.kernels.AdamWSlabStepWithLR(
 		s,
 		uint64(e.masterParams),
 		uint64(e.mSlab),
@@ -2228,7 +2765,10 @@ func (e *FastTransformerEngine) runOptimizerStep(stream C.CUstream, gradScale fl
 		gradScale,
 		normPtr,
 		cfg.MaxGradNorm,
-	)
+	); err != nil {
+		return err
+	}
+	return e.applyQATShadow(stream)
 }
 
 func (e *FastTransformerEngine) readPinnedLoss() (float32, error) {
@@ -2632,6 +3172,57 @@ func (e *FastTransformerEngine) TrainStep(tokens, targets []int32, batchSize, se
 		Step:        e.stepCount,
 		GraphReplay: replayed,
 	}, nil
+}
+
+// EvalLoss runs forward + Pass-1 chunked CE loss evaluation without mutating gradients or optimizer state.
+func (e *FastTransformerEngine) EvalLoss(tokens, targets []int32, batchSize, seqLen int) (float32, int, error) {
+	if e == nil || e.rt == nil {
+		return 0, 0, fmt.Errorf("FastTransformerEngine is closed")
+	}
+	if e.cfg.EmbeddingOnly || e.cfg.UseQ4Base {
+		return 0, 0, fmt.Errorf("EvalLoss disabled on EmbeddingOnly/UseQ4Base engine")
+	}
+	if err := e.validateBatchShape(batchSize, seqLen); err != nil {
+		return 0, 0, err
+	}
+	if err := e.ensureBatchOnDevice(tokens, targets, batchSize, seqLen); err != nil {
+		return 0, 0, err
+	}
+	if err := e.runForwardBackbone(e.computeStream, batchSize, seqLen); err != nil {
+		return 0, 0, err
+	}
+	cfg := e.cfg
+	n := batchSize * seqLen
+	d := cfg.ModelDim
+	bf16 := cfg.UseBF16
+	elemSize := e.actElemSize()
+	s := uintptr(unsafe.Pointer(e.computeStream))
+
+	if err := e.kernels.ZeroF32(s, uint64(e.devLoss), 1); err != nil {
+		return 0, 0, err
+	}
+	if err := e.kernels.ZeroF32(s, uint64(e.devValidCount), 1); err != nil {
+		return 0, 0, err
+	}
+	lmWBase := e.weightPtr(e.lmHead)
+	vChunk := cfg.VocabChunkSize
+	for vStart := 0; vStart < cfg.VocabSize; vStart += vChunk {
+		vc := cfg.VocabSize - vStart
+		if vc > vChunk {
+			vc = vChunk
+		}
+		wSlice := lmWBase + C.CUdeviceptr(vStart*d*elemSize)
+		if err := e.gemmAct(e.computeStream, e.finalNormOut, wSlice, e.chunkLogits, n, vc, d, false, true, 1.0, 0.0); err != nil {
+			return 0, 0, err
+		}
+		if err := e.kernels.CEChunkStatsSoftcap(s, uint64(e.chunkLogits), uint64(e.devTargets), uint64(e.ceRowMax), uint64(e.ceRowSumExp), uint64(e.ceTargetLogit), uint64(e.devValidCount), n, vStart, vc, cfg.VocabSize, cfg.FinalLogitSoftcap, vStart == 0, bf16); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := e.kernels.CEEvalLoss(s, uint64(e.devTargets), uint64(e.ceRowMax), uint64(e.ceRowSumExp), uint64(e.ceTargetLogit), uint64(e.devValidCount), uint64(e.devLoss), n, cfg.VocabSize); err != nil {
+		return 0, 0, err
+	}
+	return e.readPinnedLossAndValidCount()
 }
 
 // ComputeGradients runs forward + chunked CE + backward without updating parameters,
@@ -3062,7 +3653,8 @@ func (e *FastTransformerEngine) LoadCheckpoint(path string) error {
 	}
 	if hdr.Config.VocabSize != e.cfg.VocabSize || hdr.Config.ModelDim != e.cfg.ModelDim || hdr.Config.FFNDim != e.cfg.FFNDim ||
 		hdr.Config.NumLayers != e.cfg.NumLayers || hdr.Config.NumQHeads != e.cfg.NumQHeads || hdr.Config.NumKVHeads != e.cfg.NumKVHeads ||
-		hdr.Config.UseRMSNorm != e.cfg.UseRMSNorm || hdr.Config.UseSwiGLU != e.cfg.UseSwiGLU || hdr.Config.TieEmbeddings != e.cfg.TieEmbeddings {
+		hdr.Config.UseRMSNorm != e.cfg.UseRMSNorm || hdr.Config.UseSwiGLU != e.cfg.UseSwiGLU || hdr.Config.TieEmbeddings != e.cfg.TieEmbeddings ||
+		hdr.Config.UseQKNorm != e.cfg.UseQKNorm {
 		return fmt.Errorf("checkpoint architecture mismatch with engine config")
 	}
 	if len(hdr.Params) != len(e.paramOrder) {
@@ -3121,6 +3713,215 @@ func (e *FastTransformerEngine) LoadCheckpoint(path string) error {
 	e.stepCount = hdr.StepCount
 	e.hasPrefetched = false
 	return e.ZeroGrads()
+}
+
+// LoadWeightsQ4 uploads frozen group-quantized Q4 base matrices into slabQ4Data/slabQ4Scales
+// and converts 1D norm vectors to BF16 in bf16Params.
+func (e *FastTransformerEngine) LoadWeightsQ4(q4Weights map[string]FastQ4Weight, normsF32 map[string][]float32) error {
+	if e == nil || e.rt == nil {
+		return fmt.Errorf("FastTransformerEngine is closed")
+	}
+	if !e.cfg.UseQ4Base {
+		return fmt.Errorf("LoadWeightsQ4 requires UseQ4Base=true")
+	}
+	uploadQ4Slice := func(dstDataOff, dstScaleOff, rows, cols, wantDataBytes, wantScaleElems int, w FastQ4Weight, label string) error {
+		gs := w.GroupSize
+		if gs == 0 {
+			gs = e.cfg.Q4GroupSize
+		}
+		if gs != e.cfg.Q4GroupSize {
+			return fmt.Errorf("LoadWeightsQ4 %q group_size=%d want %d", label, gs, e.cfg.Q4GroupSize)
+		}
+		if w.Rows != rows || w.Cols != cols {
+			return fmt.Errorf("LoadWeightsQ4 %q shape=[%d,%d] want [%d,%d]", label, w.Rows, w.Cols, rows, cols)
+		}
+		if len(w.Q4) != wantDataBytes {
+			return fmt.Errorf("LoadWeightsQ4 %q q4 bytes=%d want %d", label, len(w.Q4), wantDataBytes)
+		}
+		if len(w.Scales) != wantScaleElems {
+			return fmt.Errorf("LoadWeightsQ4 %q scales=%d want %d", label, len(w.Scales), wantScaleElems)
+		}
+		if err := e.copyBytesToDevice(e.slabQ4Data+C.CUdeviceptr(dstDataOff), w.Q4); err != nil {
+			return err
+		}
+		return e.rt.copyFloat32ToBuffer(e.slabQ4Scales+C.CUdeviceptr(dstScaleOff*4), w.Scales)
+	}
+	uploadQ4Full := func(name string, dst fastQ4ParamRange) error {
+		w, ok := q4Weights[name]
+		if !ok {
+			return fmt.Errorf("LoadWeightsQ4 missing Q4 weight %q", name)
+		}
+		return uploadQ4Slice(dst.dataOff, dst.scaleOff, dst.rows, dst.cols, dst.dataBytes, dst.scaleElems, w, name)
+	}
+
+	if err := uploadQ4Full("tok_embed", e.tokEmbedQ4); err != nil {
+		return err
+	}
+	if !e.cfg.TieEmbeddings && !e.cfg.EmbeddingOnly {
+		if err := uploadQ4Full("lm_head", e.lmHeadQ4); err != nil {
+			return err
+		}
+	}
+	for l := 0; l < e.cfg.NumLayers; l++ {
+		lq := e.layerQ4s[l]
+		if err := uploadQ4Full(fmt.Sprintf("layer.%d.wq", l), lq.wq); err != nil {
+			return err
+		}
+		if err := uploadQ4Full(fmt.Sprintf("layer.%d.wk", l), lq.wk); err != nil {
+			return err
+		}
+		if err := uploadQ4Full(fmt.Sprintf("layer.%d.wv", l), lq.wv); err != nil {
+			return err
+		}
+		if err := uploadQ4Full(fmt.Sprintf("layer.%d.wo", l), lq.wo); err != nil {
+			return err
+		}
+		if e.cfg.UseSwiGLU {
+			guName := fmt.Sprintf("layer.%d.wgate_up", l)
+			if _, hasConcat := q4Weights[guName]; hasConcat {
+				if err := uploadQ4Full(guName, lq.wGateUp); err != nil {
+					return err
+				}
+			} else {
+				gateName := fmt.Sprintf("layer.%d.wgate", l)
+				upName := fmt.Sprintf("layer.%d.wup", l)
+				wg, okG := q4Weights[gateName]
+				wu, okU := q4Weights[upName]
+				if !okG || !okU {
+					return fmt.Errorf("LoadWeightsQ4 missing %q (or %q + %q)", guName, gateName, upName)
+				}
+				ffn := e.cfg.FFNDim
+				halfBytes := lq.wGateUp.dataBytes / 2
+				halfScales := lq.wGateUp.scaleElems / 2
+				if err := uploadQ4Slice(lq.wGateUp.dataOff, lq.wGateUp.scaleOff, ffn, e.cfg.ModelDim, halfBytes, halfScales, wg, gateName); err != nil {
+					return err
+				}
+				if err := uploadQ4Slice(lq.wGateUp.dataOff+halfBytes, lq.wGateUp.scaleOff+halfScales, ffn, e.cfg.ModelDim, halfBytes, halfScales, wu, upName); err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := uploadQ4Full(fmt.Sprintf("layer.%d.w1", l), lq.w1); err != nil {
+				return err
+			}
+		}
+		if err := uploadQ4Full(fmt.Sprintf("layer.%d.wdown", l), lq.wDown); err != nil {
+			return err
+		}
+	}
+
+	if e.masterParams == 0 && e.bf16Params != 0 {
+		bf16Host := make([]uint16, e.totalParams)
+		for _, name := range e.paramOrder {
+			r := e.paramMap[name]
+			w, ok := normsF32[name]
+			if !ok {
+				return fmt.Errorf("LoadWeightsQ4 missing norm parameter %q", name)
+			}
+			if len(w) != r.size {
+				return fmt.Errorf("LoadWeightsQ4 norm %q len=%d want %d", name, len(w), r.size)
+			}
+			dst := bf16Host[r.offset : r.offset+r.size]
+			for i, v := range w {
+				dst[i] = f32ToBF16Host(v)
+			}
+		}
+		return e.copyUint16ToDevice(e.bf16Params, bf16Host)
+	}
+	params := make([]float32, e.totalParams)
+	for _, name := range e.paramOrder {
+		r := e.paramMap[name]
+		w, ok := normsF32[name]
+		if !ok {
+			return fmt.Errorf("LoadWeightsQ4 missing norm parameter %q", name)
+		}
+		if len(w) != r.size {
+			return fmt.Errorf("LoadWeightsQ4 norm %q len=%d want %d", name, len(w), r.size)
+		}
+		copy(params[r.offset:r.offset+r.size], w)
+	}
+	return e.WriteMasterParams(params)
+}
+
+// BackwardFromHidden runs reverse-mode backpropagation from explicit final-norm hidden
+// gradients ([batchSize * seqLen * ModelDim] FP32) using activations saved during ForwardHidden.
+func (e *FastTransformerEngine) BackwardFromHidden(dFinalNormOut []float32, batchSize, seqLen int, zeroGrads bool) error {
+	if e == nil || e.rt == nil {
+		return fmt.Errorf("FastTransformerEngine is closed")
+	}
+	if err := e.validateBatchShape(batchSize, seqLen); err != nil {
+		return err
+	}
+	n := batchSize * seqLen
+	d := e.cfg.ModelDim
+	if len(dFinalNormOut) != n*d {
+		return fmt.Errorf("BackwardFromHidden grad len = %d, want %d", len(dFinalNormOut), n*d)
+	}
+
+	stream := e.computeStream
+	s := uintptr(unsafe.Pointer(stream))
+	cfg := e.cfg
+
+	if zeroGrads {
+		if cfg.LoRARank > 0 {
+			if err := e.kernels.ZeroF32(s, uint64(e.loraGrad), e.loraTotalParams); err != nil {
+				return err
+			}
+		} else {
+			if err := e.kernels.ZeroF32(s, uint64(e.gradSlab), e.totalParams); err != nil {
+				return err
+			}
+		}
+	}
+
+	if cfg.UseBF16 {
+		f32Buf := e.dHiddenF32
+		if f32Buf == 0 {
+			f32Buf = e.dQF32
+		}
+		if err := e.rt.copyFloat32ToBuffer(f32Buf, dFinalNormOut); err != nil {
+			return err
+		}
+		if err := e.kernels.F32ToBF16(s, uint64(f32Buf), uint64(e.dFinalNormOut), n*d); err != nil {
+			return err
+		}
+	} else {
+		if err := e.rt.copyFloat32ToBuffer(e.dFinalNormOut, dFinalNormOut); err != nil {
+			return err
+		}
+	}
+
+	if err := e.backwardNorm(stream, e.dFinalNormOut, e.finalPreNorm, e.finalNormW, e.finalNormB, e.finalMean, e.finalInvRms, e.dH, n); err != nil {
+		return err
+	}
+
+	logicalLayers := len(e.schedule)
+	for l := logicalLayers - 1; l >= 0; l-- {
+		physIdx := e.schedule[l]
+		var acts fastLayerActBufs
+		if cfg.ActivationCheckpointing {
+			acts = e.layerActs[0]
+			hOut := e.finalPreNorm
+			if l+1 < logicalLayers {
+				hOut = e.layerIn[l+1]
+			}
+			if err := e.forwardLayer(stream, l, physIdx, batchSize, seqLen, e.layerIn[l], acts, hOut, false, false, fastParamRange{}, 0, 0, true); err != nil {
+				return err
+			}
+		} else {
+			acts = e.layerActs[l]
+		}
+		if err := e.backwardLayer(stream, l, physIdx, batchSize, seqLen, e.layerIn[l], acts); err != nil {
+			return err
+		}
+	}
+
+	if cfg.LoRARank == 0 && !cfg.UseQ4Base {
+		if err := e.kernels.EmbedScatterBwd(s, uint64(e.devTokens), uint64(e.dH), uint64(e.gradPtr(e.tokEmbed)), n, d, cfg.VocabSize, cfg.UseBF16); err != nil {
+			return err
+		}
+	}
+	return e.rt.synchronize()
 }
 
 // ForwardHidden runs the forward backbone and final norm, returning [batchSize * seqLen * ModelDim] FP32 hidden states.

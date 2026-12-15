@@ -96,6 +96,107 @@ python3 scripts/colab/teacher_cache_builder.py \
 
 Outputs `teacher_cache_shard_*.parquet` (or `.jsonl`), `checkpoint_state.json`, and `teacher_cache_manifest.json`.
 
+### Train compact Omni and a separate language model
+
+Use the [compact EOS notebooks](eos_compact/README.md) for English text retrieval, causal language modeling and adding a needle to a frozen decoder. The main notebook can run either training pipeline or both. It uses public data and needs no Drive mount. The CPU tools load a packed Omni table or a matching language model and its optional needles. Omni has no role in selecting needles. For small CPU retrieval, open the [standalone Omni 563k notebook](eos_omni_563k_colab.ipynb). The [Focus results](eos_compact/WORD_RESULTS.md) include an optional four-bit document index. See the [language model results and controls](eos_compact/RESULTS.md) before selecting a decoder.
+
+### Train an independent Omni student with Inkling and Qwen4
+
+Run [EOS Omni from scratch](eos_omni_scratch_colab.ipynb) in a fresh Colab GPU runtime. The student learns a 16,384-piece WordPiece vocabulary from the training split and starts with random weights. Its 4,194,304 word-vector parameters and 16,384 fixed IDF weights support normalized 256-dimensional retrieval. Only teacher judgments enter the loss. No teacher vocabulary or pretrained weights enter the student.
+
+- **Replay** by placing `omni-teachers.zip` in the Colab working directory before running the notebook. It contains the exact vocabulary, teacher scores in both candidate orders and a manifest. The notebook checks the revisions, data order, score consistency and file hashes. It still downloads the public training and evaluation data.
+- **Regenerate scores** by starting without that archive. The full run needs roughly 133 GB of public model downloads. It ran on one 80 GB A100 with high host memory, with the teachers loaded sequentially. An isolated Transformers install handles Inkling's quantized experts and Qwen4's large CPU lookup table. Save the replay zip before disconnecting.
+
+The first stage trains for two epochs on 65,536 AllNLI triplets. The second stage uses 1,024 of those groups for four more epochs. Within each of three random seeds, all five continuations start from identical weights. The `labels` control uses only the original contrastive loss. The `constant` control uses the mean teacher confidence on every pair. Compare both controls with `inkling`, `qwen4` and `ensemble` to measure the contribution of example-specific judgments. The notebook reports approximate Q8 and Q4 nDCG@10 on SciFact, NFCorpus and FiQA, plus unquantized AllNLI development accuracy.
+
+Extract `eos-omni-scratch.zip` into `$FOUNDRY/omni-scratch`. It includes seed 42 from each arm, two 128-dimensional versions with the unused columns removed, the starting student, score reports and the one-negative `teacher-cache`. Quantize an export or pass its directory as `--static-init` in Step B1. To train mini or decoder students on the same judgments, pass this cache to the corresponding trainer. The generic distiller uses its own loss and optimizer, so use the notebook for the matched comparison.
+
+```bash
+trial="$FOUNDRY/omni-scratch"
+./eos import-static-embedder --source "$trial/ensemble" --weight-dtype q4 \
+  --out "$trial/ensemble-q4.mll" --json
+./eos embed-static --json "$trial/ensemble-q4.mll" "vector search"
+./eos eval-retrieval-static --top-k 100 --json "$trial/ensemble-q4.mll" "$FOUNDRY/beir/scifact"
+```
+
+Build a separate document index for each model and output width. Keep the existing Omni index until the new model has been evaluated on the target workload.
+
+**First run.** Both teachers preferred the labeled positive on 1,020 of 1,024 groups and disagreed strictly on only five. The table shows mean nDCG@10 across three seeds with simulated Q8 rounding at 256 dimensions. The final column uses the actual seed-42 Q4 package on 457 EOS Code queries.
+
+| Training signal | SciFact | NFCorpus | FiQA | Native EOS Code Q4 |
+|---|---:|---:|---:|---:|
+| Labels alone | 0.43887 | 0.18901 | 0.08401 | 0.6288 |
+| Constant confidence | 0.43696 | 0.19009 | 0.08394 | 0.6291 |
+| Inkling + Qwen4 | 0.43719 | 0.19035 | 0.08380 | 0.6317 |
+
+All three Q4 packages are 2.32 MB. The two teachers gave no consistent advantage on this sample. Before increasing the scoring budget, test more difficult negatives the current retriever confuses with the correct document.
+
+### Optional Omni initialization from Inkling 2 Mini Base and Qwen4
+
+For a public-only T4 experiment, run [the standalone Colab notebook](eos_omni_inkling_qwen4_colab.ipynb). It needs no checkout or Drive mount. It uses AllNLI training triplets, compares single donors with a joint projection and a random control, and exports weights plus SciFact and NFCorpus scores. The checkout workflow below instead uses the existing teacher cache and can train on code.
+
+**Pilot result.** Keep the existing Omni model as the default. After two epochs on 65,536 public training triplets, the combined table led the Inkling-only table on EOS Code. Inkling alone led that pair on the other three sets. The [current Omni 256 Q8](https://huggingface.co/M31-Labs/eos-embed-omni/tree/038dff5c16ffadfa12bbf85c41153c2391772cb4) scored higher throughout. These are native EOS nDCG@10 scores from `eval-retrieval-static --top-k 100`. Both new models used whitening and training-only IDF. The notebook's Python approximation can differ slightly. Treat these as development scores from a single seed.
+
+| Static model | MB | EOS Code (457 queries) | Semantic Code (33) | SciFact (300) | NFCorpus (323) |
+|---|---:|---:|---:|---:|---:|
+| Current Omni Q8 | 8.23 | 0.7729 | 0.8318 | 0.5117 | 0.2435 |
+| Inkling Q8 | 8.23 | 0.6476 | 0.7819 | 0.4740 | 0.2113 |
+| Inkling + Qwen4 Q8 | 8.23 | 0.6564 | 0.7566 | 0.4667 | 0.2048 |
+| Inkling Q4 | 4.33 | 0.6498 | 0.7537 | 0.4721 | 0.2136 |
+| Inkling + Qwen4 Q4 | 4.33 | 0.6473 | 0.7397 | 0.4697 | 0.2106 |
+
+For a small research package, use the notebook's `inkling-65k` export with `--weight-dtype q4`. It led the two Q4 packages on all four splits. This pilot did not include a Q4 version of the current Omni model.
+
+[Inkling 2 Mini Base](https://huggingface.co/thinkingmachines/Inkling-2-Mini-Base/tree/b733a3f3232b24bf3f8015d80ca16705d972d40a) is a multimodal causal checkpoint. Its 24 physical decoder layers run 48 times in total because layers 6 through 17 run three times each. It routes eight of 128 experts. [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c06f0c19d9411aba77f8d5948f69ae825c7161cb/config.json) uses 40 layers with linear and full attention, eight of 256 routed experts, and a separate n-gram lookup. Their vocabularies, hidden widths and attention operations differ. Neither model supplies a ready-made retrieval head.
+
+[`build_omni_seed.py`](build_omni_seed.py) transfers just the two input tables. Each source tokenizer independently encodes the same student WordPiece strings. The builder averages the subtokens for each spelling, balances plain and space-prefixed word starts, and strips the continuation marker from suffixes. It centers and normalizes each source separately, concatenates the two views, and fits one PCA projection. The static model pools these projected vectors. The optional BERT starts with the projected word embeddings and new contextual layers. Neither output inherits vision, generative reasoning, long context, expert routing or looped execution. Retain `seed.json` with the outputs to identify the source weights and vocabulary.
+
+Run from the EOS checkout with the ML dependencies above. The first run needs about 2 GB of local cache space for the BF16 tables and tokenizers. The downloader verifies the [pinned hashes](omni_sources.py) and rejects servers that ignore byte ranges. Omit `--download` for offline reuse. The cache accepts the EOS Qwen4 layout under its revision directory.
+
+```bash
+seed="$FOUNDRY/omni-both-256"
+python3 scripts/colab/build_omni_seed.py --download --cache-dir ./runs/omni-cache \
+  --source both --dim 256 --layers 2 --heads 4 --output-dir "$seed"
+./eos import-static-embedder --source "$seed/static_export" --weight-dtype q8 \
+  --out "$seed/seed-q8.mll" --json
+./eos eval-retrieval-static --json "$seed/seed-q8.mll" "$FOUNDRY/beir/scifact"
+```
+
+Use an empty output directory per run. Repeat with `--source random`, `inkling` and `qwen4` at the same width, vocabulary, pooling and evaluation settings. The untrained random control measures the benefit of word overlap alone. The default is [BERT uncased](https://huggingface.co/google-bert/bert-base-uncased/blob/86b5e0934494bd15c9632b12f734a8a67f723594/vocab.txt). Use `--vocab` for an EOS uncased WordPiece vocabulary.
+
+Try `--whiten` to equalize variance along the projected axes. For static pooling, `--idf-corpus` downweights frequent tokens using the query and positive or document fields of a training JSONL file. Keep held-out data out of this input. The notebook computes its IDF over all three fields of its training triplets.
+
+Train either student on the leakage-filtered cache from Step A. Full training matters because the contextual blocks start at random. Use `--num-layers 0` to keep the full chosen depth. Use the same seed directory when resuming.
+
+```bash
+python3 scripts/colab/distill_eos_embed_v2.py --mode static \
+  --static-init "$seed/static_export" --static-dim 256 \
+  --teacher-cache "$FOUNDRY/teacher_cache" --output-dir "$FOUNDRY/omni-static-trained"
+python3 scripts/colab/distill_eos_embed_v2.py --mode mini \
+  --student-model "$seed/hf_bert" --num-layers 0 --pooling masked_mean \
+  --teacher-cache "$FOUNDRY/teacher_cache" --output-dir "$FOUNDRY/omni-2l-trained"
+./eos import-static-embedder --source "$FOUNDRY/omni-static-trained/static_export" \
+  --weight-dtype q8 --out "$FOUNDRY/omni-static-trained/model-q8.mll"
+./eos import-pretrained-bert --source "$FOUNDRY/omni-2l-trained/hf_bert_export" \
+  --verify-weights --weight-dtype q8 --package-out "$FOUNDRY/omni-2l-trained/model-q8.mll"
+```
+
+For a second mini run, pass `--share-encoder-layers` with a fresh multi-layer Omni seed and a new output directory. This reuses one BERT block across the chosen depth during full-parameter training. The EOS importer still needs a copy per logical layer, so this experiment saves optimizer memory but leaves package size and pass count unchanged. It excludes LoRA and DFlash.
+
+To compare static students with identical teacher rows and native Q8 scoring, use [the trial runner](run_omni_seed_trial.py). It records the binary and shard hashes, seed manifests, import reports and full metric JSON. Use a fresh output directory and filter both input corpora against every evaluation split before training.
+
+```bash
+python3 scripts/colab/run_omni_seed_trial.py --eos ./eos --cache-dir ./runs/omni-cache --download \
+  --teacher-cache "$FOUNDRY/teacher_cache" --idf-corpus "$FOUNDRY/corpus/train_filtered.jsonl" \
+  --baseline "$FOUNDRY/eos-embed-omni-static-256-q8.mll" \
+  --eval-dir "$FOUNDRY/beir/scifact" --eval-dir "$FOUNDRY/beir/nfcorpus" \
+  --out "$FOUNDRY/omni-seed-comparison"
+```
+
+To distill contextual Qwen4 judgments into **any** existing static, mini, or decoder student, start a [local EOS Qwen4 server](../../docs/qwen4-serving.md#scoring-and-streaming). In Step A replace the reranker option with `--qwen4-port 8088 --rerank-teacher qwen4-35b-a3b`, adjusting the port and alias to match the server. Use a fresh output directory. The dense teacher stays in place. Each candidate gets one local reference request with two single-token choices. The reranker logit is log P(A) minus log P(B), where A means relevant. This is an experimental relevance signal. Compare it with the cross-encoder on the same held-out queries before scaling up. Keep the same prompt, model, data and shard settings on resume.
+
+Run `python3 scripts/colab/test_omni_seed.py -v` with the ML dependencies for offline checks including both one-step training paths.
+
 ### Step B1 — Distill Eos Embed v2 (`--mode static` -> `StaticEmbedder`)
 
 ```bash
@@ -200,12 +301,12 @@ go build -o /tmp/eos ./cmd/eos
 
 ### Static Embedder (`--mode static`)
 
-Use `./embed_static/static_export/` (`eos_static_embedder.safetensors`, `eos_static_embedder_weights.json`, and `vocab.json`) with Eos `StaticEmbedder` loader/importer, then seal with `eos export-mll`:
+Import the table, weights and vocabulary directly into a sealed EOS package.
 
 ```bash
-# Ingest static_export/ via your StaticEmbedder import path and seal:
-/tmp/eos export-mll ./dist/eos-embed-v2-static.mll ./dist/eos-embed-v2-static.sealed.mll
-/tmp/eos inspect ./dist/eos-embed-v2-static.sealed.mll
+/tmp/eos import-static-embedder --source ./embed_static/static_export --weight-dtype q8 \
+  --out ./dist/eos-embed-v2-static.sealed.mll --json
+/tmp/eos embed-static --json ./dist/eos-embed-v2-static.sealed.mll "vector search"
 ```
 
 ### Causal Coder LM (`train_eos_coder.py`)
@@ -229,6 +330,65 @@ To run **`Eos-Needle-396M` (`44` logical layers)** pretraining, optional `Inklin
 
 - [eos_needle_foundry_colab.ipynb](eos_needle_foundry_colab.ipynb)
 
+## Qwen4-35B-A3B serving with GPU-resident experts
+
+[eos_qwen4_resident_serve_colab.ipynb](eos_qwen4_resident_serve_colab.ipynb) loads the packed expert bank into CUDA memory once and checks incremental HTTP generation. The cell defaults to Q4 on an A100. It uses the cache from the earlier native notebook on the same VM, checks a warm streaming request, and leaves the service running on loopback.
+
+Build `eos-qwen4-resident-linux-amd64` with `CGO_ENABLED=0 go build -o eos-qwen4-resident-linux-amd64 ./cmd/eos`. Set the notebook's Drive file ID and SHA-256 to match the uploaded executable. To run the same path locally, prepare the desired expert format and point `eos serve` at its cache.
+
+```bash
+eos qwen4 prepare --cache /path/to/cache --expert-formats tq3
+eos serve --qwen4-cache /path/to/cache --qwen4-expert-format tq3 \
+  --qwen4-expert-storage gpu --qwen4-dense-format q4 --listen 127.0.0.1:8080
+```
+
+Use `q4` to prepare and serve the 16.875 GiB Q4 expert bank. TQ3 stores the same bank in 12.1875 GiB with FP32 norms. Eos can keep the same 3-bit weight codes and store the norms in 8 bits, bringing the bank to 11.4844 GiB. Eos selects the smaller layout when GPU memory is tight. Pass `--qwen4-tq3-norm-bytes 1` to force 8-bit norms or `--qwen4-tq3-norm-bytes 4` to force FP32 norms. Allow extra GPU memory for the driver and execution workspace.
+
+Dense projections, routing, and sequence state run on the CPU. Pass `--ngram-on-disk` during preparation to store the full n-gram table for offline generation.
+
+`/v1/info` reports the startup expert transfers, resident weight bytes, and expert transfers during generation. Resident mode uploads weights at startup and transfers route IDs, coefficients, and activations as requests run.
+
+### Matched A100 comparison
+
+`bench_qwen4_resident.py` runs Q4 and TQ3 one after the other on an A100 using the same Eos executable, decoder precision, checkpoint revision, and request set. It forces 8-bit norms for TQ3 and verifies the startup and runtime expert transfer counters in each run. It times warm streaming HTTP requests and samples device memory throughout the run.
+
+The quality check ranks answer letters on the 100 tinyARC test questions and scores 12 fixed WikiText-103 raw test excerpts. The report records exact dataset hashes, paired answers, and token-weighted perplexity over those excerpts. Eos computes the log probabilities with its decoder.
+
+`POST /v1/score` accepts an `input` string and an optional `model` alias. With no `continuations`, `logprobs` holds the log probability of each token after the first, conditioned on its preceding tokens. With `continuations`, each string must append one distinct token to the encoded input. The server returns one next-token log probability per continuation, in request order, using the same prompt pass.
+
+## Qwen4-35B-A3B native T4 generation
+
+[eos_qwen4_35ba3b_native_colab.ipynb](eos_qwen4_35ba3b_native_colab.ipynb) runs all 40 text layers through Eos on a T4. It checks the CUDA driver before preparing the checkpoint and stages eight selected experts at a time in a 13.5 MiB GPU weight buffer. The notebook uses host RAM for the 16.875 GiB packed expert bank when memory permits, and otherwise reads selected pages from the VM disk. The dense projections, attention, routing, and token generation run in Go on the CPU. The notebook writes logs and a report to `MyDrive/eos-needle-foundry/qwen4-native-t4`.
+
+Build the Linux amd64 `eos-qwen4-paged-linux-amd64` executable with `CGO_ENABLED=0 go build -o eos-qwen4-paged-linux-amd64 ./cmd/eos`. Put it in `MyDrive/eos-needle-foundry` and set the notebook's Drive file ID and executable digest. The notebook uses the Drive API for the executable and the reports. If Google sign-in fails, upload the executable in the notebook's browser file picker. The CUDA path uses the NVIDIA driver and the kernels embedded in the Go binary.
+
+```bash
+./eos-qwen4-paged-linux-amd64 qwen4 gpu-check
+./eos-qwen4-paged-linux-amd64 qwen4 prepare --cache /content/eos-qwen4
+./eos-qwen4-paged-linux-amd64 qwen4 generate --cache /content/eos-qwen4 \
+  --backend cuda --prompt 'The capital of France is' --max-tokens 12
+```
+
+Preparation downloads about 70 GB and keeps about 24 GB on disk. Use `--expert-storage disk --dense-format q4` to generate on a standard-RAM runtime. Add `--ngram-on-disk` during preparation to save the roughly 41 GB n-gram table and run offline. The default cache fetches the n-gram rows it needs. A local GPU smoke test can use `--dense-only` during preparation and `--stream-experts` during generation to fetch selected checkpoint slices on demand.
+
+## Qwen4-35B-A3B native Go layer
+
+[eos_qwen4_native_layer_colab.ipynb](eos_qwen4_native_layer_colab.ipynb) runs the first Qwen4 decoder layer for three tokens on the Colab CPU. It reads about 230 MB of pinned checkpoint ranges on a cold run. The warm FP32 and Q4 expert runs record elapsed time, peak process RSS, expert selection, and hidden-state differences. A T4 High-RAM session can run this check with its CPU.
+
+The notebook expects `eos-qwen4-layer-linux-amd64` in `MyDrive/eos-needle-foundry`. Build it on Linux amd64 with `CGO_ENABLED=0 go build -o eos-qwen4-layer-linux-amd64 ./cmd/eos-qwen4-layer`. Update the notebook's executable digest when replacing the binary. Reports are stored in `MyDrive/eos-needle-foundry/qwen4-native-layer`.
+
+## Qwen4-35B-A3B gateway experiment
+
+[eos_qwen4_35ba3b_colab.ipynb](eos_qwen4_35ba3b_colab.ipynb) runs the pinned Q4 checkpoint on a Colab A100 with 40 GB or an H100. Its 35.18 GB download stays on the runtime disk. Put a Linux `eos` binary at `/content/eos-linux-amd64`, or save it as `eos-qwen4-colab-linux-amd64` in the notebook's `MyDrive/eos-needle-foundry` folder. A Go-only build is sufficient for the serving process.
+
+```bash
+CGO_ENABLED=0 go build -o eos-linux-amd64 ./cmd/eos
+./eos-linux-amd64 serve --lm-upstream qwen4-35b-a3b=http://127.0.0.1:8081 --listen 127.0.0.1:8080
+```
+
+Use the same `qwen4-35b-a3b` alias in the local OpenAI-compatible inference engine. Eos lists the model and provides chat, text completions, SSE streaming, and request counters. `upstream_openai` in `/v1/info` identifies the execution path. The notebook compares direct and Eos responses, exercises streaming, collects a syntax-checked Go-edit pilot, and saves its report and logs before stopping both processes.
+
+---
 
 ## 6. Unsupervised NeDO v1 Deformable Optimizer Foundry (`eos-nedo train` -> `eos-nedo import` -> `.mll`)
 

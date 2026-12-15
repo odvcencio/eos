@@ -1,0 +1,212 @@
+{
+  "nanoclimatefever_corpus": {
+    "repo": "zeta-alpha-ai/NanoClimateFEVER",
+    "rev": "96741bfa30b9f56db8c9eb7d08e775ed6474f206",
+    "path": "corpus/train-00000-of-00001.parquet",
+    "bytes": 3331342,
+    "sha256": "378d60ec0606cf718ff57163bbcac61a384876743fde268c8ea11130365ed09f"
+  },
+  "nanoclimatefever_rel": {
+    "repo": "zeta-alpha-ai/NanoClimateFEVER",
+    "rev": "96741bfa30b9f56db8c9eb7d08e775ed6474f206",
+    "path": "qrels/train-00000-of-00001.parquet",
+    "bytes": 3770,
+    "sha256": "7bda449ec7e1965490bb862bae3d8c0f419b5611de561c7fd4ce7d7274b843ac"
+  },
+  "nanoclimatefever_queries": {
+    "repo": "zeta-alpha-ai/NanoClimateFEVER",
+    "rev": "96741bfa30b9f56db8c9eb7d08e775ed6474f206",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 7569,
+    "sha256": "3e16e686f11820189c9a56f9256ede4c7b514aeb38c7889cf252c4852e01c5a4"
+  },
+  "nanofever_corpus": {
+    "repo": "zeta-alpha-ai/NanoFEVER",
+    "rev": "a8bfdf1bf15181167a7e22e69cf8754bdea9b4c8",
+    "path": "corpus/train-00000-of-00001.parquet",
+    "bytes": 3930640,
+    "sha256": "27030417f0df4af2f762bae0477215ea7c5df28ce4f2944df8847f57defd05ad"
+  },
+  "nanofever_rel": {
+    "repo": "zeta-alpha-ai/NanoFEVER",
+    "rev": "a8bfdf1bf15181167a7e22e69cf8754bdea9b4c8",
+    "path": "qrels/train-00000-of-00001.parquet",
+    "bytes": 2730,
+    "sha256": "cf09be06c30eeb422b688a6af06fcb15110549e7eb7d4df61082c5ba4ed3cf6f"
+  },
+  "nanofever_queries": {
+    "repo": "zeta-alpha-ai/NanoFEVER",
+    "rev": "a8bfdf1bf15181167a7e22e69cf8754bdea9b4c8",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 3881,
+    "sha256": "f3741586cc44563a481b3d12891d46cf33266125cf91f6ddc2ff0d21c82bc9d5"
+  },
+  "nanohotpotqa_corpus": {
+    "repo": "zeta-alpha-ai/NanoHotpotQA",
+    "rev": "d79c0cdda980aba54842756770928035e1b61a51",
+    "path": "corpus/train-00000-of-00001.parquet",
+    "bytes": 1247690,
+    "sha256": "ba6b24a43534da33144886762af4984dadcd54c8969deeb3cf6689d9fd3174b9"
+  },
+  "nanohotpotqa_rel": {
+    "repo": "zeta-alpha-ai/NanoHotpotQA",
+    "rev": "d79c0cdda980aba54842756770928035e1b61a51",
+    "path": "qrels/train-00000-of-00001.parquet",
+    "bytes": 3424,
+    "sha256": "22cdc93f1f37ad3c39b1a94f902c115e79d2f0fe349d77ab960d80cdd5444be5"
+  },
+  "nanohotpotqa_queries": {
+    "repo": "zeta-alpha-ai/NanoHotpotQA",
+    "rev": "d79c0cdda980aba54842756770928035e1b61a51",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 6431,
+    "sha256": "6b65aa944e0d12f9e9996a78fe6f3348c06c169da42cc85d6d4004eff9811890"
+  },
+  "nanomsmarco_corpus": {
+    "repo": "zeta-alpha-ai/NanoMSMARCO",
+    "rev": "7b8ff22f2771dc65ac5b439f222eb19a1f56abda",
+    "path": "corpus/train-00000-of-00001.parquet",
+    "bytes": 1115821,
+    "sha256": "98a9e3acf124ede0af69e2691843321568a653207c615d648c3f79e8b92b8c2f"
+  },
+  "nanomsmarco_rel": {
+    "repo": "zeta-alpha-ai/NanoMSMARCO",
+    "rev": "7b8ff22f2771dc65ac5b439f222eb19a1f56abda",
+    "path": "qrels/train-00000-of-00001.parquet",
+    "bytes": 2095,
+    "sha256": "e804d7e5f0e90c9c06fd8d187fa6989efb9e041eef0000cd732928ca04b1174e"
+  },
+  "nanomsmarco_queries": {
+    "repo": "zeta-alpha-ai/NanoMSMARCO",
+    "rev": "7b8ff22f2771dc65ac5b439f222eb19a1f56abda",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 3219,
+    "sha256": "c61105bc59b5b7dfef6c03cdee008ff6b6ddba0c4f13d3f09807689ddb8efebd"
+  },
+  "nanonq_corpus": {
+    "repo": "zeta-alpha-ai/NanoNQ",
+    "rev": "77540146379abf95df8326a3c5bb9eb21c7146c3",
+    "path": "corpus/train-00000-of-00001.parquet",
+    "bytes": 1776094,
+    "sha256": "0a23818bfb7f8eeb0aa3c6db6dcd629122adeb1db9ee74a7344b0b17405d06f5"
+  },
+  "nanonq_rel": {
+    "repo": "zeta-alpha-ai/NanoNQ",
+    "rev": "77540146379abf95df8326a3c5bb9eb21c7146c3",
+    "path": "qrels/train-00000-of-00001.parquet",
+    "bytes": 2020,
+    "sha256": "ec0344cbf2075407a0472ab1cc91186b42a0ca5387f4b0af92cb260b19d8b6f5"
+  },
+  "nanonq_queries": {
+    "repo": "zeta-alpha-ai/NanoNQ",
+    "rev": "77540146379abf95df8326a3c5bb9eb21c7146c3",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 3658,
+    "sha256": "fbcbcff5d8a537e68075a891b565c1891b51c0bcbac4556ed97ff48aa8cebc5b"
+  },
+  "nanoquoraretrieval_corpus": {
+    "repo": "zeta-alpha-ai/NanoQuoraRetrieval",
+    "rev": "2ab2d73e6c862026282808b913a34f4136928545",
+    "path": "corpus/train-00000-of-00001.parquet",
+    "bytes": 229172,
+    "sha256": "d58cbcea8c2cfaba79b3da37c1d6ebd0ab6f692ff17c783e832e1bd1a98198f3"
+  },
+  "nanoquoraretrieval_rel": {
+    "repo": "zeta-alpha-ai/NanoQuoraRetrieval",
+    "rev": "2ab2d73e6c862026282808b913a34f4136928545",
+    "path": "qrels/train-00000-of-00001.parquet",
+    "bytes": 2266,
+    "sha256": "cad732a7ae59eca75c0a1e00b541bcce1b4e7ede989761363a1d4188a5f33f00"
+  },
+  "nanoquoraretrieval_queries": {
+    "repo": "zeta-alpha-ai/NanoQuoraRetrieval",
+    "rev": "2ab2d73e6c862026282808b913a34f4136928545",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 3918,
+    "sha256": "cd353dbc4baa746dcc5c5278b704a22dfaf2491d22b32a02c142e47be72412e8"
+  },
+  "nanodbpedia_corpus": {
+    "repo": "zeta-alpha-ai/NanoDBpedia",
+    "rev": "438f1c25129f05db6238699b5afdc9c6b58d2096",
+    "path": "corpus/train-00000-of-00001.parquet",
+    "bytes": 1479972,
+    "sha256": "fef96954e4a6f504b344e00d3e2da9b2cc4ae2df9fcfe9fe92ad03b2138ba6bc"
+  },
+  "nanodbpedia_rel": {
+    "repo": "zeta-alpha-ai/NanoDBpedia",
+    "rev": "438f1c25129f05db6238699b5afdc9c6b58d2096",
+    "path": "qrels/train-00000-of-00001.parquet",
+    "bytes": 23171,
+    "sha256": "139921c4abadda2183102080fd3070228871b60a31e8d45303331d4210f0e573"
+  },
+  "nanodbpedia_queries": {
+    "repo": "zeta-alpha-ai/NanoDBpedia",
+    "rev": "438f1c25129f05db6238699b5afdc9c6b58d2096",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 3546,
+    "sha256": "7cdf62ac0270cafbc3ae927c731c9b366ef3bf6718ee4ccfd38685753ec42585"
+  },
+  "nanotouche2020_corpus": {
+    "repo": "zeta-alpha-ai/NanoTouche2020",
+    "rev": "0d2f26ed8c5ad309f95c7f9499c70a40e140fccd",
+    "path": "corpus/train-00000-of-00001.parquet",
+    "bytes": 7265307,
+    "sha256": "2733ae6fd21c473ffabe7bffdc4d5780c1ceacfd4b084e208e375363d184cb02"
+  },
+  "nanotouche2020_rel": {
+    "repo": "zeta-alpha-ai/NanoTouche2020",
+    "rev": "0d2f26ed8c5ad309f95c7f9499c70a40e140fccd",
+    "path": "qrels/train-00000-of-00001.parquet",
+    "bytes": 17746,
+    "sha256": "7c9399a80c7c0c8c115140d39dc8580d77c9c72289cb13387a34d0ebc40bde87"
+  },
+  "nanotouche2020_queries": {
+    "repo": "zeta-alpha-ai/NanoTouche2020",
+    "rev": "0d2f26ed8c5ad309f95c7f9499c70a40e140fccd",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 3348,
+    "sha256": "0bc4d782e7786cdbac17dbd240ccd034d132de15c0c82a062964b5ddb35ca040"
+  },
+  "quora_corpus": {
+    "repo": "mteb/quora",
+    "rev": "7f060c1bdc9b3d5161eecc05aa59921bca4dd185",
+    "path": "corpus.jsonl",
+    "bytes": 54969064,
+    "sha256": "897ad69163fa1963a359b0a61a0122360171964a342bb64a5377e4cd230f8669"
+  },
+  "quora_rel": {
+    "repo": "mteb/quora",
+    "rev": "7f060c1bdc9b3d5161eecc05aa59921bca4dd185",
+    "path": "qrels/test.tsv",
+    "bytes": 255698,
+    "sha256": "3c5b3e6bd9a26ecf67271bf0f856aa87cc4e71fa3665b32cc0ec906d7711fddb"
+  },
+  "quora_queries": {
+    "repo": "mteb/quora",
+    "rev": "7f060c1bdc9b3d5161eecc05aa59921bca4dd185",
+    "path": "queries.jsonl",
+    "bytes": 1220859,
+    "sha256": "6118440a0d51713c984d1fce8c0f0dabd7b1c99cffee0751bca6c0e81b031e28"
+  },
+  "touche2020_corpus": {
+    "repo": "mteb/touche2020",
+    "rev": "a34f9a33db75fa0cbb21bb5cfc3dae8dc8bec93f",
+    "path": "corpus.jsonl",
+    "bytes": 690585815,
+    "sha256": "e7ac162f523460d495fc5620b441756278c15ff8a938d5b0b45eb5a3d2bb20a3"
+  },
+  "touche2020_rel": {
+    "repo": "mteb/touche2020",
+    "rev": "a34f9a33db75fa0cbb21bb5cfc3dae8dc8bec93f",
+    "path": "qrels/test.tsv",
+    "bytes": 101349,
+    "sha256": "cfaaa2e7820ae9a6913d2e6fe1bd23c8c8b2c4c7ecf102e780704344e35bc4e6"
+  },
+  "touche2020_queries": {
+    "repo": "mteb/touche2020",
+    "rev": "a34f9a33db75fa0cbb21bb5cfc3dae8dc8bec93f",
+    "path": "queries.jsonl",
+    "bytes": 3393,
+    "sha256": "be4d52ee9a025d16985f1ba076e4121084f8579187c4ab4ba140853f6758d27d"
+  }
+}

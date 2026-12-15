@@ -16,15 +16,33 @@ type Decl interface {
 
 // ParamDecl declares an externally bound model parameter.
 type ParamDecl struct {
-	Name      string
-	Type      TypeRef
-	Binding   string
-	Trainable bool
-	Span      Span
+	Name        string
+	Type        TypeRef
+	Binding     string
+	Trainable   bool
+	STE         bool
+	Frozen      bool
+	LoRARank    int
+	LoRAAlpha   float64
+	HasLoRA     bool
+	QuantScheme string
+	Span        Span
 }
 
 func (d *ParamDecl) declNode()      {}
 func (d *ParamDecl) DeclSpan() Span { return d.Span }
+
+// ConstDecl declares a compile-time constant numeric value.
+type ConstDecl struct {
+	Name    string
+	Type    TypeRef
+	HasType bool
+	Value   string
+	Span    Span
+}
+
+func (d *ConstDecl) declNode()      {}
+func (d *ConstDecl) DeclSpan() Span { return d.Span }
 
 // CallableKind identifies a top-level callable declaration.
 type CallableKind string

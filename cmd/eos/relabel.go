@@ -11,18 +11,18 @@ import (
 )
 
 type relabelTeacherNegativesManifest struct {
-	Schema     string                                       `json:"schema"`
-	CreatedUTC string                                       `json:"created_utc"`
-	InputJSONL string                                       `json:"input_jsonl"`
-	PoolJSONL  string                                       `json:"pool_jsonl,omitempty"`
-	OutputJSONL string                                      `json:"output_jsonl"`
-	PromoteMin float64                                      `json:"promote_min"`
-	PromoteSlack float64                                    `json:"promote_slack"`
-	PromoteCap int                                          `json:"promote_cap"`
-	NegativeMax float64                                     `json:"negative_max"`
-	NegativesPerRow int                                     `json:"negatives_per_row"`
-	EmitPairs  bool                                         `json:"emit_pairs"`
-	Summary    eosruntime.RelabelTeacherNegativesSummary    `json:"summary"`
+	Schema          string                                    `json:"schema"`
+	CreatedUTC      string                                    `json:"created_utc"`
+	InputJSONL      string                                    `json:"input_jsonl"`
+	PoolJSONL       string                                    `json:"pool_jsonl,omitempty"`
+	OutputJSONL     string                                    `json:"output_jsonl"`
+	PromoteMin      float64                                   `json:"promote_min"`
+	PromoteSlack    float64                                   `json:"promote_slack"`
+	PromoteCap      int                                       `json:"promote_cap"`
+	NegativeMax     float64                                   `json:"negative_max"`
+	NegativesPerRow int                                       `json:"negatives_per_row"`
+	EmitPairs       bool                                      `json:"emit_pairs"`
+	Summary         eosruntime.RelabelTeacherNegativesSummary `json:"summary"`
 }
 
 func runRelabelTeacherNegatives(args []string) error {
@@ -181,15 +181,15 @@ func writeRelabeledPairRows(path string, rows []eosruntime.EmbeddingTextHardNega
 }
 
 type sampleCorpusNegativesManifest struct {
-	Schema     string                                    `json:"schema"`
-	CreatedUTC string                                    `json:"created_utc"`
-	DatasetDir string                                    `json:"dataset_dir"`
-	Split      string                                    `json:"split"`
-	PerQuery   int                                       `json:"per_query"`
-	Seed       int64                                     `json:"seed"`
-	Source     string                                    `json:"source"`
-	OutputJSONL string                                   `json:"output_jsonl"`
-	Summary    eosruntime.SampleCorpusNegativesSummary   `json:"summary"`
+	Schema      string                                  `json:"schema"`
+	CreatedUTC  string                                  `json:"created_utc"`
+	DatasetDir  string                                  `json:"dataset_dir"`
+	Split       string                                  `json:"split"`
+	PerQuery    int                                     `json:"per_query"`
+	Seed        int64                                   `json:"seed"`
+	Source      string                                  `json:"source"`
+	OutputJSONL string                                  `json:"output_jsonl"`
+	Summary     eosruntime.SampleCorpusNegativesSummary `json:"summary"`
 }
 
 func runSampleCorpusNegatives(args []string) error {

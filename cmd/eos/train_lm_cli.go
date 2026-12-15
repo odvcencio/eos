@@ -97,6 +97,7 @@ func runTrainByteBPE(args []string) error {
 
 func runTrainLM(args []string) error {
 	fs := flag.NewFlagSet("train-lm", flag.ContinueOnError)
+	device := fs.String("device", "cuda", "training backend: cuda, metal or vulkan")
 	fs.SetOutput(flag.CommandLine.Output())
 	var corpusPaths csvStringFlag
 	fs.Var(&corpusPaths, "corpus", "training corpus JSONL or text path (repeatable or comma-separated)")
@@ -126,13 +127,24 @@ func runTrainLM(args []string) error {
 	swa := fs.Int("swa", 0, "sliding window attention size (0 = global attention)")
 	globalStride := fs.Int("global-stride", 0, "every N-th logical layer uses full global attention when --swa > 0")
 	softcap := fs.Float64("softcap", 0, "optional final logit softcap (> 0)")
+	qkNorm := fs.Bool("qk-norm", false, "enable per-head QK-RMSNorm before RoPE (stabilizes deep/looped high-LR training)")
+	qatQ4 := fs.Bool("qat-q4", false, "enable native group-wise Q4 STE weight fake-quantization during training")
+	ropeScale := fs.Float64("rope-scale", 1.0, "RoPE position scaling factor for long-context extension (pos / rope_scale; 1.0 = standard)")
+	qatGroupSize := fs.Int("qat-group-size", 64, "quantization group size for --qat-q4")
+	docMask := fs.Bool("doc-mask", false, "isolate attention across EOS document boundaries inside packed sequences")
+	lrSchedule := fs.String("lr-schedule", "cosine", "learning rate schedule: cosine or wsd (warmup-stable-decay)")
+	wsdDecayFrac := fs.Float64("wsd-decay-frac", 0.15, "fraction of --total-steps spent decaying at end of WSD schedule (0 = plateau only)")
+	var valCorpusPaths csvStringFlag
+	fs.Var(&valCorpusPaths, "val-corpus", "optional held-out validation corpus JSONL or .etok shard path(s)")
+	evalEvery := fs.Int("eval-every", 0, "optional periodic validation eval interval in steps")
+	evalBatches := fs.Int("eval-batches", 8, "number of validation micro-batches per eval")
 	lr := fs.Float64("lr", 3e-4, "peak learning rate")
-	minLR := fs.Float64("min-lr", 0, "minimum cosine decay learning rate (0 = 0.1*lr)")
+	minLR := fs.Float64("min-lr", 0, "minimum decay learning rate (0 = 0.1*lr)")
 	weightDecay := fs.Float64("weight-decay", 0.01, "AdamW weight decay")
 	maxGradNorm := fs.Float64("max-grad-norm", 1.0, "gradient clip norm")
 	bf16 := fs.Bool("bf16", false, "enable BF16 Tensor Core training")
 	actCkpt := fs.Bool("act-ckpt", false, "enable per-layer activation checkpointing")
-	cudaGraph := fs.Bool("cuda-graph", false, "enable CUDA Graph capture/replay when --grad-accum=1")
+	cudaGraph := fs.Bool("cuda-graph", false, "enable CUDA Graph capture/replay (full step or micro-step accumulation)")
 	tieEmbed := fs.Bool("tie-embeddings", true, "tie tok_embed and lm_head weights")
 	maskPrompt := fs.Bool("mask-prompt", true, "mask FIM/edit prompt prefix tokens with target=-100")
 	ckptOut := fs.String("ckpt-out", "", "optional resumable checkpoint output path")
@@ -207,7 +219,12 @@ func runTrainLM(args []string) error {
 		return err
 	}
 
+	qatBits := 0
+	if *qatQ4 {
+		qatBits = 4
+	}
 	rep, err := eosruntime.RunNativeLMTraining(eosruntime.NativeLMTrainConfig{
+		Device:                  *device,
 		CorpusPaths:             corpusPaths,
 		TokenizerPath:           *tokenizerPath,
 		InitHFDir:               *initHF,
@@ -234,6 +251,16 @@ func runTrainLM(args []string) error {
 		SlidingWindowSize:       *swa,
 		GlobalLayerStride:       *globalStride,
 		FinalLogitSoftcap:       *softcap,
+		UseQKNorm:               *qkNorm,
+		QATBits:                 qatBits,
+		QATGroupSize:            *qatGroupSize,
+		UseDocMask:              *docMask,
+		RoPEScale:               *ropeScale,
+		LRSchedule:              *lrSchedule,
+		WSDDecayFrac:            *wsdDecayFrac,
+		ValCorpusPaths:          valCorpusPaths,
+		EvalEvery:               *evalEvery,
+		EvalBatches:             *evalBatches,
 		LearningRate:            float32(*lr),
 		MinLearningRate:         float32(*minLR),
 		WeightDecay:             float32(*weightDecay),

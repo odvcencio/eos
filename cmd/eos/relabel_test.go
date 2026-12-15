@@ -121,9 +121,9 @@ func TestRunRelabelTeacherNegativesPairsMode(t *testing.T) {
 	}
 	for _, line := range lines {
 		var row struct {
-			Source   string `json:"source"`
-			Query    string `json:"query"`
-			Positive string `json:"positive"`
+			Source    string   `json:"source"`
+			Query     string   `json:"query"`
+			Positive  string   `json:"positive"`
 			Negatives []string `json:"negatives"`
 		}
 		if err := json.Unmarshal([]byte(line), &row); err != nil {

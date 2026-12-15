@@ -1,0 +1,180 @@
+{
+  "train": {
+    "news": [
+      "What topic does this article cover?",
+      "Which category best fits this news story?",
+      "What is this article mainly about?",
+      "Tell me the subject of this news piece.",
+      "How would you classify this article?",
+      "What kind of news is this?",
+      "Give me the topic of the article below.",
+      "What section should this story go in?",
+      "Label this news article by topic.",
+      "What subject area does the story discuss?",
+      "Classify the topic in this piece.",
+      "What is the main theme of this news report?",
+      "Which topic is this article in?",
+      "Name the category for this story.",
+      "What does this article focus on?",
+      "Sort this news into the right topic.",
+      "What is being reported on here, by subject?",
+      "Identify the topic of this news article.",
+      "Put a topic label on this story.",
+      "What's the subject matter here?",
+      "What area does this news item belong to?",
+      "Classify this news item.",
+      "Which category is this article?",
+      "Choose a news topic.",
+      "Give this news article a topic.",
+      "What is the news category?",
+      "Label this headline.",
+      "Classify the news.",
+      "What type of news story is this?",
+      "What is the article's topic?",
+      "Find the category of this article."
+    ],
+    "review": [
+      "Is this review positive or negative?",
+      "What sentiment does this review express?",
+      "Tell me if this review is favorable or unfavorable.",
+      "How does the reviewer feel about it?",
+      "Is the writer happy with this product or movie?",
+      "Give the overall feeling of this review.",
+      "Is this a thumbs up or thumbs down review?",
+      "What is the tone of this review, good or bad?",
+      "Judge whether this review is positive or negative.",
+      "Does the reviewer like it or dislike it?",
+      "What attitude does this review show toward it?",
+      "Classify the sentiment in this review.",
+      "Is the opinion here favorable or not?",
+      "Would you call this review positive or negative?",
+      "What is the reviewer's verdict in feeling, good or bad?",
+      "Is this a good review or a bad review?",
+      "Tell me the sentiment of this movie or product review.",
+      "How positive is this review, or is it negative?",
+      "Say whether the review is approving or disapproving.",
+      "What mood toward the item does this review have?",
+      "Is the reviewer pleased or unhappy?",
+      "Give a positive or negative rating in words for this review.",
+      "Sentiment?",
+      "What is the sentiment?",
+      "Classify this review.",
+      "Label the review.",
+      "What is the sentiment of the review?",
+      "Give the review sentiment.",
+      "Sentiment of the text?",
+      "Give a sentiment label.",
+      "Sentiment analysis, please.",
+      "Classify the review."
+    ],
+    "pair": [
+      "Classify the news and the review in the order shown.",
+      "Give the news topic and review sentiment in document order.",
+      "Label the two texts in order.",
+      "Classify the article and review in order, separated by |.",
+      "Return the topic and sentiment in the order the two documents appear.",
+      "Classify each story or review from top to bottom. Use |.",
+      "Label each text by topic for news or sentiment for reviews. Keep the order.",
+      "In input order, tell me the article topic and the review sentiment.",
+      "Classify each document, first to last.",
+      "Return the review sentiment and news category in input order."
+    ]
+  },
+  "dev": {
+    "news": [
+      "Sort this article into a category.",
+      "What subject fits the article?",
+      "Which news section is best for this text?",
+      "Give a one-word news label."
+    ],
+    "review": [
+      "Find the sentiment of this text.",
+      "Is this reviewer for it or against it?",
+      "State the review's attitude.",
+      "What's the mood of this review?"
+    ],
+    "pair": [
+      "Assign a label to the news article and the review in reading order.",
+      "Give me the topic for news and the sentiment for reviews. Answer in the same sequence."
+    ]
+  },
+  "held": {
+    "news": [
+      "Classify the above article in one word.",
+      "What category is this news story?",
+      "Label this article for me.",
+      "Put a one-word topic on this piece.",
+      "Categorize this news item, please.",
+      "What subject does this story cover?",
+      "Give me the section for this article.",
+      "Tag this news article with one word.",
+      "Classify this report by subject.",
+      "One-word category for the story above?",
+      "Tell me what kind of news this is.",
+      "File this article under one heading."
+    ],
+    "review": [
+      "What is the sentiment of this review?",
+      "Classify the tone of the above review.",
+      "Label the sentiment here.",
+      "Give me one word for how this reviewer feels.",
+      "Say whether this review is favourable or unfavourable.",
+      "What opinion does this review express?",
+      "Categorize the review's sentiment.",
+      "One-word sentiment for this review, please.",
+      "Tell me the review's overall feeling.",
+      "Is the writer happy or unhappy here?",
+      "Classifiy the attitude in this review."
+    ],
+    "pair": [
+      [
+        "Classify the news article, then the review.",
+        "Classify the review, then the news article."
+      ],
+      [
+        "Give a one-word category for the story and a sentiment for the review.",
+        "Give a sentiment for the review and a one-word category for the story."
+      ],
+      [
+        "Label first the news story, then the review's sentiment.",
+        "Label first the review's sentiment, then the news story."
+      ],
+      [
+        "Categorize the article above and say how the review feels.",
+        "Give the sentiment of the review above and categorize the article."
+      ],
+      [
+        "For the pair shown, classify the story first and the review second.",
+        "For the pair shown, classify the review first and the story second."
+      ]
+    ]
+  },
+  "negative": [
+    "What is the definition of news in modern media studies?",
+    "How should I evaluate whether a news source is reliable?",
+    "What topics should a local newspaper cover to serve its community?",
+    "Why do some news outlets focus more on politics than culture?",
+    "How has the topic of climate change evolved in news coverage?",
+    "What makes a news story newsworthy?",
+    "How can I develop a habit of reading news critically?",
+    "What are the ethics of sensationalism in news reporting?",
+    "Why does the same news event get framed differently across outlets?",
+    "How should I approach a book review I disagreed with?",
+    "What advice do you have for writing a thoughtful movie review?",
+    "How can I stay positive while working through a difficult review at work?",
+    "What does positive reinforcement mean in psychology?",
+    "How can team morale stay positive during a stressful project?",
+    "What topics are commonly discussed in performance reviews?",
+    "Is sentiment in literature important to understand a narrator?",
+    "How does sentiment analysis differ from literary interpretation?",
+    "What role does public sentiment play in elections?",
+    "How should I interpret sentiment expressed in historical letters?",
+    "What is the difference between mood, tone, and sentiment in writing?",
+    "Which topics trend most often in financial news?",
+    "How can I choose a topic for a school news project?",
+    "What advice would you give for following breaking news responsibly?",
+    "How do I keep a conversation positive when discussing a harsh review?",
+    "What is the history of newspaper reviews of controversial topics?",
+    "How can I discern sentiment in a poem without formal analysis?"
+  ]
+}

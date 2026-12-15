@@ -35,8 +35,8 @@ const (
 // DelegateEngineConfig configures a DelegateEngine for routed LoRA surgical code editing.
 type DelegateEngineConfig struct {
 	Model             *DecoderModel
-	Qwen4Model        *Qwen4TextModel
-	Qwen4Fingerprints Qwen4NeedleFingerprints
+	RecurrentMoEModel        *RecurrentMoETextModel
+	RecurrentMoEFingerprints RecurrentMoENeedleFingerprints
 	Backend           DelegateBackend
 	Tokenizer         *HFBPETokenizer
 	Registry          *NeedleIndex
@@ -106,7 +106,7 @@ type DelegateEngine struct {
 	cacheOrder []string
 }
 
-// NewDelegateEngine initializes a DelegateEngine from an opened DecoderModel, Qwen4TextModel, DelegateBackend, or BaseModelPath.
+// NewDelegateEngine initializes a DelegateEngine from an opened DecoderModel, RecurrentMoETextModel, DelegateBackend, or BaseModelPath.
 func NewDelegateEngine(cfg DelegateEngineConfig) (*DelegateEngine, error) {
 	model := cfg.Model
 	tok := cfg.Tokenizer
@@ -118,11 +118,11 @@ func NewDelegateEngine(cfg DelegateEngineConfig) (*DelegateEngine, error) {
 		maxCache = defaultDelegateMaxCacheNeedles
 	}
 
-	if backendImpl == nil && cfg.Qwen4Model != nil {
+	if backendImpl == nil && cfg.RecurrentMoEModel != nil {
 		if tok == nil {
-			return nil, fmt.Errorf("Qwen4 delegate engine requires Tokenizer")
+			return nil, fmt.Errorf("RecurrentMoE delegate engine requires Tokenizer")
 		}
-		backendImpl = NewQwen4DelegateBackend(cfg.Qwen4Model, tok, maxCache, cfg.Qwen4Fingerprints)
+		backendImpl = NewRecurrentMoEDelegateBackend(cfg.RecurrentMoEModel, tok, maxCache, cfg.RecurrentMoEFingerprints)
 	}
 
 	if backendImpl == nil && model == nil && strings.TrimSpace(cfg.BaseModelPath) != "" {
@@ -137,7 +137,7 @@ func NewDelegateEngine(cfg DelegateEngineConfig) (*DelegateEngine, error) {
 		}
 	}
 	if backendImpl == nil && model == nil {
-		return nil, fmt.Errorf("delegate engine requires Model, Qwen4Model, Backend, or BaseModelPath")
+		return nil, fmt.Errorf("delegate engine requires Model, RecurrentMoEModel, Backend, or BaseModelPath")
 	}
 	if tok == nil && model != nil {
 		tok = model.Tokenizer
@@ -400,7 +400,7 @@ func (e *DelegateEngine) Delegate(ctx context.Context, req DelegateRequest) (Del
 
 	if e.backend != nil {
 		// Delegate routing to NeedleIndex (without touching dense DecoderLoRAAdapter conversion);
-		// Qwen4DelegateBackend owns per-session GPU adapter leases and runs B=8 Activated LoRA TTC.
+		// RecurrentMoEDelegateBackend owns per-session GPU adapter leases and runs B=8 Activated LoRA TTC.
 		qwenMaxNeedles := req.MaxNeedles
 		if qwenMaxNeedles <= 0 {
 			qwenMaxNeedles = 3 // Astra's B=8 ensemble: 2 samples each from top 3 compatible Needles

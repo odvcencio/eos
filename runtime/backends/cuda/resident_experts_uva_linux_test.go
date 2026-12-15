@@ -15,9 +15,9 @@ import (
 	"m31labs.dev/turboquant"
 )
 
-func TestQwen4CUDAResidentExpertsUVASpillParity(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDAResidentExpertsUVASpillParity(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const (
 		hidden  = 256
@@ -178,6 +178,82 @@ func TestQwen4CUDAResidentExpertsUVASpillParity(t *testing.T) {
 		}
 		checkParity("uvaBanks=2", uva)
 	})
+
+	for _, tc := range []struct {
+		name string
+		tile int
+	}{
+		{"shared_memory_down_prefill", 16},
+		{"shared_memory_down_prefill_tile32", 32},
+		{"shared_memory_down_prefill_tile40", 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const tokens = residentUVADownPrefillMinTokens + 9
+			const wide = residentUVADownPrefillWidth
+			var wideBanks [layers][2][]byte
+			for layer := range wideBanks {
+				wideBanks[layer][0] = makeBank(packing.MatrixBytes(2*wide, hidden), 2*wide*hidden*3/8)
+				wideBanks[layer][1] = makeBank(packing.MatrixBytes(hidden, wide), hidden*wide*3/8)
+			}
+			readWide := func(layer int, down bool) ([]byte, error) {
+				if down {
+					return wideBanks[layer][1], nil
+				}
+				return wideBanks[layer][0], nil
+			}
+			newModel := func(pinned, tile int) *ResidentExperts {
+				t.Helper()
+				model, err := NewResidentExpertsWithUVABanks(context.Background(), 0, hidden, wide, topK,
+					layers, experts, packing, spec, readWide, 1, 0, pinned)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := model.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				if err := model.EnableTQ3PrefillWithTile(tokens, tile); err != nil {
+					t.Fatal(err)
+				}
+				return model
+			}
+			reference, shared := newModel(0, 16), newModel(2, tc.tile)
+			deviceBytes := shared.Stats().TotalDeviceBufferBytes
+			input := make([]float32, tokens*hidden)
+			for i := range input {
+				input[i] = rng.Float32()*2 - 1
+			}
+			routes := make([]backend.ExpertRoute, tokens*topK)
+			want, got := make([]float32, len(input)), make([]float32, len(input))
+			for expertPair := range 2 {
+				for token := range tokens {
+					routes[token*topK] = backend.ExpertRoute{Expert: 2 * expertPair, Weight: 0.6}
+					routes[token*topK+1] = backend.ExpertRoute{Expert: 2*expertPair + 1, Weight: 0.4}
+				}
+				for layer := range layers {
+					if err := reference.ForwardResidentBlock(layer, want, input, routes); err != nil {
+						t.Fatal(err)
+					}
+					if err := shared.ForwardResidentBlock(layer, got, input, routes); err != nil {
+						t.Fatal(err)
+					}
+					for i := range want {
+						if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+							t.Fatalf("expert pair %d layer %d output %d: got %g, want %g", expertPair, layer, i, got[i], want[i])
+						}
+					}
+				}
+			}
+			stats := shared.Stats()
+			if stats.PrefillUVASharedDownBanks != 4 {
+				t.Fatalf("used shared memory for %d down banks, want 4", stats.PrefillUVASharedDownBanks)
+			}
+			if stats.TotalDeviceBufferBytes != deviceBytes {
+				t.Fatalf("shared-memory prefill allocated %d device bytes", stats.TotalDeviceBufferBytes-deviceBytes)
+			}
+		})
+	}
 }
 
 func TestCompactTQ3BankParallelParity(t *testing.T) {

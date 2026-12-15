@@ -1,3 +1,5 @@
+#include <cuda_fp16.h>
+
 // Each warp evaluates one row of a packed Eos group-64 matrix.
 static __device__ float row_dot(const unsigned char* __restrict__ weight, int row, int rows, int cols,
                                 const float* __restrict__ x) {
@@ -33,12 +35,24 @@ extern "C" __global__ void eos_routed_q4_matvec(const unsigned char* weight, con
     }
 }
 
+__device__ __forceinline__ float softcap_val(float x, float cap) { return cap > 0.0f ? tanhf(x / cap) * cap : x; }
+
 extern "C" __global__ void eos_routed_q4_swiglu(const float* gate_up, float* activation, int width) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < width) {
         const float* expert = gate_up + blockIdx.y * (2 * width);
         float gate = expert[i];
         activation[blockIdx.y * width + i] = (gate / (1.0f + __expf(-gate))) * expert[width + i];
+    }
+}
+
+extern "C" __global__ void eos_routed_q4_softcap_swiglu(const float* gate_up, float* activation, int width, float gate_cap, float up_cap) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) {
+        const float* expert = gate_up + blockIdx.y * (2 * width);
+        float g = expert[i];
+        float u = expert[width + i];
+        activation[blockIdx.y * width + i] = softcap_val(g, gate_cap) * (1.0f / (1.0f + __expf(-g))) * softcap_val(u, up_cap);
     }
 }
 
@@ -248,11 +262,57 @@ extern "C" __global__ void eos_resident_expert_rotate(const float* __restrict__ 
     }
 }
 
-// Fused SwiGLU + 128-element FWHT rotation: eliminates separate swiglu launch and HBM round-trip.
-extern "C" __global__ void eos_routed_q4_swiglu_rotate(const float* __restrict__ gate_up, float* __restrict__ output,
-                                                       const int* __restrict__ permutation,
-                                                       const float* __restrict__ signs1, const float* __restrict__ signs2,
-                                                       int width, int rounds) {
+__device__ __forceinline__ void store_rotated_packed_b(float* dst, const float* rotated, int lane) {
+    if (lane < 32) {
+        const int j = lane;
+        const int k16 = j / 4;
+        const int laneWithin = j % 4;
+        const int k = 16 * k16 + 2 * laneWithin;
+        const __half2 halfPairHi0 = __float22half2_rn(make_float2(rotated[k], rotated[k + 1]));
+        const __half2 halfPairHi1 = __float22half2_rn(make_float2(rotated[k + 8], rotated[k + 9]));
+        const float2 hi0 = __half22float2(halfPairHi0);
+        const float2 hi1 = __half22float2(halfPairHi1);
+        const __half2 halfPairLo0 = __float22half2_rn(make_float2(rotated[k] - hi0.x, rotated[k + 1] - hi0.y));
+        const __half2 halfPairLo1 = __float22half2_rn(make_float2(rotated[k + 8] - hi1.x, rotated[k + 9] - hi1.y));
+        uint4 packed;
+        packed.x = reinterpret_cast<const unsigned int*>(&halfPairHi0)[0];
+        packed.y = reinterpret_cast<const unsigned int*>(&halfPairHi1)[0];
+        packed.z = reinterpret_cast<const unsigned int*>(&halfPairLo0)[0];
+        packed.w = reinterpret_cast<const unsigned int*>(&halfPairLo1)[0];
+        reinterpret_cast<uint4*>(dst)[j] = packed;
+    }
+}
+
+extern "C" __global__ void eos_resident_expert_rotate_packed_b(const float* __restrict__ input, float* __restrict__ output,
+                                                    const int* __restrict__ permutation,
+                                                    const float* __restrict__ signs1, const float* __restrict__ signs2,
+                                                    int cols, int rounds) {
+    __shared__ float work[128];
+    __shared__ float rotated[128];
+    int lane = threadIdx.x;
+    int base = blockIdx.y * cols + blockIdx.x * 128;
+    for (int round = 0; round < rounds; ++round) {
+        int index = round * 128 + lane;
+        int source = __ldg(permutation + index);
+        float v = (round == 0 ? __ldg(input + base + source) : rotated[source]) * __ldg(signs1 + index);
+        v = fwht128_warp_shuffle(v, work, lane);
+        float out = v * (__ldg(signs2 + index) * 0.08838834764831845f);
+        if (round + 1 == rounds) {
+            rotated[source] = out;
+            __syncthreads();
+            store_rotated_packed_b(output + base, rotated, lane);
+        } else {
+            rotated[source] = out;
+            __syncthreads();
+        }
+    }
+}
+
+template <bool PackedB>
+__device__ __forceinline__ void swiglu_rotate_body(const float* __restrict__ gate_up, float* __restrict__ output,
+                                                     const int* __restrict__ permutation,
+                                                     const float* __restrict__ signs1, const float* __restrict__ signs2,
+                                                     int width, int rounds) {
     __shared__ float work[128];
     __shared__ float rotated[128];
     int lane = threadIdx.x;
@@ -273,12 +333,65 @@ extern "C" __global__ void eos_routed_q4_swiglu_rotate(const float* __restrict__
         float v = fwht128_warp_shuffle(val * __ldg(signs1 + index), work, lane);
         float out = v * (__ldg(signs2 + index) * 0.08838834764831845f);
         if (round + 1 == rounds) {
+            if constexpr (PackedB) {
+                rotated[source] = out;
+                __syncthreads();
+                store_rotated_packed_b(dst, rotated, lane);
+            } else {
+                dst[source] = out;
+            }
+        } else {
+            rotated[source] = out;
+            __syncthreads();
+        }
+    }
+}
+
+// Fused SwiGLU + 128-element FWHT rotation: eliminates separate swiglu launch and HBM round-trip.
+extern "C" __global__ void eos_routed_q4_swiglu_rotate(const float* __restrict__ gate_up, float* __restrict__ output,
+                                                       const int* __restrict__ permutation,
+                                                       const float* __restrict__ signs1, const float* __restrict__ signs2,
+                                                       int width, int rounds) {
+    swiglu_rotate_body<false>(gate_up, output, permutation, signs1, signs2, width, rounds);
+}
+
+extern "C" __global__ void eos_routed_q4_softcap_swiglu_rotate(const float* __restrict__ gate_up, float* __restrict__ output,
+                                                       const int* __restrict__ permutation,
+                                                       const float* __restrict__ signs1, const float* __restrict__ signs2,
+                                                       int width, int rounds, float gate_cap, float up_cap) {
+    __shared__ float work[128];
+    __shared__ float rotated[128];
+    int lane = threadIdx.x;
+    const float* expert = gate_up + (size_t)blockIdx.y * (2 * width);
+    int groupOff = blockIdx.x * 128;
+    float* dst = output + (size_t)blockIdx.y * width + groupOff;
+    for (int round = 0; round < rounds; ++round) {
+        int index = round * 128 + lane;
+        int source = __ldg(permutation + index);
+        float val;
+        if (round == 0) {
+            float g = __ldg(expert + groupOff + source);
+            float u = __ldg(expert + width + groupOff + source);
+            val = softcap_val(g, gate_cap) * (1.0f / (1.0f + __expf(-g))) * softcap_val(u, up_cap);
+        } else {
+            val = rotated[source];
+        }
+        float v = fwht128_warp_shuffle(val * __ldg(signs1 + index), work, lane);
+        float out = v * (__ldg(signs2 + index) * 0.08838834764831845f);
+        if (round + 1 == rounds) {
             dst[source] = out;
         } else {
             rotated[source] = out;
             __syncthreads();
         }
     }
+}
+
+extern "C" __global__ void eos_routed_q4_swiglu_rotate_packed_b(const float* __restrict__ gate_up, float* __restrict__ output,
+                                                       const int* __restrict__ permutation,
+                                                       const float* __restrict__ signs1, const float* __restrict__ signs2,
+                                                       int width, int rounds) {
+    swiglu_rotate_body<true>(gate_up, output, permutation, signs1, signs2, width, rounds);
 }
 
 // 128-element FWHT rotation only (for fused Gate+Up+SwiGLU paths where SwiGLU already ran).

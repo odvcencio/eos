@@ -3517,8 +3517,8 @@ func (rt *deviceRuntime) attachDeviceExecution(prog *backend.NativeKernelProgram
 		return nil
 	}
 	if shapeKind == cudaShapeRoPE {
-		// classifyCUDAKernel routed here purely on the backend-neutral
-		// kernel.Body[0].Op == "rope". The GPU code that will actually run is
+		// classifyCUDAKernel routed here only when the fully checked
+		// kernel.DirectKernelOp() == "rope". The GPU code that will actually run is
 		// either the offline image or the source compiled by NVRTC; both are
 		// bound to the source fingerprint persisted in the sealed .mll
 		// artifact. Artifacts sealed before the seq_len fix
@@ -3845,10 +3845,7 @@ func (rt *deviceRuntime) runScoreKernel(deviceKernel *deviceKernel, kernel eosar
 }
 
 func classifyCUDAKernel(kernel eosartifact.Kernel) cudaShapeKind {
-	if len(kernel.Body) < 2 {
-		return cudaShapeUnsupported
-	}
-	switch kernel.Body[0].Op {
+	switch kernel.DirectKernelOp() {
 	case "normalize", "rmsnorm", "layernorm", "softmax":
 		return cudaShapeRowWise
 	case "rope":

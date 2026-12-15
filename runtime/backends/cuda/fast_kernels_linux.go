@@ -261,6 +261,19 @@ static int eosFastLaunchEmbedGatherFwd(EosCudaRuntime* rt, uint64_t stream, CUfu
 	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)totalTokens, 1, 1, block, 1, 1, 0, args, err);
 }
 
+static int eosFastLaunchDequantQ4(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t q4, uint64_t scales, uint64_t out, int rows, int cols, int groupSize, char** err) {
+	int total = rows * cols;
+	unsigned int grid = (unsigned int)((total + 255) / 256);
+	void* args[] = {&q4, &scales, &out, &rows, &cols, &groupSize};
+	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
+}
+
+static int eosFastLaunchEmbedGatherQ4(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t tokens, uint64_t q4, uint64_t scales, uint64_t out, int totalTokens, int d, int vocabSize, int groupSize, char** err) {
+	unsigned int block = d <= 128 ? 128 : 256;
+	void* args[] = {&tokens, &q4, &scales, &out, &totalTokens, &d, &vocabSize, &groupSize};
+	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)totalTokens, 1, 1, block, 1, 1, 0, args, err);
+}
+
 static int eosFastLaunchEmbedScatterBwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t tokens, uint64_t gradOut, uint64_t gradTable, int totalTokens, int d, int vocabSize, char** err) {
 	unsigned int block = d <= 128 ? 128 : 256;
 	void* args[] = {&tokens, &gradOut, &gradTable, &totalTokens, &d, &vocabSize};
@@ -268,13 +281,20 @@ static int eosFastLaunchEmbedScatterBwd(EosCudaRuntime* rt, uint64_t stream, CUf
 }
 
 static int eosFastLaunchRMSNormFwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t x, uint64_t weight, uint64_t out, uint64_t invRmsOut, int rows, int d, float eps, char** err) {
-	unsigned int block = d <= 128 ? 128 : 256;
+	unsigned int block = d <= 64 ? 64 : (d <= 128 ? 128 : 256);
 	void* args[] = {&x, &weight, &out, &invRmsOut, &rows, &d, &eps};
 	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)rows, 1, 1, block, 1, 1, 0, args, err);
 }
 
+static int eosFastLaunchResidualRMSNormFwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t x, uint64_t residual, uint64_t weight, uint64_t resOut, uint64_t normOut, uint64_t invRmsOut, int rows, int d, float eps, char** err) {
+	unsigned int block = d <= 64 ? 64 : (d <= 128 ? 128 : 256);
+	unsigned int sharedBytes = (d > 0 && d <= 4096) ? (unsigned int)(d * (int)sizeof(float)) : 0u;
+	void* args[] = {&x, &residual, &weight, &resOut, &normOut, &invRmsOut, &rows, &d, &eps};
+	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)rows, 1, 1, block, 1, 1, sharedBytes, args, err);
+}
+
 static int eosFastLaunchRMSNormBwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t gradOut, uint64_t x, uint64_t weight, uint64_t invRms, uint64_t gradIn, uint64_t gradWeight, int rows, int d, char** err) {
-	unsigned int block = d <= 128 ? 128 : 256;
+	unsigned int block = d <= 64 ? 64 : (d <= 128 ? 128 : 256);
 	void* args[] = {&gradOut, &x, &weight, &invRms, &gradIn, &gradWeight, &rows, &d};
 	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)rows, 1, 1, block, 1, 1, 0, args, err);
 }
@@ -325,13 +345,23 @@ static int eosFastLaunchGELUBwd(EosCudaRuntime* rt, uint64_t stream, CUfunction 
 	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
 }
 
-static int eosFastLaunchFlashAttnFwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t q, uint64_t k, uint64_t v, uint64_t out, uint64_t lse, uint64_t seqLens, int b, int t, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize, char** err) {
+static int eosFastLaunchFlashAttnFwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t q, uint64_t k, uint64_t v, uint64_t out, uint64_t lse, uint64_t seqLens, uint64_t docIDs, int b, int t, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize, char** err) {
 	unsigned int gx = (unsigned int)((t + 7) / 8);
 	unsigned int gy = (unsigned int)numQHeads;
 	unsigned int gz = (unsigned int)b;
 	unsigned int sharedBytes = (unsigned int)(2 * 32 * (headDim + 1) * (int)sizeof(float));
-	void* args[] = {&q, &k, &v, &out, &lse, &seqLens, &b, &t, &numQHeads, &numKVHeads, &headDim, &scale, &causal, &windowSize};
+	void* args[] = {&q, &k, &v, &out, &lse, &seqLens, &docIDs, &b, &t, &numQHeads, &numKVHeads, &headDim, &scale, &causal, &windowSize};
 	return eosFastLaunchKernel(rt, stream, fn, gx, gy, gz, 256, 1, 1, sharedBytes, args, err);
+}
+
+static int eosFastLaunchFlashAttnFwdTC(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t q, uint64_t k, uint64_t v, uint64_t out, uint64_t lse, uint64_t seqLens, uint64_t docIDs, int b, int t, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize, char** err) {
+	unsigned int gx = (unsigned int)((t + 63) / 64);
+	unsigned int gy = (unsigned int)numQHeads;
+	unsigned int gz = (unsigned int)b;
+	unsigned int dStride = (unsigned int)(headDim + 8);
+	unsigned int sharedBytes = (unsigned int)((32 * dStride + (unsigned int)headDim * 40) * 2 + 32 * 4);
+	void* args[] = {&q, &k, &v, &out, &lse, &seqLens, &docIDs, &b, &t, &numQHeads, &numKVHeads, &headDim, &scale, &causal, &windowSize};
+	return eosFastLaunchKernel(rt, stream, fn, gx, gy, gz, 128, 1, 1, sharedBytes, args, err);
 }
 
 static int eosFastLaunchFlashAttnBwdPrep(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t dOut, uint64_t out, uint64_t dRow, int b, int t, int numQHeads, int headDim, char** err) {
@@ -340,28 +370,54 @@ static int eosFastLaunchFlashAttnBwdPrep(EosCudaRuntime* rt, uint64_t stream, CU
 	return eosFastLaunchKernel(rt, stream, fn, totalRows, 1, 1, 32, 1, 1, 0, args, err);
 }
 
-static int eosFastLaunchFlashAttnBwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t q, uint64_t k, uint64_t v, uint64_t dOut, uint64_t lse, uint64_t dRow, uint64_t dQ, uint64_t dK, uint64_t dV, uint64_t seqLens, int b, int t, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize, char** err) {
+static int eosFastLaunchFlashAttnBwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t q, uint64_t k, uint64_t v, uint64_t dOut, uint64_t lse, uint64_t dRow, uint64_t dQ, uint64_t dK, uint64_t dV, uint64_t seqLens, uint64_t docIDs, int b, int t, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize, char** err) {
 	unsigned int gx = (unsigned int)((t + 7) / 8);
 	unsigned int gy = (unsigned int)numQHeads;
 	unsigned int gz = (unsigned int)b;
 	unsigned int sharedBytes = (unsigned int)((3 * 16 * (headDim + 1) + 32) * (int)sizeof(float));
-	void* args[] = {&q, &k, &v, &dOut, &lse, &dRow, &dQ, &dK, &dV, &seqLens, &b, &t, &numQHeads, &numKVHeads, &headDim, &scale, &causal, &windowSize};
+	void* args[] = {&q, &k, &v, &dOut, &lse, &dRow, &dQ, &dK, &dV, &seqLens, &docIDs, &b, &t, &numQHeads, &numKVHeads, &headDim, &scale, &causal, &windowSize};
 	return eosFastLaunchKernel(rt, stream, fn, gx, gy, gz, 256, 1, 1, sharedBytes, args, err);
 }
 
-static int eosFastLaunchCEChunkStats(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t chunkLogits, uint64_t targets, uint64_t rowMax, uint64_t rowSumExp, uint64_t targetLogit, uint64_t validCount, int n, int vStart, int vc, int vocabSize, int isFirstChunk, char** err) {
-	void* args[] = {&chunkLogits, &targets, &rowMax, &rowSumExp, &targetLogit, &validCount, &n, &vStart, &vc, &vocabSize, &isFirstChunk};
+static int eosFastLaunchFlashAttnBwdTC(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t q, uint64_t k, uint64_t v, uint64_t dOut, uint64_t lse, uint64_t dRow, uint64_t dQ, uint64_t dK, uint64_t dV, uint64_t seqLens, uint64_t docIDs, int b, int t, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize, char** err) {
+	unsigned int gx = (unsigned int)((t + 63) / 64);
+	unsigned int gy = (unsigned int)numKVHeads;
+	unsigned int gz = (unsigned int)b;
+	unsigned int dStride = (unsigned int)(headDim + 8);
+	unsigned int bf16Elems = (unsigned int)headDim * 72 + 2 * 32 * dStride + 2 * (unsigned int)headDim * 40 + 32 * 72;
+	unsigned int sharedBytes = bf16Elems * 2 + 3 * 32 * 4;
+	void* args[] = {&q, &k, &v, &dOut, &lse, &dRow, &dQ, &dK, &dV, &seqLens, &docIDs, &b, &t, &numQHeads, &numKVHeads, &headDim, &scale, &causal, &windowSize};
+	return eosFastLaunchKernel(rt, stream, fn, gx, gy, gz, 128, 1, 1, sharedBytes, args, err);
+}
+
+static int eosFastLaunchCEChunkStats(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t chunkLogits, uint64_t targets, uint64_t rowMax, uint64_t rowSumExp, uint64_t targetLogit, uint64_t validCount, int n, int vStart, int vc, int vocabSize, float softcap, int isFirstChunk, char** err) {
+	void* args[] = {&chunkLogits, &targets, &rowMax, &rowSumExp, &targetLogit, &validCount, &n, &vStart, &vc, &vocabSize, &softcap, &isFirstChunk};
 	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)n, 1, 1, 128, 1, 1, 0, args, err);
 }
 
-static int eosFastLaunchCEChunkGrad(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t chunkLogits, uint64_t targets, uint64_t rowMax, uint64_t rowSumExp, uint64_t targetLogit, uint64_t validCount, uint64_t lossSum, int n, int vStart, int vc, int vocabSize, int isFirstChunk, char** err) {
-	void* args[] = {&chunkLogits, &targets, &rowMax, &rowSumExp, &targetLogit, &validCount, &lossSum, &n, &vStart, &vc, &vocabSize, &isFirstChunk};
+static int eosFastLaunchCEChunkGrad(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t chunkLogits, uint64_t targets, uint64_t rowMax, uint64_t rowSumExp, uint64_t targetLogit, uint64_t validCount, uint64_t lossSum, int n, int vStart, int vc, int vocabSize, float softcap, int isFirstChunk, char** err) {
+	void* args[] = {&chunkLogits, &targets, &rowMax, &rowSumExp, &targetLogit, &validCount, &lossSum, &n, &vStart, &vc, &vocabSize, &softcap, &isFirstChunk};
 	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)n, 1, 1, 128, 1, 1, 0, args, err);
 }
 
-static int eosFastLaunchCEChunkDistillGrad(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t chunkLogits, uint64_t targets, uint64_t teacherIDs, uint64_t teacherProbs, uint64_t rowMax, uint64_t rowSumExp, uint64_t targetLogit, uint64_t validCount, uint64_t lossSum, int n, int vStart, int vc, int vocabSize, int topK, float distillAlpha, int isFirstChunk, char** err) {
-	void* args[] = {&chunkLogits, &targets, &teacherIDs, &teacherProbs, &rowMax, &rowSumExp, &targetLogit, &validCount, &lossSum, &n, &vStart, &vc, &vocabSize, &topK, &distillAlpha, &isFirstChunk};
+static int eosFastLaunchCEChunkDistillGrad(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t chunkLogits, uint64_t targets, uint64_t teacherIDs, uint64_t teacherProbs, uint64_t rowMax, uint64_t rowSumExp, uint64_t targetLogit, uint64_t validCount, uint64_t lossSum, int n, int vStart, int vc, int vocabSize, int topK, float distillAlpha, float softcap, int isFirstChunk, char** err) {
+	void* args[] = {&chunkLogits, &targets, &teacherIDs, &teacherProbs, &rowMax, &rowSumExp, &targetLogit, &validCount, &lossSum, &n, &vStart, &vc, &vocabSize, &topK, &distillAlpha, &softcap, &isFirstChunk};
 	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)n, 1, 1, 128, 1, 1, 0, args, err);
+}
+
+static int eosFastLaunchCEEvalLoss(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t targets, uint64_t rowMax, uint64_t rowSumExp, uint64_t targetLogit, uint64_t validCount, uint64_t lossSum, int n, int vocabSize, char** err) {
+	unsigned int grid = (unsigned int)((n + 255) / 256);
+	if (grid == 0) grid = 1;
+	void* args[] = {&targets, &rowMax, &rowSumExp, &targetLogit, &validCount, &lossSum, &n, &vocabSize};
+	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
+}
+
+static int eosFastLaunchQATFakeQuantQ4(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t masterParams, uint64_t outParams, int totalElems, int groupSize, char** err) {
+	int groups = (totalElems + groupSize - 1) / groupSize;
+	if (groups <= 0) return 0;
+	unsigned int grid = (unsigned int)((groups + 7) / 8);
+	void* args[] = {&masterParams, &outParams, &totalElems, &groupSize};
+	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
 }
 
 static int eosFastLaunchGradNormSq(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t gradSlab, uint64_t outNormSq, int n, char** err) {
@@ -381,6 +437,8 @@ import "C"
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"unsafe"
 )
 
@@ -408,6 +466,17 @@ template<> __device__ __forceinline__ float load_f32<eos_bf16>(const eos_bf16* p
 template<typename T> __device__ __forceinline__ void store_f32(T* p, int idx, float v);
 template<> __device__ __forceinline__ void store_f32<float>(float* p, int idx, float v) { p[idx] = v; }
 template<> __device__ __forceinline__ void store_f32<eos_bf16>(eos_bf16* p, int idx, float v) { p[idx] = f32_to_bf16(v); }
+
+template<typename T> __device__ __forceinline__ float store_round_f32(T* p, int idx, float v);
+template<> __device__ __forceinline__ float store_round_f32<float>(float* p, int idx, float v) {
+    p[idx] = v;
+    return v;
+}
+template<> __device__ __forceinline__ float store_round_f32<eos_bf16>(eos_bf16* p, int idx, float v) {
+    eos_bf16 h = f32_to_bf16(v);
+    p[idx] = h;
+    return bf16_to_f32(h);
+}
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
@@ -490,6 +559,28 @@ extern "C" __global__ void eos_fast_zero_f32(float* dst, int n) {
     if (idx < n) {
         dst[idx] = 0.0f;
     }
+}
+
+template<typename T>
+__device__ __forceinline__ void dequant_q4_impl(const unsigned char* q4, const float* scales, T* out, int rows, int cols, int groupSize) {
+    int total = rows * cols;
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= total) return;
+    int r = idx / cols;
+    int c = idx - r * cols;
+    int bytesPerRow = (cols + 1) >> 1;
+    int groupsPerRow = (cols + groupSize - 1) / groupSize;
+    unsigned char packed = q4[r * bytesPerRow + (c >> 1)];
+    int nibble = ((c & 1) == 0) ? (int)(packed & 0x0f) : (int)((packed >> 4) & 0x0f);
+    float s = scales[r * groupsPerRow + (c / groupSize)];
+    store_f32(out, idx, (float)(nibble - 8) * s);
+}
+
+extern "C" __global__ void eos_fast_dequant_q4_f32(const unsigned char* q4, const float* scales, float* out, int rows, int cols, int groupSize) {
+    dequant_q4_impl(q4, scales, out, rows, cols, groupSize);
+}
+extern "C" __global__ void eos_fast_dequant_q4_bf16(const unsigned char* q4, const float* scales, eos_bf16* out, int rows, int cols, int groupSize) {
+    dequant_q4_impl(q4, scales, out, rows, cols, groupSize);
 }
 
 template<typename T>
@@ -591,6 +682,37 @@ extern "C" __global__ void eos_fast_embed_gather_fwd_bf16(const int* tokens, con
 }
 
 template<typename T>
+__device__ __forceinline__ void embed_gather_q4_impl(const int* tokens, const unsigned char* q4, const float* scales, T* out, int totalTokens, int D, int vocabSize, int groupSize) {
+    int row = (int)blockIdx.x;
+    if (row >= totalTokens) return;
+    int tok = tokens[row];
+    int outBase = row * D;
+    if (tok >= 0 && tok < vocabSize) {
+        int bytesPerRow = (D + 1) >> 1;
+        int groupsPerRow = (D + groupSize - 1) / groupSize;
+        int q4RowBase = tok * bytesPerRow;
+        int scaleRowBase = tok * groupsPerRow;
+        for (int d = (int)threadIdx.x; d < D; d += (int)blockDim.x) {
+            unsigned char packed = q4[q4RowBase + (d >> 1)];
+            int nibble = ((d & 1) == 0) ? (int)(packed & 0x0f) : (int)((packed >> 4) & 0x0f);
+            float s = scales[scaleRowBase + (d / groupSize)];
+            store_f32(out, outBase + d, (float)(nibble - 8) * s);
+        }
+    } else {
+        for (int d = (int)threadIdx.x; d < D; d += (int)blockDim.x) {
+            store_f32(out, outBase + d, 0.0f);
+        }
+    }
+}
+
+extern "C" __global__ void eos_fast_embed_gather_q4_f32(const int* tokens, const unsigned char* q4, const float* scales, float* out, int totalTokens, int D, int vocabSize, int groupSize) {
+    embed_gather_q4_impl(tokens, q4, scales, out, totalTokens, D, vocabSize, groupSize);
+}
+extern "C" __global__ void eos_fast_embed_gather_q4_bf16(const int* tokens, const unsigned char* q4, const float* scales, eos_bf16* out, int totalTokens, int D, int vocabSize, int groupSize) {
+    embed_gather_q4_impl(tokens, q4, scales, out, totalTokens, D, vocabSize, groupSize);
+}
+
+template<typename T>
 __device__ __forceinline__ void embed_scatter_bwd_impl(const int* tokens, const T* gradOut, float* gradTable, int totalTokens, int D, int vocabSize) {
     int row = (int)blockIdx.x;
     if (row >= totalTokens) return;
@@ -641,6 +763,41 @@ extern "C" __global__ void eos_fast_rmsnorm_fwd_f32(const float* x, const float*
 }
 extern "C" __global__ void eos_fast_rmsnorm_fwd_bf16(const eos_bf16* x, const eos_bf16* weight, eos_bf16* out, float* invRmsOut, int rows, int D, float eps) {
     rmsnorm_fwd_impl(x, weight, out, invRmsOut, rows, D, eps);
+}
+
+template<typename T>
+__device__ __forceinline__ void residual_rmsnorm_fwd_impl(const T* x, const T* residual, const T* weight, T* resOut, T* normOut, float* invRmsOut, int rows, int D, float eps) {
+    extern __shared__ float sRow[];
+    int row = (int)blockIdx.x;
+    if (row >= rows) return;
+    int base = row * D;
+    const int useSmem = (D <= 4096);
+    float sumSq = 0.0f;
+    for (int d = (int)threadIdx.x; d < D; d += (int)blockDim.x) {
+        float s = load_f32(x, base + d) + load_f32(residual, base + d);
+        float v = store_round_f32(resOut, base + d, s);
+        sumSq += v * v;
+        if (useSmem) {
+            sRow[d] = v;
+        }
+    }
+    float totalSq = block_reduce_sum(sumSq);
+    float invRms = rsqrtf(totalSq / (float)D + eps);
+    if (threadIdx.x == 0 && invRmsOut != NULL) {
+        invRmsOut[row] = invRms;
+    }
+    for (int d = (int)threadIdx.x; d < D; d += (int)blockDim.x) {
+        float v = useSmem ? sRow[d] : load_f32(resOut, base + d);
+        float w = (weight != NULL) ? load_f32(weight, d) : 1.0f;
+        store_f32(normOut, base + d, (v * invRms) * w);
+    }
+}
+
+extern "C" __global__ void eos_fast_residual_rmsnorm_fwd_f32(const float* x, const float* residual, const float* weight, float* resOut, float* normOut, float* invRmsOut, int rows, int D, float eps) {
+    residual_rmsnorm_fwd_impl(x, residual, weight, resOut, normOut, invRmsOut, rows, D, eps);
+}
+extern "C" __global__ void eos_fast_residual_rmsnorm_fwd_bf16(const eos_bf16* x, const eos_bf16* residual, const eos_bf16* weight, eos_bf16* resOut, eos_bf16* normOut, float* invRmsOut, int rows, int D, float eps) {
+    residual_rmsnorm_fwd_impl(x, residual, weight, resOut, normOut, invRmsOut, rows, D, eps);
 }
 
 template<typename T>
@@ -888,6 +1045,7 @@ __device__ __forceinline__ void flash_attn_fwd_impl(
     ScalarT* Out,
     float* LSE,
     const int* seqLens,
+    const int* docIDs,
     int B,
     int T,
     int numQHeads,
@@ -918,6 +1076,7 @@ __device__ __forceinline__ void flash_attn_fwd_impl(
     if (validLen < 0) validLen = 0;
 
     int qPos = qBlockStart + warpId;
+    int qDoc = (docIDs != NULL && qPos < validLen) ? docIDs[b * T + qPos] : 0;
     int dIters = (headDim + 31) >> 5;
     if (dIters > 8) dIters = 8;
 
@@ -1000,6 +1159,9 @@ __device__ __forceinline__ void flash_attn_fwd_impl(
                         int halfW = windowSize >> 1;
                         inWin = (kPos >= qPos - halfW) && (kPos <= qPos + halfW);
                     }
+                    if (inWin && docIDs != NULL) {
+                        inWin = (docIDs[b * T + kPos] == qDoc);
+                    }
                     if (inWin) {
                         s_lane = dot * scale;
                     }
@@ -1047,11 +1209,329 @@ __device__ __forceinline__ void flash_attn_fwd_impl(
     }
 }
 
-extern "C" __global__ void eos_fast_flash_attn_fwd_f32(const float* Q, const float* K, const float* V, float* Out, float* LSE, const int* seqLens, int B, int T, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize) {
-    flash_attn_fwd_impl(Q, K, V, Out, LSE, seqLens, B, T, numQHeads, numKVHeads, headDim, scale, causal, windowSize);
+extern "C" __global__ void eos_fast_flash_attn_fwd_f32(const float* Q, const float* K, const float* V, float* Out, float* LSE, const int* seqLens, const int* docIDs, int B, int T, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize) {
+    flash_attn_fwd_impl(Q, K, V, Out, LSE, seqLens, docIDs, B, T, numQHeads, numKVHeads, headDim, scale, causal, windowSize);
 }
-extern "C" __global__ void eos_fast_flash_attn_fwd_bf16(const eos_bf16* Q, const eos_bf16* K, const eos_bf16* V, eos_bf16* Out, float* LSE, const int* seqLens, int B, int T, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize) {
-    flash_attn_fwd_impl(Q, K, V, Out, LSE, seqLens, B, T, numQHeads, numKVHeads, headDim, scale, causal, windowSize);
+extern "C" __global__ void eos_fast_flash_attn_fwd_bf16(const eos_bf16* Q, const eos_bf16* K, const eos_bf16* V, eos_bf16* Out, float* LSE, const int* seqLens, const int* docIDs, int B, int T, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize) {
+    flash_attn_fwd_impl(Q, K, V, Out, LSE, seqLens, docIDs, B, T, numQHeads, numKVHeads, headDim, scale, causal, windowSize);
+}
+
+// BF16 Tensor Core FlashAttention-2 Forward (sm_80+ mma.sync.m16n8k16, Br=64, Bc=32, headDim<=128, headDim%16==0)
+__device__ __forceinline__ unsigned int pack_bf16x2(eos_bf16 lo, eos_bf16 hi) {
+    return ((unsigned int)lo) | (((unsigned int)hi) << 16);
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float d[4],
+    const unsigned int a[4],
+    const unsigned int b[2],
+    const float c[4]
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+#endif
+}
+
+__device__ __forceinline__ bool attn_in_window(int qPos, int kPos, int qDoc, int kDoc, int hasDoc, int causal, int windowSize) {
+    bool inWin = true;
+    if (causal) {
+        inWin = (kPos <= qPos) && (windowSize <= 0 || kPos >= qPos - windowSize + 1);
+    } else if (windowSize > 0) {
+        int halfW = windowSize >> 1;
+        inWin = (kPos >= qPos - halfW) && (kPos <= qPos + halfW);
+    }
+    if (inWin && hasDoc) {
+        inWin = (qDoc == kDoc);
+    }
+    return inWin;
+}
+
+extern "C" __global__ void eos_fast_flash_attn_fwd_tc_bf16(
+    const eos_bf16* Q,
+    const eos_bf16* K,
+    const eos_bf16* V,
+    eos_bf16* Out,
+    float* LSE,
+    const int* seqLens,
+    const int* docIDs,
+    int B,
+    int T,
+    int numQHeads,
+    int numKVHeads,
+    int headDim,
+    float scale,
+    int causal,
+    int windowSize
+) {
+    // 4 warps = 128 threads. Br = 64 (16 Q rows/warp), Bc = 32.
+    extern __shared__ unsigned char smemRaw[];
+    int dStride = headDim + 8;
+    int vStride = 40;
+    eos_bf16* K_tile = (eos_bf16*)smemRaw;                          // [32, dStride]
+    eos_bf16* V_T = K_tile + 32 * dStride;                          // [headDim, 40]
+    int* docK_tile = (int*)(V_T + headDim * vStride);               // [32]
+
+    int tid = (int)threadIdx.x;
+    int warpId = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;      // 0..7
+    int tLane = lane & 3;   // 0..3
+
+    int qBlockStart = (int)blockIdx.x * 64;
+    int qWarpStart = qBlockStart + warpId * 16;
+    int h = (int)blockIdx.y;
+    int b = (int)blockIdx.z;
+
+    int groupSize = numQHeads / numKVHeads;
+    int kvHead = h / groupSize;
+    int validLen = (seqLens != NULL) ? seqLens[b] : T;
+    if (validLen > T) validLen = T;
+    if (validLen < 0) validLen = 0;
+
+    int dTiles16 = headDim >> 4; // <= 8
+    int dCols8 = headDim >> 3;   // <= 16
+    int hasDoc = (docIDs != NULL) ? 1 : 0;
+
+    int qPos0 = qWarpStart + g;
+    int qPos1 = qWarpStart + g + 8;
+    int qDoc0 = (hasDoc && qPos0 < validLen) ? docIDs[b * T + qPos0] : 0;
+    int qDoc1 = (hasDoc && qPos1 < validLen) ? docIDs[b * T + qPos1] : 0;
+
+    unsigned int qFrag[8][4];
+    #pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+        qFrag[kt][0] = 0u;
+        qFrag[kt][1] = 0u;
+        qFrag[kt][2] = 0u;
+        qFrag[kt][3] = 0u;
+    }
+    for (int kt = 0; kt < dTiles16; ++kt) {
+        int d0 = kt * 16 + tLane * 2;
+        int d1 = d0 + 8;
+        if (qPos0 < validLen) {
+            int qBase0 = ((b * T + qPos0) * numQHeads + h) * headDim;
+            qFrag[kt][0] = pack_bf16x2(Q[qBase0 + d0], Q[qBase0 + d0 + 1]);
+            qFrag[kt][2] = pack_bf16x2(Q[qBase0 + d1], Q[qBase0 + d1 + 1]);
+        }
+        if (qPos1 < validLen) {
+            int qBase1 = ((b * T + qPos1) * numQHeads + h) * headDim;
+            qFrag[kt][1] = pack_bf16x2(Q[qBase1 + d0], Q[qBase1 + d0 + 1]);
+            qFrag[kt][3] = pack_bf16x2(Q[qBase1 + d1], Q[qBase1 + d1 + 1]);
+        }
+    }
+
+    float oReg[16][4];
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        oReg[dt][0] = 0.0f;
+        oReg[dt][1] = 0.0f;
+        oReg[dt][2] = 0.0f;
+        oReg[dt][3] = 0.0f;
+    }
+    float m0 = -1e30f, l0 = 0.0f;
+    float m1 = -1e30f, l1 = 0.0f;
+
+    int minK = 0;
+    int maxK = 0;
+    if (qBlockStart < validLen) {
+        int blockEndQ = qBlockStart + 63;
+        if (blockEndQ >= validLen) blockEndQ = validLen - 1;
+        maxK = validLen;
+        if (causal) {
+            if (windowSize > 0) {
+                minK = qBlockStart - windowSize + 1;
+                if (minK < 0) minK = 0;
+            }
+            maxK = blockEndQ + 1;
+            if (maxK > validLen) maxK = validLen;
+        } else if (windowSize > 0) {
+            int halfW = windowSize >> 1;
+            minK = qBlockStart - halfW;
+            if (minK < 0) minK = 0;
+            maxK = blockEndQ + halfW + 1;
+            if (maxK > validLen) maxK = validLen;
+        }
+    }
+
+    int totalTileElems = 32 * headDim;
+    for (int kStart = minK; kStart < maxK; kStart += 32) {
+        int tileK = maxK - kStart;
+        if (tileK > 32) tileK = 32;
+
+        for (int idx = tid; idx < totalTileElems; idx += 128) {
+            int kr = idx / headDim;
+            int kd = idx % headDim;
+            eos_bf16 kv = 0;
+            eos_bf16 vv = 0;
+            if (kr < tileK) {
+                int kPos = kStart + kr;
+                int kvBase = ((b * T + kPos) * numKVHeads + kvHead) * headDim;
+                kv = K[kvBase + kd];
+                vv = V[kvBase + kd];
+            }
+            K_tile[kr * dStride + kd] = kv;
+            V_T[kd * vStride + kr] = vv;
+        }
+        if (hasDoc && tid < 32) {
+            docK_tile[tid] = (tid < tileK) ? docIDs[b * T + kStart + tid] : -1;
+        }
+        __syncthreads();
+
+        if (qWarpStart < validLen) {
+            float sReg[4][4];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                sReg[nt][0] = 0.0f;
+                sReg[nt][1] = 0.0f;
+                sReg[nt][2] = 0.0f;
+                sReg[nt][3] = 0.0f;
+                int kRow = nt * 8 + g;
+                const eos_bf16* kPtr = K_tile + kRow * dStride;
+                for (int kt = 0; kt < dTiles16; ++kt) {
+                    int d0 = kt * 16 + tLane * 2;
+                    int d1 = d0 + 8;
+                    unsigned int bFrag[2];
+                    bFrag[0] = pack_bf16x2(kPtr[d0], kPtr[d0 + 1]);
+                    bFrag[1] = pack_bf16x2(kPtr[d1], kPtr[d1 + 1]);
+                    mma_m16n8k16_bf16(sReg[nt], qFrag[kt], bFrag, sReg[nt]);
+                }
+            }
+
+            float rowMax0 = -1e30f;
+            float rowMax1 = -1e30f;
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int kc0 = nt * 8 + tLane * 2;
+                int kc1 = kc0 + 1;
+                int kPos0 = kStart + kc0;
+                int kPos1 = kStart + kc1;
+                int kDoc0 = (hasDoc && kc0 < tileK) ? docK_tile[kc0] : 0;
+                int kDoc1 = (hasDoc && kc1 < tileK) ? docK_tile[kc1] : 0;
+
+                bool ok00 = (qPos0 < validLen) && (kc0 < tileK) && attn_in_window(qPos0, kPos0, qDoc0, kDoc0, hasDoc, causal, windowSize);
+                bool ok01 = (qPos0 < validLen) && (kc1 < tileK) && attn_in_window(qPos0, kPos1, qDoc0, kDoc1, hasDoc, causal, windowSize);
+                bool ok10 = (qPos1 < validLen) && (kc0 < tileK) && attn_in_window(qPos1, kPos0, qDoc1, kDoc0, hasDoc, causal, windowSize);
+                bool ok11 = (qPos1 < validLen) && (kc1 < tileK) && attn_in_window(qPos1, kPos1, qDoc1, kDoc1, hasDoc, causal, windowSize);
+
+                sReg[nt][0] = ok00 ? (sReg[nt][0] * scale) : -1e30f;
+                sReg[nt][1] = ok01 ? (sReg[nt][1] * scale) : -1e30f;
+                sReg[nt][2] = ok10 ? (sReg[nt][2] * scale) : -1e30f;
+                sReg[nt][3] = ok11 ? (sReg[nt][3] * scale) : -1e30f;
+
+                rowMax0 = fmaxf(rowMax0, fmaxf(sReg[nt][0], sReg[nt][1]));
+                rowMax1 = fmaxf(rowMax1, fmaxf(sReg[nt][2], sReg[nt][3]));
+            }
+            // Reduce across the 4 threads sharing groupID g (lanes 4*g + 0..3).
+            rowMax0 = fmaxf(rowMax0, __shfl_xor_sync(0xFFFFFFFFu, rowMax0, 1));
+            rowMax0 = fmaxf(rowMax0, __shfl_xor_sync(0xFFFFFFFFu, rowMax0, 2));
+            rowMax1 = fmaxf(rowMax1, __shfl_xor_sync(0xFFFFFFFFu, rowMax1, 1));
+            rowMax1 = fmaxf(rowMax1, __shfl_xor_sync(0xFFFFFFFFu, rowMax1, 2));
+
+            bool any0 = (rowMax0 > -1e29f);
+            bool any1 = (rowMax1 > -1e29f);
+            float mNew0 = any0 ? fmaxf(m0, rowMax0) : m0;
+            float mNew1 = any1 ? fmaxf(m1, rowMax1) : m1;
+            float alpha0 = (any0 && l0 > 0.0f) ? expf(m0 - mNew0) : (any0 ? 0.0f : 1.0f);
+            float alpha1 = (any1 && l1 > 0.0f) ? expf(m1 - mNew1) : (any1 ? 0.0f : 1.0f);
+
+            float sum0 = 0.0f;
+            float sum1 = 0.0f;
+            eos_bf16 pHalf[4][4];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                float p00 = (any0 && sReg[nt][0] > -1e29f) ? expf(sReg[nt][0] - mNew0) : 0.0f;
+                float p01 = (any0 && sReg[nt][1] > -1e29f) ? expf(sReg[nt][1] - mNew0) : 0.0f;
+                float p10 = (any1 && sReg[nt][2] > -1e29f) ? expf(sReg[nt][2] - mNew1) : 0.0f;
+                float p11 = (any1 && sReg[nt][3] > -1e29f) ? expf(sReg[nt][3] - mNew1) : 0.0f;
+                sum0 += p00 + p01;
+                sum1 += p10 + p11;
+                pHalf[nt][0] = f32_to_bf16(p00);
+                pHalf[nt][1] = f32_to_bf16(p01);
+                pHalf[nt][2] = f32_to_bf16(p10);
+                pHalf[nt][3] = f32_to_bf16(p11);
+            }
+            sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 1);
+            sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 2);
+            sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 1);
+            sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 2);
+
+            if (__any_sync(0xFFFFFFFFu, any0 || any1)) {
+                for (int dt = 0; dt < dCols8; ++dt) {
+                    oReg[dt][0] *= alpha0;
+                    oReg[dt][1] *= alpha0;
+                    oReg[dt][2] *= alpha1;
+                    oReg[dt][3] *= alpha1;
+                }
+                unsigned int pFrag[2][4];
+                pFrag[0][0] = pack_bf16x2(pHalf[0][0], pHalf[0][1]);
+                pFrag[0][1] = pack_bf16x2(pHalf[0][2], pHalf[0][3]);
+                pFrag[0][2] = pack_bf16x2(pHalf[1][0], pHalf[1][1]);
+                pFrag[0][3] = pack_bf16x2(pHalf[1][2], pHalf[1][3]);
+                pFrag[1][0] = pack_bf16x2(pHalf[2][0], pHalf[2][1]);
+                pFrag[1][1] = pack_bf16x2(pHalf[2][2], pHalf[2][3]);
+                pFrag[1][2] = pack_bf16x2(pHalf[3][0], pHalf[3][1]);
+                pFrag[1][3] = pack_bf16x2(pHalf[3][2], pHalf[3][3]);
+
+                for (int dt = 0; dt < dCols8; ++dt) {
+                    int dRow = dt * 8 + g;
+                    const eos_bf16* vPtr = V_T + dRow * vStride;
+                    unsigned int b0[2];
+                    b0[0] = pack_bf16x2(vPtr[tLane * 2], vPtr[tLane * 2 + 1]);
+                    b0[1] = pack_bf16x2(vPtr[tLane * 2 + 8], vPtr[tLane * 2 + 9]);
+                    mma_m16n8k16_bf16(oReg[dt], pFrag[0], b0, oReg[dt]);
+
+                    unsigned int b1[2];
+                    b1[0] = pack_bf16x2(vPtr[16 + tLane * 2], vPtr[16 + tLane * 2 + 1]);
+                    b1[1] = pack_bf16x2(vPtr[16 + tLane * 2 + 8], vPtr[16 + tLane * 2 + 9]);
+                    mma_m16n8k16_bf16(oReg[dt], pFrag[1], b1, oReg[dt]);
+                }
+            }
+            if (any0) {
+                m0 = mNew0;
+                l0 = l0 * alpha0 + sum0;
+            }
+            if (any1) {
+                m1 = mNew1;
+                l1 = l1 * alpha1 + sum1;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (qPos0 < T) {
+        int outBase0 = ((b * T + qPos0) * numQHeads + h) * headDim;
+        float invL0 = (l0 > 0.0f && qPos0 < validLen) ? (1.0f / l0) : 0.0f;
+        for (int dt = 0; dt < dCols8; ++dt) {
+            int dc = dt * 8 + tLane * 2;
+            Out[outBase0 + dc] = f32_to_bf16(oReg[dt][0] * invL0);
+            Out[outBase0 + dc + 1] = f32_to_bf16(oReg[dt][1] * invL0);
+        }
+        if (tLane == 0 && LSE != NULL) {
+            LSE[(b * numQHeads + h) * T + qPos0] = (l0 > 0.0f && qPos0 < validLen) ? (m0 + logf(l0)) : -1e30f;
+        }
+    }
+    if (qPos1 < T) {
+        int outBase1 = ((b * T + qPos1) * numQHeads + h) * headDim;
+        float invL1 = (l1 > 0.0f && qPos1 < validLen) ? (1.0f / l1) : 0.0f;
+        for (int dt = 0; dt < dCols8; ++dt) {
+            int dc = dt * 8 + tLane * 2;
+            Out[outBase1 + dc] = f32_to_bf16(oReg[dt][2] * invL1);
+            Out[outBase1 + dc + 1] = f32_to_bf16(oReg[dt][3] * invL1);
+        }
+        if (tLane == 0 && LSE != NULL) {
+            LSE[(b * numQHeads + h) * T + qPos1] = (l1 > 0.0f && qPos1 < validLen) ? (m1 + logf(l1)) : -1e30f;
+        }
+    }
 }
 
 template<typename ScalarT>
@@ -1093,6 +1573,7 @@ __device__ __forceinline__ void flash_attn_bwd_impl(
     float* dK,
     float* dV,
     const int* seqLens,
+    const int* docIDs,
     int B,
     int T,
     int numQHeads,
@@ -1126,6 +1607,7 @@ __device__ __forceinline__ void flash_attn_bwd_impl(
     if (validLen < 0) validLen = 0;
 
     int kPos = kBlockStart + warpId;
+    int kDoc = (docIDs != NULL && kPos < validLen) ? docIDs[b * T + kPos] : 0;
     int dIters = (headDim + 31) >> 5;
     if (dIters > 8) dIters = 8;
 
@@ -1217,6 +1699,9 @@ __device__ __forceinline__ void flash_attn_bwd_impl(
                 int halfW = windowSize >> 1;
                 inWin = (kPos >= qPos - halfW) && (kPos <= qPos + halfW);
             }
+            if (inWin && docIDs != NULL) {
+                inWin = (docIDs[b * T + qPos] == kDoc);
+            }
             bool valid = (kPos < validLen) && inWin && (lseVal > -1e29f);
             float p = valid ? expf(s - lseVal) : 0.0f;
             float ds = valid ? (p * (dp - D_tile[qi]) * scale) : 0.0f;
@@ -1261,11 +1746,365 @@ __device__ __forceinline__ void flash_attn_bwd_impl(
     }
 }
 
-extern "C" __global__ void eos_fast_flash_attn_bwd_f32(const float* Q, const float* K, const float* V, const float* dOut, const float* LSE, const float* D_row, float* dQ, float* dK, float* dV, const int* seqLens, int B, int T, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize) {
-    flash_attn_bwd_impl(Q, K, V, dOut, LSE, D_row, dQ, dK, dV, seqLens, B, T, numQHeads, numKVHeads, headDim, scale, causal, windowSize);
+extern "C" __global__ void eos_fast_flash_attn_bwd_f32(const float* Q, const float* K, const float* V, const float* dOut, const float* LSE, const float* D_row, float* dQ, float* dK, float* dV, const int* seqLens, const int* docIDs, int B, int T, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize) {
+    flash_attn_bwd_impl(Q, K, V, dOut, LSE, D_row, dQ, dK, dV, seqLens, docIDs, B, T, numQHeads, numKVHeads, headDim, scale, causal, windowSize);
 }
-extern "C" __global__ void eos_fast_flash_attn_bwd_bf16(const eos_bf16* Q, const eos_bf16* K, const eos_bf16* V, const eos_bf16* dOut, const float* LSE, const float* D_row, float* dQ, float* dK, float* dV, const int* seqLens, int B, int T, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize) {
-    flash_attn_bwd_impl(Q, K, V, dOut, LSE, D_row, dQ, dK, dV, seqLens, B, T, numQHeads, numKVHeads, headDim, scale, causal, windowSize);
+extern "C" __global__ void eos_fast_flash_attn_bwd_bf16(const eos_bf16* Q, const eos_bf16* K, const eos_bf16* V, const eos_bf16* dOut, const float* LSE, const float* D_row, float* dQ, float* dK, float* dV, const int* seqLens, const int* docIDs, int B, int T, int numQHeads, int numKVHeads, int headDim, float scale, int causal, int windowSize) {
+    flash_attn_bwd_impl(Q, K, V, dOut, LSE, D_row, dQ, dK, dV, seqLens, docIDs, B, T, numQHeads, numKVHeads, headDim, scale, causal, windowSize);
+}
+
+// BF16 Tensor Core FlashAttention-2 Backward (sm_80+, KV-head-grouped: zero global dK/dV atomics!)
+extern "C" __global__ void eos_fast_flash_attn_bwd_tc_bf16(
+    const eos_bf16* Q,
+    const eos_bf16* K,
+    const eos_bf16* V,
+    const eos_bf16* dOut,
+    const float* LSE,
+    const float* D_row,
+    float* dQ,
+    float* dK,
+    float* dV,
+    const int* seqLens,
+    const int* docIDs,
+    int B,
+    int T,
+    int numQHeads,
+    int numKVHeads,
+    int headDim,
+    float scale,
+    int causal,
+    int windowSize
+) {
+    // 4 warps = 128 threads. Bc = 64 (16 K/V rows/warp), Br = 32 Q rows.
+    extern __shared__ unsigned char smemRaw[];
+    int dStride = headDim + 8;
+    int qTStride = 40;
+    int kTStride = 72;
+
+    eos_bf16* K_T = (eos_bf16*)smemRaw;                         // [headDim, 72]
+    eos_bf16* Q_tile = K_T + headDim * kTStride;                // [32, dStride]
+    eos_bf16* dO_tile = Q_tile + 32 * dStride;                  // [32, dStride]
+    eos_bf16* Q_T = dO_tile + 32 * dStride;                     // [headDim, 40]
+    eos_bf16* dO_T = Q_T + headDim * qTStride;                  // [headDim, 40]
+    eos_bf16* dS_tile = dO_T + headDim * qTStride;              // [32, 72]
+    float* LSE_tile = (float*)(dS_tile + 32 * kTStride);        // [32]
+    float* D_tile = LSE_tile + 32;                              // [32]
+    int* docQ_tile = (int*)(D_tile + 32);                       // [32]
+
+    int tid = (int)threadIdx.x;
+    int warpId = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int tLane = lane & 3;
+
+    int kBlockStart = (int)blockIdx.x * 64;
+    int kWarpStart = kBlockStart + warpId * 16;
+    int kvHead = (int)blockIdx.y;
+    int b = (int)blockIdx.z;
+
+    int groupSize = numQHeads / numKVHeads;
+    int validLen = (seqLens != NULL) ? seqLens[b] : T;
+    if (validLen > T) validLen = T;
+    if (validLen < 0) validLen = 0;
+
+    int dTiles16 = headDim >> 4;
+    int dCols8 = headDim >> 3;
+    int hasDoc = (docIDs != NULL) ? 1 : 0;
+
+    int kPos0 = kWarpStart + g;
+    int kPos1 = kWarpStart + g + 8;
+    int kDoc0 = (hasDoc && kPos0 < validLen) ? docIDs[b * T + kPos0] : 0;
+    int kDoc1 = (hasDoc && kPos1 < validLen) ? docIDs[b * T + kPos1] : 0;
+
+    // Load K_T[headDim, 64] once into shared memory for dQ = dS @ K.
+    int totalKBlockElems = 64 * headDim;
+    for (int idx = tid; idx < totalKBlockElems; idx += 128) {
+        int kr = idx / headDim;
+        int kd = idx % headDim;
+        int kp = kBlockStart + kr;
+        eos_bf16 kv = 0;
+        if (kp < validLen) {
+            kv = K[((b * T + kp) * numKVHeads + kvHead) * headDim + kd];
+        }
+        K_T[kd * kTStride + kr] = kv;
+    }
+
+    // Load K and V fragments for this warp's 16 K/V rows into registers.
+    unsigned int kFrag[8][4];
+    unsigned int vFrag[8][4];
+    #pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+        kFrag[kt][0] = kFrag[kt][1] = kFrag[kt][2] = kFrag[kt][3] = 0u;
+        vFrag[kt][0] = vFrag[kt][1] = vFrag[kt][2] = vFrag[kt][3] = 0u;
+    }
+    for (int kt = 0; kt < dTiles16; ++kt) {
+        int d0 = kt * 16 + tLane * 2;
+        int d1 = d0 + 8;
+        if (kPos0 < validLen) {
+            int kvBase0 = ((b * T + kPos0) * numKVHeads + kvHead) * headDim;
+            kFrag[kt][0] = pack_bf16x2(K[kvBase0 + d0], K[kvBase0 + d0 + 1]);
+            kFrag[kt][2] = pack_bf16x2(K[kvBase0 + d1], K[kvBase0 + d1 + 1]);
+            vFrag[kt][0] = pack_bf16x2(V[kvBase0 + d0], V[kvBase0 + d0 + 1]);
+            vFrag[kt][2] = pack_bf16x2(V[kvBase0 + d1], V[kvBase0 + d1 + 1]);
+        }
+        if (kPos1 < validLen) {
+            int kvBase1 = ((b * T + kPos1) * numKVHeads + kvHead) * headDim;
+            kFrag[kt][1] = pack_bf16x2(K[kvBase1 + d0], K[kvBase1 + d0 + 1]);
+            kFrag[kt][3] = pack_bf16x2(K[kvBase1 + d1], K[kvBase1 + d1 + 1]);
+            vFrag[kt][1] = pack_bf16x2(V[kvBase1 + d0], V[kvBase1 + d0 + 1]);
+            vFrag[kt][3] = pack_bf16x2(V[kvBase1 + d1], V[kvBase1 + d1 + 1]);
+        }
+    }
+
+    float dkReg[16][4];
+    float dvReg[16][4];
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        dkReg[dt][0] = dkReg[dt][1] = dkReg[dt][2] = dkReg[dt][3] = 0.0f;
+        dvReg[dt][0] = dvReg[dt][1] = dvReg[dt][2] = dvReg[dt][3] = 0.0f;
+    }
+
+    int qStart0 = 0;
+    int qEnd = 0;
+    if (kBlockStart < validLen) {
+        int kBlockEnd = kBlockStart + 63;
+        if (kBlockEnd >= validLen) kBlockEnd = validLen - 1;
+        qEnd = validLen;
+        if (causal) {
+            qStart0 = (kBlockStart / 32) * 32;
+            if (windowSize > 0) {
+                qEnd = kBlockEnd + windowSize;
+                if (qEnd > validLen) qEnd = validLen;
+            }
+        } else if (windowSize > 0) {
+            int halfW = windowSize >> 1;
+            int qMin = kBlockStart - halfW;
+            if (qMin < 0) qMin = 0;
+            qStart0 = (qMin / 32) * 32;
+            qEnd = kBlockEnd + halfW + 1;
+            if (qEnd > validLen) qEnd = validLen;
+        }
+    }
+
+    int totalQTileElems = 32 * headDim;
+    int qHalf = warpId >> 1; // 0 -> qLocal 0..15, 1 -> qLocal 16..31
+    int dHalf = warpId & 1;
+    int dtBegin = dHalf * (dCols8 >> 1);
+    int dtEnd = dtBegin + (dCols8 >> 1);
+    int kLocal0 = warpId * 16 + g;
+    int kLocal1 = warpId * 16 + g + 8;
+
+    for (int gh = 0; gh < groupSize; ++gh) {
+        int h = kvHead * groupSize + gh;
+        for (int qStart = qStart0; qStart < qEnd; qStart += 32) {
+            int tileQ = qEnd - qStart;
+            if (tileQ > 32) tileQ = 32;
+
+            for (int idx = tid; idx < totalQTileElems; idx += 128) {
+                int qr = idx / headDim;
+                int qd = idx % headDim;
+                eos_bf16 qv = 0;
+                eos_bf16 dov = 0;
+                if (qr < tileQ) {
+                    int qPos = qStart + qr;
+                    int qBase = ((b * T + qPos) * numQHeads + h) * headDim;
+                    qv = Q[qBase + qd];
+                    dov = dOut[qBase + qd];
+                }
+                Q_tile[qr * dStride + qd] = qv;
+                dO_tile[qr * dStride + qd] = dov;
+                Q_T[qd * qTStride + qr] = qv;
+                dO_T[qd * qTStride + qr] = dov;
+            }
+            if (tid < 32) {
+                if (tid < tileQ) {
+                    int qPos = qStart + tid;
+                    int statIdx = (b * numQHeads + h) * T + qPos;
+                    LSE_tile[tid] = LSE[statIdx];
+                    D_tile[tid] = D_row[statIdx];
+                    docQ_tile[tid] = hasDoc ? docIDs[b * T + qPos] : 0;
+                } else {
+                    LSE_tile[tid] = -1e30f;
+                    D_tile[tid] = 0.0f;
+                    docQ_tile[tid] = -1;
+                }
+            }
+            __syncthreads();
+
+            // S^T = K @ Q^T and dP^T = V @ dO^T (16 K rows x 32 Q cols per warp)
+            eos_bf16 pTHalf[4][4];
+            eos_bf16 dsTHalf[4][4];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                float st[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float dp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                int qRow = nt * 8 + g;
+                const eos_bf16* qPtr = Q_tile + qRow * dStride;
+                const eos_bf16* doPtr = dO_tile + qRow * dStride;
+                for (int kt = 0; kt < dTiles16; ++kt) {
+                    int d0 = kt * 16 + tLane * 2;
+                    int d1 = d0 + 8;
+                    unsigned int qB[2];
+                    qB[0] = pack_bf16x2(qPtr[d0], qPtr[d0 + 1]);
+                    qB[1] = pack_bf16x2(qPtr[d1], qPtr[d1 + 1]);
+                    mma_m16n8k16_bf16(st, kFrag[kt], qB, st);
+
+                    unsigned int doB[2];
+                    doB[0] = pack_bf16x2(doPtr[d0], doPtr[d0 + 1]);
+                    doB[1] = pack_bf16x2(doPtr[d1], doPtr[d1 + 1]);
+                    mma_m16n8k16_bf16(dp, vFrag[kt], doB, dp);
+                }
+
+                int qc0 = nt * 8 + tLane * 2;
+                int qc1 = qc0 + 1;
+                int qp0 = qStart + qc0;
+                int qp1 = qStart + qc1;
+                float lse0 = LSE_tile[qc0];
+                float lse1 = LSE_tile[qc1];
+                float drow0 = D_tile[qc0];
+                float drow1 = D_tile[qc1];
+                int qDoc0 = docQ_tile[qc0];
+                int qDoc1 = docQ_tile[qc1];
+
+                bool ok00 = (kPos0 < validLen) && (qc0 < tileQ) && (lse0 > -1e29f) && attn_in_window(qp0, kPos0, qDoc0, kDoc0, hasDoc, causal, windowSize);
+                bool ok01 = (kPos0 < validLen) && (qc1 < tileQ) && (lse1 > -1e29f) && attn_in_window(qp1, kPos0, qDoc1, kDoc0, hasDoc, causal, windowSize);
+                bool ok10 = (kPos1 < validLen) && (qc0 < tileQ) && (lse0 > -1e29f) && attn_in_window(qp0, kPos1, qDoc0, kDoc1, hasDoc, causal, windowSize);
+                bool ok11 = (kPos1 < validLen) && (qc1 < tileQ) && (lse1 > -1e29f) && attn_in_window(qp1, kPos1, qDoc1, kDoc1, hasDoc, causal, windowSize);
+
+                float p00 = ok00 ? expf(st[0] * scale - lse0) : 0.0f;
+                float p01 = ok01 ? expf(st[1] * scale - lse1) : 0.0f;
+                float p10 = ok10 ? expf(st[2] * scale - lse0) : 0.0f;
+                float p11 = ok11 ? expf(st[3] * scale - lse1) : 0.0f;
+
+                float ds00 = ok00 ? (p00 * (dp[0] - drow0) * scale) : 0.0f;
+                float ds01 = ok01 ? (p01 * (dp[1] - drow1) * scale) : 0.0f;
+                float ds10 = ok10 ? (p10 * (dp[2] - drow0) * scale) : 0.0f;
+                float ds11 = ok11 ? (p11 * (dp[3] - drow1) * scale) : 0.0f;
+
+                pTHalf[nt][0] = f32_to_bf16(p00);
+                pTHalf[nt][1] = f32_to_bf16(p01);
+                pTHalf[nt][2] = f32_to_bf16(p10);
+                pTHalf[nt][3] = f32_to_bf16(p11);
+
+                eos_bf16 bds00 = f32_to_bf16(ds00);
+                eos_bf16 bds01 = f32_to_bf16(ds01);
+                eos_bf16 bds10 = f32_to_bf16(ds10);
+                eos_bf16 bds11 = f32_to_bf16(ds11);
+                dsTHalf[nt][0] = bds00;
+                dsTHalf[nt][1] = bds01;
+                dsTHalf[nt][2] = bds10;
+                dsTHalf[nt][3] = bds11;
+
+                // Store transposed dS[qLocal, kLocal] for dQ = dS @ K.
+                dS_tile[qc0 * kTStride + kLocal0] = bds00;
+                dS_tile[qc1 * kTStride + kLocal0] = bds01;
+                dS_tile[qc0 * kTStride + kLocal1] = bds10;
+                dS_tile[qc1 * kTStride + kLocal1] = bds11;
+            }
+
+            unsigned int pTFrag[2][4];
+            unsigned int dsTFrag[2][4];
+            pTFrag[0][0] = pack_bf16x2(pTHalf[0][0], pTHalf[0][1]);
+            pTFrag[0][1] = pack_bf16x2(pTHalf[0][2], pTHalf[0][3]);
+            pTFrag[0][2] = pack_bf16x2(pTHalf[1][0], pTHalf[1][1]);
+            pTFrag[0][3] = pack_bf16x2(pTHalf[1][2], pTHalf[1][3]);
+            pTFrag[1][0] = pack_bf16x2(pTHalf[2][0], pTHalf[2][1]);
+            pTFrag[1][1] = pack_bf16x2(pTHalf[2][2], pTHalf[2][3]);
+            pTFrag[1][2] = pack_bf16x2(pTHalf[3][0], pTHalf[3][1]);
+            pTFrag[1][3] = pack_bf16x2(pTHalf[3][2], pTHalf[3][3]);
+
+            dsTFrag[0][0] = pack_bf16x2(dsTHalf[0][0], dsTHalf[0][1]);
+            dsTFrag[0][1] = pack_bf16x2(dsTHalf[0][2], dsTHalf[0][3]);
+            dsTFrag[0][2] = pack_bf16x2(dsTHalf[1][0], dsTHalf[1][1]);
+            dsTFrag[0][3] = pack_bf16x2(dsTHalf[1][2], dsTHalf[1][3]);
+            dsTFrag[1][0] = pack_bf16x2(dsTHalf[2][0], dsTHalf[2][1]);
+            dsTFrag[1][1] = pack_bf16x2(dsTHalf[2][2], dsTHalf[2][3]);
+            dsTFrag[1][2] = pack_bf16x2(dsTHalf[3][0], dsTHalf[3][1]);
+            dsTFrag[1][3] = pack_bf16x2(dsTHalf[3][2], dsTHalf[3][3]);
+
+            for (int dt = 0; dt < dCols8; ++dt) {
+                int dRow = dt * 8 + g;
+                const eos_bf16* doTPtr = dO_T + dRow * qTStride;
+                const eos_bf16* qTPtr = Q_T + dRow * qTStride;
+
+                unsigned int doB0[2], doB1[2], qB0[2], qB1[2];
+                doB0[0] = pack_bf16x2(doTPtr[tLane * 2], doTPtr[tLane * 2 + 1]);
+                doB0[1] = pack_bf16x2(doTPtr[tLane * 2 + 8], doTPtr[tLane * 2 + 9]);
+                doB1[0] = pack_bf16x2(doTPtr[16 + tLane * 2], doTPtr[16 + tLane * 2 + 1]);
+                doB1[1] = pack_bf16x2(doTPtr[16 + tLane * 2 + 8], doTPtr[16 + tLane * 2 + 9]);
+                mma_m16n8k16_bf16(dvReg[dt], pTFrag[0], doB0, dvReg[dt]);
+                mma_m16n8k16_bf16(dvReg[dt], pTFrag[1], doB1, dvReg[dt]);
+
+                qB0[0] = pack_bf16x2(qTPtr[tLane * 2], qTPtr[tLane * 2 + 1]);
+                qB0[1] = pack_bf16x2(qTPtr[tLane * 2 + 8], qTPtr[tLane * 2 + 9]);
+                qB1[0] = pack_bf16x2(qTPtr[16 + tLane * 2], qTPtr[16 + tLane * 2 + 1]);
+                qB1[1] = pack_bf16x2(qTPtr[16 + tLane * 2 + 8], qTPtr[16 + tLane * 2 + 9]);
+                mma_m16n8k16_bf16(dkReg[dt], dsTFrag[0], qB0, dkReg[dt]);
+                mma_m16n8k16_bf16(dkReg[dt], dsTFrag[1], qB1, dkReg[dt]);
+            }
+            __syncthreads();
+
+            // dQ += dS_tile[32, 64] @ K_T^T[64, headDim] across all 4 warps.
+            int qOut0 = qStart + qHalf * 16 + g;
+            int qOut1 = qOut0 + 8;
+            const eos_bf16* dsRow0 = dS_tile + (qHalf * 16 + g) * kTStride;
+            const eos_bf16* dsRow1 = dS_tile + (qHalf * 16 + g + 8) * kTStride;
+            for (int dt = dtBegin; dt < dtEnd; ++dt) {
+                float dq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                const eos_bf16* ktPtr = K_T + (dt * 8 + g) * kTStride;
+                #pragma unroll
+                for (int kt = 0; kt < 4; ++kt) {
+                    int kb = kt * 16;
+                    unsigned int aFrag[4];
+                    aFrag[0] = pack_bf16x2(dsRow0[kb + tLane * 2], dsRow0[kb + tLane * 2 + 1]);
+                    aFrag[1] = pack_bf16x2(dsRow1[kb + tLane * 2], dsRow1[kb + tLane * 2 + 1]);
+                    aFrag[2] = pack_bf16x2(dsRow0[kb + tLane * 2 + 8], dsRow0[kb + tLane * 2 + 9]);
+                    aFrag[3] = pack_bf16x2(dsRow1[kb + tLane * 2 + 8], dsRow1[kb + tLane * 2 + 9]);
+
+                    unsigned int bFrag[2];
+                    bFrag[0] = pack_bf16x2(ktPtr[kb + tLane * 2], ktPtr[kb + tLane * 2 + 1]);
+                    bFrag[1] = pack_bf16x2(ktPtr[kb + tLane * 2 + 8], ktPtr[kb + tLane * 2 + 9]);
+                    mma_m16n8k16_bf16(dq, aFrag, bFrag, dq);
+                }
+                int dc = dt * 8 + tLane * 2;
+                if (qOut0 < validLen && (qHalf * 16 + g) < tileQ) {
+                    int base0 = ((b * T + qOut0) * numQHeads + h) * headDim + dc;
+                    atomicAdd(&dQ[base0], dq[0]);
+                    atomicAdd(&dQ[base0 + 1], dq[1]);
+                }
+                if (qOut1 < validLen && (qHalf * 16 + g + 8) < tileQ) {
+                    int base1 = ((b * T + qOut1) * numQHeads + h) * headDim + dc;
+                    atomicAdd(&dQ[base1], dq[2]);
+                    atomicAdd(&dQ[base1 + 1], dq[3]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Direct non-atomic write of dK and dV for this warp's 16 K/V rows.
+    if (kPos0 < T) {
+        int kvBase0 = ((b * T + kPos0) * numKVHeads + kvHead) * headDim;
+        bool v0 = (kPos0 < validLen);
+        for (int dt = 0; dt < dCols8; ++dt) {
+            int dc = dt * 8 + tLane * 2;
+            dK[kvBase0 + dc] = v0 ? dkReg[dt][0] : 0.0f;
+            dK[kvBase0 + dc + 1] = v0 ? dkReg[dt][1] : 0.0f;
+            dV[kvBase0 + dc] = v0 ? dvReg[dt][0] : 0.0f;
+            dV[kvBase0 + dc + 1] = v0 ? dvReg[dt][1] : 0.0f;
+        }
+    }
+    if (kPos1 < T) {
+        int kvBase1 = ((b * T + kPos1) * numKVHeads + kvHead) * headDim;
+        bool v1 = (kPos1 < validLen);
+        for (int dt = 0; dt < dCols8; ++dt) {
+            int dc = dt * 8 + tLane * 2;
+            dK[kvBase1 + dc] = v1 ? dkReg[dt][2] : 0.0f;
+            dK[kvBase1 + dc + 1] = v1 ? dkReg[dt][3] : 0.0f;
+            dV[kvBase1 + dc] = v1 ? dvReg[dt][2] : 0.0f;
+            dV[kvBase1 + dc + 1] = v1 ? dvReg[dt][3] : 0.0f;
+        }
+    }
 }
 
 // =========================================================================
@@ -1284,6 +2123,7 @@ __device__ __forceinline__ void ce_chunk_stats_impl(
     int vStart,
     int vc,
     int vocabSize,
+    float softcap,
     int isFirstChunk
 ) {
     int row = (int)blockIdx.x;
@@ -1305,6 +2145,9 @@ __device__ __forceinline__ void ce_chunk_stats_impl(
     float localMax = -1e30f;
     for (int c = (int)threadIdx.x; c < vc; c += (int)blockDim.x) {
         float z = load_f32(chunkLogits, base + c);
+        if (softcap > 0.0f) {
+            z = softcap * tanhf(z / softcap);
+        }
         localMax = fmaxf(localMax, z);
     }
     float chunkMax = block_reduce_max(localMax);
@@ -1315,6 +2158,9 @@ __device__ __forceinline__ void ce_chunk_stats_impl(
     float localSum = 0.0f;
     for (int c = (int)threadIdx.x; c < vc; c += (int)blockDim.x) {
         float z = load_f32(chunkLogits, base + c);
+        if (softcap > 0.0f) {
+            z = softcap * tanhf(z / softcap);
+        }
         localSum += expf(z - newMax);
         if (vStart + c == tgt) {
             targetLogit[row] = z;
@@ -1328,11 +2174,11 @@ __device__ __forceinline__ void ce_chunk_stats_impl(
     }
 }
 
-extern "C" __global__ void eos_fast_ce_chunk_stats_f32(const float* chunkLogits, const int* targets, float* rowMax, float* rowSumExp, float* targetLogit, int* validCount, int N, int vStart, int vc, int vocabSize, int isFirstChunk) {
-    ce_chunk_stats_impl(chunkLogits, targets, rowMax, rowSumExp, targetLogit, validCount, N, vStart, vc, vocabSize, isFirstChunk);
+extern "C" __global__ void eos_fast_ce_chunk_stats_f32(const float* chunkLogits, const int* targets, float* rowMax, float* rowSumExp, float* targetLogit, int* validCount, int N, int vStart, int vc, int vocabSize, float softcap, int isFirstChunk) {
+    ce_chunk_stats_impl(chunkLogits, targets, rowMax, rowSumExp, targetLogit, validCount, N, vStart, vc, vocabSize, softcap, isFirstChunk);
 }
-extern "C" __global__ void eos_fast_ce_chunk_stats_bf16(const eos_bf16* chunkLogits, const int* targets, float* rowMax, float* rowSumExp, float* targetLogit, int* validCount, int N, int vStart, int vc, int vocabSize, int isFirstChunk) {
-    ce_chunk_stats_impl(chunkLogits, targets, rowMax, rowSumExp, targetLogit, validCount, N, vStart, vc, vocabSize, isFirstChunk);
+extern "C" __global__ void eos_fast_ce_chunk_stats_bf16(const eos_bf16* chunkLogits, const int* targets, float* rowMax, float* rowSumExp, float* targetLogit, int* validCount, int N, int vStart, int vc, int vocabSize, float softcap, int isFirstChunk) {
+    ce_chunk_stats_impl(chunkLogits, targets, rowMax, rowSumExp, targetLogit, validCount, N, vStart, vc, vocabSize, softcap, isFirstChunk);
 }
 
 template<typename T>
@@ -1348,6 +2194,7 @@ __device__ __forceinline__ void ce_chunk_grad_impl(
     int vStart,
     int vc,
     int vocabSize,
+    float softcap,
     int isFirstChunk
 ) {
     int row = (int)blockIdx.x;
@@ -1372,17 +2219,23 @@ __device__ __forceinline__ void ce_chunk_grad_impl(
     }
     for (int c = (int)threadIdx.x; c < vc; c += (int)blockDim.x) {
         float z = load_f32(chunkLogitsInOut, base + c);
+        float jac = 1.0f;
+        if (softcap > 0.0f) {
+            float t = tanhf(z / softcap);
+            z = softcap * t;
+            jac = 1.0f - t * t;
+        }
         float p = expf(z - m) * invL;
-        float g = (p - ((vStart + c == tgt) ? 1.0f : 0.0f)) * invValid;
+        float g = (p - ((vStart + c == tgt) ? 1.0f : 0.0f)) * invValid * jac;
         store_f32(chunkLogitsInOut, base + c, g);
     }
 }
 
-extern "C" __global__ void eos_fast_ce_chunk_grad_f32(float* chunkLogitsInOut, const int* targets, const float* rowMax, const float* rowSumExp, const float* targetLogit, const int* validCount, float* lossSum, int N, int vStart, int vc, int vocabSize, int isFirstChunk) {
-    ce_chunk_grad_impl(chunkLogitsInOut, targets, rowMax, rowSumExp, targetLogit, validCount, lossSum, N, vStart, vc, vocabSize, isFirstChunk);
+extern "C" __global__ void eos_fast_ce_chunk_grad_f32(float* chunkLogitsInOut, const int* targets, const float* rowMax, const float* rowSumExp, const float* targetLogit, const int* validCount, float* lossSum, int N, int vStart, int vc, int vocabSize, float softcap, int isFirstChunk) {
+    ce_chunk_grad_impl(chunkLogitsInOut, targets, rowMax, rowSumExp, targetLogit, validCount, lossSum, N, vStart, vc, vocabSize, softcap, isFirstChunk);
 }
-extern "C" __global__ void eos_fast_ce_chunk_grad_bf16(eos_bf16* chunkLogitsInOut, const int* targets, const float* rowMax, const float* rowSumExp, const float* targetLogit, const int* validCount, float* lossSum, int N, int vStart, int vc, int vocabSize, int isFirstChunk) {
-    ce_chunk_grad_impl(chunkLogitsInOut, targets, rowMax, rowSumExp, targetLogit, validCount, lossSum, N, vStart, vc, vocabSize, isFirstChunk);
+extern "C" __global__ void eos_fast_ce_chunk_grad_bf16(eos_bf16* chunkLogitsInOut, const int* targets, const float* rowMax, const float* rowSumExp, const float* targetLogit, const int* validCount, float* lossSum, int N, int vStart, int vc, int vocabSize, float softcap, int isFirstChunk) {
+    ce_chunk_grad_impl(chunkLogitsInOut, targets, rowMax, rowSumExp, targetLogit, validCount, lossSum, N, vStart, vc, vocabSize, softcap, isFirstChunk);
 }
 
 template<typename T>
@@ -1402,6 +2255,7 @@ __device__ __forceinline__ void ce_chunk_distill_grad_impl(
     int vocabSize,
     int topK,
     float distillAlpha,
+    float softcap,
     int isFirstChunk
 ) {
     int row = (int)blockIdx.x;
@@ -1447,6 +2301,12 @@ __device__ __forceinline__ void ce_chunk_distill_grad_impl(
     float softLossThread = 0.0f;
     for (int c = (int)threadIdx.x; c < vc; c += (int)blockDim.x) {
         float z = load_f32(chunkLogitsInOut, base + c);
+        float jac = 1.0f;
+        if (softcap > 0.0f) {
+            float t = tanhf(z / softcap);
+            z = softcap * t;
+            jac = 1.0f - t * t;
+        }
         float p = expf(z - m) * invL;
         int globalV = vStart + c;
         float targetMass = (globalV == tgt) ? hardWeight : 0.0f;
@@ -1459,7 +2319,7 @@ __device__ __forceinline__ void ce_chunk_distill_grad_impl(
                 }
             }
         }
-        float g = (sRow * p - targetMass) * invValid;
+        float g = (sRow * p - targetMass) * invValid * jac;
         store_f32(chunkLogitsInOut, base + c, g);
     }
 
@@ -1471,11 +2331,80 @@ __device__ __forceinline__ void ce_chunk_distill_grad_impl(
     }
 }
 
-extern "C" __global__ void eos_fast_ce_chunk_distill_grad_f32(float* chunkLogitsInOut, const int* targets, const int* teacherIDs, const float* teacherProbs, const float* rowMax, const float* rowSumExp, const float* targetLogit, const int* validCount, float* lossSum, int N, int vStart, int vc, int vocabSize, int topK, float distillAlpha, int isFirstChunk) {
-    ce_chunk_distill_grad_impl(chunkLogitsInOut, targets, teacherIDs, teacherProbs, rowMax, rowSumExp, targetLogit, validCount, lossSum, N, vStart, vc, vocabSize, topK, distillAlpha, isFirstChunk);
+extern "C" __global__ void eos_fast_ce_chunk_distill_grad_f32(float* chunkLogitsInOut, const int* targets, const int* teacherIDs, const float* teacherProbs, const float* rowMax, const float* rowSumExp, const float* targetLogit, const int* validCount, float* lossSum, int N, int vStart, int vc, int vocabSize, int topK, float distillAlpha, float softcap, int isFirstChunk) {
+    ce_chunk_distill_grad_impl(chunkLogitsInOut, targets, teacherIDs, teacherProbs, rowMax, rowSumExp, targetLogit, validCount, lossSum, N, vStart, vc, vocabSize, topK, distillAlpha, softcap, isFirstChunk);
 }
-extern "C" __global__ void eos_fast_ce_chunk_distill_grad_bf16(eos_bf16* chunkLogitsInOut, const int* targets, const int* teacherIDs, const float* teacherProbs, const float* rowMax, const float* rowSumExp, const float* targetLogit, const int* validCount, float* lossSum, int N, int vStart, int vc, int vocabSize, int topK, float distillAlpha, int isFirstChunk) {
-    ce_chunk_distill_grad_impl(chunkLogitsInOut, targets, teacherIDs, teacherProbs, rowMax, rowSumExp, targetLogit, validCount, lossSum, N, vStart, vc, vocabSize, topK, distillAlpha, isFirstChunk);
+extern "C" __global__ void eos_fast_ce_chunk_distill_grad_bf16(eos_bf16* chunkLogitsInOut, const int* targets, const int* teacherIDs, const float* teacherProbs, const float* rowMax, const float* rowSumExp, const float* targetLogit, const int* validCount, float* lossSum, int N, int vStart, int vc, int vocabSize, int topK, float distillAlpha, float softcap, int isFirstChunk) {
+    ce_chunk_distill_grad_impl(chunkLogitsInOut, targets, teacherIDs, teacherProbs, rowMax, rowSumExp, targetLogit, validCount, lossSum, N, vStart, vc, vocabSize, topK, distillAlpha, softcap, isFirstChunk);
+}
+
+extern "C" __global__ void eos_fast_ce_eval_loss(
+    const int* targets,
+    const float* rowMax,
+    const float* rowSumExp,
+    const float* targetLogit,
+    const int* validCount,
+    float* lossSum,
+    int N,
+    int vocabSize
+) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int vcnt = (validCount != NULL) ? *validCount : N;
+    float invValid = (vcnt > 0) ? (1.0f / (float)vcnt) : 0.0f;
+    float contrib = 0.0f;
+    if (row < N && vcnt > 0) {
+        int tgt = targets[row];
+        if (tgt >= 0 && tgt < vocabSize) {
+            float m = rowMax[row];
+            float l = rowSumExp[row];
+            contrib = -(targetLogit[row] - m - logf(fmaxf(l, 1e-30f))) * invValid;
+        }
+    }
+    float bsum = block_reduce_sum(contrib);
+    if (threadIdx.x == 0 && bsum != 0.0f) {
+        atomicAdd(lossSum, bsum);
+    }
+}
+
+// =========================================================================
+// 7b. Native Group-Wise Q4 STE Fake-Quantization (matches Eos offset-binary Q4 [-7..+7])
+// =========================================================================
+
+template<typename OutT>
+__device__ __forceinline__ void qat_fake_quant_q4_impl(const float* masterParams, OutT* outParams, int totalElems, int groupSize) {
+    int warpGlobal = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int gStart = warpGlobal * groupSize;
+    if (gStart >= totalElems) return;
+    int gEnd = gStart + groupSize;
+    if (gEnd > totalElems) gEnd = totalElems;
+
+    float maxAbs = 0.0f;
+    for (int idx = gStart + lane; idx < gEnd; idx += 32) {
+        float w = masterParams[idx];
+        maxAbs = fmaxf(maxAbs, fabsf(w));
+    }
+    maxAbs = warp_reduce_max(maxAbs);
+    float scale = maxAbs / 7.0f;
+    float invScale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+
+    for (int idx = gStart + lane; idx < gEnd; idx += 32) {
+        float w = masterParams[idx];
+        float wq = 0.0f;
+        if (scale > 0.0f) {
+            float q = rintf(w * invScale);
+            q = fmaxf(-7.0f, fminf(7.0f, q));
+            wq = q * scale;
+        }
+        store_f32(outParams, idx, wq);
+    }
+}
+
+extern "C" __global__ void eos_fast_qat_fake_quant_q4_f32(const float* masterParams, float* outParams, int totalElems, int groupSize) {
+    qat_fake_quant_q4_impl(masterParams, outParams, totalElems, groupSize);
+}
+extern "C" __global__ void eos_fast_qat_fake_quant_q4_bf16(const float* masterParams, eos_bf16* outParams, int totalElems, int groupSize) {
+    qat_fake_quant_q4_impl(masterParams, outParams, totalElems, groupSize);
 }
 
 // =========================================================================
@@ -1571,10 +2500,16 @@ const (
 	fkIncAdamStep
 	fkEmbedGatherFwdF32
 	fkEmbedGatherFwdBF16
+	fkDequantQ4F32
+	fkDequantQ4BF16
+	fkEmbedGatherQ4F32
+	fkEmbedGatherQ4BF16
 	fkEmbedScatterBwdF32
 	fkEmbedScatterBwdBF16
 	fkRMSNormFwdF32
 	fkRMSNormFwdBF16
+	fkResidualRMSNormFwdF32
+	fkResidualRMSNormFwdBF16
 	fkRMSNormBwdF32
 	fkRMSNormBwdBF16
 	fkLayerNormFwdF32
@@ -1595,16 +2530,21 @@ const (
 	fkGELUBwdBF16
 	fkFlashAttnFwdF32
 	fkFlashAttnFwdBF16
+	fkFlashAttnFwdTCBF16
 	fkFlashAttnBwdPrepF32
 	fkFlashAttnBwdPrepBF16
 	fkFlashAttnBwdF32
 	fkFlashAttnBwdBF16
+	fkFlashAttnBwdTCBF16
 	fkCEChunkStatsF32
 	fkCEChunkStatsBF16
 	fkCEChunkGradF32
 	fkCEChunkGradBF16
 	fkCEChunkDistillGradF32
 	fkCEChunkDistillGradBF16
+	fkCEEvalLoss
+	fkQATFakeQuantQ4F32
+	fkQATFakeQuantQ4BF16
 	fkGradNormSq
 	fkAdamWSlabStep
 	fkCount
@@ -1625,11 +2565,17 @@ var fastKernelEntryNames = [fkCount]string{
 	fkIncAdamStep:           "eos_fast_inc_adam_step",
 	fkEmbedGatherFwdF32:    "eos_fast_embed_gather_fwd_f32",
 	fkEmbedGatherFwdBF16:   "eos_fast_embed_gather_fwd_bf16",
+	fkDequantQ4F32:         "eos_fast_dequant_q4_f32",
+	fkDequantQ4BF16:        "eos_fast_dequant_q4_bf16",
+	fkEmbedGatherQ4F32:     "eos_fast_embed_gather_q4_f32",
+	fkEmbedGatherQ4BF16:    "eos_fast_embed_gather_q4_bf16",
 	fkEmbedScatterBwdF32:   "eos_fast_embed_scatter_bwd_f32",
 	fkEmbedScatterBwdBF16:  "eos_fast_embed_scatter_bwd_bf16",
-	fkRMSNormFwdF32:        "eos_fast_rmsnorm_fwd_f32",
-	fkRMSNormFwdBF16:       "eos_fast_rmsnorm_fwd_bf16",
-	fkRMSNormBwdF32:        "eos_fast_rmsnorm_bwd_f32",
+	fkRMSNormFwdF32:          "eos_fast_rmsnorm_fwd_f32",
+	fkRMSNormFwdBF16:         "eos_fast_rmsnorm_fwd_bf16",
+	fkResidualRMSNormFwdF32:  "eos_fast_residual_rmsnorm_fwd_f32",
+	fkResidualRMSNormFwdBF16: "eos_fast_residual_rmsnorm_fwd_bf16",
+	fkRMSNormBwdF32:          "eos_fast_rmsnorm_bwd_f32",
 	fkRMSNormBwdBF16:       "eos_fast_rmsnorm_bwd_bf16",
 	fkLayerNormFwdF32:      "eos_fast_layernorm_fwd_f32",
 	fkLayerNormFwdBF16:     "eos_fast_layernorm_fwd_bf16",
@@ -1647,20 +2593,25 @@ var fastKernelEntryNames = [fkCount]string{
 	fkGELUFwdBF16:          "eos_fast_gelu_fwd_bf16",
 	fkGELUBwdF32:           "eos_fast_gelu_bwd_f32",
 	fkGELUBwdBF16:          "eos_fast_gelu_bwd_bf16",
-	fkFlashAttnFwdF32:      "eos_fast_flash_attn_fwd_f32",
-	fkFlashAttnFwdBF16:     "eos_fast_flash_attn_fwd_bf16",
-	fkFlashAttnBwdPrepF32:  "eos_fast_flash_attn_bwd_prep_f32",
-	fkFlashAttnBwdPrepBF16: "eos_fast_flash_attn_bwd_prep_bf16",
-	fkFlashAttnBwdF32:      "eos_fast_flash_attn_bwd_f32",
-	fkFlashAttnBwdBF16:     "eos_fast_flash_attn_bwd_bf16",
-	fkCEChunkStatsF32:        "eos_fast_ce_chunk_stats_f32",
-	fkCEChunkStatsBF16:       "eos_fast_ce_chunk_stats_bf16",
-	fkCEChunkGradF32:         "eos_fast_ce_chunk_grad_f32",
-	fkCEChunkGradBF16:        "eos_fast_ce_chunk_grad_bf16",
-	fkCEChunkDistillGradF32:  "eos_fast_ce_chunk_distill_grad_f32",
+	fkFlashAttnFwdF32:       "eos_fast_flash_attn_fwd_f32",
+	fkFlashAttnFwdBF16:      "eos_fast_flash_attn_fwd_bf16",
+	fkFlashAttnFwdTCBF16:    "eos_fast_flash_attn_fwd_tc_bf16",
+	fkFlashAttnBwdPrepF32:   "eos_fast_flash_attn_bwd_prep_f32",
+	fkFlashAttnBwdPrepBF16:  "eos_fast_flash_attn_bwd_prep_bf16",
+	fkFlashAttnBwdF32:       "eos_fast_flash_attn_bwd_f32",
+	fkFlashAttnBwdBF16:      "eos_fast_flash_attn_bwd_bf16",
+	fkFlashAttnBwdTCBF16:    "eos_fast_flash_attn_bwd_tc_bf16",
+	fkCEChunkStatsF32:       "eos_fast_ce_chunk_stats_f32",
+	fkCEChunkStatsBF16:      "eos_fast_ce_chunk_stats_bf16",
+	fkCEChunkGradF32:        "eos_fast_ce_chunk_grad_f32",
+	fkCEChunkGradBF16:       "eos_fast_ce_chunk_grad_bf16",
+	fkCEChunkDistillGradF32: "eos_fast_ce_chunk_distill_grad_f32",
 	fkCEChunkDistillGradBF16: "eos_fast_ce_chunk_distill_grad_bf16",
-	fkGradNormSq:             "eos_fast_grad_norm_sq",
-	fkAdamWSlabStep:        "eos_fast_adamw_slab_step",
+	fkCEEvalLoss:            "eos_fast_ce_eval_loss",
+	fkQATFakeQuantQ4F32:     "eos_fast_qat_fake_quant_q4_f32",
+	fkQATFakeQuantQ4BF16:    "eos_fast_qat_fake_quant_q4_bf16",
+	fkGradNormSq:            "eos_fast_grad_norm_sq",
+	fkAdamWSlabStep:         "eos_fast_adamw_slab_step",
 }
 
 // FastKernels holds the single NVRTC-compiled module and all warp-level CUDA kernels.
@@ -1726,7 +2677,10 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 	}
 
 	// Allow >48 KiB dynamic shared memory on FlashAttention-2 kernels for headDim up to 256.
-	for _, fk := range []fastKernelKind{fkFlashAttnFwdF32, fkFlashAttnFwdBF16, fkFlashAttnBwdF32, fkFlashAttnBwdBF16} {
+	for _, fk := range []fastKernelKind{
+		fkFlashAttnFwdF32, fkFlashAttnFwdBF16, fkFlashAttnFwdTCBF16,
+		fkFlashAttnBwdF32, fkFlashAttnBwdBF16, fkFlashAttnBwdTCBF16,
+	} {
 		var attrErr *C.char
 		_ = C.eosFastSetMaxSharedMem(rt.ptr, funcs[fk], C.int(98304), &attrErr)
 		if attrErr != nil {
@@ -2028,6 +2982,36 @@ func (k *FastKernels) EmbedGatherFwd(stream uintptr, tokens, table, out uint64, 
 	return nil
 }
 
+func (k *FastKernels) DequantQ4(stream uintptr, q4, scales, out uint64, rows, cols, groupSize int, bf16 bool) error {
+	if rows <= 0 || cols <= 0 {
+		return nil
+	}
+	fk := fkDequantQ4F32
+	if bf16 {
+		fk = fkDequantQ4BF16
+	}
+	var errStr *C.char
+	if C.eosFastLaunchDequantQ4(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(q4), C.uint64_t(scales), C.uint64_t(out), C.int(rows), C.int(cols), C.int(groupSize), &errStr) != 0 {
+		return cStringError(errStr)
+	}
+	return nil
+}
+
+func (k *FastKernels) EmbedGatherQ4(stream uintptr, tokens, q4, scales, out uint64, totalTokens, d, vocabSize, groupSize int, bf16 bool) error {
+	if totalTokens <= 0 {
+		return nil
+	}
+	fk := fkEmbedGatherQ4F32
+	if bf16 {
+		fk = fkEmbedGatherQ4BF16
+	}
+	var errStr *C.char
+	if C.eosFastLaunchEmbedGatherQ4(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(tokens), C.uint64_t(q4), C.uint64_t(scales), C.uint64_t(out), C.int(totalTokens), C.int(d), C.int(vocabSize), C.int(groupSize), &errStr) != 0 {
+		return cStringError(errStr)
+	}
+	return nil
+}
+
 func (k *FastKernels) EmbedScatterBwd(stream uintptr, tokens, gradOut, gradTable uint64, totalTokens, d, vocabSize int, bf16 bool) error {
 	if totalTokens <= 0 {
 		return nil
@@ -2053,6 +3037,21 @@ func (k *FastKernels) RMSNormFwd(stream uintptr, x, weight, out, invRmsOut uint6
 	}
 	var errStr *C.char
 	if C.eosFastLaunchRMSNormFwd(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(x), C.uint64_t(weight), C.uint64_t(out), C.uint64_t(invRmsOut), C.int(rows), C.int(d), C.float(eps), &errStr) != 0 {
+		return cStringError(errStr)
+	}
+	return nil
+}
+
+func (k *FastKernels) ResidualRMSNormFwd(stream uintptr, x, residual, weight, resOut, normOut, invRmsOut uint64, rows, d int, eps float32, bf16 bool) error {
+	if rows <= 0 || d <= 0 {
+		return nil
+	}
+	fk := fkResidualRMSNormFwdF32
+	if bf16 {
+		fk = fkResidualRMSNormFwdBF16
+	}
+	var errStr *C.char
+	if C.eosFastLaunchResidualRMSNormFwd(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(x), C.uint64_t(residual), C.uint64_t(weight), C.uint64_t(resOut), C.uint64_t(normOut), C.uint64_t(invRmsOut), C.int(rows), C.int(d), C.float(eps), &errStr) != 0 {
 		return cStringError(errStr)
 	}
 	return nil
@@ -2193,39 +3192,66 @@ func (k *FastKernels) GELUBwd(stream uintptr, gradOut, preAct, gradIn uint64, n 
 	return nil
 }
 
+func fastAttnForceScalar() bool {
+	v := strings.TrimSpace(os.Getenv("EOS_FAST_ATTN_SCALAR"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func (k *FastKernels) useTensorCoreAttn(bf16 bool, headDim int) bool {
+	if !bf16 || fastAttnForceScalar() || k == nil || k.rt == nil || k.rt.ptr == nil {
+		return false
+	}
+	return int(k.rt.ptr.major) >= 8 && headDim >= 32 && headDim <= 128 && headDim%16 == 0
+}
+
 func (k *FastKernels) FlashAttnFwd(stream uintptr, q, kPtr, v, out, lse, seqLens uint64, b, t, numQHeads, numKVHeads, headDim int, scale float32, causal bool, bf16 bool) error {
-	return k.FlashAttnFwdWindow(stream, q, kPtr, v, out, lse, seqLens, b, t, numQHeads, numKVHeads, headDim, scale, causal, 0, bf16)
+	return k.FlashAttnFwdWindowDoc(stream, q, kPtr, v, out, lse, seqLens, 0, b, t, numQHeads, numKVHeads, headDim, scale, causal, 0, bf16)
 }
 
 func (k *FastKernels) FlashAttnFwdWindow(stream uintptr, q, kPtr, v, out, lse, seqLens uint64, b, t, numQHeads, numKVHeads, headDim int, scale float32, causal bool, windowSize int, bf16 bool) error {
+	return k.FlashAttnFwdWindowDoc(stream, q, kPtr, v, out, lse, seqLens, 0, b, t, numQHeads, numKVHeads, headDim, scale, causal, windowSize, bf16)
+}
+
+func (k *FastKernels) FlashAttnFwdWindowDoc(stream uintptr, q, kPtr, v, out, lse, seqLens, docIDs uint64, b, t, numQHeads, numKVHeads, headDim int, scale float32, causal bool, windowSize int, bf16 bool) error {
 	if b <= 0 || t <= 0 || numQHeads <= 0 || numKVHeads <= 0 || headDim <= 0 {
 		return nil
 	}
 	if headDim > 256 {
 		return fmt.Errorf("FlashAttnFwd headDim=%d exceeds max supported 256", headDim)
 	}
-	fk := fkFlashAttnFwdF32
-	if bf16 {
-		fk = fkFlashAttnFwdBF16
-	}
 	causalInt := C.int(0)
 	if causal {
 		causalInt = 1
 	}
 	var errStr *C.char
-	if C.eosFastLaunchFlashAttnFwd(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(q), C.uint64_t(kPtr), C.uint64_t(v), C.uint64_t(out), C.uint64_t(lse), C.uint64_t(seqLens), C.int(b), C.int(t), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), causalInt, C.int(windowSize), &errStr) != 0 {
+	if k.useTensorCoreAttn(bf16, headDim) {
+		if C.eosFastLaunchFlashAttnFwdTC(k.rt.ptr, C.uint64_t(stream), k.funcs[fkFlashAttnFwdTCBF16], C.uint64_t(q), C.uint64_t(kPtr), C.uint64_t(v), C.uint64_t(out), C.uint64_t(lse), C.uint64_t(seqLens), C.uint64_t(docIDs), C.int(b), C.int(t), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), causalInt, C.int(windowSize), &errStr) != 0 {
+			return cStringError(errStr)
+		}
+		return nil
+	}
+	fk := fkFlashAttnFwdF32
+	if bf16 {
+		fk = fkFlashAttnFwdBF16
+	}
+	if C.eosFastLaunchFlashAttnFwd(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(q), C.uint64_t(kPtr), C.uint64_t(v), C.uint64_t(out), C.uint64_t(lse), C.uint64_t(seqLens), C.uint64_t(docIDs), C.int(b), C.int(t), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), causalInt, C.int(windowSize), &errStr) != 0 {
 		return cStringError(errStr)
 	}
 	return nil
 }
 
-// FlashAttnBwd computes FP32 dQ, dK, dV. dQ (and dK, dV for GQA) are zeroed before accumulation.
+// FlashAttnBwd computes FP32 dQ, dK, dV. dQ (and dK, dV for GQA on the scalar path) are zeroed before accumulation.
 func (k *FastKernels) FlashAttnBwd(stream uintptr, q, kPtr, v, out, dOut, lse, dRowScratch, dQ, dK, dV, seqLens uint64, b, t, numQHeads, numKVHeads, headDim int, scale float32, causal bool, bf16 bool) error {
-	return k.FlashAttnBwdWindow(stream, q, kPtr, v, out, dOut, lse, dRowScratch, dQ, dK, dV, seqLens, b, t, numQHeads, numKVHeads, headDim, scale, causal, 0, bf16)
+	return k.FlashAttnBwdWindowDoc(stream, q, kPtr, v, out, dOut, lse, dRowScratch, dQ, dK, dV, seqLens, 0, b, t, numQHeads, numKVHeads, headDim, scale, causal, 0, bf16)
 }
 
 // FlashAttnBwdWindow computes FP32 dQ, dK, dV with optional sliding-window attention (windowSize <= 0 for full attention).
 func (k *FastKernels) FlashAttnBwdWindow(stream uintptr, q, kPtr, v, out, dOut, lse, dRowScratch, dQ, dK, dV, seqLens uint64, b, t, numQHeads, numKVHeads, headDim int, scale float32, causal bool, windowSize int, bf16 bool) error {
+	return k.FlashAttnBwdWindowDoc(stream, q, kPtr, v, out, dOut, lse, dRowScratch, dQ, dK, dV, seqLens, 0, b, t, numQHeads, numKVHeads, headDim, scale, causal, windowSize, bf16)
+}
+
+// FlashAttnBwdWindowDoc computes FP32 dQ, dK, dV with optional sliding-window and document-ID boundary isolation.
+func (k *FastKernels) FlashAttnBwdWindowDoc(stream uintptr, q, kPtr, v, out, dOut, lse, dRowScratch, dQ, dK, dV, seqLens, docIDs uint64, b, t, numQHeads, numKVHeads, headDim int, scale float32, causal bool, windowSize int, bf16 bool) error {
 	if b <= 0 || t <= 0 || numQHeads <= 0 || numKVHeads <= 0 || headDim <= 0 {
 		return nil
 	}
@@ -2235,7 +3261,8 @@ func (k *FastKernels) FlashAttnBwdWindow(stream uintptr, q, kPtr, v, out, dOut, 
 	if err := k.ZeroF32(stream, dQ, b*t*numQHeads*headDim); err != nil {
 		return err
 	}
-	if numQHeads != numKVHeads {
+	useTC := k.useTensorCoreAttn(bf16, headDim)
+	if !useTC && numQHeads != numKVHeads {
 		kvElems := b * t * numKVHeads * headDim
 		if err := k.ZeroF32(stream, dK, kvElems); err != nil {
 			return err
@@ -2246,10 +3273,8 @@ func (k *FastKernels) FlashAttnBwdWindow(stream uintptr, q, kPtr, v, out, dOut, 
 	}
 
 	fkPrep := fkFlashAttnBwdPrepF32
-	fkBwd := fkFlashAttnBwdF32
 	if bf16 {
 		fkPrep = fkFlashAttnBwdPrepBF16
-		fkBwd = fkFlashAttnBwdBF16
 	}
 	var errStr *C.char
 	if C.eosFastLaunchFlashAttnBwdPrep(k.rt.ptr, C.uint64_t(stream), k.funcs[fkPrep], C.uint64_t(dOut), C.uint64_t(out), C.uint64_t(dRowScratch), C.int(b), C.int(t), C.int(numQHeads), C.int(headDim), &errStr) != 0 {
@@ -2259,13 +3284,27 @@ func (k *FastKernels) FlashAttnBwdWindow(stream uintptr, q, kPtr, v, out, dOut, 
 	if causal {
 		causalInt = 1
 	}
-	if C.eosFastLaunchFlashAttnBwd(k.rt.ptr, C.uint64_t(stream), k.funcs[fkBwd], C.uint64_t(q), C.uint64_t(kPtr), C.uint64_t(v), C.uint64_t(dOut), C.uint64_t(lse), C.uint64_t(dRowScratch), C.uint64_t(dQ), C.uint64_t(dK), C.uint64_t(dV), C.uint64_t(seqLens), C.int(b), C.int(t), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), causalInt, C.int(windowSize), &errStr) != 0 {
+	if useTC {
+		if C.eosFastLaunchFlashAttnBwdTC(k.rt.ptr, C.uint64_t(stream), k.funcs[fkFlashAttnBwdTCBF16], C.uint64_t(q), C.uint64_t(kPtr), C.uint64_t(v), C.uint64_t(dOut), C.uint64_t(lse), C.uint64_t(dRowScratch), C.uint64_t(dQ), C.uint64_t(dK), C.uint64_t(dV), C.uint64_t(seqLens), C.uint64_t(docIDs), C.int(b), C.int(t), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), causalInt, C.int(windowSize), &errStr) != 0 {
+			return cStringError(errStr)
+		}
+		return nil
+	}
+	fkBwd := fkFlashAttnBwdF32
+	if bf16 {
+		fkBwd = fkFlashAttnBwdBF16
+	}
+	if C.eosFastLaunchFlashAttnBwd(k.rt.ptr, C.uint64_t(stream), k.funcs[fkBwd], C.uint64_t(q), C.uint64_t(kPtr), C.uint64_t(v), C.uint64_t(dOut), C.uint64_t(lse), C.uint64_t(dRowScratch), C.uint64_t(dQ), C.uint64_t(dK), C.uint64_t(dV), C.uint64_t(seqLens), C.uint64_t(docIDs), C.int(b), C.int(t), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), causalInt, C.int(windowSize), &errStr) != 0 {
 		return cStringError(errStr)
 	}
 	return nil
 }
 
 func (k *FastKernels) CEChunkStats(stream uintptr, chunkLogits, targets, rowMax, rowSumExp, targetLogit, validCount uint64, n, vStart, vc, vocabSize int, isFirstChunk bool, bf16 bool) error {
+	return k.CEChunkStatsSoftcap(stream, chunkLogits, targets, rowMax, rowSumExp, targetLogit, validCount, n, vStart, vc, vocabSize, 0, isFirstChunk, bf16)
+}
+
+func (k *FastKernels) CEChunkStatsSoftcap(stream uintptr, chunkLogits, targets, rowMax, rowSumExp, targetLogit, validCount uint64, n, vStart, vc, vocabSize int, softcap float32, isFirstChunk bool, bf16 bool) error {
 	fk := fkCEChunkStatsF32
 	if bf16 {
 		fk = fkCEChunkStatsBF16
@@ -2275,13 +3314,17 @@ func (k *FastKernels) CEChunkStats(stream uintptr, chunkLogits, targets, rowMax,
 		firstInt = 1
 	}
 	var errStr *C.char
-	if C.eosFastLaunchCEChunkStats(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(chunkLogits), C.uint64_t(targets), C.uint64_t(rowMax), C.uint64_t(rowSumExp), C.uint64_t(targetLogit), C.uint64_t(validCount), C.int(n), C.int(vStart), C.int(vc), C.int(vocabSize), firstInt, &errStr) != 0 {
+	if C.eosFastLaunchCEChunkStats(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(chunkLogits), C.uint64_t(targets), C.uint64_t(rowMax), C.uint64_t(rowSumExp), C.uint64_t(targetLogit), C.uint64_t(validCount), C.int(n), C.int(vStart), C.int(vc), C.int(vocabSize), C.float(softcap), firstInt, &errStr) != 0 {
 		return cStringError(errStr)
 	}
 	return nil
 }
 
 func (k *FastKernels) CEChunkGrad(stream uintptr, chunkLogitsInOut, targets, rowMax, rowSumExp, targetLogit, validCount, lossSum uint64, n, vStart, vc, vocabSize int, isFirstChunk bool, bf16 bool) error {
+	return k.CEChunkGradSoftcap(stream, chunkLogitsInOut, targets, rowMax, rowSumExp, targetLogit, validCount, lossSum, n, vStart, vc, vocabSize, 0, isFirstChunk, bf16)
+}
+
+func (k *FastKernels) CEChunkGradSoftcap(stream uintptr, chunkLogitsInOut, targets, rowMax, rowSumExp, targetLogit, validCount, lossSum uint64, n, vStart, vc, vocabSize int, softcap float32, isFirstChunk bool, bf16 bool) error {
 	fk := fkCEChunkGradF32
 	if bf16 {
 		fk = fkCEChunkGradBF16
@@ -2291,13 +3334,17 @@ func (k *FastKernels) CEChunkGrad(stream uintptr, chunkLogitsInOut, targets, row
 		firstInt = 1
 	}
 	var errStr *C.char
-	if C.eosFastLaunchCEChunkGrad(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(chunkLogitsInOut), C.uint64_t(targets), C.uint64_t(rowMax), C.uint64_t(rowSumExp), C.uint64_t(targetLogit), C.uint64_t(validCount), C.uint64_t(lossSum), C.int(n), C.int(vStart), C.int(vc), C.int(vocabSize), firstInt, &errStr) != 0 {
+	if C.eosFastLaunchCEChunkGrad(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(chunkLogitsInOut), C.uint64_t(targets), C.uint64_t(rowMax), C.uint64_t(rowSumExp), C.uint64_t(targetLogit), C.uint64_t(validCount), C.uint64_t(lossSum), C.int(n), C.int(vStart), C.int(vc), C.int(vocabSize), C.float(softcap), firstInt, &errStr) != 0 {
 		return cStringError(errStr)
 	}
 	return nil
 }
 
 func (k *FastKernels) CEChunkDistillGrad(stream uintptr, chunkLogitsInOut, targets, teacherIDs, teacherProbs, rowMax, rowSumExp, targetLogit, validCount, lossSum uint64, n, vStart, vc, vocabSize, topK int, distillAlpha float32, isFirstChunk bool, bf16 bool) error {
+	return k.CEChunkDistillGradSoftcap(stream, chunkLogitsInOut, targets, teacherIDs, teacherProbs, rowMax, rowSumExp, targetLogit, validCount, lossSum, n, vStart, vc, vocabSize, topK, distillAlpha, 0, isFirstChunk, bf16)
+}
+
+func (k *FastKernels) CEChunkDistillGradSoftcap(stream uintptr, chunkLogitsInOut, targets, teacherIDs, teacherProbs, rowMax, rowSumExp, targetLogit, validCount, lossSum uint64, n, vStart, vc, vocabSize, topK int, distillAlpha, softcap float32, isFirstChunk bool, bf16 bool) error {
 	fk := fkCEChunkDistillGradF32
 	if bf16 {
 		fk = fkCEChunkDistillGradBF16
@@ -2307,7 +3354,30 @@ func (k *FastKernels) CEChunkDistillGrad(stream uintptr, chunkLogitsInOut, targe
 		firstInt = 1
 	}
 	var errStr *C.char
-	if C.eosFastLaunchCEChunkDistillGrad(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(chunkLogitsInOut), C.uint64_t(targets), C.uint64_t(teacherIDs), C.uint64_t(teacherProbs), C.uint64_t(rowMax), C.uint64_t(rowSumExp), C.uint64_t(targetLogit), C.uint64_t(validCount), C.uint64_t(lossSum), C.int(n), C.int(vStart), C.int(vc), C.int(vocabSize), C.int(topK), C.float(distillAlpha), firstInt, &errStr) != 0 {
+	if C.eosFastLaunchCEChunkDistillGrad(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(chunkLogitsInOut), C.uint64_t(targets), C.uint64_t(teacherIDs), C.uint64_t(teacherProbs), C.uint64_t(rowMax), C.uint64_t(rowSumExp), C.uint64_t(targetLogit), C.uint64_t(validCount), C.uint64_t(lossSum), C.int(n), C.int(vStart), C.int(vc), C.int(vocabSize), C.int(topK), C.float(distillAlpha), C.float(softcap), firstInt, &errStr) != 0 {
+		return cStringError(errStr)
+	}
+	return nil
+}
+
+func (k *FastKernels) CEEvalLoss(stream uintptr, targets, rowMax, rowSumExp, targetLogit, validCount, lossSum uint64, n, vocabSize int) error {
+	var errStr *C.char
+	if C.eosFastLaunchCEEvalLoss(k.rt.ptr, C.uint64_t(stream), k.funcs[fkCEEvalLoss], C.uint64_t(targets), C.uint64_t(rowMax), C.uint64_t(rowSumExp), C.uint64_t(targetLogit), C.uint64_t(validCount), C.uint64_t(lossSum), C.int(n), C.int(vocabSize), &errStr) != 0 {
+		return cStringError(errStr)
+	}
+	return nil
+}
+
+func (k *FastKernels) QATFakeQuantQ4(stream uintptr, masterParams, outParams uint64, totalElems, groupSize int, bf16 bool) error {
+	if totalElems <= 0 || groupSize <= 0 {
+		return nil
+	}
+	fk := fkQATFakeQuantQ4F32
+	if bf16 {
+		fk = fkQATFakeQuantQ4BF16
+	}
+	var errStr *C.char
+	if C.eosFastLaunchQATFakeQuantQ4(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(masterParams), C.uint64_t(outParams), C.int(totalElems), C.int(groupSize), &errStr) != 0 {
 		return cStringError(errStr)
 	}
 	return nil

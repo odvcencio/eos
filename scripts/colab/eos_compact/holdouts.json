@@ -1,0 +1,37 @@
+{
+  "squad_final": {
+    "repo": "rajpurkar/squad_v2",
+    "rev": "3ffb306f725f7d2ce8394bc1873b24868140c412",
+    "path": "squad_v2/validation-00000-of-00001.parquet",
+    "bytes": 1350511,
+    "sha256": "0560174ab095c5ac0a8c8dc8da05f1625453c45a77e4ce9cabc6947ddfdd24cb"
+  },
+  "openbook": {
+    "repo": "allenai/openbookqa",
+    "rev": "388097ea7776314e93a529163e0fea805b8a6454",
+    "path": "main/test-00000-of-00001.parquet",
+    "bytes": 55535,
+    "sha256": "cd5483e366daa230c1c87bbdc512d8b7229f14f6dd04d19fc8b1a3855aaaa8a3"
+  },
+  "lambada": {
+    "repo": "EleutherAI/lambada_openai",
+    "rev": "900124bf3b8235c6daf21033af9948b3f07346c4",
+    "path": "en/test/en.parquet",
+    "bytes": 1157764,
+    "sha256": "99d8a9e54cda761c6340ddd4fa6feda7f846ffb0e716afa52968dea75495eea7"
+  },
+  "arc_c_final": {
+    "repo": "allenai/ai2_arc",
+    "rev": "210d026faf9955653af8916fad021475a3f00453",
+    "path": "ARC-Challenge/test-00000-of-00001.parquet",
+    "bytes": 203808,
+    "sha256": "62f03257e737aed263f55c6abf87c7bb0028a44a6bdd2a26eb1279eb42c1d1e9"
+  },
+  "arc_e_final": {
+    "repo": "allenai/ai2_arc",
+    "rev": "210d026faf9955653af8916fad021475a3f00453",
+    "path": "ARC-Easy/test-00000-of-00001.parquet",
+    "bytes": 346257,
+    "sha256": "4160597d618ae851c7eb04e281574f3f654776216ac6b6641588d64527b47177"
+  }
+}

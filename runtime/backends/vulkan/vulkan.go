@@ -8,6 +8,12 @@ import (
 
 func init() {
 	backend.RegisterMatMulAccelerator(eosartifact.BackendVulkan, NewMatMulAccelerator)
+	backend.RegisterDefaultBackend(eosartifact.BackendVulkan, func() backend.Backend {
+		if planHardwareAvailable() {
+			return New()
+		}
+		return nil
+	})
 }
 
 var probeBrowserAdapter func() (string, bool, error)
@@ -21,8 +27,8 @@ func ProbeBrowserAdapter() (string, bool, error) {
 	return probeBrowserAdapter()
 }
 
-// New returns the host fallback for Vulkan plans. Non-plan matmul callers use
-// the registered compute accelerator.
+// New returns the Vulkan plan backend. Supported kernels share one compute
+// context per process and unsupported kernels use the reference executor.
 func New() *fallback.Backend {
-	return fallback.New(eosartifact.BackendVulkan, "Vulkan")
+	return fallback.NewWithDispatch(eosartifact.BackendVulkan, "Vulkan", dispatchPlanKernel, dispatchPlanStep)
 }

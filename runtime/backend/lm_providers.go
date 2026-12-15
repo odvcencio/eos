@@ -24,6 +24,7 @@ type FastTransformerConfig struct {
 	TieEmbeddings           bool
 	NormEps                 float32
 	RoPEBase                float32
+	RoPEScale               float32
 	LearningRate            float32
 	WeightDecay             float32
 	Beta1                   float32
@@ -36,9 +37,33 @@ type FastTransformerConfig struct {
 	LoopPasses              int
 	SlidingWindowSize       int
 	GlobalLayerStride       int
+	FinalLogitSoftcap       float32
+	UseQKNorm               bool
+	UseQ4Base               bool
+	Q4GroupSize             int
+	EmbeddingOnly           bool
+	QATBits                 int
+	QATGroupSize            int
+	UseDocMask              bool
 	LoRARank                int
 	LoRAAlpha               float32
 	LoRATargets             string
+}
+
+// FastQ4Weight holds row-major group-quantized Q4 weights for frozen-base QLoRA training.
+type FastQ4Weight struct {
+	Rows      int
+	Cols      int
+	GroupSize int
+	Q4        []byte
+	Scales    []float32
+}
+
+// FastTransformerQLoRAEngine is optionally implemented by FastTransformerEngine implementations
+// that support frozen Q4 base weights and hidden-state backward passes (GradCache).
+type FastTransformerQLoRAEngine interface {
+	LoadWeightsQ4(q4Weights map[string]FastQ4Weight, normsF32 map[string][]float32) error
+	BackwardFromHidden(dFinalNormOut []float32, batchSize, seqLen int, zeroGrads bool) error
 }
 
 // FastTransformerStepResult reports metrics from one training step.
@@ -61,6 +86,8 @@ type FastTransformerEngine interface {
 	ZeroGrads() error
 	AccumulateGradients(tokens, targets []int32, batchSize, seqLen int) (float32, int, error)
 	AccumulateGradientsDistill(tokens, targets, teacherIDs []int32, teacherProbs []float32, topK int, distillAlpha float32, batchSize, seqLen int) (float32, int, error)
+	EvalLoss(tokens, targets []int32, batchSize, seqLen int) (float32, int, error)
+	SetDocIDs(docIDs []int32, batchSize, seqLen int) error
 	StepOptimizer(gradScale float32) (int, error)
 	ExportWeightsF32() (map[string][]float32, error)
 	LoadWeightsF32(weights map[string][]float32) error

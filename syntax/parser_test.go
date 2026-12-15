@@ -429,3 +429,265 @@ func requireInvalidStringDiagnostic(t *testing.T, src []byte, diags []Diagnostic
 	}
 	t.Fatalf("missing invalid string diagnostic:\n%s", DebugString(diags))
 }
+
+func TestParseMultilineDelimitedListsWithTrailingCommas(t *testing.T) {
+	src := []byte(`pipeline example(
+    x: f32,
+) -> (
+    value: f32,
+) {
+    return identity(
+        // Keep this argument aligned with the parameter above.
+        x, // Preserve comments in the syntax tree.
+    )
+}
+`)
+	file, diags := Parse("trailing_commas", src)
+	if len(diags) != 0 || len(file.Decls) != 1 {
+		t.Fatalf("parse: %s, declarations=%d", DebugString(diags), len(file.Decls))
+	}
+	callable := file.Decls[0].(*CallableDecl)
+	if len(callable.Params) != 1 || callable.Params[0].Name != "x" ||
+		len(callable.Results) != 1 || callable.Results[0].Name != "value" || len(callable.Body) != 1 {
+		t.Fatalf("pipeline = %+v", callable)
+	}
+	stmt := callable.Body[0].(*ReturnStmt)
+	call := stmt.Expr.(*CallExpr)
+	if len(call.Args) != 1 {
+		t.Fatalf("call arguments = %#v, want one expression", call.Args)
+	}
+	if arg, ok := call.Args[0].(*IdentExpr); !ok || arg.Name != "x" {
+		t.Fatalf("argument = %#v, want x", call.Args[0])
+	}
+}
+
+func TestParseConstDeclarations(t *testing.T) {
+	src := []byte(`
+const k = 4
+const alpha = 0.25
+const lr: f32 = 0.002
+const eps: f32 = -0.5
+`)
+
+	file, diags := Parse("consts", src)
+	if len(diags) > 0 {
+		t.Fatalf("unexpected diagnostics:\n%s", DebugString(diags))
+	}
+	if got := len(file.Decls); got != 4 {
+		t.Fatalf("decl count = %d, want 4: %#v", got, file.Decls)
+	}
+	want := []struct {
+		name     string
+		hasType  bool
+		typeName string
+		value    string
+	}{
+		{name: "k", hasType: false, typeName: "", value: "4"},
+		{name: "alpha", hasType: false, typeName: "", value: "0.25"},
+		{name: "lr", hasType: true, typeName: "f32", value: "0.002"},
+		{name: "eps", hasType: true, typeName: "f32", value: "-0.5"},
+	}
+	for i, w := range want {
+		decl, ok := file.Decls[i].(*ConstDecl)
+		if !ok {
+			t.Fatalf("decl[%d] = %#v, want *ConstDecl", i, file.Decls[i])
+		}
+		if got := decl.Name; got != w.name {
+			t.Fatalf("decl[%d].Name = %q, want %q", i, got, w.name)
+		}
+		if got := decl.HasType; got != w.hasType {
+			t.Fatalf("decl[%d] (%s).HasType = %v, want %v", i, w.name, got, w.hasType)
+		}
+		if got := decl.Type.Name; got != w.typeName {
+			t.Fatalf("decl[%d] (%s).Type.Name = %q, want %q", i, w.name, got, w.typeName)
+		}
+		if got := decl.Value; got != w.value {
+			t.Fatalf("decl[%d] (%s).Value = %q, want %q", i, w.name, got, w.value)
+		}
+	}
+}
+
+func TestParseParamTrainableSTEModifiers(t *testing.T) {
+	src := []byte(`
+param quantized: q8[V, D] @weight("weights/quantized") @trainable @ste
+`)
+
+	file, diags := Parse("trainable_ste_param", src)
+	if len(diags) > 0 {
+		t.Fatalf("unexpected diagnostics:\n%s", DebugString(diags))
+	}
+	if got := len(file.Decls); got != 1 {
+		t.Fatalf("decl count = %d, want 1: %#v", got, file.Decls)
+	}
+	param, ok := file.Decls[0].(*ParamDecl)
+	if !ok {
+		t.Fatalf("decl[0] = %#v, want *ParamDecl", file.Decls[0])
+	}
+	if got := param.Name; got != "quantized" {
+		t.Fatalf("param name = %q, want quantized", got)
+	}
+	if !param.Trainable || !param.STE || param.Frozen {
+		t.Fatalf("modifiers = trainable:%v ste:%v frozen:%v, want trainable+ste only: %#v",
+			param.Trainable, param.STE, param.Frozen, param)
+	}
+}
+
+func TestParseParamFrozenModifier(t *testing.T) {
+	src := []byte(`
+param backbone: f32[D] @weight("weights/backbone") @frozen
+`)
+
+	file, diags := Parse("frozen_param", src)
+	if len(diags) > 0 {
+		t.Fatalf("unexpected diagnostics:\n%s", DebugString(diags))
+	}
+	if got := len(file.Decls); got != 1 {
+		t.Fatalf("decl count = %d, want 1: %#v", got, file.Decls)
+	}
+	param, ok := file.Decls[0].(*ParamDecl)
+	if !ok {
+		t.Fatalf("decl[0] = %#v, want *ParamDecl", file.Decls[0])
+	}
+	if got := param.Name; got != "backbone" {
+		t.Fatalf("param name = %q, want backbone", got)
+	}
+	if !param.Frozen {
+		t.Fatalf("expected backbone param to be frozen: %#v", param)
+	}
+	if param.Trainable || param.STE {
+		t.Fatalf("modifiers = trainable:%v ste:%v frozen:%v, want frozen only: %#v",
+			param.Trainable, param.STE, param.Frozen, param)
+	}
+}
+
+func TestParseParamLoRAAndQuant(t *testing.T) {
+	src := []byte(`
+param adapter: f32[D, E] @weight("weights/adapter") @lora(rank=8, alpha=16) @quant("q8")
+param backbone: f32[D] @weight("weights/backbone") @lora()
+param head: f32[D, E] @weight("weights/head") @lora(rank=32) @quant("int4")
+param scaler: f32[D] @weight("weights/scaler") @lora(alpha=2.5)
+`)
+
+	file, diags := Parse("lora_quant_params", src)
+	if len(diags) > 0 {
+		t.Fatalf("unexpected diagnostics:\n%s", DebugString(diags))
+	}
+	if got := len(file.Decls); got != 4 {
+		t.Fatalf("decl count = %d, want 4: %#v", got, file.Decls)
+	}
+	wants := []struct {
+		name  string
+		rank  int
+		alpha float64
+		quant string
+	}{
+		{name: "adapter", rank: 8, alpha: 16, quant: "q8"},
+		{name: "backbone", rank: 16, alpha: 16},
+		{name: "head", rank: 32, alpha: 32, quant: "int4"},
+		{name: "scaler", rank: 16, alpha: 2.5},
+	}
+	for i, want := range wants {
+		param, ok := file.Decls[i].(*ParamDecl)
+		if !ok {
+			t.Fatalf("decl[%d] = %#v, want *ParamDecl", i, file.Decls[i])
+		}
+		if param.Name != want.name || !param.HasLoRA || param.LoRARank != want.rank || param.LoRAAlpha != want.alpha || param.QuantScheme != want.quant {
+			t.Fatalf("decl[%d] = name:%q lora:%v rank:%d alpha:%v quant:%q, want name:%q rank:%d alpha:%v quant:%q: %#v",
+				i, param.Name, param.HasLoRA, param.LoRARank, param.LoRAAlpha, param.QuantScheme, want.name, want.rank, want.alpha, want.quant, param)
+		}
+	}
+}
+
+func TestParseRejectsInvalidLoRAArguments(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{name: "unknown", src: "param p: f32 @weight(\"weights/p\") @lora(dropout=1)\n", want: "@lora unknown argument"},
+		{name: "duplicate_rank", src: "param p: f32 @weight(\"weights/p\") @lora(rank=8, rank=16)\n", want: "duplicate @lora rank"},
+		{name: "duplicate_alpha", src: "param p: f32 @weight(\"weights/p\") @lora(alpha=8, alpha=16)\n", want: "duplicate @lora alpha"},
+		{name: "rank_zero", src: "param p: f32 @weight(\"weights/p\") @lora(rank=0)\n", want: "@lora rank must be a positive integer"},
+		{name: "rank_fractional", src: "param p: f32 @weight(\"weights/p\") @lora(rank=1.5)\n", want: "@lora rank must be a positive integer"},
+		{name: "alpha_zero", src: "param p: f32 @weight(\"weights/p\") @lora(alpha=0)\n", want: "@lora alpha must be a positive number"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file, diags := Parse("invalid_lora_argument", []byte(tt.src))
+			if got := len(file.Decls); got != 1 {
+				t.Fatalf("decl count = %d, want 1 (param retained despite invalid @lora argument): %#v", got, file.Decls)
+			}
+			for _, diag := range diags {
+				if diag.Severity == SeverityError && strings.Contains(diag.Message, tt.want) {
+					return
+				}
+			}
+			t.Fatalf("missing %q diagnostic:\n%s", tt.want, DebugString(diags))
+		})
+	}
+}
+
+func TestParseRejectsEmptyQuantScheme(t *testing.T) {
+	src := []byte("param p: f32 @weight(\"weights/p\") @quant(\"\")\n")
+
+	file, diags := Parse("empty_quant_scheme", src)
+	if got := len(file.Decls); got != 1 {
+		t.Fatalf("decl count = %d, want 1 (param retained despite empty @quant scheme): %#v", got, file.Decls)
+	}
+	for _, diag := range diags {
+		if diag.Severity == SeverityError && strings.Contains(diag.Message, "@quant scheme must not be empty") {
+			return
+		}
+	}
+	t.Fatalf("missing empty @quant scheme diagnostic:\n%s", DebugString(diags))
+}
+
+func TestParseRejectsDuplicateParamModifiers(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{name: "trainable", src: "param p: f32 @weight(\"weights/p\") @trainable @trainable\n", want: "duplicate @trainable"},
+		{name: "ste", src: "param p: f32 @weight(\"weights/p\") @ste @ste\n", want: "duplicate @ste"},
+		{name: "frozen", src: "param p: f32 @weight(\"weights/p\") @frozen @frozen\n", want: "duplicate @frozen"},
+		{name: "lora", src: "param p: f32 @weight(\"weights/p\") @lora(rank=8) @lora(rank=16)\n", want: "duplicate @lora"},
+		{name: "quant", src: "param p: f32 @weight(\"weights/p\") @quant(\"q8\") @quant(\"q4\")\n", want: "duplicate @quant"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file, diags := Parse("duplicate_param_modifier", []byte(tt.src))
+			if got := len(file.Decls); got != 1 {
+				t.Fatalf("decl count = %d, want 1 (param retained despite duplicate modifier): %#v", got, file.Decls)
+			}
+			for _, diag := range diags {
+				if diag.Severity == SeverityError && strings.Contains(diag.Message, tt.want) {
+					return
+				}
+			}
+			t.Fatalf("missing %q diagnostic:\n%s", tt.want, DebugString(diags))
+		})
+	}
+}
+
+func TestParseRejectsFractionalTensorDimension(t *testing.T) {
+	src := []byte(`pipeline bad(x: f32[1.5]) -> f32[1.5] { return x }`)
+
+	file, diags := Parse("fractional_dimension", src)
+	if len(diags) == 0 {
+		t.Fatalf("expected parse error diagnostics for fractional dimension, got none: %#v", file)
+	}
+	foundError := false
+	for _, diag := range diags {
+		if diag.Severity == SeverityError {
+			foundError = true
+			break
+		}
+	}
+	if !foundError {
+		t.Fatalf("expected error diagnostic for fractional dimension:\n%s", DebugString(diags))
+	}
+	if got := len(file.Decls); got != 0 {
+		t.Fatalf("decl count = %d, want 0 (malformed pipeline omitted): %#v", got, file.Decls)
+	}
+}

@@ -20,7 +20,7 @@ func TestEmbedServerLoopbackLM(t *testing.T) {
 			Tools  json.RawMessage `json:"tools"`
 			Stream bool            `json:"stream"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "qwen4" {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "recurrentMoE" {
 			t.Errorf("upstream request %+v: %v", body, err)
 		}
 		switch r.URL.Path {
@@ -37,7 +37,7 @@ func TestEmbedServerLoopbackLM(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{UpstreamLMs: map[string]string{"qwen4": upstream.URL}})
+	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{UpstreamLMs: map[string]string{"recurrentMoE": upstream.URL}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,22 +57,22 @@ func TestEmbedServerLoopbackLM(t *testing.T) {
 	if stream.Code != http.StatusOK || stream.Header().Get("X-Eos-Backend") != upstreamOpenAIBackend || !strings.Contains(stream.Body.String(), "[DONE]") {
 		t.Fatalf("stream response %d %v %s", stream.Code, stream.Header(), stream.Body)
 	}
-	busy := request(http.MethodPost, "/v1/completions", `{"model":"qwen4","prompt":"The capital of France is"}`)
+	busy := request(http.MethodPost, "/v1/completions", `{"model":"recurrentMoE","prompt":"The capital of France is"}`)
 	if busy.Code != http.StatusTooManyRequests || !strings.Contains(busy.Body.String(), "busy") {
 		t.Fatalf("upstream error %d %s", busy.Code, busy.Body)
 	}
 	info := request(http.MethodGet, "/v1/info", "")
-	for _, expected := range []string{`"alias":"qwen4"`, `"active_backend":"upstream_openai"`, `"requests":2`, `"errors":1`} {
+	for _, expected := range []string{`"alias":"recurrentMoE"`, `"active_backend":"upstream_openai"`, `"requests":2`, `"errors":1`} {
 		if !strings.Contains(info.Body.String(), expected) {
 			t.Fatalf("info lacks %q: %s", expected, info.Body)
 		}
 	}
 	models := request(http.MethodGet, "/v1/models", "")
-	if !strings.Contains(models.Body.String(), `"id":"qwen4"`) {
+	if !strings.Contains(models.Body.String(), `"id":"recurrentMoE"`) {
 		t.Fatalf("model list %s", models.Body)
 	}
 	upstream.Close()
-	closed := request(http.MethodPost, "/v1/completions", `{"model":"qwen4","prompt":"hello"}`)
+	closed := request(http.MethodPost, "/v1/completions", `{"model":"recurrentMoE","prompt":"hello"}`)
 	if closed.Code != http.StatusBadGateway {
 		t.Fatalf("connection failure %d %s", closed.Code, closed.Body)
 	}
@@ -80,7 +80,7 @@ func TestEmbedServerLoopbackLM(t *testing.T) {
 
 func TestEmbedServerRejectsNonloopbackLM(t *testing.T) {
 	for _, endpoint := range []string{"https://example.com", "http://example.com:8081", "http://127.0.0.1:8081/proxy", "http://user@127.0.0.1:8081"} {
-		if srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{UpstreamLMs: map[string]string{"qwen4": endpoint}}); err == nil {
+		if srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{UpstreamLMs: map[string]string{"recurrentMoE": endpoint}}); err == nil {
 			_ = srv.Close()
 			t.Fatalf("accepted unsupported upstream %s", endpoint)
 		}

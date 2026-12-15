@@ -1,0 +1,170 @@
+{
+  "queries": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "queries/train-00000-of-00001.parquet",
+    "bytes": 29902737,
+    "sha256": "6e2078407a5a4766056f2104a36773861679987a55ed2210ea74f0ade36ce267"
+  },
+  "passages0": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00000-of-00007.parquet",
+    "bytes": 238015524,
+    "sha256": "fe08f97565b012921ab13ab6a9d6c27e13ce4743804fca631ee94ef3322ec9e2"
+  },
+  "passages1": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00001-of-00007.parquet",
+    "bytes": 239744380,
+    "sha256": "95e97e79bab6d9c40cfcb3bf9f1d21a1326860149a5a2b545afe81f33648f008"
+  },
+  "passages2": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00002-of-00007.parquet",
+    "bytes": 242007381,
+    "sha256": "8f90f06a6bb1f008817308d7142fb2cd7420955511606b488c461ba623402087"
+  },
+  "passages3": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00003-of-00007.parquet",
+    "bytes": 242752380,
+    "sha256": "cef033c167eab2e93c6d98af816e283460cdf01bfce3dfd235cd5f88a29150d5"
+  },
+  "passages4": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00004-of-00007.parquet",
+    "bytes": 245397947,
+    "sha256": "a061b8e6192a331dff59e09355236d365171408767b716c6b4b3a97d7fd3512a"
+  },
+  "passages5": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00005-of-00007.parquet",
+    "bytes": 241134130,
+    "sha256": "81fe99942d14f202453259a638be78ecb4ee2aa1b044a58fca25a1131975d16e"
+  },
+  "passages6": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "corpus/train-00006-of-00007.parquet",
+    "bytes": 239916372,
+    "sha256": "0f1998bc1e9f302f4a5c0c82dda3db7f680bb2793b6ad15da5bbf4b429edc61a"
+  },
+  "nli": {
+    "repo": "sentence-transformers/all-nli",
+    "rev": "d482672c8e74ce18da116f430137434ba2e52fab",
+    "path": "triplet/train-00000-of-00001.parquet",
+    "bytes": 38396324,
+    "sha256": "f9aeca80b1bda983ee316f854ebc37af8341877fb932dd6a2c6aba978ad112a5"
+  },
+  "nli_dev": {
+    "repo": "sentence-transformers/all-nli",
+    "rev": "d482672c8e74ce18da116f430137434ba2e52fab",
+    "path": "triplet/dev-00000-of-00001.parquet",
+    "bytes": 782233,
+    "sha256": "c267496435885e724abc71e53669fae59db875bfa13389eab8f9b0b2dfb2b32e"
+  },
+  "quora": {
+    "repo": "sentence-transformers/quora-duplicates",
+    "rev": "41f699770310302022a4dd75d4cf903bfef9ea46",
+    "path": "triplet/train-00000-of-00001.parquet",
+    "bytes": 10954551,
+    "sha256": "8384b7dd169e39fe0434d644e959c6349b4fbecde00f95cd5f43d856c1da4a6d"
+  },
+  "paws_test": {
+    "repo": "google-research-datasets/paws",
+    "rev": "161ece9501cf0a11f3e48bd356eaa82de46d6a09",
+    "path": "labeled_final/test-00000-of-00001.parquet",
+    "bytes": 1235128,
+    "sha256": "ae342ff12bb84b84b95f468abf5db6cb7c7bd578271299fe9c99be75b8132f4d"
+  },
+  "paws_train": {
+    "repo": "google-research-datasets/paws",
+    "rev": "161ece9501cf0a11f3e48bd356eaa82de46d6a09",
+    "path": "labeled_final/train-00000-of-00001.parquet",
+    "bytes": 8433884,
+    "sha256": "8dc9ad3e5f30ad9a86b290fe236d528ef23a5751fec9a35d99cbacf68ba277cf"
+  },
+  "paws_validation": {
+    "repo": "google-research-datasets/paws",
+    "rev": "161ece9501cf0a11f3e48bd356eaa82de46d6a09",
+    "path": "labeled_final/validation-00000-of-00001.parquet",
+    "bytes": 1230379,
+    "sha256": "7760d829453764ba342a6f562809a8ed21c2c3eec3fd9ffa544089f145d42f6d"
+  },
+  "android_corpus": {
+    "repo": "mteb/CQADupstackAndroidRetrieval",
+    "rev": "9be4c0e46342e8e3aff577a89b9a1ec9bc6b4af3",
+    "path": "corpus/test-00000-of-00001.parquet",
+    "bytes": 8437673,
+    "sha256": "8e19d762c0f9b5721f7726ba88b1955e4991424e08c6f456d568aef1e135c7f7"
+  },
+  "android_qrels": {
+    "repo": "mteb/CQADupstackAndroidRetrieval",
+    "rev": "9be4c0e46342e8e3aff577a89b9a1ec9bc6b4af3",
+    "path": "qrels/test-00000-of-00001.parquet",
+    "bytes": 19542,
+    "sha256": "48ff56adf729eab766565b77ed0a46e002846108c0fce2ada2c87cb4e096bbfd"
+  },
+  "android_queries": {
+    "repo": "mteb/CQADupstackAndroidRetrieval",
+    "rev": "9be4c0e46342e8e3aff577a89b9a1ec9bc6b4af3",
+    "path": "queries/test-00000-of-00001.parquet",
+    "bytes": 31200,
+    "sha256": "05afb5afffa5214f02ea0c148eee4f1d7fdbf4d10096495709468717755d8538"
+  },
+  "ubuntu_corpus": {
+    "repo": "mteb/AskUbuntuDupQuestions",
+    "rev": "74be56d07b2def3cd1275eb27bb55c6f53bbbcbd",
+    "path": "corpus/test-00000-of-00001.parquet",
+    "bytes": 274293,
+    "sha256": "7783d45f8bb90501900570ff856f1447869c1e339f06bd61d3676aa5f9f168c5"
+  },
+  "ubuntu_data": {
+    "repo": "mteb/AskUbuntuDupQuestions",
+    "rev": "74be56d07b2def3cd1275eb27bb55c6f53bbbcbd",
+    "path": "data/test-00000-of-00001.parquet",
+    "bytes": 55985,
+    "sha256": "7917594ae4b15db5a509dcfb5c7b770ef1f02a03e4ae927d3b713f96ad367d2c"
+  },
+  "ubuntu_queries": {
+    "repo": "mteb/AskUbuntuDupQuestions",
+    "rev": "74be56d07b2def3cd1275eb27bb55c6f53bbbcbd",
+    "path": "queries/test-00000-of-00001.parquet",
+    "bytes": 16214,
+    "sha256": "43ef390efb9c44a1f90f5b5fc9e30127b2eb566ead69983d3fea543f7bc54009"
+  },
+  "overflow_corpus": {
+    "repo": "mteb/StackOverflowDupQuestions",
+    "rev": "59a2f28b426c15633c5d1cc9e2d2c214f1dcdc3c",
+    "path": "corpus/test-00000-of-00001.parquet",
+    "bytes": 2845465,
+    "sha256": "6c52cfb084a07bb713b3687951aa620a0458247df00ba858c7bb910f0495bccd"
+  },
+  "overflow_data": {
+    "repo": "mteb/StackOverflowDupQuestions",
+    "rev": "59a2f28b426c15633c5d1cc9e2d2c214f1dcdc3c",
+    "path": "data/test-00000-of-00001.parquet",
+    "bytes": 597258,
+    "sha256": "e1b15cb3e53b04d6b1560fd26b22d9327e689b4d19a0a7bf91ff28ccd13486e3"
+  },
+  "overflow_queries": {
+    "repo": "mteb/StackOverflowDupQuestions",
+    "rev": "59a2f28b426c15633c5d1cc9e2d2c214f1dcdc3c",
+    "path": "queries/test-00000-of-00001.parquet",
+    "bytes": 132978,
+    "sha256": "15532798ef63268b6d54b1a19b764275cc8dfa09329a0a1b59f4838cb885cf81"
+  },
+  "pairs": {
+    "repo": "sentence-transformers/msmarco",
+    "rev": "2a16a97b87802876f28636ca673e872248336951",
+    "path": "bert-ensemble-margin-mse/train-00001-of-00004.parquet",
+    "bytes": 281513880,
+    "sha256": "c5310d7481bdf027fc552a6ebc4b86ca1ad5c0b4d7be2327da934e49807789e5"
+  }
+}

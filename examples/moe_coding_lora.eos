@@ -1,0 +1,43 @@
+param class1_base: tq3[F, D] @weight("weights/class1_base") @quant("tq3") @frozen
+param class2_base: q4[F, D] @weight("weights/class2_base") @quant("q4") @frozen
+param class1_lora_a: f16[16, D] @weight("weights/class1_lora_a") @trainable @lora(rank=16, alpha=32)
+param class1_lora_b: f16[F, 16] @weight("weights/class1_lora_b") @trainable @lora(rank=16, alpha=32)
+param class2_lora_a: f16[16, D] @weight("weights/class2_lora_a") @trainable @lora(rank=16, alpha=32)
+param class2_lora_b: f16[F, 16] @weight("weights/class2_lora_b") @trainable @lora(rank=16, alpha=32)
+param quant_adapter: f16[F, D] @weight("weights/quant_adapter") @trainable @ste
+param router_bias: f32[E] @weight("weights/router_bias") @trainable @ste
+
+const lora_scale: f32 = 2.0
+const gate_cap: f32 = 50.0
+const up_cap: f32 = 50.0
+const router_scale: f32 = 1.0
+const temperature: f32 = 2.0
+
+pipeline adapt_class1(hidden: f32[T, D]) -> f32[T, F] {
+    let adapted = lora_linear(hidden, class1_base, class1_lora_a, class1_lora_b, lora_scale)
+    return adapted
+}
+
+pipeline adapt_class2(hidden: f32[T, D]) -> f32[T, F] {
+    let adapted = lora_linear(hidden, class2_base, class2_lora_a, class2_lora_b, lora_scale)
+    return adapted
+}
+
+pipeline adapt_quant_ste(hidden: f32[T, D]) -> f32[T, F] {
+    let adapted = lora_linear(hidden, quant_adapter, class2_lora_a, class2_lora_b, lora_scale)
+    return adapted
+}
+
+pipeline coding_expert(hidden: f32[T, D]) -> f32[T, F] {
+    let gate = lora_linear(hidden, class1_base, class1_lora_a, class1_lora_b, lora_scale)
+    let up = lora_linear(hidden, class2_base, class2_lora_a, class2_lora_b, lora_scale)
+    return softcap_swiglu(gate, up, gate_cap, up_cap)
+}
+
+pipeline route_experts(logits: f32[T, E]) -> f32[T, 2] {
+    return routed_topk(logits, router_bias, 2, router_scale)
+}
+
+pipeline kl_retention(student_logits: f32[T, V], anchor_logits: f32[T, V]) -> f32[1] {
+    return kl_retention_loss(student_logits, anchor_logits, temperature)
+}

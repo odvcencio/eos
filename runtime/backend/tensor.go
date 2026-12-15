@@ -54,6 +54,14 @@ func NewTensorQ4(shape []int, data []float32) *Tensor {
 	}
 }
 
+func NewTensorQ1(shape []int, data []float32) *Tensor {
+	return &Tensor{
+		DType: "q1",
+		Shape: append([]int(nil), shape...),
+		F32:   append([]float32(nil), data...),
+	}
+}
+
 func NewTensorQ2(shape []int, data []float32) *Tensor {
 	return &Tensor{
 		DType: "q2",

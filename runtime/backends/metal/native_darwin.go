@@ -687,10 +687,7 @@ func (rt *deviceRuntime) runScoreKernel(deviceKernel *deviceKernel, kernel eosar
 }
 
 func classifyMetalKernel(kernel eosartifact.Kernel) metalShapeKind {
-	if len(kernel.Body) < 2 {
-		return metalShapeUnsupported
-	}
-	switch kernel.Body[0].Op {
+	switch kernel.DirectKernelOp() {
 	case "normalize", "rmsnorm", "layernorm", "softmax", "rope":
 		return metalShapeRowWise
 	case "binary_add", "binary_sub", "binary_mul", "binary_div":

@@ -1,0 +1,574 @@
+// Score hard-negative examples with a BEIR vector cache teacher.
+// Native Ferrous Wheel replacement for score_teacher_with_vector_cache.py.
+package main
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const defaultModelID = "Qwen/Qwen3-Embedding-0.6B"
+
+func stableText(v any) string {
+	s := ""
+	if v != nil {
+		s = fmt.Sprint(v)
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func corpusText(row map[string]any) string {
+	title := strings.TrimSpace(strField(row, "title"))
+	text := strings.TrimSpace(strField(row, "text"))
+	if title != "" && text != "" {
+		return title + "\n" + text
+	}
+	if title != "" {
+		return title
+	}
+	return text
+}
+
+func queryText(row map[string]any) string {
+	if s := strings.TrimSpace(strField(row, "text")); s != "" {
+		return s
+	}
+	return strings.TrimSpace(strField(row, "query"))
+}
+
+func strField(m map[string]any, k string) string {
+	v, ok := m[k]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+func rowID(row map[string]any, path string, line int) (string, error) {
+	if v, ok := row["_id"]; ok && v != nil {
+		return fmt.Sprint(v), nil
+	}
+	if v, ok := row["id"]; ok && v != nil {
+		return fmt.Sprint(v), nil
+	}
+	return "", fmt.Errorf("%s:%d: row is missing _id/id", path, line)
+}
+
+func iterJSONL(path string, visit func(line int, row map[string]any) error) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		raw := strings.TrimSpace(sc.Text())
+		if raw == "" {
+			continue
+		}
+		var row map[string]any
+		if err := json.Unmarshal([]byte(raw), &row); err != nil {
+			return fmt.Errorf("%s:%d: invalid JSON: %w", path, lineNo, err)
+		}
+		if err := visit(lineNo, row); err != nil {
+			return err
+		}
+	}
+	return sc.Err()
+}
+
+func loadTextIDs(path string, textFn func(map[string]any) string, skipEmpty bool) (map[string]string, int, int, int, error) {
+	byText := map[string]string{}
+	rows, dups, empties := 0, 0, 0
+	handler := func(line int, row map[string]any) error {
+		rows++
+		id, err := rowID(row, path, line)
+		if err != nil {
+			return err
+		}
+		text := stableText(textFn(row))
+		if text == "" {
+			empties++
+			if skipEmpty {
+				return nil
+			}
+			return fmt.Errorf("%s:%d: empty text for id=%q", path, line, id)
+		}
+		if _, exists := byText[text]; exists {
+			dups++
+			return nil
+		}
+		byText[text] = id
+		return nil
+	}
+	err := iterJSONL(path, handler)
+	return byText, rows, dups, empties, err
+}
+
+func loadVectors(path string, normalize bool) (map[string][]float64, int, int, error) {
+	vecs := map[string][]float64{}
+	rows, zeroNorm := 0, 0
+	handler := func(line int, row map[string]any) error {
+		rows++
+		idVal := row["id"]
+		if idVal == nil {
+			idVal = row["_id"]
+		}
+		if idVal == nil {
+			return fmt.Errorf("%s:%d: vector row is missing id", path, line)
+		}
+		raw := row["embedding"]
+		if raw == nil {
+			raw = row["vector"]
+		}
+		arr, ok := raw.([]any)
+		if !ok || len(arr) == 0 {
+			return fmt.Errorf("%s:%d: vector row has no embedding", path, line)
+		}
+		vec := make([]float64, len(arr))
+		var sq float64
+		for i, v := range arr {
+			f, ok := v.(float64)
+			if !ok {
+				return fmt.Errorf("%s:%d: non-numeric vector element", path, line)
+			}
+			vec[i] = f
+			sq += f * f
+		}
+		if normalize {
+			nrm := math.Sqrt(sq)
+			if nrm == 0 || math.IsNaN(nrm) || math.IsInf(nrm, 0) {
+				zeroNorm++
+				return nil
+			}
+			for i := range vec {
+				vec[i] /= nrm
+			}
+		}
+		vecs[fmt.Sprint(idVal)] = vec
+		return nil
+	}
+	err := iterJSONL(path, handler)
+	return vecs, rows, zeroNorm, err
+}
+
+func dotVec(a, b []float64) (float64, error) {
+	if len(a) != len(b) {
+		return 0, fmt.Errorf("vector dimension mismatch: query=%d doc=%d", len(a), len(b))
+	}
+	var s float64
+	for i := range a {
+		s += a[i] * b[i]
+	}
+	return s, nil
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func scoreSummary(scores []float64) map[string]float64 {
+	if len(scores) == 0 {
+		return map[string]float64{}
+	}
+	cp := append([]float64(nil), scores...)
+	sort.Float64s(cp)
+	var sum float64
+	for _, s := range cp {
+		sum += s
+	}
+	mean := sum / float64(len(cp))
+	var med float64
+	if len(cp)%2 == 1 {
+		med = cp[len(cp)/2]
+	} else {
+		med = 0.5 * (cp[len(cp)/2-1] + cp[len(cp)/2])
+	}
+	var varSum float64
+	for _, s := range cp {
+		d := s - mean
+		varSum += d * d
+	}
+	pstdev := 0.0
+	if len(cp) > 1 {
+		pstdev = math.Sqrt(varSum / float64(len(cp)))
+	}
+	return map[string]float64{
+		"min":    cp[0],
+		"max":    cp[len(cp)-1],
+		"mean":   mean,
+		"median": med,
+		"pstdev": pstdev,
+	}
+}
+
+func main() {
+	hardNeg := flag.String("hard-negatives", "", "hard-negatives JSONL")
+	datasetDir := flag.String("dataset-dir", "", "BEIR directory containing corpus.jsonl and queries.jsonl")
+	docVecPath := flag.String("doc-vectors", "", "doc vectors JSONL")
+	queryVecPath := flag.String("query-vectors", "", "query vectors JSONL")
+	outputJSONL := flag.String("output-jsonl", "", "output hard-negatives JSONL with teacher_scores")
+	scoresJSONL := flag.String("scores-jsonl", "", "output import-compatible scores JSONL")
+	manifestPath := flag.String("manifest", "", "summary manifest JSON path")
+	modelID := flag.String("model-id", defaultModelID, "teacher model ID")
+	datasetName := flag.String("dataset", "scifact", "dataset name")
+	scoreKind := flag.String("score", "cosine", "score kind: cosine or dot")
+	maxExamples := flag.Int("max-examples", 0, "max examples (0 = all)")
+	allowMissing := flag.Bool("allow-missing", false, "write rows without teacher_scores when cache incomplete")
+	skipEmpty := flag.Bool("skip-empty-beir-text", false, "skip empty BEIR rows")
+	missingLimit := flag.Int("missing-sample-limit", 20, "max missing samples in manifest")
+	flag.Parse()
+
+	if *hardNeg == "" || *datasetDir == "" || *docVecPath == "" || *queryVecPath == "" || *outputJSONL == "" || *scoresJSONL == "" {
+		fmt.Fprintln(os.Stderr, "missing required flags")
+		os.Exit(2)
+	}
+	if *scoreKind != "cosine" && *scoreKind != "dot" {
+		fmt.Fprintf(os.Stderr, "invalid --score %q\n", *scoreKind)
+		os.Exit(2)
+	}
+	if *manifestPath == "" {
+		*manifestPath = *outputJSONL + ".manifest.json"
+	}
+
+	corpusPath := filepath.Join(*datasetDir, "corpus.jsonl")
+	queriesPath := filepath.Join(*datasetDir, "queries.jsonl")
+	for _, p := range []string{*hardNeg, corpusPath, queriesPath, *docVecPath, *queryVecPath} {
+		if info, err := os.Stat(p); err != nil || info.IsDir() {
+			fmt.Fprintf(os.Stderr, "missing input file: %s\n", p)
+			os.Exit(1)
+		}
+	}
+	for _, p := range []string{*outputJSONL, *scoresJSONL, *manifestPath} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "mkdir: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	qTextToID, qRows, dupQ, emptyQ, err := loadTextIDs(queriesPath, queryText, *skipEmpty)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	dTextToID, dRows, dupD, emptyD, err := loadTextIDs(corpusPath, corpusText, *skipEmpty)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	normVec := *scoreKind == "cosine"
+	dVecs, dVecRows, zeroDVecs, err := loadVectors(*docVecPath, normVec)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	qVecs, qVecRows, zeroQVecs, err := loadVectors(*queryVecPath, normVec)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	outF, err := os.Create(*outputJSONL)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer outF.Close()
+	scoreF, err := os.Create(*scoresJSONL)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer scoreF.Close()
+	outW := bufio.NewWriter(outF)
+	scoreW := bufio.NewWriter(scoreF)
+
+	var (
+		examplesSeen, examplesWritten, examplesScored, missingExamples int
+		missingQText, missingDText, missingQVec, missingDVec           int
+		candidateRows, importScoreRows, positiveTop1                   int
+		allScores, posScores, negScores, margins                       []float64
+		missingSamples                                                 = []map[string]any{}
+	)
+	importKeys := map[string]bool{}
+	addMissing := func(kind string, idx int, text string) {
+		if len(missingSamples) >= *missingLimit {
+			return
+		}
+		p := stableText(text)
+		if len(p) > 240 {
+			p = p[:240]
+		}
+		missingSamples = append(missingSamples, map[string]any{
+			"kind":          kind,
+			"example_index": idx,
+			"text_preview":  p,
+		})
+	}
+
+	exHandler := func(lineNo int, ex map[string]any) error {
+		if *maxExamples > 0 && examplesSeen >= *maxExamples {
+			return nil
+		}
+		examplesSeen++
+		query := strField(ex, "query")
+		pos := strField(ex, "positive")
+		var negs []string
+		if rawNegs, ok := ex["negatives"].([]any); ok {
+			for _, v := range rawNegs {
+				if v == nil {
+					negs = append(negs, "")
+				} else {
+					negs = append(negs, fmt.Sprint(v))
+				}
+			}
+		}
+		cands := append([]string{pos}, negs...)
+		source := strField(ex, "source")
+		rowIDVal := strField(ex, "row_id")
+		queryIDVal := strField(ex, "query_id")
+		candDocIDs := []string{strField(ex, "positive_doc_id")}
+		if rawIDs, ok := ex["negative_doc_ids"].([]any); ok {
+			for _, v := range rawIDs {
+				if v == nil {
+					candDocIDs = append(candDocIDs, "")
+				} else {
+					candDocIDs = append(candDocIDs, fmt.Sprint(v))
+				}
+			}
+		}
+
+		qid, hasQID := qTextToID[stableText(query)]
+		var qVec []float64
+		if !hasQID {
+			missingQText++
+			addMissing("query_text", examplesSeen-1, query)
+		} else {
+			qVec = qVecs[qid]
+			if qVec == nil {
+				missingQVec++
+				addMissing("query_vector", examplesSeen-1, query)
+			}
+		}
+
+		scores := make([]float64, 0, len(cands))
+		complete := qVec != nil
+		for cIdx, cand := range cands {
+			did, hasDID := dTextToID[stableText(cand)]
+			if !hasDID {
+				missingDText++
+				complete = false
+				addMissing("doc_text", examplesSeen-1, cand)
+				continue
+			}
+			dVec := dVecs[did]
+			if dVec == nil {
+				missingDVec++
+				complete = false
+				addMissing("doc_vector", examplesSeen-1, cand)
+				continue
+			}
+			if qVec != nil {
+				sc, err := dotVec(qVec, dVec)
+				if err != nil {
+					return err
+				}
+				scores = append(scores, sc)
+				allScores = append(allScores, sc)
+				if cIdx == 0 {
+					posScores = append(posScores, sc)
+				} else {
+					negScores = append(negScores, sc)
+				}
+				candidateRows++
+			}
+		}
+
+		if complete && len(scores) == len(cands) {
+			ex["teacher_scores"] = scores
+			for cIdx, cand := range cands {
+				cDocID := ""
+				if cIdx < len(candDocIDs) {
+					cDocID = candDocIDs[cIdx]
+				}
+				var key string
+				switch {
+				case rowIDVal != "" && cDocID != "":
+					key = "row_doc\x00" + rowIDVal + "\x00" + cDocID
+				case rowIDVal != "":
+					key = fmt.Sprintf("row_index\x00%s\x00%d", rowIDVal, cIdx)
+				case queryIDVal != "" && cDocID != "":
+					key = "query_doc\x00" + queryIDVal + "\x00" + cDocID
+				default:
+					key = "text\x00" + source + "\x00" + query + "\x00" + cand
+				}
+				if importKeys[key] {
+					continue
+				}
+				importKeys[key] = true
+				role := "negative"
+				if cIdx == 0 {
+					role = "positive"
+				}
+				sRow := map[string]any{
+					"source":           source,
+					"query":            query,
+					"candidate":        cand,
+					"score":            scores[cIdx],
+					"score_scale":      *scoreKind,
+					"teacher_model_id": *modelID,
+					"candidate_index":  cIdx,
+					"role":             role,
+				}
+				if rowIDVal != "" {
+					sRow["row_id"] = rowIDVal
+				}
+				if queryIDVal != "" {
+					sRow["query_id"] = queryIDVal
+				}
+				if cDocID != "" {
+					sRow["candidate_doc_id"] = cDocID
+				}
+				b, _ := json.Marshal(sRow)
+				_, _ = scoreW.Write(b)
+				_ = scoreW.WriteByte('\n')
+				importScoreRows++
+			}
+			examplesScored++
+			if len(negs) > 0 {
+				bestNeg := scores[1]
+				for _, s := range scores[2:] {
+					if s > bestNeg {
+						bestNeg = s
+					}
+				}
+				margins = append(margins, scores[0]-bestNeg)
+				if scores[0] >= bestNeg {
+					positiveTop1++
+				}
+			}
+		} else {
+			missingExamples++
+			delete(ex, "teacher_scores")
+			if !*allowMissing {
+				return fmt.Errorf("%s:%d: incomplete cache coverage for example index %d; use --allow-missing to keep going",
+					*hardNeg, lineNo, examplesSeen-1)
+			}
+		}
+		b, _ := json.Marshal(ex)
+		_, _ = outW.Write(b)
+		_ = outW.WriteByte('\n')
+		examplesWritten++
+		return nil
+	}
+	err = iterJSONL(*hardNeg, exHandler)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	_ = outW.Flush()
+	_ = scoreW.Flush()
+
+	hnSHA, _ := sha256File(*hardNeg)
+	dvSHA, _ := sha256File(*docVecPath)
+	qvSHA, _ := sha256File(*queryVecPath)
+	top1Rate := 0.0
+	if len(margins) > 0 {
+		top1Rate = float64(positiveTop1) / float64(len(margins))
+	}
+	emptyQOut, emptyDOut := 0, 0
+	if *skipEmpty {
+		emptyQOut, emptyDOut = emptyQ, emptyD
+	}
+	manifest := map[string]any{
+		"schema":           "manta.vector_cache_teacher_scores.v1",
+		"dataset":          *datasetName,
+		"teacher_model_id": *modelID,
+		"score_scale":      *scoreKind,
+		"hard_negatives":   *hardNeg,
+		"output_jsonl":     *outputJSONL,
+		"scores_jsonl":     *scoresJSONL,
+		"dataset_dir":      *datasetDir,
+		"doc_vectors":      *docVecPath,
+		"query_vectors":    *queryVecPath,
+		"sha256": map[string]string{
+			"hard_negatives": hnSHA,
+			"doc_vectors":    dvSHA,
+			"query_vectors":  qvSHA,
+		},
+		"coverage": map[string]int{
+			"examples_seen":         examplesSeen,
+			"examples_written":      examplesWritten,
+			"examples_scored":       examplesScored,
+			"missing_examples":      missingExamples,
+			"candidate_rows_scored": candidateRows,
+			"import_score_rows":     importScoreRows,
+			"missing_query_text":    missingQText,
+			"missing_doc_text":      missingDText,
+			"missing_query_vector":  missingQVec,
+			"missing_doc_vector":    missingDVec,
+		},
+		"beir": map[string]any{
+			"query_rows":                qRows,
+			"corpus_rows":               dRows,
+			"duplicate_query_texts":     dupQ,
+			"duplicate_doc_texts":       dupD,
+			"empty_query_texts_skipped": emptyQOut,
+			"empty_doc_texts_skipped":   emptyDOut,
+			"empty_text_skip_enabled":   *skipEmpty,
+		},
+		"vectors": map[string]any{
+			"doc_vector_rows":        dVecRows,
+			"query_vector_rows":      qVecRows,
+			"zero_doc_vectors":       zeroDVecs,
+			"zero_query_vectors":     zeroQVecs,
+			"normalized_for_scoring": normVec,
+		},
+		"scores": map[string]any{
+			"all":                scoreSummary(allScores),
+			"positive":           scoreSummary(posScores),
+			"negative":           scoreSummary(negScores),
+			"margin":             scoreSummary(margins),
+			"positive_top1_rate": top1Rate,
+		},
+		"missing_samples": missingSamples,
+	}
+	mBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := os.WriteFile(*manifestPath, append(mBytes, '\n'), 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Printf("scored vector-cache teacher: examples=%d scored=%d missing=%d candidate_rows=%d\n",
+		examplesSeen, examplesScored, missingExamples, candidateRows)
+	fmt.Printf("output_jsonl: %s\nscores_jsonl: %s\nmanifest: %s\n", *outputJSONL, *scoresJSONL, *manifestPath)
+}

@@ -18,6 +18,7 @@ import (
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
 	"m31labs.dev/eos/compiler"
+	"m31labs.dev/eos/internal/eosfind"
 	"m31labs.dev/eos/models"
 	eosruntime "m31labs.dev/eos/runtime"
 	"m31labs.dev/eos/runtime/backend"
@@ -183,6 +184,8 @@ func run(args []string) error {
 		return runImportStaticEmbedder(args[1:])
 	case "embed-static":
 		return runEmbedStatic(args[1:])
+	case "omni":
+		return runOmniCLI(args[1:])
 	case "eval-retrieval-static":
 		return runEvalRetrievalStatic(args[1:])
 	case "pull":
@@ -197,14 +200,20 @@ func run(args []string) error {
 		return runRerank(args[1:])
 	case "serve":
 		return runServe(args[1:])
+	case "speech":
+		return runSpeech(args[1:])
+	case "find":
+		return eosfind.Run(args[1:], os.Stdout, os.Stderr)
 	case "search-code":
 		return runSearchCode(args[1:])
 	case "import-lm":
 		return runImportLM(args[1:])
 	case "generate-lm":
 		return runGenerateLM(args[1:])
-	case "qwen4":
-		return runQwen4(args[1:])
+	case "recurrent-moe", "recurrentMoE", "qwen4":
+		return runRecurrentMoE(args[1:], args[0] == "qwen4")
+	case "moe", "routed-lm":
+		return runMoECLI(args[1:])
 	case "train-byte-bpe":
 		return runTrainByteBPE(args[1:])
 	case "tokenize-corpus":
@@ -215,8 +224,24 @@ func run(args []string) error {
 		return runTrainMLM(args[1:])
 	case "train-embed-fast":
 		return runTrainEmbedFast(args[1:])
+	case "train-pretrained-bert":
+		return runTrainPretrainedBERT(args[1:])
+	case "train-decoder-embedder":
+		return runTrainDecoderEmbedder(args[1:])
+	case "train-decision-model":
+		return runTrainDecisionModel(args[1:])
+	case "eval-decision-model":
+		return runEvalDecisionModel(args[1:])
+	case "decide":
+		return runDecide(args[1:])
 	case "eval-lm":
 		return runEvalLM(args[1:])
+	case "eval-code":
+		return runEvalCode(args[1:])
+	case "eval-frontier":
+		return runEvalFrontier(args[1:])
+	case "dedup-corpus":
+		return runDedupCorpus(args[1:])
 	case "export-hf":
 		return runExportHF(args[1:])
 	case "distill-collect":
@@ -235,8 +260,10 @@ func run(args []string) error {
 		return runFoundryWatch(args[1:])
 	case "export-needle-hf":
 		return runExportNeedleHF(args[1:])
-	case "pack-qwen4-needle":
-		return runPackQwen4Needle(args[1:])
+	case "pack-recurrent-moe-needle", "pack-recurrentMoE-needle", "pack-qwen4-needle":
+		return runPackRecurrentMoENeedle(args[1:])
+	case "bundle":
+		return runBundle(args[1:])
 	case "mcp":
 		return runMCP(args[1:])
 	case "arbiter-plugin":
@@ -9372,22 +9399,30 @@ func printUsage() {
 	fmt.Println("  eos embed --model <alias|path.mll> [--role raw|query|document] [--dim N] [--stdin|--jsonl] [--json] [text...]")
 	fmt.Println("  " + importRerankerUsage)
 	fmt.Println("  " + rerankUsage)
-	fmt.Println("  eos serve [--model alias|name=path.mll]... [--lm alias|name=path.mll]... [--models-dir dir] [--default-model alias] [--host-only] [--listen 127.0.0.1:8080] [--unix /tmp/eos.sock]")
+	fmt.Println("  eos serve [--model alias|name=path.mll]... [--embedding-cache-mib N] [--lm alias|name=path.mll]... [--models-dir dir] [--default-model alias] [--host-only] [--listen 127.0.0.1:8080] [--unix /tmp/eos.sock]")
+	fmt.Println("  " + speechUsage)
+	fmt.Println("  eos find [--dir .] [--top 5] [--json] <query>  (offline Git search with bundled Omni)")
 	fmt.Println("  eos search-code [--model arctic-xs-q8] [--dir .] [--top-k 10] [--mode hybrid|dense|bm25] [--tq 5|4|8|0] [--json] <query>")
 	fmt.Println("  eos import-static-embedder --source <dir> --out <static.mll> [--model-name name] [--weight-dtype f32|q8|q4] [--output-dim N] [--pooling mean|sum] [--json]")
 	fmt.Println("  eos embed-static [--dim N] [--json] <static.mll> <text...>")
+	fmt.Println("  eos omni inspect [--json] <model.omni>")
+	fmt.Println("  eos omni embed [--pooling default|short|interactions] [--alpha-whole F] [--alpha-pairs F] [--json] <model.omni> <text...>")
+	fmt.Println("  eos omni distill --data-dir <dir> --base <focus.omni> --out-dir <dir> [--epochs 4] [--batch-size 128] [--seed 143] [--json]")
+	fmt.Println("  eos omni eval --base <focus.omni> --retdistill <retdistill.omni> --retbinary <retbinary.omni> [--interactions <retdistill-interactions.json>] [--beir-dir <dir>] [--nano-dir <dir>] [--download-beir] --out-dir <dir> [--json]")
 	fmt.Println("  eos eval-retrieval-static [--dim N] [--split test] [--top-k 100] [--turboquant-bits 0|4|5|8] [--hybrid] [--hybrid-alpha 0.5] [--max-docs N] [--max-queries N] [--batch-size 256] [--json] <static.mll> <beir-dataset-dir>")
 	fmt.Println("  eos import-lm --source <hf-snapshot-dir> --out <model.mll> [--quant f32|q8|q4] [--group-size 64] [--model-name name] [--json]")
-	fmt.Println("  eos qwen4 prepare|generate|gpu-check [options]")
 	fmt.Println("  eos generate-lm --model <model.mll> [--prompt text | --prompt-file path] [--suffix text] [--lang go|python] [--ast-lookahead K] [--max-tokens 64] [--temperature 0] [--kv-mode dense|turboquant] [--kv-bits 4|8] [--host-only] [--json]")
+	fmt.Println("  eos recurrent-moe prepare|generate|gpu-check [options]")
 	fmt.Println("  eos train-byte-bpe --corpus <path[,path2]> --out <tokenizer.json> [--vocab-size 8192] [--min-freq 2] [--workers N] [--json]")
 	fmt.Println("  eos tokenize-corpus --corpus <path[,path2]> --tokenizer <tokenizer.json> --out-dir <shards-dir> [--shard-tokens 100000000] [--mask-prompt] [--workers N] [--json]")
-	fmt.Println("  eos train-lm --corpus <path[,path2]> --out <model.mll> [--tokenizer tokenizer.json] [--quant q8|q4|f32] [--out-q4 model-q4.mll] [--steps N] [--loop-start S --loop-end E --loop-passes P] [--swa W --global-stride G] [--bf16] [--cuda-graph] [--resume-schedule] [--json]")
+	fmt.Println("  eos train-lm --corpus <path[,path2]> --out <model.mll> [--device cuda|metal|vulkan] [--tokenizer tokenizer.json] [--quant q8|q4|f32] [--out-q4 model-q4.mll] [--steps N] [--loop-start S --loop-end E --loop-passes P] [--swa W --global-stride G] [--bf16] [--cuda-graph] [--resume-schedule] [--json]")
 	fmt.Println("  eos train-mlm --corpus <path[,path2]> --out-ckpt <mlm.ckpt> [--weights-out weights.json] [--hf-out dir] [--tokenizer tokenizer.json] [--steps N] [--mask-prob 0.15] [--loop-passes P] [--swa W] [--bf16] [--json]")
 	fmt.Println("  eos train-embed-fast --pairs <pairs.jsonl> [--init-mlm mlm.ckpt] [--tokenizer tokenizer.json] [--steps N] [--matryoshka 384,256,128] [--tq-bits 4] [--out weights.json] [--json]")
+	fmt.Println("  eos train-pretrained-bert --source <hf-bert-dir> --teacher-cache <dir|jsonl> --output-dir <out> [--model-name name] [--weight-dtypes q8,q4] [--num-layers N] [--dflash-conv-kernel-size 3] [--dflash-conv-group-size 32] [--dflash-tap-layers 2,5] [--tq-bits 4] [--resume] [--json]")
+	fmt.Println("  eos train-decoder-embedder --base <model.mll> --train <pairs.jsonl> --out <adapter.needle> [--eval <eval.jsonl>] [--rank 16] [--alpha 32] [--targets all] [--steps 60] [--batch-pairs 16] [--micro-batch 4] [--seq-len 128] [--matryoshka 256,512,1024,2048,4096] [--lr 2e-4] [--lora-format f32|q4] [--json]")
 	fmt.Println("  eos eval-lm --model <model.mll> --corpus <eval.jsonl> [--max-samples 32] [--lang go] [--ast-lookahead 0] [--host-only] [--json]")
 	fmt.Println("  eos export-hf --model <in.mll> --out <hf-dir> [--dtype bf16|f32] [--repo-name org/model] [--teacher model] [--license apache-2.0] [--eval-json eval.json] [--json]")
-	fmt.Println("  eos distill-collect --prompts <prompts.jsonl> --out <distill.jsonl> [--endpoint http://127.0.0.1:8000/v1/completions] [--model thinkingmachines/Inkling-2-Mini] [--mode fim|instruct|edit] [--workers 4] [--top-logprobs 0] [--max-tokens 512] [--temperature 0] [--verify-ast] [--resume] [--json]")
+	fmt.Println("  eos distill-collect --prompts <prompts.jsonl> --out <distill.jsonl> [--endpoint http://127.0.0.1:8000/v1/completions] [--model <model-id>] [--mode fim|instruct|edit] [--workers 4] [--top-logprobs 0] [--max-tokens 512] [--temperature 0] [--verify-ast] [--resume] [--json]")
 	fmt.Println("  eos train-needle --base <model.mll> --corpus <data.jsonl> --id <id> --out <id.needle> [--rank 8] [--alpha 16] [--targets slim|attn|all] [--steps 50] [--out-peft dir] [--bf16] [--json]")
 	fmt.Println("  eos needle-index --needles <dir> --out <needle.idx> [--embedder <embed.mll>] [--json]")
 	fmt.Println("  eos route-needle --index <needle.idx> --task <text> [--lang go] [--top-k 3] [--embedder <embed.mll>] [--json]")
@@ -9395,9 +9430,12 @@ func printUsage() {
 	fmt.Println("  eos foundry-mint --base <model.mll> --blueprint <foundry.json> --out <pack-dir> [--quant q4|q8|f32] [--embed-format f32|q8|tq4|tq3|tq_mrl] [--endpoint <v1-url>] [--teacher <model>] [--embedder <embed.mll>] [--json]")
 	fmt.Println("  eos foundry-watch --base <model.mll> [--foundry-dir .eos-foundry] [--embedder <embed.mll>] [--quant q4] [--embed-format tq_mrl] [--once] [--json]")
 	fmt.Println("  eos export-needle-hf --needle <file.needle|dir> --out <peft-dir> [--dtype bf16|f32] [--json]")
-	fmt.Println("  eos pack-qwen4-needle --adapter <peft-dir> --out <name.eosn> [--qwen4-cache dir] [--id name] [--lang go] [--tags a,b] [--activation-policy alora|full] [--json]")
+	fmt.Println("  eos pack-recurrent-moe-needle --adapter <peft-dir> --out <name.eosn> [--recurrent-moe-cache dir] [--id name] [--lang go] [--tags a,b] [--activation-policy alora|full] [--json]")
 	fmt.Println("  eos mcp --model <base.mll> [--index <needle.idx>] [--embedder <embed.mll>] [--host-only]")
 	fmt.Println("  eos arbiter-plugin [--listen :9090] [--model <base.mll>] [--index <needle.idx>] [--embedder <embed.mll>] [--frontier-endpoint <url>] [--foundry-dir .eos-foundry]")
+	fmt.Println("  eos train-decision-model --train <train.jsonl> --out <decision.mll> [--val val.jsonl] [--embedder emb.mll] [--policy policy.arb] [--hidden-dim 128] [--epochs 25] [--host-only] [--json]")
+	fmt.Println("  eos eval-decision-model --model <decision.mll> --eval <eval.jsonl> [--embedder emb.mll] [--policy policy.arb] [--host-only] [--json]")
+	fmt.Println("  eos decide --model <decision.mll> [--embedder emb.mll] [--context '{...}'] [--kill-switch Rule=on|off] [--host-only] [--json] --text <text>")
 	fmt.Println("  eos fit-pretrained-bert-projection-head --weights-json weights.json --out head.mll [metadata flags]")
 	fmt.Println("  eos embed-text <artifact.mll> <text...>")
 	fmt.Println("  eos embed-pretrained-bert-package [--role raw|query|document] [--json] [--max-length N] <package.mll> <text...>")
@@ -9473,6 +9511,7 @@ func printUsage() {
 	fmt.Println("import-pretrained-bert writes a BERT-family HF config/tensor plan and optional WordPiece tokenizer smoke check; --verify-weights validates safetensors headers, --weights-out writes role-named decoded weights, and --module-out writes the host-reference executable BERT embedder module artifact.")
 	fmt.Println("import-static-embedder imports a Model2Vec or Colab static embedder snapshot into a sealed deterministic .mll container.")
 	fmt.Println("embed-static embeds text directly using a sealed static embedder .mll container.")
+	fmt.Println("omni inspects and embeds with compact WordPiece .omni models and runs distillation and evaluation.")
 	fmt.Println("eval-retrieval-static evaluates a sealed static embedder .mll on a BEIR dataset (dense, TurboQuant IP, and BM25 hybrid).")
 	fmt.Println("import-lm imports a Llama/Qwen2/Qwen3 SafeTensors snapshot and tokenizer.json into a quantized sealed .mll LM package.")
 	fmt.Println("generate-lm runs autoregressive generation on a sealed LM .mll package with optional TurboQuant KV compression and gotreesitter AST-guided stopping.")
@@ -9883,10 +9922,13 @@ func fillTensor(typ eosartifact.ValueType, shape []int, offset float32) *backend
 			values[i] = offset + float32(i+1)/10
 		}
 		return backend.NewTensorF16(shape, values)
-	case "q2", "q4", "q_norm":
+	case "q1", "q2", "q4", "q_norm":
 		values := make([]float32, n)
 		for i := range values {
 			values[i] = offset + float32(i+1)/10
+		}
+		if typ.Tensor.DType == "q1" {
+			return backend.NewTensorQ1(shape, values)
 		}
 		if typ.Tensor.DType == "q2" {
 			return backend.NewTensorQ2(shape, values)

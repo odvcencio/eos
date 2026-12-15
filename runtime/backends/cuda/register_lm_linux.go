@@ -148,6 +148,7 @@ func fromBackendFastTransformerConfig(cfg backend.FastTransformerConfig) FastTra
 		TieEmbeddings:           cfg.TieEmbeddings,
 		NormEps:                 cfg.NormEps,
 		RoPEBase:                cfg.RoPEBase,
+		RoPEScale:               cfg.RoPEScale,
 		LearningRate:            cfg.LearningRate,
 		WeightDecay:             cfg.WeightDecay,
 		Beta1:                   cfg.Beta1,
@@ -160,6 +161,14 @@ func fromBackendFastTransformerConfig(cfg backend.FastTransformerConfig) FastTra
 		LoopPasses:              cfg.LoopPasses,
 		SlidingWindowSize:       cfg.SlidingWindowSize,
 		GlobalLayerStride:       cfg.GlobalLayerStride,
+		FinalLogitSoftcap:       cfg.FinalLogitSoftcap,
+		UseQKNorm:               cfg.UseQKNorm,
+		UseQ4Base:               cfg.UseQ4Base,
+		Q4GroupSize:             cfg.Q4GroupSize,
+		EmbeddingOnly:           cfg.EmbeddingOnly,
+		QATBits:                 cfg.QATBits,
+		QATGroupSize:            cfg.QATGroupSize,
+		UseDocMask:              cfg.UseDocMask,
 		LoRARank:                cfg.LoRARank,
 		LoRAAlpha:               cfg.LoRAAlpha,
 		LoRATargets:             cfg.LoRATargets,
@@ -185,6 +194,7 @@ func toBackendFastTransformerConfig(cfg FastTransformerConfig) backend.FastTrans
 		TieEmbeddings:           cfg.TieEmbeddings,
 		NormEps:                 cfg.NormEps,
 		RoPEBase:                cfg.RoPEBase,
+		RoPEScale:               cfg.RoPEScale,
 		LearningRate:            cfg.LearningRate,
 		WeightDecay:             cfg.WeightDecay,
 		Beta1:                   cfg.Beta1,
@@ -197,6 +207,14 @@ func toBackendFastTransformerConfig(cfg FastTransformerConfig) backend.FastTrans
 		LoopPasses:              cfg.LoopPasses,
 		SlidingWindowSize:       cfg.SlidingWindowSize,
 		GlobalLayerStride:       cfg.GlobalLayerStride,
+		FinalLogitSoftcap:       cfg.FinalLogitSoftcap,
+		UseQKNorm:               cfg.UseQKNorm,
+		UseQ4Base:               cfg.UseQ4Base,
+		Q4GroupSize:             cfg.Q4GroupSize,
+		EmbeddingOnly:           cfg.EmbeddingOnly,
+		QATBits:                 cfg.QATBits,
+		QATGroupSize:            cfg.QATGroupSize,
+		UseDocMask:              cfg.UseDocMask,
 		LoRARank:                cfg.LoRARank,
 		LoRAAlpha:               cfg.LoRAAlpha,
 		LoRATargets:             cfg.LoRATargets,
@@ -239,6 +257,12 @@ func (a *fastTransformerEngineAdapter) AccumulateGradients(tokens, targets []int
 func (a *fastTransformerEngineAdapter) AccumulateGradientsDistill(tokens, targets, teacherIDs []int32, teacherProbs []float32, topK int, distillAlpha float32, batchSize, seqLen int) (float32, int, error) {
 	return a.inner.AccumulateGradientsDistill(tokens, targets, teacherIDs, teacherProbs, topK, distillAlpha, batchSize, seqLen)
 }
+func (a *fastTransformerEngineAdapter) EvalLoss(tokens, targets []int32, batchSize, seqLen int) (float32, int, error) {
+	return a.inner.EvalLoss(tokens, targets, batchSize, seqLen)
+}
+func (a *fastTransformerEngineAdapter) SetDocIDs(docIDs []int32, batchSize, seqLen int) error {
+	return a.inner.SetDocIDs(docIDs, batchSize, seqLen)
+}
 func (a *fastTransformerEngineAdapter) StepOptimizer(gradScale float32) (int, error) {
 	return a.inner.StepOptimizer(gradScale)
 }
@@ -265,6 +289,22 @@ func (a *fastTransformerEngineAdapter) LoadLoRAF32(weights map[string][]float32)
 }
 func (a *fastTransformerEngineAdapter) ResetLoRA(seed int64) error {
 	return a.inner.ResetLoRA(seed)
+}
+func (a *fastTransformerEngineAdapter) LoadWeightsQ4(q4Weights map[string]backend.FastQ4Weight, normsF32 map[string][]float32) error {
+	cudaQ4 := make(map[string]FastQ4Weight, len(q4Weights))
+	for k, w := range q4Weights {
+		cudaQ4[k] = FastQ4Weight{
+			Rows:      w.Rows,
+			Cols:      w.Cols,
+			GroupSize: w.GroupSize,
+			Q4:        w.Q4,
+			Scales:    w.Scales,
+		}
+	}
+	return a.inner.LoadWeightsQ4(cudaQ4, normsF32)
+}
+func (a *fastTransformerEngineAdapter) BackwardFromHidden(dFinalNormOut []float32, batchSize, seqLen int, zeroGrads bool) error {
+	return a.inner.BackwardFromHidden(dFinalNormOut, batchSize, seqLen, zeroGrads)
 }
 
 type fastEmbedderTrainerAdapter struct {

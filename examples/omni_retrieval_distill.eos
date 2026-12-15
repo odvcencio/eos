@@ -1,0 +1,54 @@
+param token_embedding: q1[V, D] @weight("weights/token_embedding") @trainable @ste
+param doc_embedding: q1[V, D] @weight("weights/doc_embedding") @trainable @ste
+param student_projection: q1[D, D] @weight("weights/student_projection") @trainable @ste
+param teacher_anchor: f16[V, D] @weight("weights/teacher_anchor") @frozen
+
+const hybrid_w: f32 = 0.35
+const steer_scale = 0.5
+
+pipeline encode_student(tokens: i32[T]) -> f16[T, D] {
+    let hidden_q = gather(token_embedding, tokens)
+    let hidden = dequant(hidden_q)
+    let projection_q = dequant(student_projection)
+    let projected = @matmul(hidden, projection_q)
+    let activated = tanh(projected)
+    let interacted = token_interact(activated)
+    let binary = sign_ste(interacted)
+    let scaled = binary * steer_scale
+    let blended = (interacted - scaled) * hybrid_w
+    return blended
+}
+
+pipeline maxsim_score(query_tokens: i32[Tq], doc_tokens: i32[Td]) -> f32[1] {
+    let q_hidden = dequant(gather(token_embedding, query_tokens))
+    let d_hidden = dequant(gather(doc_embedding, doc_tokens))
+    let q_act = tanh(q_hidden)
+    let d_act = tanh(d_hidden)
+    let q_int = token_interact(q_act)
+    let d_int = token_interact(d_act)
+    let q_bin = sign_ste(q_int)
+    let d_bin = sign_ste(d_int)
+    let fused_q = q_int + hybrid_w * q_bin
+    let fused_d = d_int + hybrid_w * d_bin
+    return maxsim(fused_q, fused_d)
+}
+
+pipeline maxsim_batch(queries: f32[Q, Tq, D], docs: f32[N, Td, D]) -> f32[Q, N] {
+    let q_int = token_interact(queries)
+    let d_int = token_interact(docs)
+    let q_act = tanh(q_int)
+    let d_act = tanh(d_int)
+    return maxsim(q_act, d_act)
+}
+
+pipeline distill(tokens: i32[T]) -> f32[1] {
+    let student_q = gather(token_embedding, tokens)
+    let student = dequant(student_q)
+    let anchor = gather(teacher_anchor, tokens)
+    let student_act = tanh(student)
+    let student_bin = sign_ste(student_act)
+    let fused = student_act + hybrid_w * student_bin
+    let shifted = (fused - student_act) * 0.5
+    let anchored = student_act + shifted
+    return retention_loss(anchored, anchor)
+}

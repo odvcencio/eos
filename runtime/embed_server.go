@@ -27,13 +27,15 @@ const (
 type EmbedServerConfig struct {
 	Models       map[string]Embedder
 	LMs          map[string]*PretrainedLMPackage
-	Qwen4LMs     map[string]Qwen4ServerModel
+	RecurrentMoELMs     map[string]RecurrentMoEServerModel
+	LoopedMoELMs        map[string]LoopedMoEServerModel
 	UpstreamLMs  map[string]string // Alias to loopback OpenAI-compatible HTTP origin.
 	Delegate     *DelegateEngine
 	Factory      *FactoryGateway
 	DefaultModel string
 	MaxBatchSize int
 	MaxBatchWait time.Duration
+	EmbeddingCacheBytes int64 // Shared across model aliases. Zero disables result reuse.
 	Warmup       bool
 }
 
@@ -56,6 +58,7 @@ type embedServerModelSlot struct {
 	identity EmbedderIdentity
 	rtInfo   EmbedderRuntimeInfo
 	isStatic bool
+	cache    *embeddingResultCache
 
 	maxBatchSize int
 	maxBatchWait time.Duration
@@ -90,8 +93,10 @@ type EmbedServer struct {
 	ordered      []string
 	lms          map[string]*embedServerLMSlot
 	lmOrdered    []string
-	qwen4LMs      map[string]*qwen4LMSlot
-	qwen4Profiles map[string]qwen4ProfileBinding
+	recurrentMoELMs      map[string]*recurrentMoELMSlot
+	recurrentMoEProfiles map[string]recurrentMoEProfileBinding
+	loopedMoELMs         map[string]*loopedMoELMSlot
+	loopedMoEOrdered     []string
 	upstreamLMs   map[string]*upstreamLMSlot
 	lmNames      []string
 	delegate     *DelegateEngine
@@ -107,9 +112,13 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(cfg.Models) == 0 && len(cfg.LMs) == 0 && len(cfg.Qwen4LMs) == 0 && len(cfg.UpstreamLMs) == 0 && cfg.Delegate == nil && cfg.Factory == nil {
+	if len(cfg.Models) == 0 && len(cfg.LMs) == 0 && len(cfg.RecurrentMoELMs) == 0 && len(cfg.LoopedMoELMs) == 0 && len(cfg.UpstreamLMs) == 0 && cfg.Delegate == nil && cfg.Factory == nil {
 		return nil, fmt.Errorf("at least one embedder model, LM, delegate engine, or factory gateway is required")
 	}
+	if cfg.EmbeddingCacheBytes < 0 {
+		return nil, fmt.Errorf("embedding cache budget must be non-negative")
+	}
+	cache := newEmbeddingResultCache(cfg.EmbeddingCacheBytes)
 	maxBatchSize := cfg.MaxBatchSize
 	if maxBatchSize <= 0 {
 		maxBatchSize = defaultEmbedServerMaxBatchSize
@@ -147,16 +156,16 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 		upstreams[alias] = slot
 		lmNames = append(lmNames, alias)
 	}
-	qwen4Slots, err := openQwen4LMSlots(cfg.Qwen4LMs)
+	recurrentMoESlots, err := openRecurrentMoELMSlots(cfg.RecurrentMoELMs)
 	if err != nil {
 		return nil, err
 	}
-	qwen4Profiles := make(map[string]qwen4ProfileBinding)
-	for alias, slot := range qwen4Slots {
+	recurrentMoEProfiles := make(map[string]recurrentMoEProfileBinding)
+	for alias, slot := range recurrentMoESlots {
 		_, inModels := cfg.Models[alias]
 		_, inLMs := cfg.LMs[alias]
 		if inModels || inLMs || upstreams[alias] != nil {
-			return nil, fmt.Errorf("duplicate model alias %q for native Qwen4", alias)
+			return nil, fmt.Errorf("duplicate model alias %q for native RecurrentMoE", alias)
 		}
 		lmNames = append(lmNames, alias)
 		if !slot.model.DisableProfiles {
@@ -165,7 +174,7 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 				if slot.model.MaxBatch > 0 {
 					maxB = min(maxB, slot.model.MaxBatch)
 				}
-				for _, prof := range DefaultQwen4VirtualProfiles(maxB, slot.model.AdaptiveEntropyThreshold) {
+				for _, prof := range DefaultRecurrentMoEVirtualProfiles(maxB, slot.model.AdaptiveEntropyThreshold) {
 					vAlias := alias + prof.Suffix
 					if _, clashM := cfg.Models[vAlias]; clashM {
 						continue
@@ -173,13 +182,31 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 					if _, clashL := cfg.LMs[vAlias]; clashL {
 						continue
 					}
-					if upstreams[vAlias] != nil || qwen4Slots[vAlias] != nil {
+					if upstreams[vAlias] != nil || recurrentMoESlots[vAlias] != nil {
 						continue
 					}
-					qwen4Profiles[vAlias] = qwen4ProfileBinding{slot: slot, baseAlias: alias, profile: prof}
+					recurrentMoEProfiles[vAlias] = recurrentMoEProfileBinding{slot: slot, baseAlias: alias, profile: prof}
 				}
 			}
 		}
+	}
+	loopedMoESlots, err := openLoopedMoELMSlots(cfg.LoopedMoELMs)
+	if err != nil {
+		return nil, err
+	}
+	loopedMoEAliases := make([]string, 0, len(loopedMoESlots))
+	for alias := range loopedMoESlots {
+		loopedMoEAliases = append(loopedMoEAliases, alias)
+	}
+	sort.Strings(loopedMoEAliases)
+	for _, alias := range loopedMoEAliases {
+		_, inModels := cfg.Models[alias]
+		_, inLMs := cfg.LMs[alias]
+		_, inProfile := recurrentMoEProfiles[alias]
+		if inModels || inLMs || inProfile || upstreams[alias] != nil || recurrentMoESlots[alias] != nil {
+			return nil, fmt.Errorf("duplicate model alias %q for looped MoE", alias)
+		}
+		lmNames = append(lmNames, alias)
 	}
 	sort.Strings(lmNames)
 
@@ -193,15 +220,15 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 			defaultAlias = lmNames[0]
 		}
 	}
-	for vAlias := range qwen4Profiles {
+	for vAlias := range recurrentMoEProfiles {
 		lmNames = append(lmNames, vAlias)
 	}
 	sort.Strings(lmNames)
 	if len(aliases) > 0 || len(lmNames) > 0 {
 		_, inModels := cfg.Models[defaultAlias]
 		_, inLMs := cfg.LMs[defaultAlias]
-		_, inProfile := qwen4Profiles[defaultAlias]
-		if !inModels && !inLMs && !inProfile && upstreams[defaultAlias] == nil && qwen4Slots[defaultAlias] == nil {
+		_, inProfile := recurrentMoEProfiles[defaultAlias]
+		if !inModels && !inLMs && !inProfile && upstreams[defaultAlias] == nil && recurrentMoESlots[defaultAlias] == nil && loopedMoESlots[defaultAlias] == nil {
 			return nil, fmt.Errorf("default model %q is not among configured models %v or LMs %v", defaultAlias, aliases, lmNames)
 		}
 	}
@@ -222,7 +249,8 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 			emb:          emb,
 			identity:     id,
 			rtInfo:       rtInfo,
-			isStatic:     id.Kind == EmbedderKindStatic,
+			isStatic:     id.Kind == EmbedderKindStatic || id.Kind == EmbedderKindOmni,
+			cache:        cache,
 			maxBatchSize: maxBatchSize,
 			maxBatchWait: cfg.MaxBatchWait,
 		}
@@ -264,10 +292,14 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 		var tok *HFBPETokenizer
 		if slot, ok := lmSlots[defaultAlias]; ok {
 			tok = slot.pkg.Tokenizer
-		} else if slot := qwen4Slots[defaultAlias]; slot != nil {
+		} else if slot := recurrentMoESlots[defaultAlias]; slot != nil {
+			tok = slot.model.Tokenizer
+		} else if slot := loopedMoESlots[defaultAlias]; slot != nil {
 			tok = slot.model.Tokenizer
 		} else if len(lmAliases) > 0 {
 			tok = lmSlots[lmAliases[0]].pkg.Tokenizer
+		} else if len(loopedMoEAliases) > 0 {
+			tok = loopedMoESlots[loopedMoEAliases[0]].model.Tokenizer
 		}
 		var gwErr error
 		factoryGW, gwErr = NewFactoryGateway(FactoryGatewayConfig{
@@ -286,8 +318,10 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 		ordered:      aliases,
 		lms:          lmSlots,
 		lmOrdered:    lmAliases,
-		qwen4LMs:      qwen4Slots,
-		qwen4Profiles: qwen4Profiles,
+		recurrentMoELMs:      recurrentMoESlots,
+		recurrentMoEProfiles: recurrentMoEProfiles,
+		loopedMoELMs:         loopedMoESlots,
+		loopedMoEOrdered:     loopedMoEAliases,
 		upstreamLMs:   upstreams,
 		lmNames:      lmNames,
 		delegate:     cfg.Delegate,
@@ -370,7 +404,13 @@ func (s *EmbedServer) Close() error {
 		for _, slot := range s.upstreamLMs {
 			slot.transport.CloseIdleConnections()
 		}
-		for _, slot := range s.qwen4LMs {
+		for _, slot := range s.recurrentMoELMs {
+			if err := slot.close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		for _, alias := range s.loopedMoEAliases() {
+			slot := s.loopedMoELMs[alias]
 			if err := slot.close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -469,7 +509,7 @@ func (slot *embedServerModelSlot) executeCoalesced(batch []embedBatchWorkItem) {
 		for _, item := range items {
 			flat = append(flat, item.texts...)
 		}
-		vecs, err := slot.emb.EmbedBatch(context.Background(), k.role, flat)
+		vecs, err := slot.embedNative(context.Background(), k.role, flat)
 		if err != nil {
 			for _, item := range items {
 				item.resp <- embedBatchWorkResult{err: err}
@@ -522,7 +562,7 @@ func (slot *embedServerModelSlot) embedTexts(ctx context.Context, role string, d
 	var vecs [][]float32
 	var err error
 	if slot.isStatic {
-		vecs, err = slot.emb.EmbedBatch(ctx, role, texts)
+		vecs, err = slot.embedNative(ctx, role, texts)
 		if err == nil {
 			vecs, err = applyRequestedOutputDim(vecs, dim, slot.identity.Dim)
 		}
@@ -601,11 +641,11 @@ func (s *EmbedServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/models", s.handleOpenAIModels)
 	mux.HandleFunc("/v1/info", s.handleInfo)
 	mux.HandleFunc("/v1/embeddings", s.handleOpenAIEmbeddings)
-	mux.HandleFunc("/v1/completions", s.routeLMRequest(s.handleOpenAICompletions))
-	mux.HandleFunc("/v1/chat/completions", s.routeLMRequest(s.handleOpenAIChatCompletions))
-	if len(s.qwen4LMs) != 0 {
-		mux.HandleFunc("/v1/score", s.handleQwen4Score)
-		mux.HandleFunc("/v1/reason", s.handleQwen4Reason)
+	mux.HandleFunc("/v1/completions", s.routeLoopedLMRequest(s.handleOpenAICompletions))
+	mux.HandleFunc("/v1/chat/completions", s.routeLoopedLMRequest(s.handleOpenAIChatCompletions))
+	if len(s.recurrentMoELMs) != 0 {
+		mux.HandleFunc("/v1/score", s.handleRecurrentMoEScore)
+		mux.HandleFunc("/v1/reason", s.handleRecurrentMoEReason)
 	}
 	mux.HandleFunc("/v1/delegate", s.handleDelegate)
 	mux.HandleFunc("/v1/factory/decide", s.handleFactoryDecide)
@@ -705,7 +745,28 @@ func (s *EmbedServer) handleOpenAIModels(w http.ResponseWriter, r *http.Request)
 			Kind:    "embedder",
 		})
 	}
+	lmList := make([]string, 0, len(s.lmNames))
+	seenLM := make(map[string]struct{}, len(s.lmNames))
 	for _, alias := range s.lmNames {
+		if _, dup := seenLM[alias]; dup {
+			continue
+		}
+		seenLM[alias] = struct{}{}
+		lmList = append(lmList, alias)
+		data = append(data, openAIModelObj{
+			ID:      alias,
+			Object:  "model",
+			Created: now,
+			OwnedBy: "eos",
+			Kind:    "lm",
+		})
+	}
+	for _, alias := range s.loopedMoEAliases() {
+		if _, dup := seenLM[alias]; dup {
+			continue
+		}
+		seenLM[alias] = struct{}{}
+		lmList = append(lmList, alias)
 		data = append(data, openAIModelObj{
 			ID:      alias,
 			Object:  "model",
@@ -718,7 +779,7 @@ func (s *EmbedServer) handleOpenAIModels(w http.ResponseWriter, r *http.Request)
 		"object": "list",
 		"data":   data,
 		"models": s.ordered,
-		"lms":    s.lmNames,
+		"lms":    lmList,
 	})
 }
 
@@ -784,13 +845,44 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	lmOut := make([]lmInfoPayload, 0, len(s.lmNames))
 	for _, alias := range s.lmNames {
-		if binding, ok := s.qwen4Profiles[alias]; ok {
+		if slot := s.loopedMoELMs[alias]; slot != nil {
+			var cfg LoopedMoEConfig
+			if slot.model.Decoder != nil {
+				cfg = slot.model.Decoder.Config()
+			}
+			reqs := slot.requests.Load()
+			var meanMS float64
+			if reqs > 0 {
+				meanMS = float64(slot.totalNanos.Load()) / float64(reqs) / 1e6
+			}
+			lmOut = append(lmOut, lmInfoPayload{
+				Alias:             alias,
+				ModelName:         slot.model.Name,
+				Architecture:      string(InferenceClassLoopedHybridMoE),
+				ModelType:         cfg.ModelType,
+				WeightFormat:      WeightQuantFormat(slot.model.ExpertFormat),
+				VocabSize:         cfg.VocabSize,
+				HiddenSize:        cfg.HiddenSize,
+				NumHiddenLayers:   cfg.numLayers(),
+				LogicalLayers:     cfg.TotalLogicalLayers(),
+				LoopPasses:        loopedLoopPasses(cfg),
+				SlidingWindowSize: cfg.SlidingWindowSize,
+				ActiveBackend:     slot.backendName(),
+				Requests:          reqs,
+				GeneratedTokens:   slot.tokensOut.Load(),
+				Errors:            slot.errors.Load(),
+				MeanLatencyMS:     meanMS,
+				ExpertStorage:     slot.model.ExpertFormat,
+			})
+			continue
+		}
+		if binding, ok := s.recurrentMoEProfiles[alias]; ok {
 			m := binding.slot.model
 			cfg := m.Decoder.cfg
 			lmOut = append(lmOut, lmInfoPayload{
 				Alias:           alias,
 				ModelName:       m.Name,
-				Architecture:    "qwen4",
+				Architecture:    string(InferenceClassRecurrentSparseMoE),
 				ModelType:       fmt.Sprintf("%s (ttc:%s,samples=%d)", cfg.ModelType, binding.profile.Mode, binding.profile.Samples),
 				WeightFormat:    WeightQuantFormat(m.Packing),
 				VocabSize:       cfg.VocabSize,
@@ -802,7 +894,7 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 			})
 			continue
 		}
-		if slot := s.qwen4LMs[alias]; slot != nil {
+		if slot := s.recurrentMoELMs[alias]; slot != nil {
 			m := slot.model
 			cfg := m.Decoder.cfg
 			reqs := slot.requests.Load()
@@ -810,7 +902,7 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 			if reqs > 0 {
 				meanMS = float64(slot.totalNanos.Load()) / float64(reqs) / 1e6
 			}
-			info := lmInfoPayload{Alias: alias, ModelName: m.Name, Architecture: "qwen4", ModelType: cfg.ModelType,
+			info := lmInfoPayload{Alias: alias, ModelName: m.Name, Architecture: string(InferenceClassRecurrentSparseMoE), ModelType: cfg.ModelType,
 				WeightFormat: WeightQuantFormat(m.Packing), VocabSize: cfg.VocabSize, HiddenSize: cfg.HiddenSize,
 				NumHiddenLayers: cfg.NumLayers, LogicalLayers: cfg.NumLayers, ActiveBackend: m.ActiveBackend,
 				Requests: reqs, GeneratedTokens: slot.tokens.Load(), Errors: slot.errors.Load(), MeanLatencyMS: meanMS, ExpertStorage: m.Storage}
@@ -1188,6 +1280,19 @@ func (s *EmbedServer) handleOpenAICompletions(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if lslot := s.resolveLoopedMoESlot(req.Model); lslot != nil {
+		s.writeLoopedMoECompletion(w, r, lslot.alias, lslot, loopedCompletionParams{
+			Chat:        false,
+			PromptIDs:   encodeCompletionPrompt(lslot.model.Tokenizer, req.Prompt, req.Suffix),
+			MaxTokens:   req.MaxTokens,
+			Temperature: req.Temperature,
+			TopK:        req.TopK,
+			TopP:        req.TopP,
+			Seed:        req.Seed,
+			StopStrings: stops,
+		})
+		return
+	}
 	slot, err := s.resolveLMSlot(req.Model)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
@@ -1313,6 +1418,20 @@ func (s *EmbedServer) handleOpenAIChatCompletions(w http.ResponseWriter, r *http
 		return
 	}
 	stops = append(stops, "<|im_end|>")
+	if lslot := s.resolveLoopedMoESlot(req.Model); lslot != nil {
+		s.writeLoopedMoECompletion(w, r, lslot.alias, lslot, loopedCompletionParams{
+			Chat:        true,
+			PromptIDs:   lslot.model.Tokenizer.Encode(formatChatPrompt(req.Messages)),
+			MaxTokens:   req.MaxTokens,
+			Temperature: req.Temperature,
+			TopK:        req.TopK,
+			TopP:        req.TopP,
+			Seed:        req.Seed,
+			StopStrings: stops,
+			Stream:      req.Stream,
+		})
+		return
+	}
 	slot, err := s.resolveLMSlot(req.Model)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())

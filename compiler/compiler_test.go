@@ -1,10 +1,16 @@
 package compiler
 
 import (
+	"context"
+	"fmt"
+	"math"
+	"os"
 	"strings"
 	"testing"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
+	"m31labs.dev/eos/runtime/backend"
+	"m31labs.dev/eos/syntax"
 )
 
 func TestBuildTinyEmbedSource(t *testing.T) {
@@ -1217,19 +1223,27 @@ pipeline bad(x: f16[T, D]) -> f16[T, E] {
 	}
 }
 
-func TestBuildRejectsNumericLiteralExpressions(t *testing.T) {
+func TestBuildNumericLiteralScalarBinary(t *testing.T) {
 	src := []byte(`
-pipeline bad(x: f16[T, D]) -> f16[T, D] {
+pipeline shifted(x: f16[T, D]) -> f16[T, D] {
     return x + 1
 }
 `)
 
-	_, err := Build(src, Options{ModuleName: "bad"})
-	if err == nil {
-		t.Fatal("expected diagnostic error")
+	bundle, err := Build(src, Options{ModuleName: "shifted"})
+	if err != nil {
+		t.Fatalf("build: %v", err)
 	}
-	if !strings.Contains(err.Error(), "numeric literals in expressions are not lowered yet") {
-		t.Fatalf("unexpected diagnostic:\n%v", err)
+	found := false
+	for _, kernel := range bundle.Artifact.Kernels {
+		for _, op := range kernel.Body {
+			if op.Op == "scalar_binary" && op.Attributes["op"] == "+" && op.Attributes["scalar"] == "1" && op.Attributes["side"] == "rhs" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected scalar_binary kernel op for x + 1, kernels: %+v", bundle.Artifact.Kernels)
 	}
 }
 
@@ -1262,6 +1276,362 @@ pipeline deq(x: q4[T, D]) -> f16[T, D] {
 	metalVariant := kernelVariantByBackend(t, kernel, eosartifact.BackendMetal)
 	if !strings.Contains(cudaVariant.Source, "_cuda(") || !strings.Contains(metalVariant.Source, "_metal(") {
 		t.Fatalf("expected emitted CUDA and Metal dequant sources, got %+v", kernel.Variants)
+	}
+}
+
+func TestBuildOmniRetrievalDistillExample(t *testing.T) {
+	src, err := os.ReadFile("../examples/omni_retrieval_distill.eos")
+	if err != nil {
+		t.Fatalf("read example: %v", err)
+	}
+	bundle, err := Build(src, Options{ModuleName: "omni_retrieval_distill"})
+	if err != nil {
+		t.Fatalf("build omni example: %v", err)
+	}
+	params := map[string]eosartifact.Param{}
+	for _, param := range bundle.Artifact.Params {
+		params[param.Name] = param
+	}
+	tokenEmbedding, ok := params["token_embedding"]
+	if !ok {
+		t.Fatalf("missing token_embedding param in %+v", bundle.Artifact.Params)
+	}
+	if tokenEmbedding.Type.Tensor == nil || tokenEmbedding.Type.Tensor.DType != "q1" {
+		t.Fatalf("token_embedding dtype = %+v, want q1", tokenEmbedding.Type)
+	}
+	if !tokenEmbedding.Trainable {
+		t.Fatalf("token_embedding should be trainable")
+	}
+	if anchor, ok := params["teacher_anchor"]; !ok || anchor.Trainable {
+		t.Fatalf("teacher_anchor should exist and be frozen (not trainable): %+v", anchor)
+	}
+	entries := map[string]bool{}
+	for _, entry := range bundle.Artifact.EntryPoints {
+		entries[entry.Name] = true
+	}
+	for _, want := range []string{"encode_student", "maxsim_score", "maxsim_batch", "distill"} {
+		if !entries[want] {
+			t.Fatalf("missing entrypoint %q in %v", want, entries)
+		}
+	}
+	ops := map[string]bool{}
+	scalarAttrs := []map[string]string{}
+	for _, kernel := range bundle.Artifact.Kernels {
+		for _, op := range kernel.Body {
+			ops[op.Op] = true
+			if op.Op == "scalar_binary" {
+				scalarAttrs = append(scalarAttrs, op.Attributes)
+			}
+		}
+	}
+	for _, want := range []string{"tanh", "sign_ste", "token_interact", "maxsim", "retention_loss", "scalar_binary"} {
+		if !ops[want] {
+			t.Fatalf("missing kernel op %q, got %v", want, ops)
+		}
+	}
+	foundLHS := false
+	foundConstRHS := false
+	for _, attrs := range scalarAttrs {
+		if attrs["op"] == "*" && attrs["scalar"] == "0.35" && attrs["side"] == "lhs" {
+			foundLHS = true
+		}
+		if attrs["op"] == "*" && attrs["scalar"] == "0.35" && attrs["side"] == "rhs" {
+			foundConstRHS = true
+		}
+	}
+	if !foundLHS {
+		t.Fatalf("expected scalar_binary lhs const attrs, got %v", scalarAttrs)
+	}
+	if !foundConstRHS {
+		t.Fatalf("expected scalar_binary rhs const attrs, got %v", scalarAttrs)
+	}
+	foundTemp := false
+	for _, op := range bundle.MIR.Ops {
+		if op.Callee == "scalar_binary" && len(op.Inputs) == 2 && strings.Contains(op.Inputs[0], "_lhs_") {
+			foundTemp = true
+		}
+	}
+	if !foundTemp {
+		t.Fatalf("expected MIR scalar_binary op with materialized lhs temp, ops: %+v", bundle.MIR.Ops)
+	}
+}
+
+func TestBuildConstDiagnostics(t *testing.T) {
+	badType := []byte("const bad_w: i32 = 0.5\npipeline p(x: f32[T, D]) -> f32[T, D] { return x }\n")
+	_, err := Build(badType, Options{ModuleName: "bad_const_type"})
+	if err == nil {
+		t.Fatal("expected diagnostic for non-scalar const type")
+	}
+	if !strings.Contains(err.Error(), "bad_w") || !strings.Contains(err.Error(), "f16 or f32") {
+		t.Fatalf("unexpected const type diagnostic:\n%v", err)
+	}
+	for _, srcText := range []string{
+		"const bad_w = 1e999\npipeline p(x: f32[T, D]) -> f32[T, D] { return x }\n",
+		"const bad_w = inf\npipeline p(x: f32[T, D]) -> f32[T, D] { return x }\n",
+	} {
+		if _, err := Build([]byte(srcText), Options{ModuleName: "bad_const_value"}); err == nil {
+			t.Fatalf("expected diagnostic for non-finite const value in %q", srcText)
+		}
+	}
+}
+
+func TestBuildRejectsFractionalDimension(t *testing.T) {
+	src := []byte(`
+pipeline bad(x: f32[1.5]) -> f32[1.5] {
+    return x
+}
+`)
+	_, err := Build(src, Options{ModuleName: "bad_dim"})
+	if err == nil {
+		t.Fatal("expected diagnostic for fractional dimension f32[1.5]")
+	}
+	if !strings.Contains(err.Error(), "1.5") && !strings.Contains(err.Error(), "dimension") {
+		t.Fatalf("unexpected fractional dimension diagnostic:\n%v", err)
+	}
+}
+
+func TestBuildRejectsInvalidRetrievalOps(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"token_rank", "pipeline bad(x: f32[T]) -> f32[T] { return token_interact(x) }", "token_interact"},
+		{"maxsim_dim", "pipeline bad(q: f32[Tq, D], d: f32[Td, E]) -> f32[1] { return maxsim(q, d) }", "maxsim"},
+		{"retention_shape", "pipeline bad(s: f32[T, D], a: f32[T, E]) -> f32[1] { return retention_loss(s, a) }", "retention_loss"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Build([]byte(tc.src), Options{ModuleName: "bad_" + tc.name})
+			if err == nil {
+				t.Fatal("expected diagnostic")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("diagnostic does not mention %q:\n%v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestBuildScalarAndNestedBinaryExpressions(t *testing.T) {
+	builds := []string{
+		"pipeline p(x: f32[T, D]) -> f32[T, D] { return x * 0.5 }",
+		"pipeline p(x: f32[T, D]) -> f32[T, D] { return 0.5 * x }",
+		"pipeline p(x: f32[T, D]) -> f32[T, D] { return x + 0.5 }",
+		"pipeline p(x: f32[T, D]) -> f32[T, D] { return x - 0.5 }",
+		"pipeline p(x: f32[T, D]) -> f32[T, D] { return x / 0.5 }",
+		"const w: f32 = 0.25\npipeline p(x: f32[T, D]) -> f32[T, D] { return w * x }",
+		"const w = 0.25\npipeline p(x: f32[T, D]) -> f32[T, D] { return x * w }",
+		"pipeline p(pos: f32[T, D], neg: f32[T, D]) -> f32[T, D] { return (pos - neg) * 0.5 }",
+		"const hybrid_w: f32 = 0.35\npipeline p(s_lex: f32[T, D], s_sem: f32[T, D]) -> f32[T, D] { return s_lex + hybrid_w * s_sem }",
+		"const w: f32 = 0.5\nkernel scaled(x: f32[T, D]) -> f32[T, D] { return x * w }\npipeline p(x: f32[T, D]) -> f32[T, D] { return scaled(x) }",
+	}
+	for i, srcText := range builds {
+		if _, err := Build([]byte(srcText), Options{ModuleName: "scalar_build"}); err != nil {
+			t.Fatalf("build %d %q: %v", i, srcText, err)
+		}
+	}
+}
+
+func TestRuntimeScalarAndNestedBinaryExpressions(t *testing.T) {
+	nested := []byte(`
+pipeline blend(pos: f32[T, D], neg: f32[T, D]) -> f32[T, D] {
+    return (pos - neg) * 0.5
+}
+`)
+	bundle, err := Build(nested, Options{ModuleName: "nested_blend"})
+	if err != nil {
+		t.Fatalf("build nested: %v", err)
+	}
+	result := executePipeline(t, bundle, "blend", nil, map[string]any{
+		"pos": backend.NewTensorF32([]int{1, 2}, []float32{2, 4}),
+		"neg": backend.NewTensorF32([]int{1, 2}, []float32{1, 1}),
+	})
+	assertResultTensorClose(t, result, []int{1, 2}, []float32{0.5, 1.5})
+
+	fusedSrc := []byte(`
+const hybrid_w: f32 = 0.35
+pipeline fused(s_lex: f32[T, D], s_sem: f32[T, D]) -> f32[T, D] {
+    return s_lex + hybrid_w * s_sem
+}
+`)
+	bundle, err = Build(fusedSrc, Options{ModuleName: "nested_fused"})
+	if err != nil {
+		t.Fatalf("build fused: %v", err)
+	}
+	result = executePipeline(t, bundle, "fused", nil, map[string]any{
+		"s_lex": backend.NewTensorF32([]int{1, 2}, []float32{1, 1}),
+		"s_sem": backend.NewTensorF32([]int{1, 2}, []float32{10, 20}),
+	})
+	assertResultTensorClose(t, result, []int{1, 2}, []float32{4.5, 8})
+}
+
+func TestRuntimeTanhSignSteTokenInteract(t *testing.T) {
+	tanhSrc := []byte(`
+pipeline act(x: f32[T, D]) -> f32[T, D] { return tanh(x) }
+`)
+	bundle, err := Build(tanhSrc, Options{ModuleName: "tanh_act"})
+	if err != nil {
+		t.Fatalf("build tanh: %v", err)
+	}
+	result := executePipeline(t, bundle, "act", nil, map[string]any{
+		"x": backend.NewTensorF32([]int{1, 3}, []float32{0, 1, -1}),
+	})
+	assertResultTensorClose(t, result, []int{1, 3}, []float32{0, float32(math.Tanh(1)), float32(math.Tanh(-1))})
+
+	signSrc := []byte(`
+pipeline sgn(x: f32[D]) -> f32[D] { return sign_ste(x) }
+`)
+	bundle, err = Build(signSrc, Options{ModuleName: "sign_act"})
+	if err != nil {
+		t.Fatalf("build sign_ste: %v", err)
+	}
+	result = executePipeline(t, bundle, "sgn", nil, map[string]any{
+		"x": backend.NewTensorF32([]int{3}, []float32{-2, 0, 3}),
+	})
+	assertResultTensorClose(t, result, []int{3}, []float32{-1, 1, 1})
+
+	interactSrc := []byte(`
+pipeline interact(x: f32[T, D]) -> f32[T, D] { return token_interact(x) }
+`)
+	bundle, err = Build(interactSrc, Options{ModuleName: "interact"})
+	if err != nil {
+		t.Fatalf("build token_interact: %v", err)
+	}
+	result = executePipeline(t, bundle, "interact", nil, map[string]any{
+		"x": backend.NewTensorF32([]int{2, 3}, []float32{1, 2, 3, 4, 5, 6}),
+	})
+	assertResultTensorClose(t, result, []int{2, 3}, []float32{0, 0, 0, 8, 15, 6})
+
+	interactBatchSrc := []byte(`
+pipeline interact_batch(x: f32[B, T, D]) -> f32[B, T, D] { return token_interact(x) }
+`)
+	bundle, err = Build(interactBatchSrc, Options{ModuleName: "interact_batch"})
+	if err != nil {
+		t.Fatalf("build token_interact batch: %v", err)
+	}
+	result = executePipeline(t, bundle, "interact_batch", nil, map[string]any{
+		"x": backend.NewTensorF32([]int{1, 2, 2}, []float32{1, 2, 3, 4}),
+	})
+	assertResultTensorClose(t, result, []int{1, 2, 2}, []float32{0, 0, 6, 4})
+}
+
+func TestRuntimeMaxsimAndRetentionLoss(t *testing.T) {
+	maxsimSrc := []byte(`
+pipeline sim(q_tok: f32[Tq, D], d_tok: f32[Td, D]) -> f32[1] { return maxsim(q_tok, d_tok) }
+`)
+	bundle, err := Build(maxsimSrc, Options{ModuleName: "maxsim_score"})
+	if err != nil {
+		t.Fatalf("build maxsim: %v", err)
+	}
+	result := executePipeline(t, bundle, "sim", nil, map[string]any{
+		"q_tok": backend.NewTensorF32([]int{2, 2}, []float32{1, 0, 0, 1}),
+		"d_tok": backend.NewTensorF32([]int{3, 2}, []float32{1, 0, 0, 2, 1, 1}),
+	})
+	assertResultTensorClose(t, result, []int{1}, []float32{1.5})
+
+	maxsimBatchSrc := []byte(`
+pipeline sim_batch(queries: f32[Q, Tq, D], docs: f32[N, Td, D]) -> f32[Q, N] { return maxsim(queries, docs) }
+`)
+	bundle, err = Build(maxsimBatchSrc, Options{ModuleName: "maxsim_batch"})
+	if err != nil {
+		t.Fatalf("build maxsim batch: %v", err)
+	}
+	result = executePipeline(t, bundle, "sim_batch", nil, map[string]any{
+		"queries": backend.NewTensorF32([]int{2, 1, 2}, []float32{1, 0, 0, 1}),
+		"docs":    backend.NewTensorF32([]int{2, 2, 2}, []float32{1, 0, 0, 1, 2, 0, 0, 0}),
+	})
+	assertResultTensorClose(t, result, []int{2, 2}, []float32{1, 2, 1, 0})
+
+	retentionSrc := []byte(`
+pipeline retain(student: f32[T, D], anchor: f32[T, D]) -> f32[1] { return retention_loss(student, anchor) }
+`)
+	bundle, err = Build(retentionSrc, Options{ModuleName: "retain"})
+	if err != nil {
+		t.Fatalf("build retention_loss: %v", err)
+	}
+	result = executePipeline(t, bundle, "retain", nil, map[string]any{
+		"student": backend.NewTensorF32([]int{2, 2}, []float32{1, 2, 3, 4}),
+		"anchor":  backend.NewTensorF32([]int{2, 2}, []float32{0, 2, 1, 0}),
+	})
+	assertResultTensorClose(t, result, []int{1}, []float32{10.5})
+}
+
+func TestRuntimeQ1GatherDequant(t *testing.T) {
+	src := []byte(`
+pipeline q1_deq(table: q1[V, D], tokens: i32[T]) -> f16[T, D] {
+    let gathered = gather(table, tokens)
+    return dequant(gathered)
+}
+`)
+	bundle, err := Build(src, Options{ModuleName: "q1_deq"})
+	if err != nil {
+		t.Fatalf("build q1 gather/dequant: %v", err)
+	}
+	if got := bundle.Artifact.EntryPoints[0].Outputs[0].Type.Tensor.DType; got != "f16" {
+		t.Fatalf("q1 dequant output dtype = %q, want f16", got)
+	}
+	result := executePipeline(t, bundle, "q1_deq", nil, map[string]any{
+		"table":  &backend.Tensor{DType: "q1", Shape: []int{3, 2}, F32: []float32{1, 2, 3, 4, 5, 6}},
+		"tokens": backend.NewTensorI32([]int{2}, []int32{2, 0}),
+	})
+	assertResultTensorClose(t, result, []int{2, 2}, []float32{5, 6, 1, 2})
+}
+
+func executePipeline(t *testing.T, bundle *Bundle, entry string, weights map[string]backend.WeightBinding, inputs map[string]any) backend.Result {
+	t.Helper()
+	kind := eosartifact.BackendMetal
+	compiled, err := backend.CompileVariants(bundle.Artifact, kind)
+	if err != nil {
+		t.Fatalf("compile variants: %v", err)
+	}
+	dispatch := func(_ context.Context, kernel eosartifact.Kernel, args []*backend.Tensor) (backend.KernelDispatchResult, error) {
+		ck, ok := compiled[kernel.Name]
+		if !ok {
+			return backend.KernelDispatchResult{}, fmt.Errorf("kernel %q is not compiled", kernel.Name)
+		}
+		prog, err := backend.CompileNativeKernelProgram(kind, kernel, ck)
+		if err != nil {
+			return backend.KernelDispatchResult{}, err
+		}
+		out, err := prog.Run(args)
+		if err != nil {
+			return backend.KernelDispatchResult{}, err
+		}
+		return backend.KernelDispatchResult{Outputs: out, VariantEntry: ck.Entry, SourceHash: ck.SourceHash}, nil
+	}
+	result, err := backend.ExecuteSymbolic(context.Background(), bundle.Artifact, weights, compiled, dispatch, nil, kind, backend.Request{Entry: entry, Inputs: inputs})
+	if err != nil {
+		t.Fatalf("execute %q: %v", entry, err)
+	}
+	return result
+}
+
+func assertResultTensorClose(t *testing.T, result backend.Result, wantShape []int, want []float32) {
+	t.Helper()
+	value, ok := result.Outputs["result"]
+	if !ok {
+		t.Fatalf("missing result output, outputs: %+v", result.Outputs)
+	}
+	tensor, ok := value.Data.(*backend.Tensor)
+	if !ok {
+		t.Fatalf("result type = %T, want *backend.Tensor", value.Data)
+	}
+	if len(tensor.Shape) != len(wantShape) {
+		t.Fatalf("result shape = %v, want %v", tensor.Shape, wantShape)
+	}
+	for i := range wantShape {
+		if tensor.Shape[i] != wantShape[i] {
+			t.Fatalf("result shape = %v, want %v", tensor.Shape, wantShape)
+		}
+	}
+	if len(tensor.F32) != len(want) {
+		t.Fatalf("result values = %v, want %v", tensor.F32, want)
+	}
+	for i, w := range want {
+		if math.Abs(float64(tensor.F32[i]-w)) > 1e-5 {
+			t.Fatalf("result[%d] = %v, want %v (all: %v)", i, tensor.F32[i], w, tensor.F32)
+		}
 	}
 }
 
@@ -1326,5 +1696,139 @@ pipeline rerank(scores: f32[N], k: i32[1]) -> i32[2] {
 	}
 	if !strings.Contains(err.Error(), "topk requires a positive integer literal limit") {
 		t.Fatalf("unexpected diagnostic:\n%v", err)
+	}
+}
+
+func TestBuildMoECodingLoRAExample(t *testing.T) {
+	src, err := os.ReadFile("../examples/moe_coding_lora.eos")
+	if err != nil {
+		t.Fatalf("read example: %v", err)
+	}
+	bundle, err := Build(src, Options{ModuleName: "moe_coding_lora"})
+	if err != nil {
+		t.Fatalf("build moe coding lora example: %v", err)
+	}
+	params := map[string]eosartifact.Param{}
+	for _, param := range bundle.Artifact.Params {
+		params[param.Name] = param
+	}
+	class1Base, ok := params["class1_base"]
+	if !ok || class1Base.Type.Tensor == nil || class1Base.Type.Tensor.DType != "tq3" || class1Base.Trainable {
+		t.Fatalf("class1_base should be frozen tq3: %+v", class1Base)
+	}
+	class2Base, ok := params["class2_base"]
+	if !ok || class2Base.Type.Tensor == nil || class2Base.Type.Tensor.DType != "q4" || class2Base.Trainable {
+		t.Fatalf("class2_base should be frozen q4: %+v", class2Base)
+	}
+	if adapter, ok := params["class1_lora_a"]; !ok || !adapter.Trainable {
+		t.Fatalf("class1_lora_a should exist and be trainable: %+v", adapter)
+	}
+	sourceParams := map[string]*syntax.ParamDecl{}
+	for _, decl := range bundle.Source.Decls {
+		if param, ok := decl.(*syntax.ParamDecl); ok {
+			sourceParams[param.Name] = param
+		}
+	}
+	if param := sourceParams["class1_base"]; param == nil || param.QuantScheme != "tq3" || !param.Frozen {
+		t.Fatalf("class1_base source param should be frozen tq3: %+v", param)
+	}
+	if param := sourceParams["class2_base"]; param == nil || param.QuantScheme != "q4" || !param.Frozen {
+		t.Fatalf("class2_base source param should be frozen q4: %+v", param)
+	}
+	if param := sourceParams["class1_lora_a"]; param == nil || !param.HasLoRA || param.LoRARank != 16 || param.LoRAAlpha != 32 {
+		t.Fatalf("class1_lora_a source param should carry lora(16, 32): %+v", param)
+	}
+	entries := map[string]bool{}
+	for _, entry := range bundle.Artifact.EntryPoints {
+		entries[entry.Name] = true
+	}
+	for _, want := range []string{"adapt_class1", "adapt_class2", "adapt_quant_ste", "coding_expert", "route_experts", "kl_retention"} {
+		if !entries[want] {
+			t.Fatalf("missing entrypoint %q in %v", want, entries)
+		}
+	}
+	kernelKinds := map[string]string{}
+	for _, kernel := range bundle.Artifact.Kernels {
+		for _, op := range kernel.Body {
+			kernelKinds[op.Op] = string(op.Kind)
+		}
+	}
+	for opName, wantKind := range map[string]string{
+		"softcap_swiglu":     "pointwise",
+		"lora_linear":        "builtin",
+		"routed_topk":        "reduce",
+		"kl_retention_loss":  "reduce",
+	} {
+		if got := kernelKinds[opName]; got != wantKind {
+			t.Fatalf("kernel op %q kind = %q, want %q (ops: %v)", opName, got, wantKind, kernelKinds)
+		}
+	}
+	mirKinds := map[string]string{}
+	for _, op := range bundle.MIR.Ops {
+		mirKinds[op.Callee] = string(op.Kind)
+	}
+	for callee, wantKind := range map[string]string{
+		"softcap_swiglu":    "pointwise",
+		"lora_linear":       "matmul",
+		"routed_topk":       "reduce",
+		"kl_retention_loss": "reduce",
+	} {
+		if got := mirKinds[callee]; got != wantKind {
+			t.Fatalf("MIR op %q kind = %q, want %q (ops: %v)", callee, got, wantKind, mirKinds)
+		}
+	}
+}
+
+func TestBuildMoELoRAQuantNumericLiterals(t *testing.T) {
+	builds := []string{
+		"pipeline p(gate: f32[T, W], up: f32[T, W]) -> f32[T, W] { return softcap_swiglu(gate, up, 50.0, 50.0) }",
+		"pipeline p(x: f32[T, D], base_w: q4[Out, D], lora_a: f16[16, D], lora_b: f16[Out, 16]) -> f32[T, Out] { return lora_linear(x, base_w, lora_a, lora_b, 2.0) }",
+		"pipeline p(logits: f32[T, E], bias: f32[E]) -> f32[T, 2] { return routed_topk(logits, bias, 2, 1.0) }",
+		"const experts_k = 2\npipeline p(logits: f32[T, E], bias: f32[E]) -> f32[T, 2] { return routed_topk(logits, bias, experts_k, 1.0) }",
+		"pipeline p(student: f32[T, V], anchor: f32[T, V]) -> f32[1] { return kl_retention_loss(student, anchor, 2.0) }",
+		"kernel k(gate: f32[T, W], up: f32[T, W]) -> f32[T, W] { return softcap_swiglu(gate, up, 50.0, 50.0) }\npipeline p(gate: f32[T, W], up: f32[T, W]) -> f32[T, W] { return k(gate, up) }",
+	}
+	for i, srcText := range builds {
+		if _, err := Build([]byte(srcText), Options{ModuleName: "moe_numeric"}); err != nil {
+			t.Fatalf("build %d %q: %v", i, srcText, err)
+		}
+	}
+}
+
+func TestBuildRejectsMoELoRAQuantMismatches(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"softcap_shape", "pipeline bad(gate: f32[T, W], up: f32[T, V]) -> f32[T, W] { return softcap_swiglu(gate, up, 50.0, 50.0) }", "softcap_swiglu"},
+		{"softcap_dtype", "pipeline bad(gate: f32[T, W], up: f16[T, W]) -> f32[T, W] { return softcap_swiglu(gate, up, 50.0, 50.0) }", "softcap_swiglu"},
+		{"softcap_cap_tensor", "pipeline bad(gate: f32[T, W], up: f32[T, W], cap: f32[T, W]) -> f32[T, W] { return softcap_swiglu(gate, up, cap, 50.0) }", "softcap_swiglu"},
+		{"lora_base_dtype", "pipeline bad(x: f32[T, D], base_w: i32[Out, D], lora_a: f16[16, D], lora_b: f16[Out, 16]) -> f32[T, Out] { return lora_linear(x, base_w, lora_a, lora_b, 1.0) }", "lora_linear"},
+		{"lora_base_inner", "pipeline bad(x: f32[T, D], base_w: q4[Out, E], lora_a: f16[16, D], lora_b: f16[Out, 16]) -> f32[T, Out] { return lora_linear(x, base_w, lora_a, lora_b, 1.0) }", "lora_linear"},
+		{"lora_a_inner", "pipeline bad(x: f32[T, D], base_w: q4[Out, D], lora_a: f16[16, E], lora_b: f16[Out, 16]) -> f32[T, Out] { return lora_linear(x, base_w, lora_a, lora_b, 1.0) }", "lora_linear"},
+		{"lora_rank", "pipeline bad(x: f32[T, D], base_w: tq3[Out, D], lora_a: f16[16, D], lora_b: f16[Out, 8]) -> f32[T, Out] { return lora_linear(x, base_w, lora_a, lora_b, 1.0) }", "lora_linear"},
+		{"lora_output", "pipeline bad(x: f32[T, D], base_w: q4[Out, D], lora_a: f16[16, D], lora_b: f16[Other, 16]) -> f32[T, Out] { return lora_linear(x, base_w, lora_a, lora_b, 1.0) }", "lora_linear"},
+		{"lora_scale_tensor", "pipeline bad(x: f32[T, D], base_w: q4[Out, D], lora_a: f16[16, D], lora_b: f16[Out, 16], scale: f32[T, D]) -> f32[T, Out] { return lora_linear(x, base_w, lora_a, lora_b, scale) }", "lora_linear"},
+		{"routed_bias_dim", "pipeline bad(logits: f32[T, E], bias: f32[X]) -> f32[T, 2] { return routed_topk(logits, bias, 2, 1.0) }", "routed_topk"},
+		{"routed_k_too_large", "pipeline bad(logits: f32[T, 4], bias: f32[4]) -> f32[T, 8] { return routed_topk(logits, bias, 8, 1.0) }", "routed_topk"},
+		{"routed_k_zero", "pipeline bad(logits: f32[T, E], bias: f32[E]) -> f32[T, 1] { return routed_topk(logits, bias, 0, 1.0) }", "routed_topk"},
+		{"routed_scale_tensor", "pipeline bad(logits: f32[T, E], bias: f32[E], scale: f32[T, E]) -> f32[T, 2] { return routed_topk(logits, bias, 2, scale) }", "routed_topk"},
+		{"kl_shape", "pipeline bad(student: f32[T, V], anchor: f32[T, W]) -> f32[1] { return kl_retention_loss(student, anchor, 2.0) }", "kl_retention_loss"},
+		{"kl_temperature_zero", "pipeline bad(student: f32[T, V], anchor: f32[T, V]) -> f32[1] { return kl_retention_loss(student, anchor, 0.0) }", "kl_retention_loss"},
+		{"kl_temperature_negative", "pipeline bad(student: f32[T, V], anchor: f32[T, V]) -> f32[1] { return kl_retention_loss(student, anchor, -1.0) }", "kl_retention_loss"},
+		{"routed_k_negative", "pipeline bad(logits: f32[T, E], bias: f32[E]) -> f32[T, 1] { return routed_topk(logits, bias, -1, 1.0) }", "routed_topk"},
+		{"kl_temperature_tensor", "pipeline bad(student: f32[T, V], anchor: f32[T, V], temperature: f32[T, V]) -> f32[1] { return kl_retention_loss(student, anchor, temperature) }", "kl_retention_loss"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Build([]byte(tc.src), Options{ModuleName: "bad_" + tc.name})
+			if err == nil {
+				t.Fatal("expected diagnostic")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("diagnostic does not mention %q:\n%v", tc.want, err)
+			}
+		})
 	}
 }

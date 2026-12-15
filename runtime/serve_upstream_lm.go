@@ -65,7 +65,7 @@ func newUpstreamLMSlot(address string) (*upstreamLMSlot, error) {
 }
 
 func (s *EmbedServer) routeLMRequest(native http.HandlerFunc) http.HandlerFunc {
-	if len(s.upstreamLMs) == 0 && len(s.qwen4LMs) == 0 {
+	if len(s.upstreamLMs) == 0 && len(s.recurrentMoELMs) == 0 {
 		return native
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -100,19 +100,19 @@ func (s *EmbedServer) routeLMRequest(native http.HandlerFunc) http.HandlerFunc {
 		alias := strings.TrimSpace(requested)
 		if alias == "" {
 			alias = s.defaultAlias
-			if s.upstreamLMs[alias] == nil && s.qwen4LMs[alias] == nil {
-				if _, isProf := s.qwen4Profiles[alias]; !isProf && len(s.lmOrdered) == 0 && len(s.lmNames) > 0 {
+			if s.upstreamLMs[alias] == nil && s.recurrentMoELMs[alias] == nil {
+				if _, isProf := s.recurrentMoEProfiles[alias]; !isProf && len(s.lmOrdered) == 0 && len(s.lmNames) > 0 {
 					alias = s.lmNames[0]
 				}
 			}
 		}
-		if slot := s.qwen4LMs[alias]; slot != nil {
-			s.handleQwen4Completion(w, r, alias, slot, data)
+		if slot := s.recurrentMoELMs[alias]; slot != nil {
+			s.handleRecurrentMoECompletion(w, r, alias, slot, data)
 			return
 		}
-		if binding, ok := s.qwen4Profiles[alias]; ok {
+		if binding, ok := s.recurrentMoEProfiles[alias]; ok {
 			p := binding.profile
-			s.handleQwen4CompletionWithProfile(w, r, alias, binding.slot, &p, data)
+			s.handleRecurrentMoECompletionWithProfile(w, r, alias, binding.slot, &p, data)
 			return
 		}
 		slot := s.upstreamLMs[alias]

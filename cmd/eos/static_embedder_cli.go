@@ -81,20 +81,14 @@ func runEmbedStatic(args []string) error {
 		return fmt.Errorf("--dim must be non-negative")
 	}
 	if fs.NArg() < 2 || strings.TrimSpace(fs.Arg(0)) == "" {
-		return fmt.Errorf("usage: eos embed-static [--dim N] [--json] <static.mll> <text...>")
+		return fmt.Errorf("usage: eos embed-static [--dim N] [--json] <static.mll|model.pyz> <text...>")
 	}
 	path := fs.Arg(0)
 	text := strings.Join(fs.Args()[1:], " ")
 
-	se, err := eosruntime.LoadStaticEmbedder(path)
+	se, err := eosruntime.LoadStaticTextEncoder(path, *dim)
 	if err != nil {
 		return err
-	}
-	if *dim > 0 {
-		se, err = se.WithOutputDim(*dim)
-		if err != nil {
-			return err
-		}
 	}
 	tokens := se.Tokenize(text)
 	vec, err := se.EmbedText(text)
@@ -141,7 +135,7 @@ func runEvalRetrievalStatic(args []string) error {
 		return err
 	}
 	if fs.NArg() != 2 || strings.TrimSpace(fs.Arg(0)) == "" || strings.TrimSpace(fs.Arg(1)) == "" {
-		return fmt.Errorf("usage: eos eval-retrieval-static [--dim N] [--split test] [--top-k 100] [--turboquant-bits 0|4|5|8] [--hybrid] [--hybrid-alpha 0.5] [--max-docs N] [--max-queries N] [--batch-size 256] [--json] <static.mll> <beir-dataset-dir>")
+		return fmt.Errorf("usage: eos eval-retrieval-static [--dim N] [--split test] [--top-k 100] [--turboquant-bits 0|4|5|8] [--hybrid] [--hybrid-alpha 0.5] [--max-docs N] [--max-queries N] [--batch-size 256] [--json] <static.mll|model.pyz> <beir-dataset-dir>")
 	}
 	switch *turboquantBits {
 	case 0, 4, 5, 8:
@@ -158,12 +152,7 @@ func runEvalRetrievalStatic(args []string) error {
 	artifactPath := fs.Arg(0)
 	datasetDir := fs.Arg(1)
 
-	se, err := eosruntime.LoadStaticEmbedder(artifactPath)
-	if err != nil {
-		return err
-	}
-
-	report, err := eosruntime.EvaluateStaticEmbedderRetrieval(context.Background(), se, eosruntime.StaticRetrievalEvalConfig{
+	report, err := eosruntime.EvaluateStaticArtifactRetrieval(context.Background(), artifactPath, eosruntime.StaticRetrievalEvalConfig{
 		DatasetName:    filepath.Base(filepath.Clean(datasetDir)),
 		DatasetDir:     datasetDir,
 		Split:          *split,

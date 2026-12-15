@@ -991,7 +991,7 @@ func loadNeedleSpecAndBytes(path string) (NeedleSpec, int64, error) {
 	n, readErr := f.Read(hdr[:])
 	_ = f.Close()
 	if readErr == nil && n == 8 && string(hdr[0:4]) == needleFileMagic && binary.LittleEndian.Uint32(hdr[4:8]) == needleV2FileVersion {
-		v2, err := LoadQwen4NeedleV2(path)
+		v2, err := LoadRecurrentMoENeedleV2(path)
 		if err != nil {
 			return NeedleSpec{}, 0, err
 		}

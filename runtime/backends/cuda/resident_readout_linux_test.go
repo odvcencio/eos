@@ -13,9 +13,9 @@ import (
 	"m31labs.dev/turboquant"
 )
 
-func TestQwen4CUDAResidentGreedyReadout(t *testing.T) {
-	if os.Getenv("EOS_TEST_QWEN4_CUDA") != "1" {
-		t.Skip("set EOS_TEST_QWEN4_CUDA=1 on a CUDA device")
+func TestRecurrentMoECUDAResidentGreedyReadout(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
 	const hidden, streams, rank, rows = 384, 4, 64, 173
 	if !backend.Q4MatVecQuantizesInput(hidden, backend.RoutedQ4GroupSize) {
@@ -115,7 +115,7 @@ func TestQwen4CUDAResidentGreedyReadout(t *testing.T) {
 		t.Fatal("test inputs must select more than one vocabulary token")
 	}
 	t.Run("short block logits", func(t *testing.T) {
-		const n = backend.Qwen4MaxDraftTokens + 1
+		const n = backend.RecurrentMoEMaxDraftTokens + 1
 		rounded := make([]float32, n*hidden)
 		got, want := make([]float32, n*rows), make([]float32, n*rows)
 		for tkn := range n {

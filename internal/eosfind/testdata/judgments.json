@@ -1,0 +1,250 @@
+[
+  {
+    "repo": "eos",
+    "query": "how do we validate an omni index checksum",
+    "positive": "runtime/omni/index.go",
+    "negative": "scripts/colab/eos_compact/test_word_storage.py",
+    "kind": "negative",
+    "reason": "Tests packed-row rounding and word-storage quantization/replay against a reference; it does not open an Omni index or validate its SHA-256 checksum footer."
+  },
+  {
+    "repo": "eos",
+    "query": "how do we validate an omni index checksum",
+    "positive": "runtime/omni/index.go",
+    "negative": "runtime/omni_embedder.go",
+    "kind": "negative",
+    "reason": "Loads/decodes an Omni model as a static embedder and computes its package identity; it does not verify a packed index header/footer checksum as omni OpenIndex does."
+  },
+  {
+    "repo": "eos",
+    "query": "how do we validate an omni index checksum",
+    "positive": "runtime/omni/index.go",
+    "negative": "scripts/colab/test_omni_seed.py",
+    "kind": "negative",
+    "reason": "Tests Omni seed source fetching and SHA-256 verification of a cached seed-tensor blob; that is not validation of a packed Omni index checksum."
+  },
+  {
+    "repo": "eos",
+    "query": "how do we validate an omni index checksum",
+    "positive": "runtime/omni/index.go",
+    "negative": "scripts/colab/eos_compact/README.md",
+    "kind": "negative",
+    "reason": "Describes verifying model archives/SHA256SUMS and .pyz member hashes on unpack; it does not validate an Omni index file's header/fingerprint or SHA-256 footer."
+  },
+  {
+    "repo": "eos",
+    "query": "pack three bit vectors",
+    "positive": "runtime/omni/hybrid.go",
+    "negative": "runtime/multivector_storage_plan.go",
+    "kind": "negative",
+    "reason": "Computes multivector storage byte budgets and compression ratios for bit widths; it does not pack 3-bit Omni vectors into a hybrid row."
+  },
+  {
+    "repo": "eos",
+    "query": "pack three bit vectors",
+    "positive": "runtime/omni/hybrid.go",
+    "negative": "cmd/eos/main_test.go",
+    "kind": "negative",
+    "reason": "Tests eos CLI graph/kernel/run behaviour; it contains no 3-bit Omni vector packing (quantize3/hybridRow)."
+  },
+  {
+    "repo": "eos",
+    "query": "pack three bit vectors",
+    "positive": "runtime/omni/hybrid.go",
+    "negative": "runtime/multivector_storage_plan_test.go",
+    "kind": "negative",
+    "reason": "Tests PlanMultiVectorStorage byte/ratio accounting (including TurboQuant payloads); it does not pack 3-bit Omni vectors."
+  },
+  {
+    "repo": "eos",
+    "query": "where are wordpiece tokens split",
+    "positive": "runtime/omni/tokenizer.go",
+    "negative": "runtime/hf_wordpiece_tokenizer.go",
+    "kind": "ambiguous",
+    "reason": "Implements WordPiece splitting (basicWordPieceTokens plus greedy wordPiece) for Hugging Face/BERT tokenizers, an alternate tokenizer profile to the Omni tokenizer in the positive file, so it also answers where WordPiece tokens are split."
+  },
+  {
+    "repo": "eos",
+    "query": "where are wordpiece tokens split",
+    "positive": "runtime/omni/tokenizer.go",
+    "negative": "runtime/hf_bpe_tokenizer.go",
+    "kind": "negative",
+    "reason": "Implements byte-level BPE tokenization from tokenizer.json merge ranks, not WordPiece splitting."
+  },
+  {
+    "repo": "eos",
+    "query": "where are wordpiece tokens split",
+    "positive": "runtime/omni/tokenizer.go",
+    "negative": "runtime/needle_router.go",
+    "kind": "negative",
+    "reason": "Routes/selects LoRA needles using dense, lexical-term and language signals; it does not split WordPiece tokens."
+  },
+  {
+    "repo": "eos",
+    "query": "where are wordpiece tokens split",
+    "positive": "runtime/omni/tokenizer.go",
+    "negative": "scripts/build_aoqt_stage2_calibration.py",
+    "kind": "negative",
+    "reason": "Builds a plan-only AOQT stage-2 calibration manifest from anchor/cache manifests; it has no WordPiece tokenization."
+  },
+  {
+    "repo": "eos",
+    "query": "where are wordpiece tokens split",
+    "positive": "runtime/omni/tokenizer.go",
+    "negative": "scripts/colab/README.md",
+    "kind": "negative",
+    "reason": "Colab runbook that mentions learning WordPiece vocabularies and source tokenizers encoding student strings; it does not implement the Omni WordPiece splitting code."
+  },
+  {
+    "repo": "eos",
+    "query": "how are hybrid search results reranked",
+    "positive": "runtime/omni/index.go",
+    "negative": "runtime/codeindex/index.go",
+    "kind": "ambiguous",
+    "reason": "Implements a different hybrid reranking path: codeindex Search fuses dense and BM25 orders by reciprocal rank (1/(60+rank)); it is not Omni Index.Search's top-100 fingerprint bonus."
+  },
+  {
+    "repo": "eos",
+    "query": "how are hybrid search results reranked",
+    "positive": "runtime/omni/index.go",
+    "negative": "scripts/colab/eos_compact/FOCUS_SEARCH.md",
+    "kind": "ambiguous",
+    "reason": "Documents the same Omni hybrid index: 3-bit vectors plus 32 word fingerprints rerank the first 100 matches, adding up to 0.20 to cosine proportional to fingerprint salience."
+  },
+  {
+    "repo": "eos",
+    "query": "how are hybrid search results reranked",
+    "positive": "runtime/omni/index.go",
+    "negative": "scripts/test_prepare_aoqt_stage4_manifests.py",
+    "kind": "negative",
+    "reason": "Tests AOQT stage-4 manifest preparation/vector-cache adaptation; it does not describe or implement hybrid search reranking."
+  },
+  {
+    "repo": "eos",
+    "query": "how are hybrid search results reranked",
+    "positive": "runtime/omni/index.go",
+    "negative": "runtime/retrieval_hybrid.go",
+    "kind": "ambiguous",
+    "reason": "Implements an alternate hybrid fusion path for retrieval evaluation: fuseHybridScores blends dense and BM25 top-k unions (minmax/zscore/RRF), rather than Omni Index.Search's fingerprint reranking."
+  },
+  {
+    "repo": "eos",
+    "query": "how are hybrid search results reranked",
+    "positive": "runtime/omni/index.go",
+    "negative": "cmd/eos/main.go",
+    "kind": "negative",
+    "reason": "Top-level eos CLI dispatch (delegates find/search-code); it does not implement hybrid reranking itself."
+  },
+  {
+    "repo": "eos",
+    "query": "how are hybrid search results reranked",
+    "positive": "runtime/omni/index.go",
+    "negative": "cmd/eos/search_code_cli.go",
+    "kind": "negative",
+    "reason": "search-code CLI flags and result printing that delegate to codeindex.Index.Search; the fusion/reranking lives in codeindex, not this CLI wrapper."
+  },
+  {
+    "repo": "eos",
+    "query": "how are hybrid search results reranked",
+    "positive": "runtime/omni/index.go",
+    "negative": "scripts/colab/eos_compact/RESULTS.md",
+    "kind": "negative",
+    "reason": "Reports static Omni-table and Needle LM benchmark results with no mention of hybrid reranking; it does not describe Omni fingerprint bonus or BM25/dense fusion."
+  },
+  {
+    "repo": "eos",
+    "query": "how are hybrid search results reranked",
+    "positive": "runtime/omni/index.go",
+    "negative": "scripts/colab/eos_compact/WORD_RESULTS.md",
+    "kind": "ambiguous",
+    "reason": "Documents an alternate hybrid evaluation path (dense plus BM25 rows combined by summing reciprocal ranks, offset 60/equal weights) and links the hybrid-index kit; that is distinct from Omni Index.Search's top-100 fingerprint bonus but legitimately describes hybrid reranking."
+  },
+  {
+    "repo": "buckley",
+    "query": "which shell commands are read only",
+    "positive": "pkg/approval/modes.go",
+    "negative": "pkg/policy/shell_reader.go",
+    "kind": "negative",
+    "reason": "Implements low-level bash quoting/redirection tokenization (anyShellSegment/shellReader) without classifying read-only commands; the read-only predicate lives in pkg/approval/modes.go."
+  },
+  {
+    "repo": "buckley",
+    "query": "where do we decide whether a request can retry",
+    "positive": "pkg/model/retry.go",
+    "negative": "pkg/model/launch_admission.go",
+    "kind": "negative",
+    "reason": "Enforces OpenRouter free-launch contracts and RequestRetryMode constants; whether a request can retry is decided in pkg/model/retry.go."
+  },
+  {
+    "repo": "buckley",
+    "query": "where do we decide whether a request can retry",
+    "positive": "pkg/model/retry.go",
+    "negative": "pkg/model/client.go",
+    "kind": "negative",
+    "reason": "Defines the OpenRouter HTTP Client and DefaultTransport; retry decisions live in pkg/model/retry.go, not the transport/client definition."
+  },
+  {
+    "repo": "buckley",
+    "query": "isReadOnlyCommand",
+    "positive": "pkg/approval/modes.go",
+    "negative": "cmd/buckley/operands.go",
+    "kind": "negative",
+    "reason": "Defines the CLI unreadFlag helper; it does not define isReadOnlyCommand."
+  },
+  {
+    "repo": "buckley",
+    "query": "isReadOnlyCommand",
+    "positive": "pkg/approval/modes.go",
+    "negative": "cmd/buckley/pr_head_test.go",
+    "kind": "negative",
+    "reason": "Tests PR head resolution policy; it does not define isReadOnlyCommand."
+  },
+  {
+    "repo": "buckley",
+    "query": "isReadOnlyCommand",
+    "positive": "pkg/approval/modes.go",
+    "negative": "cmd/buckley/cli_subcommands_test.go",
+    "kind": "negative",
+    "reason": "Tests CLI subcommand usage/agent commands; it does not define isReadOnlyCommand."
+  },
+  {
+    "repo": "eos",
+    "query": "how do we validate an omni index checksum",
+    "positive": "runtime/omni/index.go",
+    "negative": "runtime/aoqt_sidecar_forward_consistency_probe.go",
+    "kind": "negative",
+    "reason": "Checks sidecar binding manifests, not the Omni index."
+  },
+  {
+    "repo": "buckley",
+    "query": "isReadOnlyCommand",
+    "positive": "pkg/approval/modes.go",
+    "negative": "pkg/reviewstate/qa.go",
+    "kind": "negative",
+    "reason": "Missing the requested command predicate."
+  },
+  {
+    "repo": "buckley",
+    "query": "isReadOnlyCommand",
+    "positive": "pkg/approval/modes.go",
+    "negative": "pkg/oneshot/gitattrs_test.go",
+    "kind": "negative",
+    "reason": "Git attributes test without the requested predicate."
+  },
+  {
+    "repo": "corkscrewdb",
+    "query": "TokenizeCodeAware",
+    "positive": "bm25_index.go",
+    "negative": "tokenizer.go",
+    "kind": "negative",
+    "reason": "Does not define the requested function."
+  },
+  {
+    "repo": "corkscrewdb",
+    "query": "where is the default embedding provider chosen",
+    "positive": "default_provider.go",
+    "negative": "embed.go",
+    "kind": "negative",
+    "reason": "Defines interfaces. Selection lives in newDefaultProvider."
+  }
+]

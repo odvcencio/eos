@@ -1,0 +1,77 @@
+[
+  {
+    "repo": "eos",
+    "query": "how do we validate an omni index checksum",
+    "target": "runtime/omni/index.go"
+  },
+  {
+    "repo": "eos",
+    "query": "pack three bit vectors",
+    "target": "runtime/omni/hybrid.go"
+  },
+  {
+    "repo": "eos",
+    "query": "where are wordpiece tokens split",
+    "target": "runtime/omni/tokenizer.go"
+  },
+  {
+    "repo": "eos",
+    "query": "how are hybrid search results reranked",
+    "target": "runtime/omni/index.go"
+  },
+  {
+    "repo": "eos",
+    "query": "WriteHybridIndex",
+    "target": "runtime/omni/index.go"
+  },
+  {
+    "repo": "buckley",
+    "query": "which shell commands are read only",
+    "target": "pkg/approval/modes.go"
+  },
+  {
+    "repo": "buckley",
+    "query": "where do we decide whether a request can retry",
+    "target": "pkg/model/retry.go"
+  },
+  {
+    "repo": "buckley",
+    "query": "configure provider transport retry",
+    "target": "pkg/model/provider_transport.go"
+  },
+  {
+    "repo": "buckley",
+    "query": "prevent dangerous find flags",
+    "target": "pkg/approval/modes.go"
+  },
+  {
+    "repo": "buckley",
+    "query": "isReadOnlyCommand",
+    "target": "pkg/approval/modes.go"
+  },
+  {
+    "repo": "corkscrewdb",
+    "query": "delete stale code file entities",
+    "target": "collection.go"
+  },
+  {
+    "repo": "corkscrewdb",
+    "query": "how does bm25 split camel case identifiers",
+    "target": "bm25_index.go"
+  },
+  {
+    "repo": "corkscrewdb",
+    "query": "where is the default embedding provider chosen",
+    "target": "default_provider.go"
+  },
+  {
+    "repo": "corkscrewdb",
+    "query": "classify grpc errors for retries",
+    "target": "transport_grpc.go"
+  },
+  {
+    "repo": "corkscrewdb",
+    "query": "TokenizeCodeAware",
+    "target": "bm25_index.go"
+  }
+]

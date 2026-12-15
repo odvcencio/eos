@@ -1,0 +1,452 @@
+// Benchmark native `eos speech` (NeuTTS Air + NeuCodec) over localhost HTTP.
+//
+// Usage:
+//   ferrous-wheel run scripts/bench_neutts_air_eos.fw -- \
+//     --eos ./eos --lm air.mll --codec neucodec.bin --voice-pack pack.json \
+//     --device cuda --out ./bench-out
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	speechRate     = 24000
+	speechHop      = 480
+	speechStep     = 25
+	statusTrailer  = "X-Eos-Speech-Status"
+	cachedTrailer  = "X-Eos-Cached-Prompt-Tokens"
+	audibleThresh  = speechHop * (32768.0 * 0.01) * (32768.0 * 0.01)
+)
+
+type voicePack struct {
+	Voice string `json:"voice"`
+	Lines []struct {
+		ID           string `json:"id"`
+		Text         string `json:"text"`
+		PromptTokens []int  `json:"prompt_tokens"`
+	} `json:"lines"`
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func writeWAV(path string, pcm []byte) error {
+	hdr := make([]byte, 44)
+	copy(hdr[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(36+len(pcm)))
+	copy(hdr[8:12], "WAVE")
+	copy(hdr[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(hdr[16:20], 16)
+	binary.LittleEndian.PutUint16(hdr[20:22], 1)
+	binary.LittleEndian.PutUint16(hdr[22:24], 1)
+	binary.LittleEndian.PutUint32(hdr[24:28], speechRate)
+	binary.LittleEndian.PutUint32(hdr[28:32], speechRate*2)
+	binary.LittleEndian.PutUint16(hdr[32:34], 2)
+	binary.LittleEndian.PutUint16(hdr[34:36], 16)
+	copy(hdr[36:40], "data")
+	binary.LittleEndian.PutUint32(hdr[40:44], uint32(len(pcm)))
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(hdr); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(pcm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func procStatusMiB(pid int, field string) float64 {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0
+	}
+	re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(field) + `:\s+(\d+)\s+kB$`)
+	m := re.FindSubmatch(raw)
+	if m == nil {
+		return 0
+	}
+	kb, _ := strconv.ParseFloat(string(m[1]), 64)
+	return kb / 1024.0
+}
+
+func medianF64(vals []float64) float64 {
+	cp := append([]float64(nil), vals...)
+	sort.Float64s(cp)
+	n := len(cp)
+	if n == 0 {
+		return 0
+	}
+	if n%2 == 1 {
+		return cp[n/2]
+	}
+	return 0.5 * (cp[n/2-1] + cp[n/2])
+}
+
+func main() {
+	eosBin := flag.String("eos", "./eos", "path to eos binary")
+	lmPath := flag.String("lm", "", "path to NeuTTS Air LM .mll")
+	codecPath := flag.String("codec", "", "path to NeuCodec weights")
+	packPath := flag.String("voice-pack", "", "path to compiled voice-pack JSON")
+	device := flag.String("device", "cpu", "device: cpu, cuda, metal")
+	outDir := flag.String("out", "", "output directory for report.json and WAVs")
+	prefillCache := flag.String("prefill-cache", "", "optional prefill cache path")
+	adapter := flag.String("adapter", "", "optional LoRA adapter path")
+	threads := flag.Int("threads", 8, "GOMAXPROCS thread count")
+	maxTokens := flag.Int("max-tokens", 2048, "maximum speech tokens")
+	repeats := flag.Int("repeats", 1, "number of timed passes")
+	firstChunkFrames := flag.Int("first-chunk-frames", speechStep, "first chunk frame count")
+	cuesFlag := flag.String("cues", "", "optional comma-separated cue IDs")
+	flag.Parse()
+
+	if *lmPath == "" || *codecPath == "" || *packPath == "" || *outDir == "" {
+		fmt.Fprintln(os.Stderr, "usage: bench_neutts_air_eos.fw --eos BIN --lm MLL --codec FILE --voice-pack JSON --out DIR [flags]")
+		os.Exit(2)
+	}
+	packRaw, err := os.ReadFile(*packPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read voice-pack: %v\n", err)
+		os.Exit(1)
+	}
+	var pack voicePack
+	if err := json.Unmarshal(packRaw, &pack); err != nil {
+		fmt.Fprintf(os.Stderr, "parse voice-pack: %v\n", err)
+		os.Exit(1)
+	}
+	packSum := sha256.Sum256(packRaw)
+	packSHA := hex.EncodeToString(packSum[:])
+
+	wanted := map[string]bool{}
+	if strings.TrimSpace(*cuesFlag) != "" {
+		for _, c := range strings.Split(*cuesFlag, ",") {
+			if c = strings.TrimSpace(c); c != "" {
+				wanted[c] = true
+			}
+		}
+	}
+	var lines []int
+	for i, l := range pack.Lines {
+		if len(wanted) == 0 || wanted[l.ID] {
+			lines = append(lines, i)
+		}
+	}
+	if len(lines) == 0 {
+		fmt.Fprintln(os.Stderr, "no matching cues in voice pack")
+		os.Exit(1)
+	}
+
+	absEos, err := filepath.Abs(*eosBin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve eos: %v\n", err)
+		os.Exit(1)
+	}
+	args := []string{
+		"speech", "--lm", *lmPath, "--codec", *codecPath, "--voice-pack", *packPath,
+		"--device", *device, "--listen", "127.0.0.1:0", "--max-tokens", strconv.Itoa(*maxTokens),
+	}
+	if *prefillCache != "" {
+		args = append(args, "--prefill-cache", *prefillCache)
+	}
+	if *adapter != "" {
+		args = append(args, "--adapter", *adapter)
+	}
+	if *firstChunkFrames != speechStep {
+		args = append(args, "--first-chunk-frames", strconv.Itoa(*firstChunkFrames))
+	}
+
+	cmd := exec.Command(absEos, args...)
+	cmd.Env = append(os.Environ(), "GOMAXPROCS="+strconv.Itoa(*threads))
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "stdout pipe: %v\n", err)
+		os.Exit(1)
+	}
+	tStart := time.Now()
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "start eos speech: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+		}
+	}()
+
+	addrCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		if sc.Scan() {
+			addrCh <- strings.TrimSpace(sc.Text())
+		} else {
+			addrCh <- ""
+		}
+	}()
+	timeout := 180 * time.Second
+	if *prefillCache != "" {
+		timeout = 900 * time.Second
+	}
+	var address string
+	select {
+	case address = <-addrCh:
+	case <-time.After(timeout):
+		fmt.Fprintln(os.Stderr, "timed out loading native Eos speech server")
+		os.Exit(1)
+	}
+	if !regexp.MustCompile(`^127\.0\.0\.1:[0-9]+$`).MatchString(address) {
+		fmt.Fprintf(os.Stderr, "eos speech did not report listen address: %q\n", address)
+		os.Exit(1)
+	}
+	loadSec := time.Since(tStart).Seconds()
+
+	client := &http.Client{Timeout: 5 * time.Minute}
+	hResp, err := client.Get("http://" + address + "/healthz")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthz: %v\n", err)
+		os.Exit(1)
+	}
+	_, _ = io.Copy(io.Discard, hResp.Body)
+	_ = hResp.Body.Close()
+	if hResp.StatusCode != 204 {
+		fmt.Fprintf(os.Stderr, "healthz returned HTTP %d\n", hResp.StatusCode)
+		os.Exit(1)
+	}
+	entries, _ := strconv.Atoi(hResp.Header.Get("X-Eos-Prefill-Entries"))
+	payloadBytes, _ := strconv.Atoi(hResp.Header.Get("X-Eos-Prefill-Bytes"))
+	cacheSource := hResp.Header.Get("X-Eos-Prefill-Source")
+	if cacheSource == "" {
+		cacheSource = "off"
+	}
+	readyRSS := procStatusMiB(cmd.Process.Pid, "VmRSS")
+
+	synth := func(idx int) ([]byte, float64, float64, *float64, string, int, error) {
+		line := pack.Lines[idx]
+		reqBody, _ := json.Marshal(map[string]any{
+			"voice":           pack.Voice,
+			"input":           line.ID,
+			"response_format": "pcm",
+		})
+		t0 := time.Now()
+		resp, err := client.Post("http://"+address+"/v1/audio/speech", "application/json", bytes.NewReader(reqBody))
+		if err != nil {
+			return nil, 0, 0, nil, "", 0, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 || resp.Header.Get("X-Audio-Sample-Rate") != strconv.Itoa(speechRate) ||
+			resp.Header.Get("X-Audio-Format") != "pcm_s16le" || resp.Header.Get("X-Audio-Channels") != "1" {
+			return nil, 0, 0, nil, "", 0, fmt.Errorf("unexpected speech response status=%d rate=%s", resp.StatusCode, resp.Header.Get("X-Audio-Sample-Rate"))
+		}
+		var pcm bytes.Buffer
+		buf := make([]byte, 4096)
+		var firstSec float64
+		haveFirst := false
+		var audibleMs *float64
+		scanned := 0
+		for {
+			n, rErr := resp.Body.Read(buf)
+			if n > 0 {
+				arrived := time.Since(t0).Seconds()
+				pcm.Write(buf[:n])
+				if !haveFirst && pcm.Len() >= 2 {
+					firstSec = arrived
+					haveFirst = true
+				}
+				raw := pcm.Bytes()
+				for audibleMs == nil && len(raw)-scanned >= 2*speechHop {
+					var sq float64
+					for s := range speechHop {
+						v := float64(int16(binary.LittleEndian.Uint16(raw[scanned+2*s:])))
+						sq += v * v
+					}
+					if sq >= audibleThresh {
+						ms := arrived * 1000.0
+						audibleMs = &ms
+					}
+					scanned += 2 * speechHop
+				}
+			}
+			if rErr == io.EOF {
+				break
+			}
+			if rErr != nil {
+				return nil, 0, 0, nil, "", 0, rErr
+			}
+		}
+		wallSec := time.Since(t0).Seconds()
+		status := resp.Trailer.Get(statusTrailer)
+		cached, _ := strconv.Atoi(resp.Trailer.Get(cachedTrailer))
+		return pcm.Bytes(), firstSec, wallSec, audibleMs, status, cached, nil
+	}
+
+	if err := os.MkdirAll(*outDir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "mkdir out: %v\n", err)
+		os.Exit(1)
+	}
+	// Warmup first cue.
+	if _, _, _, _, _, _, err := synth(lines[0]); err != nil {
+		fmt.Fprintf(os.Stderr, "warmup failed: %v\n", err)
+		os.Exit(1)
+	}
+
+	engine := fmt.Sprintf("eos_%s_http", *device)
+	var runs []map[string]any
+	var firstList, rtfList, audibleList []float64
+	var totalAudio, totalWall float64
+	hitLimit, under1s, audUnder1s, cacheHits := 0, 0, 0, 0
+
+	for rep := range *repeats {
+		for _, idx := range lines {
+			line := pack.Lines[idx]
+			pcm, firstSec, wallSec, audMs, status, cached, err := synth(idx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "synth %s failed: %v\n", line.ID, err)
+				os.Exit(1)
+			}
+			if len(pcm) == 0 || len(pcm)%(2*speechHop) != 0 || (status != "end" && status != "limit") {
+				fmt.Fprintf(os.Stderr, "bad PCM or status %q on %s (bytes=%d)\n", status, line.ID, len(pcm))
+				os.Exit(1)
+			}
+			audioSec := float64(len(pcm)) / float64(2*speechRate)
+			rtf := wallSec / audioSec
+			sum := sha256.Sum256(pcm)
+			row := map[string]any{
+				"id":                   line.ID,
+				"text":                 line.Text,
+				"repeat":               rep,
+				"first_audio_ms":       firstSec * 1000.0,
+				"wall_s":               wallSec,
+				"audio_s":              audioSec,
+				"rtf":                  rtf,
+				"status":               status,
+				"pcm_sha256":           hex.EncodeToString(sum[:]),
+				"cached_prompt_tokens": cached,
+				"first_audible_ms":     audMs,
+			}
+			runs = append(runs, row)
+			firstList = append(firstList, firstSec*1000.0)
+			rtfList = append(rtfList, rtf)
+			totalAudio += audioSec
+			totalWall += wallSec
+			if status == "limit" {
+				hitLimit++
+			}
+			if firstSec*1000.0 < 1000.0 {
+				under1s++
+			}
+			if audMs != nil {
+				audibleList = append(audibleList, *audMs)
+				if *audMs < 1000.0 {
+					audUnder1s++
+				}
+			}
+			if cached > 0 {
+				cacheHits++
+			}
+			if rep == 0 {
+				if err := writeWAV(filepath.Join(*outDir, line.ID+".wav"), pcm); err != nil {
+					fmt.Fprintf(os.Stderr, "write wav: %v\n", err)
+					os.Exit(1)
+				}
+			}
+			fmt.Fprintf(os.Stderr, "%s %s run %d  first audio %.2fs  %.2fs of audio in %.2fs  %s\n",
+				engine, line.ID, rep+1, firstSec, audioSec, wallSec, status)
+		}
+	}
+
+	sort.Float64s(firstList)
+	p95Idx := int(math.Ceil(0.95*float64(len(firstList)))) - 1
+	if p95Idx < 0 {
+		p95Idx = 0
+	}
+	exeSHA, _ := fileSHA256(absEos)
+	lmInfo, _ := os.Stat(*lmPath)
+	codecInfo, _ := os.Stat(*codecPath)
+	var lmSize, codecSize int64
+	if lmInfo != nil {
+		lmSize = lmInfo.Size()
+	}
+	if codecInfo != nil {
+		codecSize = codecInfo.Size()
+	}
+
+	report := map[string]any{
+		"engine":                         engine,
+		"voice":                          pack.Voice,
+		"pack_sha256":                    packSHA,
+		"threads":                        *threads,
+		"max_tokens":                     *maxTokens,
+		"sample_rate":                    speechRate,
+		"load_seconds":                   loadSec,
+		"ready_process_rss_mib":          readyRSS,
+		"peak_process_rss_mib":           procStatusMiB(cmd.Process.Pid, "VmHWM"),
+		"p50_first_audio_ms":             medianF64(firstList),
+		"p95_first_audio_ms":             firstList[p95Idx],
+		"median_rtf":                     medianF64(rtfList),
+		"audio_seconds_per_wall_second":  totalAudio / math.Max(1e-9, totalWall),
+		"requests_hit_token_limit":       hitLimit,
+		"requests_first_audio_under_1s":  under1s,
+		"prompt_cache_hits":              cacheHits,
+		"device":                         *device,
+		"executable_sha256":              exeSHA,
+		"first_chunk_frames":             *firstChunkFrames,
+		"lm_package_bytes":               lmSize,
+		"codec_bytes":                    codecSize,
+		"prefill_cache":                  map[string]any{"source": cacheSource, "entries": entries, "payload_bytes": payloadBytes},
+		"measurements":                   runs,
+	}
+	if len(audibleList) > 0 {
+		report["p50_first_audible_ms"] = medianF64(audibleList)
+		report["requests_first_audible_under_1s"] = audUnder1s
+		report["requests_with_audible_frame"] = len(audibleList)
+	}
+	outBytes, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "marshal report: %v\n", err)
+		os.Exit(1)
+	}
+	repPath := filepath.Join(*outDir, "report.json")
+	if err := os.WriteFile(repPath, append(outBytes, '\n'), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write report: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(repPath)
+}

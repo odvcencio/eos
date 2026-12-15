@@ -23,6 +23,7 @@ type FastTransformerConfig struct {
 	TieEmbeddings           bool
 	NormEps                 float32
 	RoPEBase                float32
+	RoPEScale               float32
 	LearningRate            float32
 	WeightDecay             float32
 	Beta1                   float32
@@ -35,9 +36,26 @@ type FastTransformerConfig struct {
 	LoopPasses              int
 	SlidingWindowSize       int
 	GlobalLayerStride       int
+	FinalLogitSoftcap       float32
+	UseQKNorm               bool
+	UseQ4Base               bool
+	Q4GroupSize             int
+	EmbeddingOnly           bool
+	QATBits                 int
+	QATGroupSize            int
+	UseDocMask              bool
 	LoRARank                int
 	LoRAAlpha               float32
 	LoRATargets             string
+}
+
+// FastQ4Weight holds row-major group-quantized Q4 weights for frozen-base QLoRA training.
+type FastQ4Weight struct {
+	Rows      int
+	Cols      int
+	GroupSize int
+	Q4        []byte
+	Scales    []float32
 }
 
 // LogicalLayers returns the number of logical transformer steps executed per forward pass.
@@ -164,6 +182,14 @@ func (e *FastTransformerEngine) AccumulateGradients(tokens, targets []int32, bat
 
 func (e *FastTransformerEngine) AccumulateGradientsDistill(tokens, targets, teacherIDs []int32, teacherProbs []float32, topK int, distillAlpha float32, batchSize, seqLen int) (float32, int, error) {
 	return 0, 0, fmt.Errorf("FastTransformerEngine requires linux && cgo with CUDA")
+}
+
+func (e *FastTransformerEngine) EvalLoss(tokens, targets []int32, batchSize, seqLen int) (float32, int, error) {
+	return 0, 0, fmt.Errorf("FastTransformerEngine requires linux && cgo with CUDA")
+}
+
+func (e *FastTransformerEngine) SetDocIDs(docIDs []int32, batchSize, seqLen int) error {
+	return fmt.Errorf("FastTransformerEngine requires linux && cgo with CUDA")
 }
 
 func (e *FastTransformerEngine) StepOptimizer(gradScale float32) (int, error) {

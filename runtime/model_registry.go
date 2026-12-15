@@ -31,7 +31,7 @@ const (
 type CatalogEntry struct {
 	Alias       string `json:"alias"`
 	RepoID      string `json:"repo_id"`
-	Kind        string `json:"kind"` // "static" or "bert"
+	Kind        string `json:"kind"` // "static", "bert", or "decoder"
 	MLLFile     string `json:"mll_file,omitempty"`
 	WeightDType string `json:"weight_dtype"`
 	OutputDim   int    `json:"output_dim,omitempty"`
@@ -42,6 +42,83 @@ type CatalogEntry struct {
 }
 
 var curatedEmbedderCatalog = []CatalogEntry{
+	{
+		Alias:       "eos-embed-omni-v2-large-24l-q8",
+		RepoID:      "M31-Labs/eos-embed-omni",
+		Kind:        "bert",
+		MLLFile:     "eos-embed-omni-v2-large-24l-q8.mll",
+		WeightDType: "q8",
+		Dim:         1024,
+		ApproxMB:    340,
+		License:     "Apache-2.0",
+		Description: "24L/1024d Eos Omni v2 Large BERT embedder (DFlash2 bidirectional conv + multi-layer tap fusion [7,15,23] + Matryoshka [128,256,512,1024] + Block-FWHT TQ4 QAT), quantized q8",
+	},
+	{
+		Alias:       "eos-embed-omni-v2-large-24l-q4",
+		RepoID:      "M31-Labs/eos-embed-omni",
+		Kind:        "bert",
+		MLLFile:     "eos-embed-omni-v2-large-24l-q4.mll",
+		WeightDType: "q4",
+		Dim:         1024,
+		ApproxMB:    180,
+		License:     "Apache-2.0",
+		Description: "24L/1024d Eos Omni v2 Large BERT embedder (DFlash2 bidirectional conv + multi-layer tap fusion [7,15,23] + Matryoshka [128,256,512,1024] + Block-FWHT TQ4 QAT), quantized q4",
+	},
+	{
+		Alias:       "eos-embed-omni-v2-pro-12l-q8",
+		RepoID:      "M31-Labs/eos-embed-omni",
+		Kind:        "bert",
+		MLLFile:     "eos-embed-omni-v2-pro-12l-q8.mll",
+		WeightDType: "q8",
+		Dim:         768,
+		ApproxMB:    116,
+		License:     "Apache-2.0",
+		Description: "12L/768d Eos Omni v2 Pro BERT embedder (DFlash2 bidirectional conv + multi-layer tap fusion [3,7,11] + Matryoshka [128,256,512,768] + Block-FWHT TQ4 QAT), quantized q8",
+	},
+	{
+		Alias:       "eos-embed-omni-v2-pro-12l-q4",
+		RepoID:      "M31-Labs/eos-embed-omni",
+		Kind:        "bert",
+		MLLFile:     "eos-embed-omni-v2-pro-12l-q4.mll",
+		WeightDType: "q4",
+		Dim:         768,
+		ApproxMB:    62,
+		License:     "Apache-2.0",
+		Description: "12L/768d Eos Omni v2 Pro BERT embedder (DFlash2 bidirectional conv + multi-layer tap fusion [3,7,11] + Matryoshka [128,256,512,768] + Block-FWHT TQ4 QAT), quantized q4",
+	},
+	{
+		Alias:       "eos-embed-omni-v2-base-6l-q8",
+		RepoID:      "M31-Labs/eos-embed-omni",
+		Kind:        "bert",
+		MLLFile:     "eos-embed-omni-v2-base-6l-q8.mll",
+		WeightDType: "q8",
+		Dim:         384,
+		ApproxMB:    26,
+		License:     "Apache-2.0",
+		Description: "6L/384d Eos Omni v2 Base BERT embedder (512 ctx, DFlash2 bidirectional conv + tap fusion [2,5] + Matryoshka [64,128,256,384] + Block-FWHT TQ4 QAT), quantized q8",
+	},
+	{
+		Alias:       "eos-embed-omni-v2-mini-3l-q8",
+		RepoID:      "M31-Labs/eos-embed-omni",
+		Kind:        "bert",
+		MLLFile:     "eos-embed-omni-v2-mini-3l-q8.mll",
+		WeightDType: "q8",
+		Dim:         384,
+		ApproxMB:    15,
+		License:     "Apache-2.0",
+		Description: "3L/384d Eos Omni v2 Mini tiny-grade BERT embedder (512 ctx, DFlash2 bidirectional conv K=3 G=32 + tap fusion [0,2] + Matryoshka [64,128,256,384] + Block-FWHT TQ4 QAT), quantized q8",
+	},
+	{
+		Alias:       "eos-embed-omni-v2-micro-2l-q8",
+		RepoID:      "M31-Labs/eos-embed-omni",
+		Kind:        "bert",
+		MLLFile:     "eos-embed-omni-v2-micro-2l-q8.mll",
+		WeightDType: "q8",
+		Dim:         384,
+		ApproxMB:    12,
+		License:     "Apache-2.0",
+		Description: "2L/384d Eos Omni v2 Micro edge/decision-backbone BERT embedder (512 ctx, DFlash2 bidirectional conv K=3 G=32 + tap fusion [0,1] + Matryoshka [64,128,256,384] + Block-FWHT TQ4 QAT), quantized q8",
+	},
 	{
 		Alias:       "eos-embed-omni-large-24l-q8",
 		RepoID:      "M31-Labs/eos-embed-omni",
@@ -280,6 +357,56 @@ var curatedEmbedderCatalog = []CatalogEntry{
 		ApproxMB:    335,
 		License:     "Apache-2.0",
 		Description: "24L/1024d Mixedbread Large BERT embedder quantized q8",
+	},
+	{
+		Alias:       "qwen3-embed-8b-q4",
+		RepoID:      "Qwen/Qwen3-Embedding-8B",
+		Kind:        "decoder",
+		WeightDType: "q4",
+		Dim:         4096,
+		ApproxMB:    4400,
+		License:     "Apache-2.0",
+		Description: "36L/4096d Qwen3-Embedding-8B flagship causal decoder embedder (40k ctx, Matryoshka [32..4096], CUDA-capable), quantized q4",
+	},
+	{
+		Alias:       "qwen3-embed-8b-q8",
+		RepoID:      "Qwen/Qwen3-Embedding-8B",
+		Kind:        "decoder",
+		WeightDType: "q8",
+		Dim:         4096,
+		ApproxMB:    8200,
+		License:     "Apache-2.0",
+		Description: "36L/4096d Qwen3-Embedding-8B flagship causal decoder embedder (40k ctx, Matryoshka [32..4096]), quantized q8",
+	},
+	{
+		Alias:       "qwen3-embed-4b-q4",
+		RepoID:      "Qwen/Qwen3-Embedding-4B",
+		Kind:        "decoder",
+		WeightDType: "q4",
+		Dim:         2560,
+		ApproxMB:    2500,
+		License:     "Apache-2.0",
+		Description: "36L/2560d Qwen3-Embedding-4B causal decoder embedder (40k ctx, Matryoshka [32..2560]), quantized q4",
+	},
+	{
+		Alias:       "qwen3-embed-4b-q8",
+		RepoID:      "Qwen/Qwen3-Embedding-4B",
+		Kind:        "decoder",
+		WeightDType: "q8",
+		Dim:         2560,
+		ApproxMB:    4500,
+		License:     "Apache-2.0",
+		Description: "36L/2560d Qwen3-Embedding-4B causal decoder embedder (40k ctx, Matryoshka [32..2560]), quantized q8",
+	},
+	{
+		Alias:       "qwen3-embed-0.6b-q8",
+		RepoID:      "Qwen/Qwen3-Embedding-0.6B",
+		Kind:        "decoder",
+		WeightDType: "q8",
+		Dim:         1024,
+		ApproxMB:    640,
+		License:     "Apache-2.0",
+		Description: "28L/1024d Qwen3-Embedding-0.6B causal decoder embedder (32k ctx, Matryoshka [32..1024]), quantized q8",
 	},
 }
 
@@ -617,6 +744,30 @@ func PullCatalogModel(ctx context.Context, alias string, opts PullCatalogOptions
 			return nil
 		}
 
+		downloadSafetensorsWeights := func() error {
+			err := downloadFile("model.safetensors", true)
+			if err == nil {
+				return nil
+			}
+			var notFound httpStatusError
+			if !errors.As(err, &notFound) || notFound.StatusCode != http.StatusNotFound {
+				return fmt.Errorf("fetch %s/model.safetensors: %w", entry.RepoID, err)
+			}
+			if idxErr := downloadFile("model.safetensors.index.json", true); idxErr != nil {
+				return fmt.Errorf("fetch %s weights (model.safetensors and index missing): %w", entry.RepoID, idxErr)
+			}
+			shards, parseErr := parseSafetensorsIndexShards(filepath.Join(cacheDir, "model.safetensors.index.json"))
+			if parseErr != nil {
+				return parseErr
+			}
+			for _, shard := range shards {
+				if shardErr := downloadFile(shard, true); shardErr != nil {
+					return fmt.Errorf("fetch %s shard %s: %w", entry.RepoID, shard, shardErr)
+				}
+			}
+			return nil
+		}
+
 		switch entry.Kind {
 		case "static":
 			for _, rel := range []string{"config.json", "model.safetensors", "tokenizer.json"} {
@@ -635,25 +786,8 @@ func PullCatalogModel(ctx context.Context, alias string, opts PullCatalogOptions
 					return PullCatalogResult{}, fmt.Errorf("fetch %s/%s: %w", entry.RepoID, rel, err)
 				}
 			}
-			err := downloadFile("model.safetensors", true)
-			if err != nil {
-				var notFound httpStatusError
-				if errors.As(err, &notFound) && notFound.StatusCode == http.StatusNotFound {
-					if idxErr := downloadFile("model.safetensors.index.json", true); idxErr != nil {
-						return PullCatalogResult{}, fmt.Errorf("fetch %s weights (model.safetensors and index missing): %w", entry.RepoID, idxErr)
-					}
-					shards, parseErr := parseSafetensorsIndexShards(filepath.Join(cacheDir, "model.safetensors.index.json"))
-					if parseErr != nil {
-						return PullCatalogResult{}, parseErr
-					}
-					for _, shard := range shards {
-						if shardErr := downloadFile(shard, true); shardErr != nil {
-							return PullCatalogResult{}, fmt.Errorf("fetch %s shard %s: %w", entry.RepoID, shard, shardErr)
-						}
-					}
-				} else {
-					return PullCatalogResult{}, fmt.Errorf("fetch %s/model.safetensors: %w", entry.RepoID, err)
-				}
+			if err := downloadSafetensorsWeights(); err != nil {
+				return PullCatalogResult{}, err
 			}
 			for _, rel := range []string{
 				"tokenizer.json",
@@ -663,6 +797,20 @@ func PullCatalogModel(ctx context.Context, alias string, opts PullCatalogOptions
 				"1_Pooling/config.json",
 				"config_sentence_transformers.json",
 			} {
+				if err := downloadFile(rel, false); err != nil {
+					return PullCatalogResult{}, fmt.Errorf("fetch %s/%s: %w", entry.RepoID, rel, err)
+				}
+			}
+		case "decoder":
+			for _, rel := range []string{"config.json", "tokenizer.json"} {
+				if err := downloadFile(rel, true); err != nil {
+					return PullCatalogResult{}, fmt.Errorf("fetch %s/%s: %w", entry.RepoID, rel, err)
+				}
+			}
+			if err := downloadSafetensorsWeights(); err != nil {
+				return PullCatalogResult{}, err
+			}
+			for _, rel := range []string{"tokenizer_config.json", "1_Pooling/config.json"} {
 				if err := downloadFile(rel, false); err != nil {
 					return PullCatalogResult{}, fmt.Errorf("fetch %s/%s: %w", entry.RepoID, rel, err)
 				}
@@ -702,6 +850,27 @@ func PullCatalogModel(ctx context.Context, alias string, opts PullCatalogOptions
 			sum := sha256.Sum256(data)
 			pkgSHA = hex.EncodeToString(sum[:])
 			dim = plan.Config.HiddenSize
+		case "decoder":
+			weightFmt, err := ParseWeightQuantFormat(entry.WeightDType)
+			if err != nil {
+				return PullCatalogResult{}, fmt.Errorf("invalid catalog weight dtype %q for %s: %w", entry.WeightDType, entry.Alias, err)
+			}
+			if _, err := ImportPretrainedLMFromDir(PretrainedLMImportOptions{
+				SourceDir:          cacheDir,
+				OutPath:            tmpOut,
+				ModelName:          entry.RepoID,
+				WeightFormat:       weightFmt,
+				GroupSize:          defaultLinearWeightGroupSize,
+				AllowMissingLMHead: true,
+			}); err != nil {
+				return PullCatalogResult{}, fmt.Errorf("seal decoder embedder %s: %w", entry.Alias, err)
+			}
+			sumHex, err := sha256FileHex(tmpOut)
+			if err != nil {
+				return PullCatalogResult{}, err
+			}
+			pkgSHA = sumHex
+			dim = entry.Dim
 		}
 	}
 

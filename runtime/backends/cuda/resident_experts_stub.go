@@ -1,4 +1,4 @@
-//go:build !linux || (!amd64 && !arm64)
+//go:build !((linux && (amd64 || arm64)) || (windows && amd64))
 
 package cuda
 
@@ -77,7 +77,7 @@ func (*ResidentExperts) LoadPrefillRouterBF16(int, []byte) error {
 	return fmt.Errorf("CUDA BF16 prefill router is unavailable")
 }
 
-func (*ResidentExperts) LoadDecodePLE(int, backend.Qwen4DecodePLEWeights) error {
+func (*ResidentExperts) LoadDecodePLE(int, backend.RecurrentMoEDecodePLEWeights) error {
 	return fmt.Errorf("CUDA routed decode PLE is unavailable")
 }
 
@@ -125,8 +125,12 @@ func (*ResidentExperts) EnableDFlashShortVocab([]int32) error {
 	return fmt.Errorf("CUDA DFlash2 short-vocab head is unavailable")
 }
 
-func (*ResidentExperts) LoadQwen4DFlashSelectorCodebooks(int, int, int, float32, []byte, []byte) error {
+func (*ResidentExperts) LoadRecurrentMoEDFlashSelectorCodebooks(int, int, int, float32, []byte, []byte) error {
 	return fmt.Errorf("CUDA DFlash2 GPU selector is unavailable")
+}
+
+func (*ResidentExperts) SetSoftcaps(float32, float32) error {
+	return fmt.Errorf("resident CUDA experts are unavailable")
 }
 
 func (*ResidentExperts) SetFP16State(bool, bool) {}

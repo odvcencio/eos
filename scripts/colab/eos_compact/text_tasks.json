@@ -1,0 +1,37 @@
+{
+  "news_test": {
+    "repo": "fancyzhx/ag_news",
+    "rev": "eb185aade064a813bc0b7f42de02595523103ca4",
+    "path": "data/test-00000-of-00001.parquet",
+    "bytes": 1234829,
+    "sha256": "71de87ec66bc5737752a2502204dfa6d7fe9856ade3ea444dc6317789a4f13fb"
+  },
+  "news_train": {
+    "repo": "fancyzhx/ag_news",
+    "rev": "eb185aade064a813bc0b7f42de02595523103ca4",
+    "path": "data/train-00000-of-00001.parquet",
+    "bytes": 18585438,
+    "sha256": "fc508d6d9868594e3da960a8cfeb63ab5a4746598b93428c224397080c1f52ee"
+  },
+  "sentiment_train": {
+    "repo": "stanfordnlp/sst2",
+    "rev": "8d51e7e4887a4caaa95b3fbebbf53c0490b58bbb",
+    "path": "data/train-00000-of-00001.parquet",
+    "bytes": 3110458,
+    "sha256": "c7921283b75a42e685f50edecb96798607ea0fcbfd0739ee8975f22c12d55f09"
+  },
+  "sentiment_test": {
+    "repo": "stanfordnlp/sst2",
+    "rev": "8d51e7e4887a4caaa95b3fbebbf53c0490b58bbb",
+    "path": "data/validation-00000-of-00001.parquet",
+    "bytes": 72813,
+    "sha256": "fb00fe008f6828f86ba2beda8415a4cf5da0c884f21c5f238c87131b5aa19529"
+  },
+  "imdb_test": {
+    "repo": "stanfordnlp/imdb",
+    "rev": "e6281661ce1c48d982bc483cf8a173c1bbeb5d31",
+    "path": "plain_text/test-00000-of-00001.parquet",
+    "bytes": 20470363,
+    "sha256": "b52e26e2f872d282ffac460bf9770b25ac6f102cda0e6ca7158df98c94e8b3da"
+  }
+}

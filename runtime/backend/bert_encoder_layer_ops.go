@@ -74,6 +74,16 @@ func bertEncoderLayerConfigFromAttrs(attrs map[string]string) (bertEncoderLayerC
 	return cfg, nil
 }
 
+type bertDFlashConvParams struct {
+	KernelSize     int
+	GroupSize      int
+	Bidirectional  bool
+	AttnBaseKernel *Tensor
+	AttnKernelProj *Tensor
+	MLPBaseKernel  *Tensor
+	MLPKernelProj  *Tensor
+}
+
 // BERTEncoderLayerReference computes one HF-compatible BERT Transformer
 // encoder layer using imported role-named tensors. Dense weights use HF
 // [out,in] layout, so every projection computes x @ W^T + b.
@@ -88,13 +98,13 @@ func BERTEncoderLayerReference(
 	hiddenAct string,
 	outTypes ...eosartifact.ValueType,
 ) (*Tensor, error) {
-	return bertEncoderLayerReferenceWithProjector(
+	return bertEncoderLayerReferenceWithProjectorAndDFlash(
 		hiddenStates, attentionMask,
 		queryWeight, queryBias, keyWeight, keyBias, valueWeight, valueBias,
 		attentionOutputWeight, attentionOutputBias, attentionLayerNormWeight, attentionLayerNormBias,
 		intermediateWeight, intermediateBias, outputWeight, outputBias,
 		outputLayerNormWeight, outputLayerNormBias,
-		numAttentionHeads, epsilon, hiddenAct, defaultBERTDenseProjector(), outTypes...,
+		numAttentionHeads, epsilon, hiddenAct, defaultBERTDenseProjector(), nil, outTypes...,
 	)
 }
 
@@ -108,6 +118,29 @@ func bertEncoderLayerReferenceWithProjector(
 	epsilon float64,
 	hiddenAct string,
 	projector bertDenseProjector,
+	outTypes ...eosartifact.ValueType,
+) (*Tensor, error) {
+	return bertEncoderLayerReferenceWithProjectorAndDFlash(
+		hiddenStates, attentionMask,
+		queryWeight, queryBias, keyWeight, keyBias, valueWeight, valueBias,
+		attentionOutputWeight, attentionOutputBias, attentionLayerNormWeight, attentionLayerNormBias,
+		intermediateWeight, intermediateBias, outputWeight, outputBias,
+		outputLayerNormWeight, outputLayerNormBias,
+		numAttentionHeads, epsilon, hiddenAct, projector, nil, outTypes...,
+	)
+}
+
+func bertEncoderLayerReferenceWithProjectorAndDFlash(
+	hiddenStates, attentionMask *Tensor,
+	queryWeight, queryBias, keyWeight, keyBias, valueWeight, valueBias *Tensor,
+	attentionOutputWeight, attentionOutputBias, attentionLayerNormWeight, attentionLayerNormBias *Tensor,
+	intermediateWeight, intermediateBias, outputWeight, outputBias *Tensor,
+	outputLayerNormWeight, outputLayerNormBias *Tensor,
+	numAttentionHeads int,
+	epsilon float64,
+	hiddenAct string,
+	projector bertDenseProjector,
+	dflash *bertDFlashConvParams,
 	outTypes ...eosartifact.ValueType,
 ) (*Tensor, error) {
 	if hiddenAct == "" {
@@ -185,37 +218,60 @@ func bertEncoderLayerReferenceWithProjector(
 	if err := validateBERTLayerNormParam("encoder output_layernorm_bias", outputLayerNormBias, hidden); err != nil {
 		return nil, err
 	}
+	if dflash != nil {
+		if err := validateBERTDFlashConvParams(dflash, hidden); err != nil {
+			return nil, err
+		}
+	}
 	if err := validateBERTEncoderLayerOutputType(hiddenStates.Shape, outTypes...); err != nil {
 		return nil, err
 	}
 
 	rows := batch * tokens
-	qkv, ok := denseHFManyWithProjector(projector, hiddenStates.F32, rows, hidden,
+	attnIn := hiddenStates.F32
+	var attnDelta []float32
+	if dflash != nil {
+		attnDelta = computeBERTDFlashDelta(projector, hiddenStates.F32, rows, hidden, dflash.KernelSize, dflash.GroupSize, dflash.AttnKernelProj)
+		attnIn = applyBERTDFlashConvSide(hiddenStates.F32, attnDelta, attentionMask.I32, batch, tokens, hidden, dflash.KernelSize, dflash.GroupSize, dflash.Bidirectional, dflash.AttnBaseKernel, 0)
+	}
+	qkv, ok := denseHFManyWithProjector(projector, attnIn, rows, hidden,
 		[]*Tensor{queryWeight, keyWeight, valueWeight},
 		[]*Tensor{queryBias, keyBias, valueBias},
 	)
 	if !ok {
 		qkv = [][]float32{
-			denseHF(hiddenStates.F32, rows, hidden, queryWeight, queryBias),
-			denseHF(hiddenStates.F32, rows, hidden, keyWeight, keyBias),
-			denseHF(hiddenStates.F32, rows, hidden, valueWeight, valueBias),
+			denseHF(attnIn, rows, hidden, queryWeight, queryBias),
+			denseHF(attnIn, rows, hidden, keyWeight, keyBias),
+			denseHF(attnIn, rows, hidden, valueWeight, valueBias),
 		}
 	}
 	q, k, v := qkv[0], qkv[1], qkv[2]
 	context := bertSelfAttentionContext(q, k, v, attentionMask.I32, batch, tokens, hidden, numAttentionHeads, headDim)
 
 	attentionProjected := denseHFWithProjector(projector, context, rows, hidden, attentionOutputWeight, attentionOutputBias)
+	if dflash != nil {
+		attentionProjected = applyBERTDFlashConvSide(attentionProjected, attnDelta, attentionMask.I32, batch, tokens, hidden, dflash.KernelSize, dflash.GroupSize, dflash.Bidirectional, dflash.AttnBaseKernel, 1)
+	}
 	attentionNormInput := make([]float32, rows*hidden)
 	for i := range attentionNormInput {
 		attentionNormInput[i] = attentionProjected[i] + hiddenStates.F32[i]
 	}
 	attentionLayer := layerNormAffine(attentionNormInput, rows, hidden, attentionLayerNormWeight, attentionLayerNormBias, epsilon)
 
-	intermediateValues := denseHFWithProjector(projector, attentionLayer, rows, hidden, intermediateWeight, intermediateBias)
+	mlpIn := attentionLayer
+	var mlpDelta []float32
+	if dflash != nil {
+		mlpDelta = computeBERTDFlashDelta(projector, attentionLayer, rows, hidden, dflash.KernelSize, dflash.GroupSize, dflash.MLPKernelProj)
+		mlpIn = applyBERTDFlashConvSide(attentionLayer, mlpDelta, attentionMask.I32, batch, tokens, hidden, dflash.KernelSize, dflash.GroupSize, dflash.Bidirectional, dflash.MLPBaseKernel, 0)
+	}
+	intermediateValues := denseHFWithProjector(projector, mlpIn, rows, hidden, intermediateWeight, intermediateBias)
 	for i, value := range intermediateValues {
 		intermediateValues[i] = exactGELU(value)
 	}
 	outputProjected := denseHFWithProjector(projector, intermediateValues, rows, intermediate, outputWeight, outputBias)
+	if dflash != nil {
+		outputProjected = applyBERTDFlashConvSide(outputProjected, mlpDelta, attentionMask.I32, batch, tokens, hidden, dflash.KernelSize, dflash.GroupSize, dflash.Bidirectional, dflash.MLPBaseKernel, 1)
+	}
 	outputNormInput := make([]float32, rows*hidden)
 	for i := range outputNormInput {
 		outputNormInput[i] = outputProjected[i] + attentionLayer[i]
@@ -837,4 +893,107 @@ func layerNormAffine(input []float32, rows, dim int, gamma, beta *Tensor, epsilo
 
 func exactGELU(x float32) float32 {
 	return 0.5 * x * (1 + float32(math.Erf(float64(x)/math.Sqrt2)))
+}
+
+func validateBERTDFlashConvParams(p *bertDFlashConvParams, hidden int) error {
+	if p.KernelSize <= 0 {
+		return fmt.Errorf("bert_encoder_layer dflash kernel_size must be positive, got %d", p.KernelSize)
+	}
+	if p.GroupSize <= 0 || hidden%p.GroupSize != 0 {
+		return fmt.Errorf("bert_encoder_layer hidden_size %d must be divisible by dflash group_size %d", hidden, p.GroupSize)
+	}
+	if p.Bidirectional && p.KernelSize%2 == 0 {
+		return fmt.Errorf("bert_encoder_layer bidirectional dflash kernel_size must be odd, got %d", p.KernelSize)
+	}
+	numGroups := hidden / p.GroupSize
+	if err := validateBERTDFlashConvSublayer("attention_conv", p.AttnBaseKernel, p.AttnKernelProj, hidden, p.KernelSize, numGroups); err != nil {
+		return err
+	}
+	return validateBERTDFlashConvSublayer("mlp_conv", p.MLPBaseKernel, p.MLPKernelProj, hidden, p.KernelSize, numGroups)
+}
+
+func validateBERTDFlashConvSublayer(name string, baseKernel, kernelProj *Tensor, hidden, kernelSize, numGroups int) error {
+	if baseKernel == nil || kernelProj == nil {
+		return fmt.Errorf("bert_encoder_layer dflash %s expects non-nil base_kernel and kernel_proj", name)
+	}
+	if baseKernel.DType != "f32" && baseKernel.DType != "f16" {
+		return fmt.Errorf("bert_encoder_layer dflash %s base_kernel dtype %q is not f32-compatible", name, baseKernel.DType)
+	}
+	if kernelProj.DType != "f32" && kernelProj.DType != "f16" {
+		return fmt.Errorf("bert_encoder_layer dflash %s kernel_proj dtype %q is not f32-compatible", name, kernelProj.DType)
+	}
+	if len(baseKernel.Shape) != 3 || baseKernel.Shape[0] != 2 || baseKernel.Shape[1] != kernelSize || baseKernel.Shape[2] != hidden {
+		return fmt.Errorf("bert_encoder_layer dflash %s base_kernel shape %v does not match [2,%d,%d]", name, baseKernel.Shape, kernelSize, hidden)
+	}
+	if baseKernel.Elements() != len(baseKernel.F32) {
+		return fmt.Errorf("bert_encoder_layer dflash %s base_kernel element count %d does not match backing data", name, baseKernel.Elements())
+	}
+	wantRows := 2 * kernelSize * numGroups
+	if len(kernelProj.Shape) != 2 || kernelProj.Shape[0] != wantRows || kernelProj.Shape[1] != hidden {
+		return fmt.Errorf("bert_encoder_layer dflash %s kernel_proj shape %v does not match [%d,%d]", name, kernelProj.Shape, wantRows, hidden)
+	}
+	if kernelProj.Elements() != len(kernelProj.F32) {
+		return fmt.Errorf("bert_encoder_layer dflash %s kernel_proj element count %d does not match backing data", name, kernelProj.Elements())
+	}
+	return nil
+}
+
+func computeBERTDFlashDelta(projector bertDenseProjector, ctrl []float32, rows, hidden, kernelSize, groupSize int, kernelProj *Tensor) []float32 {
+	outDim := 2 * kernelSize * (hidden / groupSize)
+	zeroBias := NewTensorF32([]int{outDim}, make([]float32, outDim))
+	return denseHFWithProjector(projector, ctrl, rows, hidden, kernelProj, zeroBias)
+}
+
+func applyBERTDFlashConvSide(
+	src, rawDelta []float32,
+	attentionMask []int32,
+	batch, tokens, hidden, kernelSize, groupSize int,
+	bidirectional bool,
+	baseKernel *Tensor,
+	side int,
+) []float32 {
+	numGroups := hidden / groupSize
+	deltaStride := 2 * kernelSize * numGroups
+	out := make([]float32, batch*tokens*hidden)
+	acc := make([]float64, hidden)
+	center := kernelSize - 1
+	if bidirectional {
+		center = kernelSize / 2
+	}
+	bkData := baseKernel.F32
+	for b := 0; b < batch; b++ {
+		seqMask := attentionMask[b*tokens : (b+1)*tokens]
+		for t := 0; t < tokens; t++ {
+			if seqMask[t] == 0 {
+				continue
+			}
+			for d := 0; d < hidden; d++ {
+				acc[d] = 0
+			}
+			row := b*tokens + t
+			deltaRow := rawDelta[row*deltaStride : (row+1)*deltaStride]
+			for k := 0; k < kernelSize; k++ {
+				srcT := t + (k - center)
+				if srcT < 0 || srcT >= tokens || seqMask[srcT] == 0 {
+					continue
+				}
+				srcVec := src[(b*tokens+srcT)*hidden : (b*tokens+srcT+1)*hidden]
+				bkVec := bkData[(side*kernelSize+k)*hidden : (side*kernelSize+k+1)*hidden]
+				deltaG := deltaRow[(side*kernelSize+k)*numGroups : (side*kernelSize+k+1)*numGroups]
+				for g := 0; g < numGroups; g++ {
+					dg := float64(deltaG[g])
+					dStart := g * groupSize
+					dEnd := dStart + groupSize
+					for d := dStart; d < dEnd; d++ {
+						acc[d] += (float64(bkVec[d]) + dg) * float64(srcVec[d])
+					}
+				}
+			}
+			dst := out[row*hidden : row*hidden+hidden]
+			for d := 0; d < hidden; d++ {
+				dst[d] = float32(acc[d])
+			}
+		}
+	}
+	return out
 }

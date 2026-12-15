@@ -10,7 +10,7 @@ static __device__ __forceinline__ signed char activation_code(float value, float
 }
 
 // One warp (32 lanes, 2 floats/lane) quantizes a 64-element group with zero __syncthreads.
-static __device__ __forceinline__ float qwen4_activation_scale_warp(float a, float b) {
+static __device__ __forceinline__ float rmoe_activation_scale_warp(float a, float b) {
     float largest = fmaxf(fabsf(a), fabsf(b));
     #pragma unroll
     for (int offset = 16; offset > 0; offset /= 2) {
@@ -23,7 +23,7 @@ extern "C" __global__ void eos_delta_quantize(const float* __restrict__ input, s
     const int lane = threadIdx.x;
     const int base = blockIdx.y * cols + blockIdx.x * 64 + lane * 2;
     const float2 v = *reinterpret_cast<const float2*>(input + base);
-    const float scale = qwen4_activation_scale_warp(v.x, v.y);
+    const float scale = rmoe_activation_scale_warp(v.x, v.y);
     if (lane == 0) scales[blockIdx.y * (cols / 64) + blockIdx.x] = scale;
     unsigned short packed = 0;
     if (scale != 0.0f) {
@@ -37,11 +37,11 @@ extern "C" __global__ void eos_delta_quantize(const float* __restrict__ input, s
 
 // The existing vocabulary projection consumes float32. Match the host path
 // by applying its signed activation codes and dequantization on device.
-extern "C" __global__ void eos_qwen4_vocab_round_input(const float* __restrict__ input, float* __restrict__ output) {
+extern "C" __global__ void eos_rmoe_vocab_round_input(const float* __restrict__ input, float* __restrict__ output) {
     const int lane = threadIdx.x;
     const int base = (blockIdx.y * gridDim.x + blockIdx.x) * 64 + lane * 2;
     const float2 v = *reinterpret_cast<const float2*>(input + base);
-    const float scale = qwen4_activation_scale_warp(v.x, v.y);
+    const float scale = rmoe_activation_scale_warp(v.x, v.y);
     float2 out = {0.0f, 0.0f};
     if (scale != 0.0f) {
         const float inv = __fdiv_rn(1.0f, scale);
@@ -244,6 +244,178 @@ extern "C" __global__ __launch_bounds__(256, 4) void eos_delta_q4_project_wide(c
             if (t1 < tokens) output[(size_t)t1 * rows + r1] = acc[1][nt][1];
         }
     }
+}
+
+// A larger row tile reuses the quantized inputs across 128 output rows.
+template <int RowWarps, int TokenWarps, int NTiles>
+static __device__ __forceinline__ void delta_q4_project_tiled(const unsigned char* __restrict__ packed,
+        const signed char* __restrict__ input, const float* __restrict__ inputScales, float* __restrict__ output, int rows, int cols, int tokens) {
+    constexpr int TileRows = 16 * RowWarps;
+    constexpr int WarpTokens = 8 * NTiles;
+    constexpr int TileTokens = WarpTokens * TokenWarps;
+    constexpr int Threads = 32 * RowWarps * TokenWarps;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int warpRow = warp / TokenWarps, warpTok = warp % TokenWarps;
+    const int firstRow = blockIdx.x * TileRows, firstToken = blockIdx.y * TileTokens;
+    const int groups = cols / 64;
+    const int rowWords = cols / 8;
+    const int colWords = cols / 4;
+    const unsigned int* packedU32 = reinterpret_cast<const unsigned int*>(packed);
+    const float* scales = reinterpret_cast<const float*>(packed + (size_t)rows * (cols / 2));
+    const int* inputI32 = reinterpret_cast<const int*>(input);
+
+    // Pad row stride to 20 ints (80 B = 20 banks -> 0 bank conflicts on LDS.32 while preserving 16-byte int4 STS.128 alignment).
+    __shared__ __align__(16) int wSmem[TileRows][20];
+    __shared__ __align__(16) int xSmem[TileTokens][20];
+    __shared__ float wsSmem[TileRows];
+    __shared__ float isSmem[TileTokens];
+
+    float acc[2][NTiles][2] = {};
+    const int rBase = warpRow * 16;
+    const int tBase = warpTok * WarpTokens;
+    const int laneRow = lane >> 2;
+    const int laneCol = lane & 3;
+    const int r0 = firstRow + rBase + laneRow;
+    const int r1 = r0 + 8;
+
+    constexpr int NextWCount = (TileRows * 8 + Threads - 1) / Threads;
+    constexpr int NextXCount = (TileTokens * 4 + Threads - 1) / Threads;
+    unsigned int nextW[NextWCount];
+    int4 nextX[NextXCount];
+    auto loadGroup = [&](int group) {
+        // Load eight packed Q4 words per output row.
+        #pragma unroll
+        for (int i = 0; i < NextWCount; ++i) {
+            const int idx = tid + i * Threads;
+            const int r = idx >> 3;
+            const int w = idx & 7;
+            const int row = firstRow + r;
+            nextW[i] = row < rows ? __ldg(packedU32 + (size_t)row * rowWords + group * 8 + w) : 0x88888888u;
+        }
+        // Load sixteen int32 words of quantized input per token.
+        #pragma unroll
+        for (int i = 0; i < NextXCount; ++i) {
+            const int idx = tid + i * Threads;
+            const int t = idx >> 2;
+            const int c = (idx & 3) * 4;
+            const int token = firstToken + t;
+            nextX[i] = token < tokens
+                ? __ldg(reinterpret_cast<const int4*>(inputI32 + (size_t)token * colWords + group * 16 + c))
+                : make_int4(0, 0, 0, 0);
+        }
+    };
+    if (groups > 0) {
+        loadGroup(0);
+    }
+
+    for (int group = 0; group < groups; ++group) {
+        // Consume the prefetched packed Q4 words for this group.
+        #pragma unroll
+        for (int i = 0; i < NextWCount; ++i) {
+            const int idx = tid + i * Threads;
+            const int r = idx >> 3;
+            const int w = idx & 7;
+            const unsigned int word = nextW[i];
+            wSmem[r][w * 2] = signed_q4x4(word);
+            wSmem[r][w * 2 + 1] = signed_q4x4(word >> 16);
+        }
+        // Consume the prefetched quantized input words for this group.
+        #pragma unroll
+        for (int i = 0; i < NextXCount; ++i) {
+            const int idx = tid + i * Threads;
+            const int t = idx >> 2;
+            const int c = (idx & 3) * 4;
+            *reinterpret_cast<int4*>(&xSmem[t][c]) = nextX[i];
+        }
+        for (int i = tid; i < TileRows; i += Threads) {
+            const int r = firstRow + i;
+            wsSmem[i] = r < rows ? __ldg(scales + (size_t)r * groups + group) : 0.0f;
+        }
+        for (int i = tid - TileRows; i < TileTokens; i += Threads) {
+            if (i >= 0) {
+                const int t = firstToken + i;
+                isSmem[i] = t < tokens ? __ldg(inputScales + (size_t)t * groups + group) : 0.0f;
+            }
+        }
+        if (group + 1 < groups) {
+            loadGroup(group + 1);
+        }
+        __syncthreads();
+
+        int d[2][NTiles][2] = {};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        // Native sm_80+ m16n8k32 INT8 Tensor Core: 4x fewer MMA instructions & 2x peak throughput!
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int kOff0 = part * 8 + laneCol;
+            const int kOff1 = kOff0 + 4;
+            const int a0 = wSmem[rBase + laneRow][kOff0];
+            const int a1 = wSmem[rBase + 8 + laneRow][kOff0];
+            const int a2 = wSmem[rBase + laneRow][kOff1];
+            const int a3 = wSmem[rBase + 8 + laneRow][kOff1];
+            #pragma unroll
+            for (int nt = 0; nt < NTiles; ++nt) {
+                const int b0 = xSmem[tBase + nt * 8 + laneRow][kOff0];
+                const int b1 = xSmem[tBase + nt * 8 + laneRow][kOff1];
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32.satfinite "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+r"(d[0][nt][0]), "+r"(d[0][nt][1]), "+r"(d[1][nt][0]), "+r"(d[1][nt][1])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+#else
+        #pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            const int kOff = part * 4 + laneCol;
+            const int a0 = wSmem[rBase + laneRow][kOff];
+            const int a1 = wSmem[rBase + 8 + laneRow][kOff];
+            #pragma unroll
+            for (int nt = 0; nt < NTiles; ++nt) {
+                const int b = xSmem[tBase + nt * 8 + laneRow][kOff];
+                asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32.satfinite "
+                    "{%0, %1}, {%2}, {%3}, {%0, %1};"
+                    : "+r"(d[0][nt][0]), "+r"(d[0][nt][1]) : "r"(a0), "r"(b));
+                asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32.satfinite "
+                    "{%0, %1}, {%2}, {%3}, {%0, %1};"
+                    : "+r"(d[1][nt][0]), "+r"(d[1][nt][1]) : "r"(a1), "r"(b));
+            }
+        }
+#endif
+        const float ws0 = wsSmem[rBase + laneRow];
+        const float ws1 = wsSmem[rBase + 8 + laneRow];
+        #pragma unroll
+        for (int nt = 0; nt < NTiles; ++nt) {
+            const int tLocal = tBase + nt * 8 + laneCol * 2;
+            const float is0 = isSmem[tLocal];
+            const float is1 = isSmem[tLocal + 1];
+            acc[0][nt][0] = __fmaf_rn((float)d[0][nt][0], ws0 * is0, acc[0][nt][0]);
+            acc[0][nt][1] = __fmaf_rn((float)d[0][nt][1], ws0 * is1, acc[0][nt][1]);
+            acc[1][nt][0] = __fmaf_rn((float)d[1][nt][0], ws1 * is0, acc[1][nt][0]);
+            acc[1][nt][1] = __fmaf_rn((float)d[1][nt][1], ws1 * is1, acc[1][nt][1]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int nt = 0; nt < NTiles; ++nt) {
+        const int t0 = firstToken + tBase + nt * 8 + laneCol * 2;
+        const int t1 = t0 + 1;
+        if (r0 < rows) {
+            if (t0 < tokens) output[(size_t)t0 * rows + r0] = acc[0][nt][0];
+            if (t1 < tokens) output[(size_t)t1 * rows + r0] = acc[0][nt][1];
+        }
+        if (r1 < rows) {
+            if (t0 < tokens) output[(size_t)t0 * rows + r1] = acc[1][nt][0];
+            if (t1 < tokens) output[(size_t)t1 * rows + r1] = acc[1][nt][1];
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 3) void eos_delta_q4_project_rows128(
+        const unsigned char* packed, const signed char* input, const float* inputScales,
+        float* output, int rows, int cols, int tokens) {
+    delta_q4_project_tiled<8, 1, 8>(packed, input, inputScales, output, rows, cols, tokens);
 }
 
 // 8 lanes compute 1 row across 2 tokens simultaneously using coalesced 32-bit weight loads + __dp4a,
@@ -1415,7 +1587,7 @@ static __device__ __forceinline__ void delta_state_store(float* p, float v) { *p
 static __device__ __forceinline__ void delta_state_store(__half* p, float v) { *p = __float2half_rn(v); }
 
 // 2-warp (64-thread) DeltaNet recurrence: warp 0 holds rows 0..63, warp 1 holds rows 64..127.
-// Halves registers per thread (~96 regs, 0 spills -> 2x SM occupancy) and halves per-token loop iterations!
+// The two warps exchange partial sums and the prediction error once per token.
 template <typename StateT>
 static __device__ __forceinline__ void delta_recurrence_impl(
         const float* __restrict__ convolved, const float* __restrict__ queryKey,
@@ -1433,27 +1605,55 @@ static __device__ __forceinline__ void delta_recurrence_impl(
     #pragma unroll
     for (int i = 0; i < 64; ++i) state[i] = delta_state_load(matrix + i * 128);
 
-    __shared__ float qShared[128], kShared[128];
+    __shared__ __align__(8) float qShared[128], kShared[128];
     __shared__ float predHalf[32], projHalf[32], errShared[32];
-    volatile float* vq = qShared + rowBase;
-    volatile float* vk = kShared + rowBase;
-    for (int token = 0; token < tokens; ++token) {
-        const float* q = convolved + token * rows + qHead * 128;
+    float* const qStage = qShared + rowBase;
+    const volatile float* const vq = qStage;
+    float2 qNext;
+    float2 kNext;
+    float decayNext = 0.0f;
+    if (tokens > 0) {
+        const float* q = convolved + qHead * 128 + rowBase;
         const float* k = q + keyHeads * 128;
-        if (warp == 0) {
-            reinterpret_cast<float4*>(qShared)[lane] = reinterpret_cast<const float4*>(q)[lane];
-        } else {
-            reinterpret_cast<float4*>(kShared)[lane] = reinterpret_cast<const float4*>(k)[lane];
-        }
-        __syncthreads();
+        qNext = reinterpret_cast<const float2*>(q)[lane];
+        kNext = reinterpret_cast<const float2*>(k)[lane];
+        decayNext = __ldg(decay + head);
+    }
+    for (int token = 0; token < tokens; ++token) {
+        float* const kStage = kShared + rowBase;
+        const volatile float* const vk = kStage;
+
+        // Each warp stages and reads only its 64 rows of Q and K.
+        reinterpret_cast<float2*>(qStage)[lane] = qNext;
+        reinterpret_cast<float2*>(kStage)[lane] = kNext;
+        __syncwarp();
         const int weight = token * heads + head;
-        const float decayValue = decay[weight];
+        const float decayValue = decayNext;
+        float value = 0.0f;
+        float betaValue = 0.0f;
+        float queryKeyValue = 0.0f;
+        if (warp == 0) {
+            value = __ldg(convolved + token * rows + 2 * keyHeads * 128 + head * 128 + col);
+            betaValue = __ldg(beta + weight);
+            queryKeyValue = __ldg(queryKey + token * keyHeads + qHead);
+        }
+        if (token + 1 < tokens) {
+            const float* q = convolved + (token + 1) * rows + qHead * 128 + rowBase;
+            const float* k = q + keyHeads * 128;
+            qNext = reinterpret_cast<const float2*>(q)[lane];
+            kNext = reinterpret_cast<const float2*>(k)[lane];
+            decayNext = __ldg(decay + (token + 1) * heads + head);
+        }
         float pred = 0.0f, proj = 0.0f;
+        // The update reuses K after the error exchange. Keep it in registers
+        // so the next token can reuse the warp's shared memory directly.
+        float key[64];
         #pragma unroll
         for (int i = 0; i < 64; ++i) {
             const float s = state[i] * decayValue;
             state[i] = s;
-            pred += vk[i] * s;
+            key[i] = vk[i];
+            pred += key[i] * s;
             proj += vq[i] * s;
         }
         if (warp == 1) {
@@ -1465,16 +1665,15 @@ static __device__ __forceinline__ void delta_recurrence_impl(
         if (warp == 0) {
             const float prediction = pred + predHalf[lane];
             const float projected = proj + projHalf[lane];
-            const float value = convolved[token * rows + 2 * keyHeads * 128 + head * 128 + col];
-            error = (value - prediction) * beta[weight];
-            output[weight * 128 + col] = projected + queryKey[token * keyHeads + qHead] * error;
+            error = (value - prediction) * betaValue;
+            output[weight * 128 + col] = projected + queryKeyValue * error;
             errShared[lane] = error;
         }
         __syncthreads();
+        // The next partial-sum barrier orders these reads before reuse of errShared.
         if (warp == 1) error = errShared[lane];
         #pragma unroll
-        for (int i = 0; i < 64; ++i) state[i] += vk[i] * error;
-        __syncthreads();
+        for (int i = 0; i < 64; ++i) state[i] += key[i] * error;
     }
     #pragma unroll
     for (int i = 0; i < 64; ++i) delta_state_store(matrix + i * 128, state[i]);
@@ -1969,16 +2168,122 @@ extern "C" __global__ void eos_delta_output_gate(float* __restrict__ output, con
     }
 }
 
-#include "qwen4_prefill_ops.cuh"
-#include "qwen4_sparse_kv.cuh"
-#include "qwen4_shared_expert.cuh"
-#include "qwen4_router.cuh"
-#include "qwen4_decode_ple.cuh"
-#include "qwen4_vocab_greedy.cuh"
-#include "qwen4_draft_work.cuh"
-#include "qwen4_lora.cuh"
+#include "recurrent_moe_prefill_ops.cuh"
+#include "recurrent_moe_sparse_kv.cuh"
+#include "recurrent_moe_shared_expert.cuh"
+#include "recurrent_moe_router.cuh"
+#include "recurrent_moe_decode_ple.cuh"
+#include "recurrent_moe_vocab_greedy.cuh"
+#include "recurrent_moe_draft_work.cuh"
+#include "recurrent_moe_lora.cuh"
 
-extern "C" __global__ void eos_qwen4_mtp_add_embedding(float* streams, const float* embedding, int hidden, int width) {
+extern "C" __global__ void eos_rmoe_mtp_add_embedding(float* streams, const float* embedding, int hidden, int width) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < width) streams[blockIdx.y * width + i] += embedding[blockIdx.y * hidden + i % hidden];
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Full-block RecurrentMoE up projection and residual mix. Each warp handles
+// 16 hidden columns and eight tokens across all four streams. The gate
+// values stay in registers, avoiding a 32 MiB write and read per mix.
+extern "C" __global__ __launch_bounds__(256, 3) void eos_rmoe_residual_warp4(const unsigned char* __restrict__ packed,
+        const signed char* __restrict__ input, const float* __restrict__ inputScales, const float* __restrict__ normed, float* __restrict__ mixed) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int firstCol = blockIdx.x * 16, firstToken = blockIdx.y * 64;
+    const int groups = 4;
+    const int rowWords = 32;
+    const int colWords = 64;
+    const unsigned int* packedU32 = reinterpret_cast<const unsigned int*>(packed);
+    const float* scales = reinterpret_cast<const float*>(packed + (size_t)8192 * (256 / 2));
+    const int* inputI32 = reinterpret_cast<const int*>(input);
+
+    __shared__ __align__(16) int wSmem[64][20];
+    __shared__ __align__(16) int xSmem[64][20];
+    __shared__ float wsSmem[64];
+    __shared__ float isSmem[64];
+
+    float acc[4][4] = {};
+    const int tBase = warp * 8;
+    const int laneRow = lane >> 2;
+    const int laneCol = lane & 3;
+
+    for (int group = 0; group < groups; ++group) {
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int idx = pass * 256 + tid;
+            const int r = idx >> 3;
+            const int w = idx & 7;
+            const int row = (r >> 4) * 2048 + blockIdx.x * 16 + (r & 15);
+            const unsigned int word = __ldg(packedU32 + (size_t)row * rowWords + group * 8 + w);
+            wSmem[r][w * 2] = signed_q4x4(word);
+            wSmem[r][w * 2 + 1] = signed_q4x4(word >> 16);
+        }
+        {
+            const int t = tid >> 2;
+            const int c = (tid & 3) * 4;
+            const int token = firstToken + t;
+            const int4 vx = __ldg(reinterpret_cast<const int4*>(inputI32 + (size_t)token * colWords + group * 16 + c));
+            *reinterpret_cast<int4*>(&xSmem[t][c]) = vx;
+        }
+        if (tid < 64) {
+            const int r = tid;
+            const int row = (r >> 4) * 2048 + blockIdx.x * 16 + (r & 15);
+            wsSmem[tid] = __ldg(scales + (size_t)row * groups + group);
+        } else if (tid < 128) {
+            const int t = firstToken + (tid - 64);
+            isSmem[tid - 64] = __ldg(inputScales + (size_t)t * groups + group);
+        }
+        __syncthreads();
+
+        int d[4][4] = {};
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int kOff0 = part * 8 + laneCol;
+            const int kOff1 = kOff0 + 4;
+            #pragma unroll
+            for (int stream = 0; stream < 4; ++stream) {
+                const int rBase = stream * 16;
+                const int a0 = wSmem[rBase + laneRow][kOff0];
+                const int a1 = wSmem[rBase + 8 + laneRow][kOff0];
+                const int a2 = wSmem[rBase + laneRow][kOff1];
+                const int a3 = wSmem[rBase + 8 + laneRow][kOff1];
+                const int b0 = xSmem[tBase + laneRow][kOff0];
+                const int b1 = xSmem[tBase + laneRow][kOff1];
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32.satfinite "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+r"(d[stream][0]), "+r"(d[stream][1]), "+r"(d[stream][2]), "+r"(d[stream][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+        const float is0 = isSmem[tBase + laneCol * 2];
+        const float is1 = isSmem[tBase + laneCol * 2 + 1];
+        #pragma unroll
+        for (int stream = 0; stream < 4; ++stream) {
+            const int rBase = stream * 16;
+            const float ws0 = wsSmem[rBase + laneRow];
+            const float ws1 = wsSmem[rBase + 8 + laneRow];
+            acc[stream][0] = __fmaf_rn((float)d[stream][0], ws0 * is0, acc[stream][0]);
+            acc[stream][1] = __fmaf_rn((float)d[stream][1], ws0 * is1, acc[stream][1]);
+            acc[stream][2] = __fmaf_rn((float)d[stream][2], ws1 * is0, acc[stream][2]);
+            acc[stream][3] = __fmaf_rn((float)d[stream][3], ws1 * is1, acc[stream][3]);
+        }
+        if (group + 1 < groups) __syncthreads();
+    }
+
+    #pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        const int rowOff = laneRow + ((sub >> 1) & 1) * 8;
+        const int tokOff = laneCol * 2 + (sub & 1);
+        const int column = firstCol + rowOff;
+        const int token = firstToken + tBase + tokOff;
+        float sum = 0.0f;
+        #pragma unroll
+        for (int stream = 0; stream < 4; ++stream) {
+            const int index = (token * 4 + stream) * 2048 + column;
+            sum += sigmoid(acc[stream][sub]) * normed[index];
+        }
+        mixed[token * 2048 + column] = sum * 0.25f;
+    }
+}
+#endif

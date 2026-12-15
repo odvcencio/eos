@@ -44,8 +44,13 @@ type ResidentExpertExecutor interface {
 	ForwardResident(layer int, dst, input []float32, routes []ExpertRoute) error
 }
 
+// Softcap configures SwiGLU activation caps.
+type ResidentSoftcapExecutor interface {
+	SetSoftcaps(gateSoftcap, upSoftcap float32) error
+}
+
 // MaxResidentExpertPrefillBlock bounds the temporary memory for resident prefill.
-const MaxResidentExpertPrefillBlock = 512
+const MaxResidentExpertPrefillBlock = 1024
 
 // ResidentExpertBlockExecutor evaluates token-major inputs and routes for one layer.
 type ResidentExpertBlockExecutor interface {

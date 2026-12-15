@@ -54,6 +54,7 @@ static void close_library(vkmm_library lib) { dlclose(lib); }
     X(CmdBindDescriptorSets) \
     X(CmdPushConstants) \
     X(CmdDispatch) \
+    X(CmdCopyBuffer) \
     X(CmdPipelineBarrier) \
     X(QueueSubmit) \
     X(QueueWaitIdle) \
@@ -79,9 +80,13 @@ struct vkmm_device {
     VkPhysicalDeviceMemoryProperties memory;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
-    VkPipeline pipeline;
+    VkPipeline pipeline, rowwise, decoder;
     VkDescriptorPool pool;
     VkDescriptorSet set;
+    VkDescriptorPool decoder_pool;
+    VkDescriptorSet *decoder_sets;
+    uint32_t decoder_set_count;
+    vkmm_buffer *readback;
     VkCommandPool commands;
     VkCommandBuffer cmd;
 };
@@ -108,6 +113,11 @@ void vkmm_close(vkmm_device *d) {
     if (!d) return;
     if (d->commands) d->DestroyCommandPool(d->device, d->commands, NULL);
     if (d->pool) d->DestroyDescriptorPool(d->device, d->pool, NULL);
+    if (d->decoder_pool) d->DestroyDescriptorPool(d->device, d->decoder_pool, NULL);
+    free(d->decoder_sets);
+    vkmm_free(d, d->readback);
+    if (d->decoder) d->DestroyPipeline(d->device, d->decoder, NULL);
+    if (d->rowwise) d->DestroyPipeline(d->device, d->rowwise, NULL);
     if (d->pipeline) d->DestroyPipeline(d->device, d->pipeline, NULL);
     if (d->layout) d->DestroyPipelineLayout(d->device, d->layout, NULL);
     if (d->set_layout) d->DestroyDescriptorSetLayout(d->device, d->set_layout, NULL);
@@ -160,6 +170,7 @@ static int select_device(vkmm_device *d, VkPhysicalDevice *physical, uint32_t *f
             *family = q;
             best = score;
             memcpy(limits->name, props.deviceName, sizeof(limits->name));
+            limits->device_type = props.deviceType;
             limits->max_buffer_bytes = props.limits.maxStorageBufferRange;
             memcpy(limits->max_groups, props.limits.maxComputeWorkGroupCount, sizeof(limits->max_groups));
             break;
@@ -168,6 +179,31 @@ static int select_device(vkmm_device *d, VkPhysicalDevice *physical, uint32_t *f
     }
     free(devices);
     return 0;
+}
+
+static int init_pipeline(vkmm_device *d, const uint32_t *code, size_t bytes,
+                         VkPipeline *target, vkmm_error *error) {
+    VkShaderModule module;
+    VkShaderModuleCreateInfo shader = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = bytes, .pCode = code};
+    CHECK(CreateShaderModule(d->device, &shader, NULL, &module));
+    VkComputePipelineCreateInfo pipeline = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"},
+        .layout = d->layout};
+    VkResult status = d->CreateComputePipelines(d->device, 0, 1, &pipeline, NULL, target);
+    d->DestroyShaderModule(d->device, module, NULL);
+    if (status != VK_SUCCESS) return fail(error, "vkCreateComputePipelines", status);
+    return 0;
+}
+
+int vkmm_enable_rowwise(vkmm_device *d, const uint32_t *code, size_t bytes, vkmm_error *error) {
+    if (d->rowwise) return 0;
+    return init_pipeline(d, code, bytes, &d->rowwise, error);
+}
+
+int vkmm_enable_decoder(vkmm_device *d, const uint32_t *code, size_t bytes, vkmm_error *error) {
+    return init_pipeline(d, code, bytes, &d->decoder, error);
 }
 
 static int init_compute(vkmm_device *d, VkPhysicalDevice physical, uint32_t family,
@@ -188,22 +224,12 @@ static int init_compute(vkmm_device *d, VkPhysicalDevice physical, uint32_t fami
     VkDescriptorSetLayoutCreateInfo set_layout = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = 3, .pBindings = bindings};
     CHECK(CreateDescriptorSetLayout(d->device, &set_layout, NULL, &d->set_layout));
-    VkPushConstantRange push = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = sizeof(vkmm_layout)};
+    VkPushConstantRange push = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = sizeof(eos_decoder_params)};
     VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &d->set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
     CHECK(CreatePipelineLayout(d->device, &layout, NULL, &d->layout));
 
-    VkShaderModule module;
-    VkShaderModuleCreateInfo shader = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = bytes, .pCode = code};
-    CHECK(CreateShaderModule(d->device, &shader, NULL, &module));
-    VkComputePipelineCreateInfo pipeline = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"},
-        .layout = d->layout};
-    VkResult status = d->CreateComputePipelines(d->device, 0, 1, &pipeline, NULL, &d->pipeline);
-    d->DestroyShaderModule(d->device, module, NULL);
-    if (status != VK_SUCCESS) return fail(error, "vkCreateComputePipelines", status);
+    if (init_pipeline(d, code, bytes, &d->pipeline, error)) return -1;
 
     VkDescriptorPoolSize size = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 3};
     VkDescriptorPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -266,27 +292,30 @@ static VkMappedMemoryRange mapped_range(vkmm_buffer *buf) {
     return (VkMappedMemoryRange){.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = buf->memory, .size = UINT64_MAX};
 }
 
-static int init_buffer(vkmm_device *d, vkmm_buffer *buf, const float *data, vkmm_error *error) {
+static int init_buffer(vkmm_device *d, vkmm_buffer *buf, const void *data, VkMemoryPropertyFlags memory, vkmm_error *error) {
     VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = buf->size, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        .size = buf->size, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     CHECK(CreateBuffer(d->device, &info, NULL, &buf->buffer));
     VkMemoryRequirements req;
     d->GetBufferMemoryRequirements(d->device, buf->buffer, &req);
     uint32_t type = UINT32_MAX;
     for (uint32_t i = 0; i < d->memory.memoryTypeCount; ++i) {
         VkMemoryPropertyFlags flags = d->memory.memoryTypes[i].propertyFlags;
-        if (!(req.memoryTypeBits & (1u << i)) || !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+        if (!(req.memoryTypeBits & (1u << i)) || !(flags & memory)) continue;
         type = i;
+        if (memory == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) break;
         if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) {
             buf->coherent = 1;
             break;
         }
     }
-    if (type == UINT32_MAX) return fail(error, "no host-visible storage buffer memory", VK_ERROR_FEATURE_NOT_PRESENT);
+    if (type == UINT32_MAX) return fail(error, "no compatible Vulkan buffer memory", VK_ERROR_FEATURE_NOT_PRESENT);
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = type};
     CHECK(AllocateMemory(d->device, &alloc, NULL, &buf->memory));
     CHECK(BindBufferMemory(d->device, buf->buffer, buf->memory, 0));
+    if (memory == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) return 0;
     CHECK(MapMemory(d->device, buf->memory, 0, UINT64_MAX, 0, &buf->mapping));
     if (data) {
         memcpy(buf->mapping, data, buf->size);
@@ -298,11 +327,11 @@ static int init_buffer(vkmm_device *d, vkmm_buffer *buf, const float *data, vkmm
     return 0;
 }
 
-int vkmm_alloc(vkmm_device *d, size_t bytes, const float *data, vkmm_buffer **out, vkmm_error *error) {
+static int alloc_buffer(vkmm_device *d, size_t bytes, const void *data, VkMemoryPropertyFlags memory, vkmm_buffer **out, vkmm_error *error) {
     vkmm_buffer *buf = calloc(1, sizeof(*buf));
     if (!buf) return fail(error, "buffer context", VK_ERROR_OUT_OF_HOST_MEMORY);
     buf->size = bytes;
-    if (init_buffer(d, buf, data, error)) {
+    if (init_buffer(d, buf, data, memory, error)) {
         vkmm_free(d, buf);
         return -1;
     }
@@ -310,26 +339,35 @@ int vkmm_alloc(vkmm_device *d, size_t bytes, const float *data, vkmm_buffer **ou
     return 0;
 }
 
-int vkmm_run(vkmm_device *d, vkmm_buffer *left, vkmm_buffer *right, vkmm_buffer *out,
-             vkmm_layout layout, uint32_t batches, float *result, vkmm_error *error) {
+int vkmm_alloc(vkmm_device *d, size_t bytes, const float *data, vkmm_buffer **out, vkmm_error *error) {
+    return alloc_buffer(d, bytes, data, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, out, error);
+}
+
+static void write_descriptors(vkmm_device *d, VkDescriptorSet set, vkmm_buffer *left, vkmm_buffer *right, vkmm_buffer *out) {
     vkmm_buffer *buffers[] = {left, right, out};
     VkDescriptorBufferInfo infos[3];
     VkWriteDescriptorSet writes[3];
     for (uint32_t i = 0; i < 3; ++i) {
         infos[i] = (VkDescriptorBufferInfo){.buffer = buffers[i]->buffer, .range = buffers[i]->size};
         writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = d->set, .dstBinding = i, .descriptorCount = 1,
+            .dstSet = set, .dstBinding = i, .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &infos[i]};
     }
-    CHECK(ResetCommandPool(d->device, d->commands, 0));
     d->UpdateDescriptorSets(d->device, 3, writes, 0, NULL);
+}
+
+static int run_grid(vkmm_device *d, VkPipeline pipeline, vkmm_buffer *left,
+                    vkmm_buffer *right, vkmm_buffer *out, vkmm_layout layout,
+                    uint32_t x, uint32_t y, uint32_t z, float *result, vkmm_error *error) {
+    CHECK(ResetCommandPool(d->device, d->commands, 0));
+    write_descriptors(d, d->set, left, right, out);
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(BeginCommandBuffer(d->cmd, &begin));
-    d->CmdBindPipeline(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->pipeline);
+    d->CmdBindPipeline(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     d->CmdBindDescriptorSets(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->layout, 0, 1, &d->set, 0, NULL);
     d->CmdPushConstants(d->cmd, d->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(layout), &layout);
-    d->CmdDispatch(d->cmd, (layout.cols + 7)/8, (layout.rows + 7)/8, batches);
+    d->CmdDispatch(d->cmd, x, y, z);
     VkMemoryBarrier readback = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     d->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -343,5 +381,143 @@ int vkmm_run(vkmm_device *d, vkmm_buffer *left, vkmm_buffer *right, vkmm_buffer 
         CHECK(InvalidateMappedMemoryRanges(d->device, 1, &range));
     }
     memcpy(result, out->mapping, out->size);
+    return 0;
+}
+
+int vkmm_run(vkmm_device *d, vkmm_buffer *left, vkmm_buffer *right, vkmm_buffer *out,
+             vkmm_layout layout, uint32_t batches, float *result, vkmm_error *error) {
+    return run_grid(d, d->pipeline, left, right, out, layout, (layout.cols + 7)/8,
+                    (layout.rows + 7)/8, batches, result, error);
+}
+
+int vkmm_run_rowwise(vkmm_device *d, vkmm_buffer *in, vkmm_buffer *out,
+                     vkmm_layout layout, float *result, vkmm_error *error) {
+    return run_grid(d, d->rowwise, in, in, out, layout, layout.rows, 1, 1, result, error);
+}
+
+static int begin_commands(vkmm_device *d, vkmm_error *error) {
+    CHECK(ResetCommandPool(d->device, d->commands, 0));
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    CHECK(BeginCommandBuffer(d->cmd, &begin));
+    return 0;
+}
+
+static int submit_commands(vkmm_device *d, vkmm_error *error) {
+    CHECK(EndCommandBuffer(d->cmd));
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &d->cmd};
+    CHECK(QueueSubmit(d->queue, 1, &submit, 0));
+    CHECK(QueueWaitIdle(d->queue));
+    return 0;
+}
+
+static void memory_barrier(vkmm_device *d, VkPipelineStageFlags from_stage, VkPipelineStageFlags to_stage,
+                           VkAccessFlags from_access, VkAccessFlags to_access) {
+    VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = from_access, .dstAccessMask = to_access};
+    d->CmdPipelineBarrier(d->cmd, from_stage, to_stage, 0, 1, &barrier, 0, NULL, 0, NULL);
+}
+
+static int upload_buffer(vkmm_device *d, vkmm_buffer *src, vkmm_buffer *dst, vkmm_error *error) {
+    if (begin_commands(d, error)) return -1;
+    VkBufferCopy copy = {.size = dst->size};
+    d->CmdCopyBuffer(d->cmd, src->buffer, dst->buffer, 1, &copy);
+    memory_barrier(d, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    return submit_commands(d, error);
+}
+
+int vkmm_alloc_device(vkmm_device *d, size_t bytes, const void *data, vkmm_buffer **out, vkmm_error *error) {
+    vkmm_buffer *buffer = NULL, *staging = NULL;
+    int rc = alloc_buffer(d, bytes, NULL, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &buffer, error);
+    if (!rc && data) {
+        rc = alloc_buffer(d, bytes, data, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &staging, error);
+        if (!rc) rc = upload_buffer(d, staging, buffer, error);
+        vkmm_free(d, staging);
+    }
+    if (rc) {
+        vkmm_free(d, buffer);
+        return rc;
+    }
+    *out = buffer;
+    return 0;
+}
+
+static int prepare_decoder_sets(vkmm_device *d, uint32_t count, vkmm_error *error) {
+    if (count <= d->decoder_set_count) return 0;
+    VkDescriptorSetLayout *layouts = calloc(count, sizeof(*layouts));
+    VkDescriptorSet *sets = calloc(count, sizeof(*sets));
+    VkDescriptorPool pool = 0;
+    VkResult status = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!layouts || !sets) goto cleanup;
+    VkDescriptorPoolSize size = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = count * 3};
+    VkDescriptorPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = count, .poolSizeCount = 1, .pPoolSizes = &size};
+    status = d->CreateDescriptorPool(d->device, &info, NULL, &pool);
+    if (status != VK_SUCCESS) goto cleanup;
+    for (uint32_t i = 0; i < count; ++i) layouts[i] = d->set_layout;
+    VkDescriptorSetAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = pool, .descriptorSetCount = count, .pSetLayouts = layouts};
+    status = d->AllocateDescriptorSets(d->device, &alloc, sets);
+    if (status == VK_SUCCESS) {
+        if (d->decoder_pool) d->DestroyDescriptorPool(d->device, d->decoder_pool, NULL);
+        free(d->decoder_sets);
+        d->decoder_pool = pool;
+        d->decoder_sets = sets;
+        d->decoder_set_count = count;
+        free(layouts);
+        return 0;
+    }
+cleanup:
+    if (pool) d->DestroyDescriptorPool(d->device, pool, NULL);
+    free(sets);
+    free(layouts);
+    return fail(error, "decoder descriptors", status);
+}
+
+int vkmm_run_decoder(vkmm_device *d, const vkmm_decoder_group *groups, uint32_t group_count,
+                     const eos_decoder_dispatch *steps, size_t count, size_t offset, size_t bytes,
+                     float *result, vkmm_error *error) {
+    if (prepare_decoder_sets(d, group_count, error)) return -1;
+    if (bytes && (!d->readback || d->readback->size < bytes)) {
+        vkmm_buffer *readback = NULL;
+        if (vkmm_alloc(d, bytes, NULL, &readback, error)) return -1;
+        vkmm_free(d, d->readback);
+        d->readback = readback;
+    }
+    if (begin_commands(d, error)) return -1;
+    for (uint32_t i = 0; i < group_count; ++i)
+        write_descriptors(d, d->decoder_sets[i], groups[i].weights, groups[i].scratch, groups[i].kv);
+    d->CmdBindPipeline(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->decoder);
+    uint32_t last_set = UINT32_MAX;
+    for (size_t i = 0; i < count; ++i) {
+        const eos_decoder_dispatch *step = &steps[i];
+        if (step->set != last_set) {
+            d->CmdBindDescriptorSets(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->layout, 0, 1,
+                                     &d->decoder_sets[step->set], 0, NULL);
+            last_set = step->set;
+        }
+        d->CmdPushConstants(d->cmd, d->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(step->params), &step->params);
+        d->CmdDispatch(d->cmd, step->x, step->y, 1);
+        memory_barrier(d, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
+    if (bytes) {
+        memory_barrier(d, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferCopy copy = {.srcOffset = offset, .size = bytes};
+        d->CmdCopyBuffer(d->cmd, groups[0].scratch->buffer, d->readback->buffer, 1, &copy);
+        memory_barrier(d, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    }
+    if (submit_commands(d, error)) return -1;
+    if (bytes) {
+        if (!d->readback->coherent) {
+            VkMappedMemoryRange range = mapped_range(d->readback);
+            CHECK(InvalidateMappedMemoryRanges(d->device, 1, &range));
+        }
+        memcpy(result, d->readback->mapping, bytes);
+    }
     return 0;
 }

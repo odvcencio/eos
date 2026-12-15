@@ -1,0 +1,28 @@
+{
+  "inkling": {
+    "repo": "thinkingmachines/Inkling-2-Mini-Base",
+    "revision": "b733a3f3232b24bf3f8015d80ca16705d972d40a",
+    "file": "model-00001-of-00001.safetensors",
+    "tensor": "model.llm.embed.weight",
+    "shape": [
+      201024,
+      2304
+    ],
+    "sha256": "181ae48318b7bbbd33dd291979a63fb9af3ad185152b4834ad04e7c5e820ecbb",
+    "tokenizer": "tokenizer.json",
+    "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+  },
+  "qwen4": {
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+    "file": "model-00032-of-00033.safetensors",
+    "tensor": "model.language_model.embed_tokens.weight",
+    "shape": [
+      248320,
+      2048
+    ],
+    "sha256": "41b6777e2a8fa54ce5ba8b9884b61841a76184cc5d9e5c68cbc62f4036f53bb2",
+    "tokenizer": "tokenizer-compat/tokenizer.json",
+    "tokenizer_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+  }
+}

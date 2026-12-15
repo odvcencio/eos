@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"m31labs.dev/eos/internal/qwen4checkpoint"
+	"m31labs.dev/eos/internal/moecheckpoint"
 	eosruntime "m31labs.dev/eos/runtime"
 	"m31labs.dev/eos/runtime/backend"
 )
@@ -63,7 +63,9 @@ func runServe(args []string) error {
 	var modelSpecs repeatableStringFlag
 	var lmSpecs repeatableStringFlag
 	var upstreamSpecs repeatableStringFlag
+	var embedLoraPaths csvStringFlag
 	fs.Var(&modelSpecs, "model", "embedder model spec: <alias|path.mll> or <name=alias|path.mll> (repeatable)")
+	fs.Var(&embedLoraPaths, "lora", "optional .needle LoRA adapter path for decoder embedders (repeatable or comma-separated)")
 	fs.Var(&lmSpecs, "lm", "causal LM spec: <alias|path.mll> or <name=alias|path.mll> (repeatable)")
 	fs.Var(&upstreamSpecs, "lm-upstream", "local OpenAI LM as alias=http://127.0.0.1:port (repeatable)")
 	modelsDir := fs.String("models-dir", "", "optional directory of .mll models to auto-load when --model and --lm are omitted")
@@ -71,58 +73,84 @@ func runServe(args []string) error {
 	listenAddr := fs.String("listen", "127.0.0.1:8080", "TCP HTTP listen address (empty to disable TCP when --unix is set)")
 	unixSock := fs.String("unix", "", "optional Unix domain socket path")
 	batchSize := fs.Int("batch-size", 64, "maximum microbatch size per forward pass")
+	embeddingCacheMiB := fs.Int64("embedding-cache-mib", 0, "shared memory budget in MiB for repeated embedding inputs (0 disables caching)")
 	maxBatchWait := fs.Duration("max-batch-wait", 0, "optional coalescing wait window after an idle arrival before dispatching")
 	maxLength := fs.Int("max-length", 0, "optional max sequence length override")
 	needleIndexPath := fs.String("needle-index", "", "optional needle.idx path to enable POST /v1/delegate and GET /v1/needles")
 	bundlePath := fs.String("bundle", "", "optional attested consumer bundle directory (loads base LM, embedder, needle index, and hardware defaults)")
 	hostOnly := fs.Bool("host-only", false, "force CPU host execution")
 	lmBackend := fs.String("lm-backend", "", "require a causal LM backend: auto, cpu, cuda, metal, or vulkan")
-	qwen4Cache := fs.String("qwen4-cache", "", "serve the selected Qwen4 checkpoint prepared in this cache")
-	qwen4CheckpointName := fs.String("qwen4-checkpoint", "stock", "serve the pinned stock or obliterated Qwen4 checkpoint")
-	qwen4Packing := fs.String("qwen4-expert-format", "q4", "prepared Qwen4 expert layout: q4 or tq3")
-	qwen4Storage := fs.String("qwen4-expert-storage", "gpu", "Qwen4 expert bank location: gpu, host, or disk")
-	qwen4Dense := fs.String("qwen4-dense-format", "q4", "Qwen4 CPU projection precision: f32, q8, or q4")
-	qwen4Head := fs.String("qwen4-vocab-head", "cpu", "Qwen4 vocabulary projection backend: cpu, gpu, cuda, metal, or vulkan (resident Q4)")
-	qwen4Prefill := fs.Int("qwen4-prefill-block", 1, fmt.Sprintf("Qwen4 prompt tokens per expert batch: 1 to %d (requires resident TQ3 above 1)", backend.MaxResidentExpertPrefillBlock))
-	qwen4ExpertTile := fs.Int("qwen4-prefill-expert-tile", 4, "routed tokens that share a TQ3 prefill weight tile: 4, 8, or 16")
-	qwen4DeltaPrefill := fs.String("qwen4-delta-prefill", "cpu", "Qwen4 DeltaNet prompt block backend: cpu, gpu, cuda, metal, or vulkan")
-	qwen4ResidualPrefill := fs.String("qwen4-residual-prefill", "cpu", "Qwen4 residual mixing prompt backend: cpu, gpu, cuda, metal, or vulkan")
-	qwen4IndexedPrefill := fs.String("qwen4-indexed-prefill", "cpu", "Qwen4 indexed attention prompt backend: cpu, gpu, cuda, metal, or vulkan")
-	qwen4DenseDecode := fs.String("qwen4-dense-decode", "cpu", "Qwen4 dense decode backend: cpu, gpu, cuda, metal, or vulkan")
-	qwen4Shared := fs.String("qwen4-shared-experts", "cpu", "Qwen4 shared expert backend: cpu or resident BF16 gpu/cuda/metal/vulkan")
-	qwen4RouterPrefill := fs.String("qwen4-router-prefill", "cpu", "Qwen4 block router projection backend: cpu or resident BF16 gpu/cuda/metal/vulkan")
-	qwen4RouterDecode := fs.String("qwen4-router-decode", "cpu", "Qwen4 decode router backend: cpu, gpu, cuda, metal, or vulkan with resident layers")
-	qwen4DecodeGraph := fs.Bool("qwen4-decode-graph", false, "replay the resident Qwen4 GPU decode stack as a graph/command buffer")
-	qwen4DeviceReadout := fs.Bool("qwen4-device-readout", false, "select greedy/top-K tokens on device inside the resident Qwen4 decode stack")
-	qwen4PromptLookup := fs.Bool("qwen4-prompt-lookup", false, "verify request-local token repeats with resident Qwen4 greedy decoding")
-	qwen4MTPCache := fs.String("qwen4-mtp-cache", "", "draft greedy completions with the stock Qwen4 MTP layer prepared in this cache")
-	qwen4MTPTokens := fs.Int("qwen4-mtp-tokens", 1, "maximum draft tokens per stock Qwen4 MTP verification block")
-	qwen4DFlashDir := fs.String("qwen4-dflash-dir", "", "draft greedy completions with a DFlash2 block-diffusion checkpoint directory (config.json + model.safetensors)")
-	qwen4DFlashFormat := fs.String("qwen4-dflash-format", "bf16", "DFlash2 backbone weight precision: bf16, q4mlp, q4, nvfp4, nvfp4mlp, or nvfp4q4")
-	qwen4DFlashBlock := fs.Int("qwen4-dflash-block", 0, "override DFlash2 verification block size (0 uses checkpoint block_size, e.g. 8)")
-	qwen4DFlashAdaptive := fs.String("qwen4-dflash-adaptive", "auto", "adaptive DFlash2 block width + confidence early-trim: auto (on when block=0), true, or false")
-	qwen4DFlashVocabLimit := fs.Int("qwen4-dflash-vocab-limit", 0, "shortlist top-N vocab rows for DFlash2 draft head (0 keeps full vocabulary)")
-	qwen4DFlashTree := fs.String("qwen4-dflash-tree", "off", "DFlash2 1-fork / 2-branch speculative tree verification: off, auto, or 1fork")
-	qwen4DFlashPromptLookup := fs.Bool("qwen4-dflash-prompt-lookup", true, "bypass DFlash2 drafting with 0ms prompt-lookup when >= 4 tokens match")
-	qwen4SharedFormat := fs.String("qwen4-shared-format", "bf16", "resident Qwen4 shared expert weight format: bf16, q4, or nvfp4")
-	qwen4BatchDFlash := fs.Bool("qwen4-batch-dflash", false, "enable round-robin DFlash2 speculation across concurrent active scheduler requests")
-	qwen4PLEWorkers := fs.Int("qwen4-ple-prefetch-workers", 0, "prefetch missing Qwen4 n-gram rows in parallel (0 disables it)")
-	qwen4ResidentPrefill := fs.String("qwen4-resident-prefill", "cpu", "Qwen4 fresh prompt prefill: cpu orchestration or gpu/cuda/metal/vulkan resident prompt state")
-	qwen4PrefixCache := fs.Int("qwen4-prefix-cache-mib", 0, "host MiB for Qwen4 prompt-state reuse (0 disables it)")
-	qwen4MaxBatch := fs.Int("qwen4-max-batch", 0, "maximum concurrent Qwen4 decode sequences (0 = auto up to backend limit, 1 = serial)")
-	qwen4FP16State := fs.String("qwen4-fp16-state", "", "FP16 decode state storage: off, kv, delta, or all (empty keeps env/default)")
-	qwen4KVFormat := fs.String("qwen4-kv-format", "", "Qwen4 GPU KV cache quantization format: fp32, fp16, q8, or q4 (empty keeps env/default)")
-	qwen4EmbeddingCache := fs.Int("qwen4-embedding-cache-mib", 0, "host MiB for immutable Qwen4 token and PLE embedding rows")
-	qwen4Device := fs.Int("qwen4-device", 0, "CUDA device ordinal for Qwen4 experts")
-	qwen4Norm := fs.Int("qwen4-tq3-norm-bytes", 0, "TQ3 norm storage: 0 chooses by free VRAM, 1 uses 8-bit log norms, 4 uses FP32")
-	qwen4ExpertUVALayers := fs.Int("qwen4-expert-uva-layers", -1, "CUDA routed expert layers to place in pinned-host UVA zero-copy memory (-1 = auto when free VRAM headroom < 3.875 GiB, 0 = all VRAM, N = last N layers)")
-	qwen4ExpertUVABanks := fs.Int("qwen4-expert-uva-banks", 0, "CUDA routed expert banks (102.8 MiB down / 205.5 MiB gate in TQ3) to spill down-first into pinned-host UVA memory (0 = use --qwen4-expert-uva-layers)")
-	qwen4Profile := fs.String("qwen4-profile", "auto", "Qwen4 GPU preset: auto, resident, or conservative")
-	qwen4DefaultTTC := fs.String("qwen4-default-ttc", "", "default Qwen4 TTC profile on base alias: off, auto, think, max, best_of_n:N[:verifier], tree_search:N[:verifier], or adaptive:N[:threshold]")
-	qwen4AdaptiveEntropy := fs.Float64("qwen4-adaptive-entropy", eosruntime.DefaultQwen4AdaptiveEntropyThreshold, "Shannon entropy threshold (nats) for adaptive TTC mid-stream D2D escalation")
+	recurrentMoECache := fs.String("recurrent-moe-cache", "", "serve the selected RecurrentMoE checkpoint prepared in this cache")
+	recurrentMoECheckpointName := fs.String("recurrent-moe-checkpoint", "", "optional alias label for the served RecurrentMoE checkpoint")
+	recurrentMoEModel := fs.String("recurrent-moe-model", "", "optional checkpoint model owner/repo[@rev] for RecurrentMoE")
+	recurrentMoERevision := fs.String("recurrent-moe-revision", "", "optional checkpoint revision for RecurrentMoE")
+	recurrentMoEPacking := fs.String("recurrent-moe-expert-format", "q4", "prepared RecurrentMoE expert layout: q4 or tq3")
+	recurrentMoEStorage := fs.String("recurrent-moe-expert-storage", "gpu", "RecurrentMoE expert bank location: gpu, host, or disk")
+	recurrentMoEDense := fs.String("recurrent-moe-dense-format", "q4", "RecurrentMoE CPU projection precision: f32, q8, or q4")
+	recurrentMoEHead := fs.String("recurrent-moe-vocab-head", "cpu", "RecurrentMoE vocabulary projection backend: cpu, gpu, cuda, metal, or vulkan (resident Q4)")
+	recurrentMoEPrefill := fs.Int("recurrent-moe-prefill-block", 1, fmt.Sprintf("RecurrentMoE prompt tokens per expert batch: 1 to %d (requires resident TQ3 above 1)", backend.MaxResidentExpertPrefillBlock))
+	recurrentMoEExpertTile := fs.Int("recurrent-moe-prefill-expert-tile", 4, "routed tokens that share a CUDA TQ3 prefill weight tile: 4, 8, 16, 32, or 40")
+	recurrentMoEDeltaPrefill := fs.String("recurrent-moe-delta-prefill", "cpu", "RecurrentMoE DeltaNet prompt block backend: cpu, gpu, cuda, metal, or vulkan")
+	recurrentMoEResidualPrefill := fs.String("recurrent-moe-residual-prefill", "cpu", "RecurrentMoE residual mixing prompt backend: cpu, gpu, cuda, metal, or vulkan")
+	recurrentMoEIndexedPrefill := fs.String("recurrent-moe-indexed-prefill", "cpu", "RecurrentMoE indexed attention prompt backend: cpu, gpu, cuda, metal, or vulkan")
+	recurrentMoEDenseDecode := fs.String("recurrent-moe-dense-decode", "cpu", "RecurrentMoE dense decode backend: cpu, gpu, cuda, metal, or vulkan")
+	recurrentMoEShared := fs.String("recurrent-moe-shared-experts", "cpu", "RecurrentMoE shared expert backend: cpu or resident BF16 gpu/cuda/metal/vulkan")
+	recurrentMoERouterPrefill := fs.String("recurrent-moe-router-prefill", "cpu", "RecurrentMoE block router projection backend: cpu or resident BF16 gpu/cuda/metal/vulkan")
+	recurrentMoERouterDecode := fs.String("recurrent-moe-router-decode", "cpu", "RecurrentMoE decode router backend: cpu, gpu, cuda, metal, or vulkan with resident layers")
+	recurrentMoEDecodeGraph := fs.Bool("recurrent-moe-decode-graph", false, "replay the resident RecurrentMoE GPU decode stack as a graph/command buffer")
+	recurrentMoEDeviceReadout := fs.Bool("recurrent-moe-device-readout", false, "select greedy/top-K tokens on device inside the resident RecurrentMoE decode stack")
+	recurrentMoEPromptLookup := fs.Bool("recurrent-moe-prompt-lookup", false, "verify request-local token repeats with resident RecurrentMoE greedy decoding")
+	recurrentMoEMTPCache := fs.String("recurrent-moe-mtp-cache", "", "draft greedy completions with the stock RecurrentMoE MTP layer prepared in this cache")
+	recurrentMoEMTPTokens := fs.Int("recurrent-moe-mtp-tokens", 1, "maximum draft tokens per stock RecurrentMoE MTP verification block")
+	recurrentMoEDFlashDir := fs.String("recurrent-moe-dflash-dir", "", "draft greedy completions with a DFlash2 block-diffusion checkpoint directory (config.json + model.safetensors)")
+	recurrentMoEDFlashFormat := fs.String("recurrent-moe-dflash-format", "bf16", "DFlash2 backbone weight precision: bf16, q4mlp, q4, nvfp4, nvfp4mlp, or nvfp4q4")
+	recurrentMoEDFlashBlock := fs.Int("recurrent-moe-dflash-block", 0, "override DFlash2 verification block size (0 uses checkpoint block_size, e.g. 8)")
+	recurrentMoEDFlashAdaptive := fs.String("recurrent-moe-dflash-adaptive", "auto", "adaptive DFlash2 block width + confidence early-trim: auto (on when block=0), true, or false")
+	recurrentMoEDFlashVocabLimit := fs.Int("recurrent-moe-dflash-vocab-limit", 0, "shortlist top-N vocab rows for DFlash2 draft head (0 keeps full vocabulary)")
+	recurrentMoEDFlashTree := fs.String("recurrent-moe-dflash-tree", "off", "DFlash2 1-fork / 2-branch speculative tree verification: off, auto, or 1fork")
+	recurrentMoEDFlashPromptLookup := fs.Bool("recurrent-moe-dflash-prompt-lookup", true, "bypass DFlash2 drafting with 0ms prompt-lookup when >= 4 tokens match")
+	recurrentMoESharedFormat := fs.String("recurrent-moe-shared-format", "bf16", "resident RecurrentMoE shared expert weight format: bf16, q4, or nvfp4")
+	recurrentMoEBatchDFlash := fs.Bool("recurrent-moe-batch-dflash", false, "enable round-robin DFlash2 speculation across concurrent active scheduler requests")
+	recurrentMoEPLEWorkers := fs.Int("recurrent-moe-ple-prefetch-workers", 0, "prefetch missing RecurrentMoE n-gram rows in parallel (0 disables it)")
+	recurrentMoEResidentPrefill := fs.String("recurrent-moe-resident-prefill", "cpu", "RecurrentMoE fresh prompt prefill: cpu orchestration or gpu/cuda/metal/vulkan resident prompt state")
+	recurrentMoEEvidenceAdapter := fs.String("recurrent-moe-evidence-adapter", "", "trained numeric evidence adapter for serial constrained RecurrentMoE")
+	recurrentMoESemanticAdapter := fs.String("recurrent-moe-semantic-adapter", "", "trained string-span copy attention for serial constrained RecurrentMoE")
+	recurrentMoETraceIn := fs.String("recurrent-moe-trace-in", "", "offline verified RecurrentMoE teacher trajectories (no server is started)")
+	recurrentMoETraceOut := fs.String("recurrent-moe-trace-out", "", "new JSONL file for teacher-forced RecurrentMoE readout states")
+	recurrentMoESharedPrefix := fs.Bool("recurrent-moe-shared-prefix", false, "interleave two agents on one persistent resident prefix (requires --recurrent-moe-continuation-cache)")
+	recurrentMoEContinuationCache := fs.Bool("recurrent-moe-continuation-cache", false, "move the last resident session to the next matching turn without cloning (serial, requires a positive prefix cache budget)")
+	recurrentMoEPrefixCache := fs.Int("recurrent-moe-prefix-cache-mib", 0, "host MiB for RecurrentMoE prompt-state reuse (0 disables it)")
+	recurrentMoEMaxBatch := fs.Int("recurrent-moe-max-batch", 0, "maximum concurrent RecurrentMoE decode sequences (0 = auto up to backend limit, 1 = serial)")
+	recurrentMoEInterleavePrefill := fs.Bool("recurrent-moe-interleave-prefill", false, "advance active decodes between prompt blocks to shorten stalls at the cost of prompt latency")
+	recurrentMoEFP16State := fs.String("recurrent-moe-fp16-state", "", "FP16 decode state storage: off, kv, delta, or all (empty keeps env/default)")
+	recurrentMoEKVFormat := fs.String("recurrent-moe-kv-format", "", "RecurrentMoE GPU KV cache quantization format: fp32, fp16, q8, or q4 (empty keeps env/default)")
+	recurrentMoEEmbeddingCache := fs.Int("recurrent-moe-embedding-cache-mib", 0, "host MiB for immutable RecurrentMoE token and PLE embedding rows")
+	recurrentMoEDevice := fs.Int("recurrent-moe-device", 0, "CUDA device ordinal for RecurrentMoE experts")
+	recurrentMoENorm := fs.Int("recurrent-moe-tq3-norm-bytes", 0, "TQ3 norm storage: 0 chooses by free VRAM, 1 uses 8-bit log norms, 4 uses FP32")
+	recurrentMoEExpertUVALayers := fs.Int("recurrent-moe-expert-uva-layers", -1, "CUDA routed expert layers to place in pinned-host UVA zero-copy memory (-1 = auto when free VRAM headroom < 3.875 GiB, 0 = all VRAM, N = last N layers)")
+	recurrentMoEExpertUVABanks := fs.Int("recurrent-moe-expert-uva-banks", 0, "CUDA routed expert banks to spill down-first into pinned-host UVA memory. Compact TQ3 uses 98 MiB per down bank and 196 MiB per gate/up bank. Set 0 to use --recurrent-moe-expert-uva-layers.")
+	recurrentMoEProfile := fs.String("recurrent-moe-profile", "auto", "RecurrentMoE GPU preset: auto, resident, or conservative")
+	recurrentMoEDefaultTTC := fs.String("recurrent-moe-default-ttc", "", "default RecurrentMoE TTC profile on base alias: off, auto, think, max, best_of_n:N[:verifier], tree_search:N[:verifier], or adaptive:N[:threshold]")
+	recurrentMoEAdaptiveEntropy := fs.Float64("recurrent-moe-adaptive-entropy", eosruntime.DefaultRecurrentMoEAdaptiveEntropyThreshold, "Shannon entropy threshold (nats) for adaptive TTC mid-stream D2D escalation")
+	moeDirFlag := fs.String("moe-dir", "", "serve a Class 2 LoopedMoE checkpoint directory (config.json + safetensors)")
+	moeAliasFlag := fs.String("moe-alias", "", "optional alias label for the --moe-dir checkpoint")
+	moeBackendFlag := fs.String("moe-backend", "auto", "LoopedMoE expert backend: auto|cuda|metal|vulkan|cpu")
+	moeExpertFormatFlag := fs.String("moe-expert-format", "tq3", "prepared LoopedMoE expert layout: tq3 or q4")
+	moeKVFormatFlag := fs.String("moe-kv-format", "fp32", "LoopedMoE KV cache format: fp32, q8, or q4")
+	moeNeedleFlag := fs.String("moe-needle", "", "optional .eosn v3 needle adapter for --moe-dir")
+	moeSpeculativeFlag := fs.String("moe-speculative", "off", "LoopedMoE speculative decoding: off, prompt, loop, or auto")
 	warmup := fs.Bool("warmup", true, "warm up models before accepting HTTP requests")
+	// Preserve existing Qwen4 scripts after generalizing the backend name.
+	fs.VisitAll(func(f *flag.Flag) {
+		if suffix, ok := strings.CutPrefix(f.Name, "recurrent-moe-"); ok {
+			fs.Var(f.Value, "qwen4-"+suffix, "alias for --"+f.Name)
+		}
+	})
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *embeddingCacheMiB < 0 || *embeddingCacheMiB > math.MaxInt64>>20 {
+		return fmt.Errorf("--embedding-cache-mib must be a non-negative MiB budget that fits in int64 bytes")
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("usage: eos serve [--model alias|name=path.mll]... [--lm alias|name=path.mll]... [--models-dir dir] [--default-model alias] [--listen 127.0.0.1:8080] [--unix /tmp/eos.sock]")
@@ -154,168 +182,273 @@ func runServe(args []string) error {
 			*defaultModel = lmAlias
 		}
 	}
-	qwen4Backend := ""
-	qwen4HostOnly := *hostOnly || strings.EqualFold(strings.TrimSpace(*lmBackend), "cpu")
-	if *qwen4Cache != "" {
-		resolved, err := resolveQwen4Backend(*lmBackend, *hostOnly, runtime.GOOS, nil)
+	// Class 2 LoopedMoE (--moe-dir) pre-detection. Recurrent checkpoints
+	// detected here are delegated to the RecurrentMoE serving path below.
+	openedLoopedMoE := make(map[string]eosruntime.LoopedMoEServerModel)
+	var moeSource *moecheckpoint.Source
+	var moeNeedleObj *eosruntime.MoENeedleV3
+	var moePacking backend.ExpertPacking
+	var moeKVFmt eosruntime.LoopedKVFormat
+	var moeSpecCfg eosruntime.LoopedSpeculativeConfig
+	moeDirValue := strings.TrimSpace(*moeDirFlag)
+	moeAliasValue := strings.TrimSpace(*moeAliasFlag)
+	moeBackendValue := strings.ToLower(strings.TrimSpace(*moeBackendFlag))
+	if moeDirValue != "" {
+		packing, perr := parseMoEExpertFormat(*moeExpertFormatFlag)
+		if perr != nil {
+			return fmt.Errorf("invalid --moe-expert-format: %w", perr)
+		}
+		moePacking = packing
+		kvFmt, kerr := parseMoEKVFormat(*moeKVFormatFlag)
+		if kerr != nil {
+			return fmt.Errorf("invalid --moe-kv-format: %w", kerr)
+		}
+		moeKVFmt = kvFmt
+		specCfg, _, serr := parseMoESpeculative(*moeSpeculativeFlag)
+		if serr != nil {
+			return fmt.Errorf("invalid --moe-speculative: %w", serr)
+		}
+		moeSpecCfg = specCfg
+		if _, rerr := resolveMoEBackend(moeBackendValue, *hostOnly, runtime.GOOS, nil); rerr != nil {
+			return rerr
+		}
+		if moeAliasValue == "" {
+			moeAliasValue = filepath.Base(moeDirValue)
+		}
+		class, derr := moecheckpoint.DetectSourceClass(context.Background(), moecheckpoint.OpenOptions{Dir: moeDirValue})
+		if derr != nil {
+			return fmt.Errorf("detect --moe-dir %q: %w", moeDirValue, derr)
+		}
+		if class == eosruntime.InferenceClassRecurrentSparseMoE {
+			if strings.TrimSpace(*moeNeedleFlag) != "" {
+				return fmt.Errorf("--moe-needle is a LoopedMoE (.eosn v3) adapter; use the RecurrentMoE serving flags for recurrent checkpoints")
+			}
+			if *recurrentMoECache == "" {
+				*recurrentMoECache = moeDirValue
+				if strings.TrimSpace(*recurrentMoECheckpointName) == "" {
+					*recurrentMoECheckpointName = moeAliasValue
+				}
+				if strings.TrimSpace(*lmBackend) == "" {
+					*lmBackend = moeBackendValue
+				}
+			} else if strings.TrimSpace(*recurrentMoECache) != moeDirValue {
+				return fmt.Errorf("--moe-dir %q detects a RecurrentSparseMoE checkpoint; serve it with --recurrent-moe-cache instead", moeDirValue)
+			}
+		} else {
+			if class != "" && class != eosruntime.InferenceClassLoopedHybridMoE {
+				return fmt.Errorf("--moe-dir %q: unsupported inference class %s", moeDirValue, class)
+			}
+			needle, nerr := loadMoENeedle(*moeNeedleFlag)
+			if nerr != nil {
+				return nerr
+			}
+			moeNeedleObj = needle
+			source, serr2 := moecheckpoint.OpenLocal(context.Background(), moeDirValue)
+			if serr2 != nil {
+				return fmt.Errorf("open --moe-dir %q: %w", moeDirValue, serr2)
+			}
+			moeSource = source
+		}
+	} else if strings.TrimSpace(*moeNeedleFlag) != "" || moeAliasValue != "" {
+		return fmt.Errorf("--moe-needle and --moe-alias require --moe-dir")
+	}
+	recurrentMoEBackend := ""
+	recurrentMoEHostOnly := *hostOnly || strings.EqualFold(strings.TrimSpace(*lmBackend), "cpu")
+	if *recurrentMoECache != "" {
+		resolved, err := resolveRecurrentMoEBackend(*lmBackend, *hostOnly, runtime.GOOS, nil)
 		if err != nil {
 			return err
 		}
-		qwen4Backend = resolved
-		qwen4HostOnly = resolved == "cpu"
+		recurrentMoEBackend = resolved
+		recurrentMoEHostOnly = resolved == "cpu"
 	}
-	var qwen4Checkpoint qwen4checkpoint.Checkpoint
-	if *qwen4Cache != "" {
-		checkpoint, err := qwen4checkpoint.Resolve(*qwen4CheckpointName)
-		if err != nil {
-			return err
+	recurrentMoEOpenOpts := moecheckpoint.OpenOptions{Model: strings.TrimSpace(*recurrentMoEModel), Revision: strings.TrimSpace(*recurrentMoERevision), Dir: strings.TrimSpace(*recurrentMoECache)}
+	if *recurrentMoECache == "" && (*recurrentMoEModel != "" || *recurrentMoERevision != "" || *recurrentMoECheckpointName != "") {
+		return fmt.Errorf("--recurrent-moe-model, --recurrent-moe-revision, and --recurrent-moe-checkpoint require --recurrent-moe-cache")
+	}
+	recurrentMoEAlias := strings.TrimSpace(*recurrentMoECheckpointName)
+	if *recurrentMoECache != "" {
+		legacyQwen := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "qwen4-cache" {
+				legacyQwen = true
+			}
+		})
+		if legacyQwen && recurrentMoEOpenOpts.Model == "" && recurrentMoEOpenOpts.Revision == "" {
+			cp, err := legacyQwenCheckpoint(recurrentMoEAlias)
+			if err != nil {
+				return err
+			}
+			recurrentMoEAlias = cp.Alias
+			recurrentMoEOpenOpts.Model, recurrentMoEOpenOpts.Revision = cp.Model, cp.Revision
+			recurrentMoEOpenOpts.Dir = legacyQwenDir(recurrentMoEOpenOpts.Dir, cp.Revision)
+			if *recurrentMoEMTPCache != "" {
+				*recurrentMoEMTPCache = legacyQwenDir(*recurrentMoEMTPCache, cp.Revision)
+			}
 		}
-		qwen4Checkpoint = checkpoint
-	} else if *qwen4CheckpointName != "stock" {
-		return fmt.Errorf("--qwen4-checkpoint requires --qwen4-cache")
 	}
-	if *qwen4Cache == "" && *qwen4Head != "cpu" {
-		return fmt.Errorf("--qwen4-vocab-head requires --qwen4-cache")
+	if recurrentMoEAlias == "" && strings.TrimSpace(*recurrentMoECache) != "" {
+		recurrentMoEAlias = filepath.Base(strings.TrimSpace(*recurrentMoECache))
 	}
-	if *qwen4Cache == "" && *qwen4Prefill != 1 {
-		return fmt.Errorf("--qwen4-prefill-block requires --qwen4-cache")
+	if *recurrentMoECache == "" && *recurrentMoEHead != "cpu" {
+		return fmt.Errorf("--recurrent-moe-vocab-head requires --recurrent-moe-cache")
 	}
-	if *qwen4ExpertTile != 4 && *qwen4ExpertTile != 8 && *qwen4ExpertTile != 16 {
-		return fmt.Errorf("--qwen4-prefill-expert-tile must be 4, 8, or 16")
+	if *recurrentMoECache == "" && *recurrentMoEPrefill != 1 {
+		return fmt.Errorf("--recurrent-moe-prefill-block requires --recurrent-moe-cache")
 	}
-	if *qwen4ExpertTile != 4 && (*qwen4Cache == "" || *qwen4Prefill < 2) {
-		return fmt.Errorf("--qwen4-prefill-expert-tile 8 or 16 requires Qwen4 block prefill")
+	switch *recurrentMoEExpertTile {
+	case 4, 8, 16, 32, 40:
+	default:
+		return fmt.Errorf("--recurrent-moe-prefill-expert-tile must be 4, 8, 16, 32, or 40")
 	}
-	if *qwen4Cache == "" && (*qwen4DeltaPrefill != "cpu" || *qwen4ResidualPrefill != "cpu" || *qwen4IndexedPrefill != "cpu") {
-		return fmt.Errorf("Qwen4 dense prefill flags require --qwen4-cache")
+	if *recurrentMoEExpertTile != 4 && (*recurrentMoECache == "" || *recurrentMoEPrefill < 2) {
+		return fmt.Errorf("--recurrent-moe-prefill-expert-tile above 4 requires RecurrentMoE block prefill")
 	}
-	if *qwen4Cache == "" && *qwen4DenseDecode != "cpu" {
-		return fmt.Errorf("--qwen4-dense-decode requires --qwen4-cache")
+	if *recurrentMoECache == "" && (*recurrentMoEDeltaPrefill != "cpu" || *recurrentMoEResidualPrefill != "cpu" || *recurrentMoEIndexedPrefill != "cpu") {
+		return fmt.Errorf("RecurrentMoE dense prefill flags require --recurrent-moe-cache")
 	}
-	if *qwen4Cache == "" && *qwen4Shared != "cpu" {
-		return fmt.Errorf("--qwen4-shared-experts requires --qwen4-cache")
+	if *recurrentMoECache == "" && *recurrentMoEDenseDecode != "cpu" {
+		return fmt.Errorf("--recurrent-moe-dense-decode requires --recurrent-moe-cache")
 	}
-	if *qwen4Cache == "" && *qwen4RouterPrefill != "cpu" {
-		return fmt.Errorf("--qwen4-router-prefill requires --qwen4-cache")
+	if *recurrentMoECache == "" && *recurrentMoEShared != "cpu" {
+		return fmt.Errorf("--recurrent-moe-shared-experts requires --recurrent-moe-cache")
 	}
-	if *qwen4Cache == "" && *qwen4RouterDecode != "cpu" {
-		return fmt.Errorf("--qwen4-router-decode requires --qwen4-cache")
+	if *recurrentMoECache == "" && *recurrentMoERouterPrefill != "cpu" {
+		return fmt.Errorf("--recurrent-moe-router-prefill requires --recurrent-moe-cache")
 	}
-	if *qwen4DecodeGraph && (*qwen4Cache == "" || !isQwen4GPUStage(*qwen4RouterDecode)) {
-		return fmt.Errorf("--qwen4-decode-graph requires --qwen4-cache and --qwen4-router-decode gpu/cuda/metal/vulkan")
+	if *recurrentMoECache == "" && *recurrentMoERouterDecode != "cpu" {
+		return fmt.Errorf("--recurrent-moe-router-decode requires --recurrent-moe-cache")
 	}
-	if *qwen4DeviceReadout && (!*qwen4DecodeGraph || !isQwen4GPUStage(*qwen4Head)) {
-		return fmt.Errorf("--qwen4-device-readout requires --qwen4-decode-graph and --qwen4-vocab-head gpu/cuda/metal/vulkan")
+	if *recurrentMoEDecodeGraph && (*recurrentMoECache == "" || !isRecurrentMoEGPUStage(*recurrentMoERouterDecode)) {
+		return fmt.Errorf("--recurrent-moe-decode-graph requires --recurrent-moe-cache and --recurrent-moe-router-decode gpu/cuda/metal/vulkan")
 	}
-	profileModeEarly := strings.ToLower(strings.TrimSpace(*qwen4Profile))
-	allStagesDefaultEarly := *qwen4Head == "cpu" && *qwen4Shared == "cpu" && *qwen4RouterPrefill == "cpu" &&
-		*qwen4DeltaPrefill == "cpu" && *qwen4ResidualPrefill == "cpu" && *qwen4IndexedPrefill == "cpu" &&
-		*qwen4DenseDecode == "cpu" && *qwen4RouterDecode == "cpu" && *qwen4ResidentPrefill == "cpu" &&
-		*qwen4Prefill <= 1
-	willPromoteResident := *qwen4Cache != "" && !qwen4HostOnly && *qwen4Storage == "gpu" &&
-		strings.EqualFold(*qwen4Packing, "tq3") && strings.EqualFold(*qwen4Dense, "q4") &&
+	if *recurrentMoEDeviceReadout && (!*recurrentMoEDecodeGraph || !isRecurrentMoEGPUStage(*recurrentMoEHead)) {
+		return fmt.Errorf("--recurrent-moe-device-readout requires --recurrent-moe-decode-graph and --recurrent-moe-vocab-head gpu/cuda/metal/vulkan")
+	}
+	profileModeEarly := strings.ToLower(strings.TrimSpace(*recurrentMoEProfile))
+	allStagesDefaultEarly := *recurrentMoEHead == "cpu" && *recurrentMoEShared == "cpu" && *recurrentMoERouterPrefill == "cpu" &&
+		*recurrentMoEDeltaPrefill == "cpu" && *recurrentMoEResidualPrefill == "cpu" && *recurrentMoEIndexedPrefill == "cpu" &&
+		*recurrentMoEDenseDecode == "cpu" && *recurrentMoERouterDecode == "cpu" && *recurrentMoEResidentPrefill == "cpu" &&
+		*recurrentMoEPrefill <= 1
+	willPromoteResident := *recurrentMoECache != "" && !recurrentMoEHostOnly && *recurrentMoEStorage == "gpu" &&
+		strings.EqualFold(*recurrentMoEPacking, "tq3") && strings.EqualFold(*recurrentMoEDense, "q4") &&
 		profileModeEarly != "conservative" &&
-		(profileModeEarly == "resident" || (allStagesDefaultEarly && (profileModeEarly == "auto" || qwen4Backend == "metal" || qwen4Backend == "vulkan")))
-	effDeviceReadout := *qwen4DeviceReadout || willPromoteResident
-	effResidentPrefill := isQwen4GPUStage(*qwen4ResidentPrefill) || willPromoteResident
-	effPrefillBlock := *qwen4Prefill
+		(profileModeEarly == "resident" || (allStagesDefaultEarly && (profileModeEarly == "auto" || recurrentMoEBackend == "metal" || recurrentMoEBackend == "vulkan")))
+	effDeviceReadout := *recurrentMoEDeviceReadout || willPromoteResident
+	effResidentPrefill := isRecurrentMoEGPUStage(*recurrentMoEResidentPrefill) || willPromoteResident
+	effPrefillBlock := *recurrentMoEPrefill
 	if willPromoteResident && effPrefillBlock < 2 {
 		effPrefillBlock = 64
 	}
-	if *qwen4PromptLookup && (!effDeviceReadout || !effResidentPrefill || *qwen4PrefixCache > 0) {
-		return fmt.Errorf("--qwen4-prompt-lookup requires GPU resident prefill, device readout, and a disabled prompt-state cache")
+	if *recurrentMoEPromptLookup && (!effDeviceReadout || !effResidentPrefill || *recurrentMoEPrefixCache > 0) {
+		return fmt.Errorf("--recurrent-moe-prompt-lookup requires GPU resident prefill, device readout, and a disabled prompt-state cache")
 	}
-	if *qwen4MTPCache != "" {
-		if *qwen4PromptLookup || *qwen4DFlashDir != "" || !effDeviceReadout || !effResidentPrefill || *qwen4PrefixCache > 0 ||
-			*qwen4MTPTokens < 1 || *qwen4MTPTokens > backend.Qwen4MaxDraftTokens || effPrefillBlock <= *qwen4MTPTokens {
-			return fmt.Errorf("stock Qwen4 MTP requires resident greedy readout, disabled prefix caching, prompt lookup, and DFlash2, and a draft width below the prefill block size (1–%d)", backend.Qwen4MaxDraftTokens)
+	if *recurrentMoEMTPCache != "" {
+		if *recurrentMoEPromptLookup || *recurrentMoEDFlashDir != "" || !effDeviceReadout || !effResidentPrefill || *recurrentMoEPrefixCache > 0 ||
+			*recurrentMoEMTPTokens < 1 || *recurrentMoEMTPTokens > backend.RecurrentMoEMaxDraftTokens || effPrefillBlock <= *recurrentMoEMTPTokens {
+			return fmt.Errorf("stock RecurrentMoE MTP requires resident greedy readout, disabled prefix caching, prompt lookup, and DFlash2, and a draft width below the prefill block size (1–%d)", backend.RecurrentMoEMaxDraftTokens)
 		}
 	} else {
-		*qwen4MTPTokens = 0
+		*recurrentMoEMTPTokens = 0
 	}
-	sharedFmt := strings.ToLower(strings.TrimSpace(*qwen4SharedFormat))
+	sharedFmt := strings.ToLower(strings.TrimSpace(*recurrentMoESharedFormat))
 	if sharedFmt != "bf16" && sharedFmt != "q4" && sharedFmt != "nvfp4" {
-		return fmt.Errorf("--qwen4-shared-format must be bf16, q4, or nvfp4")
+		return fmt.Errorf("--recurrent-moe-shared-format must be bf16, q4, or nvfp4")
 	}
-	dfTreeMode := strings.ToLower(strings.TrimSpace(*qwen4DFlashTree))
+	dfTreeMode := strings.ToLower(strings.TrimSpace(*recurrentMoEDFlashTree))
 	if dfTreeMode != "" && dfTreeMode != "off" && dfTreeMode != "auto" && dfTreeMode != "1fork" {
-		return fmt.Errorf("--qwen4-dflash-tree must be off, auto, or 1fork")
+		return fmt.Errorf("--recurrent-moe-dflash-tree must be off, auto, or 1fork")
 	}
-	if *qwen4DFlashVocabLimit < 0 {
-		return fmt.Errorf("--qwen4-dflash-vocab-limit must be >= 0")
+	if *recurrentMoEDFlashVocabLimit < 0 {
+		return fmt.Errorf("--recurrent-moe-dflash-vocab-limit must be >= 0")
 	}
-	if *qwen4DFlashDir != "" {
-		if *qwen4PromptLookup || !effDeviceReadout || !effResidentPrefill {
-			return fmt.Errorf("--qwen4-dflash-dir requires GPU resident prefill, device greedy readout, and disabled --qwen4-prompt-lookup")
+	if *recurrentMoEDFlashDir != "" {
+		if *recurrentMoEPromptLookup || !effDeviceReadout || !effResidentPrefill {
+			return fmt.Errorf("--recurrent-moe-dflash-dir requires GPU resident prefill, device greedy readout, and disabled --recurrent-moe-prompt-lookup")
 		}
-		if *qwen4DFlashBlock < 0 || *qwen4DFlashBlock > backend.Qwen4MaxDraftTokens+1 || (*qwen4DFlashBlock == 1) {
-			return fmt.Errorf("--qwen4-dflash-block must be 0 or between 2 and %d", backend.Qwen4MaxDraftTokens+1)
+		if *recurrentMoEDFlashBlock < 0 || *recurrentMoEDFlashBlock > backend.RecurrentMoEMaxDraftTokens+1 || (*recurrentMoEDFlashBlock == 1) {
+			return fmt.Errorf("--recurrent-moe-dflash-block must be 0 or between 2 and %d", backend.RecurrentMoEMaxDraftTokens+1)
 		}
-		dfFmt := strings.ToLower(strings.TrimSpace(*qwen4DFlashFormat))
+		dfFmt := strings.ToLower(strings.TrimSpace(*recurrentMoEDFlashFormat))
 		if dfFmt != "q4" && dfFmt != "q4mlp" && dfFmt != "bf16" && dfFmt != "nvfp4" && dfFmt != "nvfp4mlp" && dfFmt != "nvfp4q4" {
-			return fmt.Errorf("--qwen4-dflash-format must be bf16, q4mlp, q4, nvfp4, nvfp4mlp, or nvfp4q4")
+			return fmt.Errorf("--recurrent-moe-dflash-format must be bf16, q4mlp, q4, nvfp4, nvfp4mlp, or nvfp4q4")
 		}
-		dfAdapt := strings.ToLower(strings.TrimSpace(*qwen4DFlashAdaptive))
+		dfAdapt := strings.ToLower(strings.TrimSpace(*recurrentMoEDFlashAdaptive))
 		if dfAdapt != "" && dfAdapt != "auto" && dfAdapt != "true" && dfAdapt != "false" {
-			return fmt.Errorf("--qwen4-dflash-adaptive must be auto, true, or false")
+			return fmt.Errorf("--recurrent-moe-dflash-adaptive must be auto, true, or false")
 		}
 	}
-	if *qwen4PLEWorkers < 0 || *qwen4PLEWorkers > 8 || (*qwen4Cache == "" && *qwen4PLEWorkers != 0) {
-		return fmt.Errorf("--qwen4-ple-prefetch-workers requires --qwen4-cache and a worker count between 0 and 8")
+	if *recurrentMoEPLEWorkers < 0 || *recurrentMoEPLEWorkers > 8 || (*recurrentMoECache == "" && *recurrentMoEPLEWorkers != 0) {
+		return fmt.Errorf("--recurrent-moe-ple-prefetch-workers requires --recurrent-moe-cache and a worker count between 0 and 8")
 	}
-	if *qwen4Cache == "" && *qwen4ResidentPrefill != "cpu" {
-		return fmt.Errorf("--qwen4-resident-prefill requires --qwen4-cache")
+	if *recurrentMoECache == "" && *recurrentMoEResidentPrefill != "cpu" {
+		return fmt.Errorf("--recurrent-moe-resident-prefill requires --recurrent-moe-cache")
 	}
-	if *qwen4PrefixCache < 0 || *qwen4PrefixCache > math.MaxInt>>20 {
-		return fmt.Errorf("invalid --qwen4-prefix-cache-mib")
+	if *recurrentMoEEvidenceAdapter != "" && (*recurrentMoECache == "" || *recurrentMoETraceIn != "" || *recurrentMoEMaxBatch != 1) {
+		return fmt.Errorf("--recurrent-moe-evidence-adapter requires a RecurrentMoE cache and --recurrent-moe-max-batch 1, without tracing")
 	}
-	if *qwen4EmbeddingCache < 0 || *qwen4EmbeddingCache > math.MaxInt>>20 || (*qwen4Cache == "" && *qwen4EmbeddingCache != 0) {
-		return fmt.Errorf("--qwen4-embedding-cache-mib requires --qwen4-cache and a valid host MiB budget")
+	if *recurrentMoESemanticAdapter != "" && (*recurrentMoECache == "" || *recurrentMoETraceIn != "" || *recurrentMoEMaxBatch != 1 || *recurrentMoEEvidenceAdapter != "") {
+		return fmt.Errorf("--recurrent-moe-semantic-adapter requires a RecurrentMoE cache and --recurrent-moe-max-batch 1, without tracing or a numeric adapter")
 	}
-	if *qwen4Cache == "" && *qwen4PrefixCache != 0 {
-		return fmt.Errorf("--qwen4-prefix-cache-mib requires --qwen4-cache")
+	if (*recurrentMoETraceIn == "") != (*recurrentMoETraceOut == "") || (*recurrentMoETraceIn != "" && (!*recurrentMoESharedPrefix || *recurrentMoECache == "")) {
+		return fmt.Errorf("--recurrent-moe-trace-in and --recurrent-moe-trace-out require each other and --recurrent-moe-shared-prefix")
 	}
-	if *qwen4MaxBatch < 0 || *qwen4MaxBatch > 16 || (*qwen4Cache == "" && *qwen4MaxBatch != 0) {
-		return fmt.Errorf("--qwen4-max-batch requires --qwen4-cache and a value between 0 and 16")
+	if *recurrentMoESharedPrefix && !*recurrentMoEContinuationCache {
+		return fmt.Errorf("--recurrent-moe-shared-prefix requires --recurrent-moe-continuation-cache")
 	}
-	fp16StateMode := strings.ToLower(strings.TrimSpace(*qwen4FP16State))
+	if *recurrentMoEContinuationCache && (!effResidentPrefill || *recurrentMoEPrefixCache <= 0 || *recurrentMoEMaxBatch > 1 || *recurrentMoEDFlashDir != "") {
+		return fmt.Errorf("--recurrent-moe-continuation-cache requires resident prefill, positive --recurrent-moe-prefix-cache-mib, serial serving and DFlash off")
+	}
+	if *recurrentMoEPrefixCache < 0 || *recurrentMoEPrefixCache > math.MaxInt>>20 {
+		return fmt.Errorf("invalid --recurrent-moe-prefix-cache-mib")
+	}
+	if *recurrentMoEEmbeddingCache < 0 || *recurrentMoEEmbeddingCache > math.MaxInt>>20 || (*recurrentMoECache == "" && *recurrentMoEEmbeddingCache != 0) {
+		return fmt.Errorf("--recurrent-moe-embedding-cache-mib requires --recurrent-moe-cache and a valid host MiB budget")
+	}
+	if *recurrentMoECache == "" && *recurrentMoEPrefixCache != 0 {
+		return fmt.Errorf("--recurrent-moe-prefix-cache-mib requires --recurrent-moe-cache")
+	}
+	if *recurrentMoEMaxBatch < 0 || *recurrentMoEMaxBatch > 16 || (*recurrentMoECache == "" && *recurrentMoEMaxBatch != 0) {
+		return fmt.Errorf("--recurrent-moe-max-batch requires --recurrent-moe-cache and a value between 0 and 16")
+	}
+	fp16StateMode := strings.ToLower(strings.TrimSpace(*recurrentMoEFP16State))
 	if fp16StateMode != "" {
-		if *qwen4Cache == "" {
-			return fmt.Errorf("--qwen4-fp16-state requires --qwen4-cache")
+		if *recurrentMoECache == "" {
+			return fmt.Errorf("--recurrent-moe-fp16-state requires --recurrent-moe-cache")
 		}
 		switch fp16StateMode {
 		case "off", "kv", "delta", "all":
 		default:
-			return fmt.Errorf("--qwen4-fp16-state must be off, kv, delta, or all")
+			return fmt.Errorf("--recurrent-moe-fp16-state must be off, kv, delta, or all")
 		}
 	}
-	var kvFormatMode backend.Qwen4KVFormat
-	if rawKV := strings.TrimSpace(*qwen4KVFormat); rawKV != "" {
-		if *qwen4Cache == "" {
-			return fmt.Errorf("--qwen4-kv-format requires --qwen4-cache")
+	var kvFormatMode backend.RecurrentMoEKVFormat
+	if rawKV := strings.TrimSpace(*recurrentMoEKVFormat); rawKV != "" {
+		if *recurrentMoECache == "" {
+			return fmt.Errorf("--recurrent-moe-kv-format requires --recurrent-moe-cache")
 		}
-		parsedKV, err := backend.ParseQwen4KVFormat(rawKV)
+		parsedKV, err := backend.ParseRecurrentMoEKVFormat(rawKV)
 		if err != nil {
-			return fmt.Errorf("invalid --qwen4-kv-format: %w", err)
+			return fmt.Errorf("invalid --recurrent-moe-kv-format: %w", err)
 		}
 		kvFormatMode = parsedKV
 	}
-	qwen4ProfileMode := strings.ToLower(strings.TrimSpace(*qwen4Profile))
-	switch qwen4ProfileMode {
+	recurrentMoEProfileMode := strings.ToLower(strings.TrimSpace(*recurrentMoEProfile))
+	switch recurrentMoEProfileMode {
 	case "", "auto", "resident", "conservative":
 	default:
-		return fmt.Errorf("--qwen4-profile must be auto, resident, or conservative")
+		return fmt.Errorf("--recurrent-moe-profile must be auto, resident, or conservative")
 	}
-	if strings.TrimSpace(*qwen4DefaultTTC) != "" {
-		if *qwen4Cache == "" {
-			return fmt.Errorf("--qwen4-default-ttc requires --qwen4-cache")
+	if strings.TrimSpace(*recurrentMoEDefaultTTC) != "" {
+		if *recurrentMoECache == "" {
+			return fmt.Errorf("--recurrent-moe-default-ttc requires --recurrent-moe-cache")
 		}
-		if _, err := eosruntime.ParseQwen4DefaultTTC(*qwen4DefaultTTC, *qwen4AdaptiveEntropy); err != nil {
+		if _, err := eosruntime.ParseRecurrentMoEDefaultTTC(*recurrentMoEDefaultTTC, *recurrentMoEAdaptiveEntropy); err != nil {
 			return err
 		}
 	}
-	if *qwen4AdaptiveEntropy <= 0 {
-		return fmt.Errorf("--qwen4-adaptive-entropy must be > 0")
+	if *recurrentMoEAdaptiveEntropy <= 0 {
+		return fmt.Errorf("--recurrent-moe-adaptive-entropy must be > 0")
 	}
 
 	dir := *modelsDir
@@ -338,7 +471,7 @@ func runServe(args []string) error {
 		}
 		upstreams[alias] = address
 	}
-	if len(modelSpecs) == 0 && len(lmSpecs) == 0 && len(upstreams) == 0 && *qwen4Cache == "" {
+	if len(modelSpecs) == 0 && len(lmSpecs) == 0 && len(upstreams) == 0 && *recurrentMoECache == "" && moeSource == nil {
 		installed, err := eosruntime.ListInstalledModels(ctx, dir)
 		if err != nil {
 			return err
@@ -375,7 +508,7 @@ func runServe(args []string) error {
 
 	opened := make(map[string]eosruntime.Embedder, len(resolvedModels))
 	openedLMs := make(map[string]*eosruntime.PretrainedLMPackage, len(resolvedLMs))
-	openedQwen4 := make(map[string]eosruntime.Qwen4ServerModel)
+	openedRecurrentMoE := make(map[string]eosruntime.RecurrentMoEServerModel)
 	closeOpened := func() {
 		for _, emb := range opened {
 			_ = emb.Close()
@@ -385,7 +518,12 @@ func runServe(args []string) error {
 				pkg.Model.Close()
 			}
 		}
-		for _, model := range openedQwen4 {
+		for _, model := range openedRecurrentMoE {
+			if model.CloseDevice != nil {
+				_ = model.CloseDevice()
+			}
+		}
+		for _, model := range openedLoopedMoE {
 			if model.CloseDevice != nil {
 				_ = model.CloseDevice()
 			}
@@ -397,6 +535,9 @@ func runServe(args []string) error {
 	}
 	if *hostOnly {
 		openOpts = append(openOpts, eosruntime.WithHostOnly())
+	}
+	if len(embedLoraPaths) > 0 {
+		openOpts = append(openOpts, eosruntime.WithLoRAAdapters(embedLoraPaths...))
 	}
 	for alias, path := range resolvedModels {
 		emb, err := eosruntime.OpenEmbedder(ctx, path, openOpts...)
@@ -420,34 +561,37 @@ func runServe(args []string) error {
 		openedLMs[alias] = pkg
 	}
 
-	if *qwen4Cache != "" {
-		alias := qwen4Checkpoint.Alias
+	if *recurrentMoECache != "" {
+		alias := recurrentMoEAlias
 		if opened[alias] != nil || openedLMs[alias] != nil || upstreams[alias] != "" {
 			closeOpened()
-			return fmt.Errorf("duplicate Qwen4 alias %q", alias)
+			return fmt.Errorf("duplicate RecurrentMoE alias %q", alias)
 		}
-		model, err := openQwen4ServeModel(ctx, qwen4Checkpoint, *qwen4Cache, *qwen4Packing, *qwen4Storage, *qwen4Dense, *qwen4Head,
-			*qwen4Device, *maxLength, *qwen4Norm, qwen4PrefillConfig{block: *qwen4Prefill, expertTile: *qwen4ExpertTile, delta: *qwen4DeltaPrefill,
-				residual: *qwen4ResidualPrefill, indexed: *qwen4IndexedPrefill, decode: *qwen4DenseDecode, shared: *qwen4Shared,
+		model, err := openRecurrentMoEServeModel(ctx, recurrentMoEOpenOpts, recurrentMoEAlias, *recurrentMoEPacking, *recurrentMoEStorage, *recurrentMoEDense, *recurrentMoEHead,
+			*recurrentMoEDevice, *maxLength, *recurrentMoENorm, recurrentMoEPrefillConfig{block: *recurrentMoEPrefill, expertTile: *recurrentMoEExpertTile, delta: *recurrentMoEDeltaPrefill,
+				residual: *recurrentMoEResidualPrefill, indexed: *recurrentMoEIndexedPrefill, decode: *recurrentMoEDenseDecode, shared: *recurrentMoEShared,
 				sharedFormat: sharedFmt,
-				router:       *qwen4RouterPrefill, routerDecode: *qwen4RouterDecode, resident: *qwen4ResidentPrefill,
-				decodeGraph: *qwen4DecodeGraph, deviceReadout: *qwen4DeviceReadout, promptLookup: *qwen4PromptLookup,
-				mtpCache: *qwen4MTPCache, mtpTokens: *qwen4MTPTokens,
-				dflashDir: *qwen4DFlashDir, dflashFormat: strings.ToLower(strings.TrimSpace(*qwen4DFlashFormat)),
-				dflashBlock: *qwen4DFlashBlock, dflashAdaptive: strings.ToLower(strings.TrimSpace(*qwen4DFlashAdaptive)),
-				dflashVocabLimit: *qwen4DFlashVocabLimit, dflashTree: dfTreeMode, dflashPromptLookup: *qwen4DFlashPromptLookup, batchDFlash: *qwen4BatchDFlash,
-				hostOnly: qwen4HostOnly, gpuBackend: qwen4Backend, profile: qwen4ProfileMode, pleWorkers: *qwen4PLEWorkers,
-				embeddingCacheBytes: *qwen4EmbeddingCache << 20, expertUVALayers: *qwen4ExpertUVALayers, expertUVABanks: *qwen4ExpertUVABanks})
+				router:       *recurrentMoERouterPrefill, routerDecode: *recurrentMoERouterDecode, resident: *recurrentMoEResidentPrefill,
+				decodeGraph: *recurrentMoEDecodeGraph, deviceReadout: *recurrentMoEDeviceReadout, promptLookup: *recurrentMoEPromptLookup,
+				mtpCache: *recurrentMoEMTPCache, mtpTokens: *recurrentMoEMTPTokens,
+				dflashDir: *recurrentMoEDFlashDir, dflashFormat: strings.ToLower(strings.TrimSpace(*recurrentMoEDFlashFormat)),
+				dflashBlock: *recurrentMoEDFlashBlock, dflashAdaptive: strings.ToLower(strings.TrimSpace(*recurrentMoEDFlashAdaptive)),
+				dflashVocabLimit: *recurrentMoEDFlashVocabLimit, dflashTree: dfTreeMode, dflashPromptLookup: *recurrentMoEDFlashPromptLookup, batchDFlash: *recurrentMoEBatchDFlash,
+				hostOnly: recurrentMoEHostOnly, gpuBackend: recurrentMoEBackend, profile: recurrentMoEProfileMode, pleWorkers: *recurrentMoEPLEWorkers,
+				embeddingCacheBytes: *recurrentMoEEmbeddingCache << 20, expertUVALayers: *recurrentMoEExpertUVALayers, expertUVABanks: *recurrentMoEExpertUVABanks})
 		if err != nil {
 			closeOpened()
 			return err
 		}
-		model.PromptCacheBytes = *qwen4PrefixCache << 20
-		model.MaxBatch = *qwen4MaxBatch
-		model.DefaultTTC = strings.TrimSpace(*qwen4DefaultTTC)
-		model.AdaptiveEntropyThreshold = *qwen4AdaptiveEntropy
+		model.SharedPrefix = *recurrentMoESharedPrefix
+		model.ContinuationCache = *recurrentMoEContinuationCache
+		model.PromptCacheBytes = *recurrentMoEPrefixCache << 20
+		model.MaxBatch = *recurrentMoEMaxBatch
+		model.InterleavePrefill = *recurrentMoEInterleavePrefill
+		model.DefaultTTC = strings.TrimSpace(*recurrentMoEDefaultTTC)
+		model.AdaptiveEntropyThreshold = *recurrentMoEAdaptiveEntropy
 		effectiveFP16 := fp16StateMode
-		if effectiveFP16 == "" && strings.TrimSpace(os.Getenv("EOS_QWEN4_FP16_STATE")) == "" && qwen4ProfileMode == "resident" {
+		if effectiveFP16 == "" && strings.TrimSpace(os.Getenv("EOS_RECURRENT_MOE_FP16_STATE")) == "" && recurrentMoEProfileMode == "resident" {
 			effectiveFP16 = "all"
 		}
 		switch effectiveFP16 {
@@ -463,16 +607,78 @@ func runServe(args []string) error {
 		if kvFormatMode != "" {
 			if err := model.Decoder.SetKVFormat(kvFormatMode); err != nil {
 				closeOpened()
-				return fmt.Errorf("configure --qwen4-kv-format: %w", err)
+				return fmt.Errorf("configure --recurrent-moe-kv-format: %w", err)
 			}
 		}
 		if model.Decoder.SupportsSparseIndexer() {
 			kvFmt := model.Decoder.KVFormat()
 			kvKiBPerTok := float64(10*2*2*kvFmt.HeadBytes(256)+10*128/4*2) / 1024.0
-			fmt.Fprintf(os.Stderr, "Qwen4 resident context: max=%d tokens, kv_format=%s (%.2f KiB/tok), gpu_sparse_indexer=true\n",
+			fmt.Fprintf(os.Stderr, "RecurrentMoE resident context: max=%d tokens, kv_format=%s (%.2f KiB/tok), gpu_sparse_indexer=true\n",
 				model.Decoder.MaxResidentContext(), kvFmt, kvKiBPerTok)
 		}
-		openedQwen4[alias] = model
+		openedRecurrentMoE[alias] = model
+		recurrentMoERevisionValue := recurrentMoEOpenOpts.Revision
+		if recurrentMoERevisionValue == "" && (*recurrentMoEEvidenceAdapter != "" || *recurrentMoESemanticAdapter != "" || *recurrentMoETraceIn != "") {
+			src, err := moecheckpoint.OpenRecurrent(ctx, recurrentMoEOpenOpts)
+			if err != nil {
+				closeOpened()
+				return err
+			}
+			recurrentMoERevisionValue = src.Revision
+		}
+		if *recurrentMoEEvidenceAdapter != "" {
+			if err := model.LoadEvidenceAdapter(*recurrentMoEEvidenceAdapter, recurrentMoERevisionValue); err != nil {
+				closeOpened()
+				return fmt.Errorf("load RecurrentMoE evidence adapter: %w", err)
+			}
+		}
+		if *recurrentMoESemanticAdapter != "" {
+			if err := model.LoadSemanticAdapter(*recurrentMoESemanticAdapter, recurrentMoERevisionValue); err != nil {
+				closeOpened()
+				return fmt.Errorf("load RecurrentMoE semantic adapter: %w", err)
+			}
+		}
+		if *recurrentMoETraceIn != "" {
+			defer closeOpened()
+			return model.TraceRecurrentMoEEvidence(ctx, recurrentMoERevisionValue, *recurrentMoETraceIn, *recurrentMoETraceOut)
+		}
+	}
+
+	if moeSource != nil {
+		alias := moeAliasValue
+		_, dupRecurrent := openedRecurrentMoE[alias]
+		if opened[alias] != nil || openedLMs[alias] != nil || dupRecurrent || upstreams[alias] != "" {
+			closeOpened()
+			return fmt.Errorf("duplicate MoE alias %q", alias)
+		}
+		dec, openedDev, _, oerr := openLoopedMoEDecoderFromSource(ctx, moeSource, moeBackendValue, 0, moePacking, eosruntime.WeightFormatQ4, moeKVFmt, 1, 0, *hostOnly)
+		if oerr != nil {
+			closeOpened()
+			return fmt.Errorf("open LoopedMoE checkpoint %q: %w", alias, oerr)
+		}
+		tok, terr := loadMoETokenizer(moeSource)
+		if terr != nil {
+			if openedDev.Close != nil {
+				_ = openedDev.Close()
+			}
+			closeOpened()
+			return fmt.Errorf("load LoopedMoE tokenizer for %q: %w", alias, terr)
+		}
+		if strings.TrimSpace(*defaultModel) == "" && len(openedLMs) == 0 && len(openedRecurrentMoE) == 0 && len(opened) == 0 && len(upstreams) == 0 {
+			*defaultModel = alias
+		}
+		openedLoopedMoE[alias] = eosruntime.LoopedMoEServerModel{
+			Name:          alias,
+			Decoder:       dec,
+			Tokenizer:     tok,
+			ActiveBackend: openedDev.ActiveBackend,
+			ExpertFormat:  string(moePacking),
+			KVFormat:      moeKVFmt,
+			MaxContext:    *maxLength,
+			Needle:        moeNeedleObj,
+			Speculative:   moeSpecCfg,
+			CloseDevice:   openedDev.Close,
+		}
 	}
 
 	var delegateEng *eosruntime.DelegateEngine
@@ -497,35 +703,35 @@ func runServe(args []string) error {
 			routeEmb = opened[aliases[0]]
 		}
 
-		// Prefer Qwen4 resident engine when --qwen4-cache is active (works across CUDA, Metal 4, and Vulkan 1.1)
+		// Prefer RecurrentMoE resident engine when --recurrent-moe-cache is active (works across CUDA, Metal 4, and Vulkan 1.1)
 		// unless --default-model explicitly selects a legacy .mll --lm model.
-		var qwen4Target *eosruntime.Qwen4ServerModel
-		if len(openedQwen4) > 0 {
+		var recurrentMoETarget *eosruntime.RecurrentMoEServerModel
+		if len(openedRecurrentMoE) > 0 {
 			if *defaultModel != "" {
-				if qm, ok := openedQwen4[*defaultModel]; ok {
-					qwen4Target = &qm
+				if qm, ok := openedRecurrentMoE[*defaultModel]; ok {
+					recurrentMoETarget = &qm
 				}
 			}
-			if qwen4Target == nil && (*defaultModel == "" || openedLMs[*defaultModel] == nil) {
-				aliases := make([]string, 0, len(openedQwen4))
-				for a := range openedQwen4 {
+			if recurrentMoETarget == nil && (*defaultModel == "" || openedLMs[*defaultModel] == nil) {
+				aliases := make([]string, 0, len(openedRecurrentMoE))
+				for a := range openedRecurrentMoE {
 					aliases = append(aliases, a)
 				}
 				sort.Strings(aliases)
-				qm := openedQwen4[aliases[0]]
-				qwen4Target = &qm
+				qm := openedRecurrentMoE[aliases[0]]
+				recurrentMoETarget = &qm
 			}
 		}
-		if qwen4Target != nil {
+		if recurrentMoETarget != nil {
 			delegateEng, err = eosruntime.NewDelegateEngine(eosruntime.DelegateEngineConfig{
-				Qwen4Model: qwen4Target.Decoder,
-				Tokenizer:  qwen4Target.Tokenizer,
-				Registry:   reg,
-				Embedder:   routeEmb,
+				RecurrentMoEModel: recurrentMoETarget.Decoder,
+				Tokenizer:         recurrentMoETarget.Tokenizer,
+				Registry:          reg,
+				Embedder:          routeEmb,
 			})
 			if err != nil {
 				closeOpened()
-				return fmt.Errorf("init Qwen4 delegate engine: %w", err)
+				return fmt.Errorf("init RecurrentMoE delegate engine: %w", err)
 			}
 			defer delegateEng.Close()
 		} else {
@@ -545,7 +751,7 @@ func runServe(args []string) error {
 			}
 			if basePkg == nil {
 				closeOpened()
-				return fmt.Errorf("--needle-index requires at least one --lm or --qwen4-cache model to run surgical delegation")
+				return fmt.Errorf("--needle-index requires at least one --lm or --recurrent-moe-cache model to run surgical delegation")
 			}
 			if _, portable := basePkg.Model.PortableDecoderStats(); portable {
 				closeOpened()
@@ -566,15 +772,17 @@ func runServe(args []string) error {
 		}
 	}
 	embedSrv, err := eosruntime.NewEmbedServer(ctx, eosruntime.EmbedServerConfig{
-		Models:       opened,
-		LMs:          openedLMs,
-		Qwen4LMs:     openedQwen4,
-		UpstreamLMs:  upstreams,
-		Delegate:     delegateEng,
-		DefaultModel: *defaultModel,
-		MaxBatchSize: *batchSize,
-		MaxBatchWait: *maxBatchWait,
-		Warmup:       *warmup,
+		Models:              opened,
+		LMs:                 openedLMs,
+		RecurrentMoELMs:     openedRecurrentMoE,
+		LoopedMoELMs:        openedLoopedMoE,
+		UpstreamLMs:         upstreams,
+		Delegate:            delegateEng,
+		DefaultModel:        *defaultModel,
+		MaxBatchSize:        *batchSize,
+		MaxBatchWait:        *maxBatchWait,
+		EmbeddingCacheBytes: *embeddingCacheMiB << 20,
+		Warmup:              *warmup,
 	})
 	if err != nil {
 		closeOpened()
@@ -594,8 +802,11 @@ func runServe(args []string) error {
 	for alias := range upstreams {
 		lmSummary = append(lmSummary, alias+"(upstream_openai)")
 	}
-	for alias, model := range openedQwen4 {
+	for alias, model := range openedRecurrentMoE {
 		lmSummary = append(lmSummary, fmt.Sprintf("%s(%s,%s)", alias, model.ActiveBackend, model.Packing))
+	}
+	for alias, model := range openedLoopedMoE {
+		lmSummary = append(lmSummary, fmt.Sprintf("%s(%s,%s)", alias, model.ActiveBackend, model.ExpertFormat))
 	}
 	sort.Strings(lmSummary)
 

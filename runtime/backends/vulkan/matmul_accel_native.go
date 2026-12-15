@@ -57,6 +57,47 @@ func vkError(f *C.vkmm_error) error { return fmt.Errorf("vulkan: %s", C.GoString
 func (a *matMulAccelerator) Backend() eosartifact.BackendKind { return eosartifact.BackendVulkan }
 func (a *matMulAccelerator) DeviceName() string               { return C.GoString(&a.limits.name[0]) }
 
+// DeviceType reports the driver's Vulkan physical-device classification.
+func (a *matMulAccelerator) DeviceType() string {
+	switch a.limits.device_type {
+	case 1:
+		return "integrated_gpu"
+	case 2:
+		return "discrete_gpu"
+	case 3:
+		return "virtual_gpu"
+	case 4:
+		return "cpu"
+	default:
+		return "other"
+	}
+}
+
+func (a *matMulAccelerator) HardwareGPU() bool {
+	return isHardwareGPU(a.limits.device_type)
+}
+
+func isHardwareGPU(deviceType C.uint32_t) bool {
+	return deviceType == 1 || deviceType == 2 || deviceType == 3
+}
+
+func (a *matMulAccelerator) executionMetadata(uploaded, downloaded int64) map[string]any {
+	device := a.HardwareGPU()
+	mode := "vulkan_device"
+	if !device {
+		mode = "vulkan_software"
+	}
+	meta := map[string]any{
+		"dispatch_mode": "backend_native", "execution_mode": mode, "device_execution": device,
+		"device_name": a.DeviceName(), "device_type": a.DeviceType(), "launch_api": "vkCmdDispatch",
+		"upload_bytes": uploaded, "download_bytes": downloaded, "sync_count": 1,
+	}
+	if !device {
+		meta["fallback_reason"] = "vulkan_non_gpu_device"
+	}
+	return meta
+}
+
 func (a *matMulAccelerator) Stats() backend.MatMulAcceleratorStats {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -193,6 +234,10 @@ func (a *matMulAccelerator) RunMatMul(inputs []*backend.Tensor, out eosartifact.
 }
 
 func (a *matMulAccelerator) RunMatMulWithTranspose(inputs []*backend.Tensor, out eosartifact.ValueType, tl, tr bool) (backend.StepDispatchResult, error) {
+	return a.runMatMulWithScale(inputs, out, tl, tr, 1)
+}
+
+func (a *matMulAccelerator) runMatMulWithScale(inputs []*backend.Tensor, out eosartifact.ValueType, tl, tr bool, scale float32) (backend.StepDispatchResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(inputs) != 2 {
@@ -206,7 +251,7 @@ func (a *matMulAccelerator) RunMatMulWithTranspose(inputs []*backend.Tensor, out
 	if err != nil {
 		return backend.StepDispatchResult{}, err
 	}
-	return a.run(left, right, out, tl, tr)
+	return a.run(left, right, out, tl, tr, scale)
 }
 
 func (a *matMulAccelerator) RunMatMulWithBoundLeft(name string, rhs *backend.Tensor, out eosartifact.ValueType, tl, tr bool) (backend.StepDispatchResult, error) {
@@ -220,7 +265,7 @@ func (a *matMulAccelerator) RunMatMulWithBoundLeft(name string, rhs *backend.Ten
 	if err != nil {
 		return backend.StepDispatchResult{}, err
 	}
-	result, err := a.run(left, right, out, tl, tr)
+	result, err := a.run(left, right, out, tl, tr, 1)
 	if err == nil {
 		result.Metadata["lhs_binding"] = name
 		result.Metadata["lhs_residency"] = "device_resident"
@@ -239,7 +284,7 @@ func (a *matMulAccelerator) RunMatMulWithBoundRight(lhs *backend.Tensor, name st
 	if err != nil {
 		return backend.StepDispatchResult{}, err
 	}
-	result, err := a.run(left, right, out, tl, tr)
+	result, err := a.run(left, right, out, tl, tr, 1)
 	if err == nil {
 		result.Metadata["rhs_binding"] = name
 		result.Metadata["rhs_residency"] = "device_resident"
@@ -255,9 +300,15 @@ func matrixDims(shape []int, transpose bool) (int, int) {
 	return rows, cols
 }
 
+func (a *matMulAccelerator) matMulGridFits(batches, rows, cols int) bool {
+	return uint32((cols+7)/8) <= uint32(a.limits.max_groups[0]) &&
+		uint32((rows+7)/8) <= uint32(a.limits.max_groups[1]) &&
+		uint32(batches) <= uint32(a.limits.max_groups[2])
+}
+
 // The caller holds mu for the entire submission and readback. Bindings,
 // descriptors and the command buffer can then be reused or freed immediately.
-func (a *matMulAccelerator) run(left, right matrix, out eosartifact.ValueType, tl, tr bool) (backend.StepDispatchResult, error) {
+func (a *matMulAccelerator) run(left, right matrix, out eosartifact.ValueType, tl, tr bool, scale float32) (backend.StepDispatchResult, error) {
 	if a.device == nil {
 		return backend.StepDispatchResult{}, fmt.Errorf("vulkan matmul accelerator is closed")
 	}
@@ -279,7 +330,7 @@ func (a *matMulAccelerator) run(left, right matrix, out eosartifact.ValueType, t
 	if err != nil {
 		return backend.StepDispatchResult{}, err
 	}
-	if uint32((cols+7)/8) > uint32(a.limits.max_groups[0]) || uint32((rows+7)/8) > uint32(a.limits.max_groups[1]) || uint32(batches) > uint32(a.limits.max_groups[2]) {
+	if !a.matMulGridFits(batches, rows, cols) {
 		return backend.StepDispatchResult{}, fmt.Errorf("vulkan: output %v exceeds compute dispatch limits", shape)
 	}
 	for _, m := range []*matrix{&left, &right} {
@@ -296,7 +347,7 @@ func (a *matMulAccelerator) run(left, right matrix, out eosartifact.ValueType, t
 		return backend.StepDispatchResult{}, err
 	}
 	defer C.vkmm_free(a.device, output)
-	layout := C.vkmm_layout{rows: C.uint32_t(rows), inner: C.uint32_t(inner), cols: C.uint32_t(cols)}
+	layout := C.vkmm_layout{rows: C.uint32_t(rows), inner: C.uint32_t(inner), cols: C.uint32_t(cols), output_scale: C.float(scale)}
 	if batchedRight {
 		layout.rhs_batch_stride = C.uint32_t(inner * cols)
 	}
@@ -325,9 +376,10 @@ func (a *matMulAccelerator) run(left, right matrix, out eosartifact.ValueType, t
 	if out.Tensor != nil && out.Tensor.DType == "f32" {
 		dtype = "f32"
 	}
+	meta := a.executionMetadata((int64(len(left.data))+int64(len(right.data)))*4, int64(n)*4)
+	meta["transpose_left"], meta["transpose_right"] = tl, tr
+	meta["output_scale"] = scale
 	return backend.StepDispatchResult{
-		Outputs: []*backend.Tensor{{DType: dtype, Shape: shape, F32: data}}, VariantEntry: "main",
-		Metadata: map[string]any{"dispatch_mode": "backend_native", "execution_mode": "vulkan_device", "device_execution": true,
-			"device_name": a.DeviceName(), "launch_api": "vkCmdDispatch", "transpose_left": tl, "transpose_right": tr},
+		Outputs: []*backend.Tensor{{DType: dtype, Shape: shape, F32: data}}, VariantEntry: "main", Metadata: meta,
 	}, nil
 }

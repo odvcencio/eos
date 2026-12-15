@@ -415,6 +415,24 @@ func TestLoadStrictModeViaEnvVarSurfacesErrorInsteadOfFallback(t *testing.T) {
 	}
 }
 
+func TestLoadRequiredBackendSkipsEarlierCandidates(t *testing.T) {
+	bundle, err := compiler.Build(nil, compiler.Options{ModuleName: "tiny_embed", Preset: compiler.PresetTinyEmbed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cudaOK := &stubBackend{kind: eosartifact.BackendCUDA}
+	metalOK := &stubBackend{kind: eosartifact.BackendMetal}
+	rt := New(cudaOK, metalOK)
+	t.Setenv(EnvRequireBackend, "metal")
+	program, err := rt.Load(context.Background(), bundle.Artifact, tinyEmbedWeights()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if program.Backend() != eosartifact.BackendMetal || cudaOK.loads != 0 || metalOK.loads != 1 {
+		t.Fatalf("got %s with %d CUDA and %d Metal loads", program.Backend(), cudaOK.loads, metalOK.loads)
+	}
+}
+
 func TestLoadStrictModeOptionTakesPrecedenceOverEnvVar(t *testing.T) {
 	bundle, err := compiler.Build(nil, compiler.Options{ModuleName: "tiny_embed", Preset: compiler.PresetTinyEmbed})
 	if err != nil {
@@ -685,7 +703,7 @@ func TestRunTinyEmbedEntryPoint(t *testing.T) {
 	}
 }
 
-func TestPortableGPUBackendsLoadMLLArtifactsWithHostFallback(t *testing.T) {
+func TestPortableGPUBackendsLoadMLLArtifacts(t *testing.T) {
 	bundle, err := compiler.Build(nil, compiler.Options{ModuleName: "tiny_embed", Preset: compiler.PresetTinyEmbed})
 	if err != nil {
 		t.Fatalf("build: %v", err)
@@ -719,14 +737,24 @@ func TestPortableGPUBackendsLoadMLLArtifactsWithHostFallback(t *testing.T) {
 				t.Fatalf("run: %v", err)
 			}
 			output := result.Outputs["embeddings"]
-			if output.Metadata["variant_entry"] != tc.entry {
-				t.Fatalf("variant_entry = %v, want %s", output.Metadata["variant_entry"], tc.entry)
+			wantEntry, wantMode := tc.entry, "host_fallback"
+			if tc.backend == eosartifact.BackendVulkan {
+				device := probeMatMulBackend(tc.backend)
+				if device.Available {
+					wantEntry, wantMode = "eos_vulkan_rowwise", "vulkan_software"
+					if device.HardwareGPU {
+						wantMode = "vulkan_device"
+					}
+				}
+			}
+			if output.Metadata["variant_entry"] != wantEntry {
+				t.Fatalf("variant_entry = %v, want %s", output.Metadata["variant_entry"], wantEntry)
 			}
 			if output.Metadata["launch_api"] != tc.launchAPI {
 				t.Fatalf("launch_api = %v, want %s", output.Metadata["launch_api"], tc.launchAPI)
 			}
-			if output.Metadata["execution_mode"] != "host_fallback" {
-				t.Fatalf("execution_mode = %v, want host_fallback", output.Metadata["execution_mode"])
+			if output.Metadata["execution_mode"] != wantMode {
+				t.Fatalf("execution_mode = %v, want %s", output.Metadata["execution_mode"], wantMode)
 			}
 			tensor := output.Data.(*backend.Tensor)
 			assertTensorClose(t, tensor, []int{2, 2}, []float32{

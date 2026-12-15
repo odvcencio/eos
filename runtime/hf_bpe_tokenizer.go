@@ -19,6 +19,7 @@ type HFBPETokenizer struct {
 	idToToken     map[int32]string
 	mergeRanks    map[bpePair]int
 	addedTokens   []hfBPEAddedToken
+	addedByFirst  [256][]int
 	addedByID     map[int32]hfBPEAddedToken
 	byteToUnicode [256]rune
 	unicodeToByte map[rune]byte
@@ -145,6 +146,10 @@ func LoadHFBPETokenizerFromBytes(data []byte) (*HFBPETokenizer, error) {
 		}
 		return tok.addedTokens[i].ID < tok.addedTokens[j].ID
 	})
+	for i := range tok.addedTokens {
+		content := tok.addedTokens[i].Content
+		tok.addedByFirst[content[0]] = append(tok.addedByFirst[content[0]], i)
+	}
 
 	if raw.Model.UnkToken != nil && *raw.Model.UnkToken != "" {
 		if id, ok := tok.vocab[*raw.Model.UnkToken]; ok {
@@ -331,31 +336,68 @@ func (t *HFBPETokenizer) Encode(text string) []int32 {
 	if t == nil || text == "" {
 		return nil
 	}
+	// Cache offsets in this request only. A growing ids slice can move.
+	const maxPieces = 2048
+	type span struct {
+		start, end int
+	}
 	segments := t.splitAddedTokens(text)
 	var ids []int32
+	useCache := len(text) >= 4096
+	var cache map[string]span
+	if useCache {
+		outCap := min(len(text)/2, 1<<20)
+		ids = make([]int32, 0, outCap)
+		cache = make(map[string]span, min(len(text)/32, 512))
+	}
 	for _, seg := range segments {
 		if seg.isAdded {
 			ids = append(ids, seg.id)
 			continue
 		}
-		pieces := pretokenizeByteLevel(seg.text)
-		for _, piece := range pieces {
-			bpeTokens := t.bpeEncodePiece(piece)
-			for _, tok := range bpeTokens {
-				if id, ok := t.vocab[tok]; ok {
-					ids = append(ids, id)
-					continue
+		if !useCache {
+			forEachByteLevelPiece(seg.text, func(piece string) {
+				ids = t.appendBPEPiece(ids, piece)
+			})
+			continue
+		}
+		forEachByteLevelPiece(seg.text, func(piece string) {
+			if len(piece) <= 64 {
+				if sp, ok := cache[piece]; ok {
+					ids = append(ids, ids[sp.start:sp.end]...)
+					return
 				}
-				// Fallback to single byte-unicode tokens if a merged token is absent,
-				// or unk_token if configured.
-				for _, r := range tok {
-					rs := string(r)
-					if id, ok := t.vocab[rs]; ok {
-						ids = append(ids, id)
-					} else if t.unkTokenID != nil {
-						ids = append(ids, *t.unkTokenID)
-					}
-				}
+			}
+			start := len(ids)
+			ids = t.appendBPEPiece(ids, piece)
+			if len(piece) <= 64 && len(cache) < maxPieces {
+				cache[piece] = span{start: start, end: len(ids)}
+			}
+		})
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
+}
+
+// appendBPEPiece applies BPE merges to one pre-tokenized piece and appends
+// the resulting token IDs, using the same vocab and fallback logic as Encode.
+func (t *HFBPETokenizer) appendBPEPiece(ids []int32, piece string) []int32 {
+	bpeTokens := t.bpeEncodePiece(piece)
+	for _, tok := range bpeTokens {
+		if id, ok := t.vocab[tok]; ok {
+			ids = append(ids, id)
+			continue
+		}
+		// Fallback to single byte-unicode tokens if a merged token is absent,
+		// or unk_token if configured.
+		for _, r := range tok {
+			rs := string(r)
+			if id, ok := t.vocab[rs]; ok {
+				ids = append(ids, id)
+			} else if t.unkTokenID != nil {
+				ids = append(ids, *t.unkTokenID)
 			}
 		}
 	}
@@ -423,8 +465,9 @@ func (t *HFBPETokenizer) splitAddedTokens(text string) []textOrAddedSegment {
 	plainStart := 0
 	for pos < len(text) {
 		var matched *hfBPEAddedToken
-		for i := range t.addedTokens {
-			cand := &t.addedTokens[i]
+		candidates := t.addedByFirst[text[pos]]
+		for _, idx := range candidates {
+			cand := &t.addedTokens[idx]
 			if strings.HasPrefix(text[pos:], cand.Content) {
 				if cand.SingleWord {
 					leftOK := pos == 0 || !isAddedWordBoundary(prevRuneAt(text, pos))
@@ -503,11 +546,18 @@ func pretokenizeByteLevel(text string) []string {
 		return nil
 	}
 	var pieces []string
+	forEachByteLevelPiece(text, func(piece string) {
+		pieces = append(pieces, piece)
+	})
+	return pieces
+}
+
+func forEachByteLevelPiece(text string, visit func(string)) {
 	i := 0
 	for i < len(text) {
 		// 1. English contractions: 's, 't, 're, 've, 'm, 'll, 'd (case-insensitive)
 		if n := matchContraction(text[i:]); n > 0 {
-			pieces = append(pieces, text[i:i+n])
+			visit(text[i:i+n])
 			i += n
 			continue
 		}
@@ -524,7 +574,7 @@ func pretokenizeByteLevel(text string) []string {
 				}
 				j += ns
 			}
-			pieces = append(pieces, text[i:j])
+			visit(text[i:j])
 			i = j
 			continue
 		}
@@ -539,7 +589,7 @@ func pretokenizeByteLevel(text string) []string {
 					}
 					j += ls
 				}
-				pieces = append(pieces, text[i:j])
+				visit(text[i:j])
 				i = j
 				continue
 			}
@@ -557,7 +607,7 @@ func pretokenizeByteLevel(text string) []string {
 				j += ns
 				count++
 			}
-			pieces = append(pieces, text[i:j])
+			visit(text[i:j])
 			i = j
 			continue
 		}
@@ -572,7 +622,7 @@ func pretokenizeByteLevel(text string) []string {
 				}
 				j += ns
 			}
-			pieces = append(pieces, text[i:j])
+			visit(text[i:j])
 			i = j
 			continue
 		}
@@ -587,7 +637,7 @@ func pretokenizeByteLevel(text string) []string {
 					}
 					j += ps
 				}
-				pieces = append(pieces, text[i:j])
+				visit(text[i:j])
 				i = j
 				continue
 			}
@@ -603,7 +653,7 @@ func pretokenizeByteLevel(text string) []string {
 				}
 				j += ns
 			}
-			pieces = append(pieces, text[i:j])
+			visit(text[i:j])
 			i = j
 			continue
 		}
@@ -628,10 +678,9 @@ func pretokenizeByteLevel(text string) []string {
 				j = lastStart
 			}
 		}
-		pieces = append(pieces, text[i:j])
+		visit(text[i:j])
 		i = j
 	}
-	return pieces
 }
 
 func matchContraction(s string) int {

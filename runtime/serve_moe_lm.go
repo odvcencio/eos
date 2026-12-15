@@ -1,0 +1,1191 @@
+package eosruntime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"m31labs.dev/eos/runtime/backend"
+)
+
+func sampleLoopedTopK(res backend.LoopedTopKResult, temp float64, topK int, topP float64, rng *rand.Rand) int32 {
+	tok, _, _ := sampleTopKWithMetrics(res.IDs, res.Logits, res.LogZ, 0, temp <= 0, temp, topK, topP, rng)
+	return tok
+}
+
+// Serves one Class 2 text decoder.
+type LoopedMoEServerModel struct {
+	Name          string
+	Decoder       *LoopedMoEDecoder
+	Tokenizer     *HFBPETokenizer
+	ActiveBackend string
+	ExpertFormat  string
+	KVFormat      LoopedKVFormat
+	MaxContext    int
+	Needle        *MoENeedleV3
+	Speculative   LoopedSpeculativeConfig
+	CloseDevice   func() error
+}
+
+type loopedMoELMSlot struct {
+	alias      string
+	model      LoopedMoEServerModel
+	mu         sync.Mutex
+	closed     bool
+	requests   atomic.Int64
+	tokensOut  atomic.Int64
+	errors     atomic.Int64
+	totalNanos atomic.Int64
+}
+
+type loopedGenerationOptions struct {
+	MaxNewTokens   int
+	Temperature    float64
+	TopK           int
+	TopP           float64
+	Seed           int64
+	StopStrings    []string
+	Speculative    LoopedSpeculativeConfig
+	UseSpeculative bool
+	BestOf         int
+	TTCMode        string
+	Verifier       string
+	PromptText     string
+	// VerifierFunc scores one generated candidate against the prompt.
+	VerifierFunc func(ctx context.Context, prompt, candidate string) (score float64, passed bool, detail string, err error)
+	// VerifierFuncBatch scores all BestOf candidates in one call (e.g. CodeT
+	// behavioral consensus) and must return one score per candidate, in order.
+	VerifierFuncBatch func(ctx context.Context, prompt string, candidates []string) ([]RecurrentMoETTCBatchScore, error)
+}
+
+type loopedGenerationResult struct {
+	TokenIDs     []int32
+	Text         string
+	PromptTokens int
+	StopReason   string
+	FirstToken   time.Duration
+	Elapsed      time.Duration
+}
+
+type loopedCompletionParams struct {
+	Chat        bool
+	PromptIDs   []int32
+	MaxTokens   int
+	Temperature float64
+	TopK        int
+	TopP        float64
+	Seed        int64
+	StopStrings []string
+	Stream      bool
+	BestOf      int
+	TTCMode     string
+	Verifier    string
+	PromptText  string
+}
+
+func openLoopedMoELMSlots(models map[string]LoopedMoEServerModel) (map[string]*loopedMoELMSlot, error) {
+	slots := make(map[string]*loopedMoELMSlot, len(models))
+	for alias, model := range models {
+		if strings.TrimSpace(alias) == "" || model.Decoder == nil || model.Tokenizer == nil {
+			return nil, fmt.Errorf("invalid looped MoE LM configuration for %q", alias)
+		}
+		if model.MaxContext <= 0 {
+			model.MaxContext = 4096
+		}
+		if strings.TrimSpace(model.ActiveBackend) == "" {
+			model.ActiveBackend = "cpu"
+		}
+		if model.Needle != nil {
+			if err := model.Decoder.AttachNeedle(model.Needle); err != nil {
+				return nil, fmt.Errorf("attach needle for looped MoE LM %q: %w", alias, err)
+			}
+		}
+		slots[alias] = &loopedMoELMSlot{alias: alias, model: model}
+	}
+	return slots, nil
+}
+
+func (s *EmbedServer) loopedMoEAliases() []string {
+	if len(s.loopedMoEOrdered) > 0 {
+		out := make([]string, len(s.loopedMoEOrdered))
+		copy(out, s.loopedMoEOrdered)
+		return out
+	}
+	out := make([]string, 0, len(s.loopedMoELMs))
+	for alias := range s.loopedMoELMs {
+		out = append(out, alias)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *EmbedServer) resolveLoopedMoESlot(modelName string) *loopedMoELMSlot {
+	if s == nil || len(s.loopedMoELMs) == 0 {
+		return nil
+	}
+	name := strings.TrimSpace(modelName)
+	if name == "" {
+		if slot, ok := s.loopedMoELMs[s.defaultAlias]; ok {
+			return slot
+		}
+		return nil
+	}
+	if slot, ok := s.loopedMoELMs[name]; ok {
+		return slot
+	}
+	if slot, ok := s.loopedMoELMs[strings.TrimSuffix(name, ".mll")]; ok {
+		return slot
+	}
+	for _, alias := range s.loopedMoEAliases() {
+		slot := s.loopedMoELMs[alias]
+		if slot != nil && slot.model.Name != "" && strings.EqualFold(slot.model.Name, name) {
+			return slot
+		}
+	}
+	return nil
+}
+
+func (slot *loopedMoELMSlot) backendName() string {
+	if slot != nil && strings.TrimSpace(slot.model.ActiveBackend) != "" {
+		return slot.model.ActiveBackend
+	}
+	return "cpu"
+}
+
+func (slot *loopedMoELMSlot) close() error {
+	if slot == nil {
+		return nil
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if slot.closed {
+		return nil
+	}
+	slot.closed = true
+	if slot.model.CloseDevice != nil {
+		return slot.model.CloseDevice()
+	}
+	return nil
+}
+
+func loopedLoopPasses(cfg LoopedMoEConfig) int {
+	return cfg.loopPasses()
+}
+
+func loopedSpeculativeEnabled(cfg LoopedSpeculativeConfig) bool {
+	return cfg.EnablePromptLookup || cfg.EnableLoopEarlyExit || cfg.DraftTokens > 0 || cfg.DraftPasses > 0
+}
+
+func sanitizeLoopedPromptIDs(ids []int32, dec *LoopedMoEDecoder) []int {
+	if dec == nil {
+		out := make([]int, len(ids))
+		for i, id := range ids {
+			v := int(id)
+			if v < 0 {
+				v = 0
+			}
+			out[i] = v
+		}
+		return out
+	}
+	mod := dec.VocabSize()
+	if mod <= 0 {
+		mod = dec.Config().VocabSize
+	}
+	out := make([]int, len(ids))
+	for i, id := range ids {
+		v := int(id)
+		if v < 0 {
+			v = 0
+		}
+		if mod > 0 && v >= mod {
+			v %= mod
+		}
+		out[i] = v
+	}
+	return out
+}
+
+func loopedEOSInts(dec *LoopedMoEDecoder, tok *HFBPETokenizer) []int {
+	seen := make(map[int]struct{})
+	var out []int
+	add := func(v int) {
+		if v < 0 {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if dec != nil {
+		cfg := dec.Config()
+		add(cfg.EndToken)
+		add(cfg.EosTokenID)
+		add(cfg.EOSTokenID)
+	}
+	if tok != nil {
+		if eos, ok := tok.EOSTokenID(); ok {
+			add(int(eos))
+		}
+	}
+	return out
+}
+
+func runLoopedGreedyStreaming(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenizer, state *LoopedMoEState, promptInts []int, maxNew int, eosSet map[int]struct{}, stopStrings []string, start time.Time) (loopedGenerationResult, error) {
+	nextTok, err := dec.PrefillGreedy(state, promptInts)
+	if err != nil {
+		return loopedGenerationResult{}, err
+	}
+	var tokens []int32
+	text := ""
+	stopReason := "max_tokens"
+	stopped := false
+	var firstToken time.Duration
+	for step := 0; step < maxNew; step++ {
+		if err := ctx.Err(); err != nil {
+			return loopedGenerationResult{}, err
+		}
+		if step == 0 {
+			firstToken = time.Since(start)
+		}
+		if _, isEOS := eosSet[nextTok]; isEOS {
+			stopReason = "eos_token"
+			break
+		}
+		tokens = append(tokens, int32(nextTok))
+		if tok != nil && len(stopStrings) > 0 {
+			text = tok.Decode(tokens)
+			if trimmed, hit := trimStopString(text, stopStrings); hit {
+				text = trimmed
+				stopReason = "stop_string"
+				stopped = true
+				break
+			}
+		}
+		if step == maxNew-1 {
+			break
+		}
+		nextTok, err = dec.DecodeStepGreedy(state, nextTok)
+		if err != nil {
+			return loopedGenerationResult{}, err
+		}
+	}
+	elapsed := time.Since(start)
+	if firstToken == 0 {
+		firstToken = elapsed
+	}
+	if tok != nil && !stopped {
+		text = tok.Decode(tokens)
+		if trimmed, hit := trimStopString(text, stopStrings); hit {
+			text = trimmed
+			stopReason = "stop_string"
+		}
+	}
+	return loopedGenerationResult{
+		TokenIDs:     tokens,
+		Text:         text,
+		PromptTokens: len(promptInts),
+		StopReason:   stopReason,
+		FirstToken:   firstToken,
+		Elapsed:      elapsed,
+	}, nil
+}
+
+func loopedCandidatePassesSyntax(promptText, completion string) bool {
+	if strings.HasPrefix(strings.TrimSpace(completion), "{") {
+		if json.Valid([]byte(completion)) || json.Valid([]byte("{"+completion)) {
+			return true
+		}
+	}
+	if promptText != "" {
+		if json.Valid([]byte(promptText + completion)) {
+			return true
+		}
+		if ok, _ := verifyCandidateSyntax(promptText + completion); ok {
+			return true
+		}
+		if ok, _ := verifyCandidateSyntax(completion); ok {
+			return true
+		}
+		return false
+	}
+	ok, _ := verifyCandidateSyntax(completion)
+	return ok
+}
+
+func loopedVerifierPrompt(tok *HFBPETokenizer, promptIDs []int32, opts loopedGenerationOptions) string {
+	if opts.PromptText != "" {
+		return opts.PromptText
+	}
+	if tok != nil && len(promptIDs) > 0 {
+		return tok.Decode(promptIDs)
+	}
+	return ""
+}
+
+// verifyLoopedSingleCandidate runs the configured per-candidate (or single-
+// candidate batch) verifier for a BestOf==1 generation. The candidate itself
+// is returned unchanged; only a verifier error is propagated.
+func verifyLoopedSingleCandidate(ctx context.Context, prompt, text string, opts loopedGenerationOptions) error {
+	if opts.VerifierFunc != nil {
+		if _, _, _, err := opts.VerifierFunc(ctx, prompt, text); err != nil {
+			return fmt.Errorf("looped MoE verifier: %w", err)
+		}
+		return nil
+	}
+	if opts.VerifierFuncBatch != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		scores, err := opts.VerifierFuncBatch(ctx, prompt, []string{text})
+		if err != nil {
+			return fmt.Errorf("looped MoE batch verifier: %w", err)
+		}
+		if len(scores) != 1 {
+			return fmt.Errorf("looped MoE batch verifier returned %d scores for 1 candidate", len(scores))
+		}
+	}
+	return nil
+}
+
+// selectLoopedCandidateByVerifier scores every candidate with the batch hook
+// (preferred) or the per-candidate hook and returns the index of the
+// highest-scoring passing candidate, breaking ties by consensus vote (count
+// of identical trimmed candidate texts) and then by candidate index. It
+// returns (-1, nil) when no candidate passes.
+func selectLoopedCandidateByVerifier(ctx context.Context, prompt string, candidates []loopedGenerationResult, opts loopedGenerationOptions) (int, error) {
+	if len(candidates) == 0 {
+		return -1, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	texts := make([]string, len(candidates))
+	for i, cand := range candidates {
+		texts[i] = cand.Text
+	}
+	var scores []RecurrentMoETTCBatchScore
+	if opts.VerifierFuncBatch != nil {
+		batchScores, err := opts.VerifierFuncBatch(ctx, prompt, texts)
+		if err != nil {
+			return -1, fmt.Errorf("looped MoE batch verifier: %w", err)
+		}
+		if len(batchScores) != len(candidates) {
+			return -1, fmt.Errorf("looped MoE batch verifier returned %d scores for %d candidates", len(batchScores), len(candidates))
+		}
+		scores = batchScores
+	} else if opts.VerifierFunc != nil {
+		scores = make([]RecurrentMoETTCBatchScore, len(candidates))
+		for i, text := range texts {
+			score, passed, detail, err := opts.VerifierFunc(ctx, prompt, text)
+			if err != nil {
+				return -1, fmt.Errorf("looped MoE verifier candidate %d: %w", i, err)
+			}
+			scores[i] = RecurrentMoETTCBatchScore{Score: score, Passed: passed, Detail: detail}
+		}
+	} else {
+		return -1, nil
+	}
+	counts := make(map[string]int, len(texts))
+	for _, text := range texts {
+		counts[strings.TrimSpace(text)]++
+	}
+	bestIdx := -1
+	bestScore := 0.0
+	bestCount := -1
+	for i := range candidates {
+		if !scores[i].Passed {
+			continue
+		}
+		cnt := counts[strings.TrimSpace(texts[i])]
+		if bestIdx < 0 || scores[i].Score > bestScore || (scores[i].Score == bestScore && cnt > bestCount) {
+			bestIdx = i
+			bestScore = scores[i].Score
+			bestCount = cnt
+		}
+	}
+	return bestIdx, nil
+}
+
+func loopedGenerateTokens(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenizer, promptIDs []int32, opts loopedGenerationOptions) (loopedGenerationResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return loopedGenerationResult{}, err
+	}
+	if dec == nil {
+		return loopedGenerationResult{}, fmt.Errorf("nil looped MoE decoder")
+	}
+	if len(promptIDs) == 0 {
+		return loopedGenerationResult{}, fmt.Errorf("empty prompt")
+	}
+	maxNew := opts.MaxNewTokens
+	if maxNew <= 0 {
+		maxNew = 64
+	}
+	promptInts := sanitizeLoopedPromptIDs(promptIDs, dec)
+	start := time.Now()
+	state := dec.NewState()
+	eosInts := loopedEOSInts(dec, tok)
+	eosSet := make(map[int]struct{}, len(eosInts))
+	for _, v := range eosInts {
+		eosSet[v] = struct{}{}
+	}
+
+	bestOf := opts.BestOf
+	if bestOf > 16 {
+		bestOf = 16
+	}
+	if bestOf > 1 && !opts.UseSpeculative && !loopedSpeculativeEnabled(opts.Speculative) {
+		useTopK := dec.SupportsTopKGPU()
+		var prefillLogits []float32
+		var savedLogits []float32
+		var savedTopK backend.LoopedTopKResult
+		var nextTok int
+		if useTopK {
+			res, err := dec.PrefillTopK(state, promptInts)
+			if err != nil {
+				return loopedGenerationResult{}, err
+			}
+			savedTopK = res
+			nextTok = int(sampleLoopedTopK(res, 0, 0, 0, nil))
+		} else {
+			prefillLogits = make([]float32, dec.VocabSize())
+			if len(prefillLogits) == 0 {
+				return loopedGenerationResult{}, fmt.Errorf("looped MoE decoder has empty vocabulary")
+			}
+			if err := dec.Prefill(state, promptInts, prefillLogits); err != nil {
+				return loopedGenerationResult{}, err
+			}
+			savedLogits = append([]float32(nil), prefillLogits...)
+			nextTok = loopedArgmax(prefillLogits)
+		}
+		snap := snapshotLoopedState(dec, state)
+
+		var cand0Tokens []int32
+		cand0Text := ""
+		cand0Stop := "max_tokens"
+		var cand0First time.Duration
+		for step := 0; step < maxNew; step++ {
+			if err := ctx.Err(); err != nil {
+				return loopedGenerationResult{}, err
+			}
+			if step == 0 {
+				cand0First = time.Since(start)
+			}
+			if _, isEOS := eosSet[nextTok]; isEOS {
+				cand0Stop = "eos_token"
+				break
+			}
+			cand0Tokens = append(cand0Tokens, int32(nextTok))
+			if tok != nil && len(opts.StopStrings) > 0 {
+				cand0Text = tok.Decode(cand0Tokens)
+				if trimmed, hit := trimStopString(cand0Text, opts.StopStrings); hit {
+					cand0Text = trimmed
+					cand0Stop = "stop_string"
+					break
+				}
+			}
+			if step == maxNew-1 {
+				break
+			}
+			var genErr error
+			nextTok, genErr = dec.DecodeStepGreedy(state, nextTok)
+			if genErr != nil {
+				return loopedGenerationResult{}, genErr
+			}
+		}
+		if tok != nil && cand0Stop != "stop_string" {
+			cand0Text = tok.Decode(cand0Tokens)
+		}
+		if cand0First == 0 {
+			cand0First = time.Since(start)
+		}
+		cand0 := loopedGenerationResult{
+			TokenIDs:     cand0Tokens,
+			Text:         cand0Text,
+			PromptTokens: len(promptIDs),
+			StopReason:   cand0Stop,
+			FirstToken:   cand0First,
+			Elapsed:      time.Since(start),
+		}
+		candidates := []loopedGenerationResult{cand0}
+		if strings.EqualFold(strings.TrimSpace(opts.Verifier), "syntax") && opts.VerifierFunc == nil && opts.VerifierFuncBatch == nil && strings.TrimSpace(cand0.Text) != "" && cand0.StopReason != "max_tokens" && loopedCandidatePassesSyntax(opts.PromptText, cand0.Text) {
+			cand0.Elapsed = time.Since(start)
+			if cand0.FirstToken == 0 {
+				cand0.FirstToken = cand0.Elapsed
+			}
+			return cand0, nil
+		}
+		baseSeed := opts.Seed
+		if baseSeed == 0 {
+			baseSeed = 1
+		}
+		for ci := 1; ci < bestOf; ci++ {
+			restoreLoopedState(dec, state, snap)
+			candTemp := opts.Temperature
+			if candTemp <= 0 {
+				candTemp = 0.55
+			}
+			rng := rand.New(rand.NewSource(baseSeed + int64(ci)*10007))
+			var logits []float32
+			var curTopK backend.LoopedTopKResult
+			if useTopK {
+				curTopK = savedTopK
+			} else {
+				logits = append([]float32(nil), savedLogits...)
+			}
+			var candTokens []int32
+			candText := ""
+			candStop := "max_tokens"
+			candStopped := false
+			var candFirst time.Duration
+			for step := 0; step < maxNew; step++ {
+				if err := ctx.Err(); err != nil {
+					return loopedGenerationResult{}, err
+				}
+				var next int32
+				if useTopK {
+					next = sampleLoopedTopK(curTopK, candTemp, opts.TopK, opts.TopP, rng)
+				} else {
+					next = sampleLogits(logits, candTemp, opts.TopK, opts.TopP, rng)
+				}
+				if step == 0 {
+					candFirst = time.Since(start)
+				}
+				if _, isEOS := eosSet[int(next)]; isEOS {
+					candStop = "eos_token"
+					break
+				}
+				candTokens = append(candTokens, next)
+				if tok != nil && len(opts.StopStrings) > 0 {
+					candText = tok.Decode(candTokens)
+					if trimmed, hit := trimStopString(candText, opts.StopStrings); hit {
+						candText = trimmed
+						candStop = "stop_string"
+						candStopped = true
+						break
+					}
+				}
+				if step == maxNew-1 {
+					break
+				}
+				if useTopK {
+					var terr error
+					curTopK, terr = dec.DecodeStepTopK(state, int(next))
+					if terr != nil {
+						return loopedGenerationResult{}, terr
+					}
+				} else {
+					if err := dec.DecodeStep(state, int(next), logits); err != nil {
+						return loopedGenerationResult{}, err
+					}
+				}
+			}
+			if tok != nil && !candStopped {
+				candText = tok.Decode(candTokens)
+			}
+			if candFirst == 0 {
+				candFirst = time.Since(start)
+			}
+			candidates = append(candidates, loopedGenerationResult{
+				TokenIDs:     candTokens,
+				Text:         candText,
+				PromptTokens: len(promptIDs),
+				StopReason:   candStop,
+				FirstToken:   candFirst,
+				Elapsed:      time.Since(start),
+			})
+		}
+		if opts.VerifierFuncBatch != nil || opts.VerifierFunc != nil {
+			promptForVerifier := loopedVerifierPrompt(tok, promptIDs, opts)
+			selIdx, selErr := selectLoopedCandidateByVerifier(ctx, promptForVerifier, candidates, opts)
+			if selErr != nil {
+				return loopedGenerationResult{}, selErr
+			}
+			if selIdx >= 0 {
+				selected := candidates[selIdx]
+				selected.Elapsed = time.Since(start)
+				if selected.FirstToken == 0 {
+					selected.FirstToken = selected.Elapsed
+				}
+				return selected, nil
+			}
+		}
+		counts := make(map[string]int)
+		for _, cand := range candidates {
+			key := strings.TrimSpace(cand.Text)
+			if key != "" && loopedCandidatePassesSyntax(opts.PromptText, cand.Text) {
+				counts[key]++
+			}
+		}
+		bestIdx := -1
+		bestCount := 0
+		for i, cand := range candidates {
+			key := strings.TrimSpace(cand.Text)
+			if key == "" || counts[key] == 0 {
+				continue
+			}
+			if counts[key] > bestCount {
+				bestCount = counts[key]
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			cand0.Elapsed = time.Since(start)
+			if cand0.FirstToken == 0 {
+				cand0.FirstToken = cand0.Elapsed
+			}
+			return cand0, nil
+		}
+		selected := candidates[bestIdx]
+		selected.Elapsed = time.Since(start)
+		if selected.FirstToken == 0 {
+			selected.FirstToken = selected.Elapsed
+		}
+		return selected, nil
+	}
+
+	if opts.Temperature <= 0 {
+		if opts.BestOf <= 1 && !opts.UseSpeculative && !loopedSpeculativeEnabled(opts.Speculative) {
+			res, genErr := runLoopedGreedyStreaming(ctx, dec, tok, state, promptInts, maxNew, eosSet, opts.StopStrings, start)
+			if genErr != nil {
+				return loopedGenerationResult{}, genErr
+			}
+			if verr := verifyLoopedSingleCandidate(ctx, loopedVerifierPrompt(tok, promptIDs, opts), res.Text, opts); verr != nil {
+				return loopedGenerationResult{}, verr
+			}
+			return res, nil
+		}
+		var out []int
+		if opts.UseSpeculative || loopedSpeculativeEnabled(opts.Speculative) {
+			var specOut []int
+			var specErr error
+			specOut, _, specErr = dec.GenerateSpeculative(state, promptInts, maxNew, eosInts, opts.Speculative)
+			if specErr != nil {
+				return loopedGenerationResult{}, specErr
+			}
+			out = specOut
+		} else {
+			var genErr error
+			out, genErr = dec.GenerateGreedy(state, promptInts, maxNew, eosInts)
+			if genErr != nil {
+				return loopedGenerationResult{}, genErr
+			}
+		}
+		elapsed := time.Since(start)
+		stopReason := "max_tokens"
+		tokens := make([]int32, 0, len(out))
+		for _, v := range out {
+			if _, isEOS := eosSet[v]; isEOS {
+				stopReason = "eos_token"
+				continue
+			}
+			tokens = append(tokens, int32(v))
+		}
+		text := ""
+		if tok != nil {
+			text = tok.Decode(tokens)
+		}
+		if trimmed, hit := trimStopString(text, opts.StopStrings); hit {
+			text = trimmed
+			stopReason = "stop_string"
+		}
+		var firstToken time.Duration
+		if len(out) > 0 {
+			firstToken = elapsed / time.Duration(len(out))
+		} else {
+			firstToken = elapsed
+		}
+		result := loopedGenerationResult{
+			TokenIDs:     tokens,
+			Text:         text,
+			PromptTokens: len(promptIDs),
+			StopReason:   stopReason,
+			FirstToken:   firstToken,
+			Elapsed:      elapsed,
+		}
+		if verr := verifyLoopedSingleCandidate(ctx, loopedVerifierPrompt(tok, promptIDs, opts), result.Text, opts); verr != nil {
+			return loopedGenerationResult{}, verr
+		}
+		return result, nil
+	}
+
+	seed := opts.Seed
+	if seed == 0 {
+		seed = 1
+	}
+	rng := rand.New(rand.NewSource(seed))
+	useTopK := dec.SupportsTopKGPU()
+	var logits []float32
+	var curTopK backend.LoopedTopKResult
+	if useTopK {
+		var err error
+		curTopK, err = dec.PrefillTopK(state, promptInts)
+		if err != nil {
+			return loopedGenerationResult{}, err
+		}
+	} else {
+		logits = make([]float32, dec.VocabSize())
+		if len(logits) == 0 {
+			return loopedGenerationResult{}, fmt.Errorf("looped MoE decoder has empty vocabulary")
+		}
+		if err := dec.Prefill(state, promptInts, logits); err != nil {
+			return loopedGenerationResult{}, err
+		}
+	}
+	var tokens []int32
+	text := ""
+	stopReason := "max_tokens"
+	var firstToken time.Duration
+	for step := 0; step < maxNew; step++ {
+		if err := ctx.Err(); err != nil {
+			return loopedGenerationResult{}, err
+		}
+		var next int32
+		if useTopK {
+			next = sampleLoopedTopK(curTopK, opts.Temperature, opts.TopK, opts.TopP, rng)
+		} else {
+			next = sampleLogits(logits, opts.Temperature, opts.TopK, opts.TopP, rng)
+		}
+		if step == 0 {
+			firstToken = time.Since(start)
+		}
+		if _, isEOS := eosSet[int(next)]; isEOS {
+			stopReason = "eos_token"
+			break
+		}
+		tokens = append(tokens, next)
+		if tok != nil {
+			text = tok.Decode(tokens)
+			if trimmed, hit := trimStopString(text, opts.StopStrings); hit {
+				text = trimmed
+				stopReason = "stop_string"
+				break
+			}
+		}
+		if step == maxNew-1 {
+			break
+		}
+		if useTopK {
+			var err error
+			curTopK, err = dec.DecodeStepTopK(state, int(next))
+			if err != nil {
+				return loopedGenerationResult{}, err
+			}
+		} else {
+			if err := dec.DecodeStep(state, int(next), logits); err != nil {
+				return loopedGenerationResult{}, err
+			}
+		}
+	}
+	elapsed := time.Since(start)
+	if firstToken == 0 {
+		firstToken = elapsed
+	}
+	if tok != nil && text == "" && len(tokens) > 0 {
+		text = tok.Decode(tokens)
+		if trimmed, hit := trimStopString(text, opts.StopStrings); hit {
+			text = trimmed
+			stopReason = "stop_string"
+		}
+	}
+	result := loopedGenerationResult{
+		TokenIDs:     tokens,
+		Text:         text,
+		PromptTokens: len(promptIDs),
+		StopReason:   stopReason,
+		FirstToken:   firstToken,
+		Elapsed:      elapsed,
+	}
+	if verr := verifyLoopedSingleCandidate(ctx, loopedVerifierPrompt(tok, promptIDs, opts), result.Text, opts); verr != nil {
+		return loopedGenerationResult{}, verr
+	}
+	return result, nil
+}
+
+func (slot *loopedMoELMSlot) generate(ctx context.Context, promptIDs []int32, opts loopedGenerationOptions) (loopedGenerationResult, time.Duration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return loopedGenerationResult{}, 0, err
+	}
+	start := time.Now()
+	slot.requests.Add(1)
+	slot.mu.Lock()
+	if slot.closed {
+		slot.mu.Unlock()
+		slot.totalNanos.Add(time.Since(start).Nanoseconds())
+		slot.errors.Add(1)
+		return loopedGenerationResult{}, 0, fmt.Errorf("looped MoE server is shutting down")
+	}
+	if !opts.UseSpeculative && loopedSpeculativeEnabled(slot.model.Speculative) {
+		opts.Speculative = slot.model.Speculative
+		opts.UseSpeculative = true
+	}
+	res, err := loopedGenerateTokens(ctx, slot.model.Decoder, slot.model.Tokenizer, promptIDs, opts)
+	slot.mu.Unlock()
+	elapsed := time.Since(start)
+	slot.totalNanos.Add(elapsed.Nanoseconds())
+	if err != nil {
+		slot.errors.Add(1)
+		return loopedGenerationResult{}, elapsed, err
+	}
+	slot.tokensOut.Add(int64(len(res.TokenIDs)))
+	res.Elapsed = elapsed
+	return res, elapsed, nil
+}
+
+type loopedCompletionRequest struct {
+	Model               string              `json:"model"`
+	Prompt              json.RawMessage     `json:"prompt,omitempty"`
+	Messages            []openAIChatMessage `json:"messages,omitempty"`
+	Suffix              string              `json:"suffix,omitempty"`
+	MaxTokens           int                 `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                 `json:"max_completion_tokens,omitempty"`
+	Temperature         float64             `json:"temperature,omitempty"`
+	TopK                int                 `json:"top_k,omitempty"`
+	TopP                float64             `json:"top_p,omitempty"`
+	Seed                int64               `json:"seed,omitempty"`
+	Stop                json.RawMessage     `json:"stop,omitempty"`
+	Stream              bool                `json:"stream,omitempty"`
+	BestOf              int                 `json:"best_of,omitempty"`
+	TTCMode             string              `json:"ttc_mode,omitempty"`
+	Verifier            string              `json:"verifier,omitempty"`
+}
+
+func parseLoopedPromptRaw(raw json.RawMessage) (string, []int32, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", nil, nil
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		return single, nil, nil
+	}
+	var multi []string
+	if err := json.Unmarshal(raw, &multi); err == nil {
+		return strings.Join(multi, "\n"), nil, nil
+	}
+	var ids []int32
+	if err := json.Unmarshal(raw, &ids); err == nil && len(ids) > 0 {
+		return "", ids, nil
+	}
+	return "", nil, fmt.Errorf("prompt must be a string, string array, or token ID array")
+}
+
+func (s *EmbedServer) handleLoopedMoECompletion(w http.ResponseWriter, r *http.Request, alias string, slot *loopedMoELMSlot, body []byte) {
+	var req loopedCompletionRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	stops, err := parseStopStringsJSON(req.Stop)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	chat := r.URL.Path == "/v1/chat/completions"
+	maxTokens := req.MaxTokens
+	if maxTokens == 0 {
+		maxTokens = req.MaxCompletionTokens
+	}
+	var promptIDs []int32
+	var completionPromptText string
+	if chat {
+		if len(req.Messages) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "messages must not be empty")
+			return
+		}
+		stops = append(stops, "<|im_end|>")
+		converted := make([]chatCompletionMessage, len(req.Messages))
+		for i, m := range req.Messages {
+			converted[i] = chatCompletionMessage{Role: m.Role, Content: m.Content}
+		}
+		promptText := formatChatPrompt(converted)
+		promptIDs = slot.model.Tokenizer.Encode(promptText)
+	} else {
+		promptText, tokenIDs, perr := parseLoopedPromptRaw(req.Prompt)
+		if perr != nil {
+			writeJSONError(w, http.StatusBadRequest, perr.Error())
+			return
+		}
+		completionPromptText = promptText
+		if len(tokenIDs) > 0 {
+			promptIDs = tokenIDs
+		} else {
+			if promptText == "" {
+				writeJSONError(w, http.StatusBadRequest, "prompt is required")
+				return
+			}
+			promptIDs = encodeCompletionPrompt(slot.model.Tokenizer, promptText, req.Suffix)
+		}
+	}
+	if len(promptIDs) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "encoded prompt produced zero tokens")
+		return
+	}
+	s.writeLoopedMoECompletion(w, r, alias, slot, loopedCompletionParams{
+		Chat:        chat,
+		PromptIDs:   promptIDs,
+		MaxTokens:   maxTokens,
+		Temperature: req.Temperature,
+		TopK:        req.TopK,
+		TopP:        req.TopP,
+		Seed:        req.Seed,
+		StopStrings: stops,
+		Stream:      req.Stream,
+		BestOf:      req.BestOf,
+		TTCMode:     req.TTCMode,
+		Verifier:    req.Verifier,
+		PromptText:  completionPromptText,
+	})
+}
+
+func (s *EmbedServer) writeLoopedMoECompletion(w http.ResponseWriter, r *http.Request, alias string, slot *loopedMoELMSlot, params loopedCompletionParams) {
+	if slot == nil {
+		writeJSONError(w, http.StatusNotFound, "unknown looped MoE model")
+		return
+	}
+	if s.closed.Load() {
+		writeJSONError(w, http.StatusServiceUnavailable, "server is shutting down")
+		return
+	}
+	promptIDs := params.PromptIDs
+	if len(promptIDs) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "encoded prompt produced zero tokens")
+		return
+	}
+	promptTokenCount := len(promptIDs)
+	maxNew := params.MaxTokens
+	if maxNew <= 0 {
+		maxNew = 64
+	}
+	if slot.model.MaxContext > 0 {
+		if len(promptIDs) >= slot.model.MaxContext {
+			promptIDs = promptIDs[len(promptIDs)-slot.model.MaxContext+1:]
+		}
+		if avail := slot.model.MaxContext - len(promptIDs); avail <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "prompt exceeds maximum context")
+			return
+		} else if maxNew > avail {
+			maxNew = avail
+		}
+	}
+	res, elapsed, err := slot.generate(r.Context(), promptIDs, loopedGenerationOptions{
+		MaxNewTokens: maxNew,
+		Temperature:  params.Temperature,
+		TopK:         params.TopK,
+		TopP:         params.TopP,
+		Seed:         params.Seed,
+		StopStrings:  params.StopStrings,
+		BestOf:       params.BestOf,
+		TTCMode:      params.TTCMode,
+		Verifier:     params.Verifier,
+		PromptText:   params.PromptText,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.Header().Set("X-Eos-Backend", slot.backendName())
+	w.Header().Set("X-Eos-Model-Kind", string(InferenceClassLoopedHybridMoE))
+	w.Header().Set("X-Eos-Latency-Ms", strconv.FormatFloat(float64(elapsed.Microseconds())/1000.0, 'f', 3, 64))
+	var tokPerSec float64
+	if secs := elapsed.Seconds(); secs > 0 && len(res.TokenIDs) > 0 {
+		tokPerSec = float64(len(res.TokenIDs)) / secs
+	}
+	w.Header().Set("X-Eos-Tokens-Per-Sec", strconv.FormatFloat(tokPerSec, 'f', 2, 64))
+
+	finishReason := openAIFinishReason(res.StopReason)
+	usage := map[string]int{
+		"prompt_tokens":     promptTokenCount,
+		"completion_tokens": len(res.TokenIDs),
+		"total_tokens":      promptTokenCount + len(res.TokenIDs),
+	}
+
+	if !params.Stream {
+		if params.Chat {
+			writeJSONResponse(w, http.StatusOK, map[string]any{
+				"id":      fmt.Sprintf("chatcmpl-%d", s.reqSeq.Add(1)),
+				"object":  "chat.completion",
+				"created": time.Now().Unix(),
+				"model":   alias,
+				"choices": []map[string]any{
+					{
+						"index": 0,
+						"message": map[string]string{
+							"role":    "assistant",
+							"content": res.Text,
+						},
+						"finish_reason": finishReason,
+					},
+				},
+				"usage": usage,
+			})
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, map[string]any{
+			"id":      fmt.Sprintf("cmpl-%d", s.reqSeq.Add(1)),
+			"object":  "text_completion",
+			"created": time.Now().Unix(),
+			"model":   alias,
+			"choices": []map[string]any{
+				{
+					"text":          res.Text,
+					"index":         0,
+					"logprobs":      nil,
+					"finish_reason": finishReason,
+				},
+			},
+			"usage":       usage,
+			"stop_reason": res.StopReason,
+		})
+		return
+	}
+
+	chatID := fmt.Sprintf("chatcmpl-%d", s.reqSeq.Add(1))
+	object := "text_completion.chunk"
+	if params.Chat {
+		object = "chat.completion.chunk"
+	} else {
+		chatID = fmt.Sprintf("cmpl-%d", s.reqSeq.Add(1))
+	}
+	created := time.Now().Unix()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	writeChunk := func(deltaText, role string, finish *string, chunkUsage map[string]int) {
+		var choice map[string]any
+		if params.Chat {
+			delta := map[string]any{"content": deltaText}
+			if role != "" {
+				delta["role"] = role
+			}
+			choice = map[string]any{
+				"index":         0,
+				"delta":         delta,
+				"finish_reason": finish,
+			}
+		} else {
+			choice = map[string]any{
+				"text":          deltaText,
+				"index":         0,
+				"logprobs":      nil,
+				"finish_reason": finish,
+			}
+		}
+		payload := map[string]any{
+			"id":      chatID,
+			"object":  object,
+			"created": created,
+			"model":   alias,
+			"choices": []map[string]any{choice},
+		}
+		if chunkUsage != nil {
+			payload["usage"] = chunkUsage
+		}
+		b, _ := json.Marshal(payload)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	if params.Chat {
+		writeChunk("", "assistant", nil, nil)
+	}
+	emitted := ""
+	tok := slot.model.Tokenizer
+	for i := range res.TokenIDs {
+		decoded := tok.Decode(res.TokenIDs[:i+1])
+		if len(decoded) > len(res.Text) && strings.HasPrefix(decoded, res.Text) {
+			decoded = res.Text
+		}
+		if len(decoded) <= len(emitted) || !strings.HasPrefix(decoded, emitted) {
+			continue
+		}
+		delta := decoded[len(emitted):]
+		if i+1 < len(res.TokenIDs) && !utf8.ValidString(delta) {
+			continue
+		}
+		emitted = decoded
+		writeChunk(delta, "", nil, nil)
+	}
+	if len(res.Text) > len(emitted) && strings.HasPrefix(res.Text, emitted) {
+		writeChunk(res.Text[len(emitted):], "", nil, nil)
+	}
+	writeChunk("", "", &finishReason, usage)
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func (s *EmbedServer) routeLoopedLMRequest(native http.HandlerFunc) http.HandlerFunc {
+	routed := s.routeLMRequest(native)
+	if s == nil || len(s.loopedMoELMs) == 0 {
+		return routed
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || s.closed.Load() {
+			routed(w, r)
+			return
+		}
+		body := http.MaxBytesReader(w, r.Body, defaultEmbedServerMaxBodyBytes)
+		defer body.Close()
+		data, err := io.ReadAll(body)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "could not read completion request")
+			return
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
+			writeJSONError(w, http.StatusBadRequest, "completion request must be a JSON object")
+			return
+		}
+		var requested string
+		if raw, ok := fields["model"]; ok {
+			if err := json.Unmarshal(raw, &requested); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "model must be a string")
+				return
+			}
+		}
+		alias := strings.TrimSpace(requested)
+		if alias == "" {
+			alias = s.defaultAlias
+			if s.loopedMoELMs[alias] == nil && s.upstreamLMs[alias] == nil && s.recurrentMoELMs[alias] == nil {
+				if _, isProf := s.recurrentMoEProfiles[alias]; !isProf && len(s.lmOrdered) == 0 && len(s.lmNames) > 0 {
+					alias = s.lmNames[0]
+				}
+			}
+		}
+		if slot := s.loopedMoELMs[alias]; slot != nil {
+			s.handleLoopedMoECompletion(w, r, alias, slot, data)
+			return
+		}
+		if slot := s.resolveLoopedMoESlot(alias); slot != nil {
+			s.handleLoopedMoECompletion(w, r, slot.alias, slot, data)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(data))
+		r.ContentLength = int64(len(data))
+		routed(w, r)
+	}
+}
