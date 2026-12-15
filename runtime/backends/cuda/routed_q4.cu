@@ -1,4 +1,5 @@
 #include <cuda_fp16.h>
+#include "tq3_accumulate.cuh"
 
 // Each warp evaluates one row of a packed Eos group-64 matrix.
 static __device__ float row_dot(const unsigned char* __restrict__ weight, int row, int rows, int cols,
@@ -65,10 +66,11 @@ extern "C" __global__ void eos_routed_q4_reduce(const float* __restrict__ expert
         for (int e = 0; e < count; ++e) {
             const float c = __ldg(coefficients + e);
             const float4 v = __ldg(reinterpret_cast<const float4*>(experts + (size_t)e * width + col4));
-            sum.x += v.x * c;
-            sum.y += v.y * c;
-            sum.z += v.z * c;
-            sum.w += v.w * c;
+            // Match eos_tq3_batch_reduce even with --fmad=false.
+            sum.x = __fmaf_rn(v.x, c, sum.x);
+            sum.y = __fmaf_rn(v.y, c, sum.y);
+            sum.z = __fmaf_rn(v.z, c, sum.z);
+            sum.w = __fmaf_rn(v.w, c, sum.w);
         }
         if (bias != nullptr) {
             const float4 b = __ldg(reinterpret_cast<const float4*>(bias + col4));
@@ -83,7 +85,9 @@ extern "C" __global__ void eos_routed_q4_reduce(const float* __restrict__ expert
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < width) {
         float sum = 0.0f;
-        for (int e = 0; e < count; ++e) sum += __ldg(experts + (size_t)e * width + i) * __ldg(coefficients + e);
+        for (int e = 0; e < count; ++e) {
+            sum = __fmaf_rn(__ldg(experts + (size_t)e * width + i), __ldg(coefficients + e), sum);
+        }
         if (bias != nullptr) sum += __ldg(bias + i);
         out[i] = sum;
     }
@@ -147,7 +151,7 @@ static __device__ void tq3_row_dot2(const unsigned char* __restrict__ weight, in
                     const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                     const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                     const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                    sum[r] += (c0 * value.x + c1 * value.y + c2 * value.z + c3 * value.w) * norm;
+                    sum[r] = tq3_accumulate4(sum[r], value, c0, c1, c2, c3, norm);
                 }
             }
             if (g4 + 4 < groups) __syncwarp();
@@ -172,7 +176,7 @@ static __device__ void tq3_row_dot2(const unsigned char* __restrict__ weight, in
                 const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                 const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                 const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                sum[0] += (c0 * value.x + c1 * value.y + c2 * value.z + c3 * value.w) * norm;
+                sum[0] = tq3_accumulate4(sum[0], value, c0, c1, c2, c3, norm);
             }
             if (valid[1]) {
                 const unsigned int codes = __funnelshift_r(w0_1, t0_1, shift);
@@ -183,7 +187,7 @@ static __device__ void tq3_row_dot2(const unsigned char* __restrict__ weight, in
                 const float c1 = __shfl_sync(0xffffffffu, codebook, (codes >> 3) & 7);
                 const float c2 = __shfl_sync(0xffffffffu, codebook, (codes >> 6) & 7);
                 const float c3 = __shfl_sync(0xffffffffu, codebook, (codes >> 9) & 7);
-                sum[1] += (c0 * value.x + c1 * value.y + c2 * value.z + c3 * value.w) * norm;
+                sum[1] = tq3_accumulate4(sum[1], value, c0, c1, c2, c3, norm);
             }
         }
     }

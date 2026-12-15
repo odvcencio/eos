@@ -958,9 +958,12 @@ func (s *metalRecurrentMoESession) DraftResidentMTP(embedding, rotary []float32,
 
 	// 5. MTP Shared + Router + TQ3 Routed Experts (B=1).
 	sh := mp.shared
-	shp := mtlSharedParams{uint32(m.hidden), uint32(m.sharedWidth), 1, 1}
+	shp := mtlSharedParams{
+		hidden: uint32(m.hidden), width: uint32(m.sharedWidth), tokens: 1, overwrite: 1,
+		gateSoftcap: m.gateSoftcap, upSoftcap: m.upSoftcap,
+	}
 	rp := mtlRouterParams{uint32(m.hidden), uint32(m.numExperts), uint32(m.topK), 1, mp.normalize, 0}
-	rotInP := mtlRotateParams{uint32(m.hidden), m.rotRounds}
+	rotInP := mtlRotateParams{cols: uint32(m.hidden), rounds: m.rotRounds}
 	m.appendOpLocked(mtlPipeSharedGUB1, (m.sharedWidth+1+3)/4, 1, 128,
 		[]*mtlBuf{sh.gate, sh.up, sh.score, m.mixedBuf, m.sharedActBuf, m.sharedWBuf}, nil, unsafe.Pointer(&shp), unsafe.Sizeof(shp))
 	m.appendOpLocked(mtlPipeRouterB1, (m.numExperts+7)/8, 1, 128,
@@ -981,7 +984,10 @@ func (s *metalRecurrentMoESession) DraftResidentMTP(embedding, rotary []float32,
 		[]*mtlBuf{mp.banks[0], m.expInRotBuf, m.expGateUpBuf, m.routeIDsBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 	m.appendBarrierLocked()
 
-	rotActP := mtlRotateParams{uint32(m.expertWidth), m.rotRounds}
+	rotActP := mtlRotateParams{
+		cols: uint32(m.expertWidth), rounds: m.rotRounds,
+		gateSoftcap: m.gateSoftcap, upSoftcap: m.upSoftcap,
+	}
 	m.appendOpLocked(mtlPipeSwiGLURotate, m.expertWidth/128, m.topK, 128,
 		[]*mtlBuf{m.expGateUpBuf, m.expActRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotActP), unsafe.Sizeof(rotActP))
 	m.appendBarrierLocked()

@@ -713,7 +713,8 @@ func (m *RecurrentMoEResident) appendDFlashForwardBlockLocked(s *metalRecurrentM
 
 		// 9. SwiGLU MLP (fused hardware simdgroup_half8x8 Gate+Up+SwiGLU for BF16 B=3..8!)
 		if !lw.gateProj.isQ4 && !lw.upProj.isQ4 && blockSize >= 3 && blockSize <= 8 && (h&127) == 0 {
-			shp := mtlSharedParams{uint32(h), uint32(cfg.IntermediateSize), uint32(blockSize), 0}
+			// The draft MLP uses uncapped SwiGLU, like the unfused path below.
+			shp := mtlSharedParams{hidden: uint32(h), width: uint32(cfg.IntermediateSize), tokens: uint32(blockSize)}
 			m.appendOpLocked(mtlPipeSharedGUB4, (cfg.IntermediateSize+7)/8, 1, 128,
 				[]*mtlBuf{lw.gateProj.buf, lw.upProj.buf, lw.gateProj.buf, mlpIn, d.gateBuf, d.upBuf},
 				nil, unsafe.Pointer(&shp), unsafe.Sizeof(shp))

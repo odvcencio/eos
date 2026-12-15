@@ -16,8 +16,7 @@ import (
 	"m31labs.dev/eos/runtime/backend"
 )
 
-// The kernel uses PTX 7.0 instructions and targets compute capability 7.5.
-//
+//go:generate nvcc -arch=compute_75 --fmad=false -ptx routed_q4.cu -o routed_q4.ptx
 //go:embed routed_q4.ptx
 var q4ExpertPTX string
 
