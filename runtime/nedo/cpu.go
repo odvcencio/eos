@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+
+	"m31labs.dev/eos/internal/affine8"
 )
 
 const geluSqrt2OverPi float32 = 0.7978845608
@@ -218,6 +220,7 @@ type CPUWorkspace struct {
 	v0, v1                    []float32
 	feat, encHidden           []float32
 	aggMean, aggLN, aggHidden []float32
+	aggBatch, aggWide         []float32
 	dirLN, dirHidden          []float32
 	vBar, vBarLN              []float32
 	pCurr                     []float32
@@ -240,6 +243,12 @@ func (ws *CPUWorkspace) ensure(n, h, f, aggIn int) {
 	ws.aggMean = make([]float32, aggIn)
 	ws.aggLN = make([]float32, aggIn)
 	ws.aggHidden = make([]float32, 4*h)
+	if n >= 8 && affine8.Available() {
+		ws.aggBatch = make([]float32, 8*aggIn)
+		ws.aggWide = make([]float32, 8*4*h)
+	} else {
+		ws.aggBatch, ws.aggWide = nil, nil
+	}
 	ws.dirLN = make([]float32, h)
 	ws.dirHidden = make([]float32, h)
 	ws.vBar = make([]float32, h)
@@ -452,6 +461,10 @@ func (w *Weights) forwardCPUInto(dst, gradCurr, gradHist, dxHist []float32, scal
 	aggMean := ws.aggMean
 	aggLN := ws.aggLN
 	aggHidden := ws.aggHidden
+	batched := 0
+	if len(ws.aggBatch) != 0 {
+		batched = n &^ 7
+	}
 	for l := 0; l < cfg.EffectiveAggLayers(); l++ {
 		lnW, lnB, aggW1, aggB1, aggW2, aggB2 := w.AggLayerPtrs(l)
 		if cfg.GlobalContext {
@@ -520,6 +533,29 @@ func (w *Weights) forwardCPUInto(dst, gradCurr, gradHist, dxHist []float32, scal
 				copy(aggMean[globOff:globOff+h], ws.vBar)
 			}
 			layerNorm(aggLN, aggMean, *lnW, *lnB, cfg.LayerNormEps)
+			if i < batched {
+				// Graph reads all come from vCur, so each lane can advance a
+				// different vertex without changing any neighbor reduction.
+				lane := i & 7
+				for j, x := range aggLN {
+					ws.aggBatch[8*j+lane] = x
+				}
+				if lane == 7 {
+					affine8.Apply(ws.aggWide, *aggW1, *aggB1, ws.aggBatch)
+					for j, x := range ws.aggWide {
+						ws.aggWide[j] = geluTanh(x)
+					}
+					rows := ws.aggBatch[:8*h]
+					affine8.Apply(rows, *aggW2, *aggB2, ws.aggWide)
+					for k := range 8 {
+						base := (i - 7 + k) * h
+						for j := range h {
+							vNext[base+j] = vCur[base+j] + rows[8*j+k]
+						}
+					}
+				}
+				continue
+			}
 			affineGELU(aggHidden, *aggW1, *aggB1, aggLN)
 			row := vNext[i*h : (i+1)*h]
 			affine(row, *aggW2, *aggB2, aggHidden)

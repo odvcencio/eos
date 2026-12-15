@@ -66,6 +66,7 @@ func runApplyDenoiserUpdate(args []string) error {
 
 func runDenoiseImage(args []string) error {
 	fs := flag.NewFlagSet("denoise-image", flag.ContinueOnError)
+	tile := fs.Int("tile-size", 0, "limit CUDA workspace using aligned tiles (multiple of 16 pixels, 0 uses the full frame)")
 	strength := fs.Float64("strength", 1, "constant denoising strength in [0, 1]")
 	controller := fs.String("strength-controller", "", "model-bound spatial strength controller JSON")
 	if err := fs.Parse(args); err != nil {
@@ -96,7 +97,7 @@ func runDenoiseImage(args []string) error {
 			input[idx], input[idx+1], input[idx+2] = c.R, c.G, c.B
 		}
 	}
-	runner, err := newDenoiseRunner(args[0], w, h, *strength, *controller)
+	runner, err := newDenoiseRunner(args[0], w, h, *strength, *controller, *tile)
 	if err != nil {
 		return err
 	}
@@ -123,9 +124,13 @@ func runDenoiseImage(args []string) error {
 	return f.Close()
 }
 
-func newDenoiseRunner(modelPath string, width, height int, strength float64, controllerPath string) (*cuda.TinyDenoiser, error) {
+func newDenoiseRunner(modelPath string, width, height int, strength float64, controllerPath string, tile int) (*denoiseRunner, error) {
 	if !(strength >= 0 && strength <= 1) || (controllerPath != "" && strength != 1) {
 		return nil, fmt.Errorf("select either --strength in [0, 1] or --strength-controller")
+	}
+	r, err := planDenoiseTiles(width, height, tile, controllerPath != "")
+	if err != nil {
+		return nil, err
 	}
 	model, err := imagerestore.Read(modelPath)
 	if err != nil {
@@ -138,7 +143,11 @@ func newDenoiseRunner(modelPath string, width, height int, strength float64, con
 			return nil, err
 		}
 	}
-	return cuda.NewTinyDenoiserWithStrength(model, width, height, float32(strength), controller)
+	r.device, err = cuda.NewTinyDenoiserWithStrength(model, r.width, r.height, float32(strength), controller)
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 func readDenoiseImage(path string) (image.Image, error) {
@@ -163,6 +172,7 @@ func readDenoiseImage(path string) (image.Image, error) {
 
 func runBenchDenoiser(args []string) error {
 	fs := flag.NewFlagSet("bench-denoiser", flag.ContinueOnError)
+	tile := fs.Int("tile-size", 0, "limit CUDA workspace using aligned tiles (multiple of 16 pixels, 0 uses the full frame)")
 	width := fs.Int("width", 256, "frame width")
 	height := fs.Int("height", 256, "frame height")
 	warmup := fs.Int("warmup", 12, "untimed passes on the first frame")
@@ -197,7 +207,7 @@ func runBenchDenoiser(args []string) error {
 		return err
 	}
 	started := time.Now()
-	runner, err := newDenoiseRunner(fs.Arg(0), *width, *height, *strength, *controller)
+	runner, err := newDenoiseRunner(fs.Arg(0), *width, *height, *strength, *controller, *tile)
 	if err != nil {
 		return err
 	}
@@ -259,7 +269,15 @@ func runBenchDenoiser(args []string) error {
 		"width": *width, "height": *height, "frames": len(times), "warmup": *warmup,
 		"p50_ms": p(.50), "p95_ms": p(.95), "p99_ms": p(.99), "load_ms": milliseconds(load),
 		"device_allocation_bytes": runner.DeviceBytes(), "packed_weight_bytes": imagerestore.PayloadBytes,
-		"model_file_bytes": modelSize.Size(), "host_image_buffer_bytes": len(input) + len(pixels)*4,
+		"model_file_bytes": modelSize.Size(), "host_image_buffer_bytes": len(input) + len(pixels)*4 + len(runner.input) + len(runner.output)*4,
+	}
+	if *tile != 0 {
+		report["tile_size"] = *tile
+		report["device_width"], report["device_height"] = runner.width, runner.height
+		report["tiles_per_frame"] = runner.tiles
+		if runner.tiles > 1 {
+			report["cuda_submission"] = "sequential_tiles"
+		}
 	}
 	if *samples {
 		report["latency_samples_ms"] = times
