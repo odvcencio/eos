@@ -83,13 +83,13 @@ func splitForEspeak(text string) ([]string, []g2pPart) {
 	return chunks, parts
 }
 
-func runEspeakLines(ctx context.Context, bin string, chunks []string) ([]string, error) {
+func runEspeakLines(ctx context.Context, bin, voice string, chunks []string) ([]string, error) {
 	var in bytes.Buffer
 	for _, c := range chunks {
 		in.WriteString(c)
 		in.WriteByte('\n')
 	}
-	cmd := exec.CommandContext(ctx, bin, "-v", espeakVoice, "--ipa", "-q")
+	cmd := exec.CommandContext(ctx, bin, "-v", voice, "--ipa", "-q")
 	cmd.Stdin = &in
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -109,7 +109,7 @@ func runEspeakLines(ctx context.Context, bin string, chunks []string) ([]string,
 	// Fallback if espeak-ng ever broke a chunk into multiple lines: query per chunk.
 	out := make([]string, len(chunks))
 	for i, c := range chunks {
-		sub := exec.CommandContext(ctx, bin, "-v", espeakVoice, "--ipa", "-q")
+		sub := exec.CommandContext(ctx, bin, "-v", voice, "--ipa", "-q")
 		sub.Stdin = strings.NewReader(c + "\n")
 		var subOut, subErr bytes.Buffer
 		sub.Stdout = &subOut
@@ -129,19 +129,20 @@ func runEspeakLines(ctx context.Context, bin string, chunks []string) ([]string,
 // EspeakPhonemize converts English text into stressed en-us IPA phonemes with
 // punctuation preserved, matching NeuTTS Air's EspeakBackend configuration.
 func EspeakPhonemize(ctx context.Context, text string) (string, error) {
+	return phonemizeDialect(ctx, text, espeakVoice)
+}
+
+func phonemizeDialect(ctx context.Context, text, voice string) (string, error) {
 	bin, err := exec.LookPath("espeak-ng")
 	if err != nil {
 		return "", fmt.Errorf("espeak-ng not found in PATH: %w", err)
 	}
-	return espeakPhonemizeWithBin(ctx, bin, text)
-}
 
-func espeakPhonemizeWithBin(ctx context.Context, bin, text string) (string, error) {
 	chunks, parts := splitForEspeak(text)
 	if len(chunks) == 0 {
 		return "", nil
 	}
-	lines, err := runEspeakLines(ctx, bin, chunks)
+	lines, err := runEspeakLines(ctx, bin, voice, chunks)
 	if err != nil {
 		return "", err
 	}

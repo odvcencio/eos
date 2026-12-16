@@ -227,3 +227,16 @@ Run with `--script calls.json --render-dir calls --render-seed 73`. Each pickup 
 The first cue cannot be a pickup. Pickups require an ordered offline render without `--prefill-cache`. Each seed starts fresh. The `short` option allows the model to stop after 200 ms instead of one second. It does not set a target duration.
 
 The WAV manifest records which options produced each file. Check `fallback` for a retry after a silent or truncated pickup, an incomplete reference, or a silent short reaction. The activity check measures energy. Listen for missed words and changes in speaker identity before using a take.
+
+### Pronounce a script in British English
+
+Set `dialect` at the top level of the script. Eos uses the same eSpeak voice for the reference transcript and the cue text, including pickups.
+
+```json
+{
+  "dialect": "en-gb",
+  "lines": [{"id": "clock", "text": "Fourth quarter, last chance!"}]
+}
+```
+
+Use `en-us` for American English or omit the field for the existing default. A dialect controls pronunciation. The voice pack still supplies the speaker. Check names and short reactions by ear, especially when the model learned a different accent. Dictionary entries keep their explicit IPA. The selection applies only to the script and leaves unrelated open-text requests unchanged.

@@ -14,6 +14,7 @@ import (
 // Script supplies captions and optional delivery direction for an existing
 // voice. Braces in Delivery select a verbatim stressed IPA pronunciation.
 type Script struct {
+	Dialect        string            `json:"dialect,omitempty"`
 	Pronunciations map[string]string `json:"pronunciations"`
 	Lines          []ScriptLine      `json:"lines"`
 }
@@ -89,7 +90,19 @@ func (a *Air) WithScript(ctx context.Context, s Script) (*Air, error) {
 	if len(s.Lines) == 0 {
 		return nil, fmt.Errorf("empty NeuTTS script")
 	}
-	ready, err := a.WithOpenText(true)
+	source := *a
+	switch s.Dialect {
+	case "":
+	case "en-us", "en-gb":
+		// Rebuild reference phones in the same dialect as the requested lines.
+		source.openTemplate = nil
+		source.g2p = func(ctx context.Context, text string) (string, error) {
+			return phonemizeDialect(ctx, text, s.Dialect)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported NeuTTS script dialect %q (use en-us or en-gb)", s.Dialect)
+	}
+	ready, err := source.WithOpenText(true)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +171,11 @@ func (a *Air) WithScript(ctx context.Context, s Script) (*Air, error) {
 		tmpl.refPhones = phones
 		ready.voice.Lines = append(ready.voice.Lines, line)
 		ready.lines[line.ID], ready.lines[caption] = line, line
+	}
+	// A script never changes the dialect of unrelated open-text requests.
+	if s.Dialect != "" {
+		ready.openTemplate = a.openTemplate
+		ready.g2p = a.g2p
 	}
 	h := sha256.New()
 	h.Write(a.prefillIdentity[:])

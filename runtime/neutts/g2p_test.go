@@ -353,3 +353,22 @@ func TestOpenTextGatingAndRowSliceParity(t *testing.T) {
 		t.Fatalf("open-text prompt missing speech start + reference codes: %v", line.Prompt)
 	}
 }
+
+func TestScriptDialect(t *testing.T) {
+	ctx := context.Background()
+	if _, err := (&Air{}).WithScript(ctx, Script{Dialect: "unknown", Lines: []ScriptLine{{ID: "one", Text: "one"}}}); err == nil || !strings.Contains(err.Error(), "dialect") {
+		t.Fatalf("bad dialect: %v", err)
+	}
+	if _, err := exec.LookPath("espeak-ng"); err != nil {
+		t.Skip("requires espeak-ng")
+	}
+	const words = "Fourth quarter, last chance!"
+	us, err := EspeakPhonemize(ctx, words)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gb, err := phonemizeDialect(ctx, words, "en-gb")
+	if err != nil || gb == us || !strings.Contains(gb, ",") || !strings.HasSuffix(gb, "!") {
+		t.Fatalf("US %q British %q err %v", us, gb, err)
+	}
+}
