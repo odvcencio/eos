@@ -14,7 +14,7 @@ import (
 	"m31labs.dev/eos/runtime/neutts"
 )
 
-const speechUsage = "eos speech --lm <air.mll> --codec <decoder.safetensors> --voice-pack <voice.json> [--device cpu|cuda|auto] [--adapter path] [--prefill-cache path] [--first-chunk-frames 25] [--open-text] [--listen 127.0.0.1:8080 | --render-dir path [--render-seed N]] [--max-tokens 384]"
+const speechUsage = "eos speech --lm <air.mll> --codec <decoder.safetensors> --voice-pack <voice.json> [--device cpu|cuda|auto] [--adapter path] [--prefill-cache path] [--first-chunk-frames 25] [--open-text] [--script cues.json] [--listen 127.0.0.1:8080 | --render-dir path [--render-seed N]] [--max-tokens 384]"
 
 func runSpeech(args []string) error {
 	fs := flag.NewFlagSet("speech", flag.ContinueOnError)
@@ -38,6 +38,7 @@ func runSpeech(args []string) error {
 	tokens := fs.Int("max-tokens", 384, "maximum generated tokens per request")
 	prefillCache := fs.String("prefill-cache", "", "load or build a prompt-state file for every cue before serving")
 	firstFrames := fs.Int("first-chunk-frames", neutts.DefaultFirstChunkFrames, "number of 20 ms frames in the first audio chunk")
+	scriptPath := fs.String("script", "", "JSON cues with optional delivery text and stressed IPA pronunciations")
 	openText := fs.Bool("open-text", false, "allow arbitrary English text via runtime espeak-ng G2P in addition to voice-pack cues")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -76,6 +77,23 @@ func runSpeech(args []string) error {
 	}
 	if *openText {
 		air, err = air.WithOpenText(true)
+		if err != nil {
+			return err
+		}
+	}
+	if *scriptPath != "" {
+		file, err := os.Open(*scriptPath)
+		if err != nil {
+			return err
+		}
+		script, err := neutts.ReadScript(file)
+		file.Close()
+		if err != nil {
+			return fmt.Errorf("read NeuTTS script: %w", err)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		air, err = air.WithScript(ctx, script)
+		stop()
 		if err != nil {
 			return err
 		}

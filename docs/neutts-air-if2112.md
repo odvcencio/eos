@@ -175,3 +175,34 @@ python3 scripts/bench_neutts_air.py compare --eos-results "$pilot_dir/eos-q8-sam
 The reports record warm time to first PCM sample, real-time factor, audio seconds per wall second, model load time, peak process RSS, and requests that hit the token limit. Eos time to first audio includes localhost HTTP delivery. The upstream timer stops when the reference produces PCM in process.
 
 Compare the paired WAVs for intelligibility, stadium delivery, and audible joins. Listen to the good and missed field goals together to catch a dropped negation. The comparison records duration, rail samples, and waveform SNR for equally long clips. Waveform parity measures fidelity to the reference implementation. Listening grades the announcer.
+
+## Direct names and delivery
+
+Pass `--script game.json` to `eos speech` to use the speaker from the voice pack with a new set of cues. Install `espeak-ng` on the machine compiling the script.
+
+```json
+{
+  "pronunciations": {
+    "Paslen": "pˈæslən",
+    "Dorrawen": "dˈɔːɹəwɛn"
+  },
+  "lines": [
+    {
+      "id": "runner",
+      "text": "Number 21, Paslen Dorrawen.",
+      "delivery": "Number twenty one, {Paslen} {Dorrawen}."
+    },
+    {
+      "id": "breakaway",
+      "text": "There goes Dorrawen!",
+      "delivery": "There goes {Dorrawen}!"
+    }
+  ]
+}
+```
+
+The caption stays in the WAV manifest. Put the words to speak in `delivery`, or omit it to speak `text`. Braces select a case-sensitive dictionary entry in stressed IPA. Use plain IPA without slashes. The engine phonemizes surrounding words and preserves punctuation. A missing entry stops compilation and names the cue.
+
+The script replaces the cue list for this invocation. Give each cue a unique lowercase filename-safe ID and a unique caption because either can select a cue over HTTP. Arbitrary text still requires `--open-text`. Dictionary markers apply only to script cues.
+
+To compare performances, add `--render-dir takes --render-seed 42 --render-seed 73`. Choose a fresh output directory. Check the manifest for a natural end before selecting a take.

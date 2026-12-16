@@ -182,10 +182,10 @@ func TestOpenTextGatingAndRowSliceParity(t *testing.T) {
 	}
 	layer := eosruntime.DecoderLayerWeights{
 		InputLayernorm: norm, PostAttentionLayernorm: norm,
-		QProj: mat(width, width, eosruntime.WeightFormatQ8),
-		KProj: mat(width, width, eosruntime.WeightFormatQ8),
-		VProj: mat(width, width, eosruntime.WeightFormatQ8),
-		OProj: mat(width, width, eosruntime.WeightFormatQ8),
+		QProj:    mat(width, width, eosruntime.WeightFormatQ8),
+		KProj:    mat(width, width, eosruntime.WeightFormatQ8),
+		VProj:    mat(width, width, eosruntime.WeightFormatQ8),
+		OProj:    mat(width, width, eosruntime.WeightFormatQ8),
 		GateProj: mat(width, width, eosruntime.WeightFormatQ8),
 		UpProj:   mat(width, width, eosruntime.WeightFormatQ8),
 		DownProj: mat(width, width, eosruntime.WeightFormatQ8),
@@ -270,6 +270,43 @@ func TestOpenTextGatingAndRowSliceParity(t *testing.T) {
 		t.Fatalf("expected ErrUnknownLine when open-text is off, got %v", err)
 	}
 
+	t.Run("script replaces cues without opening the server", func(t *testing.T) {
+		ctx := context.Background()
+		script := Script{Pronunciations: map[string]string{"name": "world"}, Lines: []ScriptLine{{ID: "play", Text: "hello", Delivery: "open {name}!"}}}
+		directed, err := air.WithScript(ctx, script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if directed.OpenTextEnabled() || directed.HasLine("known") || !directed.HasLine("play") || !directed.HasLine("hello") || directed.HasLine("open world!") || air.HasLine("play") {
+			t.Fatal("script leaked or changed lookup policy")
+		}
+		expected, err := directed.compileOpenTextLine(ctx, "open world!")
+		if err != nil || !slices.Equal(directed.lines["play"].Prompt, expected.Prompt) {
+			t.Fatalf("wrong delivery %v", err)
+		}
+		script.Pronunciations["name"] = "hello"
+		changed, err := air.WithScript(ctx, script)
+		if err != nil || changed.prefillIdentity == directed.prefillIdentity {
+			t.Fatalf("stale cache: %v", err)
+		}
+		script.Lines = append(script.Lines, ScriptLine{ID: "hello", Text: "world"})
+		if _, err := air.WithScript(ctx, script); err == nil {
+			t.Fatal("ambiguous lookup")
+		}
+	})
+	t.Run("shared carrier phrases compile once", func(t *testing.T) {
+		counted := *air
+		calls := 0
+		counted.g2p = func(_ context.Context, text string) (string, error) { calls++; return strings.TrimSpace(text), nil }
+		script := Script{Pronunciations: map[string]string{"one": "world", "two": "hello"}, Lines: []ScriptLine{
+			{ID: "one", Text: "hello", Delivery: "open {one}!"}, {ID: "two", Text: "world", Delivery: "open {two}!"}}}
+		if _, err := counted.WithScript(context.Background(), script); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 2 {
+			t.Fatalf("got %d phonemizer calls, want reference and one phrase", calls)
+		}
+	})
 	openAir, err := air.WithOpenText(true)
 	if err != nil {
 		t.Fatalf("WithOpenText(true): %v", err)
