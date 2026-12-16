@@ -22,7 +22,10 @@ type renderedCue struct {
 	Seed      uint64  `json:"sampling_seed"`
 	PCMSHA256 string  `json:"pcm_sha256"`
 	PCMGain   float32 `json:"pcm_gain"`
+	Fallback  string  `json:"fallback,omitempty"`
 	Status    string  `json:"status"`
+	Pickup    bool    `json:"pickup,omitempty"`
+	Short     bool    `json:"short,omitempty"`
 	Synthesis
 }
 
@@ -57,12 +60,17 @@ func (a *Air) RenderWAVs(ctx context.Context, dir string, progress io.Writer, se
 	defer os.RemoveAll(stage)
 	cues := make([]renderedCue, 0, len(a.voice.Lines)*len(seeds))
 	for _, seed := range seeds {
-		for _, line := range a.voice.Lines {
+		var take performance
+		for i, line := range a.voice.Lines {
+			var history *performance
+			if line.pickup || (i+1 < len(a.voice.Lines) && a.voice.Lines[i+1].pickup) {
+				history = &take
+			}
 			file := line.ID + ".wav"
 			if len(seeds) > 1 {
 				file = fmt.Sprintf("%s-seed-%d.wav", line.ID, seed)
 			}
-			cue, err := a.renderWAV(ctx, stage, file, line, seed)
+			cue, err := a.renderWAV(ctx, stage, file, line, seed, history)
 			if err != nil {
 				return len(cues), fmt.Errorf("render %s with seed %d: %w", line.ID, seed, err)
 			}
@@ -90,14 +98,42 @@ func (a *Air) RenderWAVs(ctx context.Context, dir string, progress io.Writer, se
 	return len(cues), nil
 }
 
-func (a *Air) renderWAV(ctx context.Context, dir, file string, line Line, seed uint64) (renderedCue, error) {
+func (a *Air) renderWAV(ctx context.Context, dir, file string, line Line, seed uint64, take *performance) (renderedCue, error) {
 	var samples []float32
-	stats, err := a.stream(ctx, line.ID, seed, func(chunk []float32) error {
-		samples = append(samples, chunk...)
-		return nil
-	})
-	if err != nil {
-		return renderedCue{}, err
+	fallback := ""
+	if line.pickup && (take == nil || !take.complete) {
+		fallback = "incomplete_reference"
+		line.pickup = false
+	}
+	checkSpeech := take != nil || line.short
+	var stats Synthesis
+	for {
+		var err error
+		stats, err = a.streamLine(ctx, line, seed, func(chunk []float32) error {
+			samples = append(samples, chunk...)
+			return nil
+		}, take)
+		if err != nil {
+			return renderedCue{}, err
+		}
+		if !checkSpeech {
+			break
+		}
+		active := false
+		if take != nil {
+			active = take.trim(samples)
+		} else {
+			_, _, active = activeFrames(samples)
+		}
+		reason, err := line.retryReason(active, stats.ReachedEnd)
+		if err != nil {
+			return renderedCue{}, err
+		}
+		if reason == "" {
+			break
+		}
+		fallback = reason
+		samples = samples[:0]
 	}
 	gain := protectWAVPeak(samples)
 	pcm := PCM16LE(samples)
@@ -112,7 +148,7 @@ func (a *Air) renderWAV(ctx context.Context, dir, file string, line Line, seed u
 	sum := sha256.Sum256(pcm)
 	return renderedCue{
 		ID: line.ID, Text: line.Text, File: file, Seed: seed, PCMSHA256: hex.EncodeToString(sum[:]), PCMGain: gain,
-		Status: status, Synthesis: stats,
+		Fallback: fallback, Status: status, Synthesis: stats, Pickup: line.pickup, Short: line.short,
 	}, nil
 }
 

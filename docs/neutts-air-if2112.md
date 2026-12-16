@@ -206,3 +206,24 @@ The caption stays in the WAV manifest. Put the words to speak in `delivery`, or 
 The script replaces the cue list for this invocation. Give each cue a unique lowercase filename-safe ID and a unique caption because either can select a cue over HTTP. Arbitrary text still requires `--open-text`. Dictionary markers apply only to script cues.
 
 To compare performances, add `--render-dir takes --render-seed 42 --render-seed 73`. Choose a fresh output directory. Check the manifest for a natural end before selecting a take.
+
+### Carry a performance across WAV cues
+
+Use `pickup` when a speaker continues the same thought. Use `short` for a quick reaction that could finish in less than a second.
+
+```json
+{
+  "lines": [
+    {"id": "snap", "text": "Costa takes the snap."},
+    {"id": "throw", "text": "Looks right, throws!", "pickup": true},
+    {"id": "catch", "text": "He's got it!", "pickup": true, "short": true},
+    {"id": "reset", "text": "The final score is thirteen to ten."}
+  ]
+}
+```
+
+Run with `--script calls.json --render-dir calls --render-seed 73`. Each pickup uses the previous cue's spoken delivery and generated speech tokens as its reference. Eos trims quiet frames from that reference and writes each cue to a separate WAV. Omit `pickup` to return to the voice pack. Reset between scenes and speakers to limit pronunciation and voice drift.
+
+The first cue cannot be a pickup. Pickups require an ordered offline render without `--prefill-cache`. Each seed starts fresh. The `short` option allows the model to stop after 200 ms instead of one second. It does not set a target duration.
+
+The WAV manifest records which options produced each file. Check `fallback` for a retry after a silent or truncated pickup, an incomplete reference, or a silent short reaction. The activity check measures energy. Listen for missed words and changes in speaker identity before using a take.

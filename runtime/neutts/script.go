@@ -22,6 +22,8 @@ type ScriptLine struct {
 	ID       string `json:"id"`
 	Text     string `json:"text"`
 	Delivery string `json:"delivery,omitempty"`
+	Pickup   bool   `json:"pickup,omitempty"`
+	Short    bool   `json:"short,omitempty"`
 }
 
 // ReadScript accepts exactly one script and rejects misspelled fields.
@@ -110,7 +112,12 @@ func (a *Air) WithScript(ctx context.Context, s Script) (*Air, error) {
 		return ph, err
 	}
 	compiler := *ready
-	compiler.g2p = func(ctx context.Context, text string) (string, error) { return s.phones(ctx, text, phonemize) }
+	tmpl := *ready.openTemplate
+	// A pickup replaces the pack reference with the last cue. Its speech
+	// tokens are only known at render time.
+	tmpl.speechPrompt = nil
+	compiler.openTemplate = &tmpl
+	tmpl.refPhones = ""
 	for _, cue := range s.Lines {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -128,11 +135,27 @@ func (a *Air) WithScript(ctx context.Context, s Script) (*Air, error) {
 		if delivery == "" {
 			delivery = caption
 		}
-		line, err := compiler.compileOpenTextLine(ctx, delivery)
+		phones, err := s.phones(ctx, delivery, phonemize)
+		if err != nil {
+			return nil, fmt.Errorf("cue %q: %w", cue.ID, err)
+		}
+		line, err := ready.compilePhones(delivery, phones)
 		if err != nil {
 			return nil, fmt.Errorf("cue %q: %w", cue.ID, err)
 		}
 		line.ID, line.Text = cue.ID, caption
+		line.pickup, line.short = cue.Pickup, cue.Short
+		if cue.Pickup {
+			if tmpl.refPhones == "" {
+				return nil, fmt.Errorf("cue %q: pickup needs a preceding cue", cue.ID)
+			}
+			linked, err := compiler.compilePhones(delivery, phones)
+			if err != nil {
+				return nil, fmt.Errorf("cue %q: %w", cue.ID, err)
+			}
+			line.pickupPrompt = linked.Prompt
+		}
+		tmpl.refPhones = phones
 		ready.voice.Lines = append(ready.voice.Lines, line)
 		ready.lines[line.ID], ready.lines[caption] = line, line
 	}

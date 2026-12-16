@@ -91,6 +91,11 @@ func runSpeech(args []string) error {
 		if err != nil {
 			return fmt.Errorf("read NeuTTS script: %w", err)
 		}
+		for _, line := range script.Lines {
+			if line.Pickup && (*renderDir == "" || *prefillCache != "") {
+				return fmt.Errorf("cue %q: pickup requires --render-dir without --prefill-cache", line.ID)
+			}
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		air, err = air.WithScript(ctx, script)
 		stop()

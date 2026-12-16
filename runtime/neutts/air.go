@@ -44,9 +44,11 @@ type VoicePack struct {
 }
 
 type Line struct {
-	ID     string  `json:"id"`
-	Text   string  `json:"text"`
-	Prompt []int32 `json:"prompt_tokens"`
+	ID            string  `json:"id"`
+	Text          string  `json:"text"`
+	Prompt        []int32 `json:"prompt_tokens"`
+	pickup, short bool
+	pickupPrompt  []int32
 }
 
 type Air struct {
@@ -337,6 +339,10 @@ func (a *Air) compileOpenTextLine(ctx context.Context, text string) (Line, error
 	if err != nil {
 		return Line{}, fmt.Errorf("phonemize open-text input: %w", err)
 	}
+	return a.compilePhones(text, phones)
+}
+
+func (a *Air) compilePhones(text, phones string) (Line, error) {
 	prompt, err := a.openTemplate.assemblePrompt(a.tokenizer, phones)
 	if err != nil {
 		return Line{}, err
@@ -366,6 +372,21 @@ func (a *Air) stream(ctx context.Context, input string, seed uint64, emit func([
 			return Synthesis{}, err
 		}
 	}
+	return a.streamLine(ctx, line, seed, emit, nil)
+}
+
+func (a *Air) streamLine(ctx context.Context, line Line, seed uint64, emit func([]float32) error, take *performance) (Synthesis, error) {
+	reference := a.voice.ReferenceCodes
+	if line.pickup {
+		var err error
+		line, reference, err = a.withPickup(line, take)
+		if err != nil {
+			return Synthesis{}, err
+		}
+	}
+	if take != nil {
+		*take = performance{}
+	}
 	select {
 	case <-ctx.Done():
 		return Synthesis{}, ctx.Err()
@@ -386,7 +407,7 @@ func (a *Air) stream(ctx context.Context, input string, seed uint64, emit func([
 	} else {
 		defer cache.Close()
 	}
-	stream := newAudioStream(a.codec, a.voice.ReferenceCodes)
+	stream := newAudioStream(a.codec, reference)
 	stream.firstFrames = a.firstFrames
 	write := func(samples []float32) error {
 		if err := emit(samples); err != nil {
@@ -404,7 +425,7 @@ func (a *Air) stream(ctx context.Context, input string, seed uint64, emit func([
 		if a.logitRowCount > 0 && len(logits) == a.logitRowCount {
 			logitBase = int32(a.logitRowStart)
 		}
-		token, err := sampleSpeechTokenOffset(logits, logitBase, a.end, i, seed)
+		token, err := sampleWithMinimum(logits, logitBase, a.end, i, seed, line.minimum())
 		if err != nil {
 			return stats, err
 		}
@@ -415,6 +436,9 @@ func (a *Air) stream(ctx context.Context, input string, seed uint64, emit func([
 		stats.GeneratedTokens++
 		if code, present := a.speech[token]; present {
 			stats.SpeechFrames++
+			if take != nil {
+				take.tokens = append(take.tokens, token)
+			}
 			if err := stream.push(ctx, code, write); err != nil {
 				return stats, err
 			}
@@ -431,6 +455,9 @@ func (a *Air) stream(ctx context.Context, input string, seed uint64, emit func([
 		return stats, fmt.Errorf("NeuTTS generated no speech codes")
 	}
 	err = stream.finish(ctx, write)
+	if take != nil {
+		take.complete = stats.ReachedEnd && err == nil
+	}
 	return stats, err
 }
 
@@ -439,7 +466,7 @@ func (a *Air) generationLimit(line Line) int {
 }
 
 func (a *Air) requestPrefill(line Line, limit int) (*eosruntime.DecoderKVCache, []float32, bool, error) {
-	if a.prefill != nil && line.ID != "" {
+	if a.prefill != nil && !line.pickup && line.ID != "" {
 		if snapshot, ok := a.prefill.cues[line.ID]; ok {
 			if err := a.prefill.scratch.CopyDensePrefixFrom(snapshot.kv); err != nil {
 				return nil, nil, false, err
@@ -469,6 +496,10 @@ func sampleSpeechToken(logits []float32, stop int32, step int, seed uint64) (int
 }
 
 func sampleSpeechTokenOffset(logits []float32, baseID, stop int32, step int, seed uint64) (int32, error) {
+	return sampleWithMinimum(logits, baseID, stop, step, seed, speechMinTokens)
+}
+
+func sampleWithMinimum(logits []float32, baseID, stop int32, step int, seed uint64, minimum int) (int32, error) {
 	if len(logits) == 0 {
 		return 0, fmt.Errorf("NeuTTS decoder returned no logits")
 	}
@@ -479,7 +510,7 @@ func sampleSpeechTokenOffset(logits []float32, baseID, stop int32, step int, see
 		if math.IsNaN(float64(score)) || math.IsInf(float64(score), 1) {
 			return 0, fmt.Errorf("NeuTTS decoder returned a non-finite logit")
 		}
-		if math.IsInf(float64(score), -1) || id == stop && step < speechMinTokens {
+		if math.IsInf(float64(score), -1) || id == stop && step < minimum {
 			continue
 		}
 		if count == len(top) && score <= top[count-1].score {

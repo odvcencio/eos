@@ -294,6 +294,37 @@ func TestOpenTextGatingAndRowSliceParity(t *testing.T) {
 			t.Fatal("ambiguous lookup")
 		}
 	})
+	t.Run("pickup uses only the last delivery and keeps the standalone prompt", func(t *testing.T) {
+		ctx := context.Background()
+		script := Script{Lines: []ScriptLine{
+			{ID: "start", Text: "hello"},
+			{ID: "next", Text: "world", Delivery: "open!", Pickup: true},
+			{ID: "end", Text: "hello world!", Pickup: true, Short: true},
+		}}
+		directed, err := air.WithScript(ctx, script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line := directed.lines["end"]
+		expected := *directed.openTemplate
+		expected.refPhones = "open!"
+		expected.speechPrompt = nil
+		want, err := expected.assemblePrompt(tok, "hello world!")
+		if err != nil || !slices.Equal(line.pickupPrompt, want) || !line.short {
+			t.Fatalf("bad pickup: %+v, %v", line, err)
+		}
+		plain, err := directed.compileOpenTextLine(ctx, "hello world!")
+		if err != nil || !slices.Equal(line.Prompt, plain.Prompt) {
+			t.Fatal("fallback lost the speaker prompt")
+		}
+		if _, err := directed.Stream(ctx, "end", func([]float32) error { return nil }); err == nil {
+			t.Fatal("pickup accepted outside ordered render")
+		}
+		script.Lines[0].Pickup = true
+		if _, err := air.WithScript(ctx, script); err == nil {
+			t.Fatal("first cue accepted as pickup")
+		}
+	})
 	t.Run("shared carrier phrases compile once", func(t *testing.T) {
 		counted := *air
 		calls := 0
