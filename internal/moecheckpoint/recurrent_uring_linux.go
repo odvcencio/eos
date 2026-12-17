@@ -86,19 +86,19 @@ type ioUringCQE struct {
 }
 
 type uringReader struct {
-	fd       int
-	sqRing   []byte
-	cqRing   []byte
-	sqesMem  []byte
-	sqTail   *uint32
-	sqMask   uint32
-	sqArray  []uint32
-	sqes     []ioUringSQE
-	cqHead   *uint32
-	cqTail   *uint32
-	cqMask   uint32
-	cqes     []ioUringCQE
-	slab     []byte
+	fd      int
+	sqRing  []byte
+	cqRing  []byte
+	sqesMem []byte
+	sqTail  *uint32
+	sqMask  uint32
+	sqArray []uint32
+	sqes    []ioUringSQE
+	cqHead  *uint32
+	cqTail  *uint32
+	cqMask  uint32
+	cqes    []ioUringCQE
+	slab    []byte
 }
 
 func newUringReader(entries uint32) (*uringReader, error) {
@@ -271,7 +271,46 @@ func (u *uringReader) readBatch(reqs []uringReadReq, totalBytes int) ([]byte, er
 var (
 	uringDisabled atomic.Bool
 	uringPool     sync.Pool
+	batchMetaPool sync.Pool
 )
+
+type uringBatchMeta struct {
+	reqs     []uringReadReq
+	entries  []*indexedTensorFile
+	outSizes []int64
+}
+
+func acquireBatchMeta(n int) *uringBatchMeta {
+	var m *uringBatchMeta
+	if v := batchMetaPool.Get(); v != nil {
+		m = v.(*uringBatchMeta)
+	} else {
+		m = &uringBatchMeta{}
+	}
+	if cap(m.reqs) < n {
+		m.reqs = make([]uringReadReq, n)
+	} else {
+		m.reqs = m.reqs[:n]
+	}
+	if cap(m.entries) < n {
+		m.entries = make([]*indexedTensorFile, n)
+	} else {
+		m.entries = m.entries[:n]
+	}
+	if cap(m.outSizes) < n {
+		m.outSizes = make([]int64, n)
+	} else {
+		m.outSizes = m.outSizes[:n]
+	}
+	return m
+}
+
+func releaseBatchMeta(m *uringBatchMeta) {
+	clear(m.reqs)
+	clear(m.entries)
+	clear(m.outSizes)
+	batchMetaPool.Put(m)
+}
 
 func acquireUringReader() *uringReader {
 	if uringDisabled.Load() {
@@ -301,9 +340,9 @@ func (s *RecurrentSource) ReadLocalBatch(rows []eos.RecurrentMoETensorRow) ([]eo
 	}
 	defer uringPool.Put(u)
 
-	reqs := make([]uringReadReq, len(rows))
-	entries := make([]*indexedTensorFile, len(rows))
-	outSizes := make([]int64, len(rows))
+	meta := acquireBatchMeta(len(rows))
+	defer releaseBatchMeta(meta)
+	reqs, entries, outSizes := meta.reqs, meta.entries, meta.outSizes
 	totalBytes := 0
 	for i, row := range rows {
 		entry, err := s.openIndexedTensor(row.Tensor, true)

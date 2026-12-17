@@ -17,11 +17,11 @@ import (
 )
 
 //go:generate nvcc -arch=compute_75 --fmad=false -ptx routed_q4.cu -o routed_q4.ptx
-//go:embed routed_q4.ptx
-var q4ExpertPTX string
+//go:embed routed_q4.ptx.gz
+var q4ExpertPTX []byte
 
-//go:embed recurrent_moe_nvfp4_sm120.ptx
-var nvfp4SM120PTX string
+//go:embed recurrent_moe_nvfp4_sm120.ptx.gz
+var nvfp4SM120PTX []byte
 
 type routedQ4Driver struct {
 	init          func(uint32) int32
@@ -199,7 +199,7 @@ func newRoutedQ4(device, hidden, width, topK int, stageWeights bool, cacheBytes 
 		}
 	}()
 	if err := r.withContext(func() error {
-		if err := routedCUDAError("cuModuleLoadData", r.d.load(&r.module, q4ExpertPTX)); err != nil {
+		if err := routedCUDAError("cuModuleLoadData", loadPTXGZ(r.d.load, &r.module, q4ExpertPTX)); err != nil {
 			return err
 		}
 		for _, kernel := range []struct {
@@ -320,7 +320,7 @@ func (r *RoutedQ4) allocatePinnedUVA(hostPtr *unsafe.Pointer, devPtr *uint64, by
 }
 
 func (r *RoutedQ4) hasNVFP4() bool {
-	return r.smMajor >= 12 && nvfp4SM120PTX != ""
+	return r.smMajor >= 12 && len(nvfp4SM120PTX) > 0
 }
 
 func (r *RoutedQ4) ensureNVFP4Kernels() error {
@@ -331,7 +331,7 @@ func (r *RoutedQ4) ensureNVFP4Kernels() error {
 		return fmt.Errorf("Blackwell NVFP4 requires sm_120+ (device sm_%d%d)", r.smMajor, r.smMinor)
 	}
 	var mod uintptr
-	if err := routedCUDAError("load Blackwell NVFP4 PTX", r.d.load(&mod, nvfp4SM120PTX)); err != nil {
+	if err := routedCUDAError("load Blackwell NVFP4 PTX", loadPTXGZ(r.d.load, &mod, nvfp4SM120PTX)); err != nil {
 		return err
 	}
 	r.nvfp4Module = mod

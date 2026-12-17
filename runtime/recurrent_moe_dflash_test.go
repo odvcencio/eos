@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"m31labs.dev/eos/runtime/backend"
@@ -303,6 +304,36 @@ func TestRecurrentMoEDFlashAdaptiveControllerAndConfidenceTrim(t *testing.T) {
 	// Slot 3 has cumProb=0.25 < 0.30 and slot=3 >= 2 -> includes slot 3, stops before slot 4!
 	if len(trimmed) != 4 || trimmed[0] != 1 || trimmed[1] != 5 || trimmed[2] != 9 || trimmed[3] != 13 {
 		t.Fatalf("trimmed=%v want [1 5 9 13]", trimmed)
+	}
+}
+
+func TestRecurrentMoEDFlashSelectorScratchReuse(t *testing.T) {
+	sel := &RecurrentMoEDFlashSelector{VocabSize: 16, HiddenSize: 2, Rank: 2, TopK: 2, HiddenProj: []float32{1, 0, 0, 1}, PredCodebook: make([]byte, 16*2*2), SuccCodebook: make([]byte, 16*2*2)}
+	ids := []int32{3, 4, 5, 6, 7, 8}
+	logits := []float32{2, 1, 3, 1, 4, 1}
+	hidden := []float32{1, 0, 1, 0, 1, 0}
+	var firstPath []int32
+	var firstTree backend.RecurrentMoEDraftTree
+	for i := 0; i < 20; i++ {
+		path, err := sel.SelectGreedyPathWithConfidence(1, ids, logits, hidden, 3, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := sel.SelectTreePathWithConfidence(1, ids, logits, hidden, 3, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			firstPath = append([]int32(nil), path...)
+			firstTree = backend.RecurrentMoEDraftTree{Tokens: append([]int32(nil), tree.Tokens...), Parents: append([]int32(nil), tree.Parents...), Depths: append([]int32(nil), tree.Depths...)}
+		} else if !slices.Equal(path, firstPath) || !slices.Equal(tree.Tokens, firstTree.Tokens) || !slices.Equal(tree.Parents, firstTree.Parents) || !slices.Equal(tree.Depths, firstTree.Depths) {
+			t.Fatalf("selector result changed: path=%v tree=%+v", path, tree)
+		}
+		path[0] = 15
+		tree.Tokens[0] = 15
+		if i > 0 && firstPath[0] != 3 {
+			t.Fatalf("returned path aliases caller-owned storage")
+		}
 	}
 }
 

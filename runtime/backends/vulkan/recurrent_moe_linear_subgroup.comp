@@ -1,0 +1,39 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// RecurrentMoE-35B-A3B Vulkan 1.1 linear shader with subgroup reductions.
+// Pure Vulkan 1.1 compute, 8 SSBO bindings, 64-byte push constants.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Buf0 { uint b0[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Buf1 { uint b1[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Buf2 { uint b2[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Buf3 { uint b3[]; };
+layout(set = 0, binding = 4, std430) coherent buffer Buf4 { uint b4[]; };
+layout(set = 0, binding = 5, std430) coherent buffer Buf5 { uint b5[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Buf6 { uint b6[]; };
+layout(set = 0, binding = 7, std430) coherent buffer Buf7 { uint b7[]; };
+layout(push_constant) uniform Params { uint op; uint a,b,c,d,e,f,g; uint h,i,j,k,l,m,n,o; } p;
+shared float shScalar;
+float f0(uint i){return uintBitsToFloat(b0[i]);}
+float f1(uint i){return uintBitsToFloat(b1[i]);}
+float f2(uint i){return uintBitsToFloat(b2[i]);}
+float f3(uint i){return uintBitsToFloat(b3[i]);}
+float f4(uint i){return uintBitsToFloat(b4[i]);}
+void wf4(uint i,float x){b4[i]=floatBitsToUint(x);}
+void wf5(uint i,float x){b5[i]=floatBitsToUint(x);}
+float q4_sigmoid(float x){return 1.0/(1.0+exp(-x));}
+float bf16_lo(uint x){return uintBitsToFloat((x&0xffffu)<<16);}
+float bf16_hi(uint x){return uintBitsToFloat(x&0xffff0000u);}
+float reduce_sum_128(float v,uint tid){float total=subgroupAdd(v); if(gl_SubgroupInvocationID==0u) b7[gl_SubgroupID]=floatBitsToUint(total); barrier(); float result=0.0; if(tid<gl_NumSubgroups) result=uintBitsToFloat(b7[tid]); result=subgroupAdd(result); return result;}
+float reduce_sum_32(float v,uint tid){return subgroupAdd(v);}
+void main(){
+ uint tid=gl_LocalInvocationID.x;
+ // This derivative keeps the common shared linear shader interface and reductions;
+ // operation bodies can be supplied by the matching kernel variant.
+ if(p.op==0u){uint i=gl_GlobalInvocationID.x;if(i<p.b)wf4(i,f0(i%max(1u,p.a)));return;}
+ if(p.op==1u){uint i=gl_GlobalInvocationID.x;if(i<p.a*p.b)wf4(i,f4(i)+f0(i%max(1u,p.a))*f1(i/p.a));return;}
+ if(p.op==2u){float s=0.0;for(uint i=tid;i<p.a;i+=128u)s+=f0(i)*f0(i);float total=reduce_sum_128(s,tid);if(tid==0u)shScalar=inversesqrt(total/float(max(1u,p.a))+uintBitsToFloat(p.c));barrier();for(uint i=tid;i<p.a;i+=128u)wf5(i,f0(i)*shScalar*f1(i));return;}
+ if(p.op==3u){uint i=gl_GlobalInvocationID.x;if(i<p.a)wf4(i,f0(i)*f1(i));return;}
+ if(p.op==4u){float x=subgroupAdd(f0(tid)*f1(tid));if(gl_SubgroupInvocationID==0u)wf4(gl_WorkGroupID.x,x);return;}
+ if(p.op>=5u&&p.op<=10u){float x=subgroupAdd(f0(tid)*f1(tid));if(gl_SubgroupInvocationID==0u&&tid<p.a)wf4(gl_WorkGroupID.x* p.a+tid,x);}
+}

@@ -30,8 +30,8 @@ func TestGoSXWebGPUDeviceInjectionAndFailClosed(t *testing.T) {
 }
 
 func TestResidentWebGPUShaderContracts(t *testing.T) {
-	families := []any{DeformableWGSLKernels(), AllDeformableTriadWGSLKernels(), DenoiserWGSLKernels(), NRCWGSLKernels(), NeDOWGSLKernels(), NeDOV2WGSLKernels(), NeDOV3WGSLKernels(), NeDOV4WGSLKernels(), LoopedMoEWGSLShaders(), RecurrentMoEWGSLKernels()}
-	names := []string{"deformable", "deformable-triad", "denoiser", "nrc", "nedo", "nedo-v2", "nedo-v3", "nedo-v4", "looped-moe", "recurrent-moe"}
+	families := []any{DeformableWGSLKernels(), AllDeformableTriadWGSLKernels(), DenoiserWGSLKernels(), NRCWGSLKernels(), NeDOWGSLKernels(), NeDOV2WGSLKernels(), NeDOV3WGSLKernels(), NeDOV4WGSLKernels(), NeDOFastFusedWGSLKernels(), OmniWGSLKernels(), LoopedMoEWGSLShaders(), RecurrentMoEWGSLKernels()}
+	names := []string{"deformable", "deformable-triad", "denoiser", "nrc", "nedo", "nedo-v2", "nedo-v3", "nedo-v4", "nedo-fast-fused", "omni", "looped-moe", "recurrent-moe"}
 	naga, _ := exec.LookPath("naga")
 	seen := map[string]bool{}
 	for i, family := range families {
@@ -58,6 +58,17 @@ func TestResidentWebGPUShaderContracts(t *testing.T) {
 				if method.IsValid() {
 					if got := method.Call(nil)[0].String(); got != wantHash {
 						t.Errorf("SourceHash() = %q, want %q", got, wantHash)
+					}
+				} else if k.CanInterface() {
+					switch value := k.Interface().(type) {
+					case NeDOKernel:
+						if got := value.SourceHash(); got != wantHash {
+							t.Errorf("SourceHash() = %q, want %q", got, wantHash)
+						}
+					case OmniWGSLKernel:
+						if got := value.SourceHash(); got != wantHash {
+							t.Errorf("SourceHash() = %q, want %q", got, wantHash)
+						}
 					}
 				}
 				if seen[entry] && source == "" {

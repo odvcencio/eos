@@ -59,6 +59,7 @@ type residentSharedExpert struct {
 	downQ4One                uintptr
 	act, weight, out         uint64
 	qCodes, qScales, qGlobal uint64
+	nvfp4Reuse               nvfp4ReuseTracker
 }
 
 func (m *ResidentExperts) ensureSharedExpertWorkspace(width int) (*residentSharedExpert, error) {
@@ -339,6 +340,25 @@ func (m *ResidentExperts) LoadSharedExpertNVFP4(layer int, weights backend.Share
 	})
 }
 
+type nvfp4ReuseTracker struct {
+	src   uint64
+	elems int
+	valid bool
+}
+
+func (t *nvfp4ReuseTracker) record(src uint64, elems int) {
+	t.src, t.elems, t.valid = src, elems, src != 0 && elems > 0
+}
+func (t *nvfp4ReuseTracker) reusable(src uint64, elems int) bool {
+	return t.valid && src != 0 && elems > 0 && t.src == src && t.elems == elems
+}
+func (t *nvfp4ReuseTracker) invalidate(src uint64) {
+	if src == 0 || t.src == src {
+		t.valid = false
+	}
+}
+func (t *nvfp4ReuseTracker) endStep() { t.valid = false }
+
 func (s *residentSharedExpert) reserve(r *RoutedQ4, tokens int) error {
 	if s.out == 0 {
 		capacity := s.outTokens
@@ -516,10 +536,14 @@ func (s *residentSharedExpert) forwardWeightsMode(r *RoutedQ4, data sharedExpert
 			unsafe.Pointer(&hidden), unsafe.Pointer(&count)); err != nil {
 			return err
 		}
-		if err := r.gpuLaunch(r.nvfp4Quantize, 1, tokens, 256,
-			unsafe.Pointer(&input), unsafe.Pointer(&s.qCodes), unsafe.Pointer(&s.qScales),
-			unsafe.Pointer(&s.qGlobal), unsafe.Pointer(&hidden)); err != nil {
-			return err
+		if !s.nvfp4Reuse.reusable(input, r.hidden*tokens) {
+			if err := r.gpuLaunch(r.nvfp4Quantize, 1, tokens, 256,
+				unsafe.Pointer(&input), unsafe.Pointer(&s.qCodes), unsafe.Pointer(&s.qScales),
+				unsafe.Pointer(&s.qGlobal), unsafe.Pointer(&hidden)); err != nil {
+				s.nvfp4Reuse.invalidate(input)
+				return err
+			}
+			s.nvfp4Reuse.record(input, r.hidden*tokens)
 		}
 		gGlobal, uGlobal, dGlobal := data.gateGlobal, data.upGlobal, data.downGlobal
 		if err := r.gpuLaunch(r.nvfp4GateUpSwiGLU, (s.width+15)/16, (tokens+7)/8, 128,

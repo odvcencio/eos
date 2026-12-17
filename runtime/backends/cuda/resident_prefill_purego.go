@@ -15,11 +15,11 @@ import (
 
 //go:generate nvcc -arch=compute_75 --fmad=false -ptx resident_prefill.cu -o resident_prefill.ptx
 //go:generate nvcc -arch=compute_80 --fmad=false -ptx resident_prefill.cu -o resident_prefill_sm80.ptx
-//go:embed resident_prefill.ptx
-var residentPrefillPTX string
+//go:embed resident_prefill.ptx.gz
+var residentPrefillPTX []byte
 
-//go:embed resident_prefill_sm80.ptx
-var residentPrefillSM80PTX string
+//go:embed resident_prefill_sm80.ptx.gz
+var residentPrefillSM80PTX []byte
 
 const (
 	residentUVADownPrefillMinTokens = 256
@@ -79,9 +79,9 @@ func (m *ResidentExperts) EnableTQ3PrefillWithTile(tokens, routesPerTile int) er
 		scratchWords: routes * max(r.hidden, 2*r.width)}
 	return r.withContext(func() (err error) {
 		var module uintptr
-		sm80Module := r.d.load(&module, residentPrefillSM80PTX) == 0
+		sm80Module := loadPTXGZ(r.d.load, &module, residentPrefillSM80PTX) == 0
 		if !sm80Module {
-			if err = routedCUDAError("load prefill module", r.d.load(&module, residentPrefillPTX)); err != nil {
+			if err = routedCUDAError("load prefill module", loadPTXGZ(r.d.load, &module, residentPrefillPTX)); err != nil {
 				return err
 			}
 		}

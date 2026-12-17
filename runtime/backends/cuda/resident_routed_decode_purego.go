@@ -15,6 +15,30 @@ import (
 
 const decodeRouterOK = math.MaxInt32
 
+type swiGLURotateKernel uint8
+
+const (
+	swiGLURotateNone swiGLURotateKernel = iota
+	swiGLURotatePlain
+	swiGLURotateSoftcap
+)
+
+func selectSwiGLURotateKernel(rotation bool, gateCap, upCap float32, plain, softcap bool) swiGLURotateKernel {
+	if !rotation {
+		return swiGLURotateNone
+	}
+	if gateCap > 0 || upCap > 0 {
+		if softcap {
+			return swiGLURotateSoftcap
+		}
+		return swiGLURotateNone
+	}
+	if plain {
+		return swiGLURotatePlain
+	}
+	return swiGLURotateNone
+}
+
 type residentRoutedDecode struct {
 	selectRoutes, selectTop8                      uintptr
 	buffer                                        uint64

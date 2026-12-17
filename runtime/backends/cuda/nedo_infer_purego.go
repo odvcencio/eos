@@ -14,19 +14,19 @@ import (
 )
 
 //go:generate nvcc -ptx -arch=compute_75 -O3 --fmad=false -o nedo_infer.ptx nedo_infer.cu
-//go:embed nedo_infer.ptx
-var nedoInferencePTX string
+//go:embed nedo_infer.ptx.gz
+var nedoInferencePTX []byte
 
 // NeDOPredictor runs the learned update of a NeDO simulation on CUDA. One
 // instance owns one graph, a snapshot of the weights and topology, and
 // pinned staging buffers. Close it when the simulation finishes.
 type NeDOPredictor struct {
-	r                   *RoutedQ4
-	w                   *nedo.Weights
-	cfg                 nedo.Config
-	csr                 []uint32
-	n                   int
-	hostIn, hostOut     []float32
+	r               *RoutedQ4
+	w               *nedo.Weights
+	cfg             nedo.Config
+	csr             []uint32
+	n               int
+	hostIn, hostOut []float32
 	// v4 curvature state. diagH changes every iteration, so it lives in
 	// its own pinned staging buffer (hostDiag) and is re-uploaded by the
 	// captured graph on every replay; the other buffers are device-only
@@ -226,7 +226,7 @@ func (p *NeDOPredictor) record(flat []float32, off nedo.WeightOffsets) error {
 		}
 		registerCUDAFunc(sym.fn, addr)
 	}
-	if err := routedCUDAError("load NeDO PTX", r.d.load(&r.module, nedoInferencePTX)); err != nil {
+	if err := routedCUDAError("load NeDO PTX", loadPTXGZ(r.d.load, &r.module, nedoInferencePTX)); err != nil {
 		return err
 	}
 	var pack, dense, tiled, norm, normLap, normLapGlob, globalMean, scale, output, outputLocalScale uintptr

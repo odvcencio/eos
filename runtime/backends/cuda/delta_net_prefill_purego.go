@@ -15,11 +15,11 @@ import (
 
 //go:generate nvcc -arch=compute_75 --fmad=false -ptx delta_net_prefill.cu -o delta_net_prefill.ptx
 //go:generate nvcc -arch=compute_80 --fmad=false -ptx delta_net_prefill.cu -o delta_net_prefill_sm80.ptx
-//go:embed delta_net_prefill.ptx
-var deltaNetPrefillPTX string
+//go:embed delta_net_prefill.ptx.gz
+var deltaNetPrefillPTX []byte
 
-//go:embed delta_net_prefill_sm80.ptx
-var deltaNetPrefillSM80PTX string
+//go:embed delta_net_prefill_sm80.ptx.gz
+var deltaNetPrefillSM80PTX []byte
 
 const deltaHeadWidth = 128
 

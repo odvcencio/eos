@@ -269,6 +269,9 @@ typedef struct {
     void *library_moe;
     void *library_looped;
     void *pipes[Q4_PIPE_COUNT];
+    void *pending_blit_cb;
+    void *pending_blit_enc;
+    int pending_stages;
     char device_name[256];
     uint64_t recommended_working_set;
 } eos_mtl_recurrentMoE_ctx;
@@ -284,6 +287,48 @@ static char *q4_mtl_err(NSError *err, const char *fallback) {
         return strdup(err.localizedDescription.UTF8String);
     }
     return strdup(fallback ? fallback : "unknown Metal error");
+}
+
+static int eos_mtl_recurrentMoE_ensure_pipe(eos_mtl_recurrentMoE_ctx *ctx, int pipeIdx, char **errOut) {
+    if (!ctx || pipeIdx < 0 || pipeIdx >= Q4_PIPE_COUNT) {
+        *errOut = q4_mtl_err(nil, "invalid RecurrentMoE pipeline index");
+        return 1;
+    }
+    if (ctx->pipes[pipeIdx]) return 0;
+    @autoreleasepool {
+        id<MTLDevice> device = (__bridge id<MTLDevice>)ctx->device;
+        id<MTLLibrary> lib = nil;
+        if (pipeIdx >= Q4_PIPE_LOOPED_FIRST && ctx->library_looped) lib = (__bridge id<MTLLibrary>)ctx->library_looped;
+        if (!lib) {
+            lib = (__bridge id<MTLLibrary>)ctx->library;
+            NSString *name = [NSString stringWithUTF8String:q4_pipe_names[pipeIdx]];
+            id<MTLFunction> fn = [lib newFunctionWithName:name];
+            if (!fn) {
+                lib = (__bridge id<MTLLibrary>)ctx->library_moe;
+                fn = [lib newFunctionWithName:name];
+            }
+            if (!fn) {
+                *errOut = q4_mtl_err(nil, q4_pipe_names[pipeIdx]);
+                return 1;
+            }
+            NSError *error = nil;
+            id<MTLComputePipelineState> pipe = [device newComputePipelineStateWithFunction:fn error:&error];
+            if (!pipe) {
+                *errOut = q4_mtl_err(error, q4_pipe_names[pipeIdx]);
+                return 1;
+            }
+            ctx->pipes[pipeIdx] = (__bridge_retained void *)pipe;
+            return 0;
+        }
+        NSString *name = [NSString stringWithUTF8String:q4_pipe_names[pipeIdx]];
+        id<MTLFunction> fn = [lib newFunctionWithName:name];
+        if (!fn) { *errOut = q4_mtl_err(nil, q4_pipe_names[pipeIdx]); return 1; }
+        NSError *error = nil;
+        id<MTLComputePipelineState> pipe = [device newComputePipelineStateWithFunction:fn error:&error];
+        if (!pipe) { *errOut = q4_mtl_err(error, q4_pipe_names[pipeIdx]); return 1; }
+        ctx->pipes[pipeIdx] = (__bridge_retained void *)pipe;
+        return 0;
+    }
 }
 
 static eos_mtl_recurrentMoE_ctx *eos_mtl_recurrentMoE_create(const char *source, const char *sourceMoE, char **errOut) {
@@ -337,15 +382,9 @@ static eos_mtl_recurrentMoE_ctx *eos_mtl_recurrentMoE_create(const char *source,
         }
         ctx->recommended_working_set = (uint64_t)device.recommendedMaxWorkingSetSize;
 
-        for (int i = 0; i < Q4_PIPE_LOOPED_FIRST; ++i) {
-            NSString *fnName = [NSString stringWithUTF8String:q4_pipe_names[i]];
-            id<MTLFunction> fn = [lib newFunctionWithName:fnName];
-            if (!fn) fn = [libMoE newFunctionWithName:fnName];
-            if (!fn) {
-                char msg[256];
-                snprintf(msg, sizeof(msg), "missing Metal RecurrentMoE function %s", q4_pipe_names[i]);
-                *errOut = q4_mtl_err(nil, msg);
-                for (int j = 0; j < i; ++j) if (ctx->pipes[j]) (void)CFBridgingRelease(ctx->pipes[j]);
+        for (int i = 0; i < Q4_PIPE_LORA_DOWN_F32; ++i) {
+            if (eos_mtl_recurrentMoE_ensure_pipe(ctx, i, errOut)) {
+                for (int j = 0; j < Q4_PIPE_COUNT; ++j) if (ctx->pipes[j]) (void)CFBridgingRelease(ctx->pipes[j]);
                 (void)CFBridgingRelease(ctx->library_moe);
                 (void)CFBridgingRelease(ctx->library);
                 (void)CFBridgingRelease(ctx->queue);
@@ -353,18 +392,6 @@ static eos_mtl_recurrentMoE_ctx *eos_mtl_recurrentMoE_create(const char *source,
                 free(ctx);
                 return NULL;
             }
-            id<MTLComputePipelineState> pipe = [device newComputePipelineStateWithFunction:fn error:&error];
-            if (!pipe) {
-                *errOut = q4_mtl_err(error, q4_pipe_names[i]);
-                for (int j = 0; j < i; ++j) if (ctx->pipes[j]) (void)CFBridgingRelease(ctx->pipes[j]);
-                (void)CFBridgingRelease(ctx->library_moe);
-                (void)CFBridgingRelease(ctx->library);
-                (void)CFBridgingRelease(ctx->queue);
-                (void)CFBridgingRelease(ctx->device);
-                free(ctx);
-                return NULL;
-            }
-            ctx->pipes[i] = (__bridge_retained void *)pipe;
         }
         return ctx;
     }
@@ -431,6 +458,8 @@ static void eos_mtl_recurrentMoE_close(eos_mtl_recurrentMoE_ctx *ctx) {
         for (int i = 0; i < Q4_PIPE_COUNT; ++i) {
             if (ctx->pipes[i]) (void)CFBridgingRelease(ctx->pipes[i]);
         }
+        if (ctx->pending_blit_enc) (void)CFBridgingRelease(ctx->pending_blit_enc);
+        if (ctx->pending_blit_cb) (void)CFBridgingRelease(ctx->pending_blit_cb);
         if (ctx->library_looped) (void)CFBridgingRelease(ctx->library_looped);
         if (ctx->library_moe) (void)CFBridgingRelease(ctx->library_moe);
         if (ctx->library) (void)CFBridgingRelease(ctx->library);
@@ -460,6 +489,30 @@ static void *eos_mtl_recurrentMoE_alloc_shared(eos_mtl_recurrentMoE_ctx *ctx, si
     }
 }
 
+static int eos_mtl_recurrentMoE_begin_upload_batch(eos_mtl_recurrentMoE_ctx *ctx, char **errOut) {
+    if (!ctx) { *errOut = q4_mtl_err(nil, "invalid upload batch context"); return 1; }
+    if (ctx->pending_blit_cb) return 0;
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->queue;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+    if (!cb || !enc) { *errOut = q4_mtl_err(nil, "failed to create Metal upload batch"); return 1; }
+    ctx->pending_blit_cb = (__bridge_retained void *)cb;
+    ctx->pending_blit_enc = (__bridge_retained void *)enc;
+    ctx->pending_stages = 0;
+    return 0;
+}
+
+static int eos_mtl_recurrentMoE_end_upload_batch(eos_mtl_recurrentMoE_ctx *ctx, char **errOut) {
+    if (!ctx || !ctx->pending_blit_cb) return 0;
+    id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)ctx->pending_blit_cb;
+    id<MTLBlitCommandEncoder> enc = (__bridge_transfer id<MTLBlitCommandEncoder>)ctx->pending_blit_enc;
+    ctx->pending_blit_cb = NULL; ctx->pending_blit_enc = NULL;
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) { *errOut = q4_mtl_err(cb.error, "Metal upload batch failed"); return 1; }
+    ctx->pending_stages = 0;
+    return 0;
+}
+
 static void *eos_mtl_recurrentMoE_alloc_private(eos_mtl_recurrentMoE_ctx *ctx, size_t bytes, const void *data, int zeroInit, char **errOut) {
     @autoreleasepool {
         if (bytes == 0) bytes = 16;
@@ -471,8 +524,8 @@ static void *eos_mtl_recurrentMoE_alloc_private(eos_mtl_recurrentMoE_ctx *ctx, s
         }
         if (data || zeroInit) {
             id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->queue;
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            id<MTLCommandBuffer> cb = ctx->pending_blit_cb ? (__bridge id<MTLCommandBuffer>)ctx->pending_blit_cb : [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = ctx->pending_blit_enc ? (__bridge id<MTLBlitCommandEncoder>)ctx->pending_blit_enc : [cb blitCommandEncoder];
             if (data) {
                 id<MTLBuffer> stage = [dev newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared];
                 if (!stage) {
@@ -483,12 +536,16 @@ static void *eos_mtl_recurrentMoE_alloc_private(eos_mtl_recurrentMoE_ctx *ctx, s
             } else {
                 [blit fillBuffer:priv range:NSMakeRange(0, bytes) value:0];
             }
-            [blit endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) {
-                *errOut = q4_mtl_err(cb.error, "Metal private buffer init blit failed");
-                return NULL;
+            if (ctx->pending_blit_cb) {
+                ctx->pending_stages++;
+            } else {
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) {
+                    *errOut = q4_mtl_err(cb.error, "Metal private buffer init blit failed");
+                    return NULL;
+                }
             }
         }
         return (__bridge_retained void *)priv;
@@ -589,6 +646,7 @@ static int eos_mtl_recurrentMoE_exec_ops(
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 continue;
             }
+            if (!ctx->pipes[op->pipe] && eos_mtl_recurrentMoE_ensure_pipe(ctx, op->pipe, errOut)) return 1;
             if (op->pipe != lastPipe) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->pipes[op->pipe]];
                 lastPipe = op->pipe;
@@ -768,37 +826,37 @@ const (
 )
 
 var (
-	_ backend.ResidentExpertExecutor        = (*RecurrentMoEResident)(nil)
-	_ backend.ResidentExpertBlockExecutor   = (*RecurrentMoEResident)(nil)
-	_ backend.ResidentSharedExpertExecutor  = (*RecurrentMoEResident)(nil)
-	_ backend.ResidentRouterPrefillExecutor = (*RecurrentMoEResident)(nil)
-	_ backend.DeltaNetPrefillExecutor       = (*RecurrentMoEResident)(nil)
-	_ backend.ResidualMixExecutor           = (*RecurrentMoEResident)(nil)
-	_ backend.IndexedAttentionExecutor      = (*RecurrentMoEResident)(nil)
-	_ backend.DeltaNetDecodeExecutor        = (*RecurrentMoEResident)(nil)
-	_ backend.DeltaNetZeroDecodeExecutor    = (*RecurrentMoEResident)(nil)
-	_ backend.RecurrentMoERoutedDecodeExecutor     = (*RecurrentMoEResident)(nil)
-	_ backend.RecurrentMoEGreedyReadoutExecutor    = (*RecurrentMoEResident)(nil)
-	_ backend.RecurrentMoEBatchExecutor            = (*RecurrentMoEResident)(nil)
-	_ backend.RecurrentMoECompactReadoutExecutor   = (*RecurrentMoEResident)(nil)
-	_ backend.RecurrentMoELoRAManager              = (*RecurrentMoEResident)(nil)
-	_ backend.RecurrentMoESparseIndexerExecutor    = (*RecurrentMoEResident)(nil)
-	_ backend.RecurrentMoEKVFormatExecutor         = (*RecurrentMoEResident)(nil)
-	_ backend.RecurrentMoEMTPExecutor              = (*RecurrentMoEResident)(nil)
-	_ backend.RecurrentMoEDFlashExecutor           = (*RecurrentMoEResident)(nil)
-	_ backend.ResidentSoftcapExecutor              = (*RecurrentMoEResident)(nil)
+	_ backend.ResidentExpertExecutor             = (*RecurrentMoEResident)(nil)
+	_ backend.ResidentExpertBlockExecutor        = (*RecurrentMoEResident)(nil)
+	_ backend.ResidentSharedExpertExecutor       = (*RecurrentMoEResident)(nil)
+	_ backend.ResidentRouterPrefillExecutor      = (*RecurrentMoEResident)(nil)
+	_ backend.DeltaNetPrefillExecutor            = (*RecurrentMoEResident)(nil)
+	_ backend.ResidualMixExecutor                = (*RecurrentMoEResident)(nil)
+	_ backend.IndexedAttentionExecutor           = (*RecurrentMoEResident)(nil)
+	_ backend.DeltaNetDecodeExecutor             = (*RecurrentMoEResident)(nil)
+	_ backend.DeltaNetZeroDecodeExecutor         = (*RecurrentMoEResident)(nil)
+	_ backend.RecurrentMoERoutedDecodeExecutor   = (*RecurrentMoEResident)(nil)
+	_ backend.RecurrentMoEGreedyReadoutExecutor  = (*RecurrentMoEResident)(nil)
+	_ backend.RecurrentMoEBatchExecutor          = (*RecurrentMoEResident)(nil)
+	_ backend.RecurrentMoECompactReadoutExecutor = (*RecurrentMoEResident)(nil)
+	_ backend.RecurrentMoELoRAManager            = (*RecurrentMoEResident)(nil)
+	_ backend.RecurrentMoESparseIndexerExecutor  = (*RecurrentMoEResident)(nil)
+	_ backend.RecurrentMoEKVFormatExecutor       = (*RecurrentMoEResident)(nil)
+	_ backend.RecurrentMoEMTPExecutor            = (*RecurrentMoEResident)(nil)
+	_ backend.RecurrentMoEDFlashExecutor         = (*RecurrentMoEResident)(nil)
+	_ backend.ResidentSoftcapExecutor            = (*RecurrentMoEResident)(nil)
 
-	_ backend.DeltaNetDecodeSession         = (*metalRecurrentMoESession)(nil)
-	_ backend.IndexedAttentionDecodeSession = (*metalRecurrentMoESession)(nil)
-	_ backend.RecurrentMoERoutedDecodeSession      = (*metalRecurrentMoESession)(nil)
-	_ backend.RecurrentMoEGreedyReadoutSession     = (*metalRecurrentMoESession)(nil)
-	_ backend.RecurrentMoEResidentPrefillSession   = (*metalRecurrentMoESession)(nil)
-	_ backend.RecurrentMoECloneableSession         = (*metalRecurrentMoESession)(nil)
-	_ backend.RecurrentMoEAdapterSession           = (*metalRecurrentMoESession)(nil)
-	_ backend.RecurrentMoEGrowableKVSession        = (*metalRecurrentMoESession)(nil)
-	_ backend.RecurrentMoEDraftSession             = (*metalRecurrentMoESession)(nil)
-	_ backend.RecurrentMoEMTPSession               = (*metalRecurrentMoESession)(nil)
-	_ backend.RecurrentMoEDFlashSession            = (*metalRecurrentMoESession)(nil)
+	_ backend.DeltaNetDecodeSession              = (*metalRecurrentMoESession)(nil)
+	_ backend.IndexedAttentionDecodeSession      = (*metalRecurrentMoESession)(nil)
+	_ backend.RecurrentMoERoutedDecodeSession    = (*metalRecurrentMoESession)(nil)
+	_ backend.RecurrentMoEGreedyReadoutSession   = (*metalRecurrentMoESession)(nil)
+	_ backend.RecurrentMoEResidentPrefillSession = (*metalRecurrentMoESession)(nil)
+	_ backend.RecurrentMoECloneableSession       = (*metalRecurrentMoESession)(nil)
+	_ backend.RecurrentMoEAdapterSession         = (*metalRecurrentMoESession)(nil)
+	_ backend.RecurrentMoEGrowableKVSession      = (*metalRecurrentMoESession)(nil)
+	_ backend.RecurrentMoEDraftSession           = (*metalRecurrentMoESession)(nil)
+	_ backend.RecurrentMoEMTPSession             = (*metalRecurrentMoESession)(nil)
+	_ backend.RecurrentMoEDFlashSession          = (*metalRecurrentMoESession)(nil)
 )
 
 type mtlBuf struct {
@@ -1570,7 +1628,7 @@ func (m *RecurrentMoEResident) KVFormat() backend.RecurrentMoEKVFormat {
 	return m.kvFormat
 }
 
-func (m *RecurrentMoEResident) SupportsSparseIndexer() bool             { return true }
+func (m *RecurrentMoEResident) SupportsSparseIndexer() bool { return true }
 
 // SetSoftcaps sets SwiGLU softcap values.
 func (m *RecurrentMoEResident) SetSoftcaps(gateSoftcap, upSoftcap float32) error {
@@ -2972,13 +3030,13 @@ type (
 		invSqrt, eps                       float32
 		seqOffset, saveCkpt                uint32
 	}
-	mtlRouterParams   struct{ hidden, numExperts, topK, tokens, normalize, layer uint32 }
-	mtlSharedParams   struct {
+	mtlRouterParams struct{ hidden, numExperts, topK, tokens, normalize, layer uint32 }
+	mtlSharedParams struct {
 		hidden, width, tokens, overwrite uint32
 		gateSoftcap, upSoftcap           float32
 	}
 	mtlRotateParams struct {
-		cols, rounds         uint32
+		cols, rounds           uint32
 		gateSoftcap, upSoftcap float32
 	}
 	mtlTQ3Params      struct{ rows, cols, weightStride, inputStride, topK, isTQ3, sharedIn uint32 }

@@ -17,11 +17,11 @@ import (
 
 //go:generate /usr/local/cuda-13.0/bin/nvcc -arch=compute_75 -ptx -O3 recurrent_moe_dflash.cu -o recurrent_moe_dflash.ptx
 //go:generate /usr/local/cuda-13.0/bin/nvcc -arch=compute_80 -ptx -O3 recurrent_moe_dflash.cu -o recurrent_moe_dflash_sm80.ptx
-//go:embed recurrent_moe_dflash.ptx
-var recurrentMoEDFlashPTX string
+//go:embed recurrent_moe_dflash.ptx.gz
+var recurrentMoEDFlashPTX []byte
 
-//go:embed recurrent_moe_dflash_sm80.ptx
-var recurrentMoEDFlashSM80PTX string
+//go:embed recurrent_moe_dflash_sm80.ptx.gz
+var recurrentMoEDFlashSM80PTX []byte
 
 const dflashCtxChunk = 64
 
@@ -168,8 +168,8 @@ type residentDFlashSession struct {
 
 func (r *RoutedQ4) loadDFlashKernels(d *residentDFlash) error {
 	if r.dflashModule == 0 {
-		if r.d.load(&r.dflashModule, recurrentMoEDFlashSM80PTX) != 0 {
-			if err := routedCUDAError("load RecurrentMoE DFlash2 module", r.d.load(&r.dflashModule, recurrentMoEDFlashPTX)); err != nil {
+		if loadPTXGZ(r.d.load, &r.dflashModule, recurrentMoEDFlashSM80PTX) != 0 {
+			if err := routedCUDAError("load RecurrentMoE DFlash2 module", loadPTXGZ(r.d.load, &r.dflashModule, recurrentMoEDFlashPTX)); err != nil {
 				return err
 			}
 		}

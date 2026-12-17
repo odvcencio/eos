@@ -1,0 +1,39 @@
+#version 450
+// NeDO CSR aggregation, ReLU MLP and normalized direction/scale compute.
+// Pure Vulkan 1.1: eight storage buffers and a 64-byte push-constant block.
+layout(local_size_x=128,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Buf0 { uint b0[]; };
+layout(set=0,binding=1,std430) readonly buffer Buf1 { uint b1[]; };
+layout(set=0,binding=2,std430) readonly buffer Buf2 { uint b2[]; };
+layout(set=0,binding=3,std430) readonly buffer Buf3 { uint b3[]; };
+layout(set=0,binding=4,std430) buffer Buf4 { uint b4[]; };
+layout(set=0,binding=5,std430) buffer Buf5 { uint b5[]; };
+layout(set=0,binding=6,std430) readonly buffer Buf6 { uint b6[]; };
+layout(set=0,binding=7,std430) buffer Buf7 { uint b7[]; };
+layout(push_constant) uniform Params { uint op; uint a,b,c,d,e,f,g; uint h,i,j,k,l,m,n,o; } p;
+shared float partial[128];
+float load0(uint i){return uintBitsToFloat(b0[i]);}
+float load1(uint i){return uintBitsToFloat(b1[i]);}
+float load2(uint i){return uintBitsToFloat(b2[i]);}
+float load3(uint i){return uintBitsToFloat(b3[i]);}
+void main(){
+ uint tid=gl_LocalInvocationID.x, row=gl_WorkGroupID.x;
+ if(p.op==0u){ // CSR row aggregation: row offsets b0, column ids b1, values b2, vectors b3
+   uint begin=b0[row], end=b0[row+1u]; float acc=0.0;
+   for(uint edge=begin+tid;edge<end;edge+=128u) acc+=load2(edge)*load3(b1[edge]*p.a+p.b);
+   partial[tid]=acc; barrier();
+   for(uint stride=64u;stride>0u;stride>>=1u){if(tid<stride)partial[tid]+=partial[tid+stride];barrier();}
+   if(tid==0u)b4[row]=floatBitsToUint(partial[0]); return;
+ }
+ if(p.op==1u){ // MLP affine layer followed by ReLU
+   uint outputIndex=row*p.b+tid; if(tid>=p.b)return; float acc=load1(outputIndex);
+   for(uint k=0u;k<p.a;k++)acc+=load0(tid*p.a+k)*load3(row*p.a+k);
+   b4[outputIndex]=floatBitsToUint(max(acc,0.0)); return;
+ }
+ if(p.op==2u){ // normalize direction, then apply scale
+   uint i=row*p.a+tid; if(tid>=p.a)return; float x=load0(i); partial[tid]=x*x; barrier();
+   for(uint stride=64u;stride>0u;stride>>=1u){if(tid<stride)partial[tid]+=partial[tid+stride];barrier();}
+   float norm=inversesqrt(max(partial[0],1e-20));
+   b4[i]=floatBitsToUint(load0(i)*norm*load1(row)*uintBitsToFloat(p.c)); return;
+ }
+}

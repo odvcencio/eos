@@ -21,11 +21,11 @@ import (
 //go:generate nvcc -arch=compute_75 --fmad=false -ptx looped_moe_cuda.cu -o looped_moe_cuda.ptx
 //go:generate nvcc -arch=compute_80 --fmad=false -ptx looped_moe_cuda.cu -o looped_moe_cuda_sm80.ptx
 
-//go:embed looped_moe_cuda.ptx
-var loopedPTX string
+//go:embed looped_moe_cuda.ptx.gz
+var loopedPTX []byte
 
-//go:embed looped_moe_cuda_sm80.ptx
-var loopedSM80PTX string
+//go:embed looped_moe_cuda_sm80.ptx.gz
+var loopedSM80PTX []byte
 
 var _ backend.LoopedMoEDeviceExecutor = (*ResidentExperts)(nil)
 var _ backend.LoopedMoEDeviceTraceExecutor = (*ResidentExperts)(nil)
@@ -304,19 +304,19 @@ type loopedLayerDev struct {
 
 // Holds recurrent state for one logical slot.
 type loopedSlotDev struct {
-	kConv, vConv             uint64
+	kConv, vConv              uint64
 	postAttnConv, postMLPConv uint64
-	kCache, vCache           uint64
-	kScales, vScales         uint64
-	posCache                 uint64
-	visitDev                 uint64
-	maxLen, kvDim            int
-	kvHeads, headDim         int
-	histS, histC             int
-	visit                    int
-	ringPos                  []int32
-	cacheWords               int
-	scaleWords               int
+	kCache, vCache            uint64
+	kScales, vScales          uint64
+	posCache                  uint64
+	visitDev                  uint64
+	maxLen, kvDim             int
+	kvHeads, headDim          int
+	histS, histC              int
+	visit                     int
+	ringPos                   []int32
+	cacheWords                int
+	scaleWords                int
 }
 
 // Holds looped device workspace and handles.
@@ -325,11 +325,11 @@ type residentLoopedDevice struct {
 	module uintptr
 
 	kRMS, kBlockAttnRes, kQ4Matvec, kF32Matvec uintptr
-	kLoRA, kMsgGate, kConcatRMS, kL2Clip        uintptr
-	kStaticSconv, kDynSconv, kVRMSNorm          uintptr
-	kKVStoreF32, kKVStoreQ4, kAttnForward       uintptr
-	kBiasedTopK, kVecAdd, kVecScaleAdd          uintptr
-	kSoftcapVec, kArgmax                        uintptr
+	kLoRA, kMsgGate, kConcatRMS, kL2Clip       uintptr
+	kStaticSconv, kDynSconv, kVRMSNorm         uintptr
+	kKVStoreF32, kKVStoreQ4, kAttnForward      uintptr
+	kBiasedTopK, kVecAdd, kVecScaleAdd         uintptr
+	kSoftcapVec, kArgmax                       uintptr
 
 	kLoRAA, kLoRAB, kArgmaxS1, kArgmaxS2, kMemset32 uintptr
 
@@ -343,33 +343,33 @@ type residentLoopedDevice struct {
 	attnScoreWords                            int
 	// Optional batched dense projections for prefill; older PTX without
 	// them leaves these handles zero and the per-token kernels stay in use.
-	kQ4MMatvec, kF32MMatvec uintptr
-	hasDevCounters                            bool
-	capturing                                 bool
-	inTrace                                   bool
-	captureFailed                             bool
-	countersDirty                             bool
-	posDev                                    uint64
-	topkPartial, topkOut, topkChoice          uint64
-	graphs                                    map[loopedGraphKey]uintptr
+	kQ4MMatvec, kF32MMatvec          uintptr
+	hasDevCounters                   bool
+	capturing                        bool
+	inTrace                          bool
+	captureFailed                    bool
+	countersDirty                    bool
+	posDev                           uint64
+	topkPartial, topkOut, topkChoice uint64
+	graphs                           map[loopedGraphKey]uintptr
 
-	cfg         backend.LoopedModelDeviceConfig
-	hidden      int
-	numLayers   int
-	loopStart   int
-	loopEnd     int
-	passes      int
-	gateRank    int
-	blockSize   int
-	numExperts  int
-	topK        int
-	vocabRows   int
+	cfg          backend.LoopedModelDeviceConfig
+	hidden       int
+	numLayers    int
+	loopStart    int
+	loopEnd      int
+	passes       int
+	gateRank     int
+	blockSize    int
+	numExperts   int
+	topK         int
+	vocabRows    int
 	totalLogical int
-	eps         float32
-	routeScale  float32
+	eps          float32
+	routeScale   float32
 	finalSoftcap float32
-	isSoftmax   bool
-	kvFormat    int
+	isSoftmax    bool
+	kvFormat     int
 
 	layers       []loopedLayerDev
 	layerLoaded  []bool
@@ -383,39 +383,39 @@ type residentLoopedDevice struct {
 	msgBatches           []loopedMessageBatch
 	hasMsg               []bool
 
-	blocks      uint64
-	blockCount  int
-	preLoopH    uint64
-	embedBuf    uint64
+	blocks     uint64
+	blockCount int
+	preLoopH   uint64
+	embedBuf   uint64
 	// Reusable staging for flattened prefill embed rows.
 	// prefillCap counts token rows (each ld.hidden floats wide).
 	prefillEmbeds uint64
 	prefillCap    int
 	verify        loopedDraftWorkspace
-	hCur, hNext uint64
-	argmaxOut   uint64
-	msgsAll     uint64
+	hCur, hNext   uint64
+	argmaxOut     uint64
+	msgsAll       uint64
 
 	loraTmp, argmaxPartVals, argmaxPartIdxs uint64
 
-	rawBuf, tmpBuf           uint64
-	qIn, kIn, vIn            uint64
-	qBuf, gateBuf, relBuf    uint64
-	attnOut, sinksBuf        uint64
-	kProj, vProj             uint64
-	kBuf, vBuf               uint64
-	attnProj, postAttn       uint64
-	postMLP                  uint64
-	hMLP, mlpNormed          uint64
-	finalBuf, normBuf        uint64
-	routerBuf, combined      uint64
-	gateInput, dynBuf        uint64
-	zeroBuf                  uint64
-	scratchReady             bool
+	rawBuf, tmpBuf        uint64
+	qIn, kIn, vIn         uint64
+	qBuf, gateBuf, relBuf uint64
+	attnOut, sinksBuf     uint64
+	kProj, vProj          uint64
+	kBuf, vBuf            uint64
+	attnProj, postAttn    uint64
+	postMLP               uint64
+	hMLP, mlpNormed       uint64
+	finalBuf, normBuf     uint64
+	routerBuf, combined   uint64
+	gateInput, dynBuf     uint64
+	zeroBuf               uint64
+	scratchReady          bool
 
-	maxQDim, maxKVDim     int
-	maxHeads, maxRelDim   int
-	maxDyn, maxGateCols   int
+	maxQDim, maxKVDim   int
+	maxHeads, maxRelDim int
+	maxDyn, maxGateCols int
 
 	active  *loopedLoRAHandleImpl
 	handles []*loopedLoRAHandleImpl
@@ -669,8 +669,8 @@ func (m *ResidentExperts) InitLoopedDevice(cfg backend.LoopedModelDeviceConfig) 
 	allocStart := len(r.allocations)
 	err := r.withContext(func() (err error) {
 		var mod uintptr
-		if code := r.d.load(&mod, loopedSM80PTX); code != 0 {
-			if e2 := routedCUDAError("load looped module", r.d.load(&mod, loopedPTX)); e2 != nil {
+		if code := loadPTXGZ(r.d.load, &mod, loopedSM80PTX); code != 0 {
+			if e2 := routedCUDAError("load looped module", loadPTXGZ(r.d.load, &mod, loopedPTX)); e2 != nil {
 				return errors.Join(routedCUDAError("load looped sm80 module", code), e2)
 			}
 		}
@@ -876,7 +876,7 @@ func (ld *residentLoopedDevice) slotKVBytes(s *loopedSlotDev) uint64 {
 		n += 2 * uint64((s.maxLen*s.kvDim/2+3)&^3)
 		n += 2 * uint64(s.maxLen*s.kvHeads*4)
 	} else {
-		n += 2 * uint64(s.maxLen * s.kvDim * 4)
+		n += 2 * uint64(s.maxLen*s.kvDim*4)
 	}
 	n += uint64(s.maxLen * 4)
 	return n
@@ -3478,7 +3478,7 @@ func (m *ResidentExperts) SnapshotLoopedStateGPU() (*backend.LoopedMoEStateSnaps
 		for i := range ld.slots {
 			s := &ld.slots[i]
 			parts := []struct {
-				ptr   uint64
+				ptr    uint64
 				floats int
 			}{
 				{s.kConv, s.kvDim * s.histS}, {s.vConv, s.kvDim * s.histS},

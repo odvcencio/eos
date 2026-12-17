@@ -40,7 +40,7 @@ type loopedTrainDevice struct {
 	tried  bool
 
 	kQ4TMatvec, kExpTMatvec, kRotateT, kSwiGLUBwd, kSumRows, kExpDW uintptr
-	bwdReady                                                     bool
+	bwdReady                                                        bool
 
 	xBuf, dyBuf, aBuf, bBuf uint64
 	dABuf, dBBuf, dxBuf     uint64
@@ -48,16 +48,16 @@ type loopedTrainDevice struct {
 	paramBuf, gradBuf       uint64
 	mBuf, vBuf              uint64
 
-	capX, capDY, capA, capB   int
-	capDA, capDB, capDX, capDst int
+	capX, capDY, capA, capB       int
+	capDA, capDB, capDX, capDst   int
 	capParam, capGrad, capM, capV int
 
 	vDLogitsBuf, vDxBuf uint64
 	capVDL, capVDx      int
 
-	expDOutBuf, expDWBuf, expDActRotBuf, expDActBuf     uint64
+	expDOutBuf, expDWBuf, expDActRotBuf, expDActBuf      uint64
 	expDGateUpBuf, expDXRotBuf, expDXSumBuf, expDXOutBuf uint64
-	capExpDOut, capExpDW, capExpDActRot, capExpDAct     int
+	capExpDOut, capExpDW, capExpDActRot, capExpDAct      int
 	capExpDGateUp, capExpDXRot, capExpDXSum, capExpDXOut int
 
 	projDyBuf, projDxBuf uint64
@@ -130,8 +130,8 @@ func (m *ResidentExperts) ensureLoopedTrainLocked() (*loopedTrainDevice, error) 
 	if ld := m.loopedDevice(); ld != nil && ld.module != 0 {
 		mod = ld.module
 	} else {
-		if code := r.d.load(&mod, loopedSM80PTX); code != 0 {
-			if err := routedCUDAError("load looped training module", r.d.load(&mod, loopedPTX)); err != nil {
+		if code := loadPTXGZ(r.d.load, &mod, loopedSM80PTX); code != 0 {
+			if err := routedCUDAError("load looped training module", loadPTXGZ(r.d.load, &mod, loopedPTX)); err != nil {
 				return td, errLoopedTrainGPUUnavailable
 			}
 		}

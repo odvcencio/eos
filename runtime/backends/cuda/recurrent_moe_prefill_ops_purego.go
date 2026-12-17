@@ -25,9 +25,9 @@ type prefillKernel struct {
 
 func (r *RoutedQ4) loadPrefillKernels(kernels ...prefillKernel) error {
 	if r.densePrefillModule == 0 {
-		r.densePrefillSM80 = r.d.load(&r.densePrefillModule, deltaNetPrefillSM80PTX) == 0
+		r.densePrefillSM80 = loadPTXGZ(r.d.load, &r.densePrefillModule, deltaNetPrefillSM80PTX) == 0
 		if !r.densePrefillSM80 {
-			if err := routedCUDAError("load dense prefill module", r.d.load(&r.densePrefillModule, deltaNetPrefillPTX)); err != nil {
+			if err := routedCUDAError("load dense prefill module", loadPTXGZ(r.d.load, &r.densePrefillModule, deltaNetPrefillPTX)); err != nil {
 				return err
 			}
 		}

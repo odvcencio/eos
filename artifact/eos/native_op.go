@@ -54,3 +54,55 @@ func (k Kernel) DirectKernelOp() string {
 
 	return computation.Op
 }
+
+// FusedKernelPattern identifies a validated multi-operation fusion chain.
+func (k Kernel) FusedKernelPattern() string {
+	if len(k.Outputs) != 1 || k.Outputs[0].Name == "" || len(k.Body) < 3 {
+		return ""
+	}
+	ops := k.Body[:len(k.Body)-1]
+	ret := k.Body[len(k.Body)-1]
+	if ret.Kind != KernelOpReturn || ret.Op != "return" || len(ret.Inputs) != 0 || len(ret.Outputs) != 1 || ret.Outputs[0] != k.Outputs[0].Name {
+		return ""
+	}
+	for _, pattern := range []struct {
+		name    string
+		ops     []string
+		arities []int
+	}{
+		{"matmul_bias_act", []string{"matmul", "bias_add", "gelu"}, []int{2, 2, 1}},
+		{"residual_rmsnorm", []string{"binary_add", "rmsnorm"}, []int{2, 1}},
+		{"dequant_matmul", []string{"dequant", "matmul"}, []int{1, 2}},
+	} {
+		if len(ops) != len(pattern.ops) || len(k.Inputs) != pattern.arities[0] {
+			continue
+		}
+		valid := true
+		available := map[string]bool{}
+		for _, in := range k.Inputs {
+			if in.Name == "" || available[in.Name] {
+				valid = false
+			}
+			available[in.Name] = true
+		}
+		for i, op := range ops {
+			if op.Op != pattern.ops[i] || len(op.Inputs) != pattern.arities[i] || len(op.Outputs) != 1 || op.Outputs[0] == "" {
+				valid = false
+				break
+			}
+			for _, in := range op.Inputs {
+				if !available[in] {
+					valid = false
+				}
+			}
+			if available[op.Outputs[0]] {
+				valid = false
+			}
+			available[op.Outputs[0]] = true
+		}
+		if valid && ops[len(ops)-1].Outputs[0] == ret.Outputs[0] {
+			return pattern.name
+		}
+	}
+	return ""
+}

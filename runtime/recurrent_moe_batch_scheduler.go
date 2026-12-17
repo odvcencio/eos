@@ -184,6 +184,11 @@ type recurrentMoEExclusiveJob struct {
 	drainActive bool
 }
 
+type batchTargetSlot struct {
+	dst   []float32
+	width int
+}
+
 type recurrentMoEBatchScheduler struct {
 	model             *RecurrentMoETextModel
 	exec              backend.RecurrentMoEBatchExecutor
@@ -198,6 +203,13 @@ type recurrentMoEBatchScheduler struct {
 	wake       chan struct{}
 	workerDone chan struct{}
 	closeOnce  sync.Once
+
+	pleRowsScratch    []RecurrentMoETensorRow
+	gatherSeen        map[RecurrentMoETensorRow]int
+	gatherUnique      []RecurrentMoETensorRow
+	gatherTargetLists [][]batchTargetSlot
+	gatherTargetFlat  []batchTargetSlot
+	gatherItems       []backend.RecurrentMoEBatchStepItem
 }
 
 func newRecurrentMoEBatchScheduler(model *RecurrentMoETextModel, exec backend.RecurrentMoEBatchExecutor, maxBatch int, interleavePrefill bool) *recurrentMoEBatchScheduler {
@@ -670,7 +682,7 @@ func (s *recurrentMoEBatchScheduler) gatherBatchInputs(active []*recurrentMoEBat
 	batch := len(active)
 
 	if m.prefetchPLE != nil {
-		var rows []RecurrentMoETensorRow
+		rows := s.pleRowsScratch[:0]
 		for _, req := range active {
 			for _, layer := range req.device.pleLayers {
 				p := m.layers[layer].ple
@@ -679,6 +691,7 @@ func (s *recurrentMoEBatchScheduler) gatherBatchInputs(active []*recurrentMoEBat
 				}
 			}
 		}
+		s.pleRowsScratch = rows
 		if len(rows) > 0 {
 			if err := m.prefetchPLE(rows); err != nil {
 				return nil, fmt.Errorf("prefetch RecurrentMoE batch n-gram rows: %w", err)
@@ -689,22 +702,25 @@ func (s *recurrentMoEBatchScheduler) gatherBatchInputs(active []*recurrentMoEBat
 	// Fast path: issue one deduplicated batched async I/O pass across all active sequences.
 	gatheredViaBatch := false
 	if m.preparedPLEBatch != nil {
-		type targetSlot struct {
-			dst   []float32
-			width int
-		}
 		embedTensor := m.embedTensorName()
-		seen := make(map[RecurrentMoETensorRow]int, batch*20)
-		uniqueReqs := make([]RecurrentMoETensorRow, 0, batch*20)
-		targets := make([][]targetSlot, 0, batch*20)
+		if s.gatherSeen == nil {
+			s.gatherSeen = make(map[RecurrentMoETensorRow]int, batch*20)
+		}
+		clear(s.gatherSeen)
+		seen := s.gatherSeen
+		uniqueReqs := s.gatherUnique[:0]
+		targets := s.gatherTargetLists[:0]
+		flatTargets := s.gatherTargetFlat[:0]
 		addReq := func(row RecurrentMoETensorRow, dst []float32, width int) {
+			slot := batchTargetSlot{dst: dst, width: width}
+			flatTargets = append(flatTargets, slot)
 			if idx, ok := seen[row]; ok {
-				targets[idx] = append(targets[idx], targetSlot{dst: dst, width: width})
+				targets[idx] = append(targets[idx], slot)
 				return
 			}
 			seen[row] = len(uniqueReqs)
 			uniqueReqs = append(uniqueReqs, row)
-			targets = append(targets, []targetSlot{{dst: dst, width: width}})
+			targets = append(targets, []batchTargetSlot{slot})
 		}
 		for _, req := range active {
 			addReq(RecurrentMoETensorRow{Tensor: embedTensor, Index: int64(req.nextToken)}, req.stepInput, hidden)
@@ -718,6 +734,9 @@ func (s *recurrentMoEBatchScheduler) gatherBatchInputs(active []*recurrentMoEBat
 				}
 			}
 		}
+		s.gatherUnique = uniqueReqs
+		s.gatherTargetLists = targets
+		s.gatherTargetFlat = flatTargets
 		fetched, err := m.preparedPLEBatch(uniqueReqs)
 		if err == nil {
 			for idx, data := range fetched {
@@ -782,7 +801,10 @@ func (s *recurrentMoEBatchScheduler) gatherBatchInputs(active []*recurrentMoEBat
 		compactReadout = true
 	}
 
-	items := make([]backend.RecurrentMoEBatchStepItem, batch)
+	if cap(s.gatherItems) < batch {
+		s.gatherItems = make([]backend.RecurrentMoEBatchStepItem, batch)
+	}
+	items := s.gatherItems[:batch]
 	for b, req := range active {
 		if req.device.rotary != nil {
 			sine, cosine := req.device.rotary.rotary(req.state.position)

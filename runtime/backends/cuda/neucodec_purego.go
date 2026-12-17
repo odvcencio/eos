@@ -14,8 +14,8 @@ import (
 )
 
 //go:generate nvcc -arch=compute_75 -ptx neucodec.cu -o neucodec.ptx
-//go:embed neucodec.ptx
-var neuCodecPTX string
+//go:embed neucodec.ptx.gz
+var neuCodecPTX []byte
 
 type neuCodecProjDevice struct {
 	weight, bias  uint64
@@ -207,7 +207,7 @@ func NewNeuCodecCUDA(device int, w NeuCodecWeights) (_ *NeuCodecCUDA, setupErr e
 	}
 
 	if err := c.withContext(func() error {
-		if err := routedCUDAError("load NeuCodec PTX", c.d.load(&c.module, neuCodecPTX)); err != nil {
+		if err := routedCUDAError("load NeuCodec PTX", loadPTXGZ(c.d.load, &c.module, neuCodecPTX)); err != nil {
 			return err
 		}
 		for _, k := range []struct {

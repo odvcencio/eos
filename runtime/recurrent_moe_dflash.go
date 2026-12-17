@@ -34,18 +34,18 @@ type recurrentMoEDFlashConfigJSON struct {
 	UseGemmaNorm     bool     `json:"use_gemma_norm"`
 	IsCausal         *bool    `json:"is_causal"`
 	DFlashConfig     struct {
-		BlockSize            int      `json:"block_size"`
-		TargetLayerIDs       []int    `json:"target_layer_ids"`
-		MaskTokenID          int32    `json:"mask_token_id"`
-		ConvKernelSize       int      `json:"conv_kernel_size"`
-		ConvGroupSize        int      `json:"conv_group_size"`
-		SelectorRank         int      `json:"selector_rank"`
-		SelectorTopK         int      `json:"selector_top_k"`
-		OutputMultiplier     float32  `json:"output_multiplier"`
-		FinalLogitSoftcap    *float32 `json:"final_logit_softcapping"`
-		AttentionSinkBias    bool     `json:"attention_sink_bias"`
-		AttentionValueScale  *float32 `json:"attention_value_scale"`
-		AttentionMode        string   `json:"attention_mode"`
+		BlockSize           int      `json:"block_size"`
+		TargetLayerIDs      []int    `json:"target_layer_ids"`
+		MaskTokenID         int32    `json:"mask_token_id"`
+		ConvKernelSize      int      `json:"conv_kernel_size"`
+		ConvGroupSize       int      `json:"conv_group_size"`
+		SelectorRank        int      `json:"selector_rank"`
+		SelectorTopK        int      `json:"selector_top_k"`
+		OutputMultiplier    float32  `json:"output_multiplier"`
+		FinalLogitSoftcap   *float32 `json:"final_logit_softcapping"`
+		AttentionSinkBias   bool     `json:"attention_sink_bias"`
+		AttentionValueScale *float32 `json:"attention_value_scale"`
+		AttentionMode       string   `json:"attention_mode"`
 	} `json:"dflash_config"`
 }
 
@@ -420,6 +420,41 @@ func dflashBF16ToF32(b []byte) float32 {
 	return math.Float32frombits(bits)
 }
 
+type dflashSelectScratch struct {
+	hProj  []float32
+	ctx    []float32
+	scores []float32
+}
+
+var dflashSelectScratchPool = sync.Pool{New: func() any { return &dflashSelectScratch{} }}
+
+func getDFlashSelectScratch(rank, count, topK int) *dflashSelectScratch {
+	s := dflashSelectScratchPool.Get().(*dflashSelectScratch)
+	if cap(s.hProj) < count*rank {
+		s.hProj = make([]float32, count*rank)
+	} else {
+		s.hProj = s.hProj[:count*rank]
+	}
+	if cap(s.ctx) < rank {
+		s.ctx = make([]float32, rank)
+	} else {
+		s.ctx = s.ctx[:rank]
+	}
+	if cap(s.scores) < topK {
+		s.scores = make([]float32, topK)
+	} else {
+		s.scores = s.scores[:topK]
+	}
+	return s
+}
+
+func putDFlashSelectScratch(s *dflashSelectScratch) {
+	clear(s.hProj)
+	clear(s.ctx)
+	clear(s.scores)
+	dflashSelectScratchPool.Put(s)
+}
+
 // SelectGreedyPath traces the greedy DFlash2 candidate path from anchorToken
 // over count proposal slots given unary top-K candidate IDs, unary logits, and
 // draft hidden states predHidden [count * HiddenSize].
@@ -453,24 +488,17 @@ func (s *RecurrentMoEDFlashSelector) SelectGreedyPathWithConfidence(anchorToken 
 	}
 	rank := s.Rank
 	hidden := s.HiddenSize
-	var hProj []float32
-	if !preProjected {
-		hProj = make([]float32, rank)
-	}
+	scratch := getDFlashSelectScratch(rank, count, k)
+	defer putDFlashSelectScratch(scratch)
+	hProj := scratch.hProj[:rank]
 	ctx := ctxScratch
 	if cap(ctx) < rank {
-		ctx = make([]float32, rank)
+		ctx = scratch.ctx
 	} else {
 		ctx = ctx[:rank]
 	}
 	draft := make([]int32, 0, count)
-	var scoreBuf [64]float32
-	scores := scoreBuf[:]
-	if k > len(scores) {
-		scores = make([]float32, k)
-	} else {
-		scores = scores[:k]
-	}
+	scores := scratch.scores
 	prev := anchorToken
 	mult := s.OutputMult
 	if mult == 0 {
@@ -589,11 +617,13 @@ func (s *RecurrentMoEDFlashSelector) SelectTreePathWithConfidence(anchorToken in
 	}
 	rank := s.Rank
 	hidden := s.HiddenSize
+	scratch := getDFlashSelectScratch(rank, count, k)
+	defer putDFlashSelectScratch(scratch)
 	var hProjAll []float32
 	if preProjected {
 		hProjAll = predHidden
 	} else {
-		hProjAll = make([]float32, count*rank)
+		hProjAll = scratch.hProj
 		for slot := range count {
 			h := predHidden[slot*hidden : (slot+1)*hidden]
 			dst := hProjAll[slot*rank : (slot+1)*rank]
@@ -609,7 +639,7 @@ func (s *RecurrentMoEDFlashSelector) SelectTreePathWithConfidence(anchorToken in
 	}
 	ctx := ctxScratch
 	if cap(ctx) < rank {
-		ctx = make([]float32, rank)
+		ctx = scratch.ctx
 	} else {
 		ctx = ctx[:rank]
 	}
@@ -617,13 +647,7 @@ func (s *RecurrentMoEDFlashSelector) SelectTreePathWithConfidence(anchorToken in
 	if mult == 0 {
 		mult = 1.0
 	}
-	var scoreBuf [64]float32
-	scores := scoreBuf[:]
-	if k > len(scores) {
-		scores = make([]float32, k)
-	} else {
-		scores = scores[:k]
-	}
+	scores := scratch.scores
 	evalSlot := func(prev int32, slot int) (bestID, secondID int32, bestScore, secondScore, topProb float32, err error) {
 		if prev < 0 || int(prev) >= s.VocabSize {
 			return 0, -1, 0, 0, 0, fmt.Errorf("DFlash2 selector predecessor token %d out of vocab [0,%d)", prev, s.VocabSize)
