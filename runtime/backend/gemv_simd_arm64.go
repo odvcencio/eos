@@ -73,6 +73,9 @@ func denseHFRangeColsSIMD(input, result []float32, rowStart, rowEnd, outStart, o
 }
 
 func matVecQ4SIMDRange(dst []float32, q4 []byte, scales []float32, xEven, xOdd []int8, xScales []float32, xSums []int32, bias []float32, rStart, rEnd, cols, gs int) {
+	if rEnd <= rStart || cols <= 0 || gs <= 0 {
+		return
+	}
 	groups := cols / gs
 	halfGS := gs / 2
 	bytesPerRow := cols / 2
@@ -94,16 +97,21 @@ func matVecQ4SIMDRange(dst []float32, q4 []byte, scales []float32, xEven, xOdd [
 			}
 			xBase := g * halfGS
 			qBase := r*bytesPerRow + g*halfGS
-			var dot float32
-			for k := 0; k < halfGS; k += 4 {
+			var dot int32
+			k := 0
+			for ; k+3 < halfGS; k += 4 {
 				b0, b1, b2, b3 := q4[qBase+k], q4[qBase+k+1], q4[qBase+k+2], q4[qBase+k+3]
-				dot += float32(int(b0&0x0f)-8)*float32(xEven[xBase+k]) + float32(int(b0>>4)-8)*float32(xOdd[xBase+k])
-				dot += float32(int(b1&0x0f)-8)*float32(xEven[xBase+k+1]) + float32(int(b1>>4)-8)*float32(xOdd[xBase+k+1])
-				dot += float32(int(b2&0x0f)-8)*float32(xEven[xBase+k+2]) + float32(int(b2>>4)-8)*float32(xOdd[xBase+k+2])
-				dot += float32(int(b3&0x0f)-8)*float32(xEven[xBase+k+3]) + float32(int(b3>>4)-8)*float32(xOdd[xBase+k+3])
+				dot += int32(b0&0x0f)*int32(xEven[xBase+k]) + int32(b0>>4)*int32(xOdd[xBase+k])
+				dot += int32(b1&0x0f)*int32(xEven[xBase+k+1]) + int32(b1>>4)*int32(xOdd[xBase+k+1])
+				dot += int32(b2&0x0f)*int32(xEven[xBase+k+2]) + int32(b2>>4)*int32(xOdd[xBase+k+2])
+				dot += int32(b3&0x0f)*int32(xEven[xBase+k+3]) + int32(b3>>4)*int32(xOdd[xBase+k+3])
 			}
-			dot -= 8 * float32(xSums[g])
-			sum += dot * (wScale * xScales[g])
+			for ; k < halfGS; k++ {
+				b := q4[qBase+k]
+				dot += int32(b&0x0f)*int32(xEven[xBase+k]) + int32(b>>4)*int32(xOdd[xBase+k])
+			}
+			dot -= 8 * xSums[g]
+			sum += float32(dot) * (wScale * xScales[g])
 		}
 		if bias != nil {
 			sum += bias[r]
@@ -113,6 +121,9 @@ func matVecQ4SIMDRange(dst []float32, q4 []byte, scales []float32, xEven, xOdd [
 }
 
 func matVecQ8SIMDRange(dst []float32, q8 []int8, scales []float32, xq []int8, xScales []float32, bias []float32, rStart, rEnd, cols, gs int) {
+	if rEnd <= rStart || cols <= 0 || gs <= 0 {
+		return
+	}
 	groups := cols / gs
 	_ = xq[len(xq)-1]
 	_ = xScales[groups-1]
@@ -129,14 +140,19 @@ func matVecQ8SIMDRange(dst []float32, q8 []int8, scales []float32, xq []int8, xS
 				continue
 			}
 			base := g * gs
-			var dot float32
-			for c := 0; c < gs; c += 4 {
-				dot += float32(q8[r*cols+base+c]) * float32(xq[base+c])
-				dot += float32(q8[r*cols+base+c+1]) * float32(xq[base+c+1])
-				dot += float32(q8[r*cols+base+c+2]) * float32(xq[base+c+2])
-				dot += float32(q8[r*cols+base+c+3]) * float32(xq[base+c+3])
+			qRow := r*cols + base
+			var dot int32
+			c := 0
+			for ; c+3 < gs; c += 4 {
+				dot += int32(q8[qRow+c]) * int32(xq[base+c])
+				dot += int32(q8[qRow+c+1]) * int32(xq[base+c+1])
+				dot += int32(q8[qRow+c+2]) * int32(xq[base+c+2])
+				dot += int32(q8[qRow+c+3]) * int32(xq[base+c+3])
 			}
-			sum += dot * (wScale * xScales[g])
+			for ; c < gs; c++ {
+				dot += int32(q8[qRow+c]) * int32(xq[base+c])
+			}
+			sum += float32(dot) * (wScale * xScales[g])
 		}
 		if bias != nil {
 			sum += bias[r]
