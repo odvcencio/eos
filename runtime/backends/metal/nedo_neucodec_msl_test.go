@@ -17,6 +17,24 @@ func TestNeuCodecMetalKernels(t *testing.T) {
 	})
 }
 
+func TestMetalKernelLookups(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		lookup func(string) (MetalKernelSpec, bool)
+		want   string
+	}{
+		{"nedo_mlp_relu", LookupNeDOMetalKernel, "nedo_mlp_relu"},
+		{"neucodec_conv1d", LookupNeuCodecMetalKernel, "neucodec_conv1d"},
+	} {
+		spec, ok := tc.lookup(tc.name)
+		if !ok || spec.Name != tc.want || spec.Entry != tc.want {
+			t.Errorf("lookup %q = (%+v, %v), want entry %q", tc.name, spec, ok, tc.want)
+		}
+		if _, ok := tc.lookup("missing"); ok {
+			t.Errorf("lookup missing unexpectedly succeeded")
+		}
+	}
+}
 func assertKernels(t *testing.T, specs []MetalKernelSpec, entries []string) {
 	t.Helper()
 	if len(specs) != len(entries) {

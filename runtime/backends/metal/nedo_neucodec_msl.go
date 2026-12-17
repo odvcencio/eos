@@ -44,3 +44,23 @@ func NeuCodecMetalKernels() []MetalKernelSpec {
 	}
 	return kernels
 }
+
+// LookupNeDOMetalKernel returns the NeDO kernel with the given name.
+func LookupNeDOMetalKernel(name string) (MetalKernelSpec, bool) {
+	for _, spec := range NeDOMetalKernels() {
+		if spec.Name == name {
+			return spec, true
+		}
+	}
+	return MetalKernelSpec{}, false
+}
+
+// LookupNeuCodecMetalKernel returns the NeuCodec kernel with the given name.
+func LookupNeuCodecMetalKernel(name string) (MetalKernelSpec, bool) {
+	for _, spec := range NeuCodecMetalKernels() {
+		if spec.Name == name {
+			return spec, true
+		}
+	}
+	return MetalKernelSpec{}, false
+}

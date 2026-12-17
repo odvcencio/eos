@@ -2,6 +2,7 @@ package eosruntime
 
 import (
 	"bytes"
+	containerheap "container/heap"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,14 +17,14 @@ import (
 // HFBPETokenizer implements Hugging Face byte-level BPE tokenization
 // compatible with GPT-2, Qwen2, Qwen3, Llama-3, and StarCoder2 tokenizer.json.
 type HFBPETokenizer struct {
-	vocab         map[string]int32
-	idToToken     map[int32]string
-	mergeRanks    map[bpePair]int
-	addedTokens   []hfBPEAddedToken
-	addedByFirst  [256][]int
-	addedByID     map[int32]hfBPEAddedToken
-	byteToUnicode [256]rune
-	unicodeToByte map[rune]byte
+	vocab              map[string]int32
+	idToToken          map[int32]string
+	mergeRanks         map[bpePair]int
+	addedTokens        []hfBPEAddedToken
+	addedByFirst       [256][]int
+	addedByID          map[int32]hfBPEAddedToken
+	byteToUnicode      [256]rune
+	unicodeToByte      map[rune]byte
 	unkTokenID         *int32
 	bosTokenID         *int32
 	eosTokenID         *int32
@@ -38,7 +39,7 @@ type bpePair struct {
 }
 
 type hfBPEAddedToken struct {
-	ID         int32 `json:"id"`
+	ID         int32  `json:"id"`
 	Content    string `json:"content"`
 	SingleWord bool   `json:"single_word"`
 	LStrip     bool   `json:"lstrip"`
@@ -214,8 +215,12 @@ func (t *HFBPETokenizer) collectPostProcessorTrailingIDs(raw json.RawMessage, se
 		var out []int32
 		for _, entry := range node.Single {
 			var item struct {
-				Sequence     *struct{ ID string `json:"id"` } `json:"Sequence"`
-				SpecialToken *struct{ ID string `json:"id"` } `json:"SpecialToken"`
+				Sequence *struct {
+					ID string `json:"id"`
+				} `json:"Sequence"`
+				SpecialToken *struct {
+					ID string `json:"id"`
+				} `json:"SpecialToken"`
 			}
 			if err := json.Unmarshal(entry, &item); err != nil {
 				continue
@@ -564,7 +569,7 @@ func forEachByteLevelPiece(text string, visit func(string)) {
 	for i < len(text) {
 		// 1. English contractions: 's, 't, 're, 've, 'm, 'll, 'd (case-insensitive)
 		if n := matchContraction(text[i:]); n > 0 {
-			visit(text[i:i+n])
+			visit(text[i : i+n])
 			i += n
 			continue
 		}
@@ -714,45 +719,101 @@ func toLowerASCII(b byte) byte {
 	return b
 }
 
+type bpeCandidate struct {
+	left  int
+	right int
+	rank  int
+}
+
+type bpeCandidateHeap []bpeCandidate
+
+func (h bpeCandidateHeap) Len() int { return len(h) }
+func (h bpeCandidateHeap) Less(i, j int) bool {
+	if h[i].rank != h[j].rank {
+		return h[i].rank < h[j].rank
+	}
+	return h[i].left < h[j].left
+}
+func (h bpeCandidateHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *bpeCandidateHeap) Push(x any)   { *h = append(*h, x.(bpeCandidate)) }
+func (h *bpeCandidateHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+type bpeScratch struct {
+	values []string
+	prev   []int
+	next   []int
+	heap   bpeCandidateHeap
+}
+
+var bpeScratchPool = sync.Pool{New: func() any { return new(bpeScratch) }}
+
 func (t *HFBPETokenizer) bpeEncodePiece(piece string) []string {
 	if piece == "" {
 		return nil
 	}
-	symbols := make([]string, len(piece))
-	for i := 0; i < len(piece); i++ {
-		symbols[i] = string(t.byteToUnicode[piece[i]])
+	s := bpeScratchPool.Get().(*bpeScratch)
+	n := len(piece)
+	if cap(s.values) < n {
+		s.values = make([]string, n)
+		s.prev = make([]int, n)
+		s.next = make([]int, n)
+	} else {
+		s.values = s.values[:n]
+		s.prev = s.prev[:n]
+		s.next = s.next[:n]
 	}
-	if len(symbols) <= 1 || len(t.mergeRanks) == 0 {
-		return symbols
+	for i := 0; i < n; i++ {
+		s.values[i] = string(t.byteToUnicode[piece[i]])
+		s.prev[i], s.next[i] = i-1, i+1
 	}
-
-	for len(symbols) > 1 {
-		bestRank := -1
-		var bestPair bpePair
-		for i := 0; i+1 < len(symbols); i++ {
-			pair := bpePair{left: symbols[i], right: symbols[i+1]}
-			if rank, ok := t.mergeRanks[pair]; ok {
-				if bestRank == -1 || rank < bestRank {
-					bestRank = rank
-					bestPair = pair
-				}
-			}
+	s.next[n-1] = -1
+	s.heap = s.heap[:0]
+	pushPair := func(i int) {
+		if i < 0 || s.next[i] < 0 {
+			return
 		}
-		if bestRank == -1 {
-			break
+		pair := bpePair{s.values[i], s.values[s.next[i]]}
+		if rank, ok := t.mergeRanks[pair]; ok {
+			containerheap.Push(&s.heap, bpeCandidate{i, s.next[i], rank})
 		}
-		merged := bestPair.left + bestPair.right
-		next := symbols[:0]
-		for i := 0; i < len(symbols); {
-			if i+1 < len(symbols) && symbols[i] == bestPair.left && symbols[i+1] == bestPair.right {
-				next = append(next, merged)
-				i += 2
-			} else {
-				next = append(next, symbols[i])
-				i++
-			}
-		}
-		symbols = next
 	}
-	return symbols
+	for i := 0; i+1 < n; i++ {
+		pushPair(i)
+	}
+	for s.heap.Len() > 0 {
+		c := containerheap.Pop(&s.heap).(bpeCandidate)
+		i := c.left
+		j := s.next[i]
+		if j < 0 || j != c.right {
+			continue
+		}
+		rank, ok := t.mergeRanks[bpePair{s.values[i], s.values[j]}]
+		if !ok || rank != c.rank {
+			continue
+		}
+		s.values[i] += s.values[j]
+		r := s.next[j]
+		s.next[i] = r
+		if r >= 0 {
+			s.prev[r] = i
+		}
+		s.next[j] = -1
+		pushPair(s.prev[i])
+		pushPair(i)
+	}
+	out := make([]string, 0, n)
+	for i := 0; i >= 0; i = s.next[i] {
+		out = append(out, s.values[i])
+	}
+	for i := range s.values {
+		s.values[i] = ""
+	}
+	s.heap = s.heap[:0]
+	bpeScratchPool.Put(s)
+	return out
 }

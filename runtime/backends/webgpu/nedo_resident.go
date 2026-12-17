@@ -129,7 +129,7 @@ type NeDOUniforms struct {
 	// Pad0 is slot 11: the f32 bit pattern of cfg.EffectiveLocalScaleMax()
 	// when cfg.LocalScale is set (nedo_v2 default 2.0, nedo_v3 default 4.0),
 	// else 0. The v2/v3 WGSL struct names this slot local_scale_max.
-	Pad0             uint32
+	Pad0 uint32
 
 	Offsets nedo.WeightOffsets
 
@@ -187,6 +187,11 @@ type NeDOScratchLayout struct {
 func (l NeDOScratchLayout) TotalBytes() uint64 {
 	return l.WeightsBytes + l.UniformBytes + l.RMSPartialsBytes +
 		l.V0Bytes + l.V1Bytes + l.DirOutBytes + l.PoolPartialsBytes
+}
+
+// SelectNeDOResidentFastKernels exposes feature-gated fast kernels to resident callers.
+func SelectNeDOResidentFastKernels(flags WebGPUFeatureFlags) []NeDOKernel {
+	return SelectNeDOFastWGSLKernels(flags)
 }
 
 // ComputeNeDODispatchPlan computes exact workgroup counts for all 8 NeDO dispatches.
@@ -474,20 +479,20 @@ type NeDOV2DispatchPlan struct {
 	AggLayers     uint32
 	// NumAggLayers mirrors cfg.NumAggLayers / EffectiveAggLayers (same value
 	// as AggLayers) for callers using the config field name.
-	NumAggLayers   uint32
-	AggInputDim    uint32
-	DirOutDim      uint32
-	LaplacianAgg   bool
-	GlobalContext  bool
-	LocalScale     bool
+	NumAggLayers  uint32
+	AggInputDim   uint32
+	DirOutDim     uint32
+	LaplacianAgg  bool
+	GlobalContext bool
+	LocalScale    bool
 	// LocalScaleMax is cfg.EffectiveLocalScaleMax() when cfg.LocalScale is
 	// set (mirroring uniform slot 11), else 0.
-	LocalScaleMax float32
+	LocalScaleMax    float32
 	InputDim         uint32
 	EdgeWeightAgg    bool
 	CurvaturePrecond bool
 	ResidualSkip     bool
-	Dispatches    []NeDODispatchEntry
+	Dispatches       []NeDODispatchEntry
 }
 
 // NeDOV3DispatchPlan is the nedo_v3 view of NeDOV2DispatchPlan: identical
@@ -535,15 +540,15 @@ type NeDOV2ScratchLayout struct {
 	GlobalMeanBytes uint64
 	AggLayers       uint32
 	// NumAggLayers mirrors cfg.NumAggLayers (same value as AggLayers).
-	NumAggLayers    uint32
-	AggInputDim     uint32
-	DirOutDim       uint32
-	GlobalContext   bool
-	LaplacianAgg    bool
-	LocalScale      bool
+	NumAggLayers  uint32
+	AggInputDim   uint32
+	DirOutDim     uint32
+	GlobalContext bool
+	LaplacianAgg  bool
+	LocalScale    bool
 	// LocalScaleMax is cfg.EffectiveLocalScaleMax() when cfg.LocalScale is
 	// set (mirroring uniform slot 11), else 0.
-	LocalScaleMax float32
+	LocalScaleMax    float32
 	InputDim         uint32
 	EdgeWeightAgg    bool
 	CurvaturePrecond bool

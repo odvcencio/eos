@@ -55,3 +55,19 @@ func TestVulkanComputeShadersCompile(t *testing.T) {
 		})
 	}
 }
+
+func TestVulkanShaderRegistry(t *testing.T) {
+	sources := VulkanComputeShaderSources()
+	if len(sources) != 2 {
+		t.Fatalf("got %d shader specs, want 2", len(sources))
+	}
+	for _, name := range []string{"nedo_infer", "recurrent_moe_linear_subgroup"} {
+		spec, ok := VulkanComputeShaderSpec(name)
+		if !ok || spec.Source == "" {
+			t.Fatalf("missing registered shader %q", name)
+		}
+		if src, ok := VulkanComputeShaderSource(name); !ok || src != spec.Source {
+			t.Fatalf("source mismatch for %q", name)
+		}
+	}
+}

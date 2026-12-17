@@ -1,3 +1,5 @@
+//go:build !notrain && !wasm
+
 package main
 
 import (

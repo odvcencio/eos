@@ -317,6 +317,27 @@ func EncodeMLL(mod *Module) ([]byte, error) {
 	return mll.WriteToBytes(mll.ProfileSealed, mll.V1_0, sections)
 }
 
+func OpenMLLMetadataFile(path string) (MLLMetadata, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return MLLMetadata{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return MLLMetadata{}, err
+	}
+	index, err := OpenMLLSectionIndex(f, info.Size())
+	if err != nil {
+		return MLLMetadata{}, err
+	}
+	body, err := index.ReadSection(MLLTagXMTA)
+	if err != nil {
+		return MLLMetadata{}, fmt.Errorf("read MLL metadata section: %w", err)
+	}
+	return DecodeMLLMetadata(body)
+}
+
 func DecodeMLL(data []byte) (*Module, error) {
 	reader, err := mll.ReadBytes(data, mll.WithDigestVerification())
 	if err != nil {

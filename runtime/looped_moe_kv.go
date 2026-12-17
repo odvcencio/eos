@@ -510,10 +510,30 @@ func (r *loopedKVRing) attendRingKV(q, rel, sinks []float32, pos int, slidingWin
 			}
 			var dot float64
 			kStart := kh * r.headDim
+			kBase := idx * r.dim
+			kScale := float32(1)
+			if r.format == LoopedKVQ8 || r.format == LoopedKVQ4 {
+				kScale = r.kScales[idx*r.kvHeads+kh]
+			}
 			for j := 0; j < r.headDim; j++ {
 				qi := qStart + j
 				if qi >= 0 && qi < len(q) {
-					dot += float64(q[qi]) * float64(r.kValue(idx, kStart+j))
+					var kval float32
+					switch r.format {
+					case LoopedKVQ8:
+						kval = float32(r.keysQ8[kBase+kStart+j]) * kScale
+					case LoopedKVQ4:
+						col := kStart + j
+						b := r.keysQ4[idx*((r.dim+1)/2)+col/2]
+						nib := int(b & 0x0f)
+						if col%2 != 0 {
+							nib = int(b >> 4)
+						}
+						kval = float32(nib-8) * kScale
+					default:
+						kval = r.keysF[kBase+kStart+j]
+					}
+					dot += float64(q[qi]) * float64(kval)
 				}
 			}
 			score := dot * attnScale
@@ -562,10 +582,30 @@ func (r *loopedKVRing) attendRingKV(q, rel, sinks []float32, pos int, slidingWin
 			}
 			w := math.Exp(r.scores[ci]-maxScore) / denom
 			vStart := kh * r.headDim
+			vBase := idx * r.dim
+			vScale := float32(1)
+			if r.format == LoopedKVQ8 || r.format == LoopedKVQ4 {
+				vScale = r.vScales[idx*r.kvHeads+kh]
+			}
 			for j := 0; j < r.headDim; j++ {
 				oi := qStart + j
 				if oi >= 0 && oi < len(out) {
-					out[oi] += float32(w) * r.vValue(idx, vStart+j)
+					var vval float32
+					switch r.format {
+					case LoopedKVQ8:
+						vval = float32(r.valsQ8[vBase+vStart+j]) * vScale
+					case LoopedKVQ4:
+						col := vStart + j
+						b := r.valsQ4[idx*((r.dim+1)/2)+col/2]
+						nib := int(b & 0x0f)
+						if col%2 != 0 {
+							nib = int(b >> 4)
+						}
+						vval = float32(nib-8) * vScale
+					default:
+						vval = r.valsF[vBase+vStart+j]
+					}
+					out[oi] += float32(w) * vval
 				}
 			}
 		}

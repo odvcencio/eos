@@ -5,9 +5,11 @@ package cuda
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"sync"
+	"unsafe"
 )
 
 var ptxGzipCache sync.Map // map[*byte]string
@@ -24,7 +26,15 @@ func decompressPTX(gz []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	ptx, readErr := io.ReadAll(r)
+	var buf bytes.Buffer
+	if len(gz) >= 18 {
+		hint := binary.LittleEndian.Uint32(gz[len(gz)-4:])
+		if hint > 64<<20 {
+			hint = 64 << 20
+		}
+		buf.Grow(int(hint) + 1)
+	}
+	_, readErr := io.Copy(&buf, r)
 	closeErr := r.Close()
 	if readErr != nil {
 		return "", readErr
@@ -32,7 +42,10 @@ func decompressPTX(gz []byte) (string, error) {
 	if closeErr != nil {
 		return "", closeErr
 	}
-	text := string(ptx)
+	ptx := buf.Bytes()
+	// The string takes ownership of this buffer's backing storage. Do not
+	// mutate or reuse buf after creating it.
+	text := unsafe.String(unsafe.SliceData(ptx), len(ptx))
 	actual, _ := ptxGzipCache.LoadOrStore(key, text)
 	return actual.(string), nil
 }

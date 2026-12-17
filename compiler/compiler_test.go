@@ -56,6 +56,21 @@ func TestVerifyMIRToLIRMismatchAndPass(t *testing.T) {
 	}
 }
 
+func TestDetectFusedKernelPattern(t *testing.T) {
+	kernel := eosartifact.Kernel{
+		Inputs:  []eosartifact.ValueBinding{{Name: "x"}, {Name: "y"}},
+		Outputs: []eosartifact.ValueBinding{{Name: "out"}},
+		Body: []eosartifact.KernelOp{
+			{Op: "binary_add", Inputs: []string{"x", "y"}, Outputs: []string{"sum"}},
+			{Op: "rmsnorm", Inputs: []string{"sum"}, Outputs: []string{"out"}},
+			{Op: "return", Kind: eosartifact.KernelOpReturn, Outputs: []string{"out"}},
+		},
+	}
+	if got := detectFusedKernelPattern(kernel); got != "residual_rmsnorm" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestBuildTinyEmbedSource(t *testing.T) {
 	src := []byte(sourceForPreset(PresetTinyEmbed))
 

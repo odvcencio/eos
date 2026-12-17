@@ -106,6 +106,53 @@ func TestNeDOWGSLKernelsContractAndNagaValidation(t *testing.T) {
 	}
 }
 
+func TestNeDOFastWGSLSelectionAndNagaValidation(t *testing.T) {
+	baseline := SelectNeDOFastWGSLKernels(WebGPUFeatureFlags{})
+	f16 := SelectNeDOFastWGSLKernels(WebGPUFeatureFlags{F16: true})
+	if len(baseline) == 0 || len(f16) <= len(baseline) {
+		t.Fatalf("baseline/f16 kernel selections must be non-empty and f16 must add a kernel: %d/%d", len(baseline), len(f16))
+	}
+	for _, kernels := range [][]NeDOKernel{baseline, f16} {
+		for _, k := range kernels {
+			if !strings.Contains(k.Source, "@compute") || !strings.Contains(k.Source, "fn "+k.Entry+"(") {
+				t.Fatalf("%s source missing compute entry", k.Entry)
+			}
+		}
+	}
+	withSubgroups := SelectNeDOFastWGSLKernels(WebGPUFeatureFlags{Subgroups: true})
+	if len(withSubgroups) != len(baseline)+len(NeDOFastSubgroupWGSLKernels()) {
+		t.Fatalf("subgroup selection count = %d", len(withSubgroups))
+	}
+	if got := withSubgroups[len(withSubgroups)-1]; got.Entry != "nedo_fast_subgroup_rms" || !strings.Contains(got.Source, "enable subgroups;") {
+		t.Fatalf("subgroup selection missing subgroup kernel/source: %q", got.Entry)
+	}
+	if resident := SelectNeDOResidentFastKernels(WebGPUFeatureFlags{}); len(resident) == 0 {
+		t.Fatal("resident fast-kernel selection is empty")
+	}
+
+	naga, err := exec.LookPath("naga")
+	if err != nil {
+		t.Logf("naga not found on PATH (%v); skipped external WGSL validation", err)
+		return
+	}
+	for _, kernels := range [][]NeDOKernel{baseline, f16} {
+		for _, k := range kernels {
+			path := filepath.Join(t.TempDir(), k.Entry+".wgsl")
+			if err := os.WriteFile(path, []byte(k.Source), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"--capabilities", "none", "--compact", path}
+			if k.Stage == "f16" {
+				args = []string{"--capabilities", "all", "--compact", path}
+			}
+			out, err := exec.Command(naga, args...).CombinedOutput()
+			if err != nil {
+				t.Fatalf("naga validation failed for %s: %v\\n%s", k.Entry, err, out)
+			}
+		}
+	}
+}
+
 func TestNeDOUniformPackingAndDispatchPlan(t *testing.T) {
 	if NeDOUniformBytes != 144 || NeDOUniformBytes%16 != 0 {
 		t.Fatalf("NeDOUniformBytes = %d, want 144 (16-byte aligned)", NeDOUniformBytes)
@@ -273,7 +320,7 @@ func TestNeDOV2WGSLKernelsAndPlan(t *testing.T) {
 		seen[k.Entry] = true
 	}
 	wantSources := map[string]string{
-		"nedo_csr_agg_lap_ffn":       nedoCSRAggLapFFNWGSL,
+		"nedo_csr_agg_lap_ffn":      nedoCSRAggLapFFNWGSL,
 		"nedo_dir_local_scale_head": nedoDirLocalScaleHeadWGSL,
 		"nedo_apply_local_scale":    nedoApplyLocalScaleWGSL,
 	}
@@ -921,15 +968,15 @@ func TestNeDOV4WGSLValidatesAndPlans(t *testing.T) {
 		t.Fatalf("NeDOV4WGSLKernels count = %d, want %d", len(kernels), len(wantEntries))
 	}
 	wantSources := map[string]string{
-		"nedo_v4_stats_part":          nedoV4StatsPartWGSL,
-		"nedo_v4_stats_finalize":      nedoV4StatsFinalizeWGSL,
-		"nedo_v4_encode_mlp":          nedoV4EncodeMLPWGSL,
-		"nedo_global_mean":            nedoGlobalMeanWGSL,
+		"nedo_v4_stats_part":           nedoV4StatsPartWGSL,
+		"nedo_v4_stats_finalize":       nedoV4StatsFinalizeWGSL,
+		"nedo_v4_encode_mlp":           nedoV4EncodeMLPWGSL,
+		"nedo_global_mean":             nedoGlobalMeanWGSL,
 		"nedo_v4_csr_agg_lap_glob_ffn": nedoV4CSRAggLapGlobFFNWGSL,
-		"nedo_v4_dir_newton_head":     nedoV4DirNewtonHeadWGSL,
-		"nedo_scale_pool_part":        nedoScalePoolPartWGSL,
-		"nedo_scale_finalize":         nedoScaleFinalizeWGSL,
-		"nedo_v4_apply_newton_skip":   nedoV4ApplyNewtonSkipWGSL,
+		"nedo_v4_dir_newton_head":      nedoV4DirNewtonHeadWGSL,
+		"nedo_scale_pool_part":         nedoScalePoolPartWGSL,
+		"nedo_scale_finalize":          nedoScaleFinalizeWGSL,
+		"nedo_v4_apply_newton_skip":    nedoV4ApplyNewtonSkipWGSL,
 	}
 	for i, k := range kernels {
 		if k.Entry != wantEntries[i] {

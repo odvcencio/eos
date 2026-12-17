@@ -3,6 +3,8 @@ package eosruntime
 import (
 	"encoding/json"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -178,6 +180,54 @@ func TestHFBPE_RoundTripCodeWhitespaceUTF8AndFIM(t *testing.T) {
 	if withoutSpecial != "def f():\n    pass" {
 		t.Fatalf("DecodeWithOptions(skipSpecial=true) = %q, want %q", withoutSpecial, "def f():\n    pass")
 	}
+}
+
+func TestHFBPEEncodeLongRepeatedPieceAndConcurrency(t *testing.T) {
+	tok, err := LoadHFBPETokenizerFromBytes(buildTestByteLevelTokenizerJSON(t, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Repeat("aaaaaaaaaaaaaaaa", 1000)
+	want := tok.Encode(text)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				if got := tok.Encode(text); !slices.Equal(got, want) {
+					t.Errorf("concurrent encoding differs")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkHFBPEEncode(b *testing.B) {
+	tok, err := LoadHFBPETokenizerFromBytes(buildBenchmarkTokenizerJSON())
+	if err != nil {
+		b.Fatal(err)
+	}
+	text := strings.Repeat("func return aaa ", 256)
+	b.SetBytes(int64(len(text)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = tok.Encode(text)
+	}
+}
+
+func buildBenchmarkTokenizerJSON() []byte {
+	// benchmark helper avoids requiring a testing.T instance
+	b2u, _ := buildGPT2ByteToUnicode()
+	vocab := make(map[string]int32, 256)
+	for b := 0; b < 256; b++ {
+		vocab[string(b2u[b])] = int32(b)
+	}
+	payload := map[string]any{"model": map[string]any{"type": "BPE", "vocab": vocab, "merges": []any{}}}
+	raw, _ := json.Marshal(payload)
+	return raw
 }
 
 func TestHFBPE_All256BytesRoundTrip(t *testing.T) {

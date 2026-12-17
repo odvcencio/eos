@@ -260,6 +260,7 @@ func lowerArtifact(file *syntax.File, h *hir.Module, plan *lir.Plan) (*eosartifa
 			StorageClass: buf.StorageClass,
 		})
 	}
+	fusedPatterns := map[string]string{}
 	for _, kernel := range plan.Kernels {
 		out := eosartifact.Kernel{
 			Name: kernel.Name,
@@ -282,6 +283,9 @@ func lowerArtifact(file *syntax.File, h *hir.Module, plan *lir.Plan) (*eosartifa
 		for _, op := range kernel.Body {
 			out.Body = append(out.Body, lowerArtifactKernelOp(op))
 		}
+		if pattern := detectFusedKernelPattern(out); pattern != "" {
+			fusedPatterns[out.Name] = pattern
+		}
 		variants, err := emitKernelVariants(kernel, out.DirectKernelOp())
 		if err != nil {
 			return nil, fmt.Errorf("kernel %q: %w", kernel.Name, err)
@@ -294,7 +298,14 @@ func lowerArtifact(file *syntax.File, h *hir.Module, plan *lir.Plan) (*eosartifa
 	mod.Metadata = map[string]any{
 		"source_decls": len(file.Decls),
 	}
+	if len(fusedPatterns) > 0 {
+		mod.Metadata["fused_kernel_patterns"] = fusedPatterns
+	}
 	return mod, nil
+}
+
+func detectFusedKernelPattern(kernel eosartifact.Kernel) string {
+	return kernel.FusedKernelPattern()
 }
 
 func inferModuleCapabilities(mod *eosartifact.Module) []string {

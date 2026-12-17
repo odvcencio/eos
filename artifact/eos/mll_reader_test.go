@@ -2,6 +2,9 @@ package eos
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -13,6 +16,37 @@ type countedReader struct {
 func (r *countedReader) ReadAt(p []byte, off int64) (int, error) {
 	r.read += len(p)
 	return r.Reader.ReadAt(p, off)
+}
+
+func TestOpenMLLMetadataFileParity(t *testing.T) {
+	mod := NewModule("metadata-file-test")
+	data, err := EncodeMLL(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "artifact.mll")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenMLLSectionIndex(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	section, err := index.ReadSection(MLLTagXMTA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := DecodeMLLMetadata(section)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := OpenMLLMetadataFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("metadata mismatch: got %#v, want %#v", got, want)
+	}
 }
 
 func TestMLLSectionIndex(t *testing.T) {

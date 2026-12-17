@@ -11,8 +11,20 @@ var nvfp4E2M1 = [16]float32{
 	float32(math.Copysign(0, -1)), -0.5, -1, -1.5, -2, -3, -4, -6,
 }
 
+var nvfp4Table [16]float32
+var e4m3Table [256]float32
+
+func init() {
+	copy(nvfp4Table[:], nvfp4E2M1[:])
+	for i := range e4m3Table {
+		e4m3Table[i] = decodeF8E4M3FN(byte(i))
+	}
+}
+
 // DecodeF8E4M3FN decodes one FP8 value.
-func DecodeF8E4M3FN(b byte) float32 {
+func DecodeF8E4M3FN(b byte) float32 { return e4m3Table[b] }
+
+func decodeF8E4M3FN(b byte) float32 {
 	sign := b >> 7
 	exp := (b >> 3) & 0xF
 	mant := b & 0x7
@@ -74,8 +86,8 @@ func DequantizeNVFP4Matrix(codes, scales []byte, amax, denom float32, rows, cols
 		} else {
 			nibble = codeByte >> 4
 		}
-		scale := DecodeF8E4M3FN(scales[idx/16]) * factor
-		out[idx] = RoundBF16(nvfp4E2M1[nibble] * scale)
+		scale := e4m3Table[scales[idx/16]] * factor
+		out[idx] = RoundBF16(nvfp4Table[nibble] * scale)
 	}
 	return out, nil
 }
@@ -100,7 +112,7 @@ func DequantizeMXFP8Matrix(weights, scales []byte, rows, cols int) ([]float32, e
 		factor := float32(math.Exp2(float64(scales[group]) - 127))
 		for i := range 32 {
 			idx := group*32 + i
-			out[idx] = RoundBF16(DecodeF8E4M3FN(weights[idx]) * factor)
+			out[idx] = RoundBF16(e4m3Table[weights[idx]] * factor)
 		}
 	}
 	return out, nil
