@@ -73,20 +73,74 @@ func denseHFRangeColsSIMD(input, result []float32, rowStart, rowEnd, outStart, o
 }
 
 func matVecQ4SIMDRange(dst []float32, q4 []byte, scales []float32, xEven, xOdd []int8, xScales []float32, xSums []int32, bias []float32, rStart, rEnd, cols, gs int) {
-	// NEON uses scalar group path unless dedicated SDOT kernel is enabled.
-	_ = xEven
-	_ = xOdd
-	_ = xScales
-	_ = xSums
-	_ = rStart
-	_ = rEnd
-	matVecQ4Scalar(dst, q4, scales, nil, bias, 0, cols, gs)
+	groups := cols / gs
+	halfGS := gs / 2
+	bytesPerRow := cols / 2
+	_ = xEven[len(xEven)-1]
+	_ = xOdd[len(xOdd)-1]
+	_ = xScales[groups-1]
+	_ = xSums[groups-1]
+	_ = q4[rEnd*bytesPerRow-1]
+	_ = scales[rEnd*groups-1]
+	if bias != nil {
+		_ = bias[rEnd-1]
+	}
+	for r := rStart; r < rEnd; r++ {
+		var sum float32
+		for g := 0; g < groups; g++ {
+			wScale := scales[r*groups+g]
+			if wScale == 0 {
+				continue
+			}
+			xBase := g * halfGS
+			qBase := r*bytesPerRow + g*halfGS
+			var dot float32
+			for k := 0; k < halfGS; k += 4 {
+				b0, b1, b2, b3 := q4[qBase+k], q4[qBase+k+1], q4[qBase+k+2], q4[qBase+k+3]
+				dot += float32(int(b0&0x0f)-8)*float32(xEven[xBase+k]) + float32(int(b0>>4)-8)*float32(xOdd[xBase+k])
+				dot += float32(int(b1&0x0f)-8)*float32(xEven[xBase+k+1]) + float32(int(b1>>4)-8)*float32(xOdd[xBase+k+1])
+				dot += float32(int(b2&0x0f)-8)*float32(xEven[xBase+k+2]) + float32(int(b2>>4)-8)*float32(xOdd[xBase+k+2])
+				dot += float32(int(b3&0x0f)-8)*float32(xEven[xBase+k+3]) + float32(int(b3>>4)-8)*float32(xOdd[xBase+k+3])
+			}
+			dot -= 8 * float32(xSums[g])
+			sum += dot * (wScale * xScales[g])
+		}
+		if bias != nil {
+			sum += bias[r]
+		}
+		dst[r] = sum
+	}
 }
 
 func matVecQ8SIMDRange(dst []float32, q8 []int8, scales []float32, xq []int8, xScales []float32, bias []float32, rStart, rEnd, cols, gs int) {
-	_ = xq
-	_ = xScales
-	_ = rStart
-	_ = rEnd
-	matVecQ8Scalar(dst, q8, scales, nil, bias, 0, cols, gs)
+	groups := cols / gs
+	_ = xq[len(xq)-1]
+	_ = xScales[groups-1]
+	_ = q8[rEnd*cols-1]
+	_ = scales[rEnd*groups-1]
+	if bias != nil {
+		_ = bias[rEnd-1]
+	}
+	for r := rStart; r < rEnd; r++ {
+		var sum float32
+		for g := 0; g < groups; g++ {
+			wScale := scales[r*groups+g]
+			if wScale == 0 {
+				continue
+			}
+			base := g * gs
+			var dot float32
+			for c := 0; c < gs; c += 4 {
+				dot += float32(q8[r*cols+base+c]) * float32(xq[base+c])
+				dot += float32(q8[r*cols+base+c+1]) * float32(xq[base+c+1])
+				dot += float32(q8[r*cols+base+c+2]) * float32(xq[base+c+2])
+				dot += float32(q8[r*cols+base+c+3]) * float32(xq[base+c+3])
+			}
+			sum += dot * (wScale * xScales[g])
+		}
+		if bias != nil {
+			sum += bias[r]
+		}
+		dst[r] = sum
+	}
 }

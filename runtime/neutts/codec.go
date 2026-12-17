@@ -416,8 +416,11 @@ func codecAttention(dst, qkv []float32, frames int) {
 	// so Q and K share a time-invariant orthogonal rotation per head.
 	clear(dst)
 	workers := min(frames, runtime.GOMAXPROCS(0))
-	run := func(firstF, lastF int) {
-		scores := make([]float32, frames)
+	scores := make([][]float32, workers)
+	for i := range scores {
+		scores[i] = make([]float32, frames)
+	}
+	run := func(firstF, lastF int, scores []float32) {
 		for frame := firstF; frame < lastF; frame++ {
 			for head := range codecHeads {
 				channel := head * codecHeadDim
@@ -446,18 +449,18 @@ func codecAttention(dst, qkv []float32, frames int) {
 		}
 	}
 	if workers <= 1 {
-		run(0, frames)
+		run(0, frames, scores[0])
 		return
 	}
 	chunk := (frames + workers - 1) / workers
 	var wg sync.WaitGroup
 	for first := chunk; first < frames; first += chunk {
 		wg.Add(1)
-		go func(f int) {
+		go func(f int, scores []float32) {
 			defer wg.Done()
-			run(f, min(f+chunk, frames))
-		}(first)
+			run(f, min(f+chunk, frames), scores)
+		}(first, scores[first/chunk])
 	}
-	run(0, chunk)
+	run(0, chunk, scores[0])
 	wg.Wait()
 }

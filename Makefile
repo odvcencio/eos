@@ -4,6 +4,9 @@ build-slim:
 build-serve:
 	CGO_ENABLED=0 go build -ldflags="-s -w" -o eos-serve ./cmd/eos-serve
 
+test-short:
+	CGO_ENABLED=0 go test -short ./artifact/... ./cmd/... ./compiler ./internal/... ./ir/... ./models ./runtime ./runtime/backend ./runtime/backends/... ./syntax/...
+
 test:
 	CGO_ENABLED=0 go test ./artifact/... ./cmd/... ./compiler ./internal/... ./ir/... ./models ./runtime/backend ./runtime/backends/... ./syntax/...
 

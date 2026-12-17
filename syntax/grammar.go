@@ -2,6 +2,7 @@ package syntax
 
 import (
 	"fmt"
+	"sync"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
 	walk "github.com/odvcencio/gotreesitter/taproot/walk"
@@ -16,13 +17,21 @@ func Language() (*gotreesitter.Language, error) {
 }
 
 // ParseTree parses Eos source and returns a tree the caller must release.
+var parserPool = sync.Pool{}
+
 func ParseTree(src []byte) (*gotreesitter.Tree, *gotreesitter.Language, error) {
 	lang, err := Language()
 	if err != nil {
 		return nil, nil, fmt.Errorf("generate Eos language: %w", err)
 	}
-	parser := gotreesitter.NewParser(lang)
+	var parser *gotreesitter.Parser
+	if pooled := parserPool.Get(); pooled != nil {
+		parser = pooled.(*gotreesitter.Parser)
+	} else {
+		parser = gotreesitter.NewParser(lang)
+	}
 	tree, err := parser.Parse(src)
+	parserPool.Put(parser)
 	if err != nil {
 		tree.Release()
 		return nil, nil, fmt.Errorf("parse Eos source: %w", err)

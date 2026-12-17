@@ -252,6 +252,65 @@ func TestGemvSIMD_F32Q8Q4ParityAllShapes(t *testing.T) {
 	}
 }
 
+func TestGemvSIMD_Q4Q8Subrange(t *testing.T) {
+	const rows, cols, gs = 5, 128, 64
+	groups := cols / gs
+	x := make([]float32, cols)
+	for i := range x {
+		x[i] = float32(i%17-8) * 0.37
+	}
+	bias := make([]float32, rows)
+	for i := range bias {
+		bias[i] = float32(i) * 0.1
+	}
+	q4 := make([]byte, rows*(cols/2))
+	s4 := make([]float32, rows*groups)
+	q8 := make([]int8, rows*cols)
+	s8 := make([]float32, rows*groups)
+	for i := range q4 {
+		q4[i] = byte((i*37 + 19) & 0xff)
+	}
+	for i := range q8 {
+		q8[i] = int8(i%255 - 127)
+	}
+	for i := range s4 {
+		s4[i] = float32(i%4+1) * 0.02
+		s8[i] = float32(i%5+1) * 0.003
+	}
+	var q4x q4QuantScratch
+	quantizeXForQ4(x, gs, &q4x)
+	var q8x q8QuantScratch
+	quantizeXForQ8(x, gs, &q8x)
+	x4 := make([]float32, cols)
+	x8 := make([]float32, cols)
+	for g := 0; g < groups; g++ {
+		for k := 0; k < gs/2; k++ {
+			x4[g*gs+2*k] = float32(q4x.xEven[g*(gs/2)+k]) * q4x.xScales[g]
+			x4[g*gs+2*k+1] = float32(q4x.xOdd[g*(gs/2)+k]) * q4x.xScales[g]
+		}
+		for k := 0; k < gs; k++ {
+			x8[g*gs+k] = float32(q8x.xq[g*gs+k]) * q8x.xScales[g]
+		}
+	}
+	want4, got4 := make([]float32, rows), make([]float32, rows)
+	want8, got8 := make([]float32, rows), make([]float32, rows)
+	matVecQ4Scalar(want4, q4, s4, x4, bias, rows, cols, gs)
+	matVecQ8Scalar(want8, q8, s8, x8, bias, rows, cols, gs)
+	for i := range got4 {
+		got4[i], got8[i] = -999, -999
+	}
+	matVecQ4SIMDRange(got4, q4, s4, q4x.xEven, q4x.xOdd, q4x.xScales, q4x.xSums, bias, 1, 4, cols, gs)
+	matVecQ8SIMDRange(got8, q8, s8, q8x.xq, q8x.xScales, bias, 1, 4, cols, gs)
+	for r := 1; r < 4; r++ {
+		if math.Abs(float64(got4[r]-want4[r])) > 1e-4 || math.Abs(float64(got8[r]-want8[r])) > 1e-4 {
+			t.Fatalf("subrange row %d mismatch Q4 %g/%g Q8 %g/%g", r, got4[r], want4[r], got8[r], want8[r])
+		}
+	}
+	if got4[0] != -999 || got4[4] != -999 || got8[0] != -999 || got8[4] != -999 {
+		t.Fatal("subrange kernel modified rows outside requested range")
+	}
+}
+
 func TestGemvSIMD_ConcurrentRace(t *testing.T) {
 	rows, cols, gs := 256, 384, 64
 	q4 := make([]byte, rows*(cols/2))

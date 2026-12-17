@@ -9,7 +9,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	eos "m31labs.dev/eos/runtime"
 )
@@ -154,43 +156,71 @@ func (s *Source) BuildDenseQ4Cache(spans ...[]tensorSpan) error {
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return err
 	}
+	type converted struct {
+		q4     []byte
+		scales []float32
+		err    error
+	}
+	results := make([]converted, len(filtered))
+	workers := min(runtime.GOMAXPROCS(0), len(filtered))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for worker := 0; worker < workers; worker++ {
+		go func(worker int) {
+			defer wg.Done()
+			for idx := worker; idx < len(filtered); idx += workers {
+				span := filtered[idx]
+				if err := s.ctxCheck(); err != nil {
+					results[idx].err = err
+					continue
+				}
+				rows, cols := int(span.shape[0]), int(span.shape[1])
+				data, err := s.Read(span.name, nil)
+				if err != nil {
+					results[idx].err = fmt.Errorf("read dense tensor %s: %w", span.name, err)
+					continue
+				}
+				vals, err := decodeFloat32Values(data.DType, data.Bytes)
+				if err != nil {
+					results[idx].err = fmt.Errorf("decode dense tensor %s: %w", span.name, err)
+					continue
+				}
+				if len(vals) != rows*cols {
+					results[idx].err = fmt.Errorf("dense tensor %s has %d values, want %d", span.name, len(vals), rows*cols)
+					continue
+				}
+				qw, err := eos.QuantizeLinearWeight(rows, cols, vals, eos.WeightFormatQ4, eos.DefaultQ4GroupSize)
+				if err != nil {
+					results[idx].err = fmt.Errorf("quantize dense tensor %s: %w", span.name, err)
+					continue
+				}
+				results[idx].q4, results[idx].scales = qw.Q4, qw.Scales
+			}
+		}(worker)
+	}
+	wg.Wait()
 	entries := make(map[string]denseCacheEntry, len(filtered))
 	var offset int64
 	err := writeAtomic(s.denseCacheDataPath(), func(out *os.File) error {
 		w := bufio.NewWriter(out)
 		var scaleBuf [4]byte
-		for _, span := range filtered {
-			if err := s.ctxCheck(); err != nil {
+		for idx, span := range filtered {
+			result := results[idx]
+			if result.err != nil {
+				return result.err
+			}
+			if _, err := w.Write(result.q4); err != nil {
 				return err
 			}
-			rows, cols := int(span.shape[0]), int(span.shape[1])
-			data, err := s.Read(span.name, nil)
-			if err != nil {
-				return fmt.Errorf("read dense tensor %s: %w", span.name, err)
-			}
-			vals, err := decodeFloat32Values(data.DType, data.Bytes)
-			if err != nil {
-				return fmt.Errorf("decode dense tensor %s: %w", span.name, err)
-			}
-			if len(vals) != rows*cols {
-				return fmt.Errorf("dense tensor %s has %d values, want %d", span.name, len(vals), rows*cols)
-			}
-			qw, err := eos.QuantizeLinearWeight(rows, cols, vals, eos.WeightFormatQ4, eos.DefaultQ4GroupSize)
-			if err != nil {
-				return fmt.Errorf("quantize dense tensor %s: %w", span.name, err)
-			}
-			if _, err := w.Write(qw.Q4); err != nil {
-				return err
-			}
-			for _, scale := range qw.Scales {
+			for _, scale := range result.scales {
 				binary.LittleEndian.PutUint32(scaleBuf[:], math.Float32bits(scale))
 				if _, err := w.Write(scaleBuf[:]); err != nil {
 					return err
 				}
 			}
-			q4Bytes := int64(len(qw.Q4))
-			scaleBytes := int64(len(qw.Scales)) * 4
-			entries[span.name] = denseCacheEntry{Rows: rows, Cols: cols, Offset: offset, Q4Bytes: q4Bytes, ScaleBytes: scaleBytes}
+			q4Bytes := int64(len(result.q4))
+			scaleBytes := int64(len(result.scales)) * 4
+			entries[span.name] = denseCacheEntry{Rows: int(span.shape[0]), Cols: int(span.shape[1]), Offset: offset, Q4Bytes: q4Bytes, ScaleBytes: scaleBytes}
 			offset += q4Bytes + scaleBytes
 		}
 		return w.Flush()

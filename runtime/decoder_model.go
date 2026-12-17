@@ -1359,22 +1359,22 @@ type ASTCandidateScorer interface {
 
 // GenerateOptions controls autoregressive sampling, stopping, and KV caching.
 type GenerateOptions struct {
-	recurrentMoEGrammar      *recurrentMoEGrammar
-	MaxNewTokens     int
-	Temperature      float64
-	TopK             int
-	TopP             float64
-	Seed             int64
-	StopTokenIDs     []int32
-	StopStrings      []string
-	Tokenizer        *HFBPETokenizer
-	KVCache          *DecoderKVCache
-	KVCacheMode      KVCacheMode
-	TurboQuantBits   int
-	ASTHook          ASTDecodeHook
-	ASTLookaheadTopK  int
-	UseCUDA           *bool
-	KeepSpecialTokens bool
+	recurrentMoEGrammar *recurrentMoEGrammar
+	MaxNewTokens        int
+	Temperature         float64
+	TopK                int
+	TopP                float64
+	Seed                int64
+	StopTokenIDs        []int32
+	StopStrings         []string
+	Tokenizer           *HFBPETokenizer
+	KVCache             *DecoderKVCache
+	KVCacheMode         KVCacheMode
+	TurboQuantBits      int
+	ASTHook             ASTDecodeHook
+	ASTLookaheadTopK    int
+	UseCUDA             *bool
+	KeepSpecialTokens   bool
 }
 
 // GenerateResult contains the generated token IDs, decoded text, and stopping metadata.
@@ -1609,6 +1609,8 @@ func trimStopString(text string, stops []string) (string, bool) {
 	return text, false
 }
 
+var sampleCandidatePool = sync.Pool{New: func() any { return make([]scoredID, 0, 256) }}
+
 func sampleLogits(logits []float32, temperature float64, topK int, topP float64, rng *rand.Rand) int32 {
 	n := len(logits)
 	if n == 0 {
@@ -1627,10 +1629,32 @@ func sampleLogits(logits []float32, temperature float64, topK int, topP float64,
 	}
 
 	invTemp := 1.0 / temperature
-	var cands []scoredID
+	cands := sampleCandidatePool.Get().([]scoredID)[:0]
+	defer func() { sampleCandidatePool.Put(cands[:0]) }()
 
 	if topK > 0 && topK < n {
-		cands = topLogits(logits, topK, invTemp)
+		k := min(topK, n)
+		if k < n/4 {
+			if cap(cands) < k {
+				cands = make([]scoredID, 0, k)
+			}
+			heap := scoreHeap(cands[:0:k])
+			for i, v := range logits {
+				if len(heap) == k && float64(v) <= heap[0].score {
+					continue
+				}
+				heap = heap.add(i, float64(v))
+			}
+			if invTemp != 1 {
+				for i := range heap {
+					heap[i].score *= invTemp
+				}
+			}
+			cands = []scoredID(heap)
+			slices.SortFunc(cands, rankScore)
+		} else {
+			cands = topLogits(logits, k, invTemp)
+		}
 	} else {
 		maxRaw := float64(logits[0])
 		for i := 1; i < n; i++ {
@@ -1638,9 +1662,7 @@ func sampleLogits(logits []float32, temperature float64, topK int, topP float64,
 				maxRaw = v
 			}
 		}
-		// Keep only entries within 30 nats of max scaled logit (exp(-30) < 1e-13).
 		rawCutoff := maxRaw - 30.0*temperature
-		cands = make([]scoredID, 0, min(n, 256))
 		for i, v := range logits {
 			if float64(v) >= rawCutoff {
 				cands = append(cands, scoredID{id: int32(i), score: float64(v) * invTemp})

@@ -1,11 +1,13 @@
 package eosruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -25,18 +27,18 @@ const (
 // EmbedServerConfig configures an HTTP/Unix inference server wrapping one or more
 // opened Eos Embedder instances and/or sealed causal LM packages.
 type EmbedServerConfig struct {
-	Models       map[string]Embedder
-	LMs          map[string]*PretrainedLMPackage
+	Models              map[string]Embedder
+	LMs                 map[string]*PretrainedLMPackage
 	RecurrentMoELMs     map[string]RecurrentMoEServerModel
 	LoopedMoELMs        map[string]LoopedMoEServerModel
-	UpstreamLMs  map[string]string // Alias to loopback OpenAI-compatible HTTP origin.
-	Delegate     *DelegateEngine
-	Factory      *FactoryGateway
-	DefaultModel string
-	MaxBatchSize int
-	MaxBatchWait time.Duration
+	UpstreamLMs         map[string]string // Alias to loopback OpenAI-compatible HTTP origin.
+	Delegate            *DelegateEngine
+	Factory             *FactoryGateway
+	DefaultModel        string
+	MaxBatchSize        int
+	MaxBatchWait        time.Duration
 	EmbeddingCacheBytes int64 // Shared across model aliases. Zero disables result reuse.
-	Warmup       bool
+	Warmup              bool
 }
 
 type embedBatchWorkItem struct {
@@ -77,33 +79,34 @@ type embedServerLMSlot struct {
 	alias string
 	pkg   *PretrainedLMPackage
 
-	mu         sync.Mutex
-	requests   atomic.Int64
-	tokensOut  atomic.Int64
-	errors     atomic.Int64
-	totalNanos atomic.Int64
+	mu                sync.Mutex
+	cachedBackendName string
+	requests          atomic.Int64
+	tokensOut         atomic.Int64
+	errors            atomic.Int64
+	totalNanos        atomic.Int64
 }
 
 // EmbedServer exposes OpenAI-compatible (/v1/embeddings, /v1/completions,
 // /v1/chat/completions, /v1/models) and Ollama-compatible (/api/embed) HTTP
 // endpoints over Eos Embedder and causal LM instances.
 type EmbedServer struct {
-	defaultAlias string
-	models       map[string]*embedServerModelSlot
-	ordered      []string
-	lms          map[string]*embedServerLMSlot
-	lmOrdered    []string
+	defaultAlias         string
+	models               map[string]*embedServerModelSlot
+	ordered              []string
+	lms                  map[string]*embedServerLMSlot
+	lmOrdered            []string
 	recurrentMoELMs      map[string]*recurrentMoELMSlot
 	recurrentMoEProfiles map[string]recurrentMoEProfileBinding
 	loopedMoELMs         map[string]*loopedMoELMSlot
 	loopedMoEOrdered     []string
-	upstreamLMs   map[string]*upstreamLMSlot
-	lmNames      []string
-	delegate     *DelegateEngine
-	factory      *FactoryGateway
-	reqSeq       atomic.Int64
-	closeOnce    sync.Once
-	closed       atomic.Bool
+	upstreamLMs          map[string]*upstreamLMSlot
+	lmNames              []string
+	delegate             *DelegateEngine
+	factory              *FactoryGateway
+	reqSeq               atomic.Int64
+	closeOnce            sync.Once
+	closed               atomic.Bool
 }
 
 // NewEmbedServer constructs an EmbedServer from already-opened Embedders and/or LMs.
@@ -276,8 +279,9 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 			return nil, fmt.Errorf("LM %q tokenizer is nil", alias)
 		}
 		lmSlots[alias] = &embedServerLMSlot{
-			alias: alias,
-			pkg:   pkg,
+			alias:             alias,
+			pkg:               pkg,
+			cachedBackendName: pkg.Model.BackendName(),
 		}
 	}
 
@@ -313,19 +317,19 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 	}
 
 	srv := &EmbedServer{
-		defaultAlias: defaultAlias,
-		models:       slots,
-		ordered:      aliases,
-		lms:          lmSlots,
-		lmOrdered:    lmAliases,
+		defaultAlias:         defaultAlias,
+		models:               slots,
+		ordered:              aliases,
+		lms:                  lmSlots,
+		lmOrdered:            lmAliases,
 		recurrentMoELMs:      recurrentMoESlots,
 		recurrentMoEProfiles: recurrentMoEProfiles,
 		loopedMoELMs:         loopedMoESlots,
 		loopedMoEOrdered:     loopedMoEAliases,
-		upstreamLMs:   upstreams,
-		lmNames:      lmNames,
-		delegate:     cfg.Delegate,
-		factory:      factoryGW,
+		upstreamLMs:          upstreams,
+		lmNames:              lmNames,
+		delegate:             cfg.Delegate,
+		factory:              factoryGW,
 	}
 	if cfg.Warmup {
 		if err := srv.Warmup(ctx); err != nil {
@@ -602,9 +606,7 @@ func (slot *embedServerModelSlot) embedTexts(ctx context.Context, role string, d
 }
 
 func (slot *embedServerLMSlot) backendName() string {
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
-	return slot.pkg.Model.BackendName()
+	return slot.cachedBackendName
 }
 
 func (slot *embedServerLMSlot) generate(ctx context.Context, promptIDs []int32, opts GenerateOptions) (GenerateResult, time.Duration, error) {
@@ -1504,56 +1506,35 @@ func (s *EmbedServer) handleOpenAIChatCompletions(w http.ResponseWriter, r *http
 	w.WriteHeader(http.StatusOK)
 
 	flusher, _ := w.(http.Flusher)
-	writeChunk := func(delta map[string]any, finish *string, usage map[string]int) {
-		payload := map[string]any{
-			"id":      chatID,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   slot.alias,
-			"choices": []map[string]any{
-				{
-					"index":         0,
-					"delta":         delta,
-					"finish_reason": finish,
-				},
-			},
-		}
-		if usage != nil {
-			payload["usage"] = usage
-		}
-		b, _ := json.Marshal(payload)
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-
-	writeChunk(map[string]any{"role": "assistant", "content": ""}, nil, nil)
+	buf := new(bytes.Buffer)
+	writeSSEChatChunk(w, flusher, buf, chatID, created, slot.alias, sseChatDelta{Role: "assistant", Content: ""}, nil, nil)
 	emitted := ""
+	pendingStart := 0
 	for i := range res.GeneratedTokens {
-		decoded := slot.pkg.Tokenizer.Decode(res.GeneratedTokens[:i+1])
+		decoded := slot.pkg.Tokenizer.Decode(res.GeneratedTokens[pendingStart : i+1])
 		if len(decoded) > len(res.GeneratedText) && strings.HasPrefix(decoded, res.GeneratedText) {
 			decoded = res.GeneratedText
 		}
-		if len(decoded) <= len(emitted) || !strings.HasPrefix(decoded, emitted) {
+		if !utf8.ValidString(decoded) {
+			continue
+		}
+		pendingStart = i + 1
+		if decoded == "" || len(decoded) < len(emitted) || !strings.HasPrefix(decoded, emitted) {
 			continue
 		}
 		delta := decoded[len(emitted):]
-		if i+1 < len(res.GeneratedTokens) && !utf8.ValidString(delta) {
+		if delta == "" {
 			continue
 		}
 		emitted = decoded
-		writeChunk(map[string]any{"content": delta}, nil, nil)
+		writeSSEChatChunk(w, flusher, buf, chatID, created, slot.alias, sseChatDelta{Content: delta}, nil, nil)
 	}
 	if len(res.GeneratedText) > len(emitted) && strings.HasPrefix(res.GeneratedText, emitted) {
-		writeChunk(map[string]any{"content": res.GeneratedText[len(emitted):]}, nil, nil)
+		writeSSEChatChunk(w, flusher, buf, chatID, created, slot.alias, sseChatDelta{Content: res.GeneratedText[len(emitted):]}, nil, nil)
 	}
-	writeChunk(map[string]any{}, &finishReason, map[string]int{
-		"prompt_tokens":     promptTokens,
-		"completion_tokens": completionTokens,
-		"total_tokens":      promptTokens + completionTokens,
-	})
-	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	usage := &sseChatUsage{PromptTokens: promptTokens, CompletionTokens: completionTokens, TotalTokens: promptTokens + completionTokens}
+	writeSSEChatChunk(w, flusher, buf, chatID, created, slot.alias, sseChatDelta{}, &finishReason, usage)
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
 	}

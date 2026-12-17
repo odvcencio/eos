@@ -129,9 +129,18 @@ func lowerMIR(file *syntax.File) *mir.Module {
 		if !ok {
 			continue
 		}
+		var callableOps []mir.Op
 		for _, stmt := range callable.Body {
-			mod.Ops = append(mod.Ops, collectOpsFromStmt(callable, stmt, kernels, env.consts)...)
+			callableOps = append(callableOps, collectOpsFromStmt(callable, stmt, kernels, env.consts)...)
 		}
+		results := callableResultFields(callable)
+		roots := make([]string, 0, len(results))
+		for _, r := range results {
+			if r.Name != "" {
+				roots = append(roots, r.Name)
+			}
+		}
+		mod.Ops = append(mod.Ops, eliminateDeadMIROpsWithRoots(callableOps, roots)...)
 	}
 	return mod
 }

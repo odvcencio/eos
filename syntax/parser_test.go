@@ -2,6 +2,7 @@ package syntax
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -63,6 +64,28 @@ pipeline embed(tokens: i32[T]) -> f16[T, E] {
 			t.Fatalf("parse tree missing %q:\n%s", want, sexpr)
 		}
 	}
+}
+
+func TestParseTreeConcurrent(t *testing.T) {
+	src := []byte("pipeline p(x: f32) -> f32 { return x }\n")
+	const workers = 16
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tree, lang, err := ParseTree(src)
+			if err != nil {
+				t.Errorf("ParseTree: %v", err)
+				return
+			}
+			defer tree.Release()
+			if tree.RootNode().HasError() {
+				t.Error("unexpected parse error: " + tree.RootNode().SExpr(lang))
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestParseBatchEmbedModule(t *testing.T) {

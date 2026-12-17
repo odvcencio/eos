@@ -2,6 +2,7 @@ package nrc
 
 import (
 	"math"
+	"sync"
 
 	"m31labs.dev/eos/internal/affine8"
 )
@@ -50,7 +51,8 @@ func EncodeInput(pos, viewDir, normal [3]float32, roughness float32, albedo [3]f
 	return out
 }
 
-// QueryCPU evaluates the 4-layer NRC MLP on a batch of 48-dim encoded inputs in
+var queryScratchPool = sync.Pool{New: func() any { return new([2][]float32) }}
+
 // exact FP32, returning non-negative linear HDR indirect RGB radiance.
 func QueryCPU(w *Weights, inputs [][48]float32) [][3]float32 {
 	if w == nil || len(inputs) == 0 {
@@ -70,8 +72,20 @@ func QueryCPU(w *Weights, inputs [][48]float32) [][3]float32 {
 			return out
 		}
 	}
-	bufA := make([]float32, h)
-	bufB := make([]float32, h)
+	scratch := queryScratchPool.Get().(*[2][]float32)
+	bufA, bufB := scratch[0], scratch[1]
+	if cap(bufA) < h {
+		bufA = make([]float32, h)
+	} else {
+		bufA = bufA[:h]
+	}
+	if cap(bufB) < h {
+		bufB = make([]float32, h)
+	} else {
+		bufB = bufB[:h]
+	}
+	scratch[0], scratch[1] = bufA, bufB
+	defer queryScratchPool.Put(scratch)
 
 	for offset, in := range inputs[first:] {
 		s := first + offset

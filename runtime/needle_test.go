@@ -374,11 +374,13 @@ func TestNeedlePEFT_ExportAndImportRoundtrip(t *testing.T) {
 }
 
 func TestNeedleRouter_10000NeedlesSpeedAndAccuracy(t *testing.T) {
-	const (
-		numNeedles = 10000
-		embedDim   = 384
-		targetIdx  = 7342
-	)
+	numNeedles := 10000
+	embedDim := 384
+	targetIdx := 7342
+	if testing.Short() {
+		numNeedles = 1000
+		targetIdx = 734
+	}
 
 	rng := rand.New(rand.NewSource(1337))
 	entries := make([]NeedleIndexEntry, numNeedles)
@@ -681,11 +683,13 @@ func TestNeedleFile_Q4RoundtripSizeAndSHA256(t *testing.T) {
 }
 
 func TestNeedleRouter_100KCompactQuantizedSpeedAndRAM(t *testing.T) {
-	const (
-		numNeedles = 100000
-		targetIdx  = 73421
-		maxRAM     = 25 * 1024 * 1024 // 25 MiB ceiling
-	)
+	numNeedles := 100000
+	targetIdx := 73421
+	if testing.Short() {
+		numNeedles = 500
+		targetIdx = 367
+	}
+	const maxRAM = 25 * 1024 * 1024 // 25 MiB ceiling
 
 	cases := []struct {
 		name   string

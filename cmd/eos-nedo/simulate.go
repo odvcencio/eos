@@ -13,7 +13,6 @@ import (
 	"os"
 	"time"
 
-	"m31labs.dev/eos/runtime/backends/cuda"
 	"m31labs.dev/eos/runtime/nedo"
 )
 
@@ -157,13 +156,13 @@ func runSimulate(args []string, stdout, stderr io.Writer) (err error) {
 	step := func() (nedo.StepStats, error) { return s.Step(float32(*dt), *substeps, *iterations, colliders), nil }
 	meshStats := func() (uint64, uint64) { return 0, 0 }
 	if *device == "cuda" {
-		solver, e := cuda.NewNeDOSolver(s)
+		solver, stats, cudaStep, e := openCUDASimSolver(s, float32(*dt), *substeps, *iterations, colliders)
 		if e != nil {
 			return fmt.Errorf("simulate: CUDA solver: %w", e)
 		}
 		defer func() { err = errors.Join(err, solver.Close()) }()
-		meshStats = solver.MeshContactStats
-		step = func() (nedo.StepStats, error) { return solver.Step(float32(*dt), *substeps, *iterations, colliders) }
+		meshStats = stats
+		step = cudaStep
 	}
 	r := simulationReport{Device: *device, LatentDim: weights.Config.LatentDim, Vertices: s.NumVerts, DT: float32(*dt), Warmup: *warmup, Steps: *steps, SelfContact: *selfContact}
 	for range *warmup {

@@ -219,6 +219,29 @@ func loadSyntheticTestLMPackage(t *testing.T, modelName string) *PretrainedLMPac
 	return pkg
 }
 
+func TestEmbedServerBackendNameNonBlocking(t *testing.T) {
+	pkg := loadSyntheticTestLMPackage(t, "eos/backend-name-test")
+	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{LMs: map[string]*PretrainedLMPackage{"lm": pkg}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	slot := srv.lms["lm"]
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	done := make(chan string, 1)
+	go func() { done <- slot.backendName() }()
+	select {
+	case got := <-done:
+		if got != slot.cachedBackendName {
+			t.Fatalf("backendName() = %q, want cached %q", got, slot.cachedBackendName)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("backendName() blocked while slot mutex was held")
+	}
+}
+
 func TestEmbedServerUnifiedWithCausalLM(t *testing.T) {
 	ctx := context.Background()
 

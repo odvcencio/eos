@@ -37,6 +37,7 @@ type NeDOPredictor struct {
 	hostDiag            []float32
 	exec                uintptr
 	deviceIn, deviceOut uint64
+	kernelArgsScratch   []unsafe.Pointer
 	network             func(nedoLaunch)
 	syncStream          func(uintptr) int32
 	upload              func(uint64, unsafe.Pointer, uintptr, uintptr) int32
@@ -449,7 +450,12 @@ func (p *NeDOPredictor) capture(in, out uint64, inputs, outputs []float32, enque
 			if launchErr != nil {
 				return
 			}
-			params := make([]unsafe.Pointer, len(args))
+			if cap(p.kernelArgsScratch) < len(args) {
+				p.kernelArgsScratch = make([]unsafe.Pointer, len(args))
+			} else {
+				p.kernelArgsScratch = p.kernelArgsScratch[:len(args)]
+			}
+			params := p.kernelArgsScratch
 			for i := range args {
 				params[i] = unsafe.Pointer(&args[i])
 			}

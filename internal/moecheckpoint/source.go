@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,25 +43,25 @@ type tensorSpan struct {
 }
 
 type Source struct {
-	Dir          string
-	Config       eos.LoopedMoEConfig
-	baseURL      string
-	authHeader   string
-	ctx          context.Context
-	client       *http.Client
-	index        eos.SafeTensorsIndex
-	mu           sync.Mutex
-	headers      map[string]shardHeader
-	received     atomic.Int64
-	retryAt      atomic.Int64
-	local        bool
-	localDir     string
-	Model string
-	Revision string
-	tensorPrefix string
+	Dir             string
+	Config          eos.LoopedMoEConfig
+	baseURL         string
+	authHeader      string
+	ctx             context.Context
+	client          *http.Client
+	index           eos.SafeTensorsIndex
+	mu              sync.Mutex
+	headers         map[string]shardHeader
+	received        atomic.Int64
+	retryAt         atomic.Int64
+	local           bool
+	localDir        string
+	Model           string
+	Revision        string
+	tensorPrefix    string
 	hasTensorPrefix bool
-	hasTokenizer bool
-	tokenizerKnown bool
+	hasTokenizer    bool
+	tokenizerKnown  bool
 }
 
 func (s *Source) contextOr() context.Context {
@@ -87,15 +88,15 @@ func (s *Source) localDirOrDir() string {
 // OpenOptions configures Open.
 type OpenOptions struct {
 	Model, Revision, BaseURL, Dir, TensorPrefix string
-	Local bool
+	Local                                       bool
 }
 
 type sourceMeta struct {
-	Model string `json:"model"`
-	Revision string `json:"revision"`
-	BaseURL string `json:"base_url"`
+	Model        string `json:"model"`
+	Revision     string `json:"revision"`
+	BaseURL      string `json:"base_url"`
 	TensorPrefix string `json:"tensor_prefix"`
-	hasPrefix bool
+	hasPrefix    bool
 }
 
 func (m sourceMeta) prefix() (string, bool) {
@@ -141,7 +142,8 @@ func loadSourceMeta(dir string) (sourceMeta, bool, error) {
 	for _, key := range []string{"tensor_prefix", "tensorPrefix", "prefix"} {
 		if value, ok := raw[key].(string); ok {
 			_ = value
-			meta.TensorPrefix = value; meta.hasPrefix = true
+			meta.TensorPrefix = value
+			meta.hasPrefix = true
 			break
 		}
 	}
@@ -338,7 +340,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Source, error) {
 	s := &Source{Dir: dir, Model: model, Revision: revision, ctx: ctx,
 		baseURL:    baseURL,
 		authHeader: resolveHFAuthHeader(), tensorPrefix: prefix, hasTensorPrefix: hasPrefix,
-		client:     &http.Client{Timeout: 20 * time.Minute}, headers: make(map[string]shardHeader)}
+		client: &http.Client{Timeout: 20 * time.Minute}, headers: make(map[string]shardHeader)}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -596,6 +598,26 @@ func OpenLocal(ctx context.Context, dir string) (*Source, error) {
 		shards = append(shards, entry.Name())
 	}
 	slices.Sort(shards)
+	type shardResult struct {
+		header shardHeader
+		err    error
+	}
+	loadShards := func(shardNames []string, localOnly bool) []shardResult {
+		results := make([]shardResult, len(shardNames))
+		workers := min(runtime.GOMAXPROCS(0), len(shardNames))
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for worker := 0; worker < workers; worker++ {
+			go func(worker int) {
+				defer wg.Done()
+				for i := worker; i < len(shardNames); i += workers {
+					results[i].header, results[i].err = s.readShardHeader(shardNames[i], localOnly)
+				}
+			}(worker)
+		}
+		wg.Wait()
+		return results
+	}
 	if len(shards) == 0 {
 		cached := cachedHeaderShards(dir)
 		if len(cached) == 0 {
@@ -603,27 +625,16 @@ func OpenLocal(ctx context.Context, dir string) (*Source, error) {
 		}
 		s.local = false
 		s.authHeader = resolveHFAuthHeader()
-		for _, shard := range cached {
-			hdr, err := s.readShardHeader(shard, true)
-			if err != nil {
-				return nil, err
-			}
-			for name := range hdr.tensors {
-				if s.index.WeightMap[name] == "" {
-					s.index.WeightMap[name] = shard
-				}
-			}
+		shards = cached
+	}
+	localOnly := !s.local
+	for i, result := range loadShards(shards, localOnly) {
+		if result.err != nil {
+			return nil, result.err
 		}
-	} else {
-		for _, shard := range shards {
-			hdr, err := s.readShardHeader(shard, false)
-			if err != nil {
-				return nil, err
-			}
-			for name := range hdr.tensors {
-				if s.index.WeightMap[name] == "" {
-					s.index.WeightMap[name] = shard
-				}
+		for name := range result.header.tensors {
+			if s.index.WeightMap[name] == "" {
+				s.index.WeightMap[name] = shards[i]
 			}
 		}
 	}
@@ -943,15 +954,16 @@ func (s *Source) readSpan(name string, localOnly bool) (tensorSpan, error) {
 		}
 	}
 	if shard == "" && !s.local && !localOnly {
-		for _, cand := range candidateShards { if hdr, err := s.readShardHeader(cand, false); err == nil {
-			if _, ok := hdr.tensors[name]; ok {
-				shard = cand
-				if s.index.WeightMap == nil {
-					s.index.WeightMap = map[string]string{}
+		for _, cand := range candidateShards {
+			if hdr, err := s.readShardHeader(cand, false); err == nil {
+				if _, ok := hdr.tensors[name]; ok {
+					shard = cand
+					if s.index.WeightMap == nil {
+						s.index.WeightMap = map[string]string{}
+					}
+					s.index.WeightMap[name] = cand
+					break
 				}
-				s.index.WeightMap[name] = cand
-				break
-			}
 			}
 		}
 	}
@@ -1093,12 +1105,13 @@ func (s *Source) tensorNames() []string {
 	}
 	s.mu.Unlock()
 	if len(set) == 0 && !s.local {
-		for _, cand := range candidateShards { if hdr, err := s.readShardHeader(cand, false); err == nil {
-			for name := range hdr.tensors {
-				set[name] = true
+		for _, cand := range candidateShards {
+			if hdr, err := s.readShardHeader(cand, false); err == nil {
+				for name := range hdr.tensors {
+					set[name] = true
+				}
 			}
 		}
-	}
 	}
 	names := make([]string, 0, len(set))
 	for name := range set {

@@ -1,16 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -22,7 +25,8 @@ func run(args []string) error {
 	unix := fs.String("unix", "", "Unix socket path")
 	model := fs.String("model", "", "embedder model alias or path")
 	lm := fs.String("lm", "", "causal LM alias or path")
-	upstream := fs.String("lm-upstream", "", "upstream alias=http://127.0.0.1:port")
+	upstreams := upstreamFlags{}
+	fs.Var(&upstreams, "lm-upstream", "upstream alias=http://127.0.0.1:port (repeatable)")
 	defaultModel := fs.String("default-model", "", "default model alias")
 	bundle := fs.String("bundle", "", "consumer bundle directory")
 	batch := fs.Int("batch-size", 64, "maximum microbatch size")
@@ -41,14 +45,25 @@ func run(args []string) error {
 	if *model != "" || *lm != "" || *bundle != "" {
 		return fmt.Errorf("local model loading is unavailable in eos-serve; use eos serve")
 	}
-	alias, address, err := parseUpstream(*upstream)
-	if err != nil {
-		return err
+	configured := make(map[string]*httputil.ReverseProxy)
+	for _, value := range upstreams {
+		alias, address, err := parseUpstream(value)
+		if err != nil {
+			return err
+		}
+		if _, exists := configured[alias]; exists {
+			return fmt.Errorf("duplicate --lm-upstream alias %q", alias)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(address)
+		proxy.FlushInterval = -1
+		configured[alias] = proxy
 	}
-	if *defaultModel != "" && *defaultModel != alias {
-		return fmt.Errorf("--default-model must match configured model %q", alias)
+	if *defaultModel != "" {
+		if _, ok := configured[*defaultModel]; !ok {
+			return fmt.Errorf("--default-model must match a configured model")
+		}
 	}
-	handler := newProxyHandler(alias, address, *batch)
+	handler := newMultiProxyHandler(configured, *defaultModel, *batch)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	type endpoint struct {
@@ -61,7 +76,7 @@ func run(args []string) error {
 		if e != nil {
 			return e
 		}
-		servers = append(servers, endpoint{ln, &http.Server{Handler: handler}})
+		servers = append(servers, endpoint{ln, &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}})
 	}
 	if *unix != "" {
 		_ = os.Remove(*unix)
@@ -72,7 +87,7 @@ func run(args []string) error {
 			}
 			return e
 		}
-		servers = append(servers, endpoint{ln, &http.Server{Handler: handler}})
+		servers = append(servers, endpoint{ln, &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}})
 		defer os.Remove(*unix)
 	}
 	errs := make(chan error, len(servers))
@@ -107,6 +122,11 @@ func run(args []string) error {
 	return result
 }
 
+type upstreamFlags []string
+
+func (u *upstreamFlags) String() string         { return strings.Join(*u, ",") }
+func (u *upstreamFlags) Set(value string) error { *u = append(*u, value); return nil }
+
 func parseUpstream(value string) (string, *url.URL, error) {
 	alias, raw, ok := strings.Cut(value, "=")
 	if !ok || strings.TrimSpace(alias) == "" || strings.TrimSpace(raw) == "" {
@@ -122,15 +142,53 @@ func parseUpstream(value string) (string, *url.URL, error) {
 func newProxyHandler(alias string, target *url.URL, batch int) http.Handler {
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.FlushInterval = -1
+	return newMultiProxyHandler(map[string]*httputil.ReverseProxy{alias: proxy}, "", batch)
+}
+
+func newMultiProxyHandler(proxies map[string]*httputil.ReverseProxy, defaultModel string, batch int) http.Handler {
+	aliases := make([]string, 0, len(proxies))
+	for alias := range proxies {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/healthz":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "models": []string{alias}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "models": aliases})
 		case "/v1/models":
+			data := make([]map[string]any, 0, len(aliases))
+			for _, alias := range aliases {
+				data = append(data, map[string]any{"id": alias, "object": "model", "owned_by": "eos"})
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": []map[string]any{{"id": alias, "object": "model", "owned_by": "eos"}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 		case "/v1/completions", "/v1/chat/completions", "/v1/embeddings", "/api/embed":
+			body, err := io.ReadAll(io.LimitReader(r.Body, (32<<20)+1))
+			if err != nil || len(body) > 32<<20 {
+				http.Error(w, `{"error":{"message":"request body too large","type":"invalid_request_error"}}`, http.StatusRequestEntityTooLarge)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.ContentLength = int64(len(body))
+			var request struct {
+				Model string `json:"model"`
+			}
+			_ = json.Unmarshal(body, &request)
+			alias := request.Model
+			if alias == "" {
+				alias = defaultModel
+			}
+			if alias == "" && len(aliases) == 1 {
+				alias = aliases[0]
+			}
+			proxy := proxies[alias]
+			if proxy == nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": "unknown model", "type": "invalid_request_error"}})
+				return
+			}
 			r.Header.Set("X-Eos-Max-Batch-Size", fmt.Sprint(batch))
 			proxy.ServeHTTP(w, r)
 		default:
