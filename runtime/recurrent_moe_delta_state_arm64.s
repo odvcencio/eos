@@ -3,14 +3,12 @@
 #include "textflag.h"
 
 #define VFMUL_4S(Rm, Rn, Rd) WORD $(0x6e20dc00 | ((Rm)<<16) | ((Rn)<<5) | (Rd))
-#define VFADD_4S(Rm, Rn, Rd) WORD $(0x4e20d400 | ((Rm)<<16) | ((Rn)<<5) | (Rd))
+#define VFMLA_4S(Rm, Rn, Rd) WORD $(0x4e20cc00 | ((Rm)<<16) | ((Rn)<<5) | (Rd))
 
 #define PROJECT_LANE(M, PRED, RES) \
 	VFMUL_4S(8, M, 15); \
-	VFMUL_4S(15, 9, 16); \
-	VFMUL_4S(15, 10, 17); \
-	VFADD_4S(16, PRED, PRED); \
-	VFADD_4S(17, RES, RES)
+	VFMLA_4S(9, 15, PRED); \
+	VFMLA_4S(10, 15, RES)
 
 // Accumulate 16 value columns per tile across 8 tiles (128 columns total).
 // Uses separate float32 multiply and add in exact scalar row order.
@@ -48,10 +46,9 @@ project_row:
 	CBNZ R5, project_tile
 	RET
 
-#define UPDATE_LANE(M, DELTA, TMP) \
+#define UPDATE_LANE(M, DELTA) \
 	VFMUL_4S(8, M, M); \
-	VFMUL_4S(9, DELTA, TMP); \
-	VFADD_4S(TMP, M, M)
+	VFMLA_4S(9, DELTA, M)
 
 // Keep 32 delta columns in V0..V7 across 4 tiles (128 columns total).
 TEXT ·recurrentMoEDeltaUpdateState128NEON(SB), NOSPLIT, $0-28
@@ -70,16 +67,16 @@ update_tile:
 update_row:
 	VLD1R.P 4(R7), [V9.S4] // key[i]
 	VLD1 (R6), [V10.S4, V11.S4, V12.S4, V13.S4]
-	UPDATE_LANE(10, 0, 18)
-	UPDATE_LANE(11, 1, 19)
-	UPDATE_LANE(12, 2, 20)
-	UPDATE_LANE(13, 3, 21)
+	UPDATE_LANE(10, 0)
+	UPDATE_LANE(11, 1)
+	UPDATE_LANE(12, 2)
+	UPDATE_LANE(13, 3)
 	VST1.P [V10.S4, V11.S4, V12.S4, V13.S4], 64(R6)
 	VLD1 (R6), [V14.S4, V15.S4, V16.S4, V17.S4]
-	UPDATE_LANE(14, 4, 18)
-	UPDATE_LANE(15, 5, 19)
-	UPDATE_LANE(16, 6, 20)
-	UPDATE_LANE(17, 7, 21)
+	UPDATE_LANE(14, 4)
+	UPDATE_LANE(15, 5)
+	UPDATE_LANE(16, 6)
+	UPDATE_LANE(17, 7)
 	VST1 [V14.S4, V15.S4, V16.S4, V17.S4], (R6)
 	ADD $448, R6 // 64 (already advanced) + 448 = 512 bytes (128 float32)
 	SUB $1, R9

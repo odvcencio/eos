@@ -2,8 +2,7 @@
 
 #include "textflag.h"
 
-#define VFMUL_4S(Rm, Rn, Rd) WORD $(0x6e20dc00 | ((Rm)<<16) | ((Rn)<<5) | (Rd))
-#define VFADD_4S(Rm, Rn, Rd) WORD $(0x4e20d400 | ((Rm)<<16) | ((Rn)<<5) | (Rd))
+#define VFMLA_4S(Rm, Rn, Rd) WORD $(0x4e20cc00 | ((Rm)<<16) | ((Rn)<<5) | (Rd))
 #define VFCMGTZ_4S(Rn, Rd)   WORD $(0x4ea0c800 | ((Rn)<<5) | (Rd))
 #define VAND_16B(Rm, Rn, Rd) WORD $(0x4e201c00 | ((Rm)<<16) | ((Rn)<<5) | (Rd))
 #define VRELU_4S(V)          VFCMGTZ_4S(V, 14); VAND_16B(14, V, V)
@@ -42,22 +41,14 @@ apply_col:
 	VLD1R.P 4(R11), [V11.S4]
 	VLD1R.P 4(R12), [V12.S4]
 	VLD1R.P 4(R13), [V13.S4]
-	VFMUL_4S(8, 10, 14)
-	VFADD_4S(14, 0, 0)
-	VFMUL_4S(9, 10, 15)
-	VFADD_4S(15, 1, 1)
-	VFMUL_4S(8, 11, 14)
-	VFADD_4S(14, 2, 2)
-	VFMUL_4S(9, 11, 15)
-	VFADD_4S(15, 3, 3)
-	VFMUL_4S(8, 12, 14)
-	VFADD_4S(14, 4, 4)
-	VFMUL_4S(9, 12, 15)
-	VFADD_4S(15, 5, 5)
-	VFMUL_4S(8, 13, 14)
-	VFADD_4S(14, 6, 6)
-	VFMUL_4S(9, 13, 15)
-	VFADD_4S(15, 7, 7)
+	VFMLA_4S(10, 8, 0)
+	VFMLA_4S(10, 9, 1)
+	VFMLA_4S(11, 8, 2)
+	VFMLA_4S(11, 9, 3)
+	VFMLA_4S(12, 8, 4)
+	VFMLA_4S(12, 9, 5)
+	VFMLA_4S(13, 8, 6)
+	VFMLA_4S(13, 9, 7)
 	SUB $1, R10
 	CBNZ R10, apply_col
 apply_accum_done:
