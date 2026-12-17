@@ -1,0 +1,46 @@
+param session: string = "microcosm-a100-h100"
+param gpus: string = "H100,G4,A100"
+param min_vram_gib: string = "38.0"
+param auth: string = "adc"
+param high_mem: string = "true"
+param trainer: string = "scripts/colab/train_microcosm_v6.py"
+param out_dir: string = "runs/microcosm-v1/a100-h100"
+param model_name: string = "eos-microcosm-v6-xl"
+param eos_repo: string = "."
+param poll_interval: int = 30
+param cron_job: string = "microcosm-gpu"
+param probe_timeout: duration = 5m
+param train_timeout: duration = 6h
+
+pipeline "microcosm_gpu_train" {
+  exec "acquire_gpu" {
+    argv = ["python3", "scripts/colab/microcosm_gpu_train.py", "--stage", "acquire", "--session", session, "--gpus", gpus, "--min-vram-gib", min_vram_gib, "--auth", auth, "--high-mem", high_mem, "--out-dir", out_dir, "--cron-job", cron_job]
+    timeout = probe_timeout
+  }
+
+  exec "stage_and_launch" {
+    after acquire_gpu
+    argv = ["python3", "scripts/colab/microcosm_gpu_train.py", "--stage", "launch", "--session", session, "--auth", auth, "--trainer", trainer, "--out-dir", out_dir]
+    timeout = 5m
+    retry 2 backoff 10s
+  }
+
+  exec "wait_training" {
+    after acquire_gpu, stage_and_launch
+    argv = ["python3", "scripts/colab/microcosm_gpu_train.py", "--stage", "wait", "--session", session, "--auth", auth, "--poll-interval", poll_interval]
+    timeout = train_timeout
+  }
+
+  exec "collect_and_release" {
+    after acquire_gpu, stage_and_launch, wait_training
+    argv = ["python3", "scripts/colab/microcosm_gpu_train.py", "--stage", "collect", "--session", session, "--auth", auth, "--out-dir", out_dir]
+    timeout = 15m
+    retry 2 backoff 15s
+  }
+
+  verify "seal_and_verify" {
+    after collect_and_release
+    argv = ["python3", "scripts/colab/microcosm_gpu_train.py", "--stage", "seal", "--out-dir", out_dir, "--model-name", model_name, "--min-vram-gib", min_vram_gib, "--eos-repo", eos_repo, "--cron-job", cron_job]
+    timeout = 15m
+  }
+}

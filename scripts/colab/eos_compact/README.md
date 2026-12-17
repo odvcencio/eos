@@ -1,5 +1,7 @@
 # Compact EOS models on Colab
 
+> **Research boundary:** This directory contains experimental Colab training, evaluation, and sidecar artifacts. It is not the Production Core and its results do not imply production support or release readiness. See [research vs production boundaries](../../../docs/research-boundaries.md).
+
 These experiments produce two independent English text models. **Omni** maps a string to a normalized vector for search. **Needle LM** generates short answers with a causal decoder. Each language model adapter includes a small classifier over the decoder's own tokens. Omni never selects specialists.
 
 ## Start with Omni 563k

@@ -220,10 +220,10 @@ drive.mount("/content/drive")
 Install dependencies (L4 / A100):
 
 ```bash
-pip install -U torch transformers safetensors pyarrow accelerate
+pip install 'torch>=2.5,<2.8' 'transformers>=4.48,<5' 'safetensors>=0.5,<1' 'pyarrow>=18,<20' 'accelerate>=1.2,<2'
 # Optional speedups on A100/L4:
-pip install flash-attn --no-build-isolation
-pip install liger-kernel
+pip install 'flash-attn>=2.7,<3' --no-build-isolation
+pip install 'liger-kernel>=0.5,<0.7'
 ```
 
 Set a persistent Drive workspace so Colab preemption never loses progress:

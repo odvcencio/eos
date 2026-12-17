@@ -27,7 +27,7 @@ func (rt *deviceRuntime) attachDeviceExecution(prog *backend.NativeKernelProgram
 }
 
 func (rt *deviceRuntime) runMatMulWithTranspose(inputs []*backend.Tensor, outputType eosartifact.ValueType, transposeLeft, transposeRight bool) (backend.StepDispatchResult, error) {
-	return backend.StepDispatchResult{}, nil
+	return backend.StepDispatchResult{}, fmt.Errorf("Metal device is unavailable")
 }
 
 type residentMatMulBuffer struct{}

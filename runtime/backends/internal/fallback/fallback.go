@@ -2,12 +2,16 @@ package fallback
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sync"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
 	"m31labs.dev/eos/runtime/backend"
 )
+
+var ErrDeviceExecutionUnavailable = errors.New("device execution unavailable")
 
 type cachedLoad struct {
 	compiled map[string]backend.CompiledKernel
@@ -20,14 +24,15 @@ type KernelOverride func(context.Context, eosartifact.Kernel, []*backend.Tensor)
 
 // Backend loads symbolic plans with optional native dispatch and host fallbacks.
 type Backend struct {
-	kind        eosartifact.BackendKind
-	label       string
-	mu          sync.Mutex
-	loadCache   map[string]cachedLoad
-	cacheHits   int
-	cacheMisses int
-	kernel      KernelOverride
-	step        backend.StepDispatcher
+	kind          eosartifact.BackendKind
+	label         string
+	mu            sync.Mutex
+	loadCache     map[string]cachedLoad
+	cacheHits     int
+	cacheMisses   int
+	kernel        KernelOverride
+	step          backend.StepDispatcher
+	requireDevice bool
 }
 
 func New(kind eosartifact.BackendKind, label string) *Backend {
@@ -39,6 +44,24 @@ func NewWithDispatch(kind eosartifact.BackendKind, label string, kernel KernelOv
 	return &Backend{kind: kind, label: label, loadCache: map[string]cachedLoad{}, kernel: kernel, step: step}
 }
 
+func (b *Backend) SetRequireDeviceExecution(require bool) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.requireDevice = require
+	b.mu.Unlock()
+}
+
+func (b *Backend) requireDeviceExecution() bool {
+	if b == nil {
+		return os.Getenv("EOS_REQUIRE_DEVICE_EXECUTION") == "1"
+	}
+	b.mu.Lock()
+	required := b.requireDevice
+	b.mu.Unlock()
+	return required || os.Getenv("EOS_REQUIRE_DEVICE_EXECUTION") == "1"
+}
 func (b *Backend) Kind() eosartifact.BackendKind {
 	if b == nil {
 		return ""
@@ -77,7 +100,7 @@ func (b *Backend) load(_ context.Context, mod *eosartifact.Module, weights map[s
 	}
 	if cacheKey != "" {
 		if cached, ok := b.cachedLoad(cacheKey); ok {
-			return &executor{kind: b.kind, label: b.label, module: mod, weights: weights, compiled: cached.compiled, native: cached.native, kernel: b.kernel, step: b.step}, nil
+			return &executor{kind: b.kind, label: b.label, module: mod, weights: weights, compiled: cached.compiled, native: cached.native, kernel: b.kernel, step: b.step, requireDevice: b.requireDevice}, nil
 		}
 	}
 	compiled, err := backend.CompileVariants(mod, b.kind)
@@ -101,7 +124,7 @@ func (b *Backend) load(_ context.Context, mod *eosartifact.Module, weights map[s
 	if cacheKey != "" {
 		b.storeCachedLoad(cacheKey, cachedLoad{compiled: compiled, native: native})
 	}
-	return &executor{kind: b.kind, label: b.label, module: mod, weights: weights, compiled: compiled, native: native, kernel: b.kernel, step: b.step}, nil
+	return &executor{kind: b.kind, label: b.label, module: mod, weights: weights, compiled: compiled, native: native, kernel: b.kernel, step: b.step, requireDevice: b.requireDevice}, nil
 }
 
 func (b *Backend) cachedLoad(cacheKey string) (cachedLoad, bool) {
@@ -123,14 +146,15 @@ func (b *Backend) storeCachedLoad(cacheKey string, cached cachedLoad) {
 }
 
 type executor struct {
-	kind     eosartifact.BackendKind
-	label    string
-	module   *eosartifact.Module
-	weights  map[string]backend.WeightBinding
-	compiled map[string]backend.CompiledKernel
-	native   map[string]backend.NativeKernelProgram
-	kernel   KernelOverride
-	step     backend.StepDispatcher
+	kind          eosartifact.BackendKind
+	label         string
+	module        *eosartifact.Module
+	weights       map[string]backend.WeightBinding
+	compiled      map[string]backend.CompiledKernel
+	native        map[string]backend.NativeKernelProgram
+	kernel        KernelOverride
+	step          backend.StepDispatcher
+	requireDevice bool
 }
 
 func (e *executor) Backend() eosartifact.BackendKind {
@@ -142,6 +166,9 @@ func (e *executor) Run(ctx context.Context, req backend.Request) (backend.Result
 }
 
 func (e *executor) dispatchKernel(ctx context.Context, kernel eosartifact.Kernel, inputs []*backend.Tensor) (backend.KernelDispatchResult, error) {
+	if e.requireDevice || os.Getenv("EOS_REQUIRE_DEVICE_EXECUTION") == "1" {
+		return backend.KernelDispatchResult{}, fmt.Errorf("%s backend: %w (host fallback disabled)", e.label, ErrDeviceExecutionUnavailable)
+	}
 	if e.kernel != nil {
 		if result, handled, err := e.kernel(ctx, kernel, inputs); handled || err != nil {
 			return result, err
@@ -168,6 +195,9 @@ func (e *executor) dispatchKernel(ctx context.Context, kernel eosartifact.Kernel
 }
 
 func (e *executor) dispatchStep(ctx context.Context, step eosartifact.Step, output eosartifact.ValueType, inputs []*backend.Tensor) (backend.StepDispatchResult, bool, error) {
+	if e.requireDevice || os.Getenv("EOS_REQUIRE_DEVICE_EXECUTION") == "1" {
+		return backend.StepDispatchResult{}, false, fmt.Errorf("%s backend: %w (host fallback disabled)", e.label, ErrDeviceExecutionUnavailable)
+	}
 	if e.step != nil {
 		return e.step(ctx, step, output, inputs)
 	}

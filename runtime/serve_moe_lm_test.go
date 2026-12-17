@@ -96,6 +96,21 @@ func TestServeLoopedMoEOpenAIEndpoints(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	// Oversized completion bodies use the same 413 response as upstream LM routes.
+	largeBody := strings.NewReader(`{"prompt":"` + strings.Repeat("x", defaultEmbedServerMaxBodyBytes) + `"}`)
+	largeReq, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/completions", largeBody)
+	if err != nil {
+		t.Fatalf("new oversized completion request: %v", err)
+	}
+	largeResp, err := http.DefaultClient.Do(largeReq)
+	if err != nil {
+		t.Fatalf("POST oversized completion: %v", err)
+	}
+	largeResp.Body.Close()
+	if largeResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized completion status=%d, want %d", largeResp.StatusCode, http.StatusRequestEntityTooLarge)
+	}
+
 	resp, err := http.Get(ts.URL + "/v1/models")
 	if err != nil {
 		t.Fatalf("GET /v1/models: %v", err)

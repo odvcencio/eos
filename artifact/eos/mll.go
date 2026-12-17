@@ -222,12 +222,12 @@ func EncodeMLL(mod *Module) ([]byte, error) {
 		Name:        state.strings.Intern(mod.Name),
 		Description: state.strings.Intern("Eos module artifact"),
 		Metadata: []mll.HeadMetadataEntry{
-			headStringMeta(state.strings, "artifact_version", mod.Version),
-			headStringMeta(state.strings, "supported_backends", joinBackends(mod.Requirements.SupportedBackends)),
-			headStringMeta(state.strings, "capabilities", strings.Join(mod.Requirements.Capabilities, ",")),
-			headIntMeta(state.strings, "param_count", int64(len(mod.Params))),
-			headIntMeta(state.strings, "entry_count", int64(len(mod.EntryPoints))),
-			headIntMeta(state.strings, "kernel_count", int64(len(mod.Kernels))),
+			HeadStringMeta(state.strings, "artifact_version", mod.Version),
+			HeadStringMeta(state.strings, "supported_backends", joinBackends(mod.Requirements.SupportedBackends)),
+			HeadStringMeta(state.strings, "capabilities", strings.Join(mod.Requirements.Capabilities, ",")),
+			HeadIntMeta(state.strings, "param_count", int64(len(mod.Params))),
+			HeadIntMeta(state.strings, "entry_count", int64(len(mod.EntryPoints))),
+			HeadIntMeta(state.strings, "kernel_count", int64(len(mod.Kernels))),
 		},
 	}
 
@@ -442,11 +442,11 @@ func encodeSection(write func(io.Writer) error) ([]byte, error) {
 	return body.Bytes(), nil
 }
 
-func headStringMeta(strg *mll.StringTable, key, value string) mll.HeadMetadataEntry {
+func HeadStringMeta(strg *mll.StringTable, key, value string) mll.HeadMetadataEntry {
 	return mll.HeadMetadataEntry{Key: strg.Intern(key), Kind: mll.HeadValueString, StringIdx: strg.Intern(value)}
 }
 
-func headIntMeta(strg *mll.StringTable, key string, value int64) mll.HeadMetadataEntry {
+func HeadIntMeta(strg *mll.StringTable, key string, value int64) mll.HeadMetadataEntry {
 	return mll.HeadMetadataEntry{Key: strg.Intern(key), Kind: mll.HeadValueI64, I64: value}
 }
 

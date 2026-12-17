@@ -2512,9 +2512,11 @@ func (s *metalRecurrentMoESession) StartResidentPrefill() (bool, error) {
 	return true, nil
 }
 
-func (s *metalRecurrentMoESession) ForwardDeltaNetToken(_ int, _, _ []float32) error { return nil }
+func (s *metalRecurrentMoESession) ForwardDeltaNetToken(_ int, _, _ []float32) error {
+	return fmt.Errorf("Metal resident session does not support standalone ForwardDeltaNetToken; use ForwardRoutedDecodeToken")
+}
 func (s *metalRecurrentMoESession) ForwardIndexedAttentionToken(_ int, _, _, _ []float32) error {
-	return nil
+	return fmt.Errorf("Metal resident session does not support standalone ForwardIndexedAttentionToken; use ForwardRoutedDecodeToken")
 }
 func (s *metalRecurrentMoESession) ForwardRoutedDecodeToken(streams, rotary []float32, embeddings [][]float32) error {
 	m := s.model

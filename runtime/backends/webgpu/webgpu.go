@@ -2,12 +2,16 @@ package webgpu
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sync"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
 	"m31labs.dev/eos/runtime/backend"
 )
+
+var ErrDeviceExecutionUnavailable = errors.New("device execution unavailable")
 
 type cachedLoad struct {
 	compiled map[string]backend.CompiledKernel
@@ -25,11 +29,21 @@ type Backend struct {
 	cacheHits      int
 	cacheMisses    int
 	externalDevice any // an externally-owned GPU device to adopt, or nil
+	requireDevice  bool
 }
 
 // New returns the WebGPU backend surface.
 func New() *Backend {
 	return &Backend{loadCache: map[string]cachedLoad{}}
+}
+
+func (b *Backend) SetRequireDeviceExecution(require bool) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.requireDevice = require
+	b.mu.Unlock()
 }
 
 // SetExternalDevice adopts an externally-owned WebGPU device (a syscall/js
@@ -82,7 +96,7 @@ func (b *Backend) load(ctx context.Context, mod *eosartifact.Module, weights map
 	}
 	if cacheKey != "" {
 		if cached, ok := b.cachedLoad(cacheKey); ok {
-			return &executor{module: mod, weights: weights, compiled: cached.compiled, native: cached.native, device: cached.device}, nil
+			return &executor{module: mod, weights: weights, compiled: cached.compiled, native: cached.native, device: cached.device, requireDevice: b.requireDevice}, nil
 		}
 	}
 	compiled, err := backend.CompileVariants(mod, eosartifact.BackendWebGPU)
@@ -115,7 +129,7 @@ func (b *Backend) load(ctx context.Context, mod *eosartifact.Module, weights map
 	if cacheKey != "" {
 		b.storeCachedLoad(cacheKey, cachedLoad{compiled: compiled, native: native, device: device})
 	}
-	return &executor{module: mod, weights: weights, compiled: compiled, native: native, device: device}, nil
+	return &executor{module: mod, weights: weights, compiled: compiled, native: native, device: device, requireDevice: b.requireDevice}, nil
 }
 
 func (b *Backend) cachedLoad(cacheKey string) (cachedLoad, bool) {
@@ -137,11 +151,16 @@ func (b *Backend) storeCachedLoad(cacheKey string, cached cachedLoad) {
 }
 
 type executor struct {
-	module   *eosartifact.Module
-	weights  map[string]backend.WeightBinding
-	compiled map[string]backend.CompiledKernel
-	native   map[string]backend.NativeKernelProgram
-	device   *deviceRuntime
+	module        *eosartifact.Module
+	weights       map[string]backend.WeightBinding
+	compiled      map[string]backend.CompiledKernel
+	native        map[string]backend.NativeKernelProgram
+	device        *deviceRuntime
+	requireDevice bool
+}
+
+func (e *executor) strictDeviceRequired() bool {
+	return e.requireDevice || os.Getenv("EOS_REQUIRE_DEVICE_EXECUTION") == "1"
 }
 
 func (e *executor) Backend() eosartifact.BackendKind {
@@ -153,6 +172,9 @@ func (e *executor) Run(ctx context.Context, req backend.Request) (backend.Result
 }
 
 func (e *executor) dispatchKernel(_ context.Context, kernel eosartifact.Kernel, inputs []*backend.Tensor) (backend.KernelDispatchResult, error) {
+	if e.strictDeviceRequired() {
+		return backend.KernelDispatchResult{}, fmt.Errorf("WebGPU backend: %w (host fallback disabled)", ErrDeviceExecutionUnavailable)
+	}
 	prog, ok := e.native[kernel.Name]
 	if !ok {
 		return backend.KernelDispatchResult{}, fmt.Errorf("WebGPU kernel %q is not compiled", kernel.Name)
@@ -174,6 +196,9 @@ func (e *executor) dispatchKernel(_ context.Context, kernel eosartifact.Kernel, 
 }
 
 func (e *executor) dispatchStep(ctx context.Context, step eosartifact.Step, _ eosartifact.ValueType, inputs []*backend.Tensor) (backend.StepDispatchResult, bool, error) {
+	if e.device == nil && e.strictDeviceRequired() {
+		return backend.StepDispatchResult{}, false, fmt.Errorf("WebGPU backend: %w (host fallback disabled)", ErrDeviceExecutionUnavailable)
+	}
 	kernel, ok := BuiltinForStep(step.Kind)
 	if !ok {
 		return backend.StepDispatchResult{}, false, nil
@@ -182,6 +207,9 @@ func (e *executor) dispatchStep(ctx context.Context, step eosartifact.Step, _ eo
 		result, handled, err := e.device.dispatchStep(ctx, step, inputs)
 		if err != nil || handled {
 			return result, handled, err
+		}
+		if e.strictDeviceRequired() {
+			return backend.StepDispatchResult{}, false, fmt.Errorf("WebGPU backend: %w (host fallback disabled)", ErrDeviceExecutionUnavailable)
 		}
 	}
 	out, ok, err := runBuiltinReference(step, inputs)

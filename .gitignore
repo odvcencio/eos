@@ -23,3 +23,20 @@ slides/
 
 # Local Python venvs (teacher models / parity oracle only — never part of the build).
 .venv*/
+
+# Root compiled binaries, coverage, and local tool caches.
+/eos-find
+/eos-moe-layer
+/eos-native-verified
+/eos-nedo
+/eos-omni
+/eos-needle-lm
+/eos-grammar
+/eos-code-corpus
+/eos-k9-matrix
+/retrievaldump
+/teacher-bridge
+cover.out
+.eusocia/
+.pytest_cache/
+.ruff_cache/

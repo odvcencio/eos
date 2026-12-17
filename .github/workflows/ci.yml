@@ -17,17 +17,31 @@ jobs:
           CGO_ENABLED: "0"
         run: >
           go test
-          ./artifact/eos
-          ./cmd/eos
-          ./cmd/eos-nedo
+          ./artifact/...
+          ./cmd/...
           ./compiler
+          ./internal/...
+          ./ir/...
           ./models
           ./runtime
           ./runtime/backend
+          ./runtime/codeindex
+          ./runtime/evalfrontier
+          ./runtime/imagerestore
           ./runtime/nedo/...
+          ./runtime/neutts
+          ./runtime/nrc
+          ./runtime/omni
+          ./runtime/physics
+          ./runtime/solver
           ./runtime/backends/cuda
+          ./runtime/backends/directml
+          ./runtime/backends/internal/...
           ./runtime/backends/metal
-          ./syntax
+          ./runtime/backends/vulkan
+          ./science/...
+          ./syntax/...
+          && go test -run TestNoTrackedSpecOrPlanDocs .
 
   webgpu:
     name: WebGPU tests and WGSL validation

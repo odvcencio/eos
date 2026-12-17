@@ -1254,8 +1254,12 @@ func (s *vkRecurrentMoESession) StartResidentPrefill() (bool, error) {
 	return true, nil
 }
 
-func (s *vkRecurrentMoESession) ForwardDeltaNetToken(_ int, _, _ []float32) error            { return nil }
-func (s *vkRecurrentMoESession) ForwardIndexedAttentionToken(_ int, _, _, _ []float32) error { return nil }
+func (s *vkRecurrentMoESession) ForwardDeltaNetToken(_ int, _, _ []float32) error {
+	return fmt.Errorf("Vulkan resident session does not support standalone ForwardDeltaNetToken; use ForwardRoutedDecodeToken")
+}
+func (s *vkRecurrentMoESession) ForwardIndexedAttentionToken(_ int, _, _, _ []float32) error {
+	return fmt.Errorf("Vulkan resident session does not support standalone ForwardIndexedAttentionToken; use ForwardRoutedDecodeToken")
+}
 func (s *vkRecurrentMoESession) ForwardRoutedDecodeToken(streams, rotary []float32, embeddings [][]float32) error {
 	v := s.model
 	if len(streams) < v.hidden {

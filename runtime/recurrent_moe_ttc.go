@@ -2,23 +2,15 @@ package eosruntime
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"go/parser"
-	gotoken "go/token"
 	"io/fs"
-	"math"
 	"math/rand"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-
-	"github.com/odvcencio/gotreesitter"
-	"github.com/odvcencio/gotreesitter/grammars"
 
 	"m31labs.dev/eos/runtime/backend"
 )
@@ -108,125 +100,125 @@ type RecurrentMoEBranchAdapter struct {
 	AdapterID        string
 	Digest           string
 	Handle           backend.RecurrentMoELoRAHandle // nil selects the base model
-	ActivationSuffix string                  // optional per-branch invocation suffix
+	ActivationSuffix string                         // optional per-branch invocation suffix
 }
 
 // RecurrentMoETTCOptions configures parallel Best-of-N and Verifier-Guided Tree Search.
 type RecurrentMoETTCOptions struct {
-	Mode                  RecurrentMoETTCMode
-	Verifier              RecurrentMoETTCVerifier
-	StepVerifier          RecurrentMoETTCVerifier // intermediate tree-search scorer; defaults to Verifier
-	Samples               int              // N for best_of_n, or beam width for tree_search (2..MaxResidentBatch)
-	Survivors             int              // tree_search: top branches kept per prune round (default max(1, Samples/2))
-	StepTokens            int              // tree_search: tokens per step before pruning (default 64)
-	MaxPruneRounds        int              // tree_search: cap on pruning rounds (0 = auto)
-	MaxNewTokens          int
-	Temperature           float64 // default 0.7 for non-anchor branches
-	TopK                  int     // default 40 when Temperature > 0
-	TopP                  float64 // default 0.95 when Temperature > 0
-	Seed                  int64
-	IncludeGreedyAnchor   bool // keep branch 0 at temperature=0 greedy baseline
-	StopTokenIDs          []int32
-	StopStrings           []string
-	Tokenizer             *HFBPETokenizer
-	VerifyPrompt          string // optional custom suffix for in-state self_verify
-	StepVerifyPrompt      string // optional custom suffix for intermediate tree-search PRM
-	VerifierFunc          RecurrentMoETTCVerifierFunc
-	VerifierFuncBatch     RecurrentMoETTCVerifierFuncBatch
-	StepVerifierFunc      RecurrentMoETTCVerifierFunc
+	Mode                     RecurrentMoETTCMode
+	Verifier                 RecurrentMoETTCVerifier
+	StepVerifier             RecurrentMoETTCVerifier // intermediate tree-search scorer; defaults to Verifier
+	Samples                  int                     // N for best_of_n, or beam width for tree_search (2..MaxResidentBatch)
+	Survivors                int                     // tree_search: top branches kept per prune round (default max(1, Samples/2))
+	StepTokens               int                     // tree_search: tokens per step before pruning (default 64)
+	MaxPruneRounds           int                     // tree_search: cap on pruning rounds (0 = auto)
+	MaxNewTokens             int
+	Temperature              float64 // default 0.7 for non-anchor branches
+	TopK                     int     // default 40 when Temperature > 0
+	TopP                     float64 // default 0.95 when Temperature > 0
+	Seed                     int64
+	IncludeGreedyAnchor      bool // keep branch 0 at temperature=0 greedy baseline
+	StopTokenIDs             []int32
+	StopStrings              []string
+	Tokenizer                *HFBPETokenizer
+	VerifyPrompt             string // optional custom suffix for in-state self_verify
+	StepVerifyPrompt         string // optional custom suffix for intermediate tree-search PRM
+	VerifierFunc             RecurrentMoETTCVerifierFunc
+	VerifierFuncBatch        RecurrentMoETTCVerifierFuncBatch
+	StepVerifierFunc         RecurrentMoETTCVerifierFunc
 	BranchAdapters           []RecurrentMoEBranchAdapter // optional per-branch Activated LoRA handles (index matches branch 0..Samples-1)
-	ActivationSuffix         string               // default Activated LoRA invocation suffix fed after base prefix clone
-	PreserveAdapterQuotas    bool                 // during tree_search pruning, preserve top survivor per active adapter before global fill
-	AdaptiveEntropyThreshold float64              // nats threshold for RecurrentMoETTCAdaptive mid-stream D2D fork (default 1.15)
+	ActivationSuffix         string                      // default Activated LoRA invocation suffix fed after base prefix clone
+	PreserveAdapterQuotas    bool                        // during tree_search pruning, preserve top survivor per active adapter before global fill
+	AdaptiveEntropyThreshold float64                     // nats threshold for RecurrentMoETTCAdaptive mid-stream D2D fork (default 1.15)
 }
 
 // RecurrentMoETTCCandidate describes one explored trajectory and its verification metrics.
 type RecurrentMoETTCCandidate struct {
-	Index             int     `json:"index"`
-	Text              string  `json:"text"`
-	Tokens            []int32 `json:"tokens,omitempty"`
-	StopReason        string  `json:"stop_reason"`
-	GreedyAnchor      bool    `json:"greedy_anchor,omitempty"`
-	MeanLogProb       float64 `json:"mean_logprob"`
-	CumulativeLogProb float64 `json:"cumulative_logprob"`
-	MeanEntropy       float64 `json:"mean_entropy"`
-	RepetitionPenalty float64 `json:"repetition_penalty"`
-	ExtractedAnswer   string  `json:"extracted_answer,omitempty"`
-	ConsensusCount    int     `json:"consensus_count,omitempty"`
-	ConsensusWeight   float64 `json:"consensus_weight,omitempty"`
-	SelfVerifyProb    float64 `json:"self_verify_prob,omitempty"`
-	SelfVerifyMargin  float64 `json:"self_verify_margin,omitempty"`
-	SelfVerified      bool    `json:"self_verified,omitempty"`
-	CustomScore       float64              `json:"custom_score,omitempty"`
-	CustomPassed      bool                 `json:"custom_passed,omitempty"`
+	Index             int                         `json:"index"`
+	Text              string                      `json:"text"`
+	Tokens            []int32                     `json:"tokens,omitempty"`
+	StopReason        string                      `json:"stop_reason"`
+	GreedyAnchor      bool                        `json:"greedy_anchor,omitempty"`
+	MeanLogProb       float64                     `json:"mean_logprob"`
+	CumulativeLogProb float64                     `json:"cumulative_logprob"`
+	MeanEntropy       float64                     `json:"mean_entropy"`
+	RepetitionPenalty float64                     `json:"repetition_penalty"`
+	ExtractedAnswer   string                      `json:"extracted_answer,omitempty"`
+	ConsensusCount    int                         `json:"consensus_count,omitempty"`
+	ConsensusWeight   float64                     `json:"consensus_weight,omitempty"`
+	SelfVerifyProb    float64                     `json:"self_verify_prob,omitempty"`
+	SelfVerifyMargin  float64                     `json:"self_verify_margin,omitempty"`
+	SelfVerified      bool                        `json:"self_verified,omitempty"`
+	CustomScore       float64                     `json:"custom_score,omitempty"`
+	CustomPassed      bool                        `json:"custom_passed,omitempty"`
 	CustomStatus      RecurrentMoETTCVerifyStatus `json:"custom_status,omitempty"`
-	CustomDetail      string               `json:"custom_detail,omitempty"`
-	CombinedScore     float64              `json:"combined_score"`
-	StepScores        []float64            `json:"step_scores,omitempty"`
-	PruneRound        int                  `json:"prune_round,omitempty"`
-	RootBranchID      int                  `json:"root_branch_id"`
-	LineageKey        string               `json:"lineage_key,omitempty"`
-	AdapterID         string               `json:"adapter_id,omitempty"`
-	AdapterDigest     string               `json:"adapter_digest,omitempty"`
-	ActivatedAtPos    int                  `json:"activated_at_pos,omitempty"`
+	CustomDetail      string                      `json:"custom_detail,omitempty"`
+	CombinedScore     float64                     `json:"combined_score"`
+	StepScores        []float64                   `json:"step_scores,omitempty"`
+	PruneRound        int                         `json:"prune_round,omitempty"`
+	RootBranchID      int                         `json:"root_branch_id"`
+	LineageKey        string                      `json:"lineage_key,omitempty"`
+	AdapterID         string                      `json:"adapter_id,omitempty"`
+	AdapterDigest     string                      `json:"adapter_digest,omitempty"`
+	ActivatedAtPos    int                         `json:"activated_at_pos,omitempty"`
 }
 
 // RecurrentMoETTCStats captures wall-clock and zero-waste efficiency metrics.
 type RecurrentMoETTCStats struct {
 	Mode                   RecurrentMoETTCMode     `json:"mode"`
 	Verifier               RecurrentMoETTCVerifier `json:"verifier"`
-	Samples                int              `json:"samples"`
-	Survivors              int              `json:"survivors,omitempty"`
-	StepTokens             int              `json:"step_tokens,omitempty"`
-	PromptTokens           int              `json:"prompt_tokens"`
-	TotalGeneratedTokens   int              `json:"total_generated_tokens"`
-	PrefillsSaved          int              `json:"prefills_saved"`
-	D2DClones              int              `json:"d2d_clones"`
-	D2DCopyFroms           int              `json:"d2d_copy_froms"`
-	PruneRounds            int              `json:"prune_rounds"`
-	UsedGPUClone           bool             `json:"used_gpu_clone"`
-	PrefillMs              float64          `json:"prefill_ms"`
-	ForkMs                 float64          `json:"fork_ms"`
-	DecodeMs               float64          `json:"decode_ms"`
-	VerifyMs               float64          `json:"verify_ms"`
-	TotalMs                float64          `json:"total_ms"`
-	AggregateDecodeTokPerS float64          `json:"aggregate_decode_tok_s"`
-	AdaptiveEscalated      bool             `json:"adaptive_escalated,omitempty"`
-	AdaptiveTriggerStep    int              `json:"adaptive_trigger_step,omitempty"`
-	AdaptiveTriggerEntropy float64          `json:"adaptive_trigger_entropy,omitempty"`
-	AdaptiveThreshold      float64          `json:"adaptive_threshold,omitempty"`
+	Samples                int                     `json:"samples"`
+	Survivors              int                     `json:"survivors,omitempty"`
+	StepTokens             int                     `json:"step_tokens,omitempty"`
+	PromptTokens           int                     `json:"prompt_tokens"`
+	TotalGeneratedTokens   int                     `json:"total_generated_tokens"`
+	PrefillsSaved          int                     `json:"prefills_saved"`
+	D2DClones              int                     `json:"d2d_clones"`
+	D2DCopyFroms           int                     `json:"d2d_copy_froms"`
+	PruneRounds            int                     `json:"prune_rounds"`
+	UsedGPUClone           bool                    `json:"used_gpu_clone"`
+	PrefillMs              float64                 `json:"prefill_ms"`
+	ForkMs                 float64                 `json:"fork_ms"`
+	DecodeMs               float64                 `json:"decode_ms"`
+	VerifyMs               float64                 `json:"verify_ms"`
+	TotalMs                float64                 `json:"total_ms"`
+	AggregateDecodeTokPerS float64                 `json:"aggregate_decode_tok_s"`
+	AdaptiveEscalated      bool                    `json:"adaptive_escalated,omitempty"`
+	AdaptiveTriggerStep    int                     `json:"adaptive_trigger_step,omitempty"`
+	AdaptiveTriggerEntropy float64                 `json:"adaptive_trigger_entropy,omitempty"`
+	AdaptiveThreshold      float64                 `json:"adaptive_threshold,omitempty"`
 }
 
 // RecurrentMoETTCResult returns the winning trajectory alongside all candidates and stats.
 type RecurrentMoETTCResult struct {
 	Winner         RecurrentMoETTCCandidate   `json:"winner"`
-	WinnerIndex    int                 `json:"winner_index"`
-	WinnerVerified bool                `json:"winner_verified,omitempty"`
-	PassingCount   int                 `json:"passing_count,omitempty"`
+	WinnerIndex    int                        `json:"winner_index"`
+	WinnerVerified bool                       `json:"winner_verified,omitempty"`
+	PassingCount   int                        `json:"passing_count,omitempty"`
 	Candidates     []RecurrentMoETTCCandidate `json:"candidates"`
 	Stats          RecurrentMoETTCStats       `json:"stats"`
 }
 
 type ttcBranch struct {
-	id           int
-	rootID       int
-	lineageKey   string
-	state        *RecurrentMoETextState
-	device       *recurrentMoEDeviceDecode
-	rng          *rand.Rand
-	greedyAnchor bool
-	tokens       []int32
-	rawText      strings.Builder
-	trimmedText  string
-	stopReason   string
-	done         bool
-	nextToken    int32
-	stepInput    []float32
-	stepRotary   []float32
-	cumLogProb   float64
-	cumEntropy   float64
-	lpSteps      int
-	stepScores   []float64
+	id             int
+	rootID         int
+	lineageKey     string
+	state          *RecurrentMoETextState
+	device         *recurrentMoEDeviceDecode
+	rng            *rand.Rand
+	greedyAnchor   bool
+	tokens         []int32
+	rawText        strings.Builder
+	trimmedText    string
+	stopReason     string
+	done           bool
+	nextToken      int32
+	stepInput      []float32
+	stepRotary     []float32
+	cumLogProb     float64
+	cumEntropy     float64
+	lpSteps        int
+	stepScores     []float64
 	selfVerified   bool
 	selfProb       float64
 	selfMargin     float64
@@ -396,96 +388,6 @@ func (m *RecurrentMoETextModel) GenerateTTC(ctx context.Context, prompt []int32,
 	res.Stats.VerifyMs += float64(time.Since(tExt).Microseconds()) / 1000.0
 	res.Stats.TotalMs = float64(time.Since(startedTotal).Microseconds()) / 1000.0
 	return res, nil
-}
-
-func runDeduplicatedExternalVerifier(ctx context.Context, candidates []RecurrentMoETTCCandidate, fn RecurrentMoETTCVerifierFunc) error {
-	type verifyOutcome struct {
-		score  float64
-		passed bool
-		detail string
-		err    error
-	}
-	uniqueIdx := make([]int, 0, len(candidates))
-	textToUnique := make(map[string]int, len(candidates))
-	candToUnique := make([]int, len(candidates))
-	for i := range candidates {
-		key := candidates[i].Text
-		if u, ok := textToUnique[key]; ok {
-			candToUnique[i] = u
-			continue
-		}
-		u := len(uniqueIdx)
-		textToUnique[key] = u
-		uniqueIdx = append(uniqueIdx, i)
-		candToUnique[i] = u
-	}
-
-	outcomes := make([]verifyOutcome, len(uniqueIdx))
-	workers := min(4, len(uniqueIdx))
-	jobs := make(chan int, len(uniqueIdx))
-	for u := range uniqueIdx {
-		jobs <- u
-	}
-	close(jobs)
-
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for u := range jobs {
-				if err := ctx.Err(); err != nil {
-					outcomes[u].err = err
-					return
-				}
-				idx := uniqueIdx[u]
-				sc, passed, detail, verr := fn(ctx, candidates[idx])
-				outcomes[u] = verifyOutcome{score: sc, passed: passed, detail: detail, err: verr}
-			}
-		})
-	}
-	wg.Wait()
-
-	for i := range candidates {
-		out := outcomes[candToUnique[i]]
-		if out.err != nil {
-			return fmt.Errorf("RecurrentMoE TTC verifier candidate %d: %w", i, out.err)
-		}
-		candidates[i].CustomScore = out.score
-		candidates[i].CustomPassed = out.passed
-		if out.passed {
-			candidates[i].CustomStatus = RecurrentMoETTCVerifyPassed
-		} else {
-			candidates[i].CustomStatus = RecurrentMoETTCVerifyFailed
-		}
-		candidates[i].CustomDetail = out.detail
-	}
-	return nil
-}
-
-func runBatchExternalVerifier(ctx context.Context, candidates []RecurrentMoETTCCandidate, fn RecurrentMoETTCVerifierFuncBatch) error {
-	if fn == nil || len(candidates) == 0 {
-		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	scores, err := fn(ctx, candidates)
-	if err != nil {
-		return fmt.Errorf("RecurrentMoE TTC batch verifier: %w", err)
-	}
-	if len(scores) != len(candidates) {
-		return fmt.Errorf("RecurrentMoE TTC batch verifier returned %d scores for %d candidates", len(scores), len(candidates))
-	}
-	for i := range candidates {
-		candidates[i].CustomScore = scores[i].Score
-		candidates[i].CustomPassed = scores[i].Passed
-		if scores[i].Passed {
-			candidates[i].CustomStatus = RecurrentMoETTCVerifyPassed
-		} else {
-			candidates[i].CustomStatus = RecurrentMoETTCVerifyFailed
-		}
-		candidates[i].CustomDetail = scores[i].Detail
-	}
-	return nil
 }
 
 func (m *RecurrentMoETextModel) generateTTCGPUPhase(ctx context.Context, prompt []int32, opts RecurrentMoETTCOptions) (res RecurrentMoETTCResult, runErr error) {
@@ -1304,171 +1206,6 @@ func cloneRecurrentMoEDeviceWrapper(src *recurrentMoEDeviceDecode, delta backend
 	return dst
 }
 
-// runInStateSelfVerify feeds the verification suffix directly into each branch's
-// already-hot GPU session in lockstep StepResidentBatch (zero re-prefill!) and
-// computes P(Yes) = sigmoid(logsumexp(Yes) - logsumexp(No)).
-func (m *RecurrentMoETextModel) runInStateSelfVerify(ctx context.Context, exec backend.RecurrentMoEBatchExecutor,
-	branches []*ttcBranch, suffix []int32, yesIDs, noIDs []int32, isChat bool, tok *HFBPETokenizer) error {
-	if len(branches) == 0 || len(suffix) == 0 {
-		return nil
-	}
-	// Build per-branch token sequence: feed the pending final generated token (unless it
-	// already closed the turn on chat EOS), close an open <think> block if present, then append suffix.
-	endTok := int32(m.cfg.EndToken)
-	imEndID, hasImEnd := tok.TokenID("<|im_end|>")
-	thinkStartID, hasThinkStart := tok.TokenID("<think>")
-	thinkEndID, hasThinkEnd := tok.TokenID("</think>")
-	seqs := make([][]int32, len(branches))
-	maxLen := 0
-	for i, b := range branches {
-		seq := make([]int32, 0, len(suffix)+3)
-		if b.nextToken != 0 || len(b.tokens) > 0 {
-			if b.nextToken != endTok && (!hasImEnd || b.nextToken != imEndID) {
-				seq = append(seq, b.nextToken)
-				openThink := hasThinkEnd && ((hasThinkStart && slices.Contains(b.tokens, thinkStartID) && !slices.Contains(b.tokens, thinkEndID)) ||
-					(strings.Contains(b.trimmedText, "<think>") && !strings.Contains(b.trimmedText, "</think>")))
-				if isChat && openThink {
-					seq = append(seq, thinkEndID)
-				}
-				if isChat && hasImEnd {
-					seq = append(seq, imEndID)
-				}
-			} else if isChat && hasImEnd {
-				seq = append(seq, imEndID)
-			}
-		}
-		seq = append(seq, suffix...)
-		seqs[i] = seq
-		if len(seq) > maxLen {
-			maxLen = len(seq)
-		}
-	}
-	compactReadout := false
-	if cr, ok := exec.(backend.RecurrentMoECompactReadoutExecutor); ok && cr.SupportsCompactReadout() {
-		compactReadout = true
-	}
-	combinedYesNo := make([]int32, 0, len(yesIDs)+len(noIDs))
-	combinedYesNo = append(combinedYesNo, yesIDs...)
-	combinedYesNo = append(combinedYesNo, noIDs...)
-	useCompactSelected := compactReadout && len(combinedYesNo) > 0 && len(combinedYesNo) <= backend.RecurrentMoEBatchMaxSelectedLogits
-
-	cursors := make([]int, len(branches))
-	for step := 0; step < maxLen; step++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var stepBranches []*ttcBranch
-		var stepIdx []int
-		needAnyLogits := false
-		for i, b := range branches {
-			if cursors[i] >= len(seqs[i]) {
-				continue
-			}
-			b.nextToken = seqs[i][cursors[i]]
-			stepBranches = append(stepBranches, b)
-			stepIdx = append(stepIdx, i)
-			if cursors[i] == len(seqs[i])-1 {
-				needAnyLogits = true
-			}
-		}
-		if len(stepBranches) == 0 {
-			break
-		}
-		items, err := m.gatherTTCInputs(stepBranches, false)
-		if err != nil {
-			return err
-		}
-		if !needAnyLogits && compactReadout {
-			// Intermediate verifier suffix token: skip 81st ResidualMix + 254 MB vocab head + argmax!
-			for j := range items {
-				items[j].SkipReadout = true
-			}
-		} else {
-			// Only request readout on slots finishing their verification suffix this step.
-			for j, origIdx := range stepIdx {
-				if cursors[origIdx] == len(seqs[origIdx])-1 {
-					if useCompactSelected {
-						items[j].SelectedLogits = combinedYesNo
-					} else {
-						items[j].NeedLogits = true
-					}
-				}
-			}
-		}
-		results, err := exec.StepResidentBatch(items)
-		if err != nil {
-			return err
-		}
-		for j, origIdx := range stepIdx {
-			b := branches[origIdx]
-			m.advanceRoutedTextState(b.state, b.device, []int32{b.nextToken})
-			b.state.position++
-			if len(items[j].SelectedLogits) > 0 {
-				vals := results[j].SelectedValues
-				if len(vals) != len(combinedYesNo) {
-					return fmt.Errorf("RecurrentMoE TTC slot %d missing compact selected Yes/No logits", j)
-				}
-				margin, prob, perr := yesNoMarginProbFromValues(vals[:len(yesIDs)], vals[len(yesIDs):])
-				if perr != nil {
-					return perr
-				}
-				b.selfVerified = true
-				b.selfMargin = margin
-				b.selfProb = prob
-			} else if items[j].NeedLogits {
-				margin, prob, perr := yesNoMarginProb(results[j].Logits, yesIDs, noIDs)
-				if perr != nil {
-					return perr
-				}
-				b.selfVerified = true
-				b.selfMargin = margin
-				b.selfProb = prob
-			}
-			cursors[origIdx]++
-		}
-	}
-	return nil
-}
-
-// scoreActiveWithPRMProbes evaluates intermediate active branches using reusable
-// probe sessions via CopyFrom so active branches' KV/DeltaNet state is never mutated.
-func (m *RecurrentMoETextModel) scoreActiveWithPRMProbes(ctx context.Context, exec backend.RecurrentMoEBatchExecutor,
-	active []*ttcBranch, probes []*ttcBranch, suffix []int32, yesIDs, noIDs []int32,
-	isChat bool, tok *HFBPETokenizer, copyCounter *int) ([]float64, []float64, error) {
-	probs := make([]float64, len(active))
-	margins := make([]float64, len(active))
-	for start := 0; start < len(active); start += len(probes) {
-		chunk := min(len(probes), len(active)-start)
-		batchProbes := probes[:chunk]
-		for j := range chunk {
-			src := active[start+j]
-			dst := batchProbes[j]
-			dstClone, ok := dst.device.delta.(backend.RecurrentMoECloneableSession)
-			if !ok {
-				return nil, nil, fmt.Errorf("PRM probe slot %d lacks CopyFrom", j)
-			}
-			if err := dstClone.CopyFrom(src.device.delta); err != nil {
-				return nil, nil, err
-			}
-			*copyCounter++
-			dst.state = src.state.clonePromptState()
-			dst.tokens = append(dst.tokens[:0], src.tokens...)
-			dst.nextToken = src.nextToken
-			dst.selfVerified = false
-			dst.selfProb = 0
-			dst.selfMargin = 0
-		}
-		if err := m.runInStateSelfVerify(ctx, exec, batchProbes, suffix, yesIDs, noIDs, isChat, tok); err != nil {
-			return nil, nil, err
-		}
-		for j := range chunk {
-			probs[start+j] = batchProbes[j].selfProb
-			margins[start+j] = batchProbes[j].selfMargin
-		}
-	}
-	return probs, margins, nil
-}
-
 func (m *RecurrentMoETextModel) gatherTTCInputs(active []*ttcBranch, needLogits bool) ([]backend.RecurrentMoEBatchStepItem, error) {
 	hidden := m.cfg.HiddenSize
 	batch := len(active)
@@ -1598,820 +1335,8 @@ func (m *RecurrentMoETextModel) gatherTTCInputs(active []*ttcBranch, needLogits 
 	return items, nil
 }
 
-func validateFiniteLogits(logits []float32) error {
-	for id, v := range logits {
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return fmt.Errorf("RecurrentMoE vocabulary logit %d is non-finite", id)
-		}
-	}
-	return nil
-}
-
-// sampleLogitsWithMetrics samples one token (or argmax for greedy anchor) and computes
-// its exact log-probability and distribution entropy in a single thresholded pass.
-func sampleLogitsWithMetrics(logits []float32, greedy bool, temperature float64, topK int, topP float64, rng *rand.Rand) (int32, float64, float64) {
-	var tok int32
-	if greedy || temperature <= 0 {
-		tok = sampleLogits(logits, 0, 0, 0, rng)
-	} else {
-		tok = sampleLogits(logits, temperature, topK, topP, rng)
-	}
-	maxVal := math.Inf(-1)
-	for _, v := range logits {
-		if float64(v) > maxVal {
-			maxVal = float64(v)
-		}
-	}
-	// Threshold at max-24: exp(-24) = 3.8e-11 -> <1e-5 nat error across 248k vocab at 500x speed!
-	var z, weightedDiff float64
-	for _, v := range logits {
-		d := float64(v) - maxVal
-		if d > -24.0 {
-			e := math.Exp(d)
-			z += e
-			weightedDiff += d * e
-		}
-	}
-	logZ := math.Log(z)
-	lp := float64(logits[tok]) - maxVal - logZ
-	entropy := logZ - weightedDiff/z
-	if entropy < 0 {
-		entropy = 0
-	}
-	return tok, lp, entropy
-}
-
-// sampleTopKWithMetrics samples directly from GPU-sorted compact Top-K candidates
-// while using the exact full-vocabulary logZ and entropy computed on the GPU.
-func sampleTopKWithMetrics(topIDs []int32, topLogits []float32, logZ, entropy float32,
-	greedy bool, temperature float64, topK int, topP float64, rng *rand.Rand) (int32, float64, float64) {
-	n := len(topIDs)
-	if n == 0 || len(topLogits) < n {
-		return 0, 0, float64(entropy)
-	}
-	if greedy || temperature <= 0 || n == 1 {
-		tok := topIDs[0]
-		lp := float64(topLogits[0]) - float64(logZ)
-		return tok, lp, float64(entropy)
-	}
-	if topK > 0 && topK < n {
-		n = topK
-	}
-	maxL := float64(topLogits[0])
-	var probs [backend.RecurrentMoEBatchMaxTopK]float64
-	var sum float64
-	for i := range n {
-		p := math.Exp((float64(topLogits[i]) - maxL) / temperature)
-		probs[i] = p
-		sum += p
-	}
-	if sum <= 0 || math.IsNaN(sum) || math.IsInf(sum, 0) {
-		tok := topIDs[0]
-		return tok, float64(topLogits[0]) - float64(logZ), float64(entropy)
-	}
-	cutoff := n
-	if topP > 0 && topP < 1 {
-		var cum float64
-		for i := range n {
-			cum += probs[i] / sum
-			if cum >= topP {
-				cutoff = i + 1
-				break
-			}
-		}
-	}
-	var keptSum float64
-	for i := range cutoff {
-		keptSum += probs[i]
-	}
-	draw := 0.0
-	if rng != nil {
-		draw = rng.Float64() * keptSum
-	}
-	var acc float64
-	chosen := cutoff - 1
-	for i := range cutoff {
-		acc += probs[i]
-		if draw < acc {
-			chosen = i
-			break
-		}
-	}
-	tok := topIDs[chosen]
-	lp := float64(topLogits[chosen]) - float64(logZ)
-	return tok, lp, float64(entropy)
-}
-
-func ttcYesNoTokenIDs(tok *HFBPETokenizer) (yesIDs, noIDs []int32) {
-	addUnique := func(dst []int32, s string) []int32 {
-		ids := tok.Encode(s)
-		if len(ids) == 1 && !slices.Contains(dst, ids[0]) {
-			return append(dst, ids[0])
-		}
-		return dst
-	}
-	for _, s := range []string{"Yes", " Yes", "yes", " yes", "YES"} {
-		yesIDs = addUnique(yesIDs, s)
-	}
-	for _, s := range []string{"No", " No", "no", " no", "NO"} {
-		noIDs = addUnique(noIDs, s)
-	}
-	return yesIDs, noIDs
-}
-
-func ttcBuildVerifySuffix(tok *HFBPETokenizer, custom string, isChat, isStep bool) []int32 {
-	if strings.TrimSpace(custom) != "" {
-		return tok.Encode(custom)
-	}
-	var prompt string
-	if isChat {
-		thinkPrefix := ""
-		if _, ok := tok.TokenID("<think>"); ok {
-			if _, ok2 := tok.TokenID("</think>"); ok2 {
-				thinkPrefix = "<think>\n</think>\n\n"
-			}
-		}
-		if isStep {
-			prompt = "\n<|im_start|>user\nCheck the partial reasoning above carefully for arithmetic, logic, or code errors. Is this reasoning path sound and on track? Reply with only Yes or No.<|im_end|>\n<|im_start|>assistant\n" + thinkPrefix
-		} else {
-			prompt = "\n<|im_start|>user\nCarefully audit the solution above for any math, logic, or code mistakes. Is the final answer completely correct? Reply with only Yes or No.<|im_end|>\n<|im_start|>assistant\n" + thinkPrefix
-		}
-	} else {
-		if isStep {
-			prompt = "\n\n[Check: Is the reasoning above free of errors and on the right track? Answer Yes or No]: "
-		} else {
-			prompt = "\n\n[Verification: Is the solution and final answer above completely correct? Answer Yes or No]: "
-		}
-	}
-	return tok.Encode(prompt)
-}
-
-func yesNoMarginProb(logits []float32, yesIDs, noIDs []int32) (margin float64, prob float64, err error) {
-	if err := validateFiniteLogits(logits); err != nil {
-		return 0, 0, err
-	}
-	yesVals := make([]float32, 0, len(yesIDs))
-	for _, id := range yesIDs {
-		if int(id) >= 0 && int(id) < len(logits) {
-			yesVals = append(yesVals, logits[id])
-		}
-	}
-	noVals := make([]float32, 0, len(noIDs))
-	for _, id := range noIDs {
-		if int(id) >= 0 && int(id) < len(logits) {
-			noVals = append(noVals, logits[id])
-		}
-	}
-	return yesNoMarginProbFromValues(yesVals, noVals)
-}
-
-func yesNoMarginProbFromValues(yesVals, noVals []float32) (margin float64, prob float64, err error) {
-	for i, v := range yesVals {
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return 0, 0, fmt.Errorf("RecurrentMoE yes logit %d is non-finite", i)
-		}
-	}
-	for i, v := range noVals {
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return 0, 0, fmt.Errorf("RecurrentMoE no logit %d is non-finite", i)
-		}
-	}
-	logSumExp := func(vals []float32) float64 {
-		m := math.Inf(-1)
-		for _, v := range vals {
-			if float64(v) > m {
-				m = float64(v)
-			}
-		}
-		if math.IsInf(m, -1) {
-			return -1e9
-		}
-		var s float64
-		for _, v := range vals {
-			s += math.Exp(float64(v) - m)
-		}
-		return m + math.Log(s)
-	}
-	logYes := logSumExp(yesVals)
-	logNo := logSumExp(noVals)
-	margin = logYes - logNo
-	if margin > 30 {
-		prob = 1.0
-	} else if margin < -30 {
-		prob = 0.0
-	} else {
-		prob = 1.0 / (1.0 + math.Exp(-margin))
-	}
-	return margin, prob, nil
-}
-
-// ttcRepetitionPenalty penalizes degenerate 4-gram/8-gram repetition collapse.
-func ttcRepetitionPenalty(tokens []int32) float64 {
-	n := len(tokens)
-	if n < 16 {
-		return 0
-	}
-	checkNGram := func(k int) float64 {
-		if n < 2*k {
-			return 0
-		}
-		window := tokens
-		if len(window) > 128 {
-			window = window[len(window)-128:]
-		}
-		seen := make(map[[8]int32]int, len(window))
-		total := len(window) - k + 1
-		dups := 0
-		for i := 0; i < total; i++ {
-			var key [8]int32
-			copy(key[:k], window[i:i+k])
-			if seen[key] > 0 {
-				dups++
-			}
-			seen[key]++
-		}
-		return float64(dups) / float64(total)
-	}
-	r4 := checkNGram(4)
-	r8 := checkNGram(8)
-	pen := 0.0
-	if r4 > 0.25 {
-		pen += (r4 - 0.25) * 4.0
-	}
-	if r8 > 0.15 {
-		pen += (r8 - 0.15) * 6.0
-	}
-	if pen > 5.0 {
-		pen = 5.0
-	}
-	return pen
-}
-
 var (
 	reGSM8KAnswer = regexp.MustCompile(`####\s*([^\n]+)`)
 	reFinalAnswer = regexp.MustCompile(`(?i)(?:final\s+answer|the\s+answer|answer)\s*(?:is|:|=)\s*([^\n]+)`)
 	reLatexFrac   = regexp.MustCompile(`^\\d?frac\{([^{}]+)\}\{([^{}]+)\}$`)
 )
-
-// extractCanonicalAnswer pulls the normalized final answer from math/logic/QA responses,
-// ignoring scratchpad text inside <think>...</think>.
-func extractCanonicalAnswer(text string) string {
-	return extractCanonicalAnswerMode(text, true)
-}
-
-func extractCanonicalAnswerMode(text string, allowFallbackLine bool) string {
-	s := text
-	if idx := strings.LastIndex(s, "</think>"); idx >= 0 {
-		s = s[idx+len("</think>"):]
-	}
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	if boxed := extractLastBoxed(s); boxed != "" {
-		return normalizeAnswer(boxed)
-	}
-	if m := reGSM8KAnswer.FindAllStringSubmatch(s, -1); len(m) > 0 {
-		return normalizeAnswer(m[len(m)-1][1])
-	}
-	if !allowFallbackLine {
-		return ""
-	}
-	if m := reFinalAnswer.FindAllStringSubmatch(s, -1); len(m) > 0 {
-		return normalizeAnswer(m[len(m)-1][1])
-	}
-	// Fallback: last concise non-empty line if <= 64 runes (avoids clustering long prose paragraphs).
-	lines := strings.Split(s, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if line == "" || strings.HasPrefix(line, "```") {
-			continue
-		}
-		if len([]rune(line)) <= 64 {
-			return normalizeAnswer(line)
-		}
-		break
-	}
-	return ""
-}
-
-func extractLastBoxed(s string) string {
-	idx := strings.LastIndex(s, `\boxed{`)
-	if idx < 0 {
-		return ""
-	}
-	start := idx + len(`\boxed{`)
-	depth := 1
-	for i := start; i < len(s); i++ {
-		switch s[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return s[start:i]
-			}
-		}
-	}
-	return ""
-}
-
-func normalizeAnswer(raw string) string {
-	s := strings.TrimSpace(raw)
-	s = strings.Trim(s, "*`$ \t\r\n")
-	s = strings.TrimSuffix(s, ".")
-	s = strings.Trim(s, "*`$ \t\r\n")
-	// Collapse internal whitespace and lowercase.
-	var b strings.Builder
-	prevSpace := false
-	for _, r := range strings.ToLower(s) {
-		if unicode.IsSpace(r) {
-			if !prevSpace {
-				b.WriteByte(' ')
-				prevSpace = true
-			}
-			continue
-		}
-		prevSpace = false
-		b.WriteRune(r)
-	}
-	out := strings.TrimSpace(b.String())
-	if m := reLatexFrac.FindStringSubmatch(out); len(m) == 3 {
-		out = strings.TrimSpace(m[1]) + "/" + strings.TrimSpace(m[2])
-	}
-	// Remove thousands separators inside pure numbers (e.g., "1,234" -> "1234").
-	if isNumericWithCommas(out) {
-		out = strings.ReplaceAll(out, ",", "")
-	}
-	return out
-}
-
-func isNumericWithCommas(s string) bool {
-	if s == "" {
-		return false
-	}
-	digits := 0
-	for i, r := range s {
-		switch {
-		case r >= '0' && r <= '9':
-			digits++
-		case r == ',' || r == '.':
-		case (r == '-' || r == '+') && i == 0:
-		default:
-			return false
-		}
-	}
-	return digits > 0
-}
-
-func ttcSigmoid(x float64) float64 {
-	if x > 30 {
-		return 1.0
-	}
-	if x < -30 {
-		return 0.0
-	}
-	return 1.0 / (1.0 + math.Exp(-x))
-}
-
-type syntaxBlock struct {
-	lang string
-	body string
-}
-
-// verifyCandidateSyntax checks fenced code syntax purely.
-func verifyCandidateSyntax(text string) (bool, string) {
-	s := strings.TrimSpace(text)
-	if s == "" {
-		return false, "empty candidate"
-	}
-	if strings.HasPrefix(s, "<think>") && !strings.Contains(s, "</think>") {
-		return false, "syntax error: unclosed think block"
-	}
-	if idx := strings.LastIndex(s, "</think>"); idx >= 0 {
-		after := strings.TrimSpace(s[idx+len("</think>"):])
-		if after == "" {
-			return false, "syntax error: empty after </think>"
-		}
-		s = after
-	}
-	blocks := extractSyntaxFences(s)
-	if len(blocks) == 0 {
-		blocks = []syntaxBlock{{lang: "", body: s}}
-	}
-	checked := 0
-	for _, b := range blocks {
-		lang := canonicalSyntaxLang(b.lang)
-		if strings.TrimSpace(b.lang) != "" {
-			if !isSupportedSyntaxLang(lang) && resolveTreeSitterLanguage(lang, "") == nil && grammars.DetectLanguageByName(lang) == nil {
-				continue
-			}
-		} else {
-			lang = detectSyntaxLanguage(b.body)
-			if lang == "" {
-				return false, "syntax error: undetected language"
-			}
-		}
-		checked++
-		if ok, detail := validateSyntaxBlock(lang, b.body); !ok {
-			return false, detail
-		}
-	}
-	if checked == 0 {
-		return false, "syntax error: no supported code block"
-	}
-	return true, "syntax ok"
-}
-
-func extractSyntaxFences(s string) []syntaxBlock {
-	var blocks []syntaxBlock
-	rest := s
-	for {
-		idx := strings.Index(rest, "```")
-		if idx < 0 {
-			break
-		}
-		after := rest[idx+3:]
-		var header, body string
-		if nl := strings.Index(after, "\n"); nl >= 0 {
-			header = strings.TrimSpace(after[:nl])
-			body = after[nl+1:]
-		} else {
-			header = strings.TrimSpace(after)
-			body = ""
-		}
-		if fields := strings.Fields(header); len(fields) > 0 {
-			header = fields[0]
-		} else {
-			header = ""
-		}
-		header = strings.Trim(header, "`")
-		if closeIdx := strings.Index(body, "```"); closeIdx >= 0 {
-			blocks = append(blocks, syntaxBlock{lang: header, body: body[:closeIdx]})
-			rest = body[closeIdx+3:]
-			if nl := strings.Index(rest, "\n"); nl >= 0 {
-				rest = rest[nl+1:]
-			}
-		} else {
-			blocks = append(blocks, syntaxBlock{lang: header, body: body})
-			break
-		}
-	}
-	return blocks
-}
-
-func canonicalSyntaxLang(tag string) string {
-	t := strings.ToLower(strings.TrimSpace(tag))
-	t = strings.Trim(t, "`")
-	if fields := strings.Fields(t); len(fields) > 0 {
-		t = fields[0]
-	}
-	switch t {
-	case "py", "python3":
-		return "python"
-	case "golang":
-		return "go"
-	case "js", "jsx", "mjs", "cjs":
-		return "javascript"
-	case "ts", "tsx":
-		return "typescript"
-	case "rs":
-		return "rust"
-	default:
-		return t
-	}
-}
-
-func isSupportedSyntaxLang(lang string) bool {
-	switch lang {
-	case "json", "go", "python", "rust", "typescript", "javascript":
-		return true
-	default:
-		return false
-	}
-}
-
-func detectSyntaxLanguage(body string) string {
-	trimmed := strings.TrimSpace(body)
-	if trimmed == "" {
-		return ""
-	}
-	if entry := grammars.DetectLanguage(trimmed); entry != nil && strings.TrimSpace(entry.Name) != "" {
-		return canonicalSyntaxLang(entry.Name)
-	}
-	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		if json.Valid([]byte(trimmed)) {
-			return "json"
-		}
-		if strings.Contains(trimmed, `":`) || strings.Contains(trimmed, `",`) {
-			return "json"
-		}
-	}
-	match := func(pattern string) bool {
-		ok, _ := regexp.MatchString(pattern, trimmed)
-		return ok
-	}
-	if match(`(?m)^\s*package\s+\w+`) || match(`\bfunc\s+(\([^)]*\)\s*)?\w+\s*\(`) {
-		return "go"
-	}
-	if match(`(?m)^\s*(pub\s+)?fn\s+\w+\s*[(<]`) || strings.Contains(trimmed, "fn main") || strings.Contains(trimmed, "let mut ") || strings.Contains(trimmed, "println!") {
-		return "rust"
-	}
-	if strings.Contains(trimmed, "python") && strings.HasPrefix(trimmed, "#!/") {
-		return "python"
-	}
-	pythonPatterns := []string{
-		`(?m)^\s*def\s+\w+\s*\(`,
-		`(?m)^\s*class\s+\w+\s*[:\(]`,
-		`(?m)^\s*import\s+\w+`,
-		`(?m)^\s*from\s+[\w\.]+\s+import\s+`,
-		`(?m)^\s*@\w+`,
-		`(?m)^\s*(if|elif|for|while)\s+.+:\s*(#.*)?$`,
-		`(?m)^\s*return\b`,
-		`(?m)^\s*raise\b`,
-		`(?m)^\s*print\s*\(`,
-		`(?m)^\s*[A-Za-z_]\w*(\.[A-Za-z_]\w*)*\s*=\s*[^=]`,
-		`(?m)^\s*pass\s*(#.*)?$`,
-		`(?m)^\s*try\s*:`,
-		`(?m)^\s*with\s+.+:`,
-	}
-	for _, p := range pythonPatterns {
-		if match(p) {
-			return "python"
-		}
-	}
-	if match(`:\s*(number|string|boolean|any|unknown|never)\b`) || match(`\b(interface|type|enum)\s+\w+`) || match(`:\s*\w+\[\]\s*([=,\\)])`) {
-		return "typescript"
-	}
-	if match(`(?m)^\s*(const|let|var|function)\s+`) || strings.Contains(trimmed, "console.log") || strings.Contains(trimmed, "=>") {
-		return "javascript"
-	}
-	if strings.ContainsAny(trimmed, "()[]{}<>+-*/%='\"") && !match(`^[A-Za-z_][A-Za-z0-9_]*$`) {
-		return "python"
-	}
-	return ""
-}
-
-func validateSyntaxBlock(lang, body string) (bool, string) {
-	trimmed := strings.TrimSpace(body)
-	if trimmed == "" {
-		return false, lang + " syntax error: empty code block"
-	}
-	switch lang {
-	case "json":
-		var raw json.RawMessage
-		if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
-			return false, fmt.Sprintf("json syntax error: %v", err)
-		}
-		return true, "syntax ok: json"
-	case "go":
-		return validateGoSyntax(trimmed)
-	}
-	if lang == "python" {
-		lines := pythonMeaningfulLines(trimmed)
-		if len(lines) == 0 {
-			return false, "python syntax error: empty code block"
-		}
-		passOnly := true
-		for _, ln := range lines {
-			if ln != "pass" {
-				passOnly = false
-				break
-			}
-		}
-		if passOnly {
-			return false, "python syntax error: pass-only stub"
-		}
-	}
-	entry := resolveTreeSitterLanguage(lang, "")
-	if entry == nil {
-		entry = grammars.DetectLanguageByName(lang)
-	}
-	if entry == nil {
-		entry = grammars.DetectLanguage(lang)
-	}
-	if entry == nil {
-		return false, fmt.Sprintf("%s syntax error: unsupported language", lang)
-	}
-	tree, glang, err := parseSourceWithEntry(entry, []byte(trimmed))
-	if err != nil || tree == nil {
-		return false, fmt.Sprintf("%s syntax error: %v", lang, err)
-	}
-	defer tree.Release()
-	root := tree.RootNode()
-	if root == nil {
-		return false, lang + " syntax error: empty parse tree"
-	}
-	if root.ChildCount() == 0 {
-		return false, lang + " syntax error: empty code block"
-	}
-	if root.HasError() {
-		return false, lang + " syntax error: parse error"
-	}
-	errs, miss := 0, 0
-	gotreesitter.Walk(root, func(node *gotreesitter.Node, _ int) gotreesitter.WalkAction {
-		if node == nil {
-			return gotreesitter.WalkContinue
-		}
-		isErr := node.IsError()
-		isMiss := node.IsMissing()
-		if glang != nil {
-			switch node.Type(glang) {
-			case "ERROR":
-				isErr = true
-			case "MISSING":
-				isMiss = true
-			}
-		}
-		if isErr {
-			errs++
-		}
-		if isMiss {
-			miss++
-		}
-		return gotreesitter.WalkContinue
-	})
-	if errs > 0 || miss > 0 {
-		return false, fmt.Sprintf("%s syntax error: %d error/missing nodes", lang, errs+miss)
-	}
-	return true, "syntax ok: " + lang
-}
-
-func pythonMeaningfulLines(body string) []string {
-	var lines []string
-	for _, line := range strings.Split(body, "\n") {
-		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		if idx := strings.Index(t, " #"); idx >= 0 {
-			t = strings.TrimSpace(t[:idx])
-		}
-		if t != "" {
-			lines = append(lines, t)
-		}
-	}
-	return lines
-}
-
-func validateGoSyntax(src string) (bool, string) {
-	candidates := []string{src}
-	if !strings.HasPrefix(strings.TrimSpace(src), "package ") {
-		candidates = append(candidates, "package p\n"+src)
-		candidates = append(candidates, "package p\nfunc _ttcCandidate() {\n"+src+"\n}\n")
-	}
-	var lastErr error
-	for _, cand := range candidates {
-		_, err := parser.ParseFile(gotoken.NewFileSet(), "candidate.go", cand, parser.AllErrors)
-		if err == nil {
-			return true, "syntax ok: go"
-		}
-		lastErr = err
-	}
-	return false, fmt.Sprintf("go syntax error: %v", lastErr)
-}
-
-func rankTTCCandidates(candidates []RecurrentMoETTCCandidate, verifier RecurrentMoETTCVerifier, hasCustom bool) (int, int) {
-	if len(candidates) == 0 {
-		return 0, 0
-	}
-	// Compute mean self-verify margin across verified candidates so relative GenRM scoring
-	// stays sharp even when absolute P(Yes) saturates near 0.99+.
-	var sumMargin float64
-	var verifiedCount int
-	for i := range candidates {
-		if candidates[i].SelfVerified {
-			sumMargin += candidates[i].SelfVerifyMargin
-			verifiedCount++
-		}
-	}
-	meanMargin := 0.0
-	if verifiedCount > 0 {
-		meanMargin = sumMargin / float64(verifiedCount)
-	}
-	verifyStrength := func(c *RecurrentMoETTCCandidate) float64 {
-		if !c.SelfVerified {
-			return 0.5
-		}
-		return 0.5*c.SelfVerifyProb + 0.5*ttcSigmoid((c.SelfVerifyMargin-meanMargin)/1.5)
-	}
-
-	// Compute ancestry-aware consensus clusters across non-empty extracted answers:
-	// - Exact duplicate candidate outputs do not double-vote.
-	// - Correlated descendants sharing a pruned lineage contribute diminishing marginal weight
-	//   (0.25 / sqrt(n)) instead of full independent votes, preventing early tree errors from dominating.
-	type cluster struct {
-		count        int
-		weight       float64
-		lineageCount map[string]int
-		seenText     map[string]bool
-	}
-	clusters := make(map[string]*cluster, len(candidates))
-	for i := range candidates {
-		c := &candidates[i]
-		ans := c.ExtractedAnswer
-		if ans == "" {
-			continue
-		}
-		cl := clusters[ans]
-		if cl == nil {
-			cl = &cluster{
-				lineageCount: make(map[string]int, 4),
-				seenText:     make(map[string]bool, 4),
-			}
-			clusters[ans] = cl
-		}
-		cl.count++
-		normTxt := strings.TrimSpace(c.Text)
-		if normTxt != "" && cl.seenText[normTxt] {
-			continue
-		}
-		if normTxt != "" {
-			cl.seenText[normTxt] = true
-		}
-		lineage := c.LineageKey
-		if lineage == "" {
-			lineage = fmt.Sprintf("i%d", i)
-		}
-		seenInLineage := cl.lineageCount[lineage]
-		cl.lineageCount[lineage] = seenInLineage + 1
-		lineageDiscount := 1.0
-		if seenInLineage > 0 {
-			lineageDiscount = 0.25 / math.Sqrt(float64(seenInLineage+1))
-		}
-		lpWeight := math.Exp(math.Max(-4.0, math.Min(0.0, c.MeanLogProb)))
-		repScale := math.Exp(-c.RepetitionPenalty)
-		switch verifier {
-		case RecurrentMoETTCVerifyMajoritySelf, RecurrentMoETTCVerifyMajoritySyntax:
-			cl.weight += (0.20 + verifyStrength(c)) * repScale * lineageDiscount
-		default:
-			cl.weight += lpWeight * repScale * lineageDiscount
-		}
-	}
-
-	passingCount := 0
-	for i := range candidates {
-		c := &candidates[i]
-		if cl := clusters[c.ExtractedAnswer]; cl != nil {
-			c.ConsensusCount = cl.count
-			c.ConsensusWeight = cl.weight
-		}
-		vs := verifyStrength(c)
-		completeBonus := 0.0
-		if c.StopReason != "max_tokens" && c.ExtractedAnswer != "" {
-			completeBonus = 0.35
-		}
-		// Compute base CombinedScore per selected verifier.
-		switch verifier {
-		case RecurrentMoETTCVerifyLogProb, RecurrentMoETTCVerifySyntax:
-			c.CombinedScore = c.MeanLogProb + completeBonus - c.RepetitionPenalty
-		case RecurrentMoETTCVerifySelf:
-			c.CombinedScore = vs + 0.15*c.MeanLogProb + completeBonus - c.RepetitionPenalty
-		case RecurrentMoETTCVerifyMajority:
-			if c.ConsensusWeight > 0 {
-				c.CombinedScore = c.ConsensusWeight + 0.15*c.MeanLogProb + completeBonus - c.RepetitionPenalty
-			} else {
-				c.CombinedScore = c.MeanLogProb + completeBonus - c.RepetitionPenalty
-			}
-		case RecurrentMoETTCVerifyMajoritySelf, RecurrentMoETTCVerifyMajoritySyntax:
-			if c.ConsensusWeight > 0 {
-				c.CombinedScore = c.ConsensusWeight + 0.50*vs + 0.10*c.MeanLogProb + completeBonus - c.RepetitionPenalty
-			} else {
-				c.CombinedScore = vs + 0.15*c.MeanLogProb + completeBonus - c.RepetitionPenalty
-			}
-		case RecurrentMoETTCVerifyExecution, RecurrentMoETTCVerifyCodeT:
-			// Execution/CodeT outcomes arrive via CustomScore (per-candidate or
-			// batch verifier); the base score carries consensus/logprob so the
-			// custom term applied below dominates, with consensus as tie-break.
-			if c.ConsensusWeight > 0 {
-				c.CombinedScore = c.ConsensusWeight + 0.15*c.MeanLogProb + completeBonus - c.RepetitionPenalty
-			} else {
-				c.CombinedScore = c.MeanLogProb + completeBonus - c.RepetitionPenalty
-			}
-		}
-		if hasCustom {
-			if c.CustomStatus == RecurrentMoETTCVerifyPassed || c.CustomPassed {
-				c.CustomStatus = RecurrentMoETTCVerifyPassed
-				passingCount++
-			}
-			c.CombinedScore = c.CustomScore + 0.10*c.CombinedScore
-		}
-	}
-
-	// Hard eligibility partitioning: if an authoritative custom verifier passed >= 1 candidate,
-	// restrict selection STRICTLY to the passing set (never allow an unbounded failing score to win).
-	restrictPassing := hasCustom && passingCount > 0
-	best := -1
-	for i := range candidates {
-		if restrictPassing && candidates[i].CustomStatus != RecurrentMoETTCVerifyPassed {
-			continue
-		}
-		if best < 0 || candidates[i].CombinedScore > candidates[best].CombinedScore {
-			best = i
-		}
-	}
-	if best < 0 {
-		best = 0
-	}
-	return best, passingCount
-}

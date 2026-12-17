@@ -9,9 +9,52 @@ import (
 	"testing"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
+	"m31labs.dev/eos/ir/hir"
+	"m31labs.dev/eos/ir/lir"
+	"m31labs.dev/eos/ir/mir"
 	"m31labs.dev/eos/runtime/backend"
 	"m31labs.dev/eos/syntax"
 )
+
+func TestLowerLIRRejectsNilAndMismatchedModules(t *testing.T) {
+	file, diags := syntax.Parse("mod", []byte("pipeline run() -> f32[1] { return 1.0 }"))
+	if len(diags) != 0 {
+		t.Fatalf("parse: %v", diags)
+	}
+	h := &hir.Module{Name: "mod"}
+	m := &mir.Module{Name: "mod"}
+	for _, tc := range []struct {
+		name string
+		hir  *hir.Module
+		mir  *mir.Module
+	}{
+		{"nil HIR", nil, m}, {"nil MIR", h, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := lowerLIR(file, tc.hir, tc.mir); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+	m.Name = "other"
+	if _, err := lowerLIR(file, h, m); err == nil {
+		t.Fatal("expected module-name mismatch error")
+	}
+}
+
+func TestVerifyMIRToLIRMismatchAndPass(t *testing.T) {
+	if err := verifyMIRToLIR(nil, &lir.Plan{}); err == nil {
+		t.Fatal("expected nil-module error")
+	}
+	m := &mir.Module{Ops: []mir.Op{{Name: "missing", Kind: mir.OpKind("unexpected")}}}
+	if err := verifyMIRToLIR(m, &lir.Plan{}); err == nil {
+		t.Fatal("expected missing lowering error")
+	}
+	m.Ops = nil
+	if err := verifyMIRToLIR(m, &lir.Plan{}); err != nil {
+		t.Fatalf("empty MIR/LIR should verify: %v", err)
+	}
+}
 
 func TestBuildTinyEmbedSource(t *testing.T) {
 	src := []byte(sourceForPreset(PresetTinyEmbed))
@@ -1754,10 +1797,10 @@ func TestBuildMoECodingLoRAExample(t *testing.T) {
 		}
 	}
 	for opName, wantKind := range map[string]string{
-		"softcap_swiglu":     "pointwise",
-		"lora_linear":        "builtin",
-		"routed_topk":        "reduce",
-		"kl_retention_loss":  "reduce",
+		"softcap_swiglu":    "pointwise",
+		"lora_linear":       "builtin",
+		"routed_topk":       "reduce",
+		"kl_retention_loss": "reduce",
 	} {
 		if got := kernelKinds[opName]; got != wantKind {
 			t.Fatalf("kernel op %q kind = %q, want %q (ops: %v)", opName, got, wantKind, kernelKinds)

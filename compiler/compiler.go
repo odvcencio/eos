@@ -137,6 +137,12 @@ func lowerMIR(file *syntax.File) *mir.Module {
 }
 
 func lowerLIR(file *syntax.File, h *hir.Module, m *mir.Module) (*lir.Plan, error) {
+	if h == nil || m == nil {
+		return nil, fmt.Errorf("lowerLIR requires non-nil HIR and MIR modules")
+	}
+	if m.Name != file.ModuleName {
+		return nil, fmt.Errorf("MIR module name %q does not match source module %q", m.Name, file.ModuleName)
+	}
 	plan := &lir.Plan{Name: m.Name}
 	for _, param := range h.Params {
 		plan.Params = append(plan.Params, lir.Param{
@@ -188,7 +194,36 @@ func lowerLIR(file *syntax.File, h *hir.Module, m *mir.Module) (*lir.Plan, error
 			}
 		}
 	}
+	if err := verifyMIRToLIR(m, plan); err != nil {
+		return nil, err
+	}
 	return plan, nil
+}
+
+func verifyMIRToLIR(m *mir.Module, plan *lir.Plan) error {
+	if m == nil || plan == nil {
+		return fmt.Errorf("MIR-to-LIR verification requires non-nil modules")
+	}
+	counts := map[string]int{}
+	for _, step := range plan.Steps {
+		counts[string(step.Kind)]++
+	}
+	for _, kernel := range plan.Kernels {
+		for _, op := range kernel.Body {
+			counts[op.Op]++
+		}
+	}
+	for _, op := range m.Ops {
+		kind := string(op.Kind)
+		if kind == string(mir.OpPointwise) || kind == string(mir.OpKernel) || kind == string(mir.OpReduce) || kind == string(mir.OpSoftmax) || kind == string(mir.OpScore) || kind == string(mir.OpMatMul) || kind == string(mir.OpGather) || kind == string(mir.OpTopK) || kind == string(mir.OpRoPE) || kind == string(mir.OpDequant) || kind == string(mir.OpKVRead) || kind == string(mir.OpKVWrite) {
+			continue
+		}
+		if counts[kind] == 0 {
+			return fmt.Errorf("MIR operation %q (%s) was not lowered to LIR", op.Name, kind)
+		}
+		counts[kind]--
+	}
+	return nil
 }
 
 func lowerArtifact(file *syntax.File, h *hir.Module, plan *lir.Plan) (*eosartifact.Module, error) {

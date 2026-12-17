@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -1210,7 +1211,12 @@ func (s *EmbedServer) routeLoopedLMRequest(native http.HandlerFunc) http.Handler
 		defer body.Close()
 		data, err := io.ReadAll(body)
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, "could not read completion request")
+			var limit *http.MaxBytesError
+			if errors.As(err, &limit) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "completion request is too large")
+			} else {
+				writeJSONError(w, http.StatusBadRequest, "could not read completion request")
+			}
 			return
 		}
 		var fields map[string]json.RawMessage

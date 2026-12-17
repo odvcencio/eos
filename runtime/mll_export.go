@@ -715,14 +715,14 @@ func buildMLLExportMetadata(mod *eosartifact.Module, artifactJSON []byte, jsonFi
 
 func buildMLLHeadMetadata(strg *mll.StringTable, mod *eosartifact.Module, packageKind PackageKind, weights map[string]*backend.Tensor) []mll.HeadMetadataEntry {
 	items := []mll.HeadMetadataEntry{
-		headStringMeta(strg, "artifact_version", mod.Version),
-		headIntMeta(strg, "param_count", int64(len(mod.Params))),
-		headIntMeta(strg, "entry_count", int64(len(mod.EntryPoints))),
-		headIntMeta(strg, "kernel_count", int64(len(mod.Kernels))),
-		headIntMeta(strg, "weight_count", int64(len(weights))),
+		eosartifact.HeadStringMeta(strg, "artifact_version", mod.Version),
+		eosartifact.HeadIntMeta(strg, "param_count", int64(len(mod.Params))),
+		eosartifact.HeadIntMeta(strg, "entry_count", int64(len(mod.EntryPoints))),
+		eosartifact.HeadIntMeta(strg, "kernel_count", int64(len(mod.Kernels))),
+		eosartifact.HeadIntMeta(strg, "weight_count", int64(len(weights))),
 	}
 	if packageKind != "" {
-		items = append(items, headStringMeta(strg, "package_kind", string(packageKind)))
+		items = append(items, eosartifact.HeadStringMeta(strg, "package_kind", string(packageKind)))
 	}
 	return items
 }

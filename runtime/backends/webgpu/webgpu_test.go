@@ -2,6 +2,8 @@ package webgpu
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -114,6 +116,39 @@ func TestWebGPUDispatchesMirageBuiltinWithWGSLMetadata(t *testing.T) {
 	}
 	if out.Metadata["wgsl_source_hash"] != kernel.SourceHash() {
 		t.Fatalf("wgsl_source_hash = %v want %s", out.Metadata["wgsl_source_hash"], kernel.SourceHash())
+	}
+}
+
+func TestWebGPUStrictRejectsFallbackDispatch(t *testing.T) {
+	for _, mode := range []string{"setter", "environment"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("EOS_REQUIRE_DEVICE_EXECUTION", "")
+			for _, withDevice := range []bool{false, true} {
+				t.Run(fmt.Sprintf("device_%t", withDevice), func(t *testing.T) {
+					e := &executor{}
+					if withDevice {
+						e.device = &deviceRuntime{}
+					}
+					if mode == "setter" {
+						e.requireDevice = true
+					} else {
+						t.Setenv("EOS_REQUIRE_DEVICE_EXECUTION", "1")
+					}
+					if _, err := e.dispatchKernel(context.Background(), eosartifact.Kernel{}, nil); !errors.Is(err, ErrDeviceExecutionUnavailable) {
+						t.Fatalf("kernel error = %v", err)
+					}
+					step := eosartifact.Step{Kind: eosartifact.StepConv2D}
+					if _, _, err := e.dispatchStep(context.Background(), step, eosartifact.ValueType{}, nil); !errors.Is(err, ErrDeviceExecutionUnavailable) {
+						t.Fatalf("step error = %v", err)
+					}
+				})
+			}
+		})
+	}
+	t.Setenv("EOS_REQUIRE_DEVICE_EXECUTION", "")
+	e := &executor{device: &deviceRuntime{}}
+	if _, _, err := e.dispatchStep(context.Background(), eosartifact.Step{Kind: eosartifact.StepConv2D}, eosartifact.ValueType{}, nil); err != nil {
+		t.Fatalf("non-strict step fallback error = %v", err)
 	}
 }
 
