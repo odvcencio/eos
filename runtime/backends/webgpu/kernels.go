@@ -1,7 +1,6 @@
 package webgpu
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
@@ -38,7 +37,7 @@ func BuiltinForStep(kind eosartifact.StepKind) (BuiltinKernel, bool) {
 }
 
 func (k BuiltinKernel) SourceHash() string {
-	sum := sha256.Sum256([]byte(k.Source))
+	sum := cachedWGSLSourceHash(k.Source)
 	return hex.EncodeToString(sum[:])
 }
 

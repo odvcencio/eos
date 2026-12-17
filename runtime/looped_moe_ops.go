@@ -191,11 +191,18 @@ func (h *hostRoutedTQ3) forwardExpert(w *hostRoutedTQ3Expert, layer, id int, inp
 	return nil
 }
 
+var routedTQ3RowScratch = sync.Pool{New: func() any { return make([]byte, 0, 4096) }}
+
 func (h *hostRoutedTQ3) matVec(dst []float32, matrix []byte, input []turboquant.PreparedQuery) {
 	const groupBytes = backend.RoutedTQ3GroupSize * 3 / 8
 	rowBytes := len(input) * groupBytes
 	packed, norms := matrix[:len(dst)*rowBytes], matrix[len(dst)*rowBytes:]
-	rowPacked := make([]byte, rowBytes+len(input)*4)
+	rowPacked := routedTQ3RowScratch.Get().([]byte)
+	if cap(rowPacked) < rowBytes+len(input)*4 {
+		rowPacked = make([]byte, 0, rowBytes+len(input)*4)
+	}
+	rowPacked = rowPacked[:rowBytes+len(input)*4]
+	defer routedTQ3RowScratch.Put(rowPacked[:0])
 	for row := range dst {
 		copy(rowPacked, packed[row*rowBytes:(row+1)*rowBytes])
 		copy(rowPacked[rowBytes:], norms[row*len(input)*4:(row+1)*len(input)*4])

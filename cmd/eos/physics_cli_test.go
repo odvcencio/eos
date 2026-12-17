@@ -1,3 +1,5 @@
+//go:build !noscience
+
 package main
 
 import (

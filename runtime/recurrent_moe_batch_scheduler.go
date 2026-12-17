@@ -210,6 +210,7 @@ type recurrentMoEBatchScheduler struct {
 	gatherTargetLists [][]batchTargetSlot
 	gatherTargetFlat  []batchTargetSlot
 	gatherItems       []backend.RecurrentMoEBatchStepItem
+	gatherErrs        []error
 }
 
 func newRecurrentMoEBatchScheduler(model *RecurrentMoETextModel, exec backend.RecurrentMoEBatchExecutor, maxBatch int, interleavePrefill bool) *recurrentMoEBatchScheduler {
@@ -430,7 +431,9 @@ func (s *recurrentMoEBatchScheduler) run() {
 			admitted, requeue := s.admit(req, len(active), hasMorePending, betweenBlocks)
 			if requeue {
 				s.mu.Lock()
-				s.pending = append([]*recurrentMoEBatchReq{req}, s.pending...)
+				s.pending = append(s.pending, nil)
+				copy(s.pending[1:], s.pending[:len(s.pending)-1])
+				s.pending[0] = req
 				s.mu.Unlock()
 				oomBackoff = len(active) > 0
 				break
@@ -759,7 +762,11 @@ func (s *recurrentMoEBatchScheduler) gatherBatchInputs(active []*recurrentMoEBat
 	}
 
 	if !gatheredViaBatch {
-		errs := make([]error, batch)
+		if cap(s.gatherErrs) < batch {
+			s.gatherErrs = make([]error, batch)
+		}
+		errs := s.gatherErrs[:batch]
+		clear(errs)
 		var wg sync.WaitGroup
 		for b, req := range active {
 			wg.Go(func() {
@@ -789,6 +796,7 @@ func (s *recurrentMoEBatchScheduler) gatherBatchInputs(active []*recurrentMoEBat
 			})
 		}
 		wg.Wait()
+		s.gatherErrs = errs
 		for _, err := range errs {
 			if err != nil {
 				return nil, err

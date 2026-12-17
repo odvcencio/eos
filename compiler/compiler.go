@@ -64,13 +64,14 @@ func Build(src []byte, opts Options) (*Bundle, error) {
 	if len(diags) > 0 {
 		return nil, &DiagnosticsError{Diagnostics: diags}
 	}
-	if sema := semanticDiagnostics(file); len(sema) > 0 {
+	env := newModuleTypeEnv(file)
+	if sema := semanticDiagnosticsWithEnv(file, env); len(sema) > 0 {
 		return nil, &DiagnosticsError{Diagnostics: sema}
 	}
 
 	h := lowerHIR(file)
-	m := lowerMIR(file)
-	l, err := lowerLIR(file, h, m)
+	m := lowerMIRWithEnv(file, env)
+	l, err := lowerLIRWithEnv(file, h, m, env)
 	if err != nil {
 		return nil, err
 	}
@@ -121,9 +122,12 @@ func lowerHIR(file *syntax.File) *hir.Module {
 }
 
 func lowerMIR(file *syntax.File) *mir.Module {
+	return lowerMIRWithEnv(file, newModuleTypeEnv(file))
+}
+
+func lowerMIRWithEnv(file *syntax.File, env moduleTypeEnv) *mir.Module {
 	mod := &mir.Module{Name: file.ModuleName}
 	kernels := callableNameSet(file, syntax.CallableKernel)
-	env := newModuleTypeEnv(file)
 	for _, decl := range file.Decls {
 		callable, ok := decl.(*syntax.CallableDecl)
 		if !ok {
@@ -146,6 +150,10 @@ func lowerMIR(file *syntax.File) *mir.Module {
 }
 
 func lowerLIR(file *syntax.File, h *hir.Module, m *mir.Module) (*lir.Plan, error) {
+	return lowerLIRWithEnv(file, h, m, newModuleTypeEnv(file))
+}
+
+func lowerLIRWithEnv(file *syntax.File, h *hir.Module, m *mir.Module, env moduleTypeEnv) (*lir.Plan, error) {
 	if h == nil || m == nil {
 		return nil, fmt.Errorf("lowerLIR requires non-nil HIR and MIR modules")
 	}
@@ -162,7 +170,6 @@ func lowerLIR(file *syntax.File, h *hir.Module, m *mir.Module) (*lir.Plan, error
 			Trainable: param.Trainable,
 		})
 	}
-	env := newModuleTypeEnv(file)
 	kernelNames := callableNameSet(file, syntax.CallableKernel)
 	kernelSeen := map[string]bool{}
 	for _, decl := range file.Decls {

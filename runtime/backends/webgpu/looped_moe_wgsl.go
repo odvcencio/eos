@@ -1,7 +1,6 @@
 package webgpu
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 )
 
@@ -26,7 +25,7 @@ type LoopedMoEWGSLShader struct {
 
 // SourceHash returns source SHA-256 hex.
 func (s LoopedMoEWGSLShader) SourceHash() string {
-	sum := sha256.Sum256([]byte(s.Source))
+	sum := cachedWGSLSourceHash(s.Source)
 	return hex.EncodeToString(sum[:])
 }
 

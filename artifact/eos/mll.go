@@ -448,7 +448,12 @@ func WriteFile(path string, m *Module) error {
 }
 
 func encodeHeadSection(head mll.HeadSection) ([]byte, []byte, error) {
+	// HEAD has a fixed header plus fixed-size metadata entries; size the buffer
+	// from the known entry count to avoid incremental growth.
+	const headHeaderBytes = 16
+	const headMetadataBytes = 24
 	var body bytes.Buffer
+	body.Grow(headHeaderBytes + len(head.Metadata)*headMetadataBytes)
 	if err := head.Write(&body); err != nil {
 		return nil, nil, err
 	}
@@ -456,7 +461,10 @@ func encodeHeadSection(head mll.HeadSection) ([]byte, []byte, error) {
 }
 
 func encodeSection(write func(io.Writer) error) ([]byte, error) {
+	// Encoding writes variable section payloads whose exact size is not known
+	// here; use a small initial reservation to reduce repeated buffer growth.
 	var body bytes.Buffer
+	body.Grow(256)
 	if err := write(&body); err != nil {
 		return nil, err
 	}

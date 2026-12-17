@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // TQ3LogNormLUT describes a 1-byte logarithmic encoding of TQ3 row-group
@@ -97,12 +98,18 @@ func (l TQ3LogNormLUT) Encode(norm float32) byte {
 }
 
 // Table returns all 256 decoded norms, indexed by code.
+var tq3NormTableCache sync.Map
+
 func (l TQ3LogNormLUT) Table() [256]float32 {
+	if cached, ok := tq3NormTableCache.Load(l); ok {
+		return cached.([256]float32)
+	}
 	var table [256]float32
 	for i := 1; i < 256; i++ {
 		table[i] = l.Decode(byte(i))
 	}
-	return table
+	actual, _ := tq3NormTableCache.LoadOrStore(l, table)
+	return actual.([256]float32)
 }
 
 // TQ3LogNormLUTFromEnv returns the calibrated LUT when

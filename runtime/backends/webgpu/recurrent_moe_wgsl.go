@@ -1,7 +1,6 @@
 package webgpu
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 )
 
@@ -26,7 +25,7 @@ type RecurrentMoEWGSLKernel struct {
 
 // SourceHash returns the SHA-256 hex digest of the WGSL shader source.
 func (k RecurrentMoEWGSLKernel) SourceHash() string {
-	sum := sha256.Sum256([]byte(k.Source))
+	sum := cachedWGSLSourceHash(k.Source)
 	return hex.EncodeToString(sum[:])
 }
 

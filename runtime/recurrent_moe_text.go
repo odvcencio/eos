@@ -275,11 +275,17 @@ func (m *RecurrentMoETextModel) MaxResidentContext() int {
 }
 
 type RecurrentMoETextState struct {
-	model    *RecurrentMoETextModel
-	layers   []recurrentMoETextLayerState
-	position int
-	failed   bool
-	draftPre *recurrentMoEDraftPrefetch
+	model     *RecurrentMoETextModel
+	layers    []recurrentMoETextLayerState
+	position  int
+	failed    bool
+	draftPre  *recurrentMoEDraftPrefetch
+	streams   []float32
+	mixed     []float32
+	update    []float32
+	injection []float32
+	rotary    []float32
+	pleRows   []RecurrentMoETensorRow
 }
 
 func NewRecurrentMoETextModel(cfg RecurrentMoETextConfig, read RecurrentMoETensorReader, opts RecurrentMoETextOptions) (*RecurrentMoETextModel, error) {
@@ -503,7 +509,11 @@ func (m *RecurrentMoETextModel) forwardToken(token int, state *RecurrentMoETextS
 	if token < 0 || token >= m.cfg.VocabSize || state.position >= m.cfg.MaxPositions || (logits != nil && len(logits) != m.cfg.VocabSize) {
 		return fmt.Errorf("invalid RecurrentMoE token, position, or logits buffer")
 	}
-	streams := make([]float32, m.cfg.HiddenSize*m.cfg.ResidualStreams)
+	if cap(state.streams) < m.cfg.HiddenSize*m.cfg.ResidualStreams {
+		state.streams = make([]float32, m.cfg.HiddenSize*m.cfg.ResidualStreams)
+	}
+	streams := state.streams[:m.cfg.HiddenSize*m.cfg.ResidualStreams]
+	clear(streams)
 	if err := m.loadResiduals(streams, token); err != nil {
 		return err
 	}
@@ -512,8 +522,21 @@ func (m *RecurrentMoETextModel) forwardToken(token int, state *RecurrentMoETextS
 			return fmt.Errorf("prefetch RecurrentMoE n-gram rows: %w", err)
 		}
 	}
-	mixed, update := make([]float32, m.cfg.HiddenSize), make([]float32, m.cfg.HiddenSize)
-	injection := make([]float32, m.cfg.ResidualStreams)
+	if cap(state.mixed) < m.cfg.HiddenSize {
+		state.mixed = make([]float32, m.cfg.HiddenSize)
+	}
+	mixed := state.mixed[:m.cfg.HiddenSize]
+	if cap(state.update) < m.cfg.HiddenSize {
+		state.update = make([]float32, m.cfg.HiddenSize)
+	}
+	update := state.update[:m.cfg.HiddenSize]
+	if cap(state.injection) < m.cfg.ResidualStreams {
+		state.injection = make([]float32, m.cfg.ResidualStreams)
+	}
+	injection := state.injection[:m.cfg.ResidualStreams]
+	clear(mixed)
+	clear(update)
+	clear(injection)
 	state.failed = true
 	var deviceChoice *int32
 	if device != nil && device.routed != nil {
@@ -549,7 +572,7 @@ func (m *RecurrentMoETextModel) forwardToken(token int, state *RecurrentMoETextS
 }
 
 func (m *RecurrentMoETextModel) stagePLE(token int, state *RecurrentMoETextState) error {
-	var request []RecurrentMoETensorRow
+	request := state.pleRows[:0]
 	for i, layer := range m.layers {
 		if layer.ple == nil {
 			continue
@@ -558,6 +581,7 @@ func (m *RecurrentMoETextModel) stagePLE(token int, state *RecurrentMoETextState
 			request = append(request, layer.ple.embeddingRow(row))
 		}
 	}
+	state.pleRows = request
 	return m.prefetchPLE(request)
 }
 
@@ -592,11 +616,18 @@ func (m *RecurrentMoETextModel) forwardLayers(token int, state *RecurrentMoEText
 }
 
 func (m *RecurrentMoETextModel) forwardRoutedLayers(token int, state *RecurrentMoETextState, streams []float32, device *recurrentMoEDeviceDecode, choice *int32) error {
-	var rotary []float32
+	rotary := state.rotary[:0]
 	if device.rotary != nil {
 		sine, cosine := device.rotary.rotary(state.position)
-		rotary = append(sine, cosine...)
+		need := len(sine) + len(cosine)
+		if cap(rotary) < need {
+			rotary = make([]float32, need)
+		}
+		rotary = rotary[:need]
+		copy(rotary, sine)
+		copy(rotary[len(sine):], cosine)
 	}
+	state.rotary = rotary
 	if len(device.pleLayers) != 0 {
 		const maxWorkers = 4
 		workers := min(maxWorkers, len(device.pleLayers))

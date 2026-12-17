@@ -197,9 +197,14 @@ func (m *Model) ordered(ids []int) []float32 {
 
 func (m *Model) poolOrdered(ids []int, terms *termBuilder) []float32 {
 	out := make([]float32, 512)
+	m.poolOrderedInto(out, ids, terms)
+	return out
+}
+
+func (m *Model) poolOrderedInto(out []float32, ids []int, terms *termBuilder) {
 	n := len(ids)
 	if n == 0 {
-		return out
+		return
 	}
 	p := m.order
 	freq := make(map[int]int, min(n, 64))
@@ -288,5 +293,4 @@ func (m *Model) poolOrdered(ids []int, terms *termBuilder) []float32 {
 			out[i] = float32(x * inv)
 		}
 	}
-	return out
 }

@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 
-	eosartifact "m31labs.dev/eos/artifact/eos"
 	"m31labs.dev/eos/runtime/backend"
 	mll "m31labs.dev/mll"
 )
@@ -975,7 +974,7 @@ func InspectMLLBytes(data []byte) (MLLInfo, error) {
 }
 
 func decodeMLLBytes(data []byte) (*Weights, MLLInfo, error) {
-	if !eosartifact.IsMLLBytes(data) {
+	if len(data) < 4 || data[0] != 'M' || data[1] != 'L' || data[2] != 'L' || (data[3] != 0 && data[3] != 1) {
 		return nil, MLLInfo{}, fmt.Errorf("nedo: input is not a valid MLL container")
 	}
 	reader, err := mll.ReadBytes(data, mll.WithDigestVerification())

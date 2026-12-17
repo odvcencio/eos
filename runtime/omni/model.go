@@ -197,11 +197,21 @@ func halfMagnitude(h uint16) float64 {
 // Embed pools the requested rows, then L2-normalizes.
 // Empty and all-zero inputs produce a zero vector.
 func (m *Model) Embed(text string) []float32 {
+	dim := m.width
+	if m.order != nil {
+		dim = 512
+	}
+	out := make([]float32, dim)
+	m.embedInto(out, text)
+	return out
+}
+
+func (m *Model) embedInto(out []float32, text string) {
 	ids := m.Tokenize(text)
 	if m.order != nil {
-		return m.ordered(ids)
+		m.poolOrderedInto(out, ids, nil)
+		return
 	}
-	out := make([]float32, m.width)
 	plane := m.width / 8
 	stride := m.bits * plane
 	mid := (1 << m.bits) - 1
@@ -239,14 +249,22 @@ func (m *Model) Embed(text string) []float32 {
 			out[i] *= scale
 		}
 	}
-	return out
 }
 
 // EmbedBatch processes each text independently and preserves input order.
 func (m *Model) EmbedBatch(texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return make([][]float32, 0), nil
+	}
+	dim := m.width
+	if m.order != nil {
+		dim = 512
+	}
+	slab := make([]float32, len(texts)*dim)
 	out := make([][]float32, len(texts))
 	for i, s := range texts {
-		out[i] = m.Embed(s)
+		out[i] = slab[i*dim : (i+1)*dim]
+		m.embedInto(out[i], s)
 	}
 	return out, nil
 }

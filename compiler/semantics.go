@@ -26,8 +26,14 @@ func semanticDiagnostics(file *syntax.File) []syntax.Diagnostic {
 	if file == nil {
 		return nil
 	}
+	return semanticDiagnosticsWithEnv(file, newModuleTypeEnv(file))
+}
 
-	env := newModuleTypeEnv(file)
+func semanticDiagnosticsWithEnv(file *syntax.File, env moduleTypeEnv) []syntax.Diagnostic {
+	if file == nil {
+		return nil
+	}
+
 	diags := []syntax.Diagnostic{}
 	decls := map[string]syntax.Span{}
 	for _, decl := range file.Decls {

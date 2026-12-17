@@ -38,6 +38,7 @@ func (fft *inverseCodecFFT) waveform(spectrum []float32, frames int, scratch []f
 	workers := min(frames, runtime.GOMAXPROCS(0))
 	run := func(first, last int) {
 		var bins [codecBins]complex64
+		var groups [codecGroups][codecRadix2]complex64
 		for frame := first; frame < last; frame++ {
 			logMag := spectrum[2*codecBins*frame:][:codecBins]
 			phase := spectrum[2*codecBins*frame+codecBins:][:codecBins]
@@ -46,7 +47,7 @@ func (fft *inverseCodecFFT) waveform(spectrum []float32, frames int, scratch []f
 				mag := min(float32(math.Exp(float64(logMag[i]))), 100)
 				bins[i] = complex(mag*float32(cosine), mag*float32(sine))
 			}
-			fft.frame((*[codecFFTSize]float32)(allSamples[frame*codecFFTSize:]), &bins)
+			fft.frame((*[codecFFTSize]float32)(allSamples[frame*codecFFTSize:]), &bins, &groups)
 		}
 	}
 	if workers <= 1 {
@@ -79,10 +80,14 @@ func (fft *inverseCodecFFT) waveform(spectrum []float32, frames int, scratch []f
 	return output
 }
 
-func (fft *inverseCodecFFT) frame(dst *[codecFFTSize]float32, bins *[codecBins]complex64) {
+func (fft *inverseCodecFFT) frame(dst *[codecFFTSize]float32, bins *[codecBins]complex64, scratch ...*[codecGroups][codecRadix2]complex64) {
+	var local [codecGroups][codecRadix2]complex64
+	groups := &local
+	if len(scratch) != 0 {
+		groups = scratch[0]
+	}
 	// Factor the 1920-point transform into 15 radix-2 transforms of
 	// length 128, followed by the 15-term recombination.
-	var groups [codecGroups][codecRadix2]complex64
 	for residue := range groups {
 		group := &groups[residue]
 		for i := range group {

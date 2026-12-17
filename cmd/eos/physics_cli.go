@@ -1,3 +1,5 @@
+//go:build !noscience
+
 package main
 
 import (
@@ -42,25 +44,25 @@ type pnpVerificationReport struct {
 }
 
 type pbVerificationReport struct {
-	ResidualNorm      float64 `json:"residual_norm"`
-	Objective         float64 `json:"objective"`
-	AdjointGrad       float64 `json:"adjoint_grad"`
-	FDCenteredGrad    float64 `json:"fd_centered_grad"`
-	Diff              float64 `json:"diff"`
-	TaylorRatio       float64 `json:"taylor_ratio"`
-	Passed            bool    `json:"passed"`
+	ResidualNorm   float64 `json:"residual_norm"`
+	Objective      float64 `json:"objective"`
+	AdjointGrad    float64 `json:"adjoint_grad"`
+	FDCenteredGrad float64 `json:"fd_centered_grad"`
+	Diff           float64 `json:"diff"`
+	TaylorRatio    float64 `json:"taylor_ratio"`
+	Passed         bool    `json:"passed"`
 }
 
 type roSpacerVerificationReport struct {
-	PoiseuilleOrders   []float64 `json:"poiseuille_orders"`
-	PoiseuilleMaxDiv   float64   `json:"poiseuille_max_div"`
-	BaseSEC            float64   `json:"base_sec"`
-	OptSEC             float64   `json:"opt_sec"`
-	ReductionPct       float64   `json:"reduction_pct"`
-	BaseCP             float64   `json:"base_cp"`
-	OptCP              float64   `json:"opt_cp"`
-	MaxDiv             float64   `json:"max_div"`
-	Passed             bool      `json:"passed"`
+	PoiseuilleOrders []float64 `json:"poiseuille_orders"`
+	PoiseuilleMaxDiv float64   `json:"poiseuille_max_div"`
+	BaseSEC          float64   `json:"base_sec"`
+	OptSEC           float64   `json:"opt_sec"`
+	ReductionPct     float64   `json:"reduction_pct"`
+	BaseCP           float64   `json:"base_cp"`
+	OptCP            float64   `json:"opt_cp"`
+	MaxDiv           float64   `json:"max_div"`
+	Passed           bool      `json:"passed"`
 }
 
 type oceanVerificationReport struct {

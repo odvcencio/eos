@@ -603,6 +603,22 @@ func (c *DecoderKVCache) Close() {
 	}
 }
 
+func growFloat32Slice(s []float32, need int) []float32 {
+	if cap(s) >= need {
+		return s[:len(s)]
+	}
+	capacity := cap(s) * 2
+	if capacity < 64 {
+		capacity = 64
+	}
+	for capacity < need {
+		capacity *= 2
+	}
+	out := make([]float32, len(s), capacity)
+	copy(out, s)
+	return out
+}
+
 // Append stores one sequence position of K and V for the given layer.
 // k and v must be flattened as [numKVHeads * headDim].
 func (c *DecoderKVCache) Append(layer int, k, v []float32) error {
@@ -628,6 +644,8 @@ func (c *DecoderKVCache) Append(layer int, k, v []float32) error {
 
 	switch c.mode {
 	case KVCacheModeDense:
+		c.denseKeys[layer] = growFloat32Slice(c.denseKeys[layer], len(c.denseKeys[layer])+wantLen)
+		c.denseValues[layer] = growFloat32Slice(c.denseValues[layer], len(c.denseValues[layer])+wantLen)
 		c.denseKeys[layer] = append(c.denseKeys[layer], k...)
 		c.denseValues[layer] = append(c.denseValues[layer], v...)
 	case KVCacheModeTurboQuant:
@@ -732,7 +750,14 @@ func (c *DecoderKVCache) AttendIntoWindow(dst []float32, layer, kvHead int, qVec
 	}
 	attendLen := seqLen - startPos
 	if cap(c.scoresScratch) < attendLen {
-		c.scoresScratch = make([]float32, attendLen)
+		capacity := cap(c.scoresScratch) * 2
+		if capacity < 64 {
+			capacity = 64
+		}
+		for capacity < attendLen {
+			capacity *= 2
+		}
+		c.scoresScratch = make([]float32, capacity)
 	}
 	scores := c.scoresScratch[:attendLen]
 
@@ -790,7 +815,14 @@ func (c *DecoderKVCache) AttendIntoWindow(dst []float32, layer, kvHead int, qVec
 			}
 			ringLen := seqLen - ringStart
 			if cap(c.scoresScratch) < ringLen {
-				c.scoresScratch = make([]float32, ringLen)
+				capacity := cap(c.scoresScratch) * 2
+				if capacity < 64 {
+					capacity = 64
+				}
+				for capacity < ringLen {
+					capacity *= 2
+				}
+				c.scoresScratch = make([]float32, capacity)
 			}
 			rScores := c.scoresScratch[:ringLen]
 			pq := ring.keyQ.PrepareQuery(c.scaledQScratch)

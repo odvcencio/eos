@@ -183,7 +183,8 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 		}
 		outputType := resolveStepOutputType(mod, entry, step, 0, env)
 		if dispatchStep != nil {
-			result, handled, err := dispatchStep(ctx, step, outputType, []*Tensor{lhs, rhs})
+			argsBuf := [2]*Tensor{lhs, rhs}
+			result, handled, err := dispatchStep(ctx, step, outputType, argsBuf[:])
 			if err != nil {
 				return nil, "", err
 			}
@@ -341,7 +342,8 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 		}
 		outputType := resolveStepOutputType(mod, entry, step, 0, env)
 		if dispatchStep != nil {
-			result, handled, err := dispatchStep(ctx, step, outputType, []*Tensor{input})
+			argsBuf := [1]*Tensor{input}
+			result, handled, err := dispatchStep(ctx, step, outputType, argsBuf[:])
 			if err != nil {
 				return nil, "", err
 			}
@@ -372,7 +374,8 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 		}
 		outputType := resolveStepOutputType(mod, entry, step, 0, env)
 		if dispatchStep != nil {
-			result, handled, err := dispatchStep(ctx, step, outputType, []*Tensor{coords, norms})
+			argsBuf := [2]*Tensor{coords, norms}
+			result, handled, err := dispatchStep(ctx, step, outputType, argsBuf[:])
 			if err != nil {
 				return nil, "", err
 			}
@@ -403,7 +406,8 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 		}
 		outputType := resolveStepOutputType(mod, entry, step, 0, env)
 		if dispatchStep != nil {
-			result, handled, err := dispatchStep(ctx, step, outputType, []*Tensor{query, key, value})
+			argsBuf := [3]*Tensor{query, key, value}
+			result, handled, err := dispatchStep(ctx, step, outputType, argsBuf[:])
 			if err != nil {
 				return nil, "", err
 			}
@@ -442,7 +446,8 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 		}
 		outputType := resolveStepOutputType(mod, entry, step, 0, env)
 		if dispatchStep != nil {
-			result, handled, err := dispatchStep(ctx, step, outputType, []*Tensor{query, keyCoords, keyNorms, valueCoords, valueNorms})
+			argsBuf := [5]*Tensor{query, keyCoords, keyNorms, valueCoords, valueNorms}
+			result, handled, err := dispatchStep(ctx, step, outputType, argsBuf[:])
 			if err != nil {
 				return nil, "", err
 			}
@@ -497,7 +502,8 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 		}
 		outputType := resolveStepOutputType(mod, entry, step, 0, env)
 		if dispatchStep != nil {
-			result, handled, err := dispatchStep(ctx, step, outputType, []*Tensor{lhs, rhs})
+			argsBuf := [2]*Tensor{lhs, rhs}
+			result, handled, err := dispatchStep(ctx, step, outputType, argsBuf[:])
 			if err != nil {
 				return nil, "", err
 			}
@@ -556,7 +562,8 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 		}
 		outputType := resolveStepOutputType(mod, entry, step, 0, env)
 		if dispatchStep != nil {
-			result, handled, err := dispatchStep(ctx, step, outputType, []*Tensor{distortion, rate})
+			argsBuf := [2]*Tensor{distortion, rate}
+			result, handled, err := dispatchStep(ctx, step, outputType, argsBuf[:])
 			if err != nil {
 				return nil, "", err
 			}
@@ -1084,7 +1091,7 @@ func tokenInteractTensor(in *Tensor) (*Tensor, error) {
 			prevBase := base + (t-1)*dim
 			rowBase := base + t*dim
 			for d := 0; d < dim; d++ {
-				idx := ((d - 113) % dim + dim) % dim
+				idx := ((d-113)%dim + dim) % dim
 				out.F32[rowBase+d] = in.F32[prevBase+idx] * in.F32[rowBase+d]
 			}
 		}
