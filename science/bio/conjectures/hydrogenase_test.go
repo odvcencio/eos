@@ -4,6 +4,7 @@ import (
 	"math"
 	"testing"
 
+	"m31labs.dev/eos/science/bio/viaalign"
 	"m31labs.dev/eos/science/electrochem"
 )
 
@@ -155,5 +156,109 @@ func TestHydrogenaseValidationAndZeroTarget(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestAnalyzeBindingCleft(t *testing.T) {
+	// Symmetric inner shell at radius 6 A plus two distant residues outside 12 A.
+	chain := &viaalign.Chain{
+		Name:    "hydA_test",
+		ChainID: "A",
+		Residues: []viaalign.Residue{
+			{Name: "ASP", Code: 'D', AuthID: 1, CA: viaalign.Vec3{X: 0, Y: 0, Z: 0}},   // deepest-buried anchor
+			{Name: "GLU", Code: 'E', AuthID: 2, CA: viaalign.Vec3{X: 6, Y: 0, Z: 0}},   // d = 6
+			{Name: "LYS", Code: 'K', AuthID: 3, CA: viaalign.Vec3{X: -6, Y: 0, Z: 0}},  // d = 6
+			{Name: "ARG", Code: 'R', AuthID: 4, CA: viaalign.Vec3{X: 0, Y: 6, Z: 0}},   // d = 6
+			{Name: "HIS", Code: 'H', AuthID: 5, CA: viaalign.Vec3{X: 0, Y: -6, Z: 0}},  // d = 6
+			{Name: "ARG", Code: 'R', AuthID: 6, CA: viaalign.Vec3{X: 0, Y: 0, Z: 20}},  // d = 20 (>12, excluded from RMS)
+			{Name: "ALA", Code: 'A', AuthID: 7, CA: viaalign.Vec3{X: 0, Y: 0, Z: -20}}, // d = 20 (>12, excluded from RMS)
+		},
+	}
+
+	rep, err := AnalyzeBindingCleft(chain)
+	if err != nil {
+		t.Fatalf("AnalyzeBindingCleft: %v", err)
+	}
+	if rep.ChainName != "hydA_test" || rep.NumResidues != 7 {
+		t.Fatalf("unexpected header: %+v", rep)
+	}
+	// 5 atoms within 12 A: distances {0, 6, 6, 6, 6} -> RMS = sqrt(4*36/5)
+	wantRMS := math.Sqrt(4.0 * 36.0 / 5.0)
+	if d := math.Abs(rep.PocketRadiusA - wantRMS); d > 1e-12 {
+		t.Fatalf("PocketRadiusA = %g, want %g", rep.PocketRadiusA, wantRMS)
+	}
+	if rep.AcidicCount != 2 || rep.BasicCount != 3 || rep.HistidineCount != 1 {
+		t.Fatalf("unexpected counts: acidic=%d basic=%d hist=%d", rep.AcidicCount, rep.BasicCount, rep.HistidineCount)
+	}
+	if rep.NetChargeEstimate != 1 {
+		t.Fatalf("NetChargeEstimate = %d, want 1", rep.NetChargeEstimate)
+	}
+
+	// Single-residue chain yields 0 pocket radius.
+	single, err := AnalyzeBindingCleft(&viaalign.Chain{
+		Name:     "single",
+		Residues: []viaalign.Residue{{Name: "GLY", Code: 'G', AuthID: 1, CA: viaalign.Vec3{X: 1, Y: 2, Z: 3}}},
+	})
+	if err != nil {
+		t.Fatalf("single residue: %v", err)
+	}
+	if single.PocketRadiusA != 0 {
+		t.Fatalf("single PocketRadiusA = %g, want 0", single.PocketRadiusA)
+	}
+
+	// Validation errors.
+	if _, err := AnalyzeBindingCleft(nil); err == nil {
+		t.Fatalf("expected error for nil chain")
+	}
+	if _, err := AnalyzeBindingCleft(&viaalign.Chain{Name: "empty"}); err == nil {
+		t.Fatalf("expected error for empty chain")
+	}
+	if _, err := AnalyzeBindingCleft(&viaalign.Chain{
+		Name:     "nan",
+		Residues: []viaalign.Residue{{Name: "ALA", Code: 'A', AuthID: 1, CA: viaalign.Vec3{X: math.NaN()}}},
+	}); err == nil {
+		t.Fatalf("expected error for NaN CA coordinate")
+	}
+}
+
+func TestSimulateSyntrophicButyrateShift(t *testing.T) {
+	pts, err := SimulateSyntrophicButyrateShift()
+	if err != nil {
+		t.Fatalf("SimulateSyntrophicButyrateShift: %v", err)
+	}
+	if len(pts) != 7 {
+		t.Fatalf("got %d points, want 7", len(pts))
+	}
+	if pts[0].PH2 != 1e-1 || pts[len(pts)-1].PH2 != 1e-7 {
+		t.Fatalf("unexpected pH2 range: first=%g last=%g", pts[0].PH2, pts[len(pts)-1].PH2)
+	}
+	for i, pt := range pts {
+		if d := math.Abs((pt.H2ElectronFraction + pt.ButyrateElectronFraction) - 1.0); d > 1e-12 {
+			t.Fatalf("point %d electron balance = %g, want 1", i, pt.H2ElectronFraction+pt.ButyrateElectronFraction)
+		}
+		if i > 0 {
+			prev := pts[i-1]
+			if !(pt.PH2 < prev.PH2) {
+				t.Fatalf("pH2 not decreasing: %g vs %g", pt.PH2, prev.PH2)
+			}
+			if !(pt.NernstShiftV < prev.NernstShiftV) {
+				t.Fatalf("NernstShiftV not decreasing: %g vs %g", pt.NernstShiftV, prev.NernstShiftV)
+			}
+			if !(pt.EffectiveDeltaGKJ < prev.EffectiveDeltaGKJ) {
+				t.Fatalf("EffectiveDeltaGKJ not decreasing: %g vs %g", pt.EffectiveDeltaGKJ, prev.EffectiveDeltaGKJ)
+			}
+			if !(pt.H2ElectronFraction > prev.H2ElectronFraction) {
+				t.Fatalf("H2ElectronFraction not increasing: %g vs %g", pt.H2ElectronFraction, prev.H2ElectronFraction)
+			}
+			if !(pt.ButyrateElectronFraction < prev.ButyrateElectronFraction) {
+				t.Fatalf("ButyrateElectronFraction not decreasing: %g vs %g", pt.ButyrateElectronFraction, prev.ButyrateElectronFraction)
+			}
+		}
+	}
+	if !(pts[0].EffectiveDeltaGKJ > 0) {
+		t.Fatalf("expected pH2=1e-1 to be endergonic, got dG=%g", pts[0].EffectiveDeltaGKJ)
+	}
+	if !(pts[len(pts)-1].EffectiveDeltaGKJ < 0) {
+		t.Fatalf("expected pH2=1e-7 to be exergonic, got dG=%g", pts[len(pts)-1].EffectiveDeltaGKJ)
 	}
 }

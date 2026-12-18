@@ -192,3 +192,52 @@ func TestFastExpNegAccuracy(t *testing.T) {
 		t.Fatalf("max error %g > 1e-4", maxErr)
 	}
 }
+
+func TestAlignFastPathMatchesExactS(t *testing.T) {
+	if got := pairPhiFast32(0, 0); math.Abs(float64(got)-0.2) > 1e-6 {
+		t.Fatalf("pairPhiFast32(0,0) = %v, want 0.2", got)
+	}
+	if got := pairPhiFast32(60, 60); got != 0 {
+		t.Fatalf("pairPhiFast32(60,60) = %v, want 0 above cutoff", got)
+	}
+	for _, tc := range [][2]float32{{5, 5}, {10, 12}, {15, 25}, {30, 32}, {54, 54}} {
+		want := PairPhi(float64(tc[0]), float64(tc[1]))
+		got := float64(pairPhiFast32(tc[0], tc[1]))
+		if math.Abs(got-want) > 2e-4 {
+			t.Fatalf("pairPhiFast32(%v,%v) = %g, want %g", tc[0], tc[1], got, want)
+		}
+	}
+
+	q := makeHelixChain("helix_q", 120, 0, Vec3{}, 0)
+	tgt := makeHelixChain("helix_homolog", 120, 1.3, Vec3{X: 25, Y: -14, Z: 9}, 55)
+	res := Align(q, tgt)
+
+	exactS := ComputeS(q, tgt, res.Pairs)
+	exactZ := ComputeZ(exactS, q.Len(), tgt.Len())
+	if math.Abs(res.S-exactS) > 1e-9 {
+		t.Fatalf("res.S = %.12f, want exact ComputeS = %.12f", res.S, exactS)
+	}
+	if math.Abs(res.Z-exactZ) > 1e-9 {
+		t.Fatalf("res.Z = %.12f, want exact ComputeZ = %.12f", res.Z, exactZ)
+	}
+	if res.Z < 17.0 {
+		t.Fatalf("expected Z >= 17.0 on synthetic homolog, got %.2f (Aligned=%d, RMSD=%.3f)", res.Z, res.Aligned, res.RMSD)
+	}
+	if res.RMSD > 2.1 {
+		t.Fatalf("expected RMSD <= 2.1 on synthetic homolog, got %.3f (Aligned=%d, Z=%.2f)", res.RMSD, res.Aligned, res.Z)
+	}
+	t.Logf("Aligned=%d S=%.4f Z=%.2f RMSD=%.4f", res.Aligned, res.S, res.Z, res.RMSD)
+}
+
+func BenchmarkAlignSynthetic(b *testing.B) {
+	q := makeHelixChain("helix_q", 120, 0, Vec3{}, 0)
+	tgt := makeHelixChain("helix_homolog", 120, 1.3, Vec3{X: 25, Y: -14, Z: 9}, 55)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res := Align(q, tgt)
+		if res.Aligned == 0 {
+			b.Fatal("unexpected empty alignment")
+		}
+	}
+}

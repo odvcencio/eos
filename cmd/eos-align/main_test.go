@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"m31labs.dev/eos/science/bio/viaalign"
 )
 
 func writeSyntheticPDB(t *testing.T, path string, n int, rot float64, shift [3]float64, insertAt int, gz bool) {
@@ -178,5 +180,175 @@ func TestCLISearchRecursiveAndSkipsBadFiles(t *testing.T) {
 	}
 	if !foundHomolog {
 		t.Fatalf("expected gzipped nested homolog in hits, got %+v", hits)
+	}
+}
+
+func TestCLIAlignSuperposeAndMatrix(t *testing.T) {
+	dir := t.TempDir()
+	qPath := filepath.Join(dir, "query.pdb")
+	tPath := filepath.Join(dir, "target.pdb")
+	supPath := filepath.Join(dir, "superposed.pdb")
+	writeSyntheticPDB(t, qPath, 60, 0, [3]float64{0, 0, 0}, 0, false)
+	writeSyntheticPDB(t, tPath, 60, 0.9, [3]float64{12, -7, 5}, 0, false)
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"align", qPath, tPath, "--superpose", supPath, "--matrix", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("align --superpose --matrix --json exited %d: %s", code, errBuf.String())
+	}
+	var res alignOutput
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode align JSON: %v\n%s", err, out.String())
+	}
+	if res.Rotation == nil || res.Shift == nil {
+		t.Fatalf("expected rotation and shift in JSON output, got %+v", res)
+	}
+	if res.CorePairs < 50 || res.CoreRMSD > 0.05 {
+		t.Fatalf("unexpected core fit metrics: pairs=%d rmsd=%.4f", res.CorePairs, res.CoreRMSD)
+	}
+
+	// Verify superposed PDB round-trips and chain B aligns onto chain A.
+	chains, err := viaalign.ParseFile(supPath)
+	if err != nil {
+		t.Fatalf("ParseFile(%s): %v", supPath, err)
+	}
+	if len(chains) != 2 || chains[0].ChainID != "A" || chains[1].ChainID != "B" {
+		t.Fatalf("expected chains A and B in superposed PDB, got %d chains", len(chains))
+	}
+	if chains[0].Len() != 60 || chains[1].Len() != 60 {
+		t.Fatalf("expected 60 residues per chain, got %d and %d", chains[0].Len(), chains[1].Len())
+	}
+	for i := 0; i < 60; i++ {
+		qa, qb := chains[0].Residues[i].CA, chains[1].Residues[i].CA
+		dx, dy, dz := qa.X-qb.X, qa.Y-qb.Y, qa.Z-qb.Z
+		if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d > 0.05 {
+			t.Fatalf("residue %d superposed distance %.4f > 0.05", i, d)
+		}
+	}
+
+	// Verify text mode prints rotation, shift, core_pairs, and core_rmsd.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"align", "--matrix", qPath, tPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("align --matrix text exited %d: %s", code, errBuf.String())
+	}
+	text := out.String()
+	for _, want := range []string{"rotation:", "shift:", "core_pairs=", "core_rmsd="} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("align --matrix text missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestCLIReverseCheckSuperposeAndMatrix(t *testing.T) {
+	dir := t.TempDir()
+	qPath := filepath.Join(dir, "query.pdb")
+	tPath := filepath.Join(dir, "target.pdb")
+	supPath := filepath.Join(dir, "rev_superposed.pdb")
+	writeSyntheticPDB(t, qPath, 60, 0, [3]float64{0, 0, 0}, 0, false)
+	writeSyntheticPDB(t, tPath, 60, 0.7, [3]float64{8, 4, -6}, 0, false)
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"reverse-check", "--superpose", supPath, "--matrix", "--json", qPath, tPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("reverse-check --superpose --matrix --json exited %d: %s", code, errBuf.String())
+	}
+	var rc reverseCheckOutput
+	if err := json.Unmarshal(out.Bytes(), &rc); err != nil {
+		t.Fatalf("decode reverse-check JSON: %v\n%s", err, out.String())
+	}
+	if rc.Forward.Rotation == nil || rc.Forward.Shift == nil {
+		t.Fatalf("expected forward rotation and shift in JSON output, got %+v", rc.Forward)
+	}
+	if rc.Reversed.Rotation == nil || rc.Reversed.Shift == nil {
+		t.Fatalf("expected reversed rotation and shift in JSON output, got %+v", rc.Reversed)
+	}
+	if rc.Forward.CorePairs < 50 || rc.Forward.CoreRMSD > 0.05 {
+		t.Fatalf("unexpected forward core fit: pairs=%d rmsd=%.4f", rc.Forward.CorePairs, rc.Forward.CoreRMSD)
+	}
+
+	raw, err := os.ReadFile(supPath)
+	if err != nil {
+		t.Fatalf("read superposed PDB: %v", err)
+	}
+	if !strings.Contains(string(raw), "REMARK") || !strings.Contains(string(raw), "TER") || !strings.Contains(string(raw), "END") {
+		t.Fatalf("superposed PDB missing expected records:\n%s", string(raw))
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"reverse-check", qPath, tPath, "--matrix"}, &out, &errBuf); code != 0 {
+		t.Fatalf("reverse-check --matrix text exited %d: %s", code, errBuf.String())
+	}
+	text := out.String()
+	for _, want := range []string{"forward\t", "reversed\t", "rotation:", "shift:", "core_pairs=", "core_rmsd="} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("reverse-check --matrix text missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestCLIBatchScore(t *testing.T) {
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	qPath := filepath.Join(dir, "query.pdb")
+	writeSyntheticPDB(t, qPath, 40, 0, [3]float64{0, 0, 0}, 0, false)
+	exactPath := filepath.Join(dbDir, "exact.pdb")
+	writeSyntheticPDB(t, exactPath, 40, 0.5, [3]float64{10, -4, 3}, 0, false)
+	longerPath := filepath.Join(dbDir, "longer.pdb.gz")
+	writeSyntheticPDB(t, longerPath, 55, 0.9, [3]float64{-6, 2, 1}, 0, true)
+	shortPath := filepath.Join(dbDir, "short.pdb")
+	writeSyntheticPDB(t, shortPath, 20, 0.0, [3]float64{0, 0, 0}, 0, false)
+
+	// Reference scores from BatchDALIScoreCPU over eligible chains.
+	qChains, err := viaalign.ParseFile(qPath)
+	if err != nil {
+		t.Fatalf("parse query: %v", err)
+	}
+	exactChains, err := viaalign.ParseFile(exactPath)
+	if err != nil {
+		t.Fatalf("parse exact: %v", err)
+	}
+	wantScores, err := viaalign.BatchDALIScoreCPU(qChains[0], exactChains, 30)
+	if err != nil {
+		t.Fatalf("BatchDALIScoreCPU: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"batch-score", qPath, dbDir, "--length", "30", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("batch-score --json exited %d: %s", code, errBuf.String())
+	}
+	var results []batchScoreOutput
+	if err := json.Unmarshal(out.Bytes(), &results); err != nil {
+		t.Fatalf("decode batch-score JSON: %v\n%s", err, out.String())
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected 2 eligible targets (short.pdb skipped), got %d: %+v", len(results), results)
+	}
+	foundExact := false
+	for _, r := range results {
+		if r.Length != 30 {
+			t.Fatalf("expected length 30, got %+v", r)
+		}
+		if r.Target == "short_A" {
+			t.Fatalf("short_A should have been filtered out: %+v", results)
+		}
+		if r.Target == "exact_A" {
+			foundExact = true
+			if math.Abs(r.Score-wantScores[0]) > 1e-6 {
+				t.Fatalf("exact_A score = %.6f, want %.6f", r.Score, wantScores[0])
+			}
+		}
+	}
+	if !foundExact {
+		t.Fatalf("exact_A missing from batch-score output: %+v", results)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"batch-score", qPath, dbDir, "--length", "30"}, &out, &errBuf); code != 0 {
+		t.Fatalf("batch-score text exited %d: %s", code, errBuf.String())
+	}
+	text := out.String()
+	if !strings.Contains(text, "exact_A\tlen=30\tscore=") || !strings.Contains(text, "longer_A\tlen=30\tscore=") {
+		t.Fatalf("unexpected batch-score text output: %q", text)
 	}
 }

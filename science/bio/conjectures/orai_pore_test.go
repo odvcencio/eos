@@ -1,8 +1,11 @@
 package conjectures
 
 import (
+	"fmt"
 	"math"
 	"testing"
+
+	"m31labs.dev/eos/science/bio/viaalign"
 )
 
 func TestSweepOraiPoreRegimes(t *testing.T) {
@@ -119,5 +122,193 @@ func TestEvaluateOraiPoreValidation(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func makeSyntheticHexamer(radius, zOffset float64, gateResID int, tiltAxis [3]float64, origin [3]float64) []*viaalign.Chain {
+	// Normalize axis and construct orthonormal basis (u, v, axis).
+	an := math.Sqrt(tiltAxis[0]*tiltAxis[0] + tiltAxis[1]*tiltAxis[1] + tiltAxis[2]*tiltAxis[2])
+	axis := [3]float64{tiltAxis[0] / an, tiltAxis[1] / an, tiltAxis[2] / an}
+	ref := [3]float64{1, 0, 0}
+	if math.Abs(axis[0]) > 0.9 {
+		ref = [3]float64{0, 1, 0}
+	}
+	// u = normalize(ref x axis)
+	ux := ref[1]*axis[2] - ref[2]*axis[1]
+	uy := ref[2]*axis[0] - ref[0]*axis[2]
+	uz := ref[0]*axis[1] - ref[1]*axis[0]
+	un := math.Sqrt(ux*ux + uy*uy + uz*uz)
+	u := [3]float64{ux / un, uy / un, uz / un}
+	// v = axis x u
+	v := [3]float64{
+		axis[1]*u[2] - axis[2]*u[1],
+		axis[2]*u[0] - axis[0]*u[2],
+		axis[0]*u[1] - axis[1]*u[0],
+	}
+
+	chains := make([]*viaalign.Chain, 6)
+	for i := 0; i < 6; i++ {
+		theta := float64(i) * (2.0 * math.Pi / 6.0)
+		ct, st := math.Cos(theta), math.Sin(theta)
+		px := origin[0] + radius*(ct*u[0]+st*v[0]) + zOffset*axis[0]
+		py := origin[1] + radius*(ct*u[1]+st*v[1]) + zOffset*axis[1]
+		pz := origin[2] + radius*(ct*u[2]+st*v[2]) + zOffset*axis[2]
+		chains[i] = &viaalign.Chain{
+			ChainID: fmt.Sprintf("%c", 'A'+i),
+			Residues: []viaalign.Residue{
+				{Name: "GLU", Code: 'E', AuthID: gateResID, CA: viaalign.Vec3{X: px, Y: py, Z: pz}},
+				{Name: "VAL", Code: 'V', AuthID: gateResID + 1, CA: viaalign.Vec3{X: px + 2*axis[0], Y: py + 2*axis[1], Z: pz + 2*axis[2]}},
+			},
+		}
+	}
+	return chains
+}
+
+func TestAnalyzeOraiChannelGeometry(t *testing.T) {
+	const (
+		gateID       = 106
+		closedRadius = 3.2
+		openRadius   = 5.8
+	)
+	origin := [3]float64{10.5, -4.2, 7.1}
+	closedChains := makeSyntheticHexamer(closedRadius, 0.0, gateID, [3]float64{0, 0, 1}, origin)
+	openChains := makeSyntheticHexamer(openRadius, 0.0, gateID, [3]float64{0, 0, 1}, origin)
+
+	closed, err := AnalyzeOraiChannelGeometry(closedChains, []int{gateID})
+	if err != nil {
+		t.Fatalf("closed geometry: %v", err)
+	}
+	if closed.NumSubunits != 6 {
+		t.Fatalf("closed NumSubunits = %d, want 6", closed.NumSubunits)
+	}
+	if len(closed.GateResidueIDs) != 1 || closed.GateResidueIDs[0] != gateID {
+		t.Fatalf("closed GateResidueIDs = %v, want [%d]", closed.GateResidueIDs, gateID)
+	}
+	if d := math.Abs(closed.MeanRadiusA - closedRadius); d > 1e-12 {
+		t.Fatalf("closed MeanRadiusA = %g, want %g", closed.MeanRadiusA, closedRadius)
+	}
+	if d := math.Abs(closed.MinRadiusA - closedRadius); d > 1e-12 {
+		t.Fatalf("closed MinRadiusA = %g, want %g", closed.MinRadiusA, closedRadius)
+	}
+	if d := math.Abs(closed.MaxRadiusA - closedRadius); d > 1e-12 {
+		t.Fatalf("closed MaxRadiusA = %g, want %g", closed.MaxRadiusA, closedRadius)
+	}
+	for k := 0; k < 3; k++ {
+		if d := math.Abs(closed.AxisPoint[k] - origin[k]); d > 1e-12 {
+			t.Fatalf("closed AxisPoint[%d] = %g, want %g", k, closed.AxisPoint[k], origin[k])
+		}
+	}
+	if d := math.Abs(math.Abs(closed.AxisDir[2]) - 1.0); d > 1e-12 {
+		t.Fatalf("closed AxisDir = %v, want Z-aligned", closed.AxisDir)
+	}
+
+	open, err := AnalyzeOraiChannelGeometry(openChains, []int{gateID})
+	if err != nil {
+		t.Fatalf("open geometry: %v", err)
+	}
+	if d := math.Abs(open.MeanRadiusA - openRadius); d > 1e-12 {
+		t.Fatalf("open MeanRadiusA = %g, want %g", open.MeanRadiusA, openRadius)
+	}
+	if !(open.MeanRadiusA > closed.MeanRadiusA) {
+		t.Fatalf("expected open radius (%g) > closed radius (%g)", open.MeanRadiusA, closed.MeanRadiusA)
+	}
+
+	// Tilted hexamer should recover exact radius and symmetry axis direction.
+	tilt := [3]float64{1.0, 2.0, 2.0}
+	tiltNorm := 3.0
+	tiltedChains := makeSyntheticHexamer(openRadius, 1.5, gateID, tilt, origin)
+	tilted, err := AnalyzeOraiChannelGeometry(tiltedChains, []int{gateID})
+	if err != nil {
+		t.Fatalf("tilted geometry: %v", err)
+	}
+	if d := math.Abs(tilted.MeanRadiusA - openRadius); d > 1e-11 {
+		t.Fatalf("tilted MeanRadiusA = %g, want %g", tilted.MeanRadiusA, openRadius)
+	}
+	dot := math.Abs(tilted.AxisDir[0]*tilt[0]/tiltNorm + tilted.AxisDir[1]*tilt[1]/tiltNorm + tilted.AxisDir[2]*tilt[2]/tiltNorm)
+	if math.Abs(dot-1.0) > 1e-11 {
+		t.Fatalf("tilted AxisDir %v not aligned with %v (|dot|=%g)", tilted.AxisDir, tilt, dot)
+	}
+
+	// Collinear centroids should fall back to Z-axis without error.
+	collinear := make([]*viaalign.Chain, 3)
+	for i := 0; i < 3; i++ {
+		collinear[i] = &viaalign.Chain{
+			ChainID:  fmt.Sprintf("%c", 'A'+i),
+			Residues: []viaalign.Residue{{AuthID: gateID, CA: viaalign.Vec3{X: float64(i) * 2.0, Y: 0, Z: 0}}},
+		}
+	}
+	colGeom, err := AnalyzeOraiChannelGeometry(collinear, []int{gateID})
+	if err != nil {
+		t.Fatalf("collinear geometry: %v", err)
+	}
+	if colGeom.AxisDir != [3]float64{0, 0, 1} {
+		t.Fatalf("collinear AxisDir = %v, want [0 0 1]", colGeom.AxisDir)
+	}
+
+	// Validation errors.
+	if _, err := AnalyzeOraiChannelGeometry(closedChains[:2], []int{gateID}); err == nil {
+		t.Fatalf("expected error for <3 chains")
+	}
+	if _, err := AnalyzeOraiChannelGeometry(closedChains, nil); err == nil {
+		t.Fatalf("expected error for empty gateResidueIDs")
+	}
+	if _, err := AnalyzeOraiChannelGeometry(closedChains, []int{999}); err == nil {
+		t.Fatalf("expected error for unmatched gateResidueIDs")
+	}
+}
+
+func TestEvaluateOraiPNPFlux(t *testing.T) {
+	charges := []float64{-2.0, -0.5, 0.0, 0.5, 2.0}
+	results := make([]OraiPNPResult, len(charges))
+	for i, q := range charges {
+		res, err := EvaluateOraiPNPFlux(q)
+		if err != nil {
+			t.Fatalf("EvaluateOraiPNPFlux(%g): %v", q, err)
+		}
+		if res.FixedCharge != q {
+			t.Fatalf("FixedCharge = %g, want %g", res.FixedCharge, q)
+		}
+		if !res.Converged {
+			t.Fatalf("q=%g did not converge: %+v", q, res)
+		}
+		if !(res.ResidualNorm < 1e-10) {
+			t.Fatalf("q=%g ResidualNorm = %g, want < 1e-10", q, res.ResidualNorm)
+		}
+		if !(res.MaxEqFlux < 1e-10) {
+			t.Fatalf("q=%g MaxEqFlux = %g, want < 1e-10", q, res.MaxEqFlux)
+		}
+		results[i] = res
+	}
+
+	// Zero fixed charge yields flat unit concentrations.
+	neutral := results[2]
+	if math.Abs(neutral.PosConcMean-1.0) > 1e-12 || math.Abs(neutral.NegConcMean-1.0) > 1e-12 {
+		t.Fatalf("neutral means = (%g, %g), want (1, 1)", neutral.PosConcMean, neutral.NegConcMean)
+	}
+
+	// Fixed-charge sensitivity: negative charge enriches cations (PosConcMean > NegConcMean),
+	// positive charge enriches anions (NegConcMean > PosConcMean), and means are strictly monotonic.
+	if !(results[0].PosConcMean > results[0].NegConcMean) {
+		t.Fatalf("negative fixed charge should enrich cations: %+v", results[0])
+	}
+	if !(results[4].NegConcMean > results[4].PosConcMean) {
+		t.Fatalf("positive fixed charge should enrich anions: %+v", results[4])
+	}
+	for i := 1; i < len(results); i++ {
+		if !(results[i].PosConcMean < results[i-1].PosConcMean) {
+			t.Fatalf("PosConcMean should decrease with fixedCharge: q=%g (%g) vs q=%g (%g)",
+				charges[i], results[i].PosConcMean, charges[i-1], results[i-1].PosConcMean)
+		}
+		if !(results[i].NegConcMean > results[i-1].NegConcMean) {
+			t.Fatalf("NegConcMean should increase with fixedCharge: q=%g (%g) vs q=%g (%g)",
+				charges[i], results[i].NegConcMean, charges[i-1], results[i-1].NegConcMean)
+		}
+	}
+
+	// Non-finite input validation.
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := EvaluateOraiPNPFlux(bad); err == nil {
+			t.Fatalf("expected error for non-finite fixedCharge %g", bad)
+		}
 	}
 }

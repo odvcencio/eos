@@ -74,16 +74,23 @@ func MeanScore(L float64) float64 {
 }
 
 const (
-	fastExpMax   = 16.0
-	fastExpBins  = 1024
-	fastExpScale = fastExpBins / fastExpMax
+	fastExpMax        = 16.0
+	fastExpBins       = 1024
+	fastExpScale      = fastExpBins / fastExpMax
+	pairPhiCutoff32   = float32(55.0)
+	pairPhiSumScale32 = float32(fastExpScale / 1600.0)
 )
 
-var fastExpTable [fastExpBins + 1]float64
+var (
+	fastExpTable   [fastExpBins + 1]float64
+	fastExpTable32 [fastExpBins + 1]float32
+)
 
 func init() {
 	for i := 0; i <= fastExpBins; i++ {
-		fastExpTable[i] = math.Exp(-float64(i) / fastExpScale)
+		v := math.Exp(-float64(i) / fastExpScale)
+		fastExpTable[i] = v
+		fastExpTable32[i] = float32(v)
 	}
 }
 
@@ -122,6 +129,46 @@ func pairPhiFast(a, b float64) float64 {
 		return 0.2
 	}
 	return (0.2 - math.Abs(a-b)/mean) * fastExpNeg((mean*mean)/400.0)
+}
+
+// pairPhiFast32 approximates PairPhi in float32 using a fast distance cutoff
+// (mean > 55.0 => exp(-55^2/400) < 5.2e-4) and fastExpTable32.
+func pairPhiFast32(a, b float32) float32 {
+	sum := a + b
+	if sum <= 0 {
+		return 0.2
+	}
+	if sum > 2*pairPhiCutoff32 {
+		return 0
+	}
+	diff := a - b
+	if diff < 0 {
+		diff = -diff
+	}
+	// 0 < sum <= 110.0 => 0 < pos <= 484.0 < fastExpBins (1024), so no range clamps needed.
+	pos := (sum * sum) * pairPhiSumScale32
+	idx := int(pos)
+	t0 := fastExpTable32[idx]
+	return (0.2 - 2*diff/sum) * (t0 + (pos-float32(idx))*(fastExpTable32[idx+1]-t0))
+}
+
+type alignScratch struct {
+	weights []float32
+	dp      []float32
+	bt      []byte
+	dq32    []float32
+	dt32    []float32
+}
+
+func newAlignScratch(nq, nt int) *alignScratch {
+	dpCells := (nq + 1) * (nt + 1)
+	return &alignScratch{
+		weights: make([]float32, nq*nt),
+		dp:      make([]float32, dpCells),
+		bt:      make([]byte, dpCells),
+		dq32:    make([]float32, nq*nq),
+		dt32:    make([]float32, nt*nt),
+	}
 }
 
 func distMatrix(c *Chain) []float64 {
@@ -230,16 +277,26 @@ func Align(query, target *Chain) Result {
 
 	dq := distMatrix(query)
 	dt := distMatrix(target)
+	scratch := newAlignScratch(nq, nt)
+	for i, v := range dq {
+		scratch.dq32[i] = float32(v)
+	}
+	for i, v := range dt {
+		scratch.dt32[i] = float32(v)
+	}
 	descQ := localDescriptor(dq, nq)
 	descT := localDescriptor(dt, nt)
 
-	// Build initial similarity matrix from local distance-matrix profiles.
-	sim := make([]float64, nq*nt)
+	// Build initial similarity matrix from local distance-matrix profiles, reusing scratch.weights.
+	sim := scratch.weights
 	for i := 0; i < nq; i++ {
 		for j := 0; j < nt; j++ {
-			sim[i*nt+j] = descSim(descQ[i], descT[j])
+			sim[i*nt+j] = float32(descSim(descQ[i], descT[j]))
 		}
 	}
+	// Run both descriptor-based DP seeds before refineDALI overwrites scratch.weights.
+	globalSeed := globalDP(sim, nq, nt, -0.8, -0.2, scratch)
+	localSeed := localSW(sim, nq, nt, -1.2, -0.25, scratch)
 
 	var bestPairs []Pair
 	bestS := math.Inf(-1)
@@ -247,7 +304,7 @@ func Align(query, target *Chain) Result {
 		if len(seed) < 4 {
 			return
 		}
-		pairs, s := refineDALI(dq, nq, dt, nt, seed, 8)
+		pairs, s := refineDALI(dq, nq, dt, nt, seed, 8, scratch)
 		if len(pairs) > 0 && s > bestS {
 			bestS = s
 			bestPairs = pairs
@@ -255,17 +312,17 @@ func Align(query, target *Chain) Result {
 	}
 
 	// Seed 1: Global order-preserving DP on local distance descriptors.
-	tryCandidate(globalDP(sim, nq, nt, -0.8, -0.2))
+	tryCandidate(globalSeed)
 	// Seed 2: Local Smith-Waterman DP on local distance descriptors (catches domain swaps/inserts).
-	tryCandidate(localSW(sim, nq, nt, -1.2, -0.25))
+	tryCandidate(localSeed)
 	// Seed 3: Best sliding 8-residue fragment pair seeds by raw distance-matrix RMSD.
-	for _, frag := range topFragmentSeeds(dq, nq, dt, nt, 8, 6) {
+	for _, frag := range topFragmentSeeds(scratch.dq32, nq, scratch.dt32, nt, 8, 6) {
 		tryCandidate(frag)
 	}
 
-	// Polish: trim pairs/short runs whose marginal contribution harms S, then refill gaps.
+	// Polish: trim pairs/short runs whose marginal contribution harms S, then recompute exact S.
 	if len(bestPairs) > 0 {
-		bestPairs = polishPairs(dq, nq, dt, nt, bestPairs)
+		bestPairs = polishPairs(scratch.dq32, nq, scratch.dt32, nt, bestPairs)
 		bestS = computeSWithDist(dq, nq, dt, nt, bestPairs)
 	}
 
@@ -306,22 +363,24 @@ func Align(query, target *Chain) Result {
 	return res
 }
 
-func topFragmentSeeds(dq []float64, nq int, dt []float64, nt int, win, kBest int) [][]Pair {
+func topFragmentSeeds(dq32 []float32, nq int, dt32 []float32, nt int, win, kBest int) [][]Pair {
 	if nq < win || nt < win {
 		return nil
 	}
 	type cand struct {
 		i, j  int
-		score float64
+		score float32
 	}
 	var cands []cand
 	step := 3
 	for i := 0; i+win <= nq; i += step {
 		for j := 0; j+win <= nt; j += step {
-			sum := 0.0
+			sum := float32(0)
 			for a := 0; a < win; a++ {
+				qi := dq32[(i+a)*nq:]
+				tj := dt32[(j+a)*nt:]
 				for b := a + 1; b < win; b++ {
-					sum += pairPhiFast(dq[(i+a)*nq+(i+b)], dt[(j+a)*nt+(j+b)])
+					sum += pairPhiFast32(qi[i+b], tj[j+b])
 				}
 			}
 			cands = append(cands, cand{i: i, j: j, score: sum})
@@ -353,11 +412,13 @@ func topFragmentSeeds(dq []float64, nq int, dt []float64, nt int, win, kBest int
 	return out
 }
 
-func refineDALI(dq []float64, nq int, dt []float64, nt int, seed []Pair, rounds int) ([]Pair, float64) {
+func refineDALI(dq []float64, nq int, dt []float64, nt int, seed []Pair, rounds int, scratch *alignScratch) ([]Pair, float64) {
 	cur := seed
 	bestPairs := seed
 	bestS := computeSWithDist(dq, nq, dt, nt, seed)
-	weights := make([]float64, nq*nt)
+	weights := scratch.weights
+	dq32 := scratch.dq32
+	dt32 := scratch.dt32
 
 	for r := 0; r < rounds; r++ {
 		// Frozen-approximation cell weight: gain of adding (i, j) against current pairs.
@@ -366,25 +427,25 @@ func refineDALI(dq []float64, nq int, dt []float64, nt int, seed []Pair, rounds 
 		if m > 48 {
 			stride = 2
 		}
-		scale := float64(stride)
+		twoScale := float32(2 * stride)
 		for i := 0; i < nq; i++ {
-			qi := dq[i*nq : (i+1)*nq]
+			qi := dq32[i*nq : (i+1)*nq]
 			row := weights[i*nt : (i+1)*nt]
 			for j := 0; j < nt; j++ {
-				tj := dt[j*nt : (j+1)*nt]
-				w := 0.2
+				tj := dt32[j*nt : (j+1)*nt]
+				w := float32(0.2)
 				for k := 0; k < m; k += stride {
 					p := cur[k]
 					if p.Q == i || p.T == j {
 						continue
 					}
-					w += 2.0 * scale * pairPhiFast(qi[p.Q], tj[p.T])
+					w += twoScale * pairPhiFast32(qi[p.Q], tj[p.T])
 				}
 				row[j] = w
 			}
 		}
 		// Order-preserving DP with small gap penalty encouraging contiguous runs.
-		next := globalDP(weights, nq, nt, -0.0, -0.0)
+		next := globalDP(weights, nq, nt, 0, 0, scratch)
 		if len(next) == 0 {
 			break
 		}
@@ -405,7 +466,7 @@ func refineDALI(dq []float64, nq int, dt []float64, nt int, seed []Pair, rounds 
 	return bestPairs, bestS
 }
 
-func polishPairs(dq []float64, nq int, dt []float64, nt int, pairs []Pair) []Pair {
+func polishPairs(dq32 []float32, nq int, dt32 []float32, nt int, pairs []Pair) []Pair {
 	cur := append([]Pair(nil), pairs...)
 	// Drop individual pairs whose net contribution to S is strongly negative.
 	for iter := 0; iter < len(pairs)/4+8; iter++ {
@@ -413,14 +474,16 @@ func polishPairs(dq []float64, nq int, dt []float64, nt int, pairs []Pair) []Pai
 			break
 		}
 		worstIdx := -1
-		worstVal := -0.05
+		worstVal := float32(-0.05)
 		for i, pi := range cur {
-			contrib := 0.2
+			contrib := float32(0.2)
+			qi := dq32[pi.Q*nq : (pi.Q+1)*nq]
+			ti := dt32[pi.T*nt : (pi.T+1)*nt]
 			for j, pj := range cur {
 				if i == j {
 					continue
 				}
-				contrib += 2.0 * pairPhiFast(dq[pi.Q*nq+pj.Q], dt[pi.T*nt+pj.T])
+				contrib += 2.0 * pairPhiFast32(qi[pj.Q], ti[pj.T])
 			}
 			if contrib < worstVal {
 				worstVal = contrib
@@ -435,34 +498,43 @@ func polishPairs(dq []float64, nq int, dt []float64, nt int, pairs []Pair) []Pai
 	return cur
 }
 
-func globalDP(score []float64, nq, nt int, gapOpen, gapExt float64) []Pair {
+func globalDP(score []float32, nq, nt int, gapOpen, gapExt float32, scratch *alignScratch) []Pair {
 	// Standard order-preserving maximum-weight increasing alignment (skipping negative cells).
 	w := nt + 1
-	dp := make([]float64, (nq+1)*w)
-	bt := make([]byte, (nq+1)*w) // 1: diag, 2: up, 3: left
+	dp := scratch.dp[:(nq+1)*w]
+	bt := scratch.bt[:(nq+1)*w] // 1: diag, 2: up, 3: left
+	clear(dp[:w])
+	clear(bt[:w])
 
 	for i := 1; i <= nq; i++ {
+		rowOff := i * w
+		prevOff := rowOff - w
+		dpPrev := dp[prevOff : prevOff+w]
+		dpCur := dp[rowOff : rowOff+w]
+		btPrev := bt[prevOff : prevOff+w]
+		btCur := bt[rowOff : rowOff+w]
+		sRow := score[(i-1)*nt : i*nt]
+		dpCur[0] = 0
+		btCur[0] = 0
 		for j := 1; j <= nt; j++ {
-			idx := i*w + j
-			cell := score[(i-1)*nt+(j-1)]
-			diag := dp[(i-1)*w+(j-1)] + cell
-			up := dp[(i-1)*w+j] + gapExt
-			if bt[(i-1)*w+j] == 1 {
-				up = dp[(i-1)*w+j] + gapOpen
+			diag := dpPrev[j-1] + sRow[j-1]
+			up := dpPrev[j] + gapExt
+			if btPrev[j] == 1 {
+				up = dpPrev[j] + gapOpen
 			}
-			left := dp[i*w+(j-1)] + gapExt
-			if bt[i*w+(j-1)] == 1 {
-				left = dp[i*w+(j-1)] + gapOpen
+			left := dpCur[j-1] + gapExt
+			if btCur[j-1] == 1 {
+				left = dpCur[j-1] + gapOpen
 			}
 			if diag >= up && diag >= left {
-				dp[idx] = diag
-				bt[idx] = 1
+				dpCur[j] = diag
+				btCur[j] = 1
 			} else if up >= left {
-				dp[idx] = up
-				bt[idx] = 2
+				dpCur[j] = up
+				btCur[j] = 2
 			} else {
-				dp[idx] = left
-				bt[idx] = 3
+				dpCur[j] = left
+				btCur[j] = 3
 			}
 		}
 	}
@@ -489,25 +561,35 @@ func globalDP(score []float64, nq, nt int, gapOpen, gapExt float64) []Pair {
 	return rev
 }
 
-func localSW(score []float64, nq, nt int, gapOpen, gapExt float64) []Pair {
+func localSW(score []float32, nq, nt int, gapOpen, gapExt float32, scratch *alignScratch) []Pair {
 	w := nt + 1
-	dp := make([]float64, (nq+1)*w)
-	bt := make([]byte, (nq+1)*w)
-	bestVal := 0.0
+	dp := scratch.dp[:(nq+1)*w]
+	bt := scratch.bt[:(nq+1)*w]
+	clear(dp[:w])
+	clear(bt[:w])
+	bestVal := float32(0)
 	bi, bj := 0, 0
 	for i := 1; i <= nq; i++ {
+		rowOff := i * w
+		prevOff := rowOff - w
+		dpPrev := dp[prevOff : prevOff+w]
+		dpCur := dp[rowOff : rowOff+w]
+		btPrev := bt[prevOff : prevOff+w]
+		btCur := bt[rowOff : rowOff+w]
+		sRow := score[(i-1)*nt : i*nt]
+		dpCur[0] = 0
+		btCur[0] = 0
 		for j := 1; j <= nt; j++ {
-			idx := i*w + j
-			diag := dp[(i-1)*w+(j-1)] + score[(i-1)*nt+(j-1)]
-			up := dp[(i-1)*w+j] + gapExt
-			if bt[(i-1)*w+j] == 1 {
-				up = dp[(i-1)*w+j] + gapOpen
+			diag := dpPrev[j-1] + sRow[j-1]
+			up := dpPrev[j] + gapExt
+			if btPrev[j] == 1 {
+				up = dpPrev[j] + gapOpen
 			}
-			left := dp[i*w+(j-1)] + gapExt
-			if bt[i*w+(j-1)] == 1 {
-				left = dp[i*w+(j-1)] + gapOpen
+			left := dpCur[j-1] + gapExt
+			if btCur[j-1] == 1 {
+				left = dpCur[j-1] + gapOpen
 			}
-			best := 0.0
+			best := float32(0)
 			var dir byte
 			if diag > best {
 				best = diag
@@ -521,8 +603,8 @@ func localSW(score []float64, nq, nt int, gapOpen, gapExt float64) []Pair {
 				best = left
 				dir = 3
 			}
-			dp[idx] = best
-			bt[idx] = dir
+			dpCur[j] = best
+			btCur[j] = dir
 			if best > bestVal {
 				bestVal = best
 				bi, bj = i, j

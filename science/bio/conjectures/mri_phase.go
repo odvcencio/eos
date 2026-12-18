@@ -3,15 +3,22 @@ package conjectures
 import (
 	"fmt"
 	"math"
+	"math/rand"
 )
 
 const (
 	// mu0Over4Pi is mu_0 / (4 * pi) in T*m/A.
 	mu0Over4Pi = 1e-7
 
+	// protonGyromagneticRatio is gamma for 1H in rad/(s*T).
+	protonGyromagneticRatio = 2.6752218744e8
+
 	// OpenNeuro ds005127 reference residual slope statistics (Conjecture #233).
 	ds005127ResidualSlopeMean = 0.10
 	ds005127ResidualSlopeSD   = 0.11
+
+	// Deterministic seed for Monte Carlo MRI phase SNR simulation.
+	mriPhaseSNRSeed = 233
 )
 
 // MRISeparationReport summarizes collinearity, conditioning, and magnetic field
@@ -37,6 +44,21 @@ type MRISeparationReport struct {
 	BzToByRatio       float64       // Bz_rms / By_rms (0 if By_rms == 0)
 	ResidualSlopeMean float64       // OpenNeuro ds005127 residual slope reference mean (0.10)
 	ResidualSlopeSD   float64       // OpenNeuro ds005127 residual slope reference SD (0.11)
+}
+
+// MRIPhaseSNRReport summarizes Monte Carlo recovery of a focal cortical
+// slow-wave dipole amplitude from noisy 3T MRI phase measurements
+// delta_phi = gamma * Bz * TE after regressing out the smooth white-matter
+// current sheet and linear head-motion phase gradient (Conjecture #233).
+type MRIPhaseSNRReport struct {
+	TESeconds              float64
+	PhaseNoiseRad          float64
+	Trials                 int
+	TrueMomentNAm          float64
+	RecoveredMean          float64
+	RecoveredStd           float64
+	SNR                    float64
+	MinDetectableMomentNAm float64
 }
 
 func biotSavartVec(voxel, srcPos, currentMoment [3]float64) [3]float64 {
@@ -195,13 +217,8 @@ func symmetricEigen3(a [3][3]float64) ([3]float64, error) {
 	return vals, nil
 }
 
-// AnalyzeSlowWaveSeparation builds a synthetic 3D cortical patch plus a buried
-// insula/sulcus voxel grid, constructs the slow-wave design matrix via
-// BuildSlowWaveDesign, and reports the normal-equations Gram matrix, focal vs
-// confound collinearity (max cosine similarity and R^2), condition number, and
-// sensed (B_z) vs unsensed (B_x, B_y) field amplitude ratios.
-func AnalyzeSlowWaveSeparation() (MRISeparationReport, error) {
-	voxels := make([][3]float64, 0, 82)
+func defaultSlowWaveSetup() (voxels [][3]float64, corticalCount int, dipolePos, dipoleDir [3]float64) {
+	voxels = make([][3]float64, 0, 82)
 	// Cortical patch: 5x5x2 voxels above the focal dipole.
 	for ix := -2; ix <= 2; ix++ {
 		for iy := -2; iy <= 2; iy++ {
@@ -214,7 +231,7 @@ func AnalyzeSlowWaveSeparation() (MRISeparationReport, error) {
 			}
 		}
 	}
-	corticalCount := len(voxels)
+	corticalCount = len(voxels)
 	// Buried insula / sulcus patch: 4x4x2 voxels seated deeper below the cortex.
 	for ix := 0; ix < 4; ix++ {
 		for iy := 0; iy < 4; iy++ {
@@ -227,12 +244,152 @@ func AnalyzeSlowWaveSeparation() (MRISeparationReport, error) {
 			}
 		}
 	}
-	buriedCount := len(voxels) - corticalCount
-
-	dipolePos := [3]float64{0.0, 0.0, 0.004}
+	dipolePos = [3]float64{0.0, 0.0, 0.004}
 	// Oblique macroscopic cortical current dipole (10 nA*m magnitude) so all
 	// three field components (Bx, By, Bz) are non-zero across the voxel grid.
-	dipoleDir := [3]float64{0.80e-8, 0.20e-8, 0.5656854249e-8}
+	dipoleDir = [3]float64{0.80e-8, 0.20e-8, 0.5656854249e-8}
+	return voxels, corticalCount, dipolePos, dipoleDir
+}
+
+func invertSym3(a [3][3]float64) ([3][3]float64, error) {
+	c00 := a[1][1]*a[2][2] - a[1][2]*a[2][1]
+	c01 := -(a[1][0]*a[2][2] - a[1][2]*a[2][0])
+	c02 := a[1][0]*a[2][1] - a[1][1]*a[2][0]
+	det := a[0][0]*c00 + a[0][1]*c01 + a[0][2]*c02
+	if !finite(det) || math.Abs(det) <= 1e-15 {
+		return [3][3]float64{}, fmt.Errorf("conjectures: singular 3x3 normal-equations matrix (det=%g)", det)
+	}
+	invDet := 1.0 / det
+	c11 := a[0][0]*a[2][2] - a[0][2]*a[2][0]
+	c12 := -(a[0][0]*a[2][1] - a[0][1]*a[2][0])
+	c22 := a[0][0]*a[1][1] - a[0][1]*a[1][0]
+	return [3][3]float64{
+		{c00 * invDet, c01 * invDet, c02 * invDet},
+		{c01 * invDet, c11 * invDet, c12 * invDet},
+		{c02 * invDet, c12 * invDet, c22 * invDet},
+	}, nil
+}
+
+// SimulateMRIPhaseSNR simulates 3T MRI phase measurements
+// delta_phi = gamma * Bz * TE with deterministic seeded Gaussian phase noise,
+// solves the 3-regressor normal equations (focal cortical dipole + smooth
+// white-matter sheet + linear motion phase gradient) across trials, and reports
+// the recovered focal amplitude mean/std (nA*m), SNR, and minimum detectable
+// dipole moment at SNR=3.
+func SimulateMRIPhaseSNR(teSeconds, phaseNoiseRad float64, trials int) (MRIPhaseSNRReport, error) {
+	if !finite(teSeconds) || teSeconds <= 0 {
+		return MRIPhaseSNRReport{}, fmt.Errorf("conjectures: teSeconds must be finite and > 0, got %g", teSeconds)
+	}
+	if !finite(phaseNoiseRad) || phaseNoiseRad <= 0 {
+		return MRIPhaseSNRReport{}, fmt.Errorf("conjectures: phaseNoiseRad must be finite and > 0, got %g", phaseNoiseRad)
+	}
+	if trials < 2 {
+		return MRIPhaseSNRReport{}, fmt.Errorf("conjectures: trials must be >= 2, got %d", trials)
+	}
+
+	voxels, _, dipolePos, dipoleDir := defaultSlowWaveSetup()
+	trueMomentAm := math.Sqrt(dipoleDir[0]*dipoleDir[0] + dipoleDir[1]*dipoleDir[1] + dipoleDir[2]*dipoleDir[2])
+	trueMomentNAm := trueMomentAm * 1e9
+
+	X := BuildSlowWaveDesign(voxels, dipolePos, dipoleDir)
+	n := len(X)
+
+	// Scale dipole columns to phase (radians) per 1 nA*m focal moment.
+	phasePerNAm := (protonGyromagneticRatio * teSeconds) / trueMomentNAm
+	A := make([][3]float64, n)
+	var colNorm2 [3]float64
+	for i, row := range X {
+		A[i] = [3]float64{
+			phasePerNAm * row[0],
+			phasePerNAm * row[1],
+			row[2],
+		}
+		for k := 0; k < 3; k++ {
+			colNorm2[k] += A[i][k] * A[i][k]
+		}
+	}
+
+	var colNorm [3]float64
+	for k := 0; k < 3; k++ {
+		if colNorm2[k] <= 0 || !finite(colNorm2[k]) {
+			return MRIPhaseSNRReport{}, fmt.Errorf("conjectures: degenerate phase design column %d", k)
+		}
+		colNorm[k] = math.Sqrt(colNorm2[k])
+	}
+
+	// Normalize columns before inverting the 3x3 normal matrix for stability.
+	C := make([][3]float64, n)
+	var gram [3][3]float64
+	for i := 0; i < n; i++ {
+		for k := 0; k < 3; k++ {
+			C[i][k] = A[i][k] / colNorm[k]
+		}
+		for r := 0; r < 3; r++ {
+			for c := 0; c < 3; c++ {
+				gram[r][c] += C[i][r] * C[i][c]
+			}
+		}
+	}
+
+	invG, err := invertSym3(gram)
+	if err != nil {
+		return MRIPhaseSNRReport{}, err
+	}
+
+	// Linear OLS estimator weights for focal amplitude (nA*m): beta0 = sum_i w[i] * y[i].
+	w := make([]float64, n)
+	trueSignal := make([]float64, n)
+	invNorm0 := 1.0 / colNorm[0]
+	for i := 0; i < n; i++ {
+		w[i] = (invG[0][0]*C[i][0] + invG[0][1]*C[i][1] + invG[0][2]*C[i][2]) * invNorm0
+		trueSignal[i] = trueMomentNAm * A[i][0]
+	}
+
+	rng := rand.New(rand.NewSource(mriPhaseSNRSeed))
+	estimates := make([]float64, trials)
+	var sum float64
+	for t := 0; t < trials; t++ {
+		var beta0 float64
+		for i := 0; i < n; i++ {
+			y := trueSignal[i] + rng.NormFloat64()*phaseNoiseRad
+			beta0 += w[i] * y
+		}
+		estimates[t] = beta0
+		sum += beta0
+	}
+	mean := sum / float64(trials)
+	var sumSq float64
+	for _, est := range estimates {
+		d := est - mean
+		sumSq += d * d
+	}
+	std := math.Sqrt(sumSq / float64(trials-1))
+	if !finite(std) || std <= 0 {
+		return MRIPhaseSNRReport{}, fmt.Errorf("conjectures: degenerate recovered amplitude std %g", std)
+	}
+	snr := trueMomentNAm / std
+	minDetectable := 3.0 * std
+
+	return MRIPhaseSNRReport{
+		TESeconds:              teSeconds,
+		PhaseNoiseRad:          phaseNoiseRad,
+		Trials:                 trials,
+		TrueMomentNAm:          trueMomentNAm,
+		RecoveredMean:          mean,
+		RecoveredStd:           std,
+		SNR:                    snr,
+		MinDetectableMomentNAm: minDetectable,
+	}, nil
+}
+
+// AnalyzeSlowWaveSeparation builds a synthetic 3D cortical patch plus a buried
+// insula/sulcus voxel grid, constructs the slow-wave design matrix via
+// BuildSlowWaveDesign, and reports the normal-equations Gram matrix, focal vs
+// confound collinearity (max cosine similarity and R^2), condition number, and
+// sensed (B_z) vs unsensed (B_x, B_y) field amplitude ratios.
+func AnalyzeSlowWaveSeparation() (MRISeparationReport, error) {
+	voxels, corticalCount, dipolePos, dipoleDir := defaultSlowWaveSetup()
+	buriedCount := len(voxels) - corticalCount
 
 	X := BuildSlowWaveDesign(voxels, dipolePos, dipoleDir)
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	"m31labs.dev/eos/science/bio/viaalign"
 	"m31labs.dev/eos/science/electrochem"
 )
 
@@ -199,6 +200,138 @@ func SweepHydrogenaseExchange() ([]HydrogenaseResult, error) {
 			return nil, err
 		}
 		out = append(out, res)
+	}
+	return out, nil
+}
+
+// BindingCleftReport summarizes local pocket radius and ionizable residue
+// composition around the deepest-buried C-alpha position in a protein chain
+// (Conjecture #13, [FeFe]-hydrogenase / HydA binding cleft).
+type BindingCleftReport struct {
+	ChainName         string
+	NumResidues       int
+	PocketRadiusA     float64
+	AcidicCount       int
+	BasicCount        int
+	HistidineCount    int
+	NetChargeEstimate int
+}
+
+// AnalyzeBindingCleft computes the local pocket radius (RMS distance of CA
+// atoms within 12 A of the deepest-buried CA residue relative to the chain
+// centroid) and counts acidic (D/E), basic (K/R), and histidine (H) residues.
+func AnalyzeBindingCleft(chain *viaalign.Chain) (BindingCleftReport, error) {
+	if chain == nil {
+		return BindingCleftReport{}, fmt.Errorf("conjectures: chain must not be nil")
+	}
+	n := len(chain.Residues)
+	if n == 0 {
+		return BindingCleftReport{}, fmt.Errorf("conjectures: chain %q has no residues", chain.Name)
+	}
+
+	var cx, cy, cz float64
+	var acidic, basic, hist int
+	for i, res := range chain.Residues {
+		if !finite(res.CA.X) || !finite(res.CA.Y) || !finite(res.CA.Z) {
+			return BindingCleftReport{}, fmt.Errorf("conjectures: non-finite CA coordinate in chain %q residue %d (index %d)", chain.Name, res.AuthID, i)
+		}
+		cx += res.CA.X
+		cy += res.CA.Y
+		cz += res.CA.Z
+		switch res.Code {
+		case 'D', 'E':
+			acidic++
+		case 'K', 'R':
+			basic++
+		case 'H':
+			hist++
+		}
+	}
+	invN := 1.0 / float64(n)
+	cx *= invN
+	cy *= invN
+	cz *= invN
+
+	deepIdx := 0
+	deepDist2 := math.Inf(1)
+	for i, res := range chain.Residues {
+		dx := res.CA.X - cx
+		dy := res.CA.Y - cy
+		dz := res.CA.Z - cz
+		d2 := dx*dx + dy*dy + dz*dz
+		if d2 < deepDist2 {
+			deepDist2 = d2
+			deepIdx = i
+		}
+	}
+
+	anchor := chain.Residues[deepIdx].CA
+	const pocketCutoffA = 12.0
+	const pocketCutoff2 = pocketCutoffA * pocketCutoffA
+	var sumD2 float64
+	var count int
+	for _, res := range chain.Residues {
+		dx := res.CA.X - anchor.X
+		dy := res.CA.Y - anchor.Y
+		dz := res.CA.Z - anchor.Z
+		d2 := dx*dx + dy*dy + dz*dz
+		if d2 <= pocketCutoff2 {
+			sumD2 += d2
+			count++
+		}
+	}
+	var radius float64
+	if count > 0 {
+		radius = math.Sqrt(sumD2 / float64(count))
+	}
+
+	return BindingCleftReport{
+		ChainName:         chain.Name,
+		NumResidues:       n,
+		PocketRadiusA:     radius,
+		AcidicCount:       acidic,
+		BasicCount:        basic,
+		HistidineCount:    hist,
+		NetChargeEstimate: basic - acidic,
+	}, nil
+}
+
+// SyntrophicPoint records the thermodynamic shift and electron partitioning at
+// a single H2 partial pressure during syntrophic butyrate oxidation.
+type SyntrophicPoint struct {
+	PH2                      float64
+	NernstShiftV             float64
+	EffectiveDeltaGKJ        float64
+	H2ElectronFraction       float64
+	ButyrateElectronFraction float64
+}
+
+// SimulateSyntrophicButyrateShift sweeps pH2 from 1e-1 down to 1e-7 atm at
+// exchange current density i0 = 1e-2 A/m^2, quantifying the Nernst driving
+// force shift and butyrate-vs-H2 electron balance transition.
+func SimulateSyntrophicButyrateShift() ([]SyntrophicPoint, error) {
+	pressures := []float64{1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7}
+	out := make([]SyntrophicPoint, 0, len(pressures))
+	for _, pH2 := range pressures {
+		res, err := EvaluateHydrogenaseCoupling(HydrogenaseParams{
+			Name:            fmt.Sprintf("pH2_%g", pH2),
+			ExchangeCurrent: 1e-2,
+			TargetCurrent:   1e-2,
+			Alpha:           0.5,
+			TempK:           298.15,
+			PH2:             pH2,
+			PH2Ref:          1.0,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, SyntrophicPoint{
+			PH2:                      pH2,
+			NernstShiftV:             res.NernstShiftV,
+			EffectiveDeltaGKJ:        res.EffectiveDeltaGKJ,
+			H2ElectronFraction:       res.H2ElectronFraction,
+			ButyrateElectronFraction: res.ButyrateElectronFraction,
+		})
 	}
 	return out, nil
 }

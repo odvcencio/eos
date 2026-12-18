@@ -8,34 +8,44 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"m31labs.dev/eos/science/bio/viaalign"
 )
 
 type alignOutput struct {
-	Query       string  `json:"query"`
-	Target      string  `json:"target"`
-	Z           float64 `json:"z"`
-	S           float64 `json:"s"`
-	Aligned     int     `json:"aligned"`
-	RMSD        float64 `json:"rmsd"`
-	CoreRMSD    float64 `json:"core_rmsd"`
-	CorePairs   int     `json:"core_pairs"`
-	Identity    float64 `json:"identity"`
-	QueryLen    int     `json:"query_len"`
-	TargetLen   int     `json:"target_len"`
-	QueryStart  int     `json:"query_start"`
-	QueryEnd    int     `json:"query_end"`
-	TargetStart int     `json:"target_start"`
-	TargetEnd   int     `json:"target_end"`
-	Cover       float64 `json:"cover"`
-	Blocks      string  `json:"blocks"`
-	QueryAln    string  `json:"query_aln,omitempty"`
-	TargetAln   string  `json:"target_aln,omitempty"`
+	Query       string         `json:"query"`
+	Target      string         `json:"target"`
+	Z           float64        `json:"z"`
+	S           float64        `json:"s"`
+	Aligned     int            `json:"aligned"`
+	RMSD        float64        `json:"rmsd"`
+	CoreRMSD    float64        `json:"core_rmsd"`
+	CorePairs   int            `json:"core_pairs"`
+	Identity    float64        `json:"identity"`
+	QueryLen    int            `json:"query_len"`
+	TargetLen   int            `json:"target_len"`
+	QueryStart  int            `json:"query_start"`
+	QueryEnd    int            `json:"query_end"`
+	TargetStart int            `json:"target_start"`
+	TargetEnd   int            `json:"target_end"`
+	Cover       float64        `json:"cover"`
+	Blocks      string         `json:"blocks"`
+	QueryAln    string         `json:"query_aln,omitempty"`
+	TargetAln   string         `json:"target_aln,omitempty"`
+	Rotation    *[3][3]float64 `json:"rotation,omitempty"`
+	Shift       *[3]float64    `json:"shift,omitempty"`
 }
 
-func toAlignOutput(r viaalign.Result, includeAln bool) alignOutput {
+func selectFit(r viaalign.Result) viaalign.Fit {
+	if r.CoreFit.Pairs >= 4 {
+		return r.CoreFit
+	}
+	return r.Fit
+}
+
+func toAlignOutput(r viaalign.Result, includeAln, includeMatrix bool) alignOutput {
 	out := alignOutput{
 		Query:       r.Query,
 		Target:      r.Target,
@@ -59,7 +69,20 @@ func toAlignOutput(r viaalign.Result, includeAln bool) alignOutput {
 		out.QueryAln = r.QueryAln
 		out.TargetAln = r.TargetAln
 	}
+	if includeMatrix {
+		fit := selectFit(r)
+		rot := fit.Rotation
+		shift := [3]float64{fit.Shift.X, fit.Shift.Y, fit.Shift.Z}
+		out.Rotation = &rot
+		out.Shift = &shift
+	}
 	return out
+}
+
+type batchScoreOutput struct {
+	Target string  `json:"target"`
+	Length int     `json:"length"`
+	Score  float64 `json:"score"`
 }
 
 type reverseCheckOutput struct {
@@ -85,6 +108,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdReverseCheck(args[1:], stdout, stderr)
 	case "search":
 		return cmdSearch(args[1:], stdout, stderr)
+	case "batch-score":
+		return cmdBatchScore(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -97,20 +122,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
-	fmt.Fprintln(w, "  eos-align align <query.cif|pdb> <target.cif|pdb> [--json]")
-	fmt.Fprintln(w, "  eos-align reverse-check <query.cif|pdb> <target.cif|pdb> [--json]")
+	fmt.Fprintln(w, "  eos-align align <query.cif|pdb> <target.cif|pdb> [--superpose <path>] [--matrix] [--json]")
+	fmt.Fprintln(w, "  eos-align reverse-check <query.cif|pdb> <target.cif|pdb> [--superpose <path>] [--matrix] [--json]")
 	fmt.Fprintln(w, "  eos-align search <query.cif|pdb> <dir> [--min-z 2.0] [--max-hits 50] [--exhaustive] [--json]")
+	fmt.Fprintln(w, "  eos-align batch-score <query.cif|pdb> <dir> [--length N] [--json]")
 }
 
 func cmdAlign(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("align", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	asJSON := flags.Bool("json", false, "output JSON")
-	if err := flags.Parse(reorderArgs(args, nil)); err != nil {
+	superposePath := flags.String("superpose", "", "write superposed PDB to path")
+	showMatrix := flags.Bool("matrix", false, "include rotation matrix, shift, core_pairs, and core_rmsd")
+	valueFlags := map[string]bool{"superpose": true}
+	if err := flags.Parse(reorderArgs(args, valueFlags)); err != nil {
 		return 2
 	}
 	if flags.NArg() != 2 {
-		fmt.Fprintln(stderr, "usage: eos-align align <query.cif|pdb> <target.cif|pdb> [--json]")
+		fmt.Fprintln(stderr, "usage: eos-align align <query.cif|pdb> <target.cif|pdb> [--superpose <path>] [--matrix] [--json]")
 		return 2
 	}
 	query, err := loadFirstChain(flags.Arg(0))
@@ -125,10 +154,19 @@ func cmdAlign(args []string, stdout, stderr io.Writer) int {
 	}
 
 	res := viaalign.Align(query, target)
+	if *superposePath != "" {
+		if err := writeSuperposedFile(*superposePath, query, target, selectFit(res)); err != nil {
+			fmt.Fprintf(stderr, "eos-align: %v\n", err)
+			return 1
+		}
+	}
 	if *asJSON {
-		return writeJSON(stdout, stderr, toAlignOutput(res, true))
+		return writeJSON(stdout, stderr, toAlignOutput(res, true, *showMatrix))
 	}
 	fmt.Fprintf(stdout, "%s\tcore=%.2f(%d)\n", res.FormatTSV(), res.CoreFit.RMSD, res.CoreFit.Pairs)
+	if *showMatrix {
+		writeMatrixText(stdout, res)
+	}
 	return 0
 }
 
@@ -136,11 +174,14 @@ func cmdReverseCheck(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("reverse-check", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	asJSON := flags.Bool("json", false, "output JSON")
-	if err := flags.Parse(reorderArgs(args, nil)); err != nil {
+	superposePath := flags.String("superpose", "", "write superposed PDB to path")
+	showMatrix := flags.Bool("matrix", false, "include rotation matrix, shift, core_pairs, and core_rmsd")
+	valueFlags := map[string]bool{"superpose": true}
+	if err := flags.Parse(reorderArgs(args, valueFlags)); err != nil {
 		return 2
 	}
 	if flags.NArg() != 2 {
-		fmt.Fprintln(stderr, "usage: eos-align reverse-check <query.cif|pdb> <target.cif|pdb> [--json]")
+		fmt.Fprintln(stderr, "usage: eos-align reverse-check <query.cif|pdb> <target.cif|pdb> [--superpose <path>] [--matrix] [--json]")
 		return 2
 	}
 	query, err := loadFirstChain(flags.Arg(0))
@@ -159,9 +200,16 @@ func cmdReverseCheck(args []string, stdout, stderr io.Writer) int {
 	deltaZ := fwd.Z - rev.Z
 	fpRisk := fwd.Z >= 2.0 && rev.Z >= 2.0 && deltaZ < 1.5
 
+	if *superposePath != "" {
+		if err := writeSuperposedFile(*superposePath, query, target, selectFit(fwd)); err != nil {
+			fmt.Fprintf(stderr, "eos-align: %v\n", err)
+			return 1
+		}
+	}
+
 	out := reverseCheckOutput{
-		Forward:           toAlignOutput(fwd, false),
-		Reversed:          toAlignOutput(rev, false),
+		Forward:           toAlignOutput(fwd, false, *showMatrix),
+		Reversed:          toAlignOutput(rev, false, *showMatrix),
 		DeltaZ:            deltaZ,
 		FalsePositiveRisk: fpRisk,
 	}
@@ -173,6 +221,9 @@ func cmdReverseCheck(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "reversed\t%s\tZ=%.2f\tRMSD=%.2f\tcore=%.2f(%d)\taligned=%d\n",
 		rev.Target, rev.Z, rev.RMSD, rev.CoreFit.RMSD, rev.CoreFit.Pairs, rev.Aligned)
 	fmt.Fprintf(stdout, "delta_z=%.2f\tfalse_positive_risk=%t\n", deltaZ, fpRisk)
+	if *showMatrix {
+		writeMatrixText(stdout, fwd)
+	}
 	return 0
 }
 
@@ -198,15 +249,111 @@ func cmdSearch(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	dir := flags.Arg(1)
-	info, err := os.Stat(dir)
+	targets, err := collectChains(flags.Arg(1), stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "eos-align: %v\n", err)
 		return 1
 	}
-	if !info.IsDir() {
-		fmt.Fprintf(stderr, "eos-align: %s is not a directory\n", dir)
+
+	hits := viaalign.Search(query, targets, viaalign.Options{
+		MinZ:       *minZ,
+		MaxHits:    *maxHits,
+		Exhaustive: *exhaustive,
+	})
+	if *asJSON {
+		out := make([]alignOutput, 0, len(hits))
+		for _, h := range hits {
+			out = append(out, toAlignOutput(h, false, false))
+		}
+		return writeJSON(stdout, stderr, out)
+	}
+	for _, h := range hits {
+		fmt.Fprintln(stdout, h.FormatTSV())
+	}
+	return 0
+}
+
+func cmdBatchScore(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("batch-score", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	lengthFlag := flags.Int("length", 0, "prefix length for batch scoring (0 uses query length)")
+	asJSON := flags.Bool("json", false, "output JSON")
+	valueFlags := map[string]bool{"length": true}
+	if err := flags.Parse(reorderArgs(args, valueFlags)); err != nil {
+		return 2
+	}
+	if flags.NArg() != 2 {
+		fmt.Fprintln(stderr, "usage: eos-align batch-score <query.cif|pdb> <dir> [--length N] [--json]")
+		return 2
+	}
+	if *lengthFlag < 0 {
+		fmt.Fprintf(stderr, "eos-align: invalid --length %d\n", *lengthFlag)
+		return 2
+	}
+
+	query, err := loadFirstChain(flags.Arg(0))
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-align: %v\n", err)
 		return 1
+	}
+	length := *lengthFlag
+	if length == 0 {
+		length = query.Len()
+	}
+	if query.Len() < length {
+		fmt.Fprintf(stderr, "eos-align: query chain %q has %d residues, need at least %d\n", query.Name, query.Len(), length)
+		return 1
+	}
+
+	allTargets, err := collectChains(flags.Arg(1), stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-align: %v\n", err)
+		return 1
+	}
+	eligible := make([]*viaalign.Chain, 0, len(allTargets))
+	for _, c := range allTargets {
+		if c.Len() >= length {
+			eligible = append(eligible, c)
+		}
+	}
+
+	scores, err := viaalign.BatchDALIScoreCPU(query, eligible, length)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-align: %v\n", err)
+		return 1
+	}
+
+	out := make([]batchScoreOutput, len(eligible))
+	for i, c := range eligible {
+		out[i] = batchScoreOutput{
+			Target: c.Name,
+			Length: length,
+			Score:  scores[i],
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Target < out[j].Target
+	})
+
+	if *asJSON {
+		return writeJSON(stdout, stderr, out)
+	}
+	for _, r := range out {
+		fmt.Fprintf(stdout, "%s\tlen=%d\tscore=%.4f\n", r.Target, r.Length, r.Score)
+	}
+	return 0
+}
+
+func collectChains(dir string, stderr io.Writer) ([]*viaalign.Chain, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", dir)
 	}
 
 	var targets []*viaalign.Chain
@@ -234,26 +381,31 @@ func cmdSearch(args []string, stdout, stderr io.Writer) int {
 		return nil
 	})
 	if walkErr != nil {
-		fmt.Fprintf(stderr, "eos-align: walk %s: %v\n", dir, walkErr)
-		return 1
+		return nil, fmt.Errorf("walk %s: %w", dir, walkErr)
 	}
+	return targets, nil
+}
 
-	hits := viaalign.Search(query, targets, viaalign.Options{
-		MinZ:       *minZ,
-		MaxHits:    *maxHits,
-		Exhaustive: *exhaustive,
-	})
-	if *asJSON {
-		out := make([]alignOutput, 0, len(hits))
-		for _, h := range hits {
-			out = append(out, toAlignOutput(h, false))
-		}
-		return writeJSON(stdout, stderr, out)
+func writeSuperposedFile(path string, query, target *viaalign.Chain, fit viaalign.Fit) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
 	}
-	for _, h := range hits {
-		fmt.Fprintln(stdout, h.FormatTSV())
+	if err := viaalign.WriteSuperposedPDB(f, query, target, fit); err != nil {
+		f.Close()
+		return err
 	}
-	return 0
+	return f.Close()
+}
+
+func writeMatrixText(w io.Writer, r viaalign.Result) {
+	fit := selectFit(r)
+	fmt.Fprintln(w, "rotation:")
+	for i := 0; i < 3; i++ {
+		fmt.Fprintf(w, "  %.6f %.6f %.6f\n", fit.Rotation[i][0], fit.Rotation[i][1], fit.Rotation[i][2])
+	}
+	fmt.Fprintf(w, "shift: %.6f %.6f %.6f\n", fit.Shift.X, fit.Shift.Y, fit.Shift.Z)
+	fmt.Fprintf(w, "core_pairs=%d core_rmsd=%.4f\n", r.CoreFit.Pairs, r.CoreFit.RMSD)
 }
 
 func loadFirstChain(path string) (*viaalign.Chain, error) {

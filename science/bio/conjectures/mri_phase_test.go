@@ -155,3 +155,81 @@ func TestAnalyzeSlowWaveSeparation(t *testing.T) {
 		t.Fatalf("ds005127 residual slope = %g +/- %g, want 0.10 +/- 0.11", rep.ResidualSlopeMean, rep.ResidualSlopeSD)
 	}
 }
+
+func TestSimulateMRIPhaseSNR(t *testing.T) {
+	rep, err := SimulateMRIPhaseSNR(0.030, 0.05, 200)
+	if err != nil {
+		t.Fatalf("SimulateMRIPhaseSNR: %v", err)
+	}
+	// Deterministic seeded output.
+	rep2, err := SimulateMRIPhaseSNR(0.030, 0.05, 200)
+	if err != nil {
+		t.Fatalf("SimulateMRIPhaseSNR repeat: %v", err)
+	}
+	if rep != rep2 {
+		t.Fatalf("expected deterministic output, got %+v vs %+v", rep, rep2)
+	}
+
+	if rep.TESeconds != 0.030 || rep.PhaseNoiseRad != 0.05 || rep.Trials != 200 {
+		t.Fatalf("unexpected echoed parameters: %+v", rep)
+	}
+	if !finite(rep.TrueMomentNAm) || math.Abs(rep.TrueMomentNAm-10.0) > 1e-6 {
+		t.Fatalf("TrueMomentNAm = %g, want ~10.0", rep.TrueMomentNAm)
+	}
+	if !finite(rep.RecoveredMean) || !finite(rep.RecoveredStd) || rep.RecoveredStd <= 0 {
+		t.Fatalf("invalid recovery stats: mean=%g std=%g", rep.RecoveredMean, rep.RecoveredStd)
+	}
+	if !finite(rep.SNR) || rep.SNR <= 0 {
+		t.Fatalf("invalid SNR: %g", rep.SNR)
+	}
+	if d := math.Abs(rep.SNR - rep.TrueMomentNAm/rep.RecoveredStd); d > 1e-12*rep.SNR {
+		t.Fatalf("SNR %g != TrueMomentNAm/RecoveredStd %g", rep.SNR, rep.TrueMomentNAm/rep.RecoveredStd)
+	}
+	if d := math.Abs(rep.MinDetectableMomentNAm - 3.0*rep.RecoveredStd); d > 1e-12*rep.MinDetectableMomentNAm {
+		t.Fatalf("MinDetectableMomentNAm %g != 3*std %g", rep.MinDetectableMomentNAm, 3.0*rep.RecoveredStd)
+	}
+	// Unbiased estimator: recovered mean should be within 4 SE of true moment.
+	se := rep.RecoveredStd / math.Sqrt(float64(rep.Trials))
+	if math.Abs(rep.RecoveredMean-rep.TrueMomentNAm) > 4.0*se {
+		t.Fatalf("RecoveredMean %g outside 4 SE (%g) of TrueMomentNAm %g", rep.RecoveredMean, se, rep.TrueMomentNAm)
+	}
+
+	// Longer TE improves SNR and lowers detection threshold.
+	repLongTE, err := SimulateMRIPhaseSNR(0.060, 0.05, 200)
+	if err != nil {
+		t.Fatalf("SimulateMRIPhaseSNR long TE: %v", err)
+	}
+	if !(repLongTE.SNR > rep.SNR && repLongTE.MinDetectableMomentNAm < rep.MinDetectableMomentNAm) {
+		t.Fatalf("longer TE did not improve sensitivity: base=%+v longTE=%+v", rep, repLongTE)
+	}
+
+	// Lower phase noise improves SNR and lowers detection threshold.
+	repLowNoise, err := SimulateMRIPhaseSNR(0.030, 0.01, 200)
+	if err != nil {
+		t.Fatalf("SimulateMRIPhaseSNR low noise: %v", err)
+	}
+	if !(repLowNoise.SNR > rep.SNR && repLowNoise.MinDetectableMomentNAm < rep.MinDetectableMomentNAm) {
+		t.Fatalf("lower noise did not improve sensitivity: base=%+v lowNoise=%+v", rep, repLowNoise)
+	}
+
+	// Input validation.
+	for _, tc := range []struct {
+		name  string
+		te    float64
+		noise float64
+		n     int
+	}{
+		{"zero_te", 0, 0.05, 10},
+		{"nan_te", math.NaN(), 0.05, 10},
+		{"zero_noise", 0.030, 0, 10},
+		{"neg_noise", 0.030, -0.01, 10},
+		{"inf_noise", 0.030, math.Inf(1), 10},
+		{"one_trial", 0.030, 0.05, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := SimulateMRIPhaseSNR(tc.te, tc.noise, tc.n); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
