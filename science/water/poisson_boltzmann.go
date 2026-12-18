@@ -307,8 +307,8 @@ func SolvePB1D(n int, length, lambda, amp float64, learnedPrecond solver.Precond
 	u := make([]float64, n)
 	cfg := solver.NewtonConfig{
 		MaxIter:      50,
-		AbsTol:       1e-14,
-		RelTol:       1e-14,
+		AbsTol:       1e-12,
+		RelTol:       1e-12,
 		ArmijoC:      1e-4,
 		MaxBacktrack: 50,
 		ETAInit:      1e-10,

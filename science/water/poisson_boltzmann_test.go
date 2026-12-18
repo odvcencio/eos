@@ -173,3 +173,22 @@ func TestPB1DReport(t *testing.T) {
 		t.Fatalf("report Diff %g inconsistent with FD/adjoint values %v/%v", rep.Diff, rep.FDCenteredGrad, rep.AdjointGrad)
 	}
 }
+
+func TestPB1DAdjointConvergenceAcrossLambda(t *testing.T) {
+	lambdas := []float64{0.05, 0.10, 0.25, 0.50}
+	for _, lam := range lambdas {
+		obj, grad, resNorm, err := SolvePB1DAdjoint(pbTestN, pbTestLength, lam, pbTestAmp)
+		if err != nil {
+			t.Fatalf("SolvePB1DAdjoint(lambda=%g): %v", lam, err)
+		}
+		if math.IsNaN(obj) || math.IsInf(obj, 0) || !(obj >= 1.0) {
+			t.Fatalf("lambda=%g: unexpected objective %v", lam, obj)
+		}
+		if math.IsNaN(grad) || math.IsInf(grad, 0) {
+			t.Fatalf("lambda=%g: non-finite gradient %v", lam, grad)
+		}
+		if !(resNorm < 1e-12) {
+			t.Fatalf("lambda=%g: residual norm %g, want < 1e-12", lam, resNorm)
+		}
+	}
+}

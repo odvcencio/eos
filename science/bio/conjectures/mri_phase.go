@@ -1,0 +1,331 @@
+package conjectures
+
+import (
+	"fmt"
+	"math"
+)
+
+const (
+	// mu0Over4Pi is mu_0 / (4 * pi) in T*m/A.
+	mu0Over4Pi = 1e-7
+
+	// OpenNeuro ds005127 reference residual slope statistics (Conjecture #233).
+	ds005127ResidualSlopeMean = 0.10
+	ds005127ResidualSlopeSD   = 0.11
+)
+
+// MRISeparationReport summarizes collinearity, conditioning, and magnetic field
+// component ratios for separating focal cortical slow-wave currents from smooth
+// white-matter currents and slow-wave-locked head-motion phase gradients
+// (Conjecture #233).
+type MRISeparationReport struct {
+	NumVoxels         int
+	CorticalVoxels    int
+	BuriedVoxels      int
+	Gram              [3][3]float64 // Normal-equations Gram matrix X^T X
+	CosineSimilarity  [3][3]float64 // Column-normalized Gram matrix (pairwise cosines)
+	MaxConfCosine     float64       // Max |cos(theta)| between focal dipole and confounds
+	FocalConfoundR2   float64       // R^2 of focal dipole explained by WM sheet + motion gradient
+	ProjectedResidual float64       // sqrt(1 - FocalConfoundR2), orthogonal focal fraction
+	ConditionNumber   float64       // lambda_max / lambda_min of normalized Gram matrix
+	Eigenvalues       [3]float64    // Ascending eigenvalues of normalized Gram matrix
+	SensedBzRMS       float64       // RMS of B_z across voxels (Tesla)
+	UnsensedBxRMS     float64       // RMS of B_x across voxels (Tesla)
+	UnsensedByRMS     float64       // RMS of B_y across voxels (Tesla)
+	SensedToUnsensed  float64       // Bz_rms / sqrt(Bx_rms^2 + By_rms^2)
+	BzToBxRatio       float64       // Bz_rms / Bx_rms (0 if Bx_rms == 0)
+	BzToByRatio       float64       // Bz_rms / By_rms (0 if By_rms == 0)
+	ResidualSlopeMean float64       // OpenNeuro ds005127 residual slope reference mean (0.10)
+	ResidualSlopeSD   float64       // OpenNeuro ds005127 residual slope reference SD (0.11)
+}
+
+func biotSavartVec(voxel, srcPos, currentMoment [3]float64) [3]float64 {
+	rx := voxel[0] - srcPos[0]
+	ry := voxel[1] - srcPos[1]
+	rz := voxel[2] - srcPos[2]
+	if !finite(rx) || !finite(ry) || !finite(rz) ||
+		!finite(currentMoment[0]) || !finite(currentMoment[1]) || !finite(currentMoment[2]) {
+		return [3]float64{}
+	}
+	r2 := rx*rx + ry*ry + rz*rz
+	if r2 == 0 || !finite(r2) {
+		return [3]float64{}
+	}
+	r := math.Sqrt(r2)
+	invR3 := mu0Over4Pi / (r2 * r)
+	if !finite(invR3) {
+		return [3]float64{}
+	}
+	px, py, pz := currentMoment[0], currentMoment[1], currentMoment[2]
+	cx := py*rz - pz*ry
+	cy := pz*rx - px*rz
+	cz := px*ry - py*rx
+	return [3]float64{cx * invR3, cy * invR3, cz * invR3}
+}
+
+// BiotSavartBz returns the z-component (Tesla) of the magnetic field generated
+// at voxel by a current dipole at srcPos with moment currentMoment (A*m):
+//
+//	B_z = (mu_0 / (4*pi)) * (p x r)_z / |r|^3,   r = voxel - srcPos.
+//
+// Returns 0 if r == 0 or any input is non-finite.
+func BiotSavartBz(voxel, srcPos, currentMoment [3]float64) float64 {
+	return biotSavartVec(voxel, srcPos, currentMoment)[2]
+}
+
+// BuildSlowWaveDesign builds an N x 3 regression design matrix X over voxels:
+//   - Column 0: focal cortical dipole B_z at dipolePos with moment dipoleDir.
+//   - Column 1: smooth white-matter current sheet B_z (averaged over a planar
+//     Gaussian-weighted 5x5 sheet positioned deeper along -z below dipolePos).
+//   - Column 2: linear head-motion phase gradient along centered voxel coords.
+func BuildSlowWaveDesign(voxels [][3]float64, dipolePos [3]float64, dipoleDir [3]float64) (X [][]float64) {
+	n := len(voxels)
+	X = make([][]float64, n)
+	if n == 0 {
+		return X
+	}
+
+	var meanX, meanY, meanZ float64
+	for _, v := range voxels {
+		meanX += v[0]
+		meanY += v[1]
+		meanZ += v[2]
+	}
+	invN := 1.0 / float64(n)
+	meanX *= invN
+	meanY *= invN
+	meanZ *= invN
+
+	// Smooth white-matter sheet: 5x5 dipoles spanning [-0.03, 0.03] m laterally,
+	// seated 0.012 m deeper than the focal cortical dipole.
+	const (
+		sheetHalf  = 2
+		sheetStep  = 0.015 // m
+		sheetDepth = 0.012 // m
+		sheetSigma = 0.025 // m
+	)
+	type weightedDipole struct {
+		pos    [3]float64
+		weight float64
+	}
+	sheet := make([]weightedDipole, 0, (2*sheetHalf+1)*(2*sheetHalf+1))
+	var wSum float64
+	invTwoSigma2 := 1.0 / (2.0 * sheetSigma * sheetSigma)
+	for ix := -sheetHalf; ix <= sheetHalf; ix++ {
+		for iy := -sheetHalf; iy <= sheetHalf; iy++ {
+			dx := float64(ix) * sheetStep
+			dy := float64(iy) * sheetStep
+			w := math.Exp(-(dx*dx + dy*dy) * invTwoSigma2)
+			sheet = append(sheet, weightedDipole{
+				pos:    [3]float64{dipolePos[0] + dx, dipolePos[1] + dy, dipolePos[2] - sheetDepth},
+				weight: w,
+			})
+			wSum += w
+		}
+	}
+	invWSum := 1.0 / wSum
+
+	// Unit linear motion-gradient axis combining in-plane and through-plane drift.
+	invSqrt3 := 1.0 / math.Sqrt(3.0)
+	for i, v := range voxels {
+		focalBz := BiotSavartBz(v, dipolePos, dipoleDir)
+		var sheetBz float64
+		for _, sd := range sheet {
+			sheetBz += sd.weight * BiotSavartBz(v, sd.pos, dipoleDir)
+		}
+		sheetBz *= invWSum
+		motionGrad := ((v[0] - meanX) + (v[1] - meanY) + (v[2] - meanZ)) * invSqrt3
+		X[i] = []float64{focalBz, sheetBz, motionGrad}
+	}
+	return X
+}
+
+// symmetricEigen3 computes ascending eigenvalues of a symmetric 3x3 matrix via
+// Jacobi rotations.
+func symmetricEigen3(a [3][3]float64) ([3]float64, error) {
+	const maxIter = 64
+	for iter := 0; iter < maxIter; iter++ {
+		// Find largest off-diagonal entry.
+		p, q := 0, 1
+		maxOff := math.Abs(a[0][1])
+		if v := math.Abs(a[0][2]); v > maxOff {
+			p, q, maxOff = 0, 2, v
+		}
+		if v := math.Abs(a[1][2]); v > maxOff {
+			p, q, maxOff = 1, 2, v
+		}
+		if maxOff <= 1e-15 {
+			break
+		}
+		app, aqq, apq := a[p][p], a[q][q], a[p][q]
+		tau := (aqq - app) / (2.0 * apq)
+		var t float64
+		if tau >= 0 {
+			t = 1.0 / (tau + math.Sqrt(1.0+tau*tau))
+		} else {
+			t = -1.0 / (-tau + math.Sqrt(1.0+tau*tau))
+		}
+		c := 1.0 / math.Sqrt(1.0+t*t)
+		s := t * c
+		a[p][p] = app - t*apq
+		a[q][q] = aqq + t*apq
+		a[p][q] = 0
+		a[q][p] = 0
+		r := 3 - p - q
+		arp, arq := a[r][p], a[r][q]
+		a[r][p] = c*arp - s*arq
+		a[p][r] = a[r][p]
+		a[r][q] = s*arp + c*arq
+		a[q][r] = a[r][q]
+	}
+	vals := [3]float64{a[0][0], a[1][1], a[2][2]}
+	if !finite(vals[0]) || !finite(vals[1]) || !finite(vals[2]) {
+		return [3]float64{}, fmt.Errorf("conjectures: non-finite Gram eigenvalues")
+	}
+	// Sort ascending (3-element network).
+	if vals[0] > vals[1] {
+		vals[0], vals[1] = vals[1], vals[0]
+	}
+	if vals[1] > vals[2] {
+		vals[1], vals[2] = vals[2], vals[1]
+	}
+	if vals[0] > vals[1] {
+		vals[0], vals[1] = vals[1], vals[0]
+	}
+	return vals, nil
+}
+
+// AnalyzeSlowWaveSeparation builds a synthetic 3D cortical patch plus a buried
+// insula/sulcus voxel grid, constructs the slow-wave design matrix via
+// BuildSlowWaveDesign, and reports the normal-equations Gram matrix, focal vs
+// confound collinearity (max cosine similarity and R^2), condition number, and
+// sensed (B_z) vs unsensed (B_x, B_y) field amplitude ratios.
+func AnalyzeSlowWaveSeparation() (MRISeparationReport, error) {
+	voxels := make([][3]float64, 0, 82)
+	// Cortical patch: 5x5x2 voxels above the focal dipole.
+	for ix := -2; ix <= 2; ix++ {
+		for iy := -2; iy <= 2; iy++ {
+			for iz := 0; iz < 2; iz++ {
+				voxels = append(voxels, [3]float64{
+					float64(ix) * 0.010,
+					float64(iy) * 0.010,
+					0.008 + float64(iz)*0.006,
+				})
+			}
+		}
+	}
+	corticalCount := len(voxels)
+	// Buried insula / sulcus patch: 4x4x2 voxels seated deeper below the cortex.
+	for ix := 0; ix < 4; ix++ {
+		for iy := 0; iy < 4; iy++ {
+			for iz := 0; iz < 2; iz++ {
+				voxels = append(voxels, [3]float64{
+					-0.015 + float64(ix)*0.010,
+					-0.015 + float64(iy)*0.010,
+					-0.022 + float64(iz)*0.008,
+				})
+			}
+		}
+	}
+	buriedCount := len(voxels) - corticalCount
+
+	dipolePos := [3]float64{0.0, 0.0, 0.004}
+	// Oblique macroscopic cortical current dipole (10 nA*m magnitude) so all
+	// three field components (Bx, By, Bz) are non-zero across the voxel grid.
+	dipoleDir := [3]float64{0.80e-8, 0.20e-8, 0.5656854249e-8}
+
+	X := BuildSlowWaveDesign(voxels, dipolePos, dipoleDir)
+
+	var gram [3][3]float64
+	for _, row := range X {
+		for r := 0; r < 3; r++ {
+			for c := 0; c < 3; c++ {
+				gram[r][c] += row[r] * row[c]
+			}
+		}
+	}
+
+	var norms [3]float64
+	for k := 0; k < 3; k++ {
+		if gram[k][k] <= 0 || !finite(gram[k][k]) {
+			return MRISeparationReport{}, fmt.Errorf("conjectures: degenerate design column %d variance %g", k, gram[k][k])
+		}
+		norms[k] = math.Sqrt(gram[k][k])
+	}
+
+	var cosSim [3][3]float64
+	for r := 0; r < 3; r++ {
+		for c := 0; c < 3; c++ {
+			cosSim[r][c] = gram[r][c] / (norms[r] * norms[c])
+		}
+	}
+
+	maxConfCos := math.Max(math.Abs(cosSim[0][1]), math.Abs(cosSim[0][2]))
+	r01, r02, r12 := cosSim[0][1], cosSim[0][2], cosSim[1][2]
+	denom := 1.0 - r12*r12
+	var r2 float64
+	if denom <= 1e-15 {
+		r2 = math.Max(r01*r01, r02*r02)
+	} else {
+		r2 = (r01*r01 + r02*r02 - 2.0*r01*r02*r12) / denom
+	}
+	if r2 < 0 {
+		r2 = 0
+	} else if r2 > 1 {
+		r2 = 1
+	}
+
+	eigs, err := symmetricEigen3(cosSim)
+	if err != nil {
+		return MRISeparationReport{}, err
+	}
+	if eigs[0] <= 0 || !finite(eigs[2]/eigs[0]) {
+		return MRISeparationReport{}, fmt.Errorf("conjectures: singular normalized Gram matrix (min eig=%g)", eigs[0])
+	}
+	cond := eigs[2] / eigs[0]
+
+	var sumBx2, sumBy2, sumBz2 float64
+	for _, v := range voxels {
+		b := biotSavartVec(v, dipolePos, dipoleDir)
+		sumBx2 += b[0] * b[0]
+		sumBy2 += b[1] * b[1]
+		sumBz2 += b[2] * b[2]
+	}
+	invN := 1.0 / float64(len(voxels))
+	bxRMS := math.Sqrt(sumBx2 * invN)
+	byRMS := math.Sqrt(sumBy2 * invN)
+	bzRMS := math.Sqrt(sumBz2 * invN)
+	unsensedRMS := math.Sqrt(bxRMS*bxRMS + byRMS*byRMS)
+	if unsensedRMS == 0 || !finite(bzRMS/unsensedRMS) {
+		return MRISeparationReport{}, fmt.Errorf("conjectures: zero unsensed field amplitude")
+	}
+
+	var bzToBx, bzToBy float64
+	if bxRMS > 0 {
+		bzToBx = bzRMS / bxRMS
+	}
+	if byRMS > 0 {
+		bzToBy = bzRMS / byRMS
+	}
+
+	return MRISeparationReport{
+		NumVoxels:         len(voxels),
+		CorticalVoxels:    corticalCount,
+		BuriedVoxels:      buriedCount,
+		Gram:              gram,
+		CosineSimilarity:  cosSim,
+		MaxConfCosine:     maxConfCos,
+		FocalConfoundR2:   r2,
+		ProjectedResidual: math.Sqrt(math.Max(0, 1.0-r2)),
+		ConditionNumber:   cond,
+		Eigenvalues:       eigs,
+		SensedBzRMS:       bzRMS,
+		UnsensedBxRMS:     bxRMS,
+		UnsensedByRMS:     byRMS,
+		SensedToUnsensed:  bzRMS / unsensedRMS,
+		BzToBxRatio:       bzToBx,
+		BzToByRatio:       bzToBy,
+		ResidualSlopeMean: ds005127ResidualSlopeMean,
+		ResidualSlopeSD:   ds005127ResidualSlopeSD,
+	}, nil
+}
