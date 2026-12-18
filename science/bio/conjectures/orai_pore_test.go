@@ -184,6 +184,9 @@ func TestAnalyzeOraiChannelGeometry(t *testing.T) {
 	if len(closed.GateResidueIDs) != 1 || closed.GateResidueIDs[0] != gateID {
 		t.Fatalf("closed GateResidueIDs = %v, want [%d]", closed.GateResidueIDs, gateID)
 	}
+	if len(closed.ChainIDs) != 6 {
+		t.Fatalf("closed ChainIDs = %v, want six chain IDs", closed.ChainIDs)
+	}
 	if d := math.Abs(closed.MeanRadiusA - closedRadius); d > 1e-12 {
 		t.Fatalf("closed MeanRadiusA = %g, want %g", closed.MeanRadiusA, closedRadius)
 	}
@@ -254,6 +257,66 @@ func TestAnalyzeOraiChannelGeometry(t *testing.T) {
 	}
 	if _, err := AnalyzeOraiChannelGeometry(closedChains, []int{999}); err == nil {
 		t.Fatalf("expected error for unmatched gateResidueIDs")
+	}
+}
+
+func TestParseChainFilterAndFilterChains(t *testing.T) {
+	for spec, want := range map[string][]string{"A,C-E": {"A", "C", "D", "E"}, " A - C , E ": {"A", "B", "C", "E"}} {
+		got, err := ParseChainFilter(spec)
+		if err != nil {
+			t.Fatalf("ParseChainFilter(%q): %v", spec, err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("ParseChainFilter(%q) returned %v", spec, got)
+		}
+		for _, id := range want {
+			if _, ok := got[id]; !ok {
+				t.Errorf("ParseChainFilter(%q) missing %s", spec, id)
+			}
+		}
+	}
+	for _, spec := range []string{"A,,B", "C-A", "AA-C", "A-", "-A", "A--B"} {
+		if _, err := ParseChainFilter(spec); err == nil {
+			t.Errorf("ParseChainFilter(%q) expected error", spec)
+		}
+	}
+	chains := makeSyntheticHexamer(3, 0, 106, [3]float64{0, 0, 1}, [3]float64{})
+	chains[1].ChainID, chains[2].ChainID = "C", "B"
+	got, err := FilterChains(chains, "B,C")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != chains[1] || got[1] != chains[2] {
+		t.Fatalf("FilterChains order not preserved: %v", got)
+	}
+	if _, err := FilterChains(chains, "Z"); err == nil {
+		t.Fatal("expected zero-match error")
+	}
+}
+
+func TestAnalyzeOraiTwoHexamersChainFilter(t *testing.T) {
+	const gateID = 106
+	chains := append(makeSyntheticHexamer(3.2, 0, gateID, [3]float64{0, 0, 1}, [3]float64{}),
+		makeSyntheticHexamer(3.2, 30, gateID, [3]float64{0, 0, 1}, [3]float64{})...)
+	for i := 6; i < 12; i++ {
+		chains[i].ChainID = fmt.Sprintf("%c", 'G'+i-6)
+	}
+	filtered, err := AnalyzeOraiChannelGeometryWithChains(chains, "A-F", []int{gateID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(filtered.MeanRadiusA-3.2) > 1e-12 {
+		t.Fatalf("filtered radius=%g, want 3.2", filtered.MeanRadiusA)
+	}
+	all, err := AnalyzeOraiChannelGeometry(chains, []int{gateID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !(all.MeanRadiusA > filtered.MeanRadiusA) {
+		t.Fatalf("unfiltered radius %g should span both hexamers", all.MeanRadiusA)
+	}
+	if len(filtered.ChainIDs) != 6 {
+		t.Fatalf("ChainIDs=%v", filtered.ChainIDs)
 	}
 }
 

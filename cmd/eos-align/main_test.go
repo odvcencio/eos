@@ -286,6 +286,62 @@ func TestCLIReverseCheckSuperposeAndMatrix(t *testing.T) {
 	}
 }
 
+func TestCLIGpuScan(t *testing.T) {
+	dir := t.TempDir()
+	qPath := filepath.Join(dir, "query.pdb")
+	dbDir := filepath.Join(dir, "db")
+	writeSyntheticPDB(t, qPath, 24, 0, [3]float64{0, 0, 0}, 0, false)
+	writeSyntheticPDB(t, filepath.Join(dbDir, "target.pdb"), 24, 0.5, [3]float64{2, 3, 1}, 0, false)
+
+	for _, tc := range []struct {
+		name    string
+		opts    []string
+		backend string
+	}{
+		{"cpu", []string{"--device", "cpu", "--repeat", "2", "--verify", "--json"}, "cpu"},
+		{"auto", []string{"--device", "auto", "--verify", "--json"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			args := append([]string{"gpu-scan", qPath, dbDir}, tc.opts...)
+			if code := run(args, &out, &errBuf); code != 0 {
+				t.Fatalf("gpu-scan exited %d: %s", code, errBuf.String())
+			}
+			var result gpuScanOutput
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+				t.Fatalf("decode JSON: %v\\n%s", err, out.String())
+			}
+			if result.UniqueTargets != 1 || result.BatchSize != result.Repeat || len(result.Hits) != 1 || !result.Verified {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+			if tc.backend != "" && result.Backend != tc.backend {
+				t.Fatalf("backend = %q, want %q", result.Backend, tc.backend)
+			}
+		})
+	}
+	for _, args := range [][]string{{"gpu-scan", qPath, dbDir, "--device", "bogus"}, {"gpu-scan", qPath, dbDir, "--repeat", "0"}} {
+		var out, errBuf bytes.Buffer
+		if code := run(args, &out, &errBuf); code != 2 {
+			t.Fatalf("run(%v) = %d, want 2; stderr=%s", args, code, errBuf.String())
+		}
+	}
+	empty := filepath.Join(dir, "empty")
+	if err := os.Mkdir(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"gpu-scan", qPath, empty, "--device", "cpu", "--verify", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("empty gpu-scan exited %d: %s", code, errBuf.String())
+	}
+	var result gpuScanOutput
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatalf("decode empty JSON: %v\\n%s", err, out.String())
+	}
+	if result.UniqueTargets != 0 || result.BatchSize != 0 || len(result.Hits) != 0 || !result.Verified {
+		t.Fatalf("unexpected empty result: %+v", result)
+	}
+}
+
 func TestCLIBatchScore(t *testing.T) {
 	dir := t.TempDir()
 	dbDir := filepath.Join(dir, "db")

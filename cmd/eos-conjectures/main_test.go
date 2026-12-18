@@ -16,15 +16,17 @@ func writeSyntheticOraiPDB(t *testing.T, dir, name string, radius float64) strin
 	var b strings.Builder
 	gateIDs := []int{170, 171, 178}
 	atomIdx := 1
-	for ci := 0; ci < 6; ci++ {
+	for ci := 0; ci < 12; ci++ {
 		chainID := byte('A' + ci)
-		angle := float64(ci) * (2.0 * math.Pi / 6.0)
+		angle := float64(ci%6) * (2.0 * math.Pi / 6.0)
+		if ci >= 6 {
+			radius += 0
+		} // second hexamer shares the geometry
 		x := radius * math.Cos(angle)
 		y := radius * math.Sin(angle)
 		for ri, resID := range gateIDs {
 			z := float64(ri) * 1.5
-			fmt.Fprintf(&b, "ATOM  %5d  CA  GLU %c%4d    %8.3f%8.3f%8.3f  1.00 20.00           C\n",
-				atomIdx, chainID, resID, x, y, z)
+			fmt.Fprintf(&b, "ATOM  %5d  CA  GLU %c%4d    %8.3f%8.3f%8.3f  1.00 20.00           C\n", atomIdx, chainID, resID, x, y, z)
 			atomIdx++
 		}
 	}
@@ -154,7 +156,34 @@ func TestCLISubcommandsAndErrors(t *testing.T) {
 		})
 	}
 
-	// Unknown mode exits 2.
+	// Chain filters can select one hexamer or override the shared fallback.
+	filterPath := writeSyntheticOraiPDB(t, t.TempDir(), "two-hexamers.pdb", 3.5)
+	for _, tc := range []struct {
+		flags []string
+		want  []string
+	}{
+		{[]string{"--chains", "A-F"}, []string{"A", "B", "C", "D", "E", "F"}},
+		{[]string{"--chains", "A-F", "--orai-closed-chains", "G-L"}, []string{"G", "H", "I", "J", "K", "L"}},
+		{[]string{"--chains", "G-L", "--orai-open-chains", "A-F"}, []string{"A", "B", "C", "D", "E", "F"}},
+	} {
+		args := append([]string{"orai", "--json", "--orai-closed", filterPath, "--orai-open", filterPath}, tc.flags...)
+		var out, errBuf bytes.Buffer
+		if code := run(args, &out, &errBuf); code != 0 {
+			t.Fatalf("filter run exit %d: %s", code, errBuf.String())
+		}
+		var rep cliReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Orai.ClosedGeometry.ChainIDs) != 6 || len(rep.Orai.OpenGeometry.ChainIDs) != 6 || math.Abs(rep.Orai.ClosedGeometry.MeanRadiusA-3.5) > 1e-2 || math.Abs(rep.Orai.OpenGeometry.MeanRadiusA-3.5) > 1e-2 {
+			t.Fatalf("geometries closed=%+v open=%+v", rep.Orai.ClosedGeometry, rep.Orai.OpenGeometry)
+		}
+	}
+	var badOut, badErr bytes.Buffer
+	if code := run([]string{"orai", "--orai-closed", filterPath, "--chains", "!bad"}, &badOut, &badErr); code != 1 {
+		t.Fatalf("malformed filter exit %d", code)
+	}
+
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"bogus"}, &stdout, &stderr); code != 2 {

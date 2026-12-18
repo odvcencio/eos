@@ -3,6 +3,7 @@ package conjectures
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	"m31labs.dev/eos/science/bio/viaalign"
 	"m31labs.dev/eos/science/water"
@@ -151,6 +152,7 @@ type OraiGateGeometry struct {
 	MaxRadiusA     float64
 	AxisPoint      [3]float64
 	AxisDir        [3]float64
+	ChainIDs       []string
 }
 
 // AnalyzeOraiChannelGeometry computes the pore center, symmetry axis, and
@@ -159,6 +161,18 @@ type OraiGateGeometry struct {
 // required. When matched subunit centroids are collinear or coincident, the
 // symmetry axis falls back to the Z-axis [0, 0, 1].
 func AnalyzeOraiChannelGeometry(chains []*viaalign.Chain, gateResidueIDs []int) (OraiGateGeometry, error) {
+	return analyzeOraiChannelGeometry(chains, gateResidueIDs)
+}
+
+func AnalyzeOraiChannelGeometryWithChains(chains []*viaalign.Chain, chainSpec string, gateResidueIDs []int) (OraiGateGeometry, error) {
+	filtered, err := FilterChains(chains, chainSpec)
+	if err != nil {
+		return OraiGateGeometry{}, err
+	}
+	return analyzeOraiChannelGeometry(filtered, gateResidueIDs)
+}
+
+func analyzeOraiChannelGeometry(chains []*viaalign.Chain, gateResidueIDs []int) (OraiGateGeometry, error) {
 	if len(chains) < 3 {
 		return OraiGateGeometry{}, fmt.Errorf("conjectures: need at least 3 chains for Orai geometry, got %d", len(chains))
 	}
@@ -174,6 +188,7 @@ func AnalyzeOraiChannelGeometry(chains []*viaalign.Chain, gateResidueIDs []int) 
 	}
 
 	centroids := make([][3]float64, 0, len(chains))
+	chainIDs := make([]string, 0, len(chains))
 	for ci, ch := range chains {
 		if ch == nil {
 			continue
@@ -197,6 +212,16 @@ func AnalyzeOraiChannelGeometry(chains []*viaalign.Chain, gateResidueIDs []int) 
 		}
 		inv := 1.0 / float64(count)
 		centroids = append(centroids, [3]float64{sum[0] * inv, sum[1] * inv, sum[2] * inv})
+		id := strings.TrimSpace(ch.ChainID)
+		if id == "" {
+			name := strings.TrimSpace(ch.Name)
+			if i := strings.LastIndex(name, "_"); i >= 0 {
+				id = strings.TrimSpace(name[i+1:])
+			} else {
+				id = name
+			}
+		}
+		chainIDs = append(chainIDs, id)
 	}
 	if len(centroids) < 3 {
 		return OraiGateGeometry{}, fmt.Errorf("conjectures: need at least 3 subunits matching gateResidueIDs %v, matched %d", gateResidueIDs, len(centroids))
@@ -275,7 +300,74 @@ func AnalyzeOraiChannelGeometry(chains []*viaalign.Chain, gateResidueIDs []int) 
 		MaxRadiusA:     maxR,
 		AxisPoint:      center,
 		AxisDir:        axis,
+		ChainIDs:       chainIDs,
 	}, nil
+}
+
+// ParseChainFilter parses comma-separated chain IDs and single-character ASCII ranges.
+func ParseChainFilter(spec string) (map[string]struct{}, error) {
+	if strings.TrimSpace(spec) == "" {
+		return nil, nil
+	}
+	out := make(map[string]struct{})
+	for _, raw := range strings.Split(spec, ",") {
+		seg := strings.TrimSpace(raw)
+		if seg == "" {
+			return nil, fmt.Errorf("conjectures: empty chain filter segment in %q", spec)
+		}
+		if strings.Count(seg, "-") > 0 {
+			if strings.Count(seg, "-") != 1 {
+				return nil, fmt.Errorf("conjectures: malformed chain range %q", seg)
+			}
+			parts := strings.SplitN(seg, "-", 2)
+			a, b := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+			if len(a) != 1 || len(b) != 1 || a[0] >= 128 || b[0] >= 128 {
+				return nil, fmt.Errorf("conjectures: range endpoints must be single-character ASCII in %q", seg)
+			}
+			if a[0] > b[0] {
+				return nil, fmt.Errorf("conjectures: reversed chain range %q", seg)
+			}
+			for c := int(a[0]); c <= int(b[0]); c++ {
+				out[string(byte(c))] = struct{}{}
+			}
+		} else {
+			out[seg] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+// FilterChains retains chains whose IDs match spec while preserving input order.
+func FilterChains(chains []*viaalign.Chain, spec string) ([]*viaalign.Chain, error) {
+	filter, err := ParseChainFilter(spec)
+	if err != nil {
+		return nil, err
+	}
+	if filter == nil {
+		return append([]*viaalign.Chain(nil), chains...), nil
+	}
+	out := make([]*viaalign.Chain, 0)
+	for _, ch := range chains {
+		if ch == nil {
+			continue
+		}
+		id := strings.TrimSpace(ch.ChainID)
+		if id == "" {
+			name := strings.TrimSpace(ch.Name)
+			if i := strings.LastIndex(name, "_"); i >= 0 {
+				id = strings.TrimSpace(name[i+1:])
+			} else {
+				id = name
+			}
+		}
+		if _, ok := filter[id]; ok {
+			out = append(out, ch)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("conjectures: chain filter %q matched no chains", spec)
+	}
+	return out, nil
 }
 
 // jacobiSym3 computes eigenvalues in ascending order and corresponding unit

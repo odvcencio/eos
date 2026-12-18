@@ -140,11 +140,15 @@ func TestHydrogenaseValidationAndZeroTarget(t *testing.T) {
 		mutate func(*HydrogenaseParams)
 	}{
 		{"zero_i0", func(p *HydrogenaseParams) { p.ExchangeCurrent = 0 }},
+		{"nan_i0", func(p *HydrogenaseParams) { p.ExchangeCurrent = math.NaN() }},
+		{"inf_i0", func(p *HydrogenaseParams) { p.ExchangeCurrent = math.Inf(1) }},
 		{"nan_target", func(p *HydrogenaseParams) { p.TargetCurrent = math.NaN() }},
 		{"alpha_zero", func(p *HydrogenaseParams) { p.Alpha = 0 }},
 		{"alpha_one", func(p *HydrogenaseParams) { p.Alpha = 1 }},
 		{"zero_temp", func(p *HydrogenaseParams) { p.TempK = 0 }},
+		{"nan_temp", func(p *HydrogenaseParams) { p.TempK = math.NaN() }},
 		{"zero_ph2", func(p *HydrogenaseParams) { p.PH2 = 0 }},
+		{"nan_ph2", func(p *HydrogenaseParams) { p.PH2 = math.NaN() }},
 		{"neg_ph2ref", func(p *HydrogenaseParams) { p.PH2Ref = -1 }},
 	}
 	for _, tc := range badCases {

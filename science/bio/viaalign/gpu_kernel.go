@@ -1,6 +1,12 @@
 package viaalign
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"math"
+)
+
+var ErrCUDAUnavailable = errors.New("viaalign: CUDA runtime/driver unavailable")
 
 // WGSLBatchDALIKernelSource is a WGSL compute shader that evaluates batched
 // equal-length C-alpha DALI full distance-matrix phi sums.
@@ -135,6 +141,63 @@ extern "C" __global__ void viaalign_batch_dali_score(
     scores[b] = sum;
 }
 `
+
+// PackChainCoords packs the first length C-alpha coordinates from each chain.
+func PackChainCoords(chains []*Chain, length int) ([]float32, error) {
+	if length < 0 {
+		return nil, fmt.Errorf("viaalign: invalid prefix length %d", length)
+	}
+	if len(chains) != 0 && length > int(^uint(0)>>1)/3/len(chains) {
+		return nil, fmt.Errorf("viaalign: coordinate batch too large")
+	}
+	out := make([]float32, len(chains)*length*3)
+	for b, c := range chains {
+		if c == nil {
+			return nil, fmt.Errorf("viaalign: chain at index %d is nil", b)
+		}
+		if len(c.Residues) < length {
+			return nil, fmt.Errorf("viaalign: chain %q has %d residues, need at least %d", c.Name, len(c.Residues), length)
+		}
+		for i := 0; i < length; i++ {
+			v := c.Residues[i].CA
+			if !isFiniteVec3(v) {
+				return nil, fmt.Errorf("viaalign: non-finite coordinate in chain %q residue %d", c.Name, i)
+			}
+			k := (b*length + i) * 3
+			out[k], out[k+1], out[k+2] = float32(v.X), float32(v.Y), float32(v.Z)
+		}
+	}
+	return out, nil
+}
+
+// BatchDALIScorePackedCPU is the float32 reference for the CUDA kernel.
+func BatchDALIScorePackedCPU(queryCoords, targetCoords []float32, batchSize, length int) ([]float32, error) {
+	if batchSize < 0 || length < 0 || len(queryCoords) != length*3 || len(targetCoords) != batchSize*length*3 {
+		return nil, fmt.Errorf("viaalign: invalid packed batch dimensions")
+	}
+	out := make([]float32, batchSize)
+	for b := 0; b < batchSize; b++ {
+		s := float32(.2) * float32(length)
+		base := b * length * 3
+		for i := 0; i < length; i++ {
+			for j := i + 1; j < length; j++ {
+				qi, qj, ti, tj := i*3, j*3, base+i*3, base+j*3
+				qdx, qdy, qdz := queryCoords[qi]-queryCoords[qj], queryCoords[qi+1]-queryCoords[qj+1], queryCoords[qi+2]-queryCoords[qj+2]
+				tdx, tdy, tdz := targetCoords[ti]-targetCoords[tj], targetCoords[ti+1]-targetCoords[tj+1], targetCoords[ti+2]-targetCoords[tj+2]
+				dq := float32(math.Sqrt(float64(qdx*qdx + qdy*qdy + qdz*qdz)))
+				dt := float32(math.Sqrt(float64(tdx*tdx + tdy*tdy + tdz*tdz)))
+				mean := .5 * (dq + dt)
+				phi := float32(.2)
+				if mean != 0 {
+					phi = (.2 - float32(math.Abs(float64(dq-dt)))/mean) * float32(math.Exp(float64(-mean*mean/400)))
+				}
+				s += 2 * phi
+			}
+		}
+		out[b] = s
+	}
+	return out, nil
+}
 
 // BatchDALIScoreCPU is the pure-Go reference implementation matching
 // WGSLBatchDALIKernelSource and CUDABatchDALIKernelSource. It computes the full

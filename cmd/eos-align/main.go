@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"m31labs.dev/eos/science/bio/viaalign"
 )
@@ -110,6 +112,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdSearch(args[1:], stdout, stderr)
 	case "batch-score":
 		return cmdBatchScore(args[1:], stdout, stderr)
+	case "gpu-scan":
+		return cmdGpuScan(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -126,6 +130,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  eos-align reverse-check <query.cif|pdb> <target.cif|pdb> [--superpose <path>] [--matrix] [--json]")
 	fmt.Fprintln(w, "  eos-align search <query.cif|pdb> <dir> [--min-z 2.0] [--max-hits 50] [--exhaustive] [--json]")
 	fmt.Fprintln(w, "  eos-align batch-score <query.cif|pdb> <dir> [--length N] [--json]")
+	fmt.Fprintln(w, "  eos-align gpu-scan <query.cif|pdb> <dir> [--length N] [--device auto|cuda|cpu] [--repeat R] [--max-hits K] [--verify] [--json]")
 }
 
 func cmdAlign(args []string, stdout, stderr io.Writer) int {
@@ -343,6 +348,168 @@ func cmdBatchScore(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, r := range out {
 		fmt.Fprintf(stdout, "%s\tlen=%d\tscore=%.4f\n", r.Target, r.Length, r.Score)
+	}
+	return 0
+}
+
+type gpuScanOutput struct {
+	Backend       string             `json:"backend"`
+	Device        string             `json:"device"`
+	UniqueTargets int                `json:"unique_targets"`
+	BatchSize     int                `json:"batch_size"`
+	Length        int                `json:"length"`
+	Repeat        int                `json:"repeat"`
+	ElapsedMS     float64            `json:"elapsed_ms"`
+	PairsPerSec   float64            `json:"pairs_per_sec"`
+	Verified      bool               `json:"verified,omitempty"`
+	MaxAbsErr     float64            `json:"max_abs_err,omitempty"`
+	Hits          []batchScoreOutput `json:"hits"`
+}
+
+func cmdGpuScan(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("gpu-scan", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	lengthFlag := flags.Int("length", 0, "prefix length (0 uses query length)")
+	device := flags.String("device", "auto", "backend: auto, cuda, or cpu")
+	repeat := flags.Int("repeat", 1, "repeat target batch")
+	maxHits := flags.Int("max-hits", 20, "maximum hits (0 means all)")
+	verify := flags.Bool("verify", false, "verify against CPU")
+	asJSON := flags.Bool("json", false, "output JSON")
+	valueFlags := map[string]bool{"length": true, "device": true, "repeat": true, "max-hits": true}
+	if err := flags.Parse(reorderArgs(args, valueFlags)); err != nil {
+		return 2
+	}
+	if flags.NArg() != 2 {
+		fmt.Fprintln(stderr, "usage: eos-align gpu-scan <query.cif|pdb> <dir> [--length N] [--device auto|cuda|cpu] [--repeat R] [--max-hits K] [--verify] [--json]")
+		return 2
+	}
+	if *lengthFlag < 0 {
+		fmt.Fprintf(stderr, "eos-align: invalid --length %d\\n", *lengthFlag)
+		return 2
+	}
+	if *repeat < 1 {
+		fmt.Fprintf(stderr, "eos-align: invalid --repeat %d\\n", *repeat)
+		return 2
+	}
+	if *device != "auto" && *device != "cuda" && *device != "cpu" {
+		fmt.Fprintf(stderr, "eos-align: invalid --device %q\\n", *device)
+		return 2
+	}
+	query, err := loadFirstChain(flags.Arg(0))
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-align: %v\\n", err)
+		return 1
+	}
+	length := *lengthFlag
+	if length == 0 {
+		length = query.Len()
+	}
+	if query.Len() < length {
+		fmt.Fprintf(stderr, "eos-align: query chain %q has %d residues, need at least %d\\n", query.Name, query.Len(), length)
+		return 1
+	}
+	all, err := collectChains(flags.Arg(1), stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-align: %v\\n", err)
+		return 1
+	}
+	eligible := make([]*viaalign.Chain, 0, len(all))
+	for _, c := range all {
+		if c.Len() >= length {
+			eligible = append(eligible, c)
+		}
+	}
+	qcoords, err := viaalign.PackChainCoords([]*viaalign.Chain{query}, length)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-align: %v\\n", err)
+		return 1
+	}
+	tcoords, err := viaalign.PackChainCoords(eligible, length)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-align: %v\\n", err)
+		return 1
+	}
+	batchSize := len(eligible) * *repeat
+	batchTargets := make([]float32, len(tcoords)**repeat)
+	for i := 0; i < *repeat; i++ {
+		copy(batchTargets[i*len(tcoords):], tcoords)
+	}
+	out := gpuScanOutput{UniqueTargets: len(eligible), BatchSize: batchSize, Length: length, Repeat: *repeat, Hits: make([]batchScoreOutput, 0, len(eligible))}
+	var scores []float32
+	var elapsed time.Duration
+	var scoreErr error
+	if *device != "cpu" {
+		scorer, e := viaalign.NewCUDABatchScorer(0)
+		if e == nil {
+			defer scorer.Close()
+			out.Backend = "cuda"
+			out.Device = scorer.DeviceName()
+			start := time.Now()
+			scores, scoreErr = scorer.ScorePacked(qcoords, batchTargets, batchSize, length)
+			elapsed = time.Since(start)
+		} else if *device == "cuda" {
+			fmt.Fprintf(stderr, "eos-align: %v\\n", e)
+			return 1
+		}
+	}
+	if out.Backend == "" {
+		out.Backend = "cpu"
+		out.Device = "cpu"
+		start := time.Now()
+		scores, scoreErr = viaalign.BatchDALIScorePackedCPU(qcoords, batchTargets, batchSize, length)
+		elapsed = time.Since(start)
+	}
+	if scoreErr != nil {
+		fmt.Fprintf(stderr, "eos-align: %v\\n", scoreErr)
+		return 1
+	}
+	out.ElapsedMS = float64(elapsed) / float64(time.Millisecond)
+	if elapsed > 0 {
+		out.PairsPerSec = float64(batchSize) / elapsed.Seconds()
+	}
+	if *verify {
+		want, e := viaalign.BatchDALIScoreCPU(query, eligible, length)
+		if e != nil {
+			fmt.Fprintf(stderr, "eos-align: %v\\n", e)
+			return 1
+		}
+		out.Verified = true
+		for i, w := range want {
+			d := math.Abs(float64(scores[i]) - w)
+			if d > out.MaxAbsErr {
+				out.MaxAbsErr = d
+			}
+			if d > math.Max(0.05, 1e-3*math.Abs(w)) {
+				out.Verified = false
+			}
+		}
+	}
+	for i, c := range eligible {
+		out.Hits = append(out.Hits, batchScoreOutput{Target: c.Name, Length: length, Score: float64(scores[i])})
+	}
+	sort.Slice(out.Hits, func(i, j int) bool {
+		if out.Hits[i].Score != out.Hits[j].Score {
+			return out.Hits[i].Score > out.Hits[j].Score
+		}
+		return out.Hits[i].Target < out.Hits[j].Target
+	})
+	if *maxHits > 0 && len(out.Hits) > *maxHits {
+		out.Hits = out.Hits[:*maxHits]
+	}
+	code := 0
+	if *asJSON {
+		code = writeJSON(stdout, stderr, out)
+	} else {
+		fmt.Fprintf(stdout, "backend=%s device=%s targets=%d batch_size=%d length=%d repeat=%d elapsed_ms=%.3f pairs_per_sec=%.1f verified=%t max_abs_err=%.6g\\n", out.Backend, out.Device, out.UniqueTargets, out.BatchSize, out.Length, out.Repeat, out.ElapsedMS, out.PairsPerSec, out.Verified, out.MaxAbsErr)
+		for _, h := range out.Hits {
+			fmt.Fprintf(stdout, "%s\\tlen=%d\\tscore=%.4f\\n", h.Target, h.Length, h.Score)
+		}
+	}
+	if code != 0 {
+		return code
+	}
+	if *verify && !out.Verified {
+		return 1
 	}
 	return 0
 }

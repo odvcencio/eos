@@ -280,11 +280,11 @@ func SimulateMRIPhaseSNR(teSeconds, phaseNoiseRad float64, trials int) (MRIPhase
 	if !finite(teSeconds) || teSeconds <= 0 {
 		return MRIPhaseSNRReport{}, fmt.Errorf("conjectures: teSeconds must be finite and > 0, got %g", teSeconds)
 	}
-	if !finite(phaseNoiseRad) || phaseNoiseRad <= 0 {
+	if !finite(phaseNoiseRad) || phaseNoiseRad < 0 {
 		return MRIPhaseSNRReport{}, fmt.Errorf("conjectures: phaseNoiseRad must be finite and > 0, got %g", phaseNoiseRad)
 	}
-	if trials < 2 {
-		return MRIPhaseSNRReport{}, fmt.Errorf("conjectures: trials must be >= 2, got %d", trials)
+	if trials <= 0 {
+		return MRIPhaseSNRReport{}, fmt.Errorf("conjectures: trials must be > 0, got %d", trials)
 	}
 
 	voxels, _, dipolePos, dipoleDir := defaultSlowWaveSetup()

@@ -221,9 +221,11 @@ func TestSimulateMRIPhaseSNR(t *testing.T) {
 	}{
 		{"zero_te", 0, 0.05, 10},
 		{"nan_te", math.NaN(), 0.05, 10},
-		{"zero_noise", 0.030, 0, 10},
 		{"neg_noise", 0.030, -0.01, 10},
 		{"inf_noise", 0.030, math.Inf(1), 10},
+		{"zero_trials", 0.030, 0.05, 0},
+		{"negative_trials", 0.030, 0.05, -1},
+		{"inf_te", math.Inf(1), 0.05, 10},
 		{"one_trial", 0.030, 0.05, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

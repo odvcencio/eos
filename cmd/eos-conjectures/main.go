@@ -48,12 +48,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	oraiClosedPath := fs.String("orai-closed", "", "PDB/mmCIF path for closed Orai structure")
 	oraiOpenPath := fs.String("orai-open", "", "PDB/mmCIF path for open Orai structure")
+	oraiClosedChains := fs.String("orai-closed-chains", "", "closed structure filter, overrides --chains")
+	oraiOpenChains := fs.String("orai-open-chains", "", "open structure filter, overrides --chains")
+	chains := fs.String("chains", "", "fallback chain filter for Orai structures")
 	cleftPDBPath := fs.String("cleft-pdb", "", "PDB/mmCIF path for hydrogenase binding cleft analysis")
 
 	valueFlags := map[string]bool{
-		"orai-closed": true,
-		"orai-open":   true,
-		"cleft-pdb":   true,
+		"orai-closed":        true,
+		"orai-open":          true,
+		"orai-closed-chains": true,
+		"orai-open-chains":   true,
+		"chains":             true,
+		"cleft-pdb":          true,
 	}
 	if err := fs.Parse(reorderArgs(args, valueFlags)); err != nil {
 		return 2
@@ -91,7 +97,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	var report cliReport
 
 	if runOrai {
-		sec, err := buildOraiSection(*oraiClosedPath, *oraiOpenPath)
+		sec, err := buildOraiSection(*oraiClosedPath, *oraiOpenPath, *chains, *oraiClosedChains, *oraiOpenChains)
 		if err != nil {
 			fmt.Fprintf(stderr, "eos-conjectures: orai: %v\n", err)
 			return 1
@@ -129,7 +135,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func buildOraiSection(closedPath, openPath string) (*oraiSection, error) {
+func buildOraiSection(closedPath, openPath, fallbackChains, closedChains, openChains string) (*oraiSection, error) {
 	regimes, err := conjectures.SweepOraiPoreRegimes()
 	if err != nil {
 		return nil, err
@@ -138,16 +144,17 @@ func buildOraiSection(closedPath, openPath string) (*oraiSection, error) {
 	if err != nil {
 		return nil, err
 	}
-	sec := &oraiSection{
-		Regimes: regimes,
-		PNP:     pnp,
-	}
+	sec := &oraiSection{Regimes: regimes, PNP: pnp}
 	if closedPath != "" {
 		chains, err := viaalign.ParseFile(closedPath)
 		if err != nil {
 			return nil, fmt.Errorf("parse closed %s: %w", closedPath, err)
 		}
-		geom, err := conjectures.AnalyzeOraiChannelGeometry(chains, oraiGateResidueIDs)
+		chainSpec := fallbackChains
+		if closedChains != "" {
+			chainSpec = closedChains
+		}
+		geom, err := conjectures.AnalyzeOraiChannelGeometryWithChains(chains, chainSpec, oraiGateResidueIDs)
 		if err != nil {
 			return nil, fmt.Errorf("closed geometry: %w", err)
 		}
@@ -158,7 +165,11 @@ func buildOraiSection(closedPath, openPath string) (*oraiSection, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse open %s: %w", openPath, err)
 		}
-		geom, err := conjectures.AnalyzeOraiChannelGeometry(chains, oraiGateResidueIDs)
+		chainSpec := fallbackChains
+		if openChains != "" {
+			chainSpec = openChains
+		}
+		geom, err := conjectures.AnalyzeOraiChannelGeometryWithChains(chains, chainSpec, oraiGateResidueIDs)
 		if err != nil {
 			return nil, fmt.Errorf("open geometry: %w", err)
 		}
@@ -222,12 +233,18 @@ func writeTextReport(w io.Writer, r cliReport) {
 		fmt.Fprintf(w, "  PNP(z=-0.5): converged=%v residual=%.3e maxEqFlux=%.3e posMean=%.4f negMean=%.4f\n",
 			r.Orai.PNP.Converged, r.Orai.PNP.ResidualNorm, r.Orai.PNP.MaxEqFlux, r.Orai.PNP.PosConcMean, r.Orai.PNP.NegConcMean)
 		if g := r.Orai.ClosedGeometry; g != nil {
-			fmt.Fprintf(w, "  Closed gate %v: subunits=%d meanR=%.3fA minR=%.3fA maxR=%.3fA\n",
-				g.GateResidueIDs, g.NumSubunits, g.MeanRadiusA, g.MinRadiusA, g.MaxRadiusA)
+			fmt.Fprintf(w, "  Closed gate %v: subunits=%d meanR=%.3fA minR=%.3fA maxR=%.3fA", g.GateResidueIDs, g.NumSubunits, g.MeanRadiusA, g.MinRadiusA, g.MaxRadiusA)
+			if len(g.ChainIDs) > 0 {
+				fmt.Fprintf(w, " chains=%v", g.ChainIDs)
+			}
+			fmt.Fprintln(w)
 		}
 		if g := r.Orai.OpenGeometry; g != nil {
-			fmt.Fprintf(w, "  Open gate   %v: subunits=%d meanR=%.3fA minR=%.3fA maxR=%.3fA\n",
-				g.GateResidueIDs, g.NumSubunits, g.MeanRadiusA, g.MinRadiusA, g.MaxRadiusA)
+			fmt.Fprintf(w, "  Open gate   %v: subunits=%d meanR=%.3fA minR=%.3fA maxR=%.3fA", g.GateResidueIDs, g.NumSubunits, g.MeanRadiusA, g.MinRadiusA, g.MaxRadiusA)
+			if len(g.ChainIDs) > 0 {
+				fmt.Fprintf(w, " chains=%v", g.ChainIDs)
+			}
+			fmt.Fprintln(w)
 		}
 	}
 	if r.MRI != nil {
@@ -260,7 +277,7 @@ func writeTextReport(w io.Writer, r cliReport) {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: eos-conjectures [all|orai|mri|hydrogenase] [--json] [--orai-closed <path>] [--orai-open <path>] [--cleft-pdb <path>]")
+	fmt.Fprintln(w, "usage: eos-conjectures [all|orai|mri|hydrogenase] [--json] [--orai-closed <path>] [--orai-open <path>] [--chains <filter>] [--orai-closed-chains <filter>] [--orai-open-chains <filter>] [--cleft-pdb <path>]")
 }
 
 func reorderArgs(args []string, valueFlags map[string]bool) []string {

@@ -247,6 +247,9 @@ func AnalyzeBindingCleft(chain *viaalign.Chain) (BindingCleftReport, error) {
 			hist++
 		}
 	}
+	if !finite(cx) || !finite(cy) || !finite(cz) {
+		return BindingCleftReport{}, fmt.Errorf("conjectures: non-finite centroid for chain %q", chain.Name)
+	}
 	invN := 1.0 / float64(n)
 	cx *= invN
 	cy *= invN
@@ -259,6 +262,9 @@ func AnalyzeBindingCleft(chain *viaalign.Chain) (BindingCleftReport, error) {
 		dy := res.CA.Y - cy
 		dz := res.CA.Z - cz
 		d2 := dx*dx + dy*dy + dz*dz
+		if !finite(d2) {
+			return BindingCleftReport{}, fmt.Errorf("conjectures: non-finite CA distance in chain %q", chain.Name)
+		}
 		if d2 < deepDist2 {
 			deepDist2 = d2
 			deepIdx = i
