@@ -105,8 +105,43 @@ func isGlimmerStop(id int) bool {
 	return id == glimmerEOS || id == glimmerEOT
 }
 
+func reasoningStrength(level string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "", "off", "none":
+		return 8, false
+	case "low":
+		return 8, true
+	case "medium":
+		return 32, true
+	case "high":
+		return 256, true
+	case "xhigh":
+		return 512, true
+	default:
+		return 8, false
+	}
+}
+
+func formatGlimmerSystemBlock(customSystem string, strength int) string {
+	var parts []string
+	parts = append(parts, "You are an open source large language model trained by Meta Superintelligence Labs")
+	parts = append(parts, "Knowledge cutoff: 2026-02-28.")
+	if strings.TrimSpace(customSystem) != "" {
+		parts = append(parts, strings.TrimSpace(customSystem))
+	}
+	if !strings.Contains(strings.ToLower(customSystem), "reasoning strength:") {
+		parts = append(parts, fmt.Sprintf("Reasoning strength: %d.", strength))
+	}
+	parts = append(parts, "Use the appropriate recipient for each message:\n\n"+
+		"- \"self\": private reasoning and tool planning.\n"+
+		"- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"+
+		"- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"+
+		"# Valid recipients: \"self\", \"commentary\", \"user\".")
+	return "<|start|>system<|message|>" + strings.Join(parts, "\n\n") + "<|eot|>"
+}
+
 func formatChatPrompt(userPrompt string) string {
-	return "<|start|>user<|message|>" + userPrompt + "<|eom|><|start|>assistant to=user<|message|>"
+	return formatChatMessagesWithReasoning([]chatMessage{{Role: "user", Content: userPrompt}}, "off")
 }
 
 type chatMessage struct {
@@ -115,23 +150,44 @@ type chatMessage struct {
 }
 
 func formatChatMessages(msgs []chatMessage) string {
+	return formatChatMessagesWithReasoning(msgs, "off")
+}
+
+func formatChatMessagesWithReasoning(msgs []chatMessage, reasoning string) string {
+	strength, allowReasoning := reasoningStrength(reasoning)
+	var customSys string
+	rest := msgs
+	if len(msgs) > 0 {
+		r0 := strings.ToLower(strings.TrimSpace(msgs[0].Role))
+		if r0 == "system" || r0 == "developer" {
+			customSys = msgs[0].Content
+			rest = msgs[1:]
+		}
+	}
 	var b strings.Builder
-	for _, m := range msgs {
+	b.WriteString(formatGlimmerSystemBlock(customSys, strength))
+	for _, m := range rest {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		if role == "" {
 			role = "user"
 		}
 		if role == "assistant" {
 			b.WriteString("<|start|>assistant to=user<|message|>")
+			b.WriteString(m.Content)
+			b.WriteString("<|eot|>")
 		} else {
 			b.WriteString("<|start|>")
 			b.WriteString(role)
 			b.WriteString("<|message|>")
+			b.WriteString(m.Content)
+			b.WriteString("<|eot|>")
 		}
-		b.WriteString(m.Content)
-		b.WriteString("<|eom|>")
 	}
-	b.WriteString("<|start|>assistant to=user<|message|>")
+	if allowReasoning {
+		b.WriteString("<|start|>assistant")
+	} else {
+		b.WriteString("<|start|>assistant to=user<|message|>")
+	}
 	return b.String()
 }
 
@@ -308,14 +364,16 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	temp := fs.Float64("temp", 0, "sampling temperature (0 = greedy)")
 	topP := fs.Float64("top-p", 0.95, "top-p nucleus cutoff")
 	chat := fs.Bool("chat", true, "wrap prompt in Muse Glimmer 1.5 chat template")
+	reasoning := fs.String("reasoning", "off", "reasoning effort: off|low|medium|high|xhigh")
+	speculate := fs.Bool("speculate", false, "enable zero-VRAM prompt-lookup speculative decoding (greedy)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
-		"model": true, "prompt": true, "max-tokens": true, "vram-gb": true, "kv-bits": true, "temp": true, "top-p": true,
+		"model": true, "prompt": true, "max-tokens": true, "vram-gb": true, "kv-bits": true, "temp": true, "top-p": true, "reasoning": true,
 	})); err != nil {
 		return 2
 	}
 	if *modelDir == "" || *prompt == "" {
-		fmt.Fprintln(stderr, "usage: eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 48] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--json]")
+		fmt.Fprintln(stderr, "usage: eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 48] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--reasoning off] [--speculate] [--json]")
 		return 2
 	}
 	tok, err := eosruntime.LoadHFBPETokenizerFromDir(*modelDir)
@@ -325,7 +383,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	}
 	promptText := *prompt
 	if *chat {
-		promptText = formatChatPrompt(promptText)
+		promptText = formatChatMessagesWithReasoning([]chatMessage{{Role: "user", Content: promptText}}, *reasoning)
 	}
 	enc := tok.Encode(promptText)
 	promptIDs := make([]int, len(enc))
@@ -351,12 +409,13 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 			st0.DeviceName, st0.GPULayers, st0.CPULayers, st0.LMHeadOnGPU, st0.GPUUsedMiB, st0.LoadMS)
 	}
 	opts := museglimmer.GenerateOptions{
-		MaxTokens:   *maxTokens,
-		Temperature: *temp,
-		TopP:        *topP,
-		VRAMCapGiB:  *vramGB,
-		FullKVBits:  *kvBits,
-		StopIDs:     glimmerStopIDs,
+		MaxTokens:       *maxTokens,
+		Temperature:     *temp,
+		TopP:            *topP,
+		VRAMCapGiB:      *vramGB,
+		FullKVBits:      *kvBits,
+		StopIDs:         glimmerStopIDs,
+		SpeculateLookup: *speculate,
 	}
 	if !*asJSON {
 		opts.OnToken = func(id int) {
@@ -387,9 +446,14 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 			Stats:    stats,
 		})
 	}
-	fmt.Fprintf(stdout, "\n\n[prefill: %d tok in %.1fms (%.1f tok/s) | decode: %d tok in %.1fms (%.2f tok/s)]\n",
+	fmt.Fprintf(stdout, "\n\n[prefill: %d tok in %.1fms (%.1f tok/s) | decode: %d tok in %.1fms (%.2f tok/s) | graph=%v",
 		stats.PromptTokens, stats.PrefillMS, stats.PrefillTokPerSec,
-		stats.GeneratedTokens, stats.DecodeMS, stats.DecodeTokPerSec)
+		stats.GeneratedTokens, stats.DecodeMS, stats.DecodeTokPerSec, stats.GraphCaptured)
+	if stats.SpecRounds > 0 {
+		fmt.Fprintf(stdout, " | spec: %d rounds %d/%d accepted (%.2f commits/round)",
+			stats.SpecRounds, stats.SpecAccepted, stats.SpecProposed, stats.MeanCommitsPerRound)
+	}
+	fmt.Fprintln(stdout, "]")
 	return 0
 }
 

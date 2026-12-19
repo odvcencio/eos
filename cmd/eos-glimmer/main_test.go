@@ -96,9 +96,15 @@ func TestPlanJSON(t *testing.T) {
 
 func TestChatFormatAndServeEndpoints(t *testing.T) {
 	got := formatChatPrompt("hi")
-	want := "<|start|>user<|message|>hi<|eom|><|start|>assistant to=user<|message|>"
-	if got != want {
-		t.Fatalf("formatChatPrompt = %q, want %q", got, want)
+	if !strings.Contains(got, "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs") {
+		t.Fatalf("missing system header: %q", got)
+	}
+	if !strings.Contains(got, "Reasoning strength: 8.") || !strings.Contains(got, "<|eot|><|start|>user<|message|>hi<|eot|><|start|>assistant to=user<|message|>") {
+		t.Fatalf("unexpected chat template: %q", got)
+	}
+	rGot := formatChatMessagesWithReasoning([]chatMessage{{Role: "user", Content: "hi"}}, "high")
+	if !strings.Contains(rGot, "Reasoning strength: 256.") || !strings.HasSuffix(rGot, "<|eot|><|start|>assistant") {
+		t.Fatalf("unexpected reasoning template: %q", rGot)
 	}
 	mux := newServeMux("test-model", nil, nil)
 	rec := httptest.NewRecorder()

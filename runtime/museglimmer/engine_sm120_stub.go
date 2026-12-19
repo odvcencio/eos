@@ -4,32 +4,38 @@ package museglimmer
 
 // GenerateOptions configures real SM 12.0 NVFP4 token generation.
 type GenerateOptions struct {
-	MaxTokens   int
-	Temperature float64
-	TopP        float64
-	VRAMCapGiB  float64
-	FullKVBits  int
-	StopIDs     []int
-	OnToken     func(tokenID int)
+	MaxTokens       int
+	Temperature     float64
+	TopP            float64
+	VRAMCapGiB      float64
+	FullKVBits      int
+	StopIDs         []int
+	SpeculateLookup bool
+	OnToken         func(tokenID int)
 }
 
 // GenerateStats summarizes VRAM placement and throughput for a generation run.
 type GenerateStats struct {
-	DeviceName       string  `json:"device_name"`
-	GPULayers        int     `json:"gpu_layers"`
-	CPULayers        int     `json:"cpu_layers"`
-	LoadMS           float64 `json:"load_ms"`
-	PrefillMS        float64 `json:"prefill_ms"`
-	DecodeMS         float64 `json:"decode_ms"`
-	PromptTokens     int     `json:"prompt_tokens"`
-	GeneratedTokens  int     `json:"generated_tokens"`
-	PrefillTokPerSec float64 `json:"prefill_tok_per_sec"`
-	DecodeTokPerSec  float64 `json:"decode_tok_per_sec"`
-	GPUUsedMiB       float64 `json:"gpu_used_mib"`
-	LMHeadOnGPU      bool    `json:"lm_head_on_gpu"`
-	AttnMSPerTok     float64 `json:"attn_ms_per_tok,omitempty"`
-	FFNMSPerTok      float64 `json:"ffn_ms_per_tok,omitempty"`
-	LMHeadMSPerTok   float64 `json:"lm_head_ms_per_tok,omitempty"`
+	DeviceName          string  `json:"device_name"`
+	GPULayers           int     `json:"gpu_layers"`
+	CPULayers           int     `json:"cpu_layers"`
+	LoadMS              float64 `json:"load_ms"`
+	PrefillMS           float64 `json:"prefill_ms"`
+	DecodeMS            float64 `json:"decode_ms"`
+	PromptTokens        int     `json:"prompt_tokens"`
+	GeneratedTokens     int     `json:"generated_tokens"`
+	PrefillTokPerSec    float64 `json:"prefill_tok_per_sec"`
+	DecodeTokPerSec     float64 `json:"decode_tok_per_sec"`
+	GPUUsedMiB          float64 `json:"gpu_used_mib"`
+	LMHeadOnGPU         bool    `json:"lm_head_on_gpu"`
+	GraphCaptured       bool    `json:"graph_captured"`
+	SpecRounds          int     `json:"spec_rounds,omitempty"`
+	SpecProposed        int     `json:"spec_proposed,omitempty"`
+	SpecAccepted        int     `json:"spec_accepted,omitempty"`
+	MeanCommitsPerRound float64 `json:"mean_commits_per_round,omitempty"`
+	AttnMSPerTok        float64 `json:"attn_ms_per_tok,omitempty"`
+	FFNMSPerTok         float64 `json:"ffn_ms_per_tok,omitempty"`
+	LMHeadMSPerTok      float64 `json:"lm_head_ms_per_tok,omitempty"`
 }
 
 // SM120Engine runs real 52-layer Muse Glimmer 1.5 NVFP4 weights on Blackwell SM 12.0 GPUs.
