@@ -570,7 +570,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	topP := fs.Float64("top-p", 0.95, "top-p nucleus cutoff")
 	chat := fs.Bool("chat", true, "wrap prompt in Muse Glimmer 1.5 chat template")
 	reasoning := fs.String("reasoning", "off", "reasoning effort: off|low|medium|high|xhigh")
-	speculate := fs.Bool("speculate", false, "enable zero-VRAM prompt-lookup speculative decoding (greedy)")
+	speculate := fs.Bool("speculate", false, "enable greedy prompt lookup, including CUDA with host-staged layers")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
 		"model": true, "prompt": true, "prompt-file": true, "max-tokens": true, "vram-gb": true, "kv-bits": true,

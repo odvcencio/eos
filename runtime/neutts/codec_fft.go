@@ -2,6 +2,7 @@ package neutts
 
 import (
 	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 )
@@ -92,39 +93,48 @@ func (fft *inverseCodecFFT) frame(dst *[codecFFTSize]float32, bins *[codecBins]c
 		group := &groups[residue]
 		for i := range group {
 			k := codecGroups*i + residue
+			var value complex64
 			switch {
 			case k == 0 || k == codecFFTSize/2:
-				group[i] = complex(real(bins[k]), 0)
+				value = complex(real(bins[k]), 0)
 			case k < codecBins:
-				group[i] = bins[k]
+				value = bins[k]
 			default:
 				g := bins[codecFFTSize-k]
-				group[i] = complex(real(g), -imag(g))
+				value = complex(real(g), -imag(g))
+			}
+			group[bitReverse128[i]] = value
+		}
+		fft.radixTwoStages(group)
+	}
+	// Stream each group across the output in the same summation order.
+	// The phase advances by at most 14, so it wraps at most once per sample.
+	clear(dst[:])
+	for residue := range groups {
+		group := &groups[residue]
+		phase := 0
+		for i := range dst {
+			dst[i] += real(group[i%codecRadix2] * fft.roots[phase])
+			phase += residue
+			if phase >= codecFFTSize {
+				phase -= codecFFTSize
 			}
 		}
-		fft.radixTwo(group)
 	}
 	for i := range dst {
-		var sum float32
-		for residue := range groups {
-			sum += real(groups[residue][i%codecRadix2] * fft.roots[(residue*i)%codecFFTSize])
-		}
-		dst[i] = sum / codecFFTSize
+		dst[i] /= codecFFTSize
 	}
 }
 
-func (fft *inverseCodecFFT) radixTwo(group *[codecRadix2]complex64) {
-	for i, j := 1, 0; i < len(group); i++ {
-		bit := len(group) / 2
-		for j&bit != 0 {
-			j ^= bit
-			bit >>= 1
-		}
-		j ^= bit
-		if i < j {
-			group[i], group[j] = group[j], group[i]
-		}
+var bitReverse128 = func() [codecRadix2]uint8 {
+	var reversed [codecRadix2]uint8
+	for i := range reversed {
+		reversed[i] = bits.Reverse8(uint8(i)) >> 1
 	}
+	return reversed
+}()
+
+func (fft *inverseCodecFFT) radixTwoStages(group *[codecRadix2]complex64) {
 	for width := 2; width <= len(group); width *= 2 {
 		half, stride := width/2, codecFFTSize/width
 		for start := 0; start < len(group); start += width {

@@ -26,7 +26,7 @@ func TestModelRequired(t *testing.T) {
 func TestIndexOptions(t *testing.T) {
 	for _, rest := range [][]string{
 		{"--write-index", "a", "--tokens"},
-		{"--hybrid"}, {"--hybrid", "--search-index", "a"},
+		{"--exact"}, {"--exact", "--write-index", "a"}, {"--hybrid"}, {"--hybrid", "--search-index", "a"},
 		{"--write-index", "a", "--search-index", "b"},
 		{"--search-index", "a", "--top", "0"},
 		{"--search-index", "a", "--tokens"},

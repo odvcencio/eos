@@ -4,8 +4,93 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sort"
 	"testing"
 )
+
+func referenceRoutedTopK(logits, bias []float32, k int) ([]int, []float64) {
+	ids := make([]int, len(logits))
+	scores := make([]float64, len(logits))
+	for i, v := range logits {
+		ids[i], scores[i] = i, float64(v)
+		if len(bias) != 0 {
+			scores[i] = 1/(1+math.Exp(-scores[i])) + float64(bias[i])
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := ids[i], ids[j]
+		return scores[a] > scores[b] || scores[a] == scores[b] && a < b
+	})
+	ids = ids[:k]
+	weights := make([]float64, k)
+	peak := math.Inf(-1)
+	for j, id := range ids {
+		v := float64(logits[id])
+		if len(bias) != 0 {
+			v = math.Min(v, 0) - math.Log1p(math.Exp(-math.Abs(v)))
+		}
+		weights[j] = v
+		peak = math.Max(peak, v)
+	}
+	total := 0.0
+	for j, v := range weights {
+		weights[j] = math.Exp(v - peak)
+		total += weights[j]
+	}
+	for j := range weights {
+		weights[j] /= total
+	}
+	return ids, weights
+}
+
+func TestRoutedTopKDifferential(t *testing.T) {
+	for _, tc := range []struct {
+		n, k int
+		bias bool
+	}{{1, 1, false}, {13, 13, true}, {128, 4, false}, {128, 4, true}, {512, 10, false}, {512, 10, true}, {37, 7, true}} {
+		logits, bias := make([]float32, tc.n), make([]float32, tc.n)
+		for i := range logits {
+			// Repeated values exercise exact score ties; extreme negatives exercise
+			// stable log-sigmoid normalization without sigmoid underflow.
+			logits[i] = float32((i*7919)%101-50) / 3
+			if i%11 == 0 {
+				logits[i] = -1000
+			}
+			bias[i] = float32((i*17)%13-6) / 10
+		}
+		if !tc.bias {
+			bias = nil
+		}
+		gotIDs, gotWeights := routedTopK(logits, bias, tc.k)
+		wantIDs, wantWeights := referenceRoutedTopK(logits, bias, tc.k)
+		if !slices.Equal(gotIDs, wantIDs) || !slices.Equal(gotWeights, wantWeights) {
+			t.Fatalf("n=%d k=%d bias=%v: got %v %v, want %v %v", tc.n, tc.k, tc.bias, gotIDs, gotWeights, wantIDs, wantWeights)
+		}
+	}
+}
+
+func BenchmarkRoutedTopK128x4(b *testing.B) {
+	logits := make([]float32, 128)
+	for i := range logits {
+		logits[i] = float32((i*7919)%101-50) / 3
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		routedTopK(logits, nil, 4)
+	}
+}
+
+func BenchmarkRoutedTopK512x10(b *testing.B) {
+	logits, bias := make([]float32, 512), make([]float32, 512)
+	for i := range logits {
+		logits[i] = float32((i*7919)%101-50) / 3
+		bias[i] = float32((i*17)%13-6) / 10
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		routedTopK(logits, bias, 10)
+	}
+}
 
 func TestRoutedSmall4Softmax(t *testing.T) {
 	c := Config{Dim: 1, MoE: &MoEConfig{Experts: 3, ExpertsPerToken: 2, SharedExperts: 1, HiddenDim: 1}}

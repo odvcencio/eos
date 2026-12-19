@@ -123,3 +123,19 @@ func TestIndexIntegrity(t *testing.T) {
 		t.Fatal(rows, err)
 	}
 }
+
+func BenchmarkIndexScanQ4(b *testing.B) {
+	m := &Model{width: 512, bits: 1, vocab: map[string]int{"a": 5}, scales: make([]float32, 8192), packed: make([]byte, 8192*64)}
+	m.scales[5] = 1
+	data := make([]byte, indexHeaderSize+4096*256)
+	for i := range data {
+		data[i] = byte(i*79+i/17) & 0x77
+	}
+	idx := &Index{model: m, src: bytes.NewReader(data), count: 4096}
+	b.ReportAllocs()
+	for b.Loop() {
+		if hits, err := idx.Search("a", 10); err != nil || len(hits) != 10 {
+			b.Fatal(err)
+		}
+	}
+}

@@ -34,9 +34,10 @@ func run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 	hybrid := fs.Bool("hybrid", false, "write a 256-byte Q3 plus word fingerprint index for Focus-family models")
 	writePath := fs.String("write-index", "", "save one row per input to a new index (default Q4)")
 	searchPath := fs.String("search-index", "", "look up inputs in a matching Q4 or hybrid file")
+	exact := fs.Bool("exact", false, "rank all hybrid rows by cosine plus word matches (default reranks 100 rows)")
 	top := fs.Int("top", 5, "maximum hits per query with --search-index")
 	fs.Usage = func() {
-		fmt.Fprintln(diagnostics, "Usage: eos-omni --model FILE [--tokens | --write-index FILE [--hybrid] | --search-index FILE [--top K]] [TEXT ...]")
+		fmt.Fprintln(diagnostics, "Usage: eos-omni --model FILE [--tokens | --write-index FILE [--hybrid] | --search-index FILE [--top K] [--exact]] [TEXT ...]")
 		fmt.Fprintln(diagnostics, "One text per argument or stdin line. Search returns zero-based rows and cosine scores. Hybrid adds up to 0.20 for word matches in the best 100 rows.")
 		fs.PrintDefaults()
 	}
@@ -53,14 +54,14 @@ func run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 	var invalid bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "top":
+		case "top", "exact":
 			invalid = invalid || *searchPath == ""
 		case "write-index", "search-index":
 			invalid = invalid || f.Value.String() == ""
 		}
 	})
 	if invalid || *hybrid && *writePath == "" || *top < 1 || *writePath != "" && *searchPath != "" || *tokens && (*writePath != "" || *searchPath != "") {
-		return fmt.Errorf("choose one mode and use --hybrid only with --write-index and a positive --top only with --search-index")
+		return fmt.Errorf("choose one mode and use --hybrid only with --write-index and --exact or a positive --top only with --search-index")
 	}
 	model, err := omni.Load(*path)
 	if err != nil {
@@ -100,7 +101,11 @@ func run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 		case *tokens:
 			result = model.Tokenize(text)
 		case index != nil:
-			hits, err := index.Search(text, *top)
+			search := index.Search
+			if *exact {
+				search = index.SearchExact
+			}
+			hits, err := search(text, *top)
 			if err != nil {
 				return err
 			}

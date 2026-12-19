@@ -76,6 +76,16 @@ var nibblePairs = func() (table [256]struct {
 func score4(q []float32, row []byte) float64 {
 	var dot float64
 	var norm int
+	for len(row) >= 4 {
+		_ = q[7]
+		a, b, c, d := &nibblePairs[row[0]], &nibblePairs[row[1]], &nibblePairs[row[2]], &nibblePairs[row[3]]
+		dot += float64(q[0])*a.lo + float64(q[1])*a.hi
+		dot += float64(q[2])*b.lo + float64(q[3])*b.hi
+		dot += float64(q[4])*c.lo + float64(q[5])*c.hi
+		dot += float64(q[6])*d.lo + float64(q[7])*d.hi
+		norm += a.norm + b.norm + c.norm + d.norm
+		q, row = q[8:], row[4:]
+	}
 	for i, v := range row {
 		p := &nibblePairs[v]
 		dot += float64(q[2*i])*p.lo + float64(q[2*i+1])*p.hi
@@ -233,6 +243,17 @@ func rankHit(a, b Hit) int {
 // favor earlier rows. Hybrid scores add up to 0.20 to the cosine for matching
 // words in the top 100, so the returned scores can exceed one.
 func (idx *Index) Search(text string, k int) ([]Hit, error) {
+	return idx.search(text, k, false)
+}
+
+// SearchExact ranks the entire index by the combined score. A lexical match
+// can win even if its cosine rank is below the default shortlist. Q4 indexes
+// already use the full score in Search.
+func (idx *Index) SearchExact(text string, k int) ([]Hit, error) {
+	return idx.search(text, k, true)
+}
+
+func (idx *Index) search(text string, k int, exact bool) ([]Hit, error) {
 	if idx == nil || idx.model == nil || k <= 0 {
 		return nil, fmt.Errorf("invalid index or top count")
 	}
@@ -242,45 +263,70 @@ func (idx *Index) Search(text string, k int) ([]Hit, error) {
 	score := score4
 	limit := k
 	if idx.hybrid {
-		if k > shortlist {
+		if !exact && k > shortlist {
 			return nil, fmt.Errorf("hybrid search supports at most %d hits", shortlist)
 		}
 		q, terms = idx.model.hybridEmbedding(text)
-		tags = make(map[int64][64]byte, shortlist)
 		score = score3
-		limit = shortlist
+		if !exact {
+			tags = make(map[int64][64]byte, shortlist)
+			limit = shortlist
+		}
 	} else {
 		q = idx.model.Embed(text)
 	}
 	width := len(q) / 2
-	src := bufio.NewReaderSize(io.NewSectionReader(idx.src, indexHeaderSize, idx.count*int64(width)), 64<<10)
+	// Sum in overlap order so the bound includes any rounding in the
+	// normalized weights. Once the heap is full most rows need no tag scan.
+	var upper float64
+	if idx.hybrid && exact {
+		for _, t := range terms {
+			upper += t.weight
+		}
+		upper *= bonus
+	}
+	src := io.NewSectionReader(idx.src, indexHeaderSize, idx.count*int64(width))
 	best := make(hits, 0, min(int64(limit), idx.count, 1024))
-	row := make([]byte, width)
-	for i := int64(0); i < idx.count; i++ {
-		if _, err := io.ReadFull(src, row); err != nil {
+	rowsPerBlock := min(idx.count, int64(max(1, (64<<10)/width)))
+	block := make([]byte, int(rowsPerBlock)*width)
+	for i := int64(0); i < idx.count; {
+		buf := block[:int(min(rowsPerBlock, idx.count-i))*width]
+		if _, err := io.ReadFull(src, buf); err != nil {
 			return nil, err
 		}
-		h := Hit{Row: i, Score: score(q, row)}
-		if len(best) == limit && rankHit(h, best[0]) >= 0 {
-			continue
-		}
-		if idx.hybrid {
-			if len(best) == limit {
-				delete(tags, best[0].Row)
+		for len(buf) > 0 {
+			row := buf[:width]
+			buf = buf[width:]
+			h := Hit{Row: i, Score: score(q, row)}
+			i++
+			if idx.hybrid && exact {
+				// Rows arrive in order, so a tie cannot displace the root.
+				if len(best) == limit && h.Score+upper <= best[0].Score {
+					continue
+				}
+				h.Score += bonus * overlap(terms, row[vectorBytes:])
 			}
-			tags[i] = [64]byte(row[vectorBytes:])
-		}
-		if len(best) < limit {
-			best = append(best, h)
-			if len(best) == limit {
-				heap.Init(&best)
+			if len(best) == limit && rankHit(h, best[0]) >= 0 {
+				continue
 			}
-		} else {
-			best[0] = h
-			heap.Fix(&best, 0)
+			if tags != nil {
+				if len(best) == limit {
+					delete(tags, best[0].Row)
+				}
+				tags[h.Row] = [64]byte(row[vectorBytes:])
+			}
+			if len(best) < limit {
+				best = append(best, h)
+				if len(best) == limit {
+					heap.Init(&best)
+				}
+			} else {
+				best[0] = h
+				heap.Fix(&best, 0)
+			}
 		}
 	}
-	if idx.hybrid {
+	if tags != nil {
 		for i := range best {
 			hashes := tags[best[i].Row]
 			best[i].Score += bonus * overlap(terms, hashes[:])

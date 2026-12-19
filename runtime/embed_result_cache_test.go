@@ -71,6 +71,10 @@ func TestEmbeddingResultCache(t *testing.T) {
 			if a.processed.Load() != 3 || rows[0][0] != 3 || rows[1][2] != rows[2][2]+1 {
 				t.Fatalf("mixed hits and LRU: %v", rows)
 			}
+			rows[0][0] = 77
+			if rows[2][0] != 3 {
+				t.Fatal("cached duplicate rows share backing storage")
+			}
 			if v := fetch("a", EmbeddingRoleDocument, 0, "x"); v[0][2] == rows[0][2] || a.processed.Load() != 4 {
 				t.Fatal("role collision")
 			}
@@ -169,6 +173,52 @@ func BenchmarkRepeatedEmbeddings(b *testing.B) {
 					b.Fatal("embedding vectors changed")
 				}
 			}
+			b.ReportAllocs()
+			for b.Loop() {
+				run()
+			}
+		})
+	}
+}
+
+func TestEmbeddingResultCacheLastHitWins(t *testing.T) {
+	ctx := context.Background()
+	e := &cacheTestEmbedder{kind: EmbedderKindOmni}
+	srv, err := NewEmbedServer(ctx, EmbedServerConfig{Models: map[string]Embedder{"m": e}, EmbeddingCacheBytes: 2 * embeddingRowBytes(3)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for _, texts := range [][]string{{"x", "y"}, {"x", "y", "x"}, {"z"}, {"x"}} {
+		if _, err := srv.models["m"].embedNative(ctx, EmbeddingRoleDocument, texts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := e.processed.Load(); got != 3 {
+		t.Fatalf("processed %d texts, want 3", got)
+	}
+}
+
+func BenchmarkEmbeddingResultBatch(b *testing.B) {
+	for _, unique := range []int{1, 4, 64} {
+		b.Run(fmt.Sprintf("unique%d", unique), func(b *testing.B) {
+			ctx := context.Background()
+			e := &cacheTestEmbedder{kind: EmbedderKindOmni}
+			srv, err := NewEmbedServer(ctx, EmbedServerConfig{Models: map[string]Embedder{"m": e}, EmbeddingCacheBytes: 1 << 20})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer srv.Close()
+			texts := make([]string, 64)
+			for i := range texts {
+				texts[i] = fmt.Sprintf("%d%s", i%unique, strings.Repeat("example ", 512))
+			}
+			run := func() {
+				if _, err := srv.models["m"].embedNative(ctx, EmbeddingRoleDocument, texts); err != nil {
+					b.Fatal(err)
+				}
+			}
+			run()
 			b.ReportAllocs()
 			for b.Loop() {
 				run()
