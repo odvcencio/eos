@@ -156,6 +156,73 @@ func TestAnalyzeSlowWaveSeparation(t *testing.T) {
 	}
 }
 
+func TestSimulateMRIPhaseSNRSweep(t *testing.T) {
+	points, err := SimulateMRIPhaseSNRSweep([]float64{3, 7, 11.7}, 0.030, 0.05, []int{1, 100})
+	if err != nil {
+		t.Fatalf("SimulateMRIPhaseSNRSweep: %v", err)
+	}
+	if len(points) != 6 {
+		t.Fatalf("got %d points, want 6", len(points))
+	}
+	for _, trials := range []int{1, 100} {
+		var snrs []float64
+		for _, p := range points {
+			if p.CoherentTrials != trials {
+				continue
+			}
+			for name, value := range map[string]float64{
+				"phase noise": p.PhaseNoiseRad, "effective noise": p.EffectiveNoiseRad,
+				"SNR": p.SingleDipoleSNR, "minimum detectable moment": p.MinDetectableMomentNAm,
+			} {
+				if !finite(value) {
+					t.Fatalf("non-finite %s in %+v", name, p)
+				}
+			}
+			snrs = append(snrs, p.SingleDipoleSNR)
+		}
+		if !(snrs[2] > snrs[1] && snrs[1] > snrs[0]) {
+			t.Fatalf("field-strength SNR not monotonic at N=%d: %v", trials, snrs)
+		}
+	}
+	if ratio := points[1].SingleDipoleSNR / points[0].SingleDipoleSNR; math.Abs(ratio-10) > 1e-12 {
+		t.Fatalf("N=100 SNR ratio = %g, want 10", ratio)
+	}
+	defaults, err := DefaultMRIFeasibilitySweep()
+	if err != nil || len(defaults) != 9 {
+		t.Fatalf("DefaultMRIFeasibilitySweep returned %d points, err=%v; want 9", len(defaults), err)
+	}
+}
+
+func TestSimulateMRIPhaseSNRSweepValidation(t *testing.T) {
+	validFields, validTrials := []float64{3}, []int{1}
+	cases := []struct {
+		name   string
+		fields []float64
+		te     float64
+		noise  float64
+		trials []int
+	}{
+		{"empty fields", nil, .03, .05, validTrials},
+		{"zero field", []float64{0}, .03, .05, validTrials},
+		{"nan field", []float64{math.NaN()}, .03, .05, validTrials},
+		{"infinite field", []float64{math.Inf(1)}, .03, .05, validTrials},
+		{"zero TE", validFields, 0, .05, validTrials},
+		{"infinite TE", validFields, math.Inf(1), .05, validTrials},
+		{"zero noise", validFields, .03, 0, validTrials},
+		{"nan noise", validFields, .03, math.NaN(), validTrials},
+		{"empty trials", validFields, .03, .05, nil},
+		{"zero trials", validFields, .03, .05, []int{0}},
+		{"negative trials", validFields, .03, .05, []int{-1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := SimulateMRIPhaseSNRSweep(tc.fields, tc.te, tc.noise, tc.trials); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
 func TestSimulateMRIPhaseSNR(t *testing.T) {
 	rep, err := SimulateMRIPhaseSNR(0.030, 0.05, 200)
 	if err != nil {

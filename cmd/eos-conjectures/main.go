@@ -15,21 +15,26 @@ import (
 var oraiGateResidueIDs = []int{170, 171, 178}
 
 type oraiSection struct {
-	Regimes        []conjectures.OraiPoreResult  `json:"regimes"`
-	PNP            conjectures.OraiPNPResult     `json:"pnp"`
-	ClosedGeometry *conjectures.OraiGateGeometry `json:"closed_geometry,omitempty"`
-	OpenGeometry   *conjectures.OraiGateGeometry `json:"open_geometry,omitempty"`
+	Regimes        []conjectures.OraiPoreResult   `json:"regimes"`
+	PNP            conjectures.OraiPNPResult      `json:"pnp"`
+	ClosedGeometry *conjectures.OraiGateGeometry  `json:"closed_geometry,omitempty"`
+	OpenGeometry   *conjectures.OraiGateGeometry  `json:"open_geometry,omitempty"`
+	ClosedProfile  *conjectures.OraiPoreProfile   `json:"closed_profile,omitempty"`
+	OpenProfile    *conjectures.OraiPoreProfile   `json:"open_profile,omitempty"`
+	OpenHexamers   []conjectures.OraiGateGeometry `json:"open_hexamers,omitempty"`
 }
 
 type mriSection struct {
-	Separation conjectures.MRISeparationReport `json:"separation"`
-	PhaseSNR   conjectures.MRIPhaseSNRReport   `json:"phase_snr"`
+	Separation  conjectures.MRISeparationReport   `json:"separation"`
+	PhaseSNR    conjectures.MRIPhaseSNRReport     `json:"phase_snr"`
+	Feasibility []conjectures.MRIFeasibilityPoint `json:"feasibility,omitempty"`
 }
 
 type hydrogenaseSection struct {
-	ExchangeSweep   []conjectures.HydrogenaseResult `json:"exchange_sweep"`
-	SyntrophicShift []conjectures.SyntrophicPoint   `json:"syntrophic_shift"`
-	BindingCleft    *conjectures.BindingCleftReport `json:"binding_cleft,omitempty"`
+	ExchangeSweep   []conjectures.HydrogenaseResult  `json:"exchange_sweep"`
+	SyntrophicShift []conjectures.SyntrophicPoint    `json:"syntrophic_shift"`
+	BindingCleft    *conjectures.BindingCleftReport  `json:"binding_cleft,omitempty"`
+	EnvSweep        []conjectures.SyntrophicEnvPoint `json:"env_sweep,omitempty"`
 }
 
 type cliReport struct {
@@ -159,6 +164,10 @@ func buildOraiSection(closedPath, openPath, fallbackChains, closedChains, openCh
 			return nil, fmt.Errorf("closed geometry: %w", err)
 		}
 		sec.ClosedGeometry = &geom
+		ringIDs, labels := conjectures.DefaultOraiRingResidues()
+		if profile, err := conjectures.AnalyzeOraiPoreProfile(chains, chainSpec, ringIDs, labels); err == nil {
+			sec.ClosedProfile = &profile
+		}
 	}
 	if openPath != "" {
 		chains, err := viaalign.ParseFile(openPath)
@@ -174,6 +183,17 @@ func buildOraiSection(closedPath, openPath, fallbackChains, closedChains, openCh
 			return nil, fmt.Errorf("open geometry: %w", err)
 		}
 		sec.OpenGeometry = &geom
+		ringIDs, labels := conjectures.DefaultOraiRingResidues()
+		if profile, err := conjectures.AnalyzeOraiPoreProfile(chains, chainSpec, ringIDs, labels); err == nil {
+			sec.OpenProfile = &profile
+		}
+		if len(chains) > 6 {
+			hexamers, err := conjectures.ClusterOraiHexamers(chains, oraiGateResidueIDs)
+			if err != nil {
+				return nil, fmt.Errorf("open hexamers: %w", err)
+			}
+			sec.OpenHexamers = hexamers
+		}
 	}
 	return sec, nil
 }
@@ -187,9 +207,14 @@ func buildMRISection() (*mriSection, error) {
 	if err != nil {
 		return nil, err
 	}
+	feasibility, err := conjectures.DefaultMRIFeasibilitySweep()
+	if err != nil {
+		return nil, err
+	}
 	return &mriSection{
-		Separation: sep,
-		PhaseSNR:   snr,
+		Separation:  sep,
+		PhaseSNR:    snr,
+		Feasibility: feasibility,
 	}, nil
 }
 
@@ -202,9 +227,14 @@ func buildHydrogenaseSection(cleftPath string) (*hydrogenaseSection, error) {
 	if err != nil {
 		return nil, err
 	}
+	envSweep, err := conjectures.DefaultSyntrophicEnvSweep()
+	if err != nil {
+		return nil, err
+	}
 	sec := &hydrogenaseSection{
 		ExchangeSweep:   sweep,
 		SyntrophicShift: shift,
+		EnvSweep:        envSweep,
 	}
 	if cleftPath != "" {
 		chains, err := viaalign.ParseFile(cleftPath)
@@ -246,6 +276,15 @@ func writeTextReport(w io.Writer, r cliReport) {
 			}
 			fmt.Fprintln(w)
 		}
+		if p := r.Orai.ClosedProfile; p != nil {
+			fmt.Fprintf(w, "  Closed pore profile: rings=%d bottleneck=%.3fA residue=%d axis=%v\n", len(p.Rings), p.MinBottleneckA, p.BottleneckResidueID, p.AxisDir)
+		}
+		if p := r.Orai.OpenProfile; p != nil {
+			fmt.Fprintf(w, "  Open pore profile: rings=%d bottleneck=%.3fA residue=%d axis=%v\n", len(p.Rings), p.MinBottleneckA, p.BottleneckResidueID, p.AxisDir)
+		}
+		for i, g := range r.Orai.OpenHexamers {
+			fmt.Fprintf(w, "  Open hexamer %d: chains=%v meanR=%.3fA minR=%.3fA maxR=%.3fA\n", i+1, g.ChainIDs, g.MeanRadiusA, g.MinRadiusA, g.MaxRadiusA)
+		}
 	}
 	if r.MRI != nil {
 		sep := r.MRI.Separation
@@ -257,6 +296,11 @@ func writeTextReport(w io.Writer, r cliReport) {
 			sep.SensedBzRMS, sep.UnsensedBxRMS, sep.UnsensedByRMS, sep.SensedToUnsensed)
 		fmt.Fprintf(w, "  Phase SNR:  TE=%.3fs noise=%.3frad trials=%d true=%.2fnAm rec=%.2f+/-%.2fnAm SNR=%.4e minDetect=%.2fnAm\n",
 			snr.TESeconds, snr.PhaseNoiseRad, snr.Trials, snr.TrueMomentNAm, snr.RecoveredMean, snr.RecoveredStd, snr.SNR, snr.MinDetectableMomentNAm)
+		for _, p := range r.MRI.Feasibility {
+			if p.FieldStrengthT == 3 || p.FieldStrengthT == 7 || p.FieldStrengthT == 11.7 {
+				fmt.Fprintf(w, "  Feasibility %.1fT: SNR=%.4g minDetect=%.2fnAm feasible=%v\n", p.FieldStrengthT, p.SingleDipoleSNR, p.MinDetectableMomentNAm, p.FeasibleAt10nAm)
+			}
+		}
 	}
 	if r.Hydrogenase != nil {
 		fmt.Fprintln(w, "=== Conjecture #13: [FeFe]-Hydrogenase / Syntrophy ===")
@@ -268,6 +312,9 @@ func writeTextReport(w io.Writer, r cliReport) {
 		for _, pt := range r.Hydrogenase.SyntrophicShift {
 			fmt.Fprintf(w, "    pH2=%-8.1e nernst=%.4fV dG=%.2fkJ/mol H2Frac=%.4f butFrac=%.4f\n",
 				pt.PH2, pt.NernstShiftV, pt.EffectiveDeltaGKJ, pt.H2ElectronFraction, pt.ButyrateElectronFraction)
+		}
+		for _, pt := range r.Hydrogenase.EnvSweep {
+			fmt.Fprintf(w, "  Env sweep pH=%.2f T=%.1fK pH2=%.1e feasible=%v\n", pt.PH, pt.TempK, pt.PH2, pt.Feasible)
 		}
 		if c := r.Hydrogenase.BindingCleft; c != nil {
 			fmt.Fprintf(w, "  Binding cleft %s: residues=%d pocketR=%.3fA D/E=%d K/R=%d H=%d netCharge=%+d\n",

@@ -3,6 +3,7 @@ package conjectures
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"m31labs.dev/eos/science/bio/viaalign"
@@ -304,7 +305,192 @@ func analyzeOraiChannelGeometry(chains []*viaalign.Chain, gateResidueIDs []int) 
 	}, nil
 }
 
-// ParseChainFilter parses comma-separated chain IDs and single-character ASCII ranges.
+// OraiRingRadius describes the radial profile at one residue-defined pore ring.
+type OraiRingRadius struct {
+	ResidueID                                      int
+	Label                                          string
+	MeanRadiusA, MinRadiusA, MaxRadiusA, AxialPosA float64
+	MatchedSubunits                                int
+}
+
+type OraiPoreProfile struct {
+	ChainIDs            []string
+	NumSubunits         int
+	AxisPoint           [3]float64
+	AxisDir             [3]float64
+	Rings               []OraiRingRadius
+	MinBottleneckA      float64
+	BottleneckResidueID int
+}
+
+func DefaultOraiRingResidues() ([]int, map[int]string) {
+	return []int{155, 159, 170, 171, 174, 178}, map[int]string{
+		155: "R155_basic", 159: "K159_basic", 170: "L170_hydrophobic",
+		171: "F171_gate", 174: "V174_hydrophobic", 178: "E178_selectivity",
+	}
+}
+
+func AnalyzeOraiPoreProfile(chains []*viaalign.Chain, chainSpec string, ringResidueIDs []int, labels map[int]string) (OraiPoreProfile, error) {
+	filtered, err := FilterChains(chains, chainSpec)
+	if err != nil {
+		return OraiPoreProfile{}, err
+	}
+	axis, err := analyzeOraiChannelGeometry(filtered, ringResidueIDs)
+	if err != nil {
+		return OraiPoreProfile{}, err
+	}
+	profile := OraiPoreProfile{ChainIDs: axis.ChainIDs, NumSubunits: axis.NumSubunits, AxisPoint: axis.AxisPoint, AxisDir: axis.AxisDir, MinBottleneckA: math.Inf(1)}
+	for _, id := range ringResidueIDs {
+		var centers [][3]float64
+		for _, ch := range filtered {
+			if ch == nil {
+				continue
+			}
+			var sum [3]float64
+			n := 0
+			for _, res := range ch.Residues {
+				if res.AuthID == id {
+					if !finite(res.CA.X) || !finite(res.CA.Y) || !finite(res.CA.Z) {
+						return OraiPoreProfile{}, fmt.Errorf("conjectures: non-finite CA coordinate in residue %d", id)
+					}
+					sum[0] += res.CA.X
+					sum[1] += res.CA.Y
+					sum[2] += res.CA.Z
+					n++
+				}
+			}
+			if n > 0 {
+				centers = append(centers, [3]float64{sum[0] / float64(n), sum[1] / float64(n), sum[2] / float64(n)})
+			}
+		}
+		if len(centers) == 0 {
+			continue
+		}
+		var ringCenter [3]float64
+		minR, maxR, sumR := math.Inf(1), 0.0, 0.0
+		for _, c := range centers {
+			for k := range c {
+				ringCenter[k] += c[k] / float64(len(centers))
+			}
+			dx, dy, dz := c[0]-axis.AxisPoint[0], c[1]-axis.AxisPoint[1], c[2]-axis.AxisPoint[2]
+			proj := dx*axis.AxisDir[0] + dy*axis.AxisDir[1] + dz*axis.AxisDir[2]
+			rx, ry, rz := dx-proj*axis.AxisDir[0], dy-proj*axis.AxisDir[1], dz-proj*axis.AxisDir[2]
+			r := math.Sqrt(rx*rx + ry*ry + rz*rz)
+			sumR += r
+			if r < minR {
+				minR = r
+			}
+			if r > maxR {
+				maxR = r
+			}
+		}
+		dx, dy, dz := ringCenter[0]-axis.AxisPoint[0], ringCenter[1]-axis.AxisPoint[1], ringCenter[2]-axis.AxisPoint[2]
+		ring := OraiRingRadius{ResidueID: id, Label: labels[id], MeanRadiusA: sumR / float64(len(centers)), MinRadiusA: minR, MaxRadiusA: maxR, AxialPosA: dx*axis.AxisDir[0] + dy*axis.AxisDir[1] + dz*axis.AxisDir[2], MatchedSubunits: len(centers)}
+		profile.Rings = append(profile.Rings, ring)
+		if ring.MeanRadiusA < profile.MinBottleneckA {
+			profile.MinBottleneckA = ring.MeanRadiusA
+			profile.BottleneckResidueID = id
+		}
+	}
+	if len(profile.Rings) == 0 {
+		return OraiPoreProfile{}, fmt.Errorf("conjectures: no pore profile rings matched")
+	}
+	return profile, nil
+}
+
+func ClusterOraiHexamers(chains []*viaalign.Chain, gateResidueIDs []int) ([]OraiGateGeometry, error) {
+	type candidate struct {
+		ch     *viaalign.Chain
+		id     string
+		center [3]float64
+	}
+	var remaining []candidate
+	for _, ch := range chains {
+		if ch == nil {
+			continue
+		}
+		g, err := analyzeOraiChannelGeometry([]*viaalign.Chain{ch, ch, ch}, gateResidueIDs)
+		_ = g
+		_ = err
+		set := make(map[int]bool)
+		for _, id := range gateResidueIDs {
+			set[id] = true
+		}
+		var c [3]float64
+		n := 0
+		for _, r := range ch.Residues {
+			if set[r.AuthID] {
+				c[0] += r.CA.X
+				c[1] += r.CA.Y
+				c[2] += r.CA.Z
+				n++
+			}
+		}
+		if n == 0 {
+			continue
+		}
+		for k := range c {
+			c[k] /= float64(n)
+		}
+		id := strings.TrimSpace(ch.ChainID)
+		if id == "" {
+			id = strings.TrimSpace(ch.Name)
+		}
+		remaining = append(remaining, candidate{ch: ch, id: id, center: c})
+	}
+	if len(remaining) < 6 {
+		return nil, fmt.Errorf("conjectures: need at least 6 chains matching gate residues, got %d", len(remaining))
+	}
+	var out []OraiGateGeometry
+	for len(remaining) >= 6 {
+		sort.Slice(remaining, func(i, j int) bool { return remaining[i].id < remaining[j].id })
+		seed := remaining[0]
+		indices := make([]int, 1, 6)
+		indices[0] = 0
+		for i := 1; i < len(remaining); i++ {
+			indices = append(indices, i)
+		}
+		sort.Slice(indices[1:], func(i, j int) bool {
+			a, b := remaining[indices[i+1]], remaining[indices[j+1]]
+			dist := func(x candidate) float64 {
+				dx, dy, dz := x.center[0]-seed.center[0], x.center[1]-seed.center[1], x.center[2]-seed.center[2]
+				return dx*dx + dy*dy + dz*dz
+			}
+			return dist(a) < dist(b)
+		})
+		cluster := make([]*viaalign.Chain, 0, 6)
+		for _, i := range indices[:6] {
+			cluster = append(cluster, remaining[i].ch)
+		}
+		geom, err := analyzeOraiChannelGeometry(cluster, gateResidueIDs)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, geom)
+		used := make(map[*viaalign.Chain]bool)
+		for _, ch := range cluster {
+			used[ch] = true
+		}
+		next := remaining[:0]
+		for _, c := range remaining {
+			if !used[c.ch] {
+				next = append(next, c)
+			}
+		}
+		remaining = next
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i].ChainIDs) == 0 {
+			return false
+		}
+		if len(out[j].ChainIDs) == 0 {
+			return true
+		}
+		return out[i].ChainIDs[0] < out[j].ChainIDs[0]
+	})
+	return out, nil
+}
+
 func ParseChainFilter(spec string) (map[string]struct{}, error) {
 	if strings.TrimSpace(spec) == "" {
 		return nil, nil

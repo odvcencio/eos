@@ -342,6 +342,26 @@ func TestCLIGpuScan(t *testing.T) {
 	}
 }
 
+func TestGpuScanTwoStageAndWindows(t *testing.T) {
+	dir := t.TempDir()
+	qPath := filepath.Join(dir, "query.pdb")
+	dbDir := filepath.Join(dir, "db")
+	writeSyntheticPDB(t, qPath, 24, 0, [3]float64{0, 0, 0}, 0, false)
+	writeSyntheticPDB(t, filepath.Join(dbDir, "target.pdb"), 36, 0.4, [3]float64{2, 1, 3}, 0, false)
+	var out, errBuf bytes.Buffer
+	args := []string{"gpu-scan", qPath, dbDir, "--device", "cpu", "--window-step", "5", "--align-top", "2", "--reverse-check", "--json"}
+	if code := run(args, &out, &errBuf); code != 0 {
+		t.Fatalf("gpu-scan exited %d: %s", code, errBuf.String())
+	}
+	var result gpuScanOutput
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatalf("decode JSON: %v\n%s", err, out.String())
+	}
+	if len(result.Hits) != 1 || len(result.RefinedAlignments) != 1 {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+}
+
 func TestCLIBatchScore(t *testing.T) {
 	dir := t.TempDir()
 	dbDir := filepath.Join(dir, "db")

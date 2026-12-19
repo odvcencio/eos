@@ -260,6 +260,61 @@ func TestAnalyzeOraiChannelGeometry(t *testing.T) {
 	}
 }
 
+func TestOraiPoreProfile(t *testing.T) {
+	chains := makeSyntheticHexamer(12, 0, 155, [3]float64{0, 0, 1}, [3]float64{})
+	for _, ch := range chains {
+		for _, item := range []struct {
+			id     int
+			radius float64
+		}{{159, 11}, {170, 8}, {171, 6}, {174, 8}, {178, 10}} {
+			angle := math.Atan2(ch.Residues[0].CA.Y, ch.Residues[0].CA.X)
+			ch.Residues = append(ch.Residues, viaalign.Residue{AuthID: item.id, CA: viaalign.Vec3{X: item.radius * math.Cos(angle), Y: item.radius * math.Sin(angle), Z: float64(item.id - 155)}})
+		}
+	}
+	profile, err := AnalyzeOraiPoreProfile(chains, "", []int{155, 159, 170, 171, 174, 178}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.NumSubunits != 6 || len(profile.Rings) != 6 {
+		t.Fatalf("profile: %+v", profile)
+	}
+	if profile.BottleneckResidueID != 171 || math.Abs(profile.MinBottleneckA-6) > 1e-10 {
+		t.Fatalf("bottleneck: %+v", profile)
+	}
+	for i, r := range profile.Rings {
+		if math.Abs(r.AxialPosA-(float64(r.ResidueID-155)-77.0/6.0)) > 1e-10 || r.MatchedSubunits != 6 {
+			t.Errorf("ring %+v", r)
+		}
+		if i == 0 && math.Abs(r.MeanRadiusA-12) > 1e-10 {
+			t.Errorf("R155 radius %g", r.MeanRadiusA)
+		}
+	}
+}
+
+func TestClusterOraiHexamers(t *testing.T) {
+	const gateID = 106
+	a := makeSyntheticHexamer(4, 0, gateID, [3]float64{0, 0, 1}, [3]float64{})
+	b := makeSyntheticHexamer(4, 30, gateID, [3]float64{0, 0, 1}, [3]float64{})
+	chains := make([]*viaalign.Chain, 0, 12)
+	for i := 0; i < 6; i++ {
+		a[i].ChainID = fmt.Sprintf("%c", 'A'+i)
+		b[i].ChainID = fmt.Sprintf("%c", 'G'+i)
+		chains = append(chains, a[i], b[i])
+	}
+	clusters, err := ClusterOraiHexamers(chains, []int{gateID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clusters) != 2 {
+		t.Fatalf("clusters=%d", len(clusters))
+	}
+	for _, g := range clusters {
+		if g.NumSubunits != 6 || math.Abs(g.MeanRadiusA-4) > 1e-10 {
+			t.Errorf("cluster: %+v", g)
+		}
+	}
+}
+
 func TestParseChainFilterAndFilterChains(t *testing.T) {
 	for spec, want := range map[string][]string{"A,C-E": {"A", "C", "D", "E"}, " A - C , E ": {"A", "B", "C", "E"}} {
 		got, err := ParseChainFilter(spec)

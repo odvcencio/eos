@@ -225,6 +225,61 @@ func TestAnalyzeBindingCleft(t *testing.T) {
 	}
 }
 
+func TestAnalyzeBindingCleftAtResidues(t *testing.T) {
+	chain := &viaalign.Chain{Name: "target", Residues: []viaalign.Residue{
+		{Name: "ASP", Code: 'D', AuthID: 1, CA: viaalign.Vec3{X: 0}},
+		{Name: "LYS", Code: 'K', AuthID: 2, CA: viaalign.Vec3{X: 2}},
+		{Name: "HIS", Code: 'H', AuthID: 3, CA: viaalign.Vec3{X: 30}},
+	}}
+	targeted, err := AnalyzeBindingCleftAtResidues(chain, []int{1}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targeted.NumResidues != 2 || targeted.AcidicCount != 1 || targeted.BasicCount != 1 || targeted.HistidineCount != 0 {
+		t.Fatalf("unexpected targeted report: %+v", targeted)
+	}
+	fallback, err := AnalyzeBindingCleftAtResidues(chain, nil, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ordinary, err := AnalyzeBindingCleft(chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fallback != ordinary {
+		t.Fatalf("empty anchors did not delegate: %+v != %+v", fallback, ordinary)
+	}
+	if _, err := AnalyzeBindingCleftAtResidues(chain, []int{99}, 5); err == nil {
+		t.Fatal("expected unmatched anchor error")
+	}
+}
+
+func TestSimulateSyntrophicEnvSweep(t *testing.T) {
+	points, err := SimulateSyntrophicEnvSweep([]float64{6, 7, 8}, []float64{298.15}, 1e-5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(points) != 3 || !(points[2].EffectiveDeltaGKJ < points[1].EffectiveDeltaGKJ && points[1].EffectiveDeltaGKJ < points[0].EffectiveDeltaGKJ) {
+		t.Fatalf("unexpected pH sweep: %+v", points)
+	}
+	defaults, err := DefaultSyntrophicEnvSweep()
+	if err != nil || len(defaults) != 9 {
+		t.Fatalf("default sweep: got %d points, err=%v", len(defaults), err)
+	}
+	bad := []struct {
+		phs, temps []float64
+		pressure   float64
+	}{
+		{nil, []float64{300}, 1}, {[]float64{math.NaN()}, []float64{300}, 1}, {[]float64{7}, nil, 1}, {[]float64{7}, []float64{0}, 1}, {[]float64{7}, []float64{math.Inf(1)}, 1}, {[]float64{7}, []float64{300}, 0}, {[]float64{7}, []float64{300}, math.NaN()},
+	}
+	for _, tc := range bad {
+		if _, err := SimulateSyntrophicEnvSweep(tc.phs, tc.temps, tc.pressure); err == nil {
+			t.Fatalf("expected invalid input error for %+v", tc)
+		}
+	}
+}
+
 func TestSimulateSyntrophicButyrateShift(t *testing.T) {
 	pts, err := SimulateSyntrophicButyrateShift()
 	if err != nil {

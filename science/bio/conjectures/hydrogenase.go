@@ -302,6 +302,121 @@ func AnalyzeBindingCleft(chain *viaalign.Chain) (BindingCleftReport, error) {
 	}, nil
 }
 
+// AnalyzeBindingCleftAtResidues centers a local cleft analysis on selected author residue IDs.
+func AnalyzeBindingCleftAtResidues(chain *viaalign.Chain, anchorResidueIDs []int, radiusA float64) (BindingCleftReport, error) {
+	if len(anchorResidueIDs) == 0 {
+		return AnalyzeBindingCleft(chain)
+	}
+	if chain == nil {
+		return BindingCleftReport{}, fmt.Errorf("conjectures: chain must not be nil")
+	}
+	if len(chain.Residues) == 0 {
+		return BindingCleftReport{}, fmt.Errorf("conjectures: chain %q has no residues", chain.Name)
+	}
+	if !finite(radiusA) {
+		return BindingCleftReport{}, fmt.Errorf("conjectures: radius must be finite, got %g", radiusA)
+	}
+	if radiusA <= 0 {
+		radiusA = 12.0
+	}
+	anchors := make(map[int]struct{}, len(anchorResidueIDs))
+	for _, id := range anchorResidueIDs {
+		anchors[id] = struct{}{}
+	}
+	var x, y, z float64
+	anchorCount := 0
+	for _, res := range chain.Residues {
+		if _, ok := anchors[res.AuthID]; ok {
+			if !finite(res.CA.X) || !finite(res.CA.Y) || !finite(res.CA.Z) {
+				return BindingCleftReport{}, fmt.Errorf("conjectures: non-finite anchor CA coordinate in chain %q residue %d", chain.Name, res.AuthID)
+			}
+			x += res.CA.X
+			y += res.CA.Y
+			z += res.CA.Z
+			anchorCount++
+		}
+	}
+	if anchorCount == 0 {
+		return BindingCleftReport{}, fmt.Errorf("conjectures: no anchor residues matched in chain %q", chain.Name)
+	}
+	x /= float64(anchorCount)
+	y /= float64(anchorCount)
+	z /= float64(anchorCount)
+	cutoff2 := radiusA * radiusA
+	report := BindingCleftReport{ChainName: chain.Name, PocketRadiusA: radiusA}
+	for _, res := range chain.Residues {
+		dx, dy, dz := res.CA.X-x, res.CA.Y-y, res.CA.Z-z
+		d2 := dx*dx + dy*dy + dz*dz
+		if !finite(d2) {
+			return BindingCleftReport{}, fmt.Errorf("conjectures: non-finite CA distance in chain %q", chain.Name)
+		}
+		if d2 > cutoff2 {
+			continue
+		}
+		report.NumResidues++
+		switch res.Code {
+		case 'D', 'E':
+			report.AcidicCount++
+		case 'K', 'R':
+			report.BasicCount++
+		case 'H':
+			report.HistidineCount++
+		}
+	}
+	report.NetChargeEstimate = report.BasicCount - report.AcidicCount
+	return report, nil
+}
+
+type SyntrophicEnvPoint struct {
+	PH                 float64
+	TempK              float64
+	PH2                float64
+	EffectiveDeltaGKJ  float64
+	H2ElectronFraction float64
+	Feasible           bool
+}
+
+// SimulateSyntrophicEnvSweep evaluates butyrate oxidation feasibility over pH and temperature.
+func SimulateSyntrophicEnvSweep(phs []float64, tempsK []float64, pH2 float64) ([]SyntrophicEnvPoint, error) {
+	if len(phs) == 0 {
+		return nil, fmt.Errorf("conjectures: pH values must not be empty")
+	}
+	if len(tempsK) == 0 {
+		return nil, fmt.Errorf("conjectures: temperatures must not be empty")
+	}
+	if !finite(pH2) || pH2 <= 0 {
+		return nil, fmt.Errorf("conjectures: pH2 must be finite and > 0")
+	}
+	for _, ph := range phs {
+		if !finite(ph) {
+			return nil, fmt.Errorf("conjectures: pH must be finite")
+		}
+	}
+	for _, temp := range tempsK {
+		if !finite(temp) || temp <= 0 {
+			return nil, fmt.Errorf("conjectures: temperature must be finite and > 0")
+		}
+	}
+	out := make([]SyntrophicEnvPoint, 0, len(phs)*len(tempsK))
+	for _, ph := range phs {
+		for _, temp := range tempsK {
+			res, err := EvaluateHydrogenaseCoupling(HydrogenaseParams{ExchangeCurrent: 1e-2, TargetCurrent: 1e-2, Alpha: 0.5, TempK: temp, PH2: pH2, PH2Ref: 1.0})
+			if err != nil {
+				return nil, err
+			}
+			shift := -0.5 * electrochem.GasConstant * temp * math.Ln10 * (ph - 7.0) / 1000.0
+			effDG := res.EffectiveDeltaGKJ + shift
+			h2Frac := 1.0 / (1.0 + math.Exp(effDG/(electrochem.GasConstant*temp/1000.0)))
+			out = append(out, SyntrophicEnvPoint{PH: ph, TempK: temp, PH2: pH2, EffectiveDeltaGKJ: effDG, H2ElectronFraction: h2Frac, Feasible: effDG < 0})
+		}
+	}
+	return out, nil
+}
+
+func DefaultSyntrophicEnvSweep() ([]SyntrophicEnvPoint, error) {
+	return SimulateSyntrophicEnvSweep([]float64{6.0, 7.0, 8.0}, []float64{298.15, 310.15, 328.15}, 1e-5)
+}
+
 // SyntrophicPoint records the thermodynamic shift and electron partitioning at
 // a single H2 partial pressure during syntrophic butyrate oxidation.
 type SyntrophicPoint struct {

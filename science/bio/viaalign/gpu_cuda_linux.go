@@ -41,13 +41,13 @@ type nvrtcAPI struct {
 	destroy func(*uintptr) int32
 }
 type CUDABatchScorer struct {
-	mu                                     sync.Mutex
-	driver                                 cudaDriver
-	nvrtc                                  nvrtcAPI
-	cudaLib, nvrtcLib, ctx, module, kernel uintptr
-	device                                 int32
-	name                                   string
-	closed                                 bool
+	mu                                                 sync.Mutex
+	driver                                             cudaDriver
+	nvrtc                                              nvrtcAPI
+	cudaLib, nvrtcLib, ctx, module, kernel, kernelFast uintptr
+	device                                             int32
+	name                                               string
+	closed                                             bool
 }
 
 func cudaError(op string, code int32) error {
@@ -193,6 +193,10 @@ func NewCUDABatchScorer(device int) (*CUDABatchScorer, error) {
 	if err = cudaError("cuModuleGetFunction", c.driver.function(&c.kernel, c.module, &kn[0])); err != nil {
 		return fail(err)
 	}
+	knFast := []byte("viaalign_batch_dali_score_fast\x00")
+	if err = cudaError("cuModuleGetFunction", c.driver.function(&c.kernelFast, c.module, &knFast[0])); err != nil {
+		return fail(err)
+	}
 	runtime.KeepAlive(kn)
 	runtime.KeepAlive(ptx)
 	return c, nil
@@ -220,6 +224,10 @@ func (c *CUDABatchScorer) ScorePacked(q, t []float32, batch, length int) (out []
 		return nil, err
 	}
 	defer func() { var p uintptr; err = joinErrors(err, cudaError("cuCtxPopCurrent", c.driver.pop(&p))) }()
+	qDists, err := PrecomputeQueryDists(q, length)
+	if err != nil {
+		return nil, err
+	}
 	var dq, dt, ds uint64
 	defer func() {
 		if dq != 0 {
@@ -233,7 +241,7 @@ func (c *CUDABatchScorer) ScorePacked(q, t []float32, batch, length int) (out []
 		}
 	}()
 	alloc := func(p *uint64, n uintptr) error { return cudaError("cuMemAlloc", c.driver.alloc(p, n)) }
-	if err = alloc(&dq, uintptr(len(q)*4)); err != nil {
+	if err = alloc(&dq, uintptr(len(qDists)*4)); err != nil {
 		return nil, err
 	}
 	if err = alloc(&dt, uintptr(len(t)*4)); err != nil {
@@ -242,7 +250,7 @@ func (c *CUDABatchScorer) ScorePacked(q, t []float32, batch, length int) (out []
 	if err = alloc(&ds, uintptr(batch*4)); err != nil {
 		return nil, err
 	}
-	if err = cudaError("upload query", c.driver.htoD(dq, unsafe.Pointer(&q[0]), uintptr(len(q)*4))); err != nil {
+	if err = cudaError("upload query distances", c.driver.htoD(dq, unsafe.Pointer(&qDists[0]), uintptr(len(qDists)*4))); err != nil {
 		return nil, err
 	}
 	if err = cudaError("upload targets", c.driver.htoD(dt, unsafe.Pointer(&t[0]), uintptr(len(t)*4))); err != nil {
@@ -250,11 +258,12 @@ func (c *CUDABatchScorer) ScorePacked(q, t []float32, batch, length int) (out []
 	}
 	bi, li := int32(batch), int32(length)
 	args := []unsafe.Pointer{unsafe.Pointer(&dq), unsafe.Pointer(&dt), unsafe.Pointer(&ds), unsafe.Pointer(&bi), unsafe.Pointer(&li)}
-	if err = cudaError("cuLaunchKernel", c.driver.launch(c.kernel, uint32((batch+127)/128), 1, 1, 128, 1, 1, 0, 0, &args[0], 0)); err != nil {
+	if err = cudaError("cuLaunchKernel", c.driver.launch(c.kernelFast, uint32((batch+127)/128), 1, 1, 128, 1, 1, 0, 0, &args[0], 0)); err != nil {
 		return nil, err
 	}
 	err = cudaError("cuCtxSynchronize", c.driver.sync())
 	runtime.KeepAlive(q)
+	runtime.KeepAlive(qDists)
 	runtime.KeepAlive(t)
 	runtime.KeepAlive(out)
 	runtime.KeepAlive(args)

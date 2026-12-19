@@ -102,6 +102,12 @@ func TestCLIAllJSONAndStructures(t *testing.T) {
 	if math.Abs(rep.Orai.OpenGeometry.MeanRadiusA-6.0) > 1e-2 {
 		t.Fatalf("open mean radius = %g, want 6.0", rep.Orai.OpenGeometry.MeanRadiusA)
 	}
+	if rep.Orai.ClosedProfile == nil || rep.Orai.OpenProfile == nil || len(rep.Orai.OpenHexamers) != 2 {
+		t.Fatalf("expected profiles and two open hexamers: profile closed=%v open=%v hexamers=%d", rep.Orai.ClosedProfile != nil, rep.Orai.OpenProfile != nil, len(rep.Orai.OpenHexamers))
+	}
+	if len(rep.MRI.Feasibility) == 0 || len(rep.Hydrogenase.EnvSweep) == 0 {
+		t.Fatalf("expected MRI feasibility and hydrogenase environment sweep")
+	}
 	if rep.MRI.PhaseSNR.Trials != 200 || rep.MRI.PhaseSNR.TESeconds != 0.030 || rep.MRI.PhaseSNR.PhaseNoiseRad != 0.05 {
 		t.Fatalf("unexpected MRI PhaseSNR params: %+v", rep.MRI.PhaseSNR)
 	}
@@ -126,7 +132,7 @@ func TestCLISubcommandsAndErrors(t *testing.T) {
 	if code := run(nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("default run exited %d: %s", code, stderr.String())
 	}
-	for _, want := range []string{"Conjecture #208", "Conjecture #233", "Conjecture #13"} {
+	for _, want := range []string{"Conjecture #208", "Conjecture #233", "Conjecture #13", "Feasibility 3.0T", "Env sweep pH="} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("text output missing %q:\n%s", want, stdout.String())
 		}

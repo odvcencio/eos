@@ -61,6 +61,20 @@ type MRIPhaseSNRReport struct {
 	MinDetectableMomentNAm float64
 }
 
+// MRIFeasibilityPoint reports analytical phase-SNR feasibility at one field
+// strength and coherent averaging count.
+type MRIFeasibilityPoint struct {
+	FieldStrengthT         float64
+	TESeconds              float64
+	PhaseNoiseRad          float64
+	CoherentTrials         int
+	EffectiveNoiseRad      float64
+	SingleDipoleSNR        float64
+	MinDetectableMomentNAm float64
+	TrialsForSNR3At10nAm   int
+	FeasibleAt10nAm        bool
+}
+
 func biotSavartVec(voxel, srcPos, currentMoment [3]float64) [3]float64 {
 	rx := voxel[0] - srcPos[0]
 	ry := voxel[1] - srcPos[1]
@@ -380,6 +394,94 @@ func SimulateMRIPhaseSNR(teSeconds, phaseNoiseRad float64, trials int) (MRIPhase
 		SNR:                    snr,
 		MinDetectableMomentNAm: minDetectable,
 	}, nil
+}
+
+// SimulateMRIPhaseSNRSweep computes an analytical feasibility frontier over field
+// strengths and coherent averaging counts using the slow-wave design geometry.
+func SimulateMRIPhaseSNRSweep(fieldsT []float64, teSeconds float64, baseNoiseAt3T float64, coherentTrials []int) ([]MRIFeasibilityPoint, error) {
+	if len(fieldsT) == 0 {
+		return nil, fmt.Errorf("conjectures: fieldsT must not be empty")
+	}
+	for _, field := range fieldsT {
+		if !finite(field) || field <= 0 {
+			return nil, fmt.Errorf("conjectures: field strengths must be finite and > 0, got %g", field)
+		}
+	}
+	if !finite(teSeconds) || teSeconds <= 0 {
+		return nil, fmt.Errorf("conjectures: teSeconds must be finite and > 0, got %g", teSeconds)
+	}
+	if !finite(baseNoiseAt3T) || baseNoiseAt3T <= 0 {
+		return nil, fmt.Errorf("conjectures: baseNoiseAt3T must be finite and > 0, got %g", baseNoiseAt3T)
+	}
+	if len(coherentTrials) == 0 {
+		return nil, fmt.Errorf("conjectures: coherentTrials must not be empty")
+	}
+	for _, trials := range coherentTrials {
+		if trials <= 0 {
+			return nil, fmt.Errorf("conjectures: coherent trial counts must be > 0, got %d", trials)
+		}
+	}
+
+	voxels, _, dipolePos, dipoleDir := defaultSlowWaveSetup()
+	momentNorm := math.Sqrt(dipoleDir[0]*dipoleDir[0] + dipoleDir[1]*dipoleDir[1] + dipoleDir[2]*dipoleDir[2])
+	unitDir := [3]float64{dipoleDir[0] / momentNorm, dipoleDir[1] / momentNorm, dipoleDir[2] / momentNorm}
+	X := BuildSlowWaveDesign(voxels, dipolePos, unitDir)
+	var gram [3][3]float64
+	for _, row := range X {
+		for r := 0; r < 3; r++ {
+			for c := 0; c < 3; c++ {
+				gram[r][c] += row[r] * row[c]
+			}
+		}
+	}
+	var norms [3]float64
+	for k := 0; k < 3; k++ {
+		if gram[k][k] <= 0 || !finite(gram[k][k]) {
+			return nil, fmt.Errorf("conjectures: degenerate MRI design column %d", k)
+		}
+		norms[k] = math.Sqrt(gram[k][k])
+	}
+	var corr [3][3]float64
+	for r := 0; r < 3; r++ {
+		for c := 0; c < 3; c++ {
+			corr[r][c] = gram[r][c] / (norms[r] * norms[c])
+		}
+	}
+	invCorr, err := invertSym3(corr)
+	if err != nil {
+		return nil, err
+	}
+	invGram00 := invCorr[0][0] / (norms[0] * norms[0])
+	if !finite(invGram00) || invGram00 <= 0 {
+		return nil, fmt.Errorf("conjectures: invalid analytical variance scale %g", invGram00)
+	}
+	sdPerRadAm := math.Sqrt(invGram00) / (protonGyromagneticRatio * teSeconds)
+	points := make([]MRIFeasibilityPoint, 0, len(fieldsT)*len(coherentTrials))
+	for _, field := range fieldsT {
+		sigmaB0 := baseNoiseAt3T * (3.0 / field)
+		baseSDNAm := sigmaB0 * sdPerRadAm * 1e9
+		trialsForSNR3 := int(math.Ceil(math.Pow(3.0*baseSDNAm/10.0, 2)))
+		if trialsForSNR3 < 1 {
+			trialsForSNR3 = 1
+		}
+		for _, trials := range coherentTrials {
+			effNoise := sigmaB0 / math.Sqrt(float64(trials))
+			sdMomentNAm := effNoise * sdPerRadAm * 1e9
+			snr := 10.0 / sdMomentNAm
+			points = append(points, MRIFeasibilityPoint{
+				FieldStrengthT: field, TESeconds: teSeconds, PhaseNoiseRad: sigmaB0,
+				CoherentTrials: trials, EffectiveNoiseRad: effNoise,
+				SingleDipoleSNR: snr, MinDetectableMomentNAm: 3.0 * sdMomentNAm,
+				TrialsForSNR3At10nAm: trialsForSNR3, FeasibleAt10nAm: snr >= 3.0,
+			})
+		}
+	}
+	return points, nil
+}
+
+// DefaultMRIFeasibilitySweep returns a standard field-strength/coherent-averaging frontier.
+func DefaultMRIFeasibilitySweep() ([]MRIFeasibilityPoint, error) {
+	return SimulateMRIPhaseSNRSweep([]float64{3.0, 7.0, 11.7}, 0.030, 0.05, []int{1, 100, 10000})
 }
 
 // AnalyzeSlowWaveSeparation builds a synthetic 3D cortical patch plus a buried

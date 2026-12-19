@@ -140,7 +140,105 @@ extern "C" __global__ void viaalign_batch_dali_score(
 
     scores[b] = sum;
 }
+
+__device__ __forceinline__ float viaalign_pair_phi_fast(float a, float b) {
+    float mean = 0.5f * (a + b);
+    if (mean == 0.0f) return 0.2f;
+    if (mean > 60.0f) return 0.0f;
+    return (0.2f - fabsf(a - b) / mean) * expf(-(mean * mean) / 400.0f);
+}
+
+extern "C" __global__ void viaalign_batch_dali_score_fast(
+    const float* __restrict__ query_dists,
+    const float* __restrict__ target_coords,
+    float* __restrict__ scores,
+    int batch_size,
+    int length
+) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= batch_size) return;
+    if (length <= 0) { scores[b] = 0.0f; return; }
+    long long base = (long long)b * length * 3LL;
+    float sum = 0.2f * (float)length;
+    for (int i = 0; i < length; ++i) {
+        long long ti = base + (long long)i * 3LL;
+        for (int j = i + 1; j < length; ++j) {
+            long long tj = base + (long long)j * 3LL;
+            float dx = target_coords[ti] - target_coords[tj];
+            float dy = target_coords[ti + 1] - target_coords[tj + 1];
+            float dz = target_coords[ti + 2] - target_coords[tj + 2];
+            float dt = sqrtf(dx * dx + dy * dy + dz * dz);
+            float dq = query_dists[(long long)i * length + j];
+            sum += 2.0f * viaalign_pair_phi_fast(dq, dt);
+        }
+    }
+    scores[b] = sum;
+}
 `
+
+// PrecomputeQueryDists returns the symmetric Euclidean distance matrix.
+func PrecomputeQueryDists(queryCoords []float32, length int) ([]float32, error) {
+	if length < 0 || len(queryCoords) != length*3 {
+		return nil, fmt.Errorf("viaalign: invalid packed query dimensions")
+	}
+	dists := make([]float32, length*length)
+	for i := 0; i < length; i++ {
+		for j := i + 1; j < length; j++ {
+			a, b := i*3, j*3
+			dx, dy, dz := queryCoords[a]-queryCoords[b], queryCoords[a+1]-queryCoords[b+1], queryCoords[a+2]-queryCoords[b+2]
+			d := float32(math.Sqrt(float64(dx*dx + dy*dy + dz*dz)))
+			dists[i*length+j], dists[j*length+i] = d, d
+		}
+	}
+	return dists, nil
+}
+
+type WindowOwner struct {
+	ChainIndex int
+	TargetName string
+	Offset     int
+}
+
+// PackChainWindows packs sliding coordinate windows and their source metadata.
+func PackChainWindows(chains []*Chain, length, step int) ([]float32, []WindowOwner, error) {
+	if length < 0 {
+		return nil, nil, fmt.Errorf("viaalign: invalid window length %d", length)
+	}
+	var packed []float32
+	var owners []WindowOwner
+	for ci, c := range chains {
+		if c == nil {
+			return nil, nil, fmt.Errorf("viaalign: chain at index %d is nil", ci)
+		}
+		n := len(c.Residues)
+		if n < length {
+			continue
+		}
+		offsets := make([]int, 0)
+		if step <= 0 {
+			offsets = append(offsets, 0)
+		} else {
+			for off := 0; off+length <= n; off += step {
+				offsets = append(offsets, off)
+			}
+			tail := n - length
+			if offsets[len(offsets)-1] != tail {
+				offsets = append(offsets, tail)
+			}
+		}
+		for _, off := range offsets {
+			for i := 0; i < length; i++ {
+				v := c.Residues[off+i].CA
+				if !isFiniteVec3(v) {
+					return nil, nil, fmt.Errorf("viaalign: non-finite coordinate in chain %q residue %d", c.Name, off+i)
+				}
+				packed = append(packed, float32(v.X), float32(v.Y), float32(v.Z))
+			}
+			owners = append(owners, WindowOwner{ChainIndex: ci, TargetName: c.Name, Offset: off})
+		}
+	}
+	return packed, owners, nil
+}
 
 // PackChainCoords packs the first length C-alpha coordinates from each chain.
 func PackChainCoords(chains []*Chain, length int) ([]float32, error) {

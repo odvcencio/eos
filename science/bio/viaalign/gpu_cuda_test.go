@@ -56,3 +56,47 @@ func TestCUDABatchDALIScoreParity(t *testing.T) {
 		}
 	}
 }
+
+func TestPrecomputeQueryDists(t *testing.T) {
+	got, err := PrecomputeQueryDists([]float32{0, 0, 0, 3, 4, 0}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 || got[1] != 5 || got[2] != 5 || got[0] != 0 {
+		t.Fatalf("unexpected distances: %v", got)
+	}
+	if _, err := PrecomputeQueryDists(nil, -1); err == nil {
+		t.Fatal("expected invalid length error")
+	}
+	if _, err := PrecomputeQueryDists(nil, 1); err == nil {
+		t.Fatal("expected coordinate length error")
+	}
+}
+
+func TestPackChainWindows(t *testing.T) {
+	c := makeRandomChain("target", 7, rand.New(rand.NewSource(2)))
+	short := makeRandomChain("short", 2, rand.New(rand.NewSource(3)))
+	packed, owners, err := PackChainWindows([]*Chain{c, short}, 3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packed) != 9 || len(owners) != 1 || owners[0].Offset != 0 {
+		t.Fatalf("step zero: %d coords, %v", len(packed), owners)
+	}
+	_, owners, err = PackChainWindows([]*Chain{c, short}, 3, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int{0, 3, 4}
+	if len(owners) != len(want) {
+		t.Fatalf("owners: %+v", owners)
+	}
+	for i, off := range want {
+		if owners[i].Offset != off {
+			t.Fatalf("owner %d offset=%d want %d", i, owners[i].Offset, off)
+		}
+	}
+	if _, _, err := PackChainWindows(nil, -1, 1); err == nil {
+		t.Fatal("expected invalid length error")
+	}
+}
