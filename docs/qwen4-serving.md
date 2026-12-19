@@ -648,6 +648,50 @@ Model aliases in `/v1/chat/completions` automatically select reasoning and searc
 - `qwen4-35b-a3b-think` / `qwen4-35b-a3b-max`: extended reasoning and parallel tree search (`B=8`)
 - `qwen4-35b-a3b@<adapter>`: per-request 5.31 MiB BF16 multi-LoRA specialist hot-swapping
 
+## Evaluate and collect training data from a running server
+
+`eos serve` decodes up to `--qwen4-max-batch` requests together, so a client that sends one request at a time leaves most of that throughput unused. The commands below send requests concurrently. They work with any OpenAI-compatible endpoint, so you can score or sample Max while it keeps serving, without loading it a second time.
+
+Start the server with room for a batch, for example `--qwen4-max-batch 8`.
+
+### Score frontier tasks
+
+```bash
+eos eval-frontier run --endpoint http://127.0.0.1:8080 --model qwen4-35b-a3b \
+  --tasks tasks.jsonl --max-tokens 512 --timeout 900 --concurrency 8 --out max.json
+```
+
+The report keeps task order, so `--concurrency 8` scores the same tasks as `--concurrency 1`. It adds `wall_clock_seconds` and `wall_clock_tokens_per_sec`. The older `tokens_per_sec` divides by the sum of per-request times, which overlap when requests run concurrently. Raise `--timeout` with concurrency, because it also covers the wait for a batch slot.
+
+### Score execution-checked coding tasks
+
+```bash
+eos eval-code --endpoint http://127.0.0.1:8080 --endpoint-model qwen4-35b-a3b \
+  --tokenizer "$eos_cache/<revision>/tokenizer.json" --lang go,python --max-tasks 12 --json
+```
+
+`--tokenizer` sets prompt budgets the way the in-process path does; for Max, use the `tokenizer.json` in the prepared cache. Endpoint mode sends one greedy request per task, one task at a time, and reports no reference NLL, because a server does not return teacher-forced logits.
+
+### Collect a ReST-EM corpus
+
+`eos moe rlvr --endpoint` samples from a server instead of loading a checkpoint. It requests `--samples` completions per task, the first at temperature 0 while `--greedy-anchor` is on, runs each one against the task's tests, and writes the passing samples as a weighted replay corpus:
+
+```bash
+eos moe rlvr --endpoint http://127.0.0.1:8080 --model qwen4-35b-a3b \
+  --tasks rlvr_tasks.jsonl --samples 4 --temperature 0.8 --max-tokens 384 \
+  --concurrency 8 --out-corpus max-restem.jsonl --json
+```
+
+Task lines use the existing RLVR format: `id`, `prompt`, `language`, `test_code` (or `stdin` and `expected_stdout`) and optional `stop_strings`. The default `--api completions` sends the prompt unchanged; `--api chat` sends it as one user message. Endpoint collection supports `--mode rest-em` only, because `grpo` needs token log-probabilities from an in-process checkpoint.
+
+Eos cannot train a Max adapter itself yet. Train a PEFT LoRA on the corpus outside Eos, pack it with `eos pack-recurrent-moe-needle --adapter <peft-dir> --out <name>.eosn`, index the directory with `eos needle-index`, start `eos serve` with `--needle-index`, and select the adapter per request with `"needles": ["<name>"]`. Requests that select adapters run through the test-time compute path, which runs them outside the continuous batch.
+
+### Request checks
+
+- `n` must be absent, `null` or `1`. The handler returns one choice per request, so it answers `n > 1` with HTTP 400 instead of ignoring it. For several candidates, send independent requests or use the TTC `samples` and `best_of` options.
+- Each tool definition needs a non-empty function name, names must be unique, and `parameters` must be a JSON object when present. Both the OpenAI shape (`{"type":"function","function":{...}}`) and the flat shape (`{"name":...,"parameters":{...}}`) are accepted.
+- With TTC, `usage.total_tokens` is `prompt_tokens` plus the returned `completion_tokens`; `usage.total_completion_tokens` counts every token the search generated.
+
 ## Verified Live Benchmarks (Real Weights, TQ3-log8, `q4` KV)
 
 Measured end-to-end over live `/v1/chat/completions` SSE streams with real Qwen4-35B-A3B weights (`--qwen4-expert-format tq3 --qwen4-tq3-norm-bytes 1 --qwen4-profile resident --qwen4-kv-format q4 --max-length 1048576`):
