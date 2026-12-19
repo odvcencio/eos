@@ -11,6 +11,7 @@ type GenerateOptions struct {
 	FullKVBits         int
 	StopIDs            []int
 	SpeculateLookup    bool
+	ReusePrefix        bool
 	EmbeddingOverrides map[int][]float32
 	Drafter            TokenDrafter
 	OnToken            func(tokenID int)
@@ -25,6 +26,7 @@ type GenerateStats struct {
 	PrefillMS           float64 `json:"prefill_ms"`
 	DecodeMS            float64 `json:"decode_ms"`
 	PromptTokens        int     `json:"prompt_tokens"`
+	PrefixCachedTokens  int     `json:"prefix_cached_tokens,omitempty"`
 	GeneratedTokens     int     `json:"generated_tokens"`
 	PrefillTokPerSec    float64 `json:"prefill_tok_per_sec"`
 	DecodeTokPerSec     float64 `json:"decode_tok_per_sec"`

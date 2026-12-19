@@ -35,6 +35,7 @@ type GenerateOptions struct {
 	FullKVBits         int
 	StopIDs            []int
 	SpeculateLookup    bool
+	ReusePrefix        bool
 	EmbeddingOverrides map[int][]float32
 	Drafter            TokenDrafter
 	OnToken            func(tokenID int)
@@ -49,6 +50,7 @@ type GenerateStats struct {
 	PrefillMS           float64 `json:"prefill_ms"`
 	DecodeMS            float64 `json:"decode_ms"`
 	PromptTokens        int     `json:"prompt_tokens"`
+	PrefixCachedTokens  int     `json:"prefix_cached_tokens,omitempty"`
 	GeneratedTokens     int     `json:"generated_tokens"`
 	PrefillTokPerSec    float64 `json:"prefill_tok_per_sec"`
 	DecodeTokPerSec     float64 `json:"decode_tok_per_sec"`
@@ -115,6 +117,7 @@ type SM120Engine struct {
 	stream  uintptr
 	module  uintptr
 	ops     *glimmerOps
+	b64Ops  *waveYB64Ops
 	dev     int32
 	info    CUDAHardwareInfo
 	kQuant  uintptr
@@ -150,6 +153,7 @@ type SM120Engine struct {
 	slotSeqLens   []int
 	multiSlotOn   bool
 	seqLen        int
+	lastSeqTokens []int
 
 	embedHost  hostNVFP4
 	lmHost     hostNVFP4
@@ -424,6 +428,9 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 		return nil, err
 	}
 	e.ops = ops
+	if bo, berr := compileWaveYB64Ops(e.d, e.info.SMMajor, e.info.SMMinor); berr == nil {
+		e.b64Ops = bo
+	}
 
 	store, err := OpenSafetensorsDir(modelDir)
 	if err != nil {
@@ -915,6 +922,7 @@ func (e *SM120Engine) Reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.seqLen = 0
+	e.lastSeqTokens = nil
 	e.profAttnNS = 0
 	e.profFFNNS = 0
 	e.profLMNS = 0
@@ -2330,7 +2338,27 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 	greedy := opts.Temperature <= 0
 	rng := rand.New(rand.NewSource(42))
-	e.Reset()
+	var prefixCached int
+	if opts.ReusePrefix && len(opts.EmbeddingOverrides) == 0 && len(e.lastSeqTokens) > 0 && len(e.lastSeqTokens) <= e.slidingWindow {
+		e.mu.Lock()
+		limit := len(promptIDs) - 1
+		if len(e.lastSeqTokens) < limit {
+			limit = len(e.lastSeqTokens)
+		}
+		lcp := 0
+		for lcp < limit && promptIDs[lcp] == e.lastSeqTokens[lcp] {
+			lcp++
+		}
+		if lcp > 0 {
+			prefixCached = lcp
+			e.seqLen = lcp
+		} else {
+			e.seqLen = 0
+		}
+		e.mu.Unlock()
+	} else {
+		e.Reset()
+	}
 
 	e.mu.Lock()
 	runtime.LockOSThread()
@@ -2365,7 +2393,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			maxPrefillB = pB
 		}
 	}
-	off := 0
+	off := prefixCached
 	for off < len(promptIDs) {
 		rem := len(promptIDs) - off
 		isLast := rem <= maxPrefillB
@@ -2589,10 +2617,12 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		}
 	}
 	decodeDur := time.Since(tDecode)
+	e.lastSeqTokens = append(e.lastSeqTokens[:0], history...)
 	unlock()
 
 	st := e.stats
 	st.PromptTokens = len(promptIDs)
+	st.PrefixCachedTokens = prefixCached
 	st.GeneratedTokens = len(gen)
 	st.PrefillMS = float64(prefillDur) / float64(time.Millisecond)
 	st.DecodeMS = float64(decodeDur) / float64(time.Millisecond)
@@ -2712,6 +2742,7 @@ func (e *SM120Engine) Close() error {
 			_ = e.d.free(p)
 		}
 	}
+	e.b64Ops.close(e.d)
 	e.ops.close(e.d)
 	if e.module != 0 {
 		_ = e.d.unload(e.module)

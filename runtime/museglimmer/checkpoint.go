@@ -75,7 +75,7 @@ func DecodeUE4M3(b byte) float32 {
 	e := int((b >> 3) & 15)
 	m := int(b & 7)
 	if e == 0 {
-		return sign * float32(m) * pow2(-6)
+		return sign * float32(m) * pow2(-9)
 	}
 	return sign * (1 + float32(m)/8) * pow2(e-7)
 }
