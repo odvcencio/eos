@@ -671,18 +671,87 @@ func (r *CUDANVFP4Runner) BenchmarkGlimmerLayerWithOptions(hidden, inter, tokens
 	gy := uint32((tokens + 7) / 8)
 
 	var b64 *waveYB64Ops
+	var wz *waveZOps
+	var dQST, dKST, dVST, dGST, dOST, dMGST, dMUST, dMDST uint64
 	if tokens >= 16 && flags.AllPromoted {
 		if bo, berr := compileWaveYB64Ops(r.d, r.info.SMMajor, r.info.SMMinor); berr == nil {
 			b64 = bo
 			defer b64.close(r.d)
 		}
+		if hidden%128 == 0 && inter%128 == 0 && qRows%128 == 0 {
+			if zo, zerr := compileWaveZOps(r.d, r.info.SMMajor, r.info.SMMinor); zerr == nil {
+				wz = zo
+				defer wz.close(r.d)
+				upT := func(rows, cols int, srcDev uint64) uint64 {
+					raw := make([]byte, rows*(cols/16))
+					_ = r.d.dtoH(unsafe.Pointer(&raw[0]), srcDev, uintptr(len(raw)))
+					tr := TransposeNVFP4Scales(raw, rows, cols)
+					p, perr := alloc(len(tr))
+					if perr != nil {
+						return 0
+					}
+					_ = r.d.htoD(p, unsafe.Pointer(&tr[0]), uintptr(len(tr)))
+					return p
+				}
+				dQST = upT(qRows, hidden, dQS)
+				dKST = upT(kvRows, hidden, dKS)
+				dVST = upT(kvRows, hidden, dVS)
+				dGST = upT(qRows, hidden, dGS)
+				dOST = upT(hidden, qRows, dOS)
+				dMGST = upT(inter, hidden, dMGS)
+				dMUST = upT(inter, hidden, dMUS)
+				dMDST = upT(hidden, inter, dMDS)
+			}
+		}
 	}
 
 	runOnce := func() error {
-		// Quantize hidden -> Q/K/V fused + Gate + O (or true weight-reusing 64x64x64 MMA when tokens >= 16!).
+		// Quantize hidden -> Q/K/V fused + Gate + O (or BK=128 transposed / BK=64 weight-reusing MMA when tokens >= 16!).
 		if err := r.launch(r.kQuant, 1, uint32(tokens), 256,
 			unsafe.Pointer(&dIn), unsafe.Pointer(&dXC), unsafe.Pointer(&dXS), unsafe.Pointer(&dXG), unsafe.Pointer(&h32)); err != nil {
 			return err
+		}
+		if wz != nil && dQST != 0 && dMGST != 0 && dMUST != 0 && dMDST != 0 {
+			gy64 := uint32((tokens + 63) / 64)
+			qBlocks64 := uint32((qRows + 63) / 64)
+			kvBlocks64 := uint32((kvRows + 63) / 64)
+			hBlocks64 := uint32((hidden + 63) / 64)
+			iBlocks32 := uint32((inter + 31) / 32)
+			for _, pr := range []struct {
+				wc, ws, dst uint64
+				rows, cols  int32
+				gx          uint32
+			}{
+				{dQC, dQST, dQOut, q32, h32, qBlocks64},
+				{dKC, dKST, dKOut, kv32, h32, kvBlocks64},
+				{dVC, dVST, dVOut, kv32, h32, kvBlocks64},
+				{dGC, dGST, dGOut, q32, h32, qBlocks64},
+				{dOC, dOST, dOOut, h32, q32, hBlocks64},
+			} {
+				rr, cc := pr.rows, pr.cols
+				if err := r.launch(wz.kGEMMB64BK128, pr.gx, gy64, 256,
+					unsafe.Pointer(&pr.wc), unsafe.Pointer(&pr.ws), unsafe.Pointer(&gs),
+					unsafe.Pointer(&dXC), unsafe.Pointer(&dXS), unsafe.Pointer(&dXG),
+					unsafe.Pointer(&pr.dst), unsafe.Pointer(&rr), unsafe.Pointer(&cc), unsafe.Pointer(&t32)); err != nil {
+					return err
+				}
+			}
+			if err := r.launch(wz.kGateUpB64BK128, iBlocks32, gy64, 256,
+				unsafe.Pointer(&dMGC), unsafe.Pointer(&dMGST), unsafe.Pointer(&gs),
+				unsafe.Pointer(&dMUC), unsafe.Pointer(&dMUST), unsafe.Pointer(&gs),
+				unsafe.Pointer(&dXC), unsafe.Pointer(&dXS), unsafe.Pointer(&dXG),
+				unsafe.Pointer(&dAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&t32)); err != nil {
+				return err
+			}
+			if err := r.launch(r.kQuant, 1, uint32(tokens), 256,
+				unsafe.Pointer(&dAct), unsafe.Pointer(&dActC), unsafe.Pointer(&dActS), unsafe.Pointer(&dActG), unsafe.Pointer(&i32)); err != nil {
+				return err
+			}
+			return r.launch(wz.kDownB64BK128, hBlocks64, gy64, 256,
+				unsafe.Pointer(&dMDC), unsafe.Pointer(&dMDST), unsafe.Pointer(&gs),
+				unsafe.Pointer(&dActC), unsafe.Pointer(&dActS), unsafe.Pointer(&dActG),
+				unsafe.Pointer(&dCoeff), unsafe.Pointer(&dOOut),
+				unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&t32), unsafe.Pointer(&one32))
 		}
 		if b64 != nil {
 			gy64 := uint32((tokens + 63) / 64)
