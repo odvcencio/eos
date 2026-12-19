@@ -412,8 +412,26 @@ extern "C" __global__ void glimmer_embed_norm_prenorm_f32(
     }
 }
 
+__device__ __forceinline__ float4 glimmer_half4_to_f4(uint2 h) {
+    float4 out;
+    out.x = f16_to_f32((unsigned short)(h.x & 0xffffu));
+    out.y = f16_to_f32((unsigned short)(h.x >> 16));
+    out.z = f16_to_f32((unsigned short)(h.y & 0xffffu));
+    out.w = f16_to_f32((unsigned short)(h.y >> 16));
+    return out;
+}
+
+__device__ __forceinline__ float glimmer_warp_sum_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
 // Fused post-norm (1+wPost, postEps) + residual add into residual + next pre-norm into out.
-extern "C" __global__ void glimmer_postnorm_add_prenorm_f32(
+// Register-resident fast path for blockDim.x == 512 and n <= 512*14 (Muse Glimmer: 6656 = 512*13 exact!).
+extern "C" __global__ __launch_bounds__(512, 2) void glimmer_postnorm_add_prenorm_f32(
     const float* __restrict__ in,
     const float* __restrict__ wPost,
     float* __restrict__ residual,
@@ -424,33 +442,94 @@ extern "C" __global__ void glimmer_postnorm_add_prenorm_f32(
     float preEps,
     int addOneNext
 ) {
-    __shared__ float smem[256];
+    __shared__ float wSum[16];
     int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    if (blockDim.x == 512 && n <= 512 * 14) {
+        float inR[14];
+        float resR[14];
+        float sum = 0.0f;
+        int cnt = 0;
+        #pragma unroll
+        for (int i = tid; i < n; i += 512) {
+            float v = __ldg(in + i);
+            inR[cnt] = v;
+            resR[cnt] = residual[i];
+            sum = fmaf(v, v, sum);
+            cnt++;
+        }
+        sum = glimmer_warp_sum_f32(sum);
+        if (lane == 0) wSum[warp] = sum;
+        __syncthreads();
+        float tot = 0.0f;
+        if (warp == 0) {
+            float wv = (lane < 16) ? wSum[lane] : 0.0f;
+            wv = glimmer_warp_sum_f32(wv);
+            if (lane == 0) wSum[0] = wv;
+        }
+        __syncthreads();
+        tot = wSum[0];
+        float invPost = rsqrtf(tot / (float)n + postEps);
+
+        float sumNext = 0.0f;
+        int k = 0;
+        #pragma unroll
+        for (int i = tid; i < n; i += 512) {
+            float r = resR[k] + inR[k] * invPost * (1.0f + __ldg(wPost + i));
+            residual[i] = r;
+            resR[k] = r;
+            sumNext = fmaf(r, r, sumNext);
+            k++;
+        }
+        sumNext = glimmer_warp_sum_f32(sumNext);
+        if (lane == 0) wSum[warp] = sumNext;
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < 16) ? wSum[lane] : 0.0f;
+            wv = glimmer_warp_sum_f32(wv);
+            if (lane == 0) wSum[0] = wv;
+        }
+        __syncthreads();
+        float invPre = rsqrtf(wSum[0] / (float)n + preEps);
+
+        k = 0;
+        #pragma unroll
+        for (int i = tid; i < n; i += 512) {
+            float wn = __ldg(wNext + i);
+            float sc = addOneNext ? (1.0f + wn) : wn;
+            out[i] = resR[k] * invPre * sc;
+            k++;
+        }
+        return;
+    }
+
+    // Generic fallback for arbitrary n / blockDim.
+    int nWarps = (blockDim.x + 31) >> 5;
     float sum = 0.0f;
     for (int i = tid; i < n; i += blockDim.x) {
         float v = in[i];
         sum += v * v;
     }
-    smem[tid] = sum;
+    sum = glimmer_warp_sum_f32(sum);
+    if (lane == 0) wSum[warp] = sum;
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) smem[tid] += smem[tid + s];
-        __syncthreads();
-    }
-    float invPost = rsqrtf(smem[0] / (float)n + postEps);
+    float tot = 0.0f;
+    for (int w = 0; w < nWarps; ++w) tot += wSum[w];
+    float invPost = rsqrtf(tot / (float)n + postEps);
     float sumNext = 0.0f;
     for (int i = tid; i < n; i += blockDim.x) {
         float r = residual[i] + in[i] * invPost * (1.0f + wPost[i]);
         residual[i] = r;
         sumNext += r * r;
     }
-    smem[tid] = sumNext;
+    sumNext = glimmer_warp_sum_f32(sumNext);
+    if (lane == 0) wSum[warp] = sumNext;
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) smem[tid] += smem[tid + s];
-        __syncthreads();
-    }
-    float invPre = rsqrtf(smem[0] / (float)n + preEps);
+    tot = 0.0f;
+    for (int w = 0; w < nWarps; ++w) tot += wSum[w];
+    float invPre = rsqrtf(tot / (float)n + preEps);
     for (int i = tid; i < n; i += blockDim.x) {
         float sc = addOneNext ? (1.0f + wNext[i]) : wNext[i];
         out[i] = residual[i] * invPre * sc;
@@ -556,13 +635,16 @@ extern "C" __global__ void glimmer_qk_norm_rope_kv_append(
     }
 }
 
-// Device-state variant for CUDA Graph capture (reads pos = dState[0]).
+// Zero-barrier 1-warp-per-head QK-norm + half-split RoPE (precomputed FP32 cos/sin table) + KV append.
+// Grid: (nQ + nKV), Block: 32 (for headDim == 128; lane owns pairs (2*lane, 2*lane+64) and (2*lane+1, 2*lane+65)).
 extern "C" __global__ void glimmer_qk_norm_rope_kv_append_dev(
     float* __restrict__ q,
     float* __restrict__ k,
     const float* __restrict__ v,
     unsigned short* __restrict__ kCache,
     unsigned short* __restrict__ vCache,
+    const float2* __restrict__ ropeTable,
+    int maxRoPEPos,
     int nQ,
     int nKV,
     int headDim,
@@ -574,44 +656,62 @@ extern "C" __global__ void glimmer_qk_norm_rope_kv_append_dev(
     float qkScale,
     float eps
 ) {
-    __shared__ float wSum[8];
-    __shared__ float vec[256];
     int pos = dState[0];
     int bid = blockIdx.x;
-    int tid = threadIdx.x;
+    int lane = threadIdx.x;
     int isQ = (bid < nQ);
     int head = isQ ? bid : (bid - nQ);
     int off = head * headDim;
-    float val = (tid < headDim) ? (isQ ? q[off + tid] : k[off + tid]) : 0.0f;
-    float tot = glimmer_block_sum_hd(val * val, tid, headDim, wSum);
-    float inv = rsqrtf(tot / (float)headDim + eps);
-    if (tid < headDim) {
-        vec[tid] = val * inv;
-    }
-    __syncthreads();
+    int i0 = lane << 1;
+    int i1 = i0 + 1;
+    int j0 = i0 + 64;
+    int j1 = i1 + 64;
 
-    int half = headDim >> 1;
-    if (ropeTheta > 0.0f && tid < half) {
-        float freq = (float)pos / powf(ropeTheta, (float)(2 * tid) / (float)headDim);
-        float c = cosf(freq);
-        float s = sinf(freq);
-        float x0 = vec[tid];
-        float x1 = vec[tid + half];
-        vec[tid] = x0 * c - x1 * s;
-        vec[tid + half] = x0 * s + x1 * c;
-    }
-    __syncthreads();
-    if (tid < headDim) {
-        float outVal = vec[tid];
-        if (isQ) {
-            q[off + tid] = outVal * qkScale;
+    float* src = isQ ? (q + off) : (k + off);
+    float2 lo = *reinterpret_cast<const float2*>(src + i0);
+    float2 hi = *reinterpret_cast<const float2*>(src + j0);
+    float ss = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
+    ss = glimmer_warp_sum_f32(ss);
+    float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    float x0 = lo.x * inv, x1 = lo.y * inv;
+    float y0 = hi.x * inv, y1 = hi.y * inv;
+
+    if (ropeTheta > 0.0f) {
+        float2 cs0, cs1;
+        if (ropeTable != nullptr && pos < maxRoPEPos) {
+            const float2* rp = ropeTable + (size_t)pos * 64;
+            cs0 = __ldg(rp + i0);
+            cs1 = __ldg(rp + i1);
         } else {
-            int kvDim = nKV * headDim;
-            int slot = isSliding ? (pos % slidingWindow) : (pos % maxSlots);
-            int cOff = slot * kvDim + off + tid;
-            kCache[cOff] = f32_to_f16(outVal);
-            vCache[cOff] = f32_to_f16(v[off + tid]);
+            float f0 = (float)pos / powf(ropeTheta, (float)(2 * i0) * (1.0f / 128.0f));
+            float f1 = (float)pos / powf(ropeTheta, (float)(2 * i1) * (1.0f / 128.0f));
+            cs0 = make_float2(cosf(f0), sinf(f0));
+            cs1 = make_float2(cosf(f1), sinf(f1));
         }
+        float nx0 = x0 * cs0.x - y0 * cs0.y;
+        float ny0 = x0 * cs0.y + y0 * cs0.x;
+        float nx1 = x1 * cs1.x - y1 * cs1.y;
+        float ny1 = x1 * cs1.y + y1 * cs1.x;
+        x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
+    }
+
+    if (isQ) {
+        *reinterpret_cast<float2*>(q + off + i0) = make_float2(x0 * qkScale, x1 * qkScale);
+        *reinterpret_cast<float2*>(q + off + j0) = make_float2(y0 * qkScale, y1 * qkScale);
+    } else {
+        int kvDim = nKV * headDim;
+        int slot = isSliding ? (pos % slidingWindow) : (pos % maxSlots);
+        int cBase = slot * kvDim + off;
+        unsigned int kh0 = (unsigned int)f32_to_f16(x0) | ((unsigned int)f32_to_f16(x1) << 16);
+        unsigned int kh1 = (unsigned int)f32_to_f16(y0) | ((unsigned int)f32_to_f16(y1) << 16);
+        *reinterpret_cast<unsigned int*>(kCache + cBase + i0) = kh0;
+        *reinterpret_cast<unsigned int*>(kCache + cBase + j0) = kh1;
+        float2 vlo = *reinterpret_cast<const float2*>(v + off + i0);
+        float2 vhi = *reinterpret_cast<const float2*>(v + off + j0);
+        unsigned int vh0 = (unsigned int)f32_to_f16(vlo.x) | ((unsigned int)f32_to_f16(vlo.y) << 16);
+        unsigned int vh1 = (unsigned int)f32_to_f16(vhi.x) | ((unsigned int)f32_to_f16(vhi.y) << 16);
+        *reinterpret_cast<unsigned int*>(vCache + cBase + i0) = vh0;
+        *reinterpret_cast<unsigned int*>(vCache + cBase + j0) = vh1;
     }
 }
 
@@ -667,6 +767,131 @@ extern "C" __global__ void glimmer_gqa_decode_gate(
     float g = gate[qOff + d];
     float sig = 1.0f / (1.0f + __expf(-g));
     out[qOff + d] = a * sig;
+}
+
+// Split-KV, 4-Q-Heads-per-CTA Flash-Decoding (U1). ZERO __syncthreads() in KV loop!
+// Grid: (numSplits, nQ / 4) -> e.g. (32, 8) = 256 CTAs (3.66 CTAs/SM on 70 SMs!).
+// Block: 128 (4 warps, 1 warp per Q head, 4 contiguous headDim elems per lane via float4/uint2).
+extern "C" __global__ __launch_bounds__(128, 4) void glimmer_gqa_decode_split_dev(
+    const float* __restrict__ q,
+    const unsigned short* __restrict__ kCache,
+    const unsigned short* __restrict__ vCache,
+    float* __restrict__ partialM,
+    float* __restrict__ partialL,
+    float* __restrict__ partialO,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dState,
+    int numSplits,
+    int maxSlots,
+    int isSliding,
+    int slidingWindow,
+    float attnScale
+) {
+    int split = blockIdx.x;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qh = blockIdx.y * 4 + warp;
+    if (qh >= nQ) return;
+
+    int seqLen = dState[1];
+    int cap = isSliding ? slidingWindow : maxSlots;
+    int activeLen = seqLen < cap ? seqLen : cap;
+    int startPos = seqLen > cap ? (seqLen - cap) : 0;
+
+    int perSplit = (activeLen + numSplits - 1) / numSplits;
+    int sStart = split * perSplit;
+    int sEnd = sStart + perSplit;
+    if (sEnd > activeLen) sEnd = activeLen;
+
+    int pIdx = qh * numSplits + split;
+    if (sStart >= sEnd) {
+        if (lane == 0) {
+            partialM[pIdx] = -1e30f;
+            partialL[pIdx] = 0.0f;
+        }
+        return;
+    }
+
+    int kvh = qh / (nQ / nKV);
+    int dBase = lane << 2;
+    int kvDim = nKV * headDim;
+    int kvOff = kvh * headDim + dBase;
+    float4 qv = *reinterpret_cast<const float4*>(q + qh * headDim + dBase);
+    qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int i = sStart; i < sEnd; ++i) {
+        int pos = startPos + i;
+        int slot = pos % cap;
+        int base = slot * kvDim + kvOff;
+        uint2 kh = *reinterpret_cast<const uint2*>(kCache + base);
+        float4 kf = glimmer_half4_to_f4(kh);
+        float dot = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+        float sc = glimmer_warp_sum_f32(dot);
+
+        float newM = sc > m ? sc : m;
+        float alpha = __expf(m - newM);
+        float beta = __expf(sc - newM);
+        uint2 vh = *reinterpret_cast<const uint2*>(vCache + base);
+        float4 vf = glimmer_half4_to_f4(vh);
+        l = l * alpha + beta;
+        a0 = a0 * alpha + beta * vf.x;
+        a1 = a1 * alpha + beta * vf.y;
+        a2 = a2 * alpha + beta * vf.z;
+        a3 = a3 * alpha + beta * vf.w;
+        m = newM;
+    }
+
+    if (lane == 0) {
+        partialM[pIdx] = m;
+        partialL[pIdx] = l;
+    }
+    *reinterpret_cast<float4*>(partialO + (size_t)pIdx * headDim + dBase) = make_float4(a0, a1, a2, a3);
+}
+
+// Numerically stable split-KV merge + sigmoid output gate.
+// Grid: nQ (32), Block: headDim (128).
+extern "C" __global__ void glimmer_gqa_decode_merge_gate_dev(
+    const float* __restrict__ partialM,
+    const float* __restrict__ partialL,
+    const float* __restrict__ partialO,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    int headDim,
+    int numSplits
+) {
+    int qh = blockIdx.x;
+    int d = threadIdx.x;
+    int baseS = qh * numSplits;
+
+    float mMax = -1e30f;
+    for (int s = 0; s < numSplits; ++s) {
+        float ls = partialL[baseS + s];
+        if (ls > 0.0f) {
+            float ms = partialM[baseS + s];
+            if (ms > mMax) mMax = ms;
+        }
+    }
+    float lTot = 0.0f;
+    float acc = 0.0f;
+    for (int s = 0; s < numSplits; ++s) {
+        float ls = partialL[baseS + s];
+        if (ls > 0.0f) {
+            float w = __expf(partialM[baseS + s] - mMax);
+            lTot += ls * w;
+            acc += partialO[(size_t)(baseS + s) * headDim + d] * w;
+        }
+    }
+    float a = (lTot > 0.0f) ? (acc / lTot) : 0.0f;
+    int qOff = qh * headDim + d;
+    float g = gate[qOff];
+    float sig = 1.0f / (1.0f + __expf(-g));
+    out[qOff] = a * sig;
 }
 
 // Device-state variant for CUDA Graph capture (reads seqLen = dState[1]).
@@ -851,7 +1076,92 @@ extern "C" __global__ void glimmer_qk_norm_rope_kv_append_batch(
     }
 }
 
-// Grid: (nQ, B), Block: headDim. Causal attention for prefill/verify batch.
+// Device-state batched QK-norm + RoPE + KV append for fixed B=8 CUDA Graph verifier.
+// Dummy padded rows (b >= validB) exit immediately without touching KV cache!
+// Grid: (nQ + nKV, 8), Block: 32.
+extern "C" __global__ void glimmer_qk_norm_rope_kv_append_batch_dev(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    unsigned short* __restrict__ kCache,
+    unsigned short* __restrict__ vCache,
+    const float2* __restrict__ ropeTable,
+    int maxRoPEPos,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dVerifyState,
+    int maxSlots,
+    int isSliding,
+    int slidingWindow,
+    float ropeTheta,
+    float qkScale,
+    float eps
+) {
+    int b = blockIdx.y;
+    int validB = dVerifyState[1];
+    if (b >= validB) return;
+    int pos = dVerifyState[0] + b;
+    int bid = blockIdx.x;
+    int lane = threadIdx.x;
+    int isQ = (bid < nQ);
+    int head = isQ ? bid : (bid - nQ);
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    int off = head * headDim;
+    size_t rowOff = isQ ? ((size_t)b * qDim + off) : ((size_t)b * kvDim + off);
+    int i0 = lane << 1;
+    int i1 = i0 + 1;
+    int j0 = i0 + 64;
+
+    float* src = isQ ? (q + rowOff) : (k + rowOff);
+    float2 lo = *reinterpret_cast<const float2*>(src + i0);
+    float2 hi = *reinterpret_cast<const float2*>(src + j0);
+    float ss = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
+    ss = glimmer_warp_sum_f32(ss);
+    float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    float x0 = lo.x * inv, x1 = lo.y * inv;
+    float y0 = hi.x * inv, y1 = hi.y * inv;
+
+    if (ropeTheta > 0.0f) {
+        float2 cs0, cs1;
+        if (ropeTable != nullptr && pos < maxRoPEPos) {
+            const float2* rp = ropeTable + (size_t)pos * 64;
+            cs0 = __ldg(rp + i0);
+            cs1 = __ldg(rp + i1);
+        } else {
+            float f0 = (float)pos / powf(ropeTheta, (float)(2 * i0) * (1.0f / 128.0f));
+            float f1 = (float)pos / powf(ropeTheta, (float)(2 * i1) * (1.0f / 128.0f));
+            cs0 = make_float2(cosf(f0), sinf(f0));
+            cs1 = make_float2(cosf(f1), sinf(f1));
+        }
+        float nx0 = x0 * cs0.x - y0 * cs0.y;
+        float ny0 = x0 * cs0.y + y0 * cs0.x;
+        float nx1 = x1 * cs1.x - y1 * cs1.y;
+        float ny1 = x1 * cs1.y + y1 * cs1.x;
+        x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
+    }
+
+    if (isQ) {
+        *reinterpret_cast<float2*>(q + rowOff + i0) = make_float2(x0 * qkScale, x1 * qkScale);
+        *reinterpret_cast<float2*>(q + rowOff + j0) = make_float2(y0 * qkScale, y1 * qkScale);
+    } else {
+        int slot = isSliding ? (pos % slidingWindow) : (pos % maxSlots);
+        int cBase = slot * kvDim + off;
+        unsigned int kh0 = (unsigned int)f32_to_f16(x0) | ((unsigned int)f32_to_f16(x1) << 16);
+        unsigned int kh1 = (unsigned int)f32_to_f16(y0) | ((unsigned int)f32_to_f16(y1) << 16);
+        *reinterpret_cast<unsigned int*>(kCache + cBase + i0) = kh0;
+        *reinterpret_cast<unsigned int*>(kCache + cBase + j0) = kh1;
+        float2 vlo = *reinterpret_cast<const float2*>(v + rowOff + i0);
+        float2 vhi = *reinterpret_cast<const float2*>(v + rowOff + j0);
+        unsigned int vh0 = (unsigned int)f32_to_f16(vlo.x) | ((unsigned int)f32_to_f16(vlo.y) << 16);
+        unsigned int vh1 = (unsigned int)f32_to_f16(vhi.x) | ((unsigned int)f32_to_f16(vhi.y) << 16);
+        *reinterpret_cast<unsigned int*>(vCache + cBase + i0) = vh0;
+        *reinterpret_cast<unsigned int*>(vCache + cBase + j0) = vh1;
+    }
+}
+
+// Grid: (nQ, B), Block: 32 (1 warp per Q head, zero __syncthreads() in KV loop!).
 extern "C" __global__ void glimmer_gqa_prefill_gate_batch(
     const float* __restrict__ q,
     const float* __restrict__ gate,
@@ -867,16 +1177,17 @@ extern "C" __global__ void glimmer_gqa_prefill_gate_batch(
     int slidingWindow,
     float attnScale
 ) {
-    __shared__ float wSum[8];
     int qh = blockIdx.x;
     int b = blockIdx.y;
-    int d = threadIdx.x;
+    int lane = threadIdx.x;
     int kvh = qh / (nQ / nKV);
     int qDim = nQ * headDim;
     int kvDim = nKV * headDim;
-    size_t qOff = (size_t)b * qDim + qh * headDim;
-    int kvOff = kvh * headDim;
-    float qd = q[qOff + d];
+    int dBase = lane << 2;
+    size_t qOff = (size_t)b * qDim + qh * headDim + dBase;
+    int kvOff = kvh * headDim + dBase;
+    float4 qv = *reinterpret_cast<const float4*>(q + qOff);
+    qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
 
     int seqLen = basePos + b + 1;
     int cap = isSliding ? slidingWindow : maxSlots;
@@ -885,26 +1196,108 @@ extern "C" __global__ void glimmer_gqa_prefill_gate_batch(
 
     float m = -1e30f;
     float l = 0.0f;
-    float acc = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     for (int i = 0; i < activeLen; ++i) {
         int pos = startPos + i;
         int slot = pos % cap;
         int base = slot * kvDim + kvOff;
-        float dot = glimmer_block_sum_hd(qd * f16_to_f32(kCache[base + d]), d, headDim, wSum);
-        float sc = dot * attnScale;
+        uint2 kh = *reinterpret_cast<const uint2*>(kCache + base);
+        float4 kf = glimmer_half4_to_f4(kh);
+        float dot = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+        float sc = glimmer_warp_sum_f32(dot);
         float newM = sc > m ? sc : m;
         float alpha = __expf(m - newM);
         float beta = __expf(sc - newM);
+        uint2 vh = *reinterpret_cast<const uint2*>(vCache + base);
+        float4 vf = glimmer_half4_to_f4(vh);
         l = l * alpha + beta;
-        acc = acc * alpha + beta * f16_to_f32(vCache[base + d]);
+        a0 = a0 * alpha + beta * vf.x;
+        a1 = a1 * alpha + beta * vf.y;
+        a2 = a2 * alpha + beta * vf.z;
+        a3 = a3 * alpha + beta * vf.w;
         m = newM;
     }
 
-    float a = (l > 0.0f) ? (acc / l) : 0.0f;
-    float g = gate[qOff + d];
-    float sig = 1.0f / (1.0f + __expf(-g));
-    out[qOff + d] = a * sig;
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<const float4*>(gate + qOff);
+    float4 res;
+    res.x = (a0 * invL) / (1.0f + __expf(-gv.x));
+    res.y = (a1 * invL) / (1.0f + __expf(-gv.y));
+    res.z = (a2 * invL) / (1.0f + __expf(-gv.z));
+    res.w = (a3 * invL) / (1.0f + __expf(-gv.w));
+    *reinterpret_cast<float4*>(out + qOff) = res;
+}
+
+// Device-state variant for fixed B=8 CUDA Graph verifier (skips b >= validB).
+extern "C" __global__ void glimmer_gqa_prefill_gate_batch_dev(
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const unsigned short* __restrict__ kCache,
+    const unsigned short* __restrict__ vCache,
+    float* __restrict__ out,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dVerifyState,
+    int maxSlots,
+    int isSliding,
+    int slidingWindow,
+    float attnScale
+) {
+    int b = blockIdx.y;
+    int validB = dVerifyState[1];
+    if (b >= validB) return;
+    int basePos = dVerifyState[0];
+    int qh = blockIdx.x;
+    int lane = threadIdx.x;
+    int kvh = qh / (nQ / nKV);
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    int dBase = lane << 2;
+    size_t qOff = (size_t)b * qDim + qh * headDim + dBase;
+    int kvOff = kvh * headDim + dBase;
+    float4 qv = *reinterpret_cast<const float4*>(q + qOff);
+    qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
+
+    int seqLen = basePos + b + 1;
+    int cap = isSliding ? slidingWindow : maxSlots;
+    int activeLen = seqLen < cap ? seqLen : cap;
+    int startPos = seqLen > cap ? (seqLen - cap) : 0;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int i = 0; i < activeLen; ++i) {
+        int pos = startPos + i;
+        int slot = pos % cap;
+        int base = slot * kvDim + kvOff;
+        uint2 kh = *reinterpret_cast<const uint2*>(kCache + base);
+        float4 kf = glimmer_half4_to_f4(kh);
+        float dot = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+        float sc = glimmer_warp_sum_f32(dot);
+        float newM = sc > m ? sc : m;
+        float alpha = __expf(m - newM);
+        float beta = __expf(sc - newM);
+        uint2 vh = *reinterpret_cast<const uint2*>(vCache + base);
+        float4 vf = glimmer_half4_to_f4(vh);
+        l = l * alpha + beta;
+        a0 = a0 * alpha + beta * vf.x;
+        a1 = a1 * alpha + beta * vf.y;
+        a2 = a2 * alpha + beta * vf.z;
+        a3 = a3 * alpha + beta * vf.w;
+        m = newM;
+    }
+
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<const float4*>(gate + qOff);
+    float4 res;
+    res.x = (a0 * invL) / (1.0f + __expf(-gv.x));
+    res.y = (a1 * invL) / (1.0f + __expf(-gv.y));
+    res.z = (a2 * invL) / (1.0f + __expf(-gv.z));
+    res.w = (a3 * invL) / (1.0f + __expf(-gv.w));
+    *reinterpret_cast<float4*>(out + qOff) = res;
 }
 
 // Grid: (1, B), Block: 256. Argmax per token row over RAW logits.
@@ -990,27 +1383,31 @@ extern "C" __global__ void glimmer_softcap_argmax(
 `
 
 type glimmerOps struct {
-	nvrtcLib          uintptr
-	module            uintptr
-	kRMSNorm          uintptr
-	kPostAdd          uintptr
-	kQKNormRoPE       uintptr
-	kGQAGate          uintptr
-	kArgmax           uintptr
-	kGEMV             uintptr
-	kQKVGateGEMV      uintptr
-	kGateUpSwiGLUGEMV uintptr
-	kLMHeadArgmax1    uintptr
-	kLMHeadArgmax2    uintptr
-	kEmbedNormPrenorm uintptr
-	kPostAddPrenorm   uintptr
-	kQKNormRoPEDev    uintptr
-	kGQAGateDev       uintptr
-	kRMSNormBatch     uintptr
-	kPostAddBatch     uintptr
-	kQKNormRoPEBatch  uintptr
-	kGQAPrefillBatch  uintptr
-	kArgmaxBatch      uintptr
+	nvrtcLib            uintptr
+	module              uintptr
+	kRMSNorm            uintptr
+	kPostAdd            uintptr
+	kQKNormRoPE         uintptr
+	kGQAGate            uintptr
+	kArgmax             uintptr
+	kGEMV               uintptr
+	kQKVGateGEMV        uintptr
+	kGateUpSwiGLUGEMV   uintptr
+	kLMHeadArgmax1      uintptr
+	kLMHeadArgmax2      uintptr
+	kEmbedNormPrenorm   uintptr
+	kPostAddPrenorm     uintptr
+	kQKNormRoPEDev      uintptr
+	kQKNormRoPEBatchDev uintptr
+	kGQAGateDev         uintptr
+	kGQASplitDev        uintptr
+	kGQAMergeGateDev    uintptr
+	kRMSNormBatch       uintptr
+	kPostAddBatch       uintptr
+	kQKNormRoPEBatch    uintptr
+	kGQAPrefillBatch    uintptr
+	kGQAPrefillBatchDev uintptr
+	kArgmaxBatch        uintptr
 }
 
 type nvrtcOpsAPI struct {
@@ -1140,11 +1537,15 @@ func compileGlimmerOps(d nvfp4Driver, smMajor, smMinor int) (*glimmerOps, error)
 		{"glimmer_embed_norm_prenorm_f32", &ops.kEmbedNormPrenorm},
 		{"glimmer_postnorm_add_prenorm_f32", &ops.kPostAddPrenorm},
 		{"glimmer_qk_norm_rope_kv_append_dev", &ops.kQKNormRoPEDev},
+		{"glimmer_qk_norm_rope_kv_append_batch_dev", &ops.kQKNormRoPEBatchDev},
 		{"glimmer_gqa_decode_gate_dev", &ops.kGQAGateDev},
+		{"glimmer_gqa_decode_split_dev", &ops.kGQASplitDev},
+		{"glimmer_gqa_decode_merge_gate_dev", &ops.kGQAMergeGateDev},
 		{"glimmer_rmsnorm_batch_f32", &ops.kRMSNormBatch},
 		{"glimmer_postnorm_res_add_batch_f32", &ops.kPostAddBatch},
 		{"glimmer_qk_norm_rope_kv_append_batch", &ops.kQKNormRoPEBatch},
 		{"glimmer_gqa_prefill_gate_batch", &ops.kGQAPrefillBatch},
+		{"glimmer_gqa_prefill_gate_batch_dev", &ops.kGQAPrefillBatchDev},
 		{"glimmer_argmax_batch", &ops.kArgmaxBatch},
 	} {
 		cn := append([]byte(s.n), 0)

@@ -3,6 +3,7 @@
 package museglimmer
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"runtime"
@@ -283,4 +284,268 @@ func TestGlimmerGEMVAndFusedKernelsParity(t *testing.T) {
 	runtime.KeepAlive(pGU)
 	runtime.KeepAlive(pS1)
 	runtime.KeepAlive(pS2)
+}
+
+func f32ToF16Bits(f float32) uint16 {
+	bits := math.Float32bits(f)
+	sign := uint16((bits >> 16) & 0x8000)
+	exp := int((bits>>23)&0xff) - 127 + 15
+	mant := bits & 0x7fffff
+	if exp <= 0 {
+		return sign
+	}
+	if exp >= 31 {
+		return sign | 0x7c00
+	}
+	return sign | uint16(exp<<10) | uint16(mant>>13)
+}
+
+func TestGlimmerWaveUKernelsParity(t *testing.T) {
+	lib, d, dev, info, err := openDriver(0)
+	if err != nil || !info.Available || info.SMMajor < 12 {
+		t.Skipf("SM120 CUDA unavailable: %v", err)
+	}
+	defer func() { _ = purego.Dlclose(lib) }()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var ctx uintptr
+	if err := cudaErr("retain", d.retain(&ctx, dev)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.release(dev) }()
+	if err := cudaErr("push", d.push(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { var p uintptr; _ = d.pop(&p) }()
+
+	ops, err := compileGlimmerOps(d, info.SMMajor, info.SMMinor)
+	if err != nil {
+		t.Fatalf("compileGlimmerOps failed: %v", err)
+	}
+	defer ops.close(d)
+
+	var allocs []uint64
+	defer func() {
+		for _, p := range allocs {
+			if p != 0 {
+				_ = d.free(p)
+			}
+		}
+	}()
+	alloc := func(n int) uint64 {
+		var p uint64
+		if err := cudaErr("alloc", d.alloc(&p, uintptr(n))); err != nil {
+			t.Fatal(err)
+		}
+		allocs = append(allocs, p)
+		return p
+	}
+	checkParity := func(name string, got, want []float32, maxTol float64) {
+		t.Helper()
+		var dot, ng, nw, maxAbs float64
+		for i := range want {
+			diff := math.Abs(float64(got[i] - want[i]))
+			if diff > maxAbs {
+				maxAbs = diff
+			}
+			dot += float64(got[i]) * float64(want[i])
+			ng += float64(got[i]) * float64(got[i])
+			nw += float64(want[i]) * float64(want[i])
+		}
+		cos := dot / (math.Sqrt(ng) * math.Sqrt(nw))
+		t.Logf("%s: cosine=%.8f maxAbs=%.6g", name, cos, maxAbs)
+		if cos < 0.99999 || maxAbs > maxTol || math.IsNaN(cos) {
+			t.Fatalf("%s parity failed: cosine=%.8f maxAbs=%.6g (tol=%.6g)", name, cos, maxAbs, maxTol)
+		}
+	}
+
+	const (
+		nQ, nKV, hd = 32, 2, 128
+		qDim        = nQ * hd
+		kvDim       = nKV * hd
+		maxSlots    = 2048
+		splits      = 32
+	)
+	rng := rand.New(rand.NewSource(99))
+	kHost := make([]uint16, maxSlots*kvDim)
+	vHost := make([]uint16, maxSlots*kvDim)
+	for i := range kHost {
+		kHost[i] = f32ToF16Bits(float32(rng.NormFloat64() * 0.5))
+		vHost[i] = f32ToF16Bits(float32(rng.NormFloat64() * 0.5))
+	}
+	qHost := make([]float32, qDim)
+	gHost := make([]float32, qDim)
+	for i := range qHost {
+		qHost[i] = float32(rng.NormFloat64() * 0.5)
+		gHost[i] = float32(rng.NormFloat64() * 1.0)
+	}
+	dKC := alloc(len(kHost) * 2)
+	dVC := alloc(len(vHost) * 2)
+	dQ := alloc(qDim * 4)
+	dG := alloc(qDim * 4)
+	dOutRef := alloc(qDim * 4)
+	dOutNew := alloc(qDim * 4)
+	dSplitM := alloc(nQ * splits * 4)
+	dSplitL := alloc(nQ * splits * 4)
+	dSplitO := alloc(nQ * splits * hd * 4)
+	dState := alloc(8)
+	_ = d.htoD(dKC, unsafe.Pointer(&kHost[0]), uintptr(len(kHost)*2))
+	_ = d.htoD(dVC, unsafe.Pointer(&vHost[0]), uintptr(len(vHost)*2))
+	_ = d.htoD(dQ, unsafe.Pointer(&qHost[0]), uintptr(qDim*4))
+	_ = d.htoD(dG, unsafe.Pointer(&gHost[0]), uintptr(qDim*4))
+
+	nq32, nkv32, hd32 := int32(nQ), int32(nKV), int32(hd)
+	ms32, isl32, sw32, sp32 := int32(maxSlots), int32(1), int32(maxSlots), int32(splits)
+	attnScale := float32(1.0 / math.Sqrt(float64(hd)))
+
+	// U1: Split-KV GQA parity across empty-split, partial-split, and full-context cases.
+	for _, seqLen := range []int{1, 17, 65, 256, 1024, 2048} {
+		seq32 := int32(seqLen)
+		st := [2]int32{int32(seqLen - 1), seq32}
+		_ = d.htoD(dState, unsafe.Pointer(&st[0]), 8)
+		pRef := []unsafe.Pointer{
+			unsafe.Pointer(&dQ), unsafe.Pointer(&dG), unsafe.Pointer(&dKC), unsafe.Pointer(&dVC), unsafe.Pointer(&dOutRef),
+			unsafe.Pointer(&nq32), unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32),
+			unsafe.Pointer(&seq32), unsafe.Pointer(&ms32), unsafe.Pointer(&isl32), unsafe.Pointer(&sw32), unsafe.Pointer(&attnScale),
+		}
+		if err := cudaErr("gqa ref", d.launch(ops.kGQAGate, nQ, 1, 1, hd, 1, 1, 0, 0, &pRef[0], 0)); err != nil {
+			t.Fatal(err)
+		}
+		pSplit := []unsafe.Pointer{
+			unsafe.Pointer(&dQ), unsafe.Pointer(&dKC), unsafe.Pointer(&dVC),
+			unsafe.Pointer(&dSplitM), unsafe.Pointer(&dSplitL), unsafe.Pointer(&dSplitO),
+			unsafe.Pointer(&nq32), unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32),
+			unsafe.Pointer(&dState), unsafe.Pointer(&sp32),
+			unsafe.Pointer(&ms32), unsafe.Pointer(&isl32), unsafe.Pointer(&sw32), unsafe.Pointer(&attnScale),
+		}
+		if err := cudaErr("gqa split", d.launch(ops.kGQASplitDev, splits, nQ/4, 1, 128, 1, 1, 0, 0, &pSplit[0], 0)); err != nil {
+			t.Fatal(err)
+		}
+		pMerge := []unsafe.Pointer{
+			unsafe.Pointer(&dSplitM), unsafe.Pointer(&dSplitL), unsafe.Pointer(&dSplitO),
+			unsafe.Pointer(&dG), unsafe.Pointer(&dOutNew), unsafe.Pointer(&hd32), unsafe.Pointer(&sp32),
+		}
+		if err := cudaErr("gqa merge", d.launch(ops.kGQAMergeGateDev, nQ, 1, 1, hd, 1, 1, 0, 0, &pMerge[0], 0)); err != nil {
+			t.Fatal(err)
+		}
+		gotRef := make([]float32, qDim)
+		gotNew := make([]float32, qDim)
+		_ = d.dtoH(unsafe.Pointer(&gotRef[0]), dOutRef, uintptr(qDim*4))
+		_ = d.dtoH(unsafe.Pointer(&gotNew[0]), dOutNew, uintptr(qDim*4))
+		checkParity(fmt.Sprintf("split_kv_gqa_seq%d", seqLen), gotNew, gotRef, 1e-4)
+		runtime.KeepAlive(pRef)
+		runtime.KeepAlive(pSplit)
+		runtime.KeepAlive(pMerge)
+	}
+
+	// U2a: Zero-barrier 1-warp QK-norm + precomputed RoPE table parity vs original kernel.
+	const maxRoPE = 256
+	const theta = 500000.0
+	ropeTbl := make([]float32, maxRoPE*(hd/2)*2)
+	for pos := 0; pos < maxRoPE; pos++ {
+		for i := 0; i < hd/2; i++ {
+			f := float64(pos) / math.Pow(theta, float64(2*i)/float64(hd))
+			ropeTbl[pos*hd+i*2] = float32(math.Cos(f))
+			ropeTbl[pos*hd+i*2+1] = float32(math.Sin(f))
+		}
+	}
+	dRoPE := alloc(len(ropeTbl) * 4)
+	_ = d.htoD(dRoPE, unsafe.Pointer(&ropeTbl[0]), uintptr(len(ropeTbl)*4))
+	kIn := make([]float32, kvDim)
+	vIn := make([]float32, kvDim)
+	for i := range kIn {
+		kIn[i] = float32(rng.NormFloat64() * 0.5)
+		vIn[i] = float32(rng.NormFloat64() * 0.5)
+	}
+	dQ1, dQ2 := alloc(qDim*4), alloc(qDim*4)
+	dK1, dK2 := alloc(kvDim*4), alloc(kvDim*4)
+	dV := alloc(kvDim * 4)
+	_ = d.htoD(dQ1, unsafe.Pointer(&qHost[0]), uintptr(qDim*4))
+	_ = d.htoD(dQ2, unsafe.Pointer(&qHost[0]), uintptr(qDim*4))
+	_ = d.htoD(dK1, unsafe.Pointer(&kIn[0]), uintptr(kvDim*4))
+	_ = d.htoD(dK2, unsafe.Pointer(&kIn[0]), uintptr(kvDim*4))
+	_ = d.htoD(dV, unsafe.Pointer(&vIn[0]), uintptr(kvDim*4))
+	pos32 := int32(137)
+	stRoPE := [2]int32{pos32, pos32 + 1}
+	_ = d.htoD(dState, unsafe.Pointer(&stRoPE[0]), 8)
+	maxR32 := int32(maxRoPE)
+	ropeT, qkScale, eps := float32(theta), float32(3.87), float32(1e-5)
+	pQRRef := []unsafe.Pointer{
+		unsafe.Pointer(&dQ1), unsafe.Pointer(&dK1), unsafe.Pointer(&dV), unsafe.Pointer(&dKC), unsafe.Pointer(&dVC),
+		unsafe.Pointer(&nq32), unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32),
+		unsafe.Pointer(&pos32), unsafe.Pointer(&ms32), unsafe.Pointer(&isl32), unsafe.Pointer(&sw32),
+		unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&eps),
+	}
+	pQRNew := []unsafe.Pointer{
+		unsafe.Pointer(&dQ2), unsafe.Pointer(&dK2), unsafe.Pointer(&dV), unsafe.Pointer(&dKC), unsafe.Pointer(&dVC),
+		unsafe.Pointer(&dRoPE), unsafe.Pointer(&maxR32),
+		unsafe.Pointer(&nq32), unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32),
+		unsafe.Pointer(&dState), unsafe.Pointer(&ms32), unsafe.Pointer(&isl32), unsafe.Pointer(&sw32),
+		unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&eps),
+	}
+	if err := cudaErr("qk ref", d.launch(ops.kQKNormRoPE, nQ+nKV, 1, 1, hd, 1, 1, 0, 0, &pQRRef[0], 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := cudaErr("qk new", d.launch(ops.kQKNormRoPEDev, nQ+nKV, 1, 1, 32, 1, 1, 0, 0, &pQRNew[0], 0)); err != nil {
+		t.Fatal(err)
+	}
+	q1Out := make([]float32, qDim)
+	q2Out := make([]float32, qDim)
+	_ = d.dtoH(unsafe.Pointer(&q1Out[0]), dQ1, uintptr(qDim*4))
+	_ = d.dtoH(unsafe.Pointer(&q2Out[0]), dQ2, uintptr(qDim*4))
+	checkParity("qk_norm_rope_1warp_pos137", q2Out, q1Out, 1e-4)
+
+	// U2b: Register-resident block=512 glimmer_postnorm_add_prenorm_f32 parity vs CPU reference.
+	const H = 6656
+	inH := make([]float32, H)
+	resH := make([]float32, H)
+	wPost := make([]float32, H)
+	wNext := make([]float32, H)
+	for i := 0; i < H; i++ {
+		inH[i] = float32(rng.NormFloat64() * 0.4)
+		resH[i] = float32(rng.NormFloat64() * 0.5)
+		wPost[i] = float32(rng.NormFloat64() * 0.1)
+		wNext[i] = float32(rng.NormFloat64() * 0.1)
+	}
+	dInH, dResH, dWP, dWN, dOutH := alloc(H*4), alloc(H*4), alloc(H*4), alloc(H*4), alloc(H*4)
+	_ = d.htoD(dInH, unsafe.Pointer(&inH[0]), H*4)
+	_ = d.htoD(dResH, unsafe.Pointer(&resH[0]), H*4)
+	_ = d.htoD(dWP, unsafe.Pointer(&wPost[0]), H*4)
+	_ = d.htoD(dWN, unsafe.Pointer(&wNext[0]), H*4)
+	h32, postEps, preEps, one32 := int32(H), float32(1e-8), float32(1e-5), int32(1)
+	pPA := []unsafe.Pointer{
+		unsafe.Pointer(&dInH), unsafe.Pointer(&dWP), unsafe.Pointer(&dResH),
+		unsafe.Pointer(&dWN), unsafe.Pointer(&dOutH),
+		unsafe.Pointer(&h32), unsafe.Pointer(&postEps), unsafe.Pointer(&preEps), unsafe.Pointer(&one32),
+	}
+	if err := cudaErr("postadd_prenorm", d.launch(ops.kPostAddPrenorm, 1, 1, 1, 512, 1, 1, 0, 0, &pPA[0], 0)); err != nil {
+		t.Fatal(err)
+	}
+	gotRes := make([]float32, H)
+	gotOut := make([]float32, H)
+	_ = d.dtoH(unsafe.Pointer(&gotRes[0]), dResH, H*4)
+	_ = d.dtoH(unsafe.Pointer(&gotOut[0]), dOutH, H*4)
+	var ssPost, ssPre float64
+	for i := 0; i < H; i++ {
+		ssPost += float64(inH[i]) * float64(inH[i])
+	}
+	invPost := 1.0 / math.Sqrt(ssPost/float64(H)+float64(postEps))
+	wantRes := make([]float32, H)
+	for i := 0; i < H; i++ {
+		r := float64(resH[i]) + float64(inH[i])*invPost*(1.0+float64(wPost[i]))
+		wantRes[i] = float32(r)
+		ssPre += r * r
+	}
+	invPre := 1.0 / math.Sqrt(ssPre/float64(H)+float64(preEps))
+	wantOut := make([]float32, H)
+	for i := 0; i < H; i++ {
+		wantOut[i] = float32(float64(wantRes[i]) * invPre * (1.0 + float64(wNext[i])))
+	}
+	checkParity("postadd_prenorm_512_res", gotRes, wantRes, 1e-5)
+	checkParity("postadd_prenorm_512_out", gotOut, wantOut, 1e-5)
+
+	runtime.KeepAlive(pQRRef)
+	runtime.KeepAlive(pQRNew)
+	runtime.KeepAlive(pPA)
 }
