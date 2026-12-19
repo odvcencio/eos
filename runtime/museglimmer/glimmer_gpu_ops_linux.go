@@ -133,7 +133,7 @@ __device__ __forceinline__ float nvfp4_gemv_row_warp(
     return acc * wGlobalScale;
 }
 
-// Grid: (rows + 3) / 4, Block: 128 (4 warps, 1 warp per output row).
+// Grid: ((rows + 3) / 4, batch), Block: 128 (1 warp per output row).
 extern "C" __global__ __launch_bounds__(128, 8) void glimmer_nvfp4_gemv(
     const unsigned char* __restrict__ wCodes,
     const unsigned char* __restrict__ wScales,
@@ -147,8 +147,8 @@ extern "C" __global__ __launch_bounds__(128, 8) void glimmer_nvfp4_gemv(
     int lane = threadIdx.x & 31;
     int row = blockIdx.x * 4 + warp;
     if (row >= rows) return;
-    float v = nvfp4_gemv_row_warp(wCodes, wScales, wGlobalScale, x, row, cols);
-    if (lane == 0) out[row] = v;
+    float v = nvfp4_gemv_row_warp(wCodes, wScales, wGlobalScale, x + blockIdx.y * cols, row, cols);
+    if (lane == 0) out[blockIdx.y * rows + row] = v;
 }
 
 // Fused Q + K + V + Gate GEMV in a single grid launch.
@@ -1175,6 +1175,7 @@ extern "C" __global__ void glimmer_gqa_prefill_gate_batch(
     int maxSlots,
     int isSliding,
     int slidingWindow,
+    int windowRows,
     float attnScale
 ) {
     int qh = blockIdx.x;
@@ -1190,7 +1191,10 @@ extern "C" __global__ void glimmer_gqa_prefill_gate_batch(
     qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
 
     int seqLen = basePos + b + 1;
+    // The physical ring includes scratch rows so a whole tile can
+    // append its keys before the first query reads its history.
     int cap = isSliding ? slidingWindow : maxSlots;
+    int stride = isSliding ? windowRows : maxSlots;
     int activeLen = seqLen < cap ? seqLen : cap;
     int startPos = seqLen > cap ? (seqLen - cap) : 0;
 
@@ -1200,7 +1204,7 @@ extern "C" __global__ void glimmer_gqa_prefill_gate_batch(
 
     for (int i = 0; i < activeLen; ++i) {
         int pos = startPos + i;
-        int slot = pos % cap;
+        int slot = pos % stride;
         int base = slot * kvDim + kvOff;
         uint2 kh = *reinterpret_cast<const uint2*>(kCache + base);
         float4 kf = glimmer_half4_to_f4(kh);
@@ -2213,6 +2217,7 @@ extern "C" __global__ void glimmer_gqa_decode_multislot(
     int headDim,
     const int* __restrict__ dSlotMeta,
     int slotCap,
+    int window,
     float attnScale
 ) {
     int qh = blockIdx.x;
@@ -2220,8 +2225,8 @@ extern "C" __global__ void glimmer_gqa_decode_multislot(
     int lane = threadIdx.x;
     int slotBase = dSlotMeta[b * 2];
     int seqLen = dSlotMeta[b * 2 + 1] + 1;
-    int activeLen = seqLen < slotCap ? seqLen : slotCap;
-    int startPos = seqLen > slotCap ? (seqLen - slotCap) : 0;
+    int activeLen = seqLen < window ? seqLen : window;
+    int startPos = seqLen - activeLen;
 
     int kvh = qh / (nQ / nKV);
     int qDim = nQ * headDim;

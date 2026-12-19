@@ -46,6 +46,8 @@ type GenerateStats struct {
 	DeviceName          string  `json:"device_name"`
 	GPULayers           int     `json:"gpu_layers"`
 	CPULayers           int     `json:"cpu_layers"`
+	SpillMiB            float64 `json:"spill_mib,omitempty"`
+	PinnedSpillMiB      float64 `json:"pinned_spill_mib,omitempty"`
 	LoadMS              float64 `json:"load_ms"`
 	PrefillMS           float64 `json:"prefill_ms"`
 	DecodeMS            float64 `json:"decode_ms"`
@@ -87,6 +89,8 @@ type devNVFP4 struct {
 }
 
 type hostLayer struct {
+	pinned                                           unsafe.Pointer
+	spillBytes                                       int
 	inputNorm, postAttnNorm, preFFNNorm, postFFNNorm []float32
 	q, k, v, gate, o                                 hostNVFP4
 	mlpGate, mlpUp, mlpDown                          hostNVFP4
@@ -151,6 +155,7 @@ type SM120Engine struct {
 	slotCapFull   int
 	slotCapSlide  int
 	slotSeqLens   []int
+	slotPrefill   bool
 	multiSlotOn   bool
 	seqLen        int
 	lastSeqTokens []int
@@ -166,12 +171,14 @@ type SM120Engine struct {
 	cpuLayers  int
 	gpuUsedB   int64
 
-	// Staging buffer for spilled CPU layers or fallback chunked lm_head.
-	dStageC, dStageS uint64
-	stageCBytes      int
-	stageSBytes      int
-	lmChunkRows      int
-	spill            devLayer
+	// The chunked LM head and the reusable layer slot have distinct storage.
+	dStageC, dStageS        uint64
+	stageCBytes             int
+	stageSBytes             int
+	lmChunkRows             int
+	spillBase               uint64
+	spillCapacity           int
+	spillBytes, pinnedBytes uint64
 
 	// Persistent GPU decode buffers (tokens=1, zero per-token allocations).
 	dX, dNorm, dOutH, dOutQ, dOutK, dOutV, dOutGate, dAttn, dAct, dCoeff, dLMOut uint64
@@ -231,6 +238,7 @@ type SM120Engine struct {
 	bestIDBufPin      unsafe.Pointer
 	logitsBuf         []float32
 
+	statsMu    sync.RWMutex // /v1/stats can run during lazy GPU allocation.
 	stats      GenerateStats
 	fusion     FusionFlags
 	profAttnNS int64
@@ -333,6 +341,11 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 	if err != nil {
 		return nil, err
 	}
+	if opts.SlotPrefill && opts.MaxFullSlots > 0 {
+		if maxFullSlots < maxBatchSlots || (cfg.TextConfig.MaxPositionEmbeddings > 0 && maxFullSlots > cfg.TextConfig.MaxPositionEmbeddings) {
+			return nil, fmt.Errorf("glimmer: invalid total context %d for %d slots", maxFullSlots, maxBatchSlots)
+		}
+	}
 	lib, d, dev, info, err := openDriver(0)
 	if err != nil {
 		return nil, err
@@ -371,7 +384,8 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 		prefillMaxB:   prefillMaxB,
 		maxBatchSlots: maxBatchSlots,
 		slotSeqLens:   make([]int, maxBatchSlots),
-		slotMetaH:     make([]int32, glimmerMaxBatch*2),
+		slotPrefill:   opts.SlotPrefill,
+		slotMetaH:     make([]int32, glimmerMaxBatch*4),
 		fusion:        FusionFlagsFromEnv(),
 	}
 
@@ -633,8 +647,9 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 			numFull++
 		}
 	}
-	// Ensure Q4 full KV never forces layer spill on tight 16 GB GPUs (model + lm_head ~ 14.2 GiB).
-	if e.fullKVBits == 4 && numFull > 0 {
+	// Auto-size the Q4 cache on tight GPUs. For an explicit tiled server
+	// context, allocate KV before layer placement so its size is honored.
+	if e.fullKVBits == 4 && numFull > 0 && !(e.slotPrefill && opts.MaxFullSlots > 0) {
 		perSlotFullBytes := int64(numFull) * 2 * int64(e.nKV*64+e.nKV*8*2)
 		const estModelBytes = int64(14250 << 20)
 		maxAfford := budgetBytes - estModelBytes
@@ -720,6 +735,9 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 			slots := e.maxFullSlots
 			if dl.isSliding {
 				slots = e.slidingWindow
+				if e.slotPrefill {
+					slots = e.tiledSlidingRows()
+				}
 			}
 			kvBytes := slots * e.kvDim * 2
 			if err := alloc(&dl.kCache, kvBytes); err != nil {
@@ -770,14 +788,7 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 			return nil, err
 		}
 
-		layerBytes := int64(len(hl.q.codes) + len(hl.q.scales) +
-			len(hl.k.codes) + len(hl.k.scales) +
-			len(hl.v.codes) + len(hl.v.scales) +
-			len(hl.gate.codes) + len(hl.gate.scales) +
-			len(hl.o.codes) + len(hl.o.scales) +
-			len(hl.mlpGate.codes) + len(hl.mlpGate.scales) +
-			len(hl.mlpUp.codes) + len(hl.mlpUp.scales) +
-			len(hl.mlpDown.codes) + len(hl.mlpDown.scales))
+		layerBytes := int64(hl.spillSize())
 
 		remLayers := int64(nL - li)
 		reserveSpill := int64(0)
@@ -831,38 +842,19 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 			e.gpuLayers++
 		} else {
 			if e.cpuLayers == 0 {
-				if e.spill.q, err = uploadMat(hl.q); err != nil {
+				if e.slotPrefill && (!e.lmOnGPU || e.gpuUsedB+layerBytes > budgetBytes) {
+					_ = e.Close()
+					return nil, fmt.Errorf("glimmer: insufficient VRAM for server cache and staging, reduce --max-ctx or --max-batch")
+				}
+				e.spillCapacity = int(layerBytes)
+				if err := alloc(&e.spillBase, e.spillCapacity); err != nil {
 					_ = e.Close()
 					return nil, err
 				}
-				if e.spill.k, err = uploadMat(hl.k); err != nil {
-					_ = e.Close()
-					return nil, err
-				}
-				if e.spill.v, err = uploadMat(hl.v); err != nil {
-					_ = e.Close()
-					return nil, err
-				}
-				if e.spill.gate, err = uploadMat(hl.gate); err != nil {
-					_ = e.Close()
-					return nil, err
-				}
-				if e.spill.o, err = uploadMat(hl.o); err != nil {
-					_ = e.Close()
-					return nil, err
-				}
-				if e.spill.mlpGate, err = uploadMat(hl.mlpGate); err != nil {
-					_ = e.Close()
-					return nil, err
-				}
-				if e.spill.mlpUp, err = uploadMat(hl.mlpUp); err != nil {
-					_ = e.Close()
-					return nil, err
-				}
-				if e.spill.mlpDown, err = uploadMat(hl.mlpDown); err != nil {
-					_ = e.Close()
-					return nil, err
-				}
+			}
+			if err := e.bindSpill(hl, &e.devLayers[li], opts.PinSpillMiB); err != nil {
+				_ = e.Close()
+				return nil, err
 			}
 			e.cpuLayers++
 		}
@@ -904,22 +896,28 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 	e.bestIDBuf, e.bestIDBufPin = allocPinnedI32(e.d, glimmerMaxBatch)
 	e.logitsBuf = make([]float32, e.vocab)
 	e.stats = GenerateStats{
-		DeviceName:    e.info.DeviceName,
-		GPULayers:     e.gpuLayers,
-		CPULayers:     e.cpuLayers,
-		LoadMS:        float64(time.Since(loadStart)) / float64(time.Millisecond),
-		GPUUsedMiB:    float64(e.gpuUsedB) / (1024 * 1024),
-		LMHeadOnGPU:   e.lmOnGPU,
-		FullKVBits:    e.fullKVBits,
-		MaxFullSlots:  e.maxFullSlots,
-		PrefillBatch:  e.prefillMaxB,
-		MaxBatchSlots: e.maxBatchSlots,
+		DeviceName:     e.info.DeviceName,
+		GPULayers:      e.gpuLayers,
+		CPULayers:      e.cpuLayers,
+		SpillMiB:       float64(e.spillBytes) / (1 << 20),
+		PinnedSpillMiB: float64(e.pinnedBytes) / (1 << 20),
+		LoadMS:         float64(time.Since(loadStart)) / float64(time.Millisecond),
+		GPUUsedMiB:     float64(e.gpuUsedB) / (1024 * 1024),
+		LMHeadOnGPU:    e.lmOnGPU,
+		FullKVBits:     e.fullKVBits,
+		MaxFullSlots:   e.maxFullSlots,
+		PrefillBatch:   e.prefillMaxB,
+		MaxBatchSlots:  e.maxBatchSlots,
 	}
 	return e, nil
 }
 
-func (e *SM120Engine) Config() Config       { return e.cfg }
-func (e *SM120Engine) Stats() GenerateStats { return e.stats }
+func (e *SM120Engine) Config() Config { return e.cfg }
+func (e *SM120Engine) Stats() GenerateStats {
+	e.statsMu.RLock()
+	defer e.statsMu.RUnlock()
+	return e.stats
+}
 
 func (e *SM120Engine) Reset() {
 	e.mu.Lock()
@@ -945,11 +943,15 @@ func (e *SM120Engine) launch(k uintptr, gx, gy, threads uint32, params ...unsafe
 // The checkpoint calibrates attention and the LM head for 16-bit activations.
 // Only the FFN uses the W4A4 prefill kernels. Keep single-token projections on
 // the same float-input GEMV path used by resident decode.
+func (e *SM120Engine) projectGEMV(stream uintptr, w devNVFP4, input, output uint64, rows, cols, batch int32) error {
+	return e.launchOn(stream, e.ops.kGEMV, uint32((rows+3)/4), uint32(batch), 128,
+		unsafe.Pointer(&w.codes), unsafe.Pointer(&w.scales), unsafe.Pointer(&w.scale2),
+		unsafe.Pointer(&input), unsafe.Pointer(&output), unsafe.Pointer(&rows), unsafe.Pointer(&cols))
+}
+
 func (e *SM120Engine) projectAttention(stream uintptr, w devNVFP4, input, output uint64, rows, cols, batch int32) error {
 	if batch == 1 {
-		return e.launchOn(stream, e.ops.kGEMV, uint32((rows+3)/4), 1, 128,
-			unsafe.Pointer(&w.codes), unsafe.Pointer(&w.scales), unsafe.Pointer(&w.scale2),
-			unsafe.Pointer(&input), unsafe.Pointer(&output), unsafe.Pointer(&rows), unsafe.Pointer(&cols))
+		return e.projectGEMV(stream, w, input, output, rows, cols, batch)
 	}
 	return e.launchOn(stream, e.ops.kGEMMA16, uint32((rows+63)/64), uint32((batch+15)/16), 128,
 		unsafe.Pointer(&w.codes), unsafe.Pointer(&w.scales), unsafe.Pointer(&w.scale2),
@@ -957,6 +959,12 @@ func (e *SM120Engine) projectAttention(stream uintptr, w devNVFP4, input, output
 }
 
 func (e *SM120Engine) attentionQKVGate(stream uintptr, dl *devLayer, input, q, k, v, gate uint64, qDim, kvDim, hidden, batch int32) error {
+	return projectQKVGate(e.projectAttention, stream, dl, input, q, k, v, gate, qDim, kvDim, hidden, batch)
+}
+
+type glimmerProjection func(uintptr, devNVFP4, uint64, uint64, int32, int32, int32) error
+
+func projectQKVGate(project glimmerProjection, stream uintptr, dl *devLayer, input, q, k, v, gate uint64, qDim, kvDim, hidden, batch int32) error {
 	for _, proj := range []struct {
 		w    devNVFP4
 		out  uint64
@@ -964,7 +972,7 @@ func (e *SM120Engine) attentionQKVGate(stream uintptr, dl *devLayer, input, q, k
 	}{
 		{dl.q, q, qDim}, {dl.k, k, kvDim}, {dl.v, v, kvDim}, {dl.gate, gate, qDim},
 	} {
-		if err := e.projectAttention(stream, proj.w, input, proj.out, proj.rows, hidden, batch); err != nil {
+		if err := project(stream, proj.w, input, proj.out, proj.rows, hidden, batch); err != nil {
 			return err
 		}
 	}
@@ -986,54 +994,6 @@ func (e *SM120Engine) dtoHStream(stream uintptr, dst unsafe.Pointer, src uint64,
 		return cudaErr("cuStreamSynchronize", e.d.streamSync(stream))
 	}
 	return cudaErr("cuMemcpyDtoH_v2", e.d.dtoH(dst, src, n))
-}
-
-func (e *SM120Engine) stageSpillWeights(hl *hostLayer, dl *devLayer) (*devLayer, error) {
-	copyMat := func(dst *devNVFP4, src hostNVFP4) error {
-		dst.scale2 = src.scale2
-		if err := cudaErr("stage codes", e.d.htoD(dst.codes, unsafe.Pointer(&src.codes[0]), uintptr(len(src.codes)))); err != nil {
-			return err
-		}
-		return cudaErr("stage scales", e.d.htoD(dst.scales, unsafe.Pointer(&src.scales[0]), uintptr(len(src.scales))))
-	}
-	if err := copyMat(&e.spill.q, hl.q); err != nil {
-		return nil, err
-	}
-	if err := copyMat(&e.spill.k, hl.k); err != nil {
-		return nil, err
-	}
-	if err := copyMat(&e.spill.v, hl.v); err != nil {
-		return nil, err
-	}
-	if err := copyMat(&e.spill.gate, hl.gate); err != nil {
-		return nil, err
-	}
-	if err := copyMat(&e.spill.o, hl.o); err != nil {
-		return nil, err
-	}
-	if err := copyMat(&e.spill.mlpGate, hl.mlpGate); err != nil {
-		return nil, err
-	}
-	if err := copyMat(&e.spill.mlpUp, hl.mlpUp); err != nil {
-		return nil, err
-	}
-	if err := copyMat(&e.spill.mlpDown, hl.mlpDown); err != nil {
-		return nil, err
-	}
-	e.spill.inputNorm = dl.inputNorm
-	e.spill.postAttnNorm = dl.postAttnNorm
-	e.spill.preFFNNorm = dl.preFFNNorm
-	e.spill.postFFNNorm = dl.postFFNNorm
-	e.spill.kCache = dl.kCache
-	e.spill.vCache = dl.vCache
-	e.spill.kCodes = dl.kCodes
-	e.spill.kScales = dl.kScales
-	e.spill.vCodes = dl.vCodes
-	e.spill.vScales = dl.vScales
-	e.spill.isSliding = dl.isSliding
-	e.spill.isQ4KV = dl.isQ4KV
-	e.spill.ropeTheta = dl.ropeTheta
-	return &e.spill, nil
 }
 
 func (e *SM120Engine) dequantEmbedRow(dst []float32, tokenID int) error {
@@ -1362,7 +1322,9 @@ func (e *SM120Engine) ensureDecodeGraph(greedy bool) uintptr {
 	} else {
 		e.graphLogits = exec
 	}
+	e.statsMu.Lock()
 	e.stats.GraphCaptured = true
+	e.statsMu.Unlock()
 	return exec
 }
 
@@ -1664,7 +1626,7 @@ func (e *SM120Engine) runBatchLayersGPUWithOverrides(tokens []int, basePos int, 
 				unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dBAttn),
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
-				unsafe.Pointer(&attnScale)); err != nil {
+				unsafe.Pointer(&sw32), unsafe.Pointer(&attnScale)); err != nil {
 				return err
 			}
 		}
@@ -1787,7 +1749,9 @@ func (e *SM120Engine) ensureVerifyBuffers() error {
 	if err := allocLazy(&e.dArgmaxBS1Idx, glimmerMaxBatch*glimmerVerifyArgGrid*4); err != nil {
 		return err
 	}
+	e.statsMu.Lock()
 	e.stats.GPUUsedMiB = float64(e.gpuUsedB) / (1024 * 1024)
+	e.statsMu.Unlock()
 	return nil
 }
 
@@ -2339,7 +2303,7 @@ func sampleToken(logits []float32, temp, topP float64, rng *rand.Rand) int {
 
 func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, GenerateStats, error) {
 	if len(promptIDs) == 0 {
-		return nil, e.stats, fmt.Errorf("promptIDs is empty")
+		return nil, e.Stats(), fmt.Errorf("promptIDs is empty")
 	}
 	maxTok := opts.MaxTokens
 	if maxTok <= 0 {
@@ -2382,7 +2346,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	if err := cudaErr("cuCtxPushCurrent", e.d.push(e.ctx)); err != nil {
 		runtime.UnlockOSThread()
 		e.mu.Unlock()
-		return nil, e.stats, err
+		return nil, e.Stats(), err
 	}
 	unlock := func() {
 		e.captureTaps = false
@@ -2398,7 +2362,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		e.captureTaps = len(ids) > 0
 		if terr := e.ensureTaps(ids); terr != nil {
 			unlock()
-			return nil, e.stats, terr
+			return nil, e.Stats(), terr
 		}
 	}
 
@@ -2441,7 +2405,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			}
 			if err != nil {
 				unlock()
-				return nil, e.stats, err
+				return nil, e.Stats(), err
 			}
 			off++
 			continue
@@ -2450,7 +2414,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		if batchLen > glimmerMaxBatch && e.prefillAllocB >= batchLen {
 			if err := e.runPrefillBatchGPU(promptIDs[off:off+batchLen], e.seqLen, opts.EmbeddingOverrides, off); err != nil {
 				unlock()
-				return nil, e.stats, err
+				return nil, e.Stats(), err
 			}
 			lastHiddenDev = e.dPX + uint64((batchLen-1)*e.hidden*4)
 		} else {
@@ -2460,7 +2424,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			}
 			if err := e.runBatchLayersGPUWithOverrides(promptIDs[off:off+batchLen], e.seqLen, opts.EmbeddingOverrides, off); err != nil {
 				unlock()
-				return nil, e.stats, err
+				return nil, e.Stats(), err
 			}
 			lastHiddenDev = e.dBX + uint64((batchLen-1)*e.hidden*4)
 		}
@@ -2469,22 +2433,22 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			if e.d.hasDtoD {
 				if err := cudaErr("cuMemcpyDtoD_v2", e.d.dtoD(e.dX, lastHiddenDev, uintptr(e.hidden*4))); err != nil {
 					unlock()
-					return nil, e.stats, err
+					return nil, e.Stats(), err
 				}
 			} else {
 				if err := cudaErr("download last hidden", e.d.dtoH(unsafe.Pointer(&e.xBuf[0]), lastHiddenDev, uintptr(e.hidden*4))); err != nil {
 					unlock()
-					return nil, e.stats, err
+					return nil, e.Stats(), err
 				}
 				if err := cudaErr("upload last hidden", e.d.htoD(e.dX, unsafe.Pointer(&e.xBuf[0]), uintptr(e.hidden*4))); err != nil {
 					unlock()
-					return nil, e.stats, err
+					return nil, e.Stats(), err
 				}
 			}
 			nextTok, err = e.runLMHeadGPU(greedy, false)
 			if err != nil {
 				unlock()
-				return nil, e.stats, err
+				return nil, e.Stats(), err
 			}
 		}
 		off += batchLen
@@ -2542,12 +2506,12 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 						taps, err := e.readTapsHost()
 						if err != nil {
 							unlock()
-							return gen, e.stats, err
+							return gen, e.Stats(), err
 						}
 						draft, err = e.proposeDFlash(opts.Drafter, taps, history, maxDraft)
 						if err != nil {
 							unlock()
-							return gen, e.stats, err
+							return gen, e.Stats(), err
 						}
 					}
 				} else {
@@ -2564,7 +2528,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 					preds, verr := e.runVerifyBatchGPU(batch)
 					if verr != nil {
 						unlock()
-						return gen, e.stats, verr
+						return gen, e.Stats(), verr
 					}
 					specRounds++
 					specProposed += len(draft)
@@ -2612,7 +2576,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			nextTok, err = e.stepTokenWithGraph(nextTok, greedy)
 			if err != nil {
 				unlock()
-				return gen, e.stats, err
+				return gen, e.Stats(), err
 			}
 			if !greedy {
 				nextTok = sampleToken(e.logitsBuf, opts.Temperature, opts.TopP, rng)
@@ -2626,17 +2590,18 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	e.lastSeqTokens = append(e.lastSeqTokens[:0], history...)
 	unlock()
 
-	st := e.stats
+	st := e.Stats()
 	st.PromptTokens = len(promptIDs)
 	st.PrefixCachedTokens = prefixCached
 	st.GeneratedTokens = len(gen)
 	st.PrefillMS = float64(prefillDur) / float64(time.Millisecond)
-	st.DecodeMS = float64(decodeDur) / float64(time.Millisecond)
 	if prefillDur > 0 {
 		st.PrefillTokPerSec = float64(len(promptIDs)) / prefillDur.Seconds()
 	}
-	if decodeDur > 0 && len(gen) > 0 {
-		st.DecodeTokPerSec = float64(len(gen)) / decodeDur.Seconds()
+	// Prefill has already produced the first output token.
+	if decodeDur > 0 && len(gen) > 1 {
+		st.DecodeMS = float64(decodeDur) / float64(time.Millisecond)
+		st.DecodeTokPerSec = float64(len(gen)-1) / decodeDur.Seconds()
 	}
 	st.SpecRounds = specRounds
 	st.SpecProposed = specProposed
@@ -2710,14 +2675,7 @@ func (e *SM120Engine) Close() error {
 			freeMat(dl.mlpDown)
 		}
 	}
-	freeMat(e.spill.q)
-	freeMat(e.spill.k)
-	freeMat(e.spill.v)
-	freeMat(e.spill.gate)
-	freeMat(e.spill.o)
-	freeMat(e.spill.mlpGate)
-	freeMat(e.spill.mlpUp)
-	freeMat(e.spill.mlpDown)
+	e.releaseSpill()
 	if e.lmOnGPU {
 		freeMat(e.lmDev)
 	}

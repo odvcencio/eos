@@ -1,8 +1,10 @@
 package main
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"m31labs.dev/eos/runtime/museglimmer"
 )
@@ -22,6 +24,14 @@ type batchResult struct {
 	tokens []int
 	stats  museglimmer.GenerateStats
 	err    error
+}
+
+func (r batchResult) finishReason(maxTokens int, stops []int) string {
+	// A stop token in the last allowed position is still a natural stop.
+	if n := len(r.tokens); maxTokens > 0 && n >= maxTokens && !slices.Contains(stops, r.tokens[n-1]) {
+		return "length"
+	}
+	return "stop"
 }
 
 // serveBatcher schedules concurrent /v1/chat/completions requests across GPU KV slots.
@@ -88,11 +98,30 @@ func (s *serveBatcher) submit(req *batchRequest) batchResult {
 }
 
 type activeSlotState struct {
-	slot    int
-	req     *batchRequest
-	lastTok int
-	gen     []int
-	stopSet map[int]bool
+	slot         int
+	req          *batchRequest
+	lastTok      int
+	gen          []int
+	stopSet      map[int]bool
+	start, first time.Time
+}
+
+// Measure each request from admission. The first token comes from prefill.
+// Subsequent tokens include time shared with other active requests.
+func (a *activeSlotState) stats(st museglimmer.GenerateStats, end time.Time) museglimmer.GenerateStats {
+	st.PromptTokens, st.GeneratedTokens = len(a.req.promptIDs), len(a.gen)
+	prefill := a.first.Sub(a.start)
+	st.PrefillMS = float64(prefill) / float64(time.Millisecond)
+	st.PrefillTokPerSec = 0
+	if prefill > 0 {
+		st.PrefillTokPerSec = float64(st.PromptTokens) / prefill.Seconds()
+	}
+	st.DecodeMS, st.DecodeTokPerSec = 0, 0
+	if decode := end.Sub(a.first); len(a.gen) > 1 && decode > 0 {
+		st.DecodeMS = float64(decode) / float64(time.Millisecond)
+		st.DecodeTokPerSec = float64(len(a.gen)-1) / decode.Seconds()
+	}
+	return st
 }
 
 func (s *serveBatcher) loop() {
@@ -136,7 +165,9 @@ func (s *serveBatcher) loop() {
 		for _, id := range req.stopIDs {
 			stopSet[id] = true
 		}
+		start := time.Now()
 		firstTok, err := s.batchEng.PrefillSlot(slot, req.promptIDs, req.overrides)
+		first := time.Now()
 		if err != nil {
 			s.activeSlots.Add(-1)
 			s.batchEng.ResetSlot(slot)
@@ -145,6 +176,7 @@ func (s *serveBatcher) loop() {
 			return
 		}
 		st := &activeSlotState{
+			start: start, first: first,
 			slot:    slot,
 			req:     req,
 			lastTok: firstTok,
@@ -159,10 +191,7 @@ func (s *serveBatcher) loop() {
 			s.activeSlots.Add(-1)
 			s.batchEng.ResetSlot(slot)
 			freeSlots = append(freeSlots, slot)
-			baseStats := s.eng.Stats()
-			baseStats.PromptTokens = len(req.promptIDs)
-			baseStats.GeneratedTokens = len(st.gen)
-			req.done <- batchResult{tokens: st.gen, stats: baseStats}
+			req.done <- batchResult{tokens: st.gen, stats: st.stats(s.eng.Stats(), first)}
 			return
 		}
 		active = append(active, st)
@@ -207,6 +236,7 @@ func (s *serveBatcher) loop() {
 			tokIDs[i] = a.lastTok
 		}
 		nextToks, err := s.batchEng.StepBatchSlots(slotIDs, tokIDs)
+		end := time.Now()
 		s.batchedSteps.Add(1)
 		if err != nil {
 			for _, a := range active {
@@ -232,10 +262,7 @@ func (s *serveBatcher) loop() {
 				s.activeSlots.Add(-1)
 				s.batchEng.ResetSlot(a.slot)
 				freeSlots = append(freeSlots, a.slot)
-				st := baseStats
-				st.PromptTokens = len(a.req.promptIDs)
-				st.GeneratedTokens = len(a.gen)
-				a.req.done <- batchResult{tokens: a.gen, stats: st}
+				a.req.done <- batchResult{tokens: a.gen, stats: a.stats(baseStats, end)}
 				continue
 			}
 			keep = append(keep, a)

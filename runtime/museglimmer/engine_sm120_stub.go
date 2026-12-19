@@ -22,6 +22,8 @@ type GenerateStats struct {
 	DeviceName          string  `json:"device_name"`
 	GPULayers           int     `json:"gpu_layers"`
 	CPULayers           int     `json:"cpu_layers"`
+	SpillMiB            float64 `json:"spill_mib,omitempty"`
+	PinnedSpillMiB      float64 `json:"pinned_spill_mib,omitempty"`
 	LoadMS              float64 `json:"load_ms"`
 	PrefillMS           float64 `json:"prefill_ms"`
 	DecodeMS            float64 `json:"decode_ms"`
