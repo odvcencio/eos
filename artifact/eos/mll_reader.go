@@ -11,11 +11,13 @@ import (
 
 type MLLSectionIndex struct {
 	r        io.ReaderAt
+	profile  mll.Profile
 	sections map[[4]byte]sectionSpan
 }
 type sectionSpan struct {
-	off  int64
-	size uint64
+	off    int64
+	size   uint64
+	digest mll.Digest
 }
 
 func OpenMLLSectionIndex(r io.ReaderAt, size int64) (*MLLSectionIndex, error) {
@@ -50,7 +52,7 @@ func OpenMLLSectionIndex(r io.ReaderAt, size int64) (*MLLSectionIndex, error) {
 	if err != nil {
 		return nil, err
 	}
-	idx := &MLLSectionIndex{r: r, sections: make(map[[4]byte]sectionSpan, len(entries))}
+	idx := &MLLSectionIndex{r: r, profile: header.Profile, sections: make(map[[4]byte]sectionSpan, len(entries))}
 	spans := make([]sectionSpan, 0, len(entries))
 	for _, e := range entries {
 		if e.Offset < uint64(mll.HeaderSize)+dirSize || e.Offset > header.TotalFileSize || e.Size > header.TotalFileSize-e.Offset || e.Offset > math.MaxInt64 {
@@ -59,7 +61,7 @@ func OpenMLLSectionIndex(r io.ReaderAt, size int64) (*MLLSectionIndex, error) {
 		if _, exists := idx.sections[e.Tag]; exists {
 			return nil, fmt.Errorf("duplicate MLL section %q", e.Tag)
 		}
-		s := sectionSpan{int64(e.Offset), e.Size}
+		s := sectionSpan{off: int64(e.Offset), size: e.Size, digest: e.Digest}
 		idx.sections[e.Tag] = s
 		spans = append(spans, s)
 	}
@@ -100,5 +102,27 @@ func (i *MLLSectionIndex) ReadSection(tag [4]byte) ([]byte, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	return b, nil
+}
+
+// ReadVerifiedSection reads one section and checks it against the BLAKE3
+// digest in the MLL directory, the same check DecodeMLL makes, without
+// reading the other sections.
+func (i *MLLSectionIndex) ReadVerifiedSection(tag [4]byte) ([]byte, error) {
+	body, err := i.ReadSection(tag)
+	if err != nil {
+		return nil, err
+	}
+	digestInput := body
+	if tag == mll.TagHEAD && (i.profile == mll.ProfileSealed || i.profile == mll.ProfileWeightsOnly) {
+		head, err := mll.ReadHeadSection(body)
+		if err != nil {
+			return nil, fmt.Errorf("parse MLL HEAD for digest verification: %w", err)
+		}
+		digestInput = head.DigestBody(i.profile)
+	}
+	if mll.HashBytes(digestInput) != i.sections[tag].digest {
+		return nil, fmt.Errorf("MLL section %q digest mismatch", tag)
+	}
+	return body, nil
 }
 func maxInt() int { return int(^uint(0) >> 1) }
