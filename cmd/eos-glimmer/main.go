@@ -440,7 +440,7 @@ func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.H
 			if res.err == nil {
 				done := map[string]any{
 					"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": modelID,
-					"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+					"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": res.finishReason(req.MaxTokens)}},
 				}
 				b, _ := json.Marshal(done)
 				writeMu.Lock()
@@ -473,7 +473,7 @@ func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.H
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": "chatcmpl-eos", "object": "chat.completion", "created": created, "model": modelID,
 			"choices": []map[string]any{{
-				"index": 0, "message": map[string]any{"role": "assistant", "content": tok.Decode(out32)}, "finish_reason": "stop",
+				"index": 0, "message": map[string]any{"role": "assistant", "content": tok.Decode(out32)}, "finish_reason": res.finishReason(req.MaxTokens),
 			}},
 			"usage": map[string]any{
 				"prompt_tokens": res.stats.PromptTokens, "completion_tokens": res.stats.GeneratedTokens,

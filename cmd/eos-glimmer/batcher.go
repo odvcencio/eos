@@ -25,6 +25,14 @@ type batchResult struct {
 	err    error
 }
 
+func (r batchResult) finishReason(maxTokens int) string {
+	// A stop token in the last allowed position is still a natural stop.
+	if n := len(r.tokens); maxTokens > 0 && n >= maxTokens && !isGlimmerStop(r.tokens[n-1]) {
+		return "length"
+	}
+	return "stop"
+}
+
 // serveBatcher schedules concurrent /v1/chat/completions requests across GPU KV slots.
 // When the underlying engine implements museglimmer.BatchEngine, all active requests
 // advance together in lockstep via StepBatchSlots; otherwise it safely serializes
