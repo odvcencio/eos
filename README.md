@@ -9,7 +9,7 @@ The `eos` binary supports four main inference workloads.
 1. **1M-Context TurboQuant MoE LLM Serving (`eos serve`)** — native 40-layer **Qwen4-35B-A3B** (`30` Gated DeltaNet + `10` block-sparse Indexed Attention layers, `256` experts/layer, `top_k=8`, `160M`-row offline `q4row` Per-Layer Embeddings, `248,320` vocab) running fully offline from 3-bit TurboQuant (`tq3g128-v1`) banks, `q4` KV (`6.25 KiB/token` → 1M context in ~6.1 GiB), multi-turn prefix caching, native **DFlash2 Block-Diffusion**, **Stock Qwen4 MTP**, & **Prompt Lookup** speculative decoding, adaptive Test-Time Compute (`-off` / `-auto` / `-think` / `-max`), and 5.31 MiB BF16 multi-LoRA adapters.
 2. **Portable Causal LM Serving (`eos generate-lm`, `eos serve`)** — backend-portable `.mll` Q4/Q8 decoder execution across CUDA, Metal, and Vulkan.
 3. **Native Low-Latency Speech Synthesis (`eos speech`)** — OpenAI-compatible streaming **NeuTTS Air** + **NeuCodec** CUDA/CPU TTS with voice packs and optional LoRA adapters.
-4. **TurboQuant Embeddings, Reranking & CorkScrewDB Integration (`eos compile`, `eos train-embed`, `eos bundle`)** — consumer-GPU trainable embeddings, sparse lexical encoders, rerankers, sealed `.mll` artifacts, and single-file `.eos-bundle` consumer packages.
+4. **TurboQuant Embeddings, Reranking & CorkScrewDB Integration (`eos compile`, `eos train-embed`, `eos bundle`)** — consumer-GPU trainable embeddings, sparse lexical encoders, rerankers, sealed `.mll` artifacts, and consumer bundle directories with a SHA-256-attested `eos-bundle.json` manifest.
 
 Pre-packed Qwen4-35B-A3B TQ3 expert weights and prebuilt binaries are published on Hugging Face at [`M31-Labs/Qwen4-35B-A3B-Eos-TQ3`](https://huggingface.co/M31-Labs/Qwen4-35B-A3B-Eos-TQ3).
 
@@ -325,7 +325,7 @@ Or run built-in demos: `eos demo tiny_embed`, `eos demo tiny_decode`, `eos demo 
   - **Vulkan 1.1**: Native SPIR-V compute pipelines (Linux & Windows) + portable Q4/Q8 decoder.
   - **WebGPU**: Naga-validated WGSL compute shaders (`GOOS=js GOARCH=wasm`).
   - **DirectML / Host Reference**: Portable host reference fallback for exact differential parity testing.
-- **First-Class Quantization & Packaging**: Native TurboQuant (`tq3g128-v1` 3-bit Hadamard experts, `q4`/`q8` KV caches, `q4row` PLE tables), sealed `.mll` weight-carrying artifacts, and single-file `.eos-bundle` consumer distributions (`docs/consumer-hardware-bundling.md`).
+- **First-Class Quantization & Packaging**: Native TurboQuant (`tq3g128-v1` 3-bit Hadamard experts, `q4`/`q8` KV caches, `q4row` PLE tables), sealed `.mll` weight-carrying artifacts, and consumer bundle directories with a SHA-256-attested `eos-bundle.json` manifest (`docs/consumer-hardware-bundling.md`).
 
 ### Go Runtime API
 
@@ -398,7 +398,7 @@ See [scripts/README.md](scripts/README.md) for the complete index of all `.fw` w
 - [docs/qwen4-serving.md](docs/qwen4-serving.md) — Qwen4-35B-A3B 1M-context serving, Stock MTP, Prompt Lookup, TTC, and live benchmarks
 - [docs/qwen4-tq3-format.md](docs/qwen4-tq3-format.md) — Binary specification for 3-bit TurboQuant (`tq3g128-v1`) routed expert banks
 - [docs/neutts-air-if2112.md](docs/neutts-air-if2112.md) — Native NeuTTS Air + NeuCodec speech synthesis guide
-- [docs/consumer-hardware-bundling.md](docs/consumer-hardware-bundling.md) — `.eos-bundle` consumer hardware packaging and distribution
+- [docs/consumer-hardware-bundling.md](docs/consumer-hardware-bundling.md) — consumer bundle packaging (`eos bundle pack`) and distribution
 - [docs/inspection.md](docs/inspection.md) — Compiler inspection bundles, JSON/DOT graph surfaces, and kernel extraction
 - [docs/benchmarks.md](docs/benchmarks.md) — Benchmark methodology and embedder scoreboards
 - [scripts/README.md](scripts/README.md) — Ferrous Wheel (`.fw`) workflow index

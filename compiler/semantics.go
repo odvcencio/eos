@@ -252,6 +252,9 @@ func validateCallable(callable *syntax.CallableDecl, env moduleTypeEnv) []syntax
 	resultFields := callableResultFields(callable)
 	hasReturn := false
 	for _, stmt := range callable.Body {
+		if hasReturn {
+			diags = append(diags, diagnosticError(stmt.StmtSpan(), "statement after return is unreachable"))
+		}
 		switch s := stmt.(type) {
 		case *syntax.LetStmt:
 			if prev, ok := localDecls[s.Name]; ok {
