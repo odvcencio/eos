@@ -8,6 +8,10 @@ package metal
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+static void* mistralFastData(void *buf) {
+    return [(__bridge id<MTLBuffer>)buf contents];
+}
+
 static int mistralRunGateUp(void *queue, void *pipe, void *input, void *output,
                             void *w1, void *w3, unsigned rows, unsigned cols,
                             unsigned format, float m1, float m3) {
@@ -127,12 +131,12 @@ func (p *MistralProjector) GateUpSwiGLU(h1, h3 uint64, format, rows, cols int, m
 	if err != nil {
 		return nil, err
 	}
-	copy(unsafe.Slice((*float32)(C.mistralData(p.buffers.input)), len(x)), x)
+	copy(unsafe.Slice((*float32)(C.mistralFastData(p.buffers.input)), len(x)), x)
 	if C.mistralRunGateUp(p.rt.ptr.queue, fp.gateUp.ptr.pipeline, p.buffers.input, p.buffers.output,
 		b1.ptr, b3.ptr, C.uint(rows), C.uint(cols), C.uint(format), C.float(m1), C.float(m3)) != 0 {
 		return nil, fmt.Errorf("Metal: Mistral GateUpSwiGLU failed")
 	}
-	out := append([]float32(nil), unsafe.Slice((*float32)(C.mistralData(p.buffers.output)), rows)...)
+	out := append([]float32(nil), unsafe.Slice((*float32)(C.mistralFastData(p.buffers.output)), rows)...)
 	return out, mistralops.Check(out)
 }
 
@@ -160,11 +164,11 @@ func (p *MistralProjector) MatMul(h uint64, format, rows, cols, batch int, multi
 	if err != nil {
 		return nil, err
 	}
-	copy(unsafe.Slice((*float32)(C.mistralData(p.buffers.input)), len(x)), x)
+	copy(unsafe.Slice((*float32)(C.mistralFastData(p.buffers.input)), len(x)), x)
 	if C.mistralRunGEMM(p.rt.ptr.queue, fp.gemm.ptr.pipeline, p.buffers.input, p.buffers.output,
 		b.ptr, C.uint(rows), C.uint(cols), C.uint(batch), C.uint(format), C.float(multiplier)) != 0 {
 		return nil, fmt.Errorf("Metal: Mistral MatMul failed")
 	}
-	out := append([]float32(nil), unsafe.Slice((*float32)(C.mistralData(p.buffers.output)), batch*rows)...)
+	out := append([]float32(nil), unsafe.Slice((*float32)(C.mistralFastData(p.buffers.output)), batch*rows)...)
 	return out, mistralops.Check(out)
 }

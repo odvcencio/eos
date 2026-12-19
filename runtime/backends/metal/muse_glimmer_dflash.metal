@@ -149,11 +149,12 @@ kernel void dflash_metal_rmsnorm_f32(
     constant uint& n [[buffer(3)]],
     constant uint& batch [[buffer(4)]],
     constant float& eps [[buffer(5)]],
-    uint tid [[thread_position_in_threadgroup]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
+    uint tid = tid3.x;
     uint row = tg.x;
     if (row >= batch) return;
     threadgroup float sums[8];
@@ -251,8 +252,9 @@ kernel void dflash_metal_noncausal_gqa_f32(
     constant float& ropeTheta [[buffer(10)]],
     constant uint& batch [[buffer(11)]],
     uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint3 tid3 [[thread_position_in_threadgroup]])
 {
+    uint tid = tid3.x;
     uint head = tg.x;
     uint qRow = tg.y;
     if (head >= nQ || qRow >= batch || batch == 0u || batch > 16u || headDim > 256u) return;
@@ -407,10 +409,11 @@ kernel void dflash_metal_lmhead_topk_s1(
     constant uint& k [[buffer(9)]],
     constant uint& numBlocks [[buffer(10)]],
     uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
+    uint tid = tid3.x;
     uint nb = min(batch, 15u);
     uint kk = min(k, 16u);
     if (nb == 0u || kk == 0u) return;
@@ -570,8 +573,9 @@ kernel void dflash_metal_lmhead_topk_s2(
     constant uint& batch [[buffer(5)]],
     constant uint& k [[buffer(6)]],
     uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint3 tid3 [[thread_position_in_threadgroup]])
 {
+    uint tid = tid3.x;
     uint b = tg.x;
     uint kk = min(k, 16u);
     if (b >= batch || kk == 0u || tid != 0u) return;
