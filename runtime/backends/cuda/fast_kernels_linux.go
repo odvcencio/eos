@@ -1037,6 +1037,24 @@ extern "C" __global__ void eos_fast_gelu_bwd_bf16(const eos_bf16* gradOut, const
 //    LSE[B, numQHeads, T]
 // =========================================================================
 
+// A packed document may recur in disjoint spans. Only skip a tile if the
+// fixed side has one ID and a block-wide vote proves no valid lane matches.
+// Every branch surrounding a barrier here is uniform across the CTA.
+__device__ __forceinline__ bool flash_single_doc(
+    const int* docs, int start, int count, int validLen, int* doc) {
+    if (docs == NULL || start >= validLen) return false;
+    *doc = docs[start];
+    int t = (int)threadIdx.x;
+    return !__syncthreads_or(t < count && start + t < validLen && docs[start + t] != *doc);
+}
+
+__device__ __forceinline__ bool flash_disjoint_docs(
+    const int* docs, int start, int count, int doc) {
+    if (docs[start] == doc) return false;
+    int t = (int)threadIdx.x;
+    return !__syncthreads_or(t < count && docs[start + t] == doc);
+}
+
 template<typename ScalarT>
 __device__ __forceinline__ void flash_attn_fwd_impl(
     const ScalarT* Q,
@@ -1074,6 +1092,9 @@ __device__ __forceinline__ void flash_attn_fwd_impl(
     int validLen = (seqLens != NULL) ? seqLens[b] : T;
     if (validLen > T) validLen = T;
     if (validLen < 0) validLen = 0;
+    const int* batchDocs = docIDs != NULL ? docIDs + b * T : NULL;
+    int blockDoc = 0;
+    bool singleDoc = flash_single_doc(batchDocs, qBlockStart, 8, validLen, &blockDoc);
 
     int qPos = qBlockStart + warpId;
     int qDoc = (docIDs != NULL && qPos < validLen) ? docIDs[b * T + qPos] : 0;
@@ -1126,6 +1147,7 @@ __device__ __forceinline__ void flash_attn_fwd_impl(
     for (int kStart = minK; kStart < maxK; kStart += 32) {
         int tileK = maxK - kStart;
         if (tileK > 32) tileK = 32;
+        if (singleDoc && flash_disjoint_docs(batchDocs, kStart, tileK, blockDoc)) continue;
 
         // Cooperative load of K_tile[tileK, headDim] and V_tile[tileK, headDim].
         int totalElems = tileK * headDim;
@@ -1297,6 +1319,9 @@ extern "C" __global__ void eos_fast_flash_attn_fwd_tc_bf16(
     int validLen = (seqLens != NULL) ? seqLens[b] : T;
     if (validLen > T) validLen = T;
     if (validLen < 0) validLen = 0;
+    const int* batchDocs = docIDs != NULL ? docIDs + b * T : NULL;
+    int blockDoc = 0;
+    bool singleDoc = flash_single_doc(batchDocs, qBlockStart, 64, validLen, &blockDoc);
 
     int dTiles16 = headDim >> 4; // <= 8
     int dCols8 = headDim >> 3;   // <= 16
@@ -1367,6 +1392,7 @@ extern "C" __global__ void eos_fast_flash_attn_fwd_tc_bf16(
     for (int kStart = minK; kStart < maxK; kStart += 32) {
         int tileK = maxK - kStart;
         if (tileK > 32) tileK = 32;
+        if (singleDoc && flash_disjoint_docs(batchDocs, kStart, tileK, blockDoc)) continue;
 
         for (int idx = tid; idx < totalTileElems; idx += 128) {
             int kr = idx / headDim;
@@ -1605,6 +1631,9 @@ __device__ __forceinline__ void flash_attn_bwd_impl(
     int validLen = (seqLens != NULL) ? seqLens[b] : T;
     if (validLen > T) validLen = T;
     if (validLen < 0) validLen = 0;
+    const int* batchDocs = docIDs != NULL ? docIDs + b * T : NULL;
+    int blockDoc = 0;
+    bool singleDoc = flash_single_doc(batchDocs, kBlockStart, 8, validLen, &blockDoc);
 
     int kPos = kBlockStart + warpId;
     int kDoc = (docIDs != NULL && kPos < validLen) ? docIDs[b * T + kPos] : 0;
@@ -1659,6 +1688,7 @@ __device__ __forceinline__ void flash_attn_bwd_impl(
     for (int qStart = qStart0; qStart < qEnd; qStart += 16) {
         int tileQ = qEnd - qStart;
         if (tileQ > 16) tileQ = 16;
+        if (singleDoc && flash_disjoint_docs(batchDocs, qStart, tileQ, blockDoc)) continue;
 
         int totalElems = tileQ * headDim;
         for (int idx = tid; idx < totalElems; idx += 256) {
@@ -1806,6 +1836,9 @@ extern "C" __global__ void eos_fast_flash_attn_bwd_tc_bf16(
     int validLen = (seqLens != NULL) ? seqLens[b] : T;
     if (validLen > T) validLen = T;
     if (validLen < 0) validLen = 0;
+    const int* batchDocs = docIDs != NULL ? docIDs + b * T : NULL;
+    int blockDoc = 0;
+    bool singleDoc = flash_single_doc(batchDocs, kBlockStart, 64, validLen, &blockDoc);
 
     int dTiles16 = headDim >> 4;
     int dCols8 = headDim >> 3;
@@ -1899,6 +1932,7 @@ extern "C" __global__ void eos_fast_flash_attn_bwd_tc_bf16(
         for (int qStart = qStart0; qStart < qEnd; qStart += 32) {
             int tileQ = qEnd - qStart;
             if (tileQ > 32) tileQ = 32;
+            if (singleDoc && flash_disjoint_docs(batchDocs, qStart, tileQ, blockDoc)) continue;
 
             for (int idx = tid; idx < totalQTileElems; idx += 128) {
                 int qr = idx / headDim;
@@ -2281,11 +2315,21 @@ __device__ __forceinline__ void ce_chunk_distill_grad_impl(
     float hardWeight = 1.0f - alpha;
     int tBase = row * topK;
     float softSum = 0.0f;
-    if (alpha != 0.0f && topK > 0 && teacherIDs != NULL && teacherProbs != NULL) {
+    bool teacher = alpha != 0.0f && topK > 0 && teacherIDs != NULL && teacherProbs != NULL;
+    // This thread owns columns threadIdx.x + n*blockDim.x. While computing
+    // the full teacher mass, record only entries that can affect its columns.
+    // A bit per entry keeps duplicates distinct and in their original order.
+    unsigned int pending = 0;
+    if (teacher) {
         for (int k = 0; k < topK; k++) {
             int tid = teacherIDs[tBase + k];
             if (tid >= 0 && tid < vocabSize) {
                 softSum += teacherProbs[tBase + k];
+                int local = tid - vStart;
+                if (topK <= 32 && local >= 0 && local < vc &&
+                    (unsigned int)local % blockDim.x == threadIdx.x) {
+                    pending |= 1u << k;
+                }
             }
         }
     }
@@ -2310,7 +2354,17 @@ __device__ __forceinline__ void ce_chunk_distill_grad_impl(
         float p = expf(z - m) * invL;
         int globalV = vStart + c;
         float targetMass = (globalV == tgt) ? hardWeight : 0.0f;
-        if (alpha != 0.0f && topK > 0 && teacherIDs != NULL && teacherProbs != NULL) {
+        if (topK <= 32) {
+            for (unsigned int bits = pending; bits; bits &= bits - 1) {
+                int k = __ffs((int)bits) - 1;
+                if (teacherIDs[tBase + k] == globalV) {
+                    float q = teacherProbs[tBase + k];
+                    targetMass += alpha * q;
+                    softLossThread += -alpha * q * (z - logZ);
+                    pending &= ~(1u << k);
+                }
+            }
+        } else if (teacher) {
             for (int k = 0; k < topK; k++) {
                 if (teacherIDs[tBase + k] == globalV) {
                     float q = teacherProbs[tBase + k];

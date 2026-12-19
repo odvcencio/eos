@@ -11,7 +11,7 @@ import (
 // decoderTestWeights uses the native Small 4 tensor names and a compressed
 // expert in every routed and shared branch. Each packed 2x2 matrix has one
 // scale per row and a quantization gain of two, so code 2 decodes to 0.5.
-func decoderTestWeights(t *testing.T) *Weights {
+func decoderTestWeights(t testing.TB) *Weights {
 	t.Helper()
 	header := map[string]any{}
 	var data []byte

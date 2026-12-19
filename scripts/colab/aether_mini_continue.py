@@ -219,14 +219,19 @@ def main():
         help="Total optimizer steps, including the parent",
     )
     parser.add_argument("--stage", choices=("train", "evaluate", "all"), default="all")
-    parser.add_argument("--reasoning", action="store_true", help="include computation practice and 24 new transfer tests")
+    curriculum = parser.add_mutually_exclusive_group()
+    curriculum.add_argument("--reasoning", action="store_true", help="include computation practice and 24 new transfer tests")
+    curriculum.add_argument("--worked-math", action="store_true", help="practice two equations and a separate answer turn with replay")
+    parser.add_argument("--follow-up", action="store_true", help="also score a second number-only turn on two-step math")
     parser.add_argument("--shuffle-epochs", action="store_true", help="visit each eligible training row once per shuffled epoch")
     args = parser.parse_args()
+    if args.follow_up and (not args.worked_math or args.stage == "train"):
+        parser.error("--follow-up requires --worked-math and an evaluation stage")
     root, parent, eos = args.root.resolve(), args.parent.resolve(), args.eos.resolve()
     mini.check_base(root)
-    if args.reasoning:
+    if args.reasoning or args.worked_math:
         import aether_mini_reasoning
-        data, groups = aether_mini_reasoning.splits()
+        data, groups = (aether_mini_reasoning.worked_splits() if args.worked_math else aether_mini_reasoning.splits())
     else:
         data, groups = splits()
     print(
@@ -249,6 +254,7 @@ def main():
         cases = [r for items in groups.values() for r in items]
         (root / "daily-test.json").write_text(json.dumps(groups, indent=2))
         arms = []
+        followups = {}
         for label, folder in (("parent", parent), ("trained", root)):
             adapter = folder / "mini-q4.eosn"
             report = json.loads((folder / "mini-q4.json").read_text())
@@ -263,8 +269,14 @@ def main():
             arms.append(
                 mini.evaluate(eos, root, label, cases, "daily-", adapter=adapter)
             )
+            if args.follow_up:
+                questions, _ = aether_mini_reasoning.followup_cases(groups, arms[-1])
+                replies = mini.evaluate(eos, root, label, questions, "follow-", adapter=adapter)
+                followups[label] = aether_mini_reasoning.score_followup(groups, arms[-1], replies)
         result = summarize(groups, *arms)
         (root / "daily-comparison.json").write_text(json.dumps(result, indent=2))
+        if followups:
+            (root / "follow-comparison.json").write_text(json.dumps(followups, indent=2))
         print(json.dumps(result), flush=True)
 
 

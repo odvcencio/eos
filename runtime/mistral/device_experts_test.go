@@ -91,6 +91,78 @@ func TestGPUExpertPinsAndFailure(t *testing.T) {
 	}
 }
 
+func TestGPUExpertBatchLifetime(t *testing.T) {
+	c, w := smallDecoderConfig(), decoderTestWeights(t)
+	f := &expertTestDevice{allocations: make(map[uint64]int)}
+	d, err := NewGPUDecoder(c, w, 2, f, 0, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin := func() (*deviceBatch, error) {
+		return d.gpu.beginExperts(w, 0, "layers.0", []float32{1, 0}, nil)
+	}
+	first, err := begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := begin(); err == nil {
+		t.Fatal("overlapping staging buffers")
+	}
+	if err := first.finish(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.project(w, 0, "gate", []float32{1, 1}); err == nil {
+		t.Fatal("released batch still accesses live slots")
+	}
+	if _, err := second.project(w, 0, "gate", []float32{1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.finish(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkGPUExpertBatchAllocations(b *testing.B) {
+	c, w := smallDecoderConfig(), decoderTestWeights(b)
+	f := &expertTestDevice{allocations: make(map[uint64]int)}
+	d, err := NewGPUDecoder(c, w, 2, f, 0, 12)
+	if err != nil {
+		b.Fatal(err)
+	}
+	scores := []float32{1, 0}
+	// Benchmark a resident hit without disk reads or GPU launches.
+	batch, err := d.gpu.beginExperts(w, 0, "layers.0", scores, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, kind := range []string{"gate", "up", "down"} {
+		if _, err := batch.project(w, 0, kind, []float32{1, 1}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := batch.finish(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		batch, err := d.gpu.beginExperts(w, 0, "layers.0", scores, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := batch.finish(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestGPUExpertReadAbort(t *testing.T) {
 	c, w := smallDecoderConfig(), decoderTestWeights(t)
 	f := &expertTestDevice{allocations: make(map[uint64]int)}

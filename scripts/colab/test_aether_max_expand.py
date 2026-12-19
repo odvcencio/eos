@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import aether_max_expand as run
@@ -36,6 +37,14 @@ class MaxExpandTest(unittest.TestCase):
         self.assertEqual({k: self.tests[k] for k in original}, original)
         self.assertEqual(len(self.tests["incidents"]["examples"]), 24)
         run.verify(teacher_rows(self.teachers["incidents"]), self.teachers["incidents"])
+
+    def test_logistics_expansion_keeps_previous_suites(self):
+        flags = SimpleNamespace(logistics=False, incidents=True)
+        self.assertEqual(run.schemas(flags), ("software", "operations", "incidents"))
+        flags.logistics, flags.incidents = True, False
+        self.assertEqual(run.schemas(flags), ("software", "operations", "incidents", "logistics"))
+        self.assertEqual(run.SCHEMAS["logistics"][1][0], "date")
+        run.verify(teacher_rows(self.teachers["logistics"]), self.teachers["logistics"])
 
     def test_domains_and_splits_are_disjoint(self):
         seen = set()

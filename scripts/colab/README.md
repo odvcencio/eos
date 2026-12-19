@@ -38,6 +38,12 @@ Use `--stage train` to defer evaluation or `--stage evaluate` to score existing 
 
 Add `--reasoning` for a continuation with 8,238 training rows and 24 extra tests. They cover arithmetic, quantities, clocks, dates, list indexing and remainders. The new questions use different wording and input ranges. The original 174 questions remain unchanged.
 
+For a shorter arithmetic run, use `--worked-math` in place of `--reasoning`. From a step 352 parent, use `--steps 400 --worked-math --shuffle-epochs` with a fresh directory. The 96 rows include 48 worked calculations, 24 follow-up turns asking for the final number and 24 replay questions. At two eligible examples per update, that covers one shuffled epoch. Check the training log for filtered examples.
+
+Compare the original 198 tests separately from the new `worked` group. Its 24 questions use different operands and wording and request two equations. A correct calculation in a reply to a digits-only question still fails the original exact-answer check.
+
+Add `--follow-up` during evaluation to ask each adapter for the final number after its own response. The extra 50 turns cover 26 earlier two-step problems and 24 worked problems. `follow-comparison.json` requires both turns to finish and counts tokens and time for both. It leaves the single-turn scores in `daily-comparison.json` unchanged.
+
 Add `--shuffle-epochs` to sample eligible rows without replacement. The first shuffled run can start from an existing version 1 checkpoint. The driver pins its SHA-256 digest and writes a version 2 checkpoint. Future resumes need the same seed, effective corpus, batch settings and migration digest. Reuse the original command and directory to recover an interrupted run. Older binaries reject shuffled checkpoints. The default sampler still uses replacement.
 
 Use `supervised_tokens_per_sec` in the training report to compare how quickly two runs process answer tokens. The existing `tokens_per_sec` also counts masked prompt positions. Export-only commands report zero supervised tokens.
@@ -69,6 +75,8 @@ The driver initializes the copy head from the control adapter. It verifies the s
 Use a fresh output directory. To run in stages, use `--stage prepare`, `trace`, `fit` and `evaluate` in order with the same arguments. The new weights and validation metrics are under `fit/`. Inspect `comparison.json` and the two response files for complete answers on 24 software and 24 operations chains, plus 24 earlier challenge questions. The semantic adapter only applies to supported structured requests. It keeps the base weights frozen and requires serial serving.
 
 Add `--incidents` at every stage to include 64 training and 16 validation chains for incident response and maintenance. The paired evaluation then covers 96 held-out questions across four suites. Use the software and operations adapter as the control to continue training.
+
+To continue from the incident adapter, set `--control` to its `fit/adapter.json` and use `--logistics` at every stage. This includes all three earlier domains and adds freight and warehouse questions that start with a date. The four domains supply 256 training and 64 validation chains. The five evaluation suites cover 120 questions, including the original retention check.
 
 For repeated questions about the same archive, try `EOS_RECURRENT_MOE_ARCHIVE_CUT=1` with the version 2 adapter and shared prefix caching. For archives from 4 KiB to below 64 KiB it checkpoints the last complete prefill block that also aligns with the sparse indexer. This preserves the original prefill partition. Check the cached prompt count and compare whole replies with the flag disabled. The optional `EOS_RECURRENT_MOE_SEMANTIC_JOINT=1` also tries verifying the proposed answer with the remaining prompt in one pass. It needs the block, draft and answer settings above. Keep the prefill block size, GPU and adapter fixed when checking parity.
 
