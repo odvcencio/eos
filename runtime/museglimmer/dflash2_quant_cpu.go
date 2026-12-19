@@ -112,7 +112,23 @@ func (q *QuantizedLinearCPU) ByteSize() int64 {
 	return int64(len(q.Q8) + len(q.Q4) + len(q.Scales)*4 + len(q.Bias)*4)
 }
 
-// MatVec computes out[rows] = x[cols] @ W^T + bias across all CPU cores with 4x unrolled loops.
+func dotInt8F32Scalar(row []int8, x []float32) float32 {
+	var acc0, acc1, acc2, acc3 float32
+	c := 0
+	for ; c+3 < len(row); c += 4 {
+		acc0 += float32(row[c]) * x[c]
+		acc1 += float32(row[c+1]) * x[c+1]
+		acc2 += float32(row[c+2]) * x[c+2]
+		acc3 += float32(row[c+3]) * x[c+3]
+	}
+	sum := (acc0 + acc1) + (acc2 + acc3)
+	for ; c < len(row); c++ {
+		sum += float32(row[c]) * x[c]
+	}
+	return sum
+}
+
+// MatVec computes out[rows] = x[cols] @ W^T + bias across all CPU cores (AVX2+FMA on amd64).
 func (q *QuantizedLinearCPU) MatVec(x, out []float32) {
 	workers := runtime.GOMAXPROCS(0)
 	if workers > q.Rows {
@@ -135,19 +151,7 @@ func (q *QuantizedLinearCPU) MatVec(x, out []float32) {
 			if q.Bits == 8 {
 				for r := rs; r < re; r++ {
 					row := q.Q8[r*q.Cols : (r+1)*q.Cols]
-					var acc0, acc1, acc2, acc3 float32
-					c := 0
-					for ; c+3 < q.Cols; c += 4 {
-						acc0 += float32(row[c]) * x[c]
-						acc1 += float32(row[c+1]) * x[c+1]
-						acc2 += float32(row[c+2]) * x[c+2]
-						acc3 += float32(row[c+3]) * x[c+3]
-					}
-					sum := (acc0 + acc1) + (acc2 + acc3)
-					for ; c < q.Cols; c++ {
-						sum += float32(row[c]) * x[c]
-					}
-					res := sum * q.Scales[r]
+					res := dotInt8F32(row, x) * q.Scales[r]
 					if r < len(q.Bias) {
 						res += q.Bias[r]
 					}

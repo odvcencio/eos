@@ -23,8 +23,10 @@ type RealDFlash2Drafter struct {
 	synthetic   *DFlash2Drafter
 	hasRealFC   bool
 	fc          realLinear
+	fcQ8        *QuantizedLinearCPU
 	normW       []float32
 	lmHead      realLinear
+	lmHeadQ8    *QuantizedLinearCPU
 	hasLMHead   bool
 	draftLayers int
 	loadedFiles int
@@ -158,6 +160,41 @@ func (d *RealDFlash2Drafter) TensorCount() int {
 	return d.loadedFiles
 }
 
+// QuantizeINT8 compresses loaded BF16/MXFP8/NVFP4 fc and lmHead weights into symmetric
+// per-row INT8 for fast multi-core AVX2+FMA CPU drafting with zero GPU VRAM.
+func (d *RealDFlash2Drafter) QuantizeINT8() error {
+	if d == nil {
+		return nil
+	}
+	if d.hasRealFC && len(d.fc.data) > 0 {
+		w, err := d.fc.toFloat32()
+		if err != nil {
+			return fmt.Errorf("dequant dflash fc: %w", err)
+		}
+		q, err := QuantizeLinearCPU(w, d.fc.bias, d.fc.rows, d.fc.cols, 8)
+		if err != nil {
+			return fmt.Errorf("quantize dflash fc: %w", err)
+		}
+		d.fcQ8 = q
+		d.fc.data = nil
+		d.fc.scales = nil
+	}
+	if d.hasLMHead && len(d.lmHead.data) > 0 {
+		w, err := d.lmHead.toFloat32()
+		if err != nil {
+			return fmt.Errorf("dequant dflash lm_head: %w", err)
+		}
+		q, err := QuantizeLinearCPU(w, d.lmHead.bias, d.lmHead.rows, d.lmHead.cols, 8)
+		if err != nil {
+			return fmt.Errorf("quantize dflash lm_head: %w", err)
+		}
+		d.lmHeadQ8 = q
+		d.lmHead.data = nil
+		d.lmHead.scales = nil
+	}
+	return nil
+}
+
 // Propose produces up to maxDraft candidate token IDs from anchorEmbed + target layer taps.
 func (d *RealDFlash2Drafter) Propose(anchorEmbed []float32, taps [][]float32, history []int, maxDraft int) []int {
 	if d == nil || maxDraft <= 0 {
@@ -206,7 +243,11 @@ func (d *RealDFlash2Drafter) Propose(anchorEmbed []float32, taps [][]float32, hi
 			}
 		}
 		out := make([]float32, d.fc.rows)
-		d.fc.matmul(concat, 1, out)
+		if d.fcQ8 != nil {
+			d.fcQ8.MatVec(concat, out)
+		} else {
+			d.fc.matmul(concat, 1, out)
+		}
 		if len(out) == H {
 			h = out
 		}
@@ -223,7 +264,11 @@ func (d *RealDFlash2Drafter) Propose(anchorEmbed []float32, taps [][]float32, hi
 			normed[i] = h[i] * inv * (1.0 + d.normW[i])
 		}
 		logits := make([]float32, d.lmHead.rows)
-		d.lmHead.matmul(normed, 1, logits)
+		if d.lmHeadQ8 != nil {
+			d.lmHeadQ8.MatVec(normed, logits)
+		} else {
+			d.lmHead.matmul(normed, 1, logits)
+		}
 		best := 0
 		for i := 1; i < len(logits); i++ {
 			if logits[i] > logits[best] {

@@ -1,0 +1,82 @@
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+// func dotInt8F32AVX2(q *int8, x *float32, n int) float32
+// Processes 32 int8*float32 elements per loop iteration using 4 independent YMM accumulators.
+TEXT ·dotInt8F32AVX2(SB), NOSPLIT, $0-28
+	MOVQ q+0(FP), SI
+	MOVQ x+8(FP), DI
+	MOVQ n+16(FP), CX
+
+	VXORPS Y4, Y4, Y4 // acc0
+	VXORPS Y5, Y5, Y5 // acc1
+	VXORPS Y6, Y6, Y6 // acc2
+	VXORPS Y7, Y7, Y7 // acc3
+
+	CMPQ CX, $32
+	JL   tail8
+
+loop32:
+	VPMOVSXBD (SI), Y0
+	VCVTDQ2PS Y0, Y0
+	VFMADD231PS (DI), Y0, Y4
+
+	VPMOVSXBD 8(SI), Y1
+	VCVTDQ2PS Y1, Y1
+	VFMADD231PS 32(DI), Y1, Y5
+
+	VPMOVSXBD 16(SI), Y2
+	VCVTDQ2PS Y2, Y2
+	VFMADD231PS 64(DI), Y2, Y6
+
+	VPMOVSXBD 24(SI), Y3
+	VCVTDQ2PS Y3, Y3
+	VFMADD231PS 96(DI), Y3, Y7
+
+	ADDQ $32, SI
+	ADDQ $128, DI
+	SUBQ $32, CX
+	CMPQ CX, $32
+	JGE  loop32
+
+	VADDPS Y5, Y4, Y4
+	VADDPS Y7, Y6, Y6
+	VADDPS Y6, Y4, Y4
+
+tail8:
+	CMPQ CX, $8
+	JL   reduce
+	VPMOVSXBD (SI), Y0
+	VCVTDQ2PS Y0, Y0
+	VFMADD231PS (DI), Y0, Y4
+	ADDQ $8, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JMP  tail8
+
+reduce:
+	VEXTRACTF128 $1, Y4, X0
+	VADDPS X0, X4, X4
+	VSHUFPS $0xEE, X4, X4, X0
+	VADDPS X0, X4, X4
+	VSHUFPS $0x55, X4, X4, X0
+	VADDSS X0, X4, X4
+
+	TESTQ CX, CX
+	JZ    done
+
+tail1:
+	MOVBLSX (SI), AX
+	CVTSL2SS AX, X0
+	VMULSS (DI), X0, X0
+	VADDSS X0, X4, X4
+	INCQ SI
+	ADDQ $4, DI
+	DECQ CX
+	JNZ  tail1
+
+done:
+	VMOVSS X4, ret+24(FP)
+	VZEROUPPER
+	RET

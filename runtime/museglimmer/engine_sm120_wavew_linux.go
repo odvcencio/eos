@@ -141,6 +141,18 @@ func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides ma
 	}
 
 	useB64 := B >= 16 && e.b64Ops != nil && e.fusion.AllPromoted
+	useBK128RM := B >= 16 && e.bk128Ops != nil && e.fusion.AllPromoted && e.hidden%128 == 0 && e.qDim%128 == 0 && e.inter%128 == 0
+	var kGEMMPrefill, kGateUpPrefill, kDownPrefill uintptr
+	if useBK128RM {
+		kGEMMPrefill = e.bk128Ops.kGEMMB64BK128RM
+		kGateUpPrefill = e.bk128Ops.kGateUpB64BK128RM
+		kDownPrefill = e.bk128Ops.kDownB64BK128RM
+	} else if useB64 {
+		kGEMMPrefill = e.b64Ops.kGEMMB64
+		kGateUpPrefill = e.b64Ops.kGateUpB64
+		kDownPrefill = e.b64Ops.kDownB64
+	}
+	useTile64 := useBK128RM || useB64
 	gy := uint32((B + 7) / 8)
 	gy64 := uint32((B + 63) / 64)
 	qkvBlocks := uint32((e.qDim+15)/16 + 2*((e.kvDim+15)/16))
@@ -178,7 +190,7 @@ func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides ma
 			unsafe.Pointer(&e.dPNorm), unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG), unsafe.Pointer(&h32)); err != nil {
 			return err
 		}
-		if useB64 {
+		if useTile64 {
 			for _, pr := range []struct {
 				wc, ws, dst uint64
 				sc          float32
@@ -191,7 +203,7 @@ func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides ma
 				{dl.gate.codes, dl.gate.scales, e.dPOutGate, gs, q32, h32, qBlocks64},
 			} {
 				rr, cc, sc := pr.rows, pr.cols, pr.sc
-				if err := e.launch(e.b64Ops.kGEMMB64, pr.gx, gy64, 256,
+				if err := e.launch(kGEMMPrefill, pr.gx, gy64, 256,
 					unsafe.Pointer(&pr.wc), unsafe.Pointer(&pr.ws), unsafe.Pointer(&sc),
 					unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG),
 					unsafe.Pointer(&pr.dst), unsafe.Pointer(&rr), unsafe.Pointer(&cc), unsafe.Pointer(&b32)); err != nil {
@@ -256,8 +268,8 @@ func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides ma
 			unsafe.Pointer(&e.dPAttn), unsafe.Pointer(&e.dPQC), unsafe.Pointer(&e.dPQS), unsafe.Pointer(&e.dBQGP), unsafe.Pointer(&q32)); err != nil {
 			return err
 		}
-		if useB64 {
-			if err := e.launch(e.b64Ops.kGEMMB64, hBlocks64, gy64, 256,
+		if useTile64 {
+			if err := e.launch(kGEMMPrefill, hBlocks64, gy64, 256,
 				unsafe.Pointer(&dl.o.codes), unsafe.Pointer(&dl.o.scales), unsafe.Pointer(&os2),
 				unsafe.Pointer(&e.dPQC), unsafe.Pointer(&e.dPQS), unsafe.Pointer(&e.dBQGP),
 				unsafe.Pointer(&e.dPOutH), unsafe.Pointer(&h32), unsafe.Pointer(&q32), unsafe.Pointer(&b32)); err != nil {
@@ -285,8 +297,8 @@ func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides ma
 			unsafe.Pointer(&e.dPNorm), unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG), unsafe.Pointer(&h32)); err != nil {
 			return err
 		}
-		if useB64 {
-			if err := e.launch(e.b64Ops.kGateUpB64, iBlocks32, gy64, 256,
+		if useTile64 {
+			if err := e.launch(kGateUpPrefill, iBlocks32, gy64, 256,
 				unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
 				unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
 				unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG),
@@ -297,7 +309,7 @@ func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides ma
 				unsafe.Pointer(&e.dPAct), unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG), unsafe.Pointer(&i32)); err != nil {
 				return err
 			}
-			if err := e.launch(e.b64Ops.kDownB64, hBlocks64, gy64, 256,
+			if err := e.launch(kDownPrefill, hBlocks64, gy64, 256,
 				unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
 				unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG),
 				unsafe.Pointer(&e.dPCoeff), unsafe.Pointer(&e.dPOutH),

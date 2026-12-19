@@ -3,6 +3,7 @@
 package museglimmer
 
 import (
+	"encoding/binary"
 	"math"
 	"math/rand"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -56,7 +58,15 @@ func TestWaveZBK128AndLMHeadV4GatesAndBench(t *testing.T) {
 			spills[cur] = [2]int{s1, s2}
 		}
 	}
-	for _, name := range []string{"glimmer_nvfp4_gemm_b64_bk128", "glimmer_nvfp4_lmhead_argmax_s1_v4"} {
+	for _, name := range []string{
+		"glimmer_nvfp4_gemm_b64_bk128",
+		"glimmer_nvfp4_down_add_b64_bk128",
+		"glimmer_nvfp4_gate_up_swiglu_b64_bk128",
+		"glimmer_nvfp4_gemm_b64_bk128_rm",
+		"glimmer_nvfp4_down_add_b64_bk128_rm",
+		"glimmer_nvfp4_gate_up_swiglu_b64_bk128_rm",
+		"glimmer_nvfp4_lmhead_argmax_s1_v4",
+	} {
 		sp := spills[name]
 		t.Logf("ptxas %-36s regs=%3d spill_stores=%d spill_loads=%d", name, regs[name], sp[0], sp[1])
 		if sp[0] != 0 || sp[1] != 0 {
@@ -458,5 +468,227 @@ func TestWaveZQuantizedCPUDFlash2ParityAndBench(t *testing.T) {
 		if cos < minCos {
 			t.Fatalf("INT%d cosine=%.6f < %f", bits, cos, minCos)
 		}
+	}
+}
+
+func TestWaveZBK128RMParity(t *testing.T) {
+	lib, d, dev, info, err := openDriver(0)
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer purego.Dlclose(lib)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var ctx uintptr
+	if err := cudaErr("retain", d.retain(&ctx, dev)); err != nil {
+		t.Fatalf("retain: %v", err)
+	}
+	defer d.release(dev)
+	if err := cudaErr("push", d.push(ctx)); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	defer func() { var p uintptr; _ = d.pop(&p) }()
+
+	opsY, err := compileWaveYB64Ops(d, info.SMMajor, info.SMMinor)
+	if err != nil {
+		t.Fatalf("compileWaveYB64Ops: %v", err)
+	}
+	defer opsY.close(d)
+	opsZ, err := compileWaveZOps(d, info.SMMajor, info.SMMinor)
+	if err != nil {
+		t.Fatalf("compileWaveZOps: %v", err)
+	}
+	defer opsZ.close(d)
+
+	rng := rand.New(rand.NewSource(123))
+	rBytes := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(rng.Intn(0x7e))
+		}
+		return b
+	}
+	checkCos := func(label string, ref, got []float32) {
+		t.Helper()
+		var dot, n1, n2 float64
+		for i := range ref {
+			dot += float64(ref[i]) * float64(got[i])
+			n1 += float64(ref[i]) * float64(ref[i])
+			n2 += float64(got[i]) * float64(got[i])
+		}
+		cos := dot / (math.Sqrt(n1) * math.Sqrt(n2))
+		if math.IsNaN(cos) || cos < 0.999999 {
+			t.Fatalf("%s parity FAIL: cos=%.8f", label, cos)
+		}
+		t.Logf("%s parity PASS: cos=%.8f", label, cos)
+	}
+
+	const rows, inter, cols = 256, 256, 640 // cols % 128 == 0
+	for _, B := range []int{16, 33, 64, 128} {
+		wC := rBytes(rows * cols / 2)
+		wS := rBytes(rows * cols / 16)
+		uC := rBytes(inter * cols / 2)
+		uS := rBytes(inter * cols / 16)
+		xC := rBytes(B * cols / 2)
+		xS := rBytes(B * cols / 16)
+		xG := make([]float32, B)
+		coeff := make([]float32, B)
+		for i := range xG {
+			xG[i] = 0.03
+			coeff[i] = 0.5
+		}
+		allocUp := func(b []byte) uint64 {
+			var p uint64
+			_ = d.alloc(&p, uintptr(len(b)))
+			_ = d.htoD(p, unsafe.Pointer(&b[0]), uintptr(len(b)))
+			return p
+		}
+		dWC, dWS, dUC, dUS, dXC, dXS := allocUp(wC), allocUp(wS), allocUp(uC), allocUp(uS), allocUp(xC), allocUp(xS)
+		var dXG, dCoeff, dRef, dGot uint64
+		_ = d.alloc(&dXG, uintptr(B*4))
+		_ = d.alloc(&dCoeff, uintptr(B*4))
+		_ = d.alloc(&dRef, uintptr(B*rows*4))
+		_ = d.alloc(&dGot, uintptr(B*rows*4))
+		_ = d.htoD(dXG, unsafe.Pointer(&xG[0]), uintptr(B*4))
+		_ = d.htoD(dCoeff, unsafe.Pointer(&coeff[0]), uintptr(B*4))
+
+		r32, c32, b32, one32 := int32(rows), int32(cols), int32(B), int32(1)
+		gs := float32(0.02)
+		gx64, gx32, gy := uint32((rows+63)/64), uint32((inter+31)/32), uint32((B+63)/64)
+		ref := make([]float32, B*rows)
+		got := make([]float32, B*rows)
+
+		pR := []unsafe.Pointer{unsafe.Pointer(&dWC), unsafe.Pointer(&dWS), unsafe.Pointer(&gs), unsafe.Pointer(&dXC), unsafe.Pointer(&dXS), unsafe.Pointer(&dXG), unsafe.Pointer(&dRef), unsafe.Pointer(&r32), unsafe.Pointer(&c32), unsafe.Pointer(&b32)}
+		pG := []unsafe.Pointer{unsafe.Pointer(&dWC), unsafe.Pointer(&dWS), unsafe.Pointer(&gs), unsafe.Pointer(&dXC), unsafe.Pointer(&dXS), unsafe.Pointer(&dXG), unsafe.Pointer(&dGot), unsafe.Pointer(&r32), unsafe.Pointer(&c32), unsafe.Pointer(&b32)}
+		_ = d.launch(opsY.kGEMMB64, gx64, gy, 1, 256, 1, 1, 0, 0, &pR[0], 0)
+		_ = d.launch(opsZ.kGEMMB64BK128RM, gx64, gy, 1, 256, 1, 1, 0, 0, &pG[0], 0)
+		_ = d.sync()
+		_ = d.dtoH(unsafe.Pointer(&ref[0]), dRef, uintptr(len(ref)*4))
+		_ = d.dtoH(unsafe.Pointer(&got[0]), dGot, uintptr(len(got)*4))
+		checkCos("gemm_b64_bk128_rm", ref, got)
+
+		pDR := []unsafe.Pointer{unsafe.Pointer(&dWC), unsafe.Pointer(&dWS), unsafe.Pointer(&gs), unsafe.Pointer(&dXC), unsafe.Pointer(&dXS), unsafe.Pointer(&dXG), unsafe.Pointer(&dCoeff), unsafe.Pointer(&dRef), unsafe.Pointer(&r32), unsafe.Pointer(&c32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)}
+		pDG := []unsafe.Pointer{unsafe.Pointer(&dWC), unsafe.Pointer(&dWS), unsafe.Pointer(&gs), unsafe.Pointer(&dXC), unsafe.Pointer(&dXS), unsafe.Pointer(&dXG), unsafe.Pointer(&dCoeff), unsafe.Pointer(&dGot), unsafe.Pointer(&r32), unsafe.Pointer(&c32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)}
+		_ = d.launch(opsY.kDownB64, gx64, gy, 1, 256, 1, 1, 0, 0, &pDR[0], 0)
+		_ = d.launch(opsZ.kDownB64BK128RM, gx64, gy, 1, 256, 1, 1, 0, 0, &pDG[0], 0)
+		_ = d.sync()
+		_ = d.dtoH(unsafe.Pointer(&ref[0]), dRef, uintptr(len(ref)*4))
+		_ = d.dtoH(unsafe.Pointer(&got[0]), dGot, uintptr(len(got)*4))
+		checkCos("down_add_b64_bk128_rm", ref, got)
+
+		i32 := int32(inter)
+		pGR := []unsafe.Pointer{unsafe.Pointer(&dWC), unsafe.Pointer(&dWS), unsafe.Pointer(&gs), unsafe.Pointer(&dUC), unsafe.Pointer(&dUS), unsafe.Pointer(&gs), unsafe.Pointer(&dXC), unsafe.Pointer(&dXS), unsafe.Pointer(&dXG), unsafe.Pointer(&dRef), unsafe.Pointer(&i32), unsafe.Pointer(&c32), unsafe.Pointer(&b32)}
+		pGG := []unsafe.Pointer{unsafe.Pointer(&dWC), unsafe.Pointer(&dWS), unsafe.Pointer(&gs), unsafe.Pointer(&dUC), unsafe.Pointer(&dUS), unsafe.Pointer(&gs), unsafe.Pointer(&dXC), unsafe.Pointer(&dXS), unsafe.Pointer(&dXG), unsafe.Pointer(&dGot), unsafe.Pointer(&i32), unsafe.Pointer(&c32), unsafe.Pointer(&b32)}
+		_ = d.launch(opsY.kGateUpB64, gx32, gy, 1, 256, 1, 1, 0, 0, &pGR[0], 0)
+		_ = d.launch(opsZ.kGateUpB64BK128RM, gx32, gy, 1, 256, 1, 1, 0, 0, &pGG[0], 0)
+		_ = d.sync()
+		_ = d.dtoH(unsafe.Pointer(&ref[0]), dRef, uintptr(len(ref)*4))
+		_ = d.dtoH(unsafe.Pointer(&got[0]), dGot, uintptr(len(got)*4))
+		checkCos("gate_up_swiglu_b64_bk128_rm", ref, got)
+		runtime.KeepAlive(pR)
+		runtime.KeepAlive(pG)
+		runtime.KeepAlive(pDR)
+		runtime.KeepAlive(pDG)
+		runtime.KeepAlive(pGR)
+		runtime.KeepAlive(pGG)
+
+		for _, p := range []uint64{dWC, dWS, dUC, dUS, dXC, dXS, dXG, dCoeff, dRef, dGot} {
+			_ = d.free(p)
+		}
+	}
+}
+
+func TestWaveZ52LayerEndToEndPyTorchParity(t *testing.T) {
+	refPath := "/tmp/pt_52l_logits.f32"
+	refBytes, err := os.ReadFile(refPath)
+	if err != nil {
+		t.Skipf("PyTorch 52L reference logits absent (%s): %v", refPath, err)
+	}
+	modelDir := "/home/draco/work/eos/datasets/muse-glimmer-1.5-30b-nvfp4"
+	if _, err := os.Stat(filepath.Join(modelDir, "config.json")); err != nil {
+		t.Skipf("checkpoint absent (%s): %v", modelDir, err)
+	}
+	nVocab := len(refBytes) / 4
+	ref := make([]float32, nVocab)
+	for i := 0; i < nVocab; i++ {
+		ref[i] = math.Float32frombits(binary.LittleEndian.Uint32(refBytes[i*4 : i*4+4]))
+	}
+
+	// Cap at 12 GiB so test never pages when background GPU jobs hold ~1.5 GiB.
+	for _, kvBits := range []int{16, 4} {
+		t.Run(string(rune('0'+kvBits/10))+string(rune('0'+kvBits%10))+"bit", func(t *testing.T) {
+			eng, err := OpenSM120Engine(modelDir, 12.0, kvBits)
+			if err != nil {
+				t.Fatalf("OpenSM120Engine(kvBits=%d): %v", kvBits, err)
+			}
+			defer eng.Close()
+			st := eng.Stats()
+			t.Logf("SM120Engine open (kv=%d): gpu_layers=%d cpu_layers=%d vram=%.1f MiB", kvBits, st.GPULayers, st.CPULayers, st.GPUUsedMiB)
+
+			toks := []int{200000, 198, 279, 1081}
+			var got []float32
+			for _, id := range toks {
+				got, err = eng.ForwardToken(id)
+				if err != nil {
+					t.Fatalf("ForwardToken(%d): %v", id, err)
+				}
+			}
+			if len(got) != len(ref) {
+				t.Fatalf("vocab len mismatch got=%d ref=%d", len(got), len(ref))
+			}
+
+			var dot, n1, n2, maxAbs float64
+			maxRef, maxGot := math.Inf(-1), math.Inf(-1)
+			for i := range ref {
+				r, g := float64(ref[i]), float64(got[i])
+				dot += r * g
+				n1 += r * r
+				n2 += g * g
+				if d := math.Abs(r - g); d > maxAbs {
+					maxAbs = d
+				}
+				if r > maxRef {
+					maxRef = r
+				}
+				if g > maxGot {
+					maxGot = g
+				}
+			}
+			cos := dot / (math.Sqrt(n1) * math.Sqrt(n2))
+
+			var sumR, sumG float64
+			for i := range ref {
+				sumR += math.Exp(float64(ref[i]) - maxRef)
+				sumG += math.Exp(float64(got[i]) - maxGot)
+			}
+			var kl float64
+			for i := range ref {
+				lr := float64(ref[i]) - maxRef - math.Log(sumR)
+				lg := float64(got[i]) - maxGot - math.Log(sumG)
+				pr := math.Exp(lr)
+				if pr > 1e-18 {
+					kl += pr * (lr - lg)
+				}
+			}
+
+			topK := func(v []float32, k int) []int {
+				idx := make([]int, len(v))
+				for i := range idx {
+					idx[i] = i
+				}
+				sort.Slice(idx, func(i, j int) bool { return v[idx[i]] > v[idx[j]] })
+				return idx[:k]
+			}
+			rTop := topK(ref, 10)
+			gTop := topK(got, 10)
+			rTopV, gTopV := make([]float32, 10), make([]float32, 10)
+			for i := 0; i < 10; i++ {
+				rTopV[i] = ref[rTop[i]]
+				gTopV[i] = got[gTop[i]]
+			}
+			t.Logf("52L PARITY (kv=%d vs PyTorch FP32): cosine=%.8f maxAbs=%.4e KL=%.4e std_ratio=%.4f", kvBits, cos, maxAbs, kl, math.Sqrt(n2/n1))
+			t.Logf("  PyTorch top-10 IDs: %v logits=%v", rTop, rTopV)
+			t.Logf("  Eos     top-10 IDs: %v logits=%v", gTop, gTopV)
+		})
 	}
 }

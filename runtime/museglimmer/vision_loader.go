@@ -82,6 +82,54 @@ func decodeUE8M0(b byte) float32 {
 	return math.Float32frombits(uint32(b) << 23)
 }
 
+// toFloat32 dequantizes a BF16, MXFP8, or NVFP4 linear weight into row-major FP32 [rows, cols].
+func (l *realLinear) toFloat32() ([]float32, error) {
+	if l.rows <= 0 || l.cols <= 0 || len(l.data) == 0 {
+		return nil, fmt.Errorf("empty linear weight (%s %dx%d)", l.kind, l.rows, l.cols)
+	}
+	out := make([]float32, l.rows*l.cols)
+	switch l.kind {
+	case "BF16":
+		for i := 0; i < l.rows*l.cols; i++ {
+			out[i] = math.Float32frombits(uint32(binary.LittleEndian.Uint16(l.data[i*2:])) << 16)
+		}
+	case "MXFP8":
+		groups := l.cols / 32
+		for r := 0; r < l.rows; r++ {
+			wOff := r * l.cols
+			sOff := r * groups
+			dst := out[r*l.cols : (r+1)*l.cols]
+			for g := 0; g < groups; g++ {
+				sc := decodeUE8M0(l.scales[sOff+g])
+				base := g * 32
+				for j := 0; j < 32; j++ {
+					dst[base+j] = DecodeFP8E4M3(l.data[wOff+base+j]) * sc
+				}
+			}
+		}
+	case "NVFP4":
+		groups := l.cols / 16
+		for r := 0; r < l.rows; r++ {
+			wOff := r * (l.cols / 2)
+			sOff := r * groups
+			dst := out[r*l.cols : (r+1)*l.cols]
+			for g := 0; g < groups; g++ {
+				sc := DecodeFP8E4M3(l.scales[sOff+g]) * l.scale2
+				base := g * 16
+				cb := wOff + g*8
+				for j := 0; j < 8; j++ {
+					bv := l.data[cb+j]
+					dst[base+j*2] = DecodeFP4E2M1(bv&0x0f) * sc
+					dst[base+j*2+1] = DecodeFP4E2M1(bv>>4) * sc
+				}
+			}
+		}
+	default:
+		return nil, fmt.Errorf("unsupported linear kind %q", l.kind)
+	}
+	return out, nil
+}
+
 // matmul computes out[B, rows] = x[B, cols] @ W^T + bias using parallel row workers.
 func (l *realLinear) matmul(x []float32, B int, out []float32) {
 	workers := runtime.GOMAXPROCS(0)

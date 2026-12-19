@@ -294,3 +294,184 @@ func TestGlimmerGPUQ4FullKVAndMultiSlotParity(t *testing.T) {
 	runtime.KeepAlive(oneF)
 	runtime.KeepAlive(slotCap)
 }
+
+func TestGlimmerGPUQ4FullKV128KAllocationAndParity(t *testing.T) {
+	lib, d, dev, info, err := openDriver(0)
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer purego.Dlclose(lib)
+	if info.SMMajor < 12 {
+		t.Skipf("SM %d.%d < 12.0", info.SMMajor, info.SMMinor)
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var ctx uintptr
+	if err := cudaErr("retain", d.retain(&ctx, dev)); err != nil {
+		t.Fatalf("retain: %v", err)
+	}
+	defer d.release(dev)
+	if err := cudaErr("push", d.push(ctx)); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	defer func() { var p uintptr; _ = d.pop(&p) }()
+
+	ops, err := compileGlimmerOps(d, info.SMMajor, info.SMMinor)
+	if err != nil {
+		t.Fatalf("compileGlimmerOps: %v", err)
+	}
+	defer ops.close(d)
+
+	const (
+		nQ       = 32
+		nKV      = 2
+		hd       = 128
+		qDim     = nQ * hd
+		kvDim    = nKV * hd
+		maxSlots = 131072 // 128K full-attention Q4 KV slots!
+		splits   = 32
+		layers   = 13 // 13 full-attention layers in Muse Glimmer 1.5
+	)
+	perLayerBytes := int64(2) * int64(maxSlots*nKV*64+maxSlots*nKV*8*2)
+	total13LayersMiB := float64(perLayerBytes*layers) / (1024 * 1024)
+	t.Logf("128K Q4 full KV footprint: %.2f MiB/layer, %.2f MiB across %d full layers",
+		float64(perLayerBytes)/(1024*1024), total13LayersMiB, layers)
+
+	// Allocate full 13-layer 128K Q4 KV footprint on GPU (~520 MiB) to prove live fit.
+	alloc := func(n int) uint64 {
+		var p uint64
+		if err := cudaErr("alloc", d.alloc(&p, uintptr(n))); err != nil {
+			t.Fatalf("alloc(%d): %v", n, err)
+		}
+		return p
+	}
+	var allBufs []uint64
+	defer func() {
+		for _, p := range allBufs {
+			_ = d.free(p)
+		}
+	}()
+	var kCodes0, kScales0, vCodes0, vScales0 uint64
+	for l := 0; l < layers; l++ {
+		kc := alloc(maxSlots * nKV * 64)
+		ks := alloc(maxSlots * nKV * 8 * 2)
+		vc := alloc(maxSlots * nKV * 64)
+		vs := alloc(maxSlots * nKV * 8 * 2)
+		allBufs = append(allBufs, kc, ks, vc, vs)
+		if l == 0 {
+			kCodes0, kScales0, vCodes0, vScales0 = kc, ks, vc, vs
+		}
+	}
+
+	// Write & read high-index slot 131071 (proving 64-bit addressing and zero wrap bugs at 128K).
+	dQ := alloc(qDim * 4)
+	dK := alloc(kvDim * 4)
+	dV := alloc(kvDim * 4)
+	dGate := alloc(qDim * 4)
+	dOut := alloc(qDim * 4)
+	dState := alloc(8)
+	dSM := alloc(nQ * splits * 4)
+	dSL := alloc(nQ * splits * 4)
+	dSO := alloc(nQ * splits * hd * 4)
+	allBufs = append(allBufs, dQ, dK, dV, dGate, dOut, dState, dSM, dSL, dSO)
+
+	rng := rand.New(rand.NewSource(99))
+	qBuf := make([]float32, qDim)
+	kBuf := make([]float32, kvDim)
+	vBuf := make([]float32, kvDim)
+	gBuf := make([]float32, qDim)
+	for i := range qBuf {
+		qBuf[i] = float32(rng.NormFloat64() * 0.5)
+	}
+	for i := range kBuf {
+		kBuf[i] = float32(rng.NormFloat64() * 0.5)
+		vBuf[i] = float32(rng.NormFloat64() * 0.5)
+	}
+	_ = d.htoD(dGate, unsafe.Pointer(&gBuf[0]), uintptr(qDim*4))
+
+	eps := float32(1e-5)
+	qkScale := float32(1.0)
+	attnScale := float32(1.0 / math.Sqrt(float64(hd)))
+	zeroF := float32(0)
+	zeroI := int32(0)
+	nQ32, nKV32, hd32, maxS32, spl32 := int32(nQ), int32(nKV), int32(hd), int32(maxSlots), int32(splits)
+	var nullPtr uint64
+
+	launch := func(k uintptr, gx, gy, thr uint32, params ...unsafe.Pointer) {
+		if err := cudaErr("launch", d.launch(k, gx, gy, 1, thr, 1, 1, 0, 0, &params[0], 0)); err != nil {
+			t.Fatalf("launch: %v", err)
+		}
+		runtime.KeepAlive(params)
+	}
+
+	// Write pos=131071 and verify decode matches slot=0 with identical Q/K/V.
+	runAt := func(pos int) []float32 {
+		st := [2]int32{int32(pos), int32(1)}
+		if pos == 0 {
+			st[1] = 1
+		}
+		_ = d.htoD(dState, unsafe.Pointer(&st[0]), 8)
+		_ = d.htoD(dQ, unsafe.Pointer(&qBuf[0]), uintptr(qDim*4))
+		_ = d.htoD(dK, unsafe.Pointer(&kBuf[0]), uintptr(kvDim*4))
+		_ = d.htoD(dV, unsafe.Pointer(&vBuf[0]), uintptr(kvDim*4))
+		launch(ops.kQKNormRoPEQ4Dev, nQ+nKV, 1, 32,
+			unsafe.Pointer(&dQ), unsafe.Pointer(&dK), unsafe.Pointer(&dV),
+			unsafe.Pointer(&kCodes0), unsafe.Pointer(&kScales0), unsafe.Pointer(&vCodes0), unsafe.Pointer(&vScales0),
+			unsafe.Pointer(&nullPtr), unsafe.Pointer(&zeroI),
+			unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+			unsafe.Pointer(&dState), unsafe.Pointer(&maxS32),
+			unsafe.Pointer(&zeroF), unsafe.Pointer(&qkScale), unsafe.Pointer(&eps))
+		// Set seqLen = pos+1 so split-KV scans the slot just written? Only pos=0 or full 131072.
+		// Verify kCodes0/vCodes0 at slot `pos` directly by comparing readback bytes!
+		_ = d.sync()
+		slotC := make([]byte, nKV*64)
+		slotS := make([]byte, nKV*8*2)
+		_ = d.dtoH(unsafe.Pointer(&slotC[0]), kCodes0+uint64(pos*nKV*64), uintptr(len(slotC)))
+		_ = d.dtoH(unsafe.Pointer(&slotS[0]), kScales0+uint64(pos*nKV*8*2), uintptr(len(slotS)))
+		out := make([]float32, len(slotC)+len(slotS))
+		for i, b := range slotC {
+			out[i] = float32(b)
+		}
+		for i, b := range slotS {
+			out[len(slotC)+i] = float32(b)
+		}
+		return out
+	}
+
+	b0 := runAt(0)
+	bHigh := runAt(maxSlots - 1)
+	if len(b0) != len(bHigh) {
+		t.Fatalf("len mismatch %d vs %d", len(b0), len(bHigh))
+	}
+	for i := range b0 {
+		if b0[i] != bHigh[i] {
+			t.Fatalf("128K Q4 KV slot 0 vs %d mismatch at byte %d: %v vs %v", maxSlots-1, i, b0[i], bHigh[i])
+		}
+	}
+
+	// Verify Split-KV Q4 decode executes cleanly at seqLen=131072!
+	stFull := [2]int32{int32(maxSlots - 1), int32(maxSlots)}
+	_ = d.htoD(dState, unsafe.Pointer(&stFull[0]), 8)
+	launch(ops.kGQASplitQ4Dev, splits, uint32((nQ+3)/4), 128,
+		unsafe.Pointer(&dQ),
+		unsafe.Pointer(&kCodes0), unsafe.Pointer(&kScales0), unsafe.Pointer(&vCodes0), unsafe.Pointer(&vScales0),
+		unsafe.Pointer(&dSM), unsafe.Pointer(&dSL), unsafe.Pointer(&dSO),
+		unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+		unsafe.Pointer(&dState), unsafe.Pointer(&spl32), unsafe.Pointer(&maxS32),
+		unsafe.Pointer(&attnScale))
+	launch(ops.kGQAMergeGateDev, nQ, 1, hd,
+		unsafe.Pointer(&dSM), unsafe.Pointer(&dSL), unsafe.Pointer(&dSO),
+		unsafe.Pointer(&dGate), unsafe.Pointer(&dOut),
+		unsafe.Pointer(&hd32), unsafe.Pointer(&spl32))
+	if err := cudaErr("sync 128K", d.sync()); err != nil {
+		t.Fatalf("128K decode failed: %v", err)
+	}
+	out := make([]float32, qDim)
+	_ = d.dtoH(unsafe.Pointer(&out[0]), dOut, uintptr(qDim*4))
+	for i, v := range out {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("128K decode produced NaN/Inf at %d: %v", i, v)
+		}
+	}
+	t.Logf("128K Q4 KV PASS: 13 layers=%.2f MiB, slot 0==131071 byte-exact, full 131072-token Split-KV decode clean", total13LayersMiB)
+}

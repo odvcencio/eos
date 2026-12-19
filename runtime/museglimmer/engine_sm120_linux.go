@@ -116,8 +116,9 @@ type SM120Engine struct {
 	ctx     uintptr
 	stream  uintptr
 	module  uintptr
-	ops     *glimmerOps
-	b64Ops  *waveYB64Ops
+	ops      *glimmerOps
+	b64Ops   *waveYB64Ops
+	bk128Ops *waveZOps
 	dev     int32
 	info    CUDAHardwareInfo
 	kQuant  uintptr
@@ -430,6 +431,9 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 	e.ops = ops
 	if bo, berr := compileWaveYB64Ops(e.d, e.info.SMMajor, e.info.SMMinor); berr == nil {
 		e.b64Ops = bo
+	}
+	if zo, zerr := compileWaveZOps(e.d, e.info.SMMajor, e.info.SMMinor); zerr == nil {
+		e.bk128Ops = zo
 	}
 
 	store, err := OpenSafetensorsDir(modelDir)
@@ -1423,21 +1427,43 @@ func (e *SM120Engine) runLayersGPU(tokenID int) error {
 			unsafe.Pointer(&e.dOutGate), unsafe.Pointer(&q32), unsafe.Pointer(&h32), unsafe.Pointer(&one32)); err != nil {
 			return err
 		}
-		if err := e.launch(e.ops.kQKNormRoPE, uint32(e.nQ+e.nKV), 1, uint32(e.headDim),
-			unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutK), unsafe.Pointer(&e.dOutV),
-			unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache),
-			unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-			unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
-			unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
-			return err
-		}
-		if err := e.launch(e.ops.kGQAGate, uint32(e.nQ), 1, uint32(e.headDim),
-			unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutGate),
-			unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dAttn),
-			unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-			unsafe.Pointer(&seq32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
-			unsafe.Pointer(&attnScale)); err != nil {
-			return err
+		if dl.isQ4KV {
+			maxRoPE32 := int32(e.maxRoPEPos)
+			if err := e.launch(e.ops.kQKNormRoPEQ4Batch, uint32(e.nQ+e.nKV), 1, 32,
+				unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutK), unsafe.Pointer(&e.dOutV),
+				unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+				unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32),
+				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+				return err
+			}
+			if err := e.launch(e.ops.kGQAPrefillBatchQ4, uint32(e.nQ), 1, 32,
+				unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutGate),
+				unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+				unsafe.Pointer(&e.dAttn),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32),
+				unsafe.Pointer(&attnScale)); err != nil {
+				return err
+			}
+		} else {
+			if err := e.launch(e.ops.kQKNormRoPE, uint32(e.nQ+e.nKV), 1, uint32(e.headDim),
+				unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutK), unsafe.Pointer(&e.dOutV),
+				unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+				return err
+			}
+			if err := e.launch(e.ops.kGQAGate, uint32(e.nQ), 1, uint32(e.headDim),
+				unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutGate),
+				unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dAttn),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&seq32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+				unsafe.Pointer(&attnScale)); err != nil {
+				return err
+			}
 		}
 		if err := e.launch(e.kQuant, 1, 1, 256,
 			unsafe.Pointer(&e.dAttn), unsafe.Pointer(&e.dQC), unsafe.Pointer(&e.dQS), unsafe.Pointer(&e.dQG), unsafe.Pointer(&q32)); err != nil {
@@ -2742,6 +2768,7 @@ func (e *SM120Engine) Close() error {
 			_ = e.d.free(p)
 		}
 	}
+	e.bk128Ops.close(e.d)
 	e.b64Ops.close(e.d)
 	e.ops.close(e.d)
 	if e.module != 0 {
