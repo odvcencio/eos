@@ -175,6 +175,10 @@ done
 
 `EOS_CUDA_HOT_EXPERT_SLOTS` defaults to zero. Set it between the number of experts selected per token and the smaller of 1024 or the layer's expert count. The cache uses extra VRAM only for layers with offloaded Q4 or TQ3 banks. Budget the slot count times the packed bytes per expert in each offloaded bank, plus routing metadata. Max also supports down-only offload via `--recurrent-moe-expert-uva-banks`. Compare token IDs, decode time and GPU memory on your workload. Fully resident layers bypass the cache.
 
+To set a memory limit instead, leave the slot count unset and use `EOS_CUDA_HOT_EXPERT_MIB=256`. At startup Eos fits the largest uniform slot count into the smaller of this limit and the GPU space available after loading resident banks. The limit includes tags, ages and route metadata. If the limit cannot hold one top-k route in every spilled layer, loading fails. Set only one control to a nonzero value.
+
+To compare cache policies without a GPU, run `go test -count=1 -v -run TestReplayGeometries ./runtime/moecache`. The replay uses seeded routes and reports estimated bandwidth ceilings. The CUDA graph keeps its own on-device replacement decisions so it can avoid a host round trip.
+
 See [Mini and Max on Colab](scripts/colab/README.md#aether-mini-and-max) for the streaming benchmark, adapter training, checkpoint continuation and paired evaluations.
 
 Send `"stream": true` for live text. Mini holds back partial UTF-8 characters and potential stop strings. For live streams, read `X-Eos-Latency-Ms` and `X-Eos-Tokens-Per-Sec` from the HTTP trailers. Multi-candidate selection and strict JSON wait until the result is ready.
@@ -216,7 +220,9 @@ go run ./cmd/eos-glimmer generate --model "$glimmer" --prompt-file prompt.txt \
 
 On Metal, `--prefill-batch` accepts up to 64 rows. `--kv-bits 4` compresses full-attention keys and values and keeps sliding attention in FP16. Use `--kv-bits 16` for comparison. Set `--max-ctx` to cover the prompt and reply. The Metal engine uses unified memory and does not enforce the CUDA VRAM cap.
 
-For experimental greedy drafting, add `--dflash "$assistant"`. The CPU drafter uses one target row and one query through the assistant layers. It proposes one token using the checkpoint's candidate selector when the LM head is absent. The target verifies the proposal and stops using the assistant after two rounds with no matches. This can increase latency and host memory use. Check `spec_proposed`, `spec_accepted` and decode time before enabling it.
+On CUDA, batched attention and output projections use NVFP4 weights with BF16 inputs and float32 accumulation. Feed-forward layers keep their FP4 activation kernels.
+
+For experimental greedy drafting, add `--dflash "$assistant"`. The CPU assistant takes the latest committed target row, the anchor and up to seven mask positions. It reuses the target embedding and language head and ranks candidates with the learned transition scores. The target verifies the block and stops drafting after two rounds without a match. CPU drafting can increase latency and host memory use. Check `spec_proposed`, `spec_accepted` and decode time before enabling it.
 
 ### Inspect a Mistral checkpoint
 
@@ -224,7 +230,15 @@ For experimental greedy drafting, add `--dflash "$assistant"`. The CPU drafter u
 go run ./cmd/eos-mistral --model "$checkpoint" --context 131072 --batch 1 --cache-bytes 2
 ```
 
-The inspector reads local `params.json` files for Mistral Small 4 and NemoChonk Nano. It estimates primary attention cache bytes and reads the declared tensor payload size when a safetensors index is available. Budget separately for the sparse attention index, recurrent state, scales and workspace. The command does not load weights or generate tokens.
+The inspector reads local `params.json` files for Mistral Small 4 and NemoChonk Nano. It estimates primary attention cache bytes and reads the declared tensor payload size when a safetensors index is available. Budget separately for the sparse attention index, recurrent state, scales and workspace. This mode reads metadata only.
+
+To run text inference with a native Small 4 NVFP4 checkpoint, supply token IDs from its tokenizer. For example, to predict two tokens after the beginning-of-sequence token and cache up to 3 GiB of packed expert payloads, run
+
+```sh
+go run ./cmd/eos-mistral --model "$checkpoint" --tokens 1 --generate 2 --expert-cache-mib 3072
+```
+
+The CPU reference decoder reads native safetensors, uses float32 activations, and returns greedy token IDs. It stores compressed attention latents and rotary keys. The optional expert budget includes the shared experts and a scratch slot. Dense projections, attention state, operating system file cache and workspace consume additional memory. Omit the budget to stream all projections. This mode supports a single text sequence. Nano supports inspection and routing primitives only.
 
 ### 3. Native Streaming Speech Synthesis (`eos speech`)
 

@@ -30,6 +30,51 @@ func TestHotExpertSlots(t *testing.T) {
 	}
 }
 
+func TestHotExpertBudget(t *testing.T) {
+	// Resident gate/up on layer 0, fully resident layer 1, both banks
+	// spilled on layer 2. 2*8 bytes of tag overhead per uniform slot.
+	m := &ResidentExperts{r: &RoutedQ4{topK: 2}, numExperts: 8,
+		uvaBanks: [][2]bool{{false, true}, {}, {true, true}}, gateBytes: 128 << 10, downBytes: 64 << 10}
+	const perSlot = (256 << 10) + 16
+	const two = 40 + 2*perSlot
+	for _, tc := range []struct {
+		slots, mib string
+		available  uint64
+		want       int
+	}{
+		{"", "", two, 0}, {"0", "0", two, 0}, {"", "1", math.MaxUint64, 3}, {"0", "1", two, 2},
+		{"", "10", math.MaxUint64, 8}, {"2", "0", two, 2}, {"3", "", two, -1},
+		{"2", "1", two, -1}, {"", "-1", two, -1}, {"", "1.5", two, -1}, {"", "1", two - 1, -1},
+		{"", "17592186044416", two, -1}, {"", "18446744073709551616", two, -1},
+	} {
+		h, err := m.hotExpertLayout(tc.available, tc.slots, tc.mib)
+		got := 0
+		if err != nil {
+			got = -1
+		} else if h != nil {
+			got = int(h.slots)
+			if h.layers[0].bytes != 64<<10 || h.layers[1].bytes != 0 || h.layers[2].bytes != 192<<10 {
+				t.Fatal("wrong partial spill accounting")
+			}
+		}
+		if got != tc.want {
+			t.Errorf("%+v got %d, %v", tc, got, err)
+		}
+	}
+	m.numExperts = 2048
+	if h, err := m.hotExpertLayout(math.MaxUint64, "", "1000"); err != nil || h.slots != 1024 {
+		t.Errorf("slot limit: %v, %v", h, err)
+	}
+	m.downBytes = 1 << 20
+	if _, err := m.hotExpertLayout(math.MaxUint64, "", "1"); err == nil {
+		t.Fatal("accepted budget below top-k")
+	}
+	m.downBytes = math.MaxInt32 - 15
+	if _, err := m.hotExpertLayout(math.MaxUint64, "2", ""); err == nil {
+		t.Fatal("accepted layer size overflow")
+	}
+}
+
 func hotTestReader(packing backend.ExpertPacking, hidden, width, experts int) backend.ExpertBankReader {
 	return func(layer int, down bool) ([]byte, error) {
 		rows, cols := 2*width, hidden
@@ -56,7 +101,13 @@ func hotTestReader(packing backend.ExpertPacking, hidden, width, experts int) ba
 
 func openHotTest(tb testing.TB, packing backend.ExpertPacking, hidden, width, top, experts, banks, slots int) *ResidentExperts {
 	tb.Helper()
-	tb.Setenv("EOS_CUDA_HOT_EXPERT_SLOTS", strconv.Itoa(slots))
+	return openHotTestSettings(tb, packing, hidden, width, top, experts, banks, strconv.Itoa(slots), "")
+}
+
+func openHotTestSettings(tb testing.TB, packing backend.ExpertPacking, hidden, width, top, experts, banks int, slots, mib string) *ResidentExperts {
+	tb.Helper()
+	tb.Setenv("EOS_CUDA_HOT_EXPERT_SLOTS", slots)
+	tb.Setenv("EOS_CUDA_HOT_EXPERT_MIB", mib)
 	spec := turboquant.NewHadamardRoundsWithSeed(backend.RoutedTQ3GroupSize, 3, 3, 42).Spec()
 	m, err := NewResidentExpertsWithUVABanks(context.Background(), 0, hidden, width, top, 1, experts, packing, spec, hotTestReader(packing, hidden, width, experts), 1, 0, banks)
 	if err != nil {
@@ -74,12 +125,19 @@ func TestCUDAHotExpertGraph(t *testing.T) {
 	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
 		t.Skip("requires CUDA")
 	}
-	const hidden, width, top, experts = 256, 128, 2, 5
+	const top, experts = 2, 5
 	for _, packing := range []backend.ExpertPacking{backend.ExpertQ4, backend.ExpertTQ3} {
 		for _, banks := range []int{1, 2} {
 			t.Run(string(packing)+"/banks"+strconv.Itoa(banks), func(t *testing.T) {
+				hidden, width := 256, 128
+				slots, mib := strconv.Itoa(top), ""
+				if packing == backend.ExpertQ4 && banks == 1 {
+					// 1 MiB fits exactly two 442368-byte down projections plus metadata.
+					hidden, width = 1024, 768
+					slots, mib = "", "1"
+				}
 				control := openHotTest(t, packing, hidden, width, top, experts, 0, 0)
-				m := openHotTest(t, packing, hidden, width, top, experts, banks, top)
+				m := openHotTestSettings(t, packing, hidden, width, top, experts, banks, slots, mib)
 				if err := m.EnableRoutedDecodeGraph(); err != nil {
 					t.Fatal(err)
 				}

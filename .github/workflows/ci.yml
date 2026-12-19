@@ -28,6 +28,9 @@ jobs:
           ./runtime/codeindex
           ./runtime/evalfrontier
           ./runtime/imagerestore
+          ./runtime/mistral
+          ./runtime/moecache
+          ./runtime/museglimmer
           ./runtime/nedo/...
           ./runtime/neutts
           ./runtime/nrc

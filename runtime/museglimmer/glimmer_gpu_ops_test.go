@@ -279,6 +279,71 @@ func TestGlimmerGEMVAndFusedKernelsParity(t *testing.T) {
 	t.Logf("lmhead_argmax_2stage: matched id=%d val=%.6f | hasGraphs=%v hasPinned=%v hasDtoD=%v",
 		gotID, wantLogits[wantID], d.hasGraphs, d.hasPinned, d.hasDtoD)
 
+	// Exercise partial row and token tiles as well as both MMA halves. Keep
+	// launches on the thread holding the CUDA context. The CPU reference
+	// rounds x to BF16, then accumulates in float64. E2M1 * E4M3 is exact
+	// in BF16, and the per-tensor scale applies after the dot product.
+	{
+		const m, k = 73, 272
+		w, _ := makeMat(m, k)
+		decoded := dequantNVFP4Exact(w.codes, w.scales, 1, m, k)
+		codes, scales := upMat(w)
+		r, c := int32(m), int32(k)
+		for _, batch := range []int{1, 3, 8, 16, 17, 65} {
+			x := make([]float32, k*batch)
+			for i := range x {
+				x[i] = float32(rng.NormFloat64() * 0.5)
+			}
+			input := alloc(len(x) * 4)
+			if err := cudaErr("htoD a16 input", d.htoD(input, unsafe.Pointer(&x[0]), uintptr(len(x)*4))); err != nil {
+				t.Fatal(err)
+			}
+			for i, f := range x {
+				u := math.Float32bits(f)
+				x[i] = math.Float32frombits((u + 0x7fff + (u >> 16 & 1)) & 0xffff0000)
+			}
+			b := int32(batch)
+			// Poison the expected output and guard an entire trailing tile.
+			y := make([]float32, m*batch+128*16)
+			for i := range y {
+				y[i] = float32(math.NaN())
+			}
+			output := alloc(len(y) * 4)
+			if err := cudaErr("htoD a16 guard", d.htoD(output, unsafe.Pointer(&y[0]), uintptr(len(y)*4))); err != nil {
+				t.Fatal(err)
+			}
+			args := []unsafe.Pointer{
+				unsafe.Pointer(&codes), unsafe.Pointer(&scales), unsafe.Pointer(&w.scale2),
+				unsafe.Pointer(&input), unsafe.Pointer(&output), unsafe.Pointer(&r), unsafe.Pointer(&c), unsafe.Pointer(&b),
+			}
+			if err := cudaErr("launch gemm_a16", d.launch(ops.kGEMMA16, (m+63)/64, uint32((batch+15)/16), 1, 128, 1, 1, 0, 0, &args[0], 0)); err != nil {
+				t.Fatal(err)
+			}
+			if err := cudaErr("dtoH a16", d.dtoH(unsafe.Pointer(&y[0]), output, uintptr(len(y)*4))); err != nil {
+				t.Fatal(err)
+			}
+			var maxErr float64
+			for i, got := range y[:m*batch] {
+				var dot float64
+				for j := 0; j < k; j++ {
+					dot += float64(decoded[(i%m)*k+j]) * float64(x[(i/m)*k+j])
+				}
+				want := dot * float64(w.scale2)
+				diff := math.Abs(float64(got) - want)
+				if !(diff < 1e-5) {
+					t.Fatalf("gemm_a16 batch %d, token %d, row %d: got %g want %g", batch, i/m, i%m, got, want)
+				}
+				maxErr = math.Max(maxErr, diff)
+			}
+			for i, v := range y[m*batch:] {
+				if !math.IsNaN(float64(v)) {
+					t.Fatalf("gemm_a16 batch %d: out-of-bounds write at offset %d", batch, m*batch+i)
+				}
+			}
+			t.Logf("glimmer_nvfp4_gemm_a16 batch=%d maxAbs=%.6g", batch, maxErr)
+		}
+	}
+
 	runtime.KeepAlive(params)
 	runtime.KeepAlive(pQKV)
 	runtime.KeepAlive(pGU)

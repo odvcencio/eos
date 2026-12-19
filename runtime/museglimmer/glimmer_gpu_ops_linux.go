@@ -2336,48 +2336,49 @@ extern "C" __global__ void glimmer_gqa_decode_q4_multislot(
     res.w = (a3 * invL) / (1.0f + __expf(-gv.w));
     *reinterpret_cast<float4*>(out + qOff) = res;
 }
-`
+` + glimmerW4A16Source
 
 type glimmerOps struct {
-	nvrtcLib                uintptr
-	module                  uintptr
-	kRMSNorm                uintptr
-	kPostAdd                uintptr
-	kQKNormRoPE             uintptr
-	kGQAGate                uintptr
-	kArgmax                 uintptr
-	kGEMV                   uintptr
-	kQKVGateGEMV            uintptr
-	kGateUpSwiGLUGEMV       uintptr
-	kLMHeadArgmax1          uintptr
-	kLMHeadArgmax2          uintptr
-	kEmbedNormPrenorm       uintptr
-	kPostAddPrenorm         uintptr
-	kQKNormRoPEDev          uintptr
-	kQKNormRoPEBatchDev     uintptr
-	kQKNormRoPEQ4Dev        uintptr
-	kQKNormRoPEQ4Batch      uintptr
-	kQKNormRoPEQ4BatchDev   uintptr
-	kQKNormRoPEMultislot    uintptr
-	kQKNormRoPEQ4Multislot  uintptr
-	kGQAGateDev             uintptr
-	kGQASplitDev            uintptr
-	kGQASplitQ4Dev          uintptr
-	kGQAMergeGateDev        uintptr
-	kRMSNormBatch           uintptr
-	kPostAddBatch           uintptr
-	kQKNormRoPEBatch        uintptr
-	kGQAPrefillBatch        uintptr
-	kGQAPrefillBatchQ4      uintptr
-	kGQAPrefillBatchDev     uintptr
-	kGQAVerifySplitDev      uintptr
-	kGQAVerifySplitQ4Dev    uintptr
-	kGQAVerifyMergeDev      uintptr
-	kGQADecodeMultislot     uintptr
-	kGQADecodeQ4Multislot   uintptr
-	kArgmaxBatch            uintptr
-	kArgmaxBatchS1          uintptr
-	kArgmaxBatchS2          uintptr
+	nvrtcLib               uintptr
+	module                 uintptr
+	kRMSNorm               uintptr
+	kPostAdd               uintptr
+	kQKNormRoPE            uintptr
+	kGQAGate               uintptr
+	kArgmax                uintptr
+	kGEMV                  uintptr
+	kGEMMA16               uintptr
+	kQKVGateGEMV           uintptr
+	kGateUpSwiGLUGEMV      uintptr
+	kLMHeadArgmax1         uintptr
+	kLMHeadArgmax2         uintptr
+	kEmbedNormPrenorm      uintptr
+	kPostAddPrenorm        uintptr
+	kQKNormRoPEDev         uintptr
+	kQKNormRoPEBatchDev    uintptr
+	kQKNormRoPEQ4Dev       uintptr
+	kQKNormRoPEQ4Batch     uintptr
+	kQKNormRoPEQ4BatchDev  uintptr
+	kQKNormRoPEMultislot   uintptr
+	kQKNormRoPEQ4Multislot uintptr
+	kGQAGateDev            uintptr
+	kGQASplitDev           uintptr
+	kGQASplitQ4Dev         uintptr
+	kGQAMergeGateDev       uintptr
+	kRMSNormBatch          uintptr
+	kPostAddBatch          uintptr
+	kQKNormRoPEBatch       uintptr
+	kGQAPrefillBatch       uintptr
+	kGQAPrefillBatchQ4     uintptr
+	kGQAPrefillBatchDev    uintptr
+	kGQAVerifySplitDev     uintptr
+	kGQAVerifySplitQ4Dev   uintptr
+	kGQAVerifyMergeDev     uintptr
+	kGQADecodeMultislot    uintptr
+	kGQADecodeQ4Multislot  uintptr
+	kArgmaxBatch           uintptr
+	kArgmaxBatchS1         uintptr
+	kArgmaxBatchS2         uintptr
 }
 
 type nvrtcOpsAPI struct {
@@ -2500,6 +2501,7 @@ func compileGlimmerOps(d nvfp4Driver, smMajor, smMinor int) (*glimmerOps, error)
 		{"glimmer_gqa_decode_gate", &ops.kGQAGate},
 		{"glimmer_softcap_argmax", &ops.kArgmax},
 		{"glimmer_nvfp4_gemv", &ops.kGEMV},
+		{"glimmer_nvfp4_gemm_a16", &ops.kGEMMA16},
 		{"glimmer_nvfp4_qkv_gate_gemv", &ops.kQKVGateGEMV},
 		{"glimmer_nvfp4_gate_up_swiglu_gemv", &ops.kGateUpSwiGLUGEMV},
 		{"glimmer_nvfp4_lmhead_argmax_stage1", &ops.kLMHeadArgmax1},
