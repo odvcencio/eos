@@ -235,6 +235,8 @@ Both `generate` and `serve` accept `--pin-spill-mib`. It limits how much host RA
 
 CUDA timing counts the first output token in prefill. The server's per-request `eos_stats` starts at admission, excludes queue time and includes time shared with other requests during decode.
 
+Chat returns the answer addressed to the user. Direct answers are the default. To let Glimmer reason before answering, use `generate --reasoning low` or set `"reasoning_effort": "low"` in a chat request. Other levels are `medium`, `high` and `xhigh`. Allow enough output tokens for the whole turn. Token usage includes internal messages, but the response and reasoning-mode JSON token IDs contain only the final answer. A server response with `finish_reason` set to `length` can be empty if the model ran out of tokens before the answer. Use `--chat=false` for raw completions.
+
 For experimental greedy drafting, add `--dflash "$assistant"`. The CPU assistant takes the latest committed target row, the anchor and up to seven mask positions. It reuses the target embedding and language head and ranks candidates with the learned transition scores. The target verifies the block and stops drafting after two rounds without a match. CPU drafting can increase latency and host memory use. Check `spec_proposed`, `spec_accepted` and decode time before enabling it.
 
 ### Inspect or run a Mistral checkpoint

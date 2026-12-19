@@ -157,11 +157,12 @@ func TestFinishReason(t *testing.T) {
 	}{
 		{[]int{1, 2}, "length"},
 		{[]int{1, glimmerEOT}, "stop"},
+		{[]int{1, glimmerEOM}, "stop"},
 		{[]int{1, glimmerEOS}, "stop"},
 		{[]int{1}, "stop"},
 		{nil, "stop"},
 	} {
-		if got := (batchResult{tokens: tc.ids}).finishReason(2); got != tc.want {
+		if got := (batchResult{tokens: tc.ids}).finishReason(2, directStops); got != tc.want {
 			t.Fatalf("%v: got %s, want %s", tc.ids, got, tc.want)
 		}
 	}

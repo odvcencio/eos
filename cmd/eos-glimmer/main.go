@@ -141,10 +141,6 @@ const (
 
 var glimmerStopIDs = []int{glimmerEOS, glimmerEOT}
 
-func isGlimmerStop(id int) bool {
-	return id == glimmerEOS || id == glimmerEOT
-}
-
 func reasoningStrength(level string) (int, bool) {
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "", "off", "none":
@@ -255,7 +251,7 @@ func formatChatMessagesWithReasoning(msgs []chatMessage, reasoning string) strin
 	if len(msgs) > 0 {
 		r0 := strings.ToLower(strings.TrimSpace(msgs[0].Role))
 		if r0 == "system" || r0 == "developer" {
-			customSys = msgs[0].Content
+			customSys = chatEscape.Replace(msgs[0].Content)
 			rest = msgs[1:]
 		}
 	}
@@ -268,13 +264,13 @@ func formatChatMessagesWithReasoning(msgs []chatMessage, reasoning string) strin
 		}
 		if role == "assistant" {
 			b.WriteString("<|start|>assistant to=user<|message|>")
-			b.WriteString(m.Content)
+			b.WriteString(chatEscape.Replace(m.Content))
 			b.WriteString("<|eot|>")
 		} else {
 			b.WriteString("<|start|>")
-			b.WriteString(role)
+			b.WriteString(roleEscape.Replace(chatEscape.Replace(role)))
 			b.WriteString("<|message|>")
-			b.WriteString(m.Content)
+			b.WriteString(chatEscape.Replace(m.Content))
 			b.WriteString("<|eot|>")
 		}
 	}
@@ -343,17 +339,24 @@ func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.H
 			return
 		}
 		var req struct {
-			Model       string        `json:"model"`
-			Messages    []chatMessage `json:"messages"`
-			MaxTokens   int           `json:"max_tokens"`
-			Temperature float64       `json:"temperature"`
-			TopP        float64       `json:"top_p"`
-			Stream      bool          `json:"stream"`
+			Model           string        `json:"model"`
+			Messages        []chatMessage `json:"messages"`
+			MaxTokens       int           `json:"max_tokens"`
+			Temperature     float64       `json:"temperature"`
+			TopP            float64       `json:"top_p"`
+			Stream          bool          `json:"stream"`
+			ReasoningEffort string        `json:"reasoning_effort"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		effort := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+		if _, enabled := reasoningStrength(effort); !enabled && effort != "" && effort != "off" && effort != "none" {
+			http.Error(w, "unsupported reasoning_effort", http.StatusBadRequest)
+			return
+		}
+		reply := newChatReply(true, effort, tok.Decode)
 		if req.MaxTokens <= 0 {
 			req.MaxTokens = 256
 		}
@@ -394,7 +397,7 @@ func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.H
 				}
 			}
 		}
-		text := formatChatMessages(req.Messages)
+		text := formatChatMessagesWithReasoning(req.Messages, effort)
 		enc := tok.Encode(text)
 		promptIDs := make([]int, 0, len(enc)+1+len(imgIDs))
 		promptIDs = append(promptIDs, glimmerBOS)
@@ -420,9 +423,9 @@ func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.H
 				maxTokens:   req.MaxTokens,
 				temperature: req.Temperature,
 				topP:        req.TopP,
-				stopIDs:     glimmerStopIDs,
+				stopIDs:     reply.stops(),
 				onToken: func(id int) {
-					if isGlimmerStop(id) {
+					if !reply.accept(id) {
 						return
 					}
 					piece := tok.Decode([]int32{int32(id)})
@@ -440,7 +443,7 @@ func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.H
 			if res.err == nil {
 				done := map[string]any{
 					"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": modelID,
-					"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": res.finishReason(req.MaxTokens)}},
+					"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": res.finishReason(req.MaxTokens, reply.stops())}},
 				}
 				b, _ := json.Marshal(done)
 				writeMu.Lock()
@@ -456,24 +459,18 @@ func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.H
 			maxTokens:   req.MaxTokens,
 			temperature: req.Temperature,
 			topP:        req.TopP,
-			stopIDs:     glimmerStopIDs,
+			stopIDs:     reply.stops(),
 		})
 		if res.err != nil {
 			http.Error(w, res.err.Error(), http.StatusInternalServerError)
 			return
 		}
-		var out32 []int32
-		for _, id := range res.tokens {
-			if isGlimmerStop(id) {
-				break
-			}
-			out32 = append(out32, int32(id))
-		}
+		out32 := reply.content(res.tokens)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": "chatcmpl-eos", "object": "chat.completion", "created": created, "model": modelID,
 			"choices": []map[string]any{{
-				"index": 0, "message": map[string]any{"role": "assistant", "content": tok.Decode(out32)}, "finish_reason": res.finishReason(req.MaxTokens),
+				"index": 0, "message": map[string]any{"role": "assistant", "content": tok.Decode(out32)}, "finish_reason": res.finishReason(req.MaxTokens, reply.stops()),
 			}},
 			"usage": map[string]any{
 				"prompt_tokens": res.stats.PromptTokens, "completion_tokens": res.stats.GeneratedTokens,
@@ -688,20 +685,21 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "loaded %s: gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d gpu_used=%.1fMiB load=%.1fms\n",
 			st0.DeviceName, st0.GPULayers, st0.CPULayers, st0.LMHeadOnGPU, st0.FullKVBits, st0.MaxFullSlots, st0.PrefillBatch, st0.GPUUsedMiB, st0.LoadMS)
 	}
+	reply := newChatReply(*chat, *reasoning, tok.Decode)
 	opts := museglimmer.GenerateOptions{
 		MaxTokens:          *maxTokens,
 		Temperature:        *temp,
 		TopP:               *topP,
 		VRAMCapGiB:         *vramGB,
 		FullKVBits:         *kvBits,
-		StopIDs:            glimmerStopIDs,
+		StopIDs:            reply.stops(),
 		SpeculateLookup:    *speculate,
 		EmbeddingOverrides: overrides,
 		Drafter:            drafter,
 	}
 	if !*asJSON {
 		opts.OnToken = func(id int) {
-			if isGlimmerStop(id) {
+			if !reply.accept(id) {
 				return
 			}
 			fmt.Fprint(stdout, tok.Decode([]int32{int32(id)}))
@@ -712,15 +710,15 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "\neos-glimmer: generate: %v\n", err)
 		return 1
 	}
-	gen32 := make([]int32, 0, len(genIDs))
-	for _, id := range genIDs {
-		if isGlimmerStop(id) {
-			break
-		}
-		gen32 = append(gen32, int32(id))
-	}
-	resp := tok.Decode(gen32)
 	if *asJSON {
+		gen32 := reply.content(genIDs)
+		resp := tok.Decode(gen32)
+		if reply.routed {
+			genIDs = make([]int, len(gen32))
+			for i, id := range gen32 {
+				genIDs[i] = int(id)
+			}
+		}
 		return writeJSON(stdout, stderr, generateOutput{
 			Prompt:   promptForJSON,
 			Response: resp,

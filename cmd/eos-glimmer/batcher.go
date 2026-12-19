@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,9 +26,9 @@ type batchResult struct {
 	err    error
 }
 
-func (r batchResult) finishReason(maxTokens int) string {
+func (r batchResult) finishReason(maxTokens int, stops []int) string {
 	// A stop token in the last allowed position is still a natural stop.
-	if n := len(r.tokens); maxTokens > 0 && n >= maxTokens && !isGlimmerStop(r.tokens[n-1]) {
+	if n := len(r.tokens); maxTokens > 0 && n >= maxTokens && !slices.Contains(stops, r.tokens[n-1]) {
 		return "length"
 	}
 	return "stop"
