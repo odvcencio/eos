@@ -4,8 +4,10 @@ package museglimmer
 
 import (
 	"os"
+	"runtime"
 	"slices"
 	"testing"
+	"unsafe"
 )
 
 func TestSpillLookupEligibility(t *testing.T) {
@@ -43,6 +45,41 @@ func TestSpillLookupGreedyParity(t *testing.T) {
 	if e.cpuLayers == 0 || !e.lmOnGPU {
 		t.Fatal("fixture requires host-staged layers and a resident head")
 	}
+	t.Run("hidden rows", func(t *testing.T) {
+		// A near tie at the LM head can hide small errors on most prompts.
+		// Compare every hidden coordinate before projecting the predictions.
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := cudaErr("cuCtxPushCurrent", e.d.push(e.ctx)); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { var ctx uintptr; _ = e.d.pop(&ctx) }()
+		tokens := []int{200000, 198, 279, 1081, 16, 11, 220, 17}
+		want := make([]float32, len(tokens)*e.hidden)
+		for i, id := range tokens {
+			if err := e.runLayersGPU(id); err != nil {
+				t.Fatal(err)
+			}
+			if err := cudaErr("read greedy row", e.d.dtoH(unsafe.Pointer(&want[i*e.hidden]), e.dX, uintptr(e.hidden*4))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.seqLen = 0
+		if _, err := e.runVerifyBatchGPU(tokens); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]float32, len(want))
+		if err := cudaErr("read verification rows", e.d.dtoH(unsafe.Pointer(&got[0]), e.dBX, uintptr(len(got)*4))); err != nil {
+			t.Fatal(err)
+		}
+		for i, val := range want {
+			if got[i] != val {
+				t.Fatalf("row %d coordinate %d: got %g, want %g", i/e.hidden, i%e.hidden, got[i], val)
+			}
+		}
+	})
 	rounds := 0
 	for _, pattern := range [][]int{{220}, {198, 279, 1081}, {16, 11, 220, 17, 11, 220}} {
 		prompt := slices.Repeat(pattern, 16)
@@ -58,8 +95,8 @@ func TestSpillLookupGreedyParity(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Fatalf("lookup output %v, greedy %v", got, want)
 		}
-		if e.dVerifySplitO != 0 || e.dArgmaxBS1Vals != 0 {
-			t.Fatal("streamed verification allocated graph scratch")
+		if e.dBLMOut != 0 || e.dVerifySplitO != 0 || e.dArgmaxBS1Vals != 0 || fast.GPUUsedMiB != base.GPUUsedMiB {
+			t.Fatal("streamed verification allocated device scratch")
 		}
 		rounds += fast.SpecRounds
 	}

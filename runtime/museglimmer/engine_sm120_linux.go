@@ -1388,10 +1388,20 @@ func (e *SM120Engine) runLayersGPU(tokenID int) error {
 		return nil
 	}
 
-	// Fallback path when any layer spills to CPU.
+	if err := e.runStagedRows(e.dX, 1); err != nil {
+		return err
+	}
+	e.seqLen++
+	return nil
+}
+
+// runStagedRows shares each layer upload across the proposed tokens. Keep
+// the scalar decode kernels and causal KV order for every row. The prefill
+// kernels use different reductions that can change the greedy winner.
+func (e *SM120Engine) runStagedRows(base uint64, count int) error {
 	h32, q32, kv32, i32, one32, zero32 := int32(e.hidden), int32(e.qDim), int32(e.kvDim), int32(e.inter), int32(1), int32(0)
 	nQ32, nKV32, hd32 := int32(e.nQ), int32(e.nKV), int32(e.headDim)
-	pos32, seq32 := int32(e.seqLen), int32(e.seqLen+1)
+
 	maxSlots32, sw32 := int32(e.maxFullSlots), int32(e.slidingWindow)
 	preEps := float32(e.cfg.TextConfig.RMSNormEps)
 	postEps := float32(e.cfg.TextConfig.PostNormEps)
@@ -1405,22 +1415,18 @@ func (e *SM120Engine) runLayersGPU(tokenID int) error {
 	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
 	var nullPtr uint64
 
-	if err := e.launch(e.ops.kRMSNorm, 1, 1, 256,
-		unsafe.Pointer(&e.dX), unsafe.Pointer(&nullPtr), unsafe.Pointer(&e.dX),
-		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
-		return err
+	for row := range count {
+		x := base + uint64(row*e.hidden*4)
+		if err := e.launch(e.ops.kRMSNorm, 1, 1, 256,
+			unsafe.Pointer(&x), unsafe.Pointer(&nullPtr), unsafe.Pointer(&x),
+			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
+			return err
+		}
 	}
 	hBlocks := uint32((e.hidden + 15) / 16)
 	iBlocks := uint32((e.inter + 15) / 16)
-	for li := range e.layers {
-		dl := &e.devLayers[li]
-		if !dl.onGPU {
-			var serr error
-			dl, serr = e.stageSpillWeights(&e.layers[li], dl)
-			if serr != nil {
-				return serr
-			}
-		}
+	step := func(dl *devLayer, x uint64, pos int) error {
+		pos32, seq32 := int32(pos), int32(pos+1)
 		isSlid32 := int32(0)
 		if dl.isSliding {
 			isSlid32 = 1
@@ -1428,7 +1434,7 @@ func (e *SM120Engine) runLayersGPU(tokenID int) error {
 		ropeT := dl.ropeTheta
 		mgs, mus, mds := dl.mlpGate.scale2, dl.mlpUp.scale2, dl.mlpDown.scale2
 		if err := e.launch(e.ops.kRMSNorm, 1, 1, 256,
-			unsafe.Pointer(&e.dX), unsafe.Pointer(&dl.inputNorm), unsafe.Pointer(&e.dNorm),
+			unsafe.Pointer(&x), unsafe.Pointer(&dl.inputNorm), unsafe.Pointer(&e.dNorm),
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
 			return err
 		}
@@ -1477,12 +1483,12 @@ func (e *SM120Engine) runLayersGPU(tokenID int) error {
 			return err
 		}
 		if err := e.launch(e.ops.kPostAdd, 1, 1, 256,
-			unsafe.Pointer(&e.dOutH), unsafe.Pointer(&dl.postAttnNorm), unsafe.Pointer(&e.dX),
+			unsafe.Pointer(&e.dOutH), unsafe.Pointer(&dl.postAttnNorm), unsafe.Pointer(&x),
 			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
 			return err
 		}
 		if err := e.launch(e.ops.kRMSNorm, 1, 1, 256,
-			unsafe.Pointer(&e.dX), unsafe.Pointer(&dl.preFFNNorm), unsafe.Pointer(&e.dNorm),
+			unsafe.Pointer(&x), unsafe.Pointer(&dl.preFFNNorm), unsafe.Pointer(&e.dNorm),
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
 			return err
 		}
@@ -1509,12 +1515,28 @@ func (e *SM120Engine) runLayersGPU(tokenID int) error {
 			return err
 		}
 		if err := e.launch(e.ops.kPostAdd, 1, 1, 256,
-			unsafe.Pointer(&e.dOutH), unsafe.Pointer(&dl.postFFNNorm), unsafe.Pointer(&e.dX),
+			unsafe.Pointer(&e.dOutH), unsafe.Pointer(&dl.postFFNNorm), unsafe.Pointer(&x),
 			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
 			return err
 		}
+		return nil
 	}
-	e.seqLen++
+	for li := range e.layers {
+		dl := &e.devLayers[li]
+		if !dl.onGPU {
+			var serr error
+			dl, serr = e.stageSpillWeights(&e.layers[li], dl)
+			if serr != nil {
+				return serr
+			}
+		}
+		for row := range count {
+			if err := step(dl, base+uint64(row*e.hidden*4), e.seqLen+row); err != nil {
+				return err
+			}
+		}
+	}
+
 	runtime.KeepAlive(h32)
 	runtime.KeepAlive(q32)
 	runtime.KeepAlive(kv32)
@@ -1524,8 +1546,6 @@ func (e *SM120Engine) runLayersGPU(tokenID int) error {
 	runtime.KeepAlive(nQ32)
 	runtime.KeepAlive(nKV32)
 	runtime.KeepAlive(hd32)
-	runtime.KeepAlive(pos32)
-	runtime.KeepAlive(seq32)
 	runtime.KeepAlive(maxSlots32)
 	runtime.KeepAlive(sw32)
 	runtime.KeepAlive(preEps)
@@ -1739,11 +1759,6 @@ func (e *SM120Engine) canSpeculate(opts GenerateOptions, greedy bool) bool {
 }
 
 func (e *SM120Engine) ensureVerifyBuffers() error {
-	// Multi-slot generation also uses the split and argmax scratch.
-	return e.ensureVerifyWorkspace(true)
-}
-
-func (e *SM120Engine) ensureVerifyWorkspace(split bool) error {
 	allocLazy := func(dst *uint64, n int) error {
 		if *dst != 0 {
 			return nil
@@ -1756,11 +1771,6 @@ func (e *SM120Engine) ensureVerifyWorkspace(split bool) error {
 	}
 	if err := allocLazy(&e.dBLMOut, glimmerMaxBatch*e.vocab*4); err != nil {
 		return err
-	}
-	// The streamed path uses kArgmaxBatch, with no splits or graph scratch.
-	if !split {
-		e.stats.GPUUsedMiB = float64(e.gpuUsedB) / (1024 * 1024)
-		return nil
 	}
 	if err := allocLazy(&e.dVerifySplitM, glimmerMaxBatch*e.nQ*glimmerVerifySplits*4); err != nil {
 		return err
@@ -2000,11 +2010,46 @@ func (e *SM120Engine) ensureVerifyGraph8() uintptr {
 	return exec
 }
 
-// runVerifyBatchGPU executes 2 <= B <= 8 tokens through the 52-layer _b8 Tensor Core
-// verifier (using fixed B=8 CUDA Graph when available) and returns B greedy predictions.
+// verifyStaged returns the accepted prefix and the next greedy token.
+// The input starts with the committed anchor followed by up to seven guesses.
+func (e *SM120Engine) verifyStaged(tokens []int) ([]int, error) {
+	if len(tokens) < 1 || len(tokens) > glimmerMaxBatch {
+		return nil, fmt.Errorf("invalid staged verification batch size %d", len(tokens))
+	}
+	for i, tok := range tokens {
+		if err := e.dequantEmbedRow(e.bxBuf[i*e.hidden:(i+1)*e.hidden], tok); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.htoDStream(0, e.dBX, unsafe.Pointer(&e.bxBuf[0]), uintptr(len(tokens)*e.hidden*4)); err != nil {
+		return nil, err
+	}
+	if err := e.runStagedRows(e.dBX, len(tokens)); err != nil {
+		return nil, err
+	}
+	// Stop projecting after the first rejection. The caller commits only
+	// the accepted prefix and the new greedy winner.
+	out := make([]int, 0, len(tokens))
+	for i := range tokens {
+		id, err := e.runLMHeadFromRow(e.dBX+uint64(i*e.hidden*4), true, false)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+		if i+1 < len(tokens) && id != tokens[i+1] {
+			break
+		}
+	}
+	return out, nil
+}
+
+// runVerifyBatchGPU predicts through the first mismatch or the whole batch.
 func (e *SM120Engine) runVerifyBatchGPU(tokens []int) ([]int, error) {
+	if e.cpuLayers > 0 {
+		return e.verifyStaged(tokens)
+	}
 	B := len(tokens)
-	if err := e.ensureVerifyWorkspace(e.cpuLayers == 0); err != nil {
+	if err := e.ensureVerifyBuffers(); err != nil {
 		return nil, err
 	}
 	if g := e.ensureVerifyGraph8(); g != 0 {
@@ -2069,6 +2114,10 @@ func (e *SM120Engine) runVerifyBatchGPU(tokens []int) ([]int, error) {
 // runLMHeadGPU runs finalNorm + lm_head (assuming dNorm already populated when
 // using the fused decode path, or computing finalNorm when normReady=false).
 func (e *SM120Engine) runLMHeadGPU(greedy bool, normReady bool) (int, error) {
+	return e.runLMHeadFromRow(e.dX, greedy, normReady)
+}
+
+func (e *SM120Engine) runLMHeadFromRow(x uint64, greedy, normReady bool) (int, error) {
 	h32, one32, zero32 := int32(e.hidden), int32(1), int32(0)
 	preEps := float32(e.cfg.TextConfig.RMSNormEps)
 	outMult := float32(e.cfg.TextConfig.OutputMultiplier)
@@ -2079,7 +2128,7 @@ func (e *SM120Engine) runLMHeadGPU(greedy bool, normReady bool) (int, error) {
 
 	if !normReady {
 		if err := e.launch(e.ops.kRMSNorm, 1, 1, 256,
-			unsafe.Pointer(&e.dX), unsafe.Pointer(&e.dFinalNorm), unsafe.Pointer(&e.dNorm),
+			unsafe.Pointer(&x), unsafe.Pointer(&e.dFinalNorm), unsafe.Pointer(&e.dNorm),
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&zero32)); err != nil {
 			return 0, err
 		}
@@ -2453,10 +2502,10 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	var specRounds, specProposed, specAccepted, specCommitted int
 	canSpec := e.canSpeculate(opts, greedy)
 	// Fall back to ordinary greedy decode if the optional workspace does not fit.
-	if canSpec {
-		if verr := e.ensureVerifyWorkspace(e.cpuLayers == 0); verr != nil {
+	if canSpec && e.cpuLayers == 0 {
+		if verr := e.ensureVerifyBuffers(); verr != nil {
 			canSpec = false
-		} else if e.cpuLayers == 0 {
+		} else {
 			_ = e.ensureVerifyGraph8()
 		}
 	}
@@ -2479,6 +2528,11 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			// Safe sliding-window check: never let speculative KV writes overwrite live ring entries!
 			if canSpec && rem >= 2 && e.seqLen+glimmerMaxBatch <= e.slidingWindow && e.seqLen+glimmerMaxBatch <= e.maxFullSlots {
 				maxDraft := glimmerMaxBatch - 1
+				if e.cpuLayers > 0 {
+					// Limit wasted compute on cold lookups. Long matches
+					// earn longer drafts within the same generation.
+					maxDraft = min(maxDraft, 2+specAccepted/max(1, specRounds))
+				}
 				if rem-1 < maxDraft {
 					maxDraft = rem - 1
 				}
