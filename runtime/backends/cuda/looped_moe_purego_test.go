@@ -7,6 +7,7 @@ import (
 	"context"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"testing"
 	"unsafe"
@@ -120,7 +121,7 @@ func loopedHostQ4MatVec(p backend.Q4Projection, x []float32) []float32 {
 			for j := 0; j < 64; j++ {
 				col := g*64 + j
 				b := p.Codes[r*p.Cols/2+col/2]
-				nib := int(b&15)
+				nib := int(b & 15)
 				if col&1 != 0 {
 					nib = int(b >> 4)
 				}
@@ -135,10 +136,15 @@ func loopedHostQ4MatVec(p backend.Q4Projection, x []float32) []float32 {
 
 func newLoopedTestGPU(t *testing.T, format string, capacity, passes int) *ResidentExperts {
 	t.Helper()
+	return newLoopedTestVocab(t, format, capacity, passes, 8)
+}
+
+func newLoopedTestVocab(t testing.TB, format string, capacity, passes, vocabRows int) *ResidentExperts {
+	t.Helper()
 	if os.Getenv("EOS_TEST_LOOPED_MOE_CUDA") != "1" {
 		t.Skip("set EOS_TEST_LOOPED_MOE_CUDA=1 on a CUDA device")
 	}
-	const hidden, width, topK, layers, experts, vocabRows = 64, 64, 1, 2, 1, 8
+	const hidden, width, topK, layers, experts = 64, 64, 1, 2, 1
 	packing := backend.ExpertQ4
 	m, err := NewResidentExperts(context.Background(), 0, hidden, width, topK, layers, experts, packing, turboquant.QuantizerSpec{},
 		func(_ int, down bool) ([]byte, error) {
@@ -176,9 +182,9 @@ func newLoopedTestGPU(t *testing.T, format string, capacity, passes int) *Reside
 		return backend.LoopedLayerDenseWeightsQ4{
 			Layer: idx, Heads: 2, KVHeads: 1, HeadDim: 32, DRel: 16, RelExtent: 8,
 			SConvKernel: 2, ConvKernel: 2, Sliding: idx == 1, SlidingWindow: 16,
-			WQ: loopedTestQ4(64, 64, idx), WK: loopedTestQ4(32, 64, idx + 1),
-			WV: loopedTestQ4(32, 64, idx + 2), WR: loopedTestQ4(32, 64, idx + 3),
-			GateAttn: loopedTestQ4(64, 64, idx + 4), WO: loopedTestQ4(64, 64, idx + 5),
+			WQ: loopedTestQ4(64, 64, idx), WK: loopedTestQ4(32, 64, idx+1),
+			WV: loopedTestQ4(32, 64, idx+2), WR: loopedTestQ4(32, 64, idx+3),
+			GateAttn: loopedTestQ4(64, 64, idx+4), WO: loopedTestQ4(64, 64, idx+5),
 			RouterF32: func() []float32 {
 				v := make([]float32, hidden)
 				v[0] = 0.1
@@ -363,5 +369,73 @@ func TestLoopedCUDABoundedCheckpoint(t *testing.T) {
 				t.Fatal("accepted a branch longer than its checkpoint")
 			}
 		})
+	}
+}
+
+// The models have identical layers and the same first eight vocabulary rows.
+// Vary the logits buffer to force direct copies, partial batches and one batch.
+func TestLoopedCUDATraceCopies(t *testing.T) {
+	for _, format := range []string{"fp32", "q4"} {
+		t.Run(format, func(t *testing.T) {
+			const passes = 3
+			var want []*backend.LoopedTokenTraceData
+			var wantLogits [][]float32
+			for _, vocab := range []int{8, 257, 8192} {
+				m := newLoopedTestVocab(t, format, 17, passes, vocab)
+				for i, cfg := range []struct {
+					min, passes int
+					attn        bool
+				}{{0, passes, true}, {2, passes, true}, {0, 1, false}, {4, passes, false}} {
+					row := make([]float32, 64)
+					for j := range row {
+						row[j] = float32((i*3+j*13)%19-9) / 9
+					}
+					logits := make([]float32, vocab)
+					trace, err := m.ForwardLoopedTokenTraceGPU(row, true, logits, cfg.passes, cfg.min, cfg.attn)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if vocab == 8 {
+						want = append(want, trace)
+						wantLogits = append(wantLogits, logits)
+						continue
+					}
+					if !slices.Equal(logits[:8], wantLogits[i]) || !reflect.DeepEqual(trace, want[i]) {
+						t.Fatalf("vocab %d token %d changed the trace or logits", vocab, i)
+					}
+					for _, l := range trace.Layers {
+						if len(l.Input) != cap(l.Input) || len(l.Output) != cap(l.Output) {
+							t.Fatal("appending to a trace would overwrite a neighboring snapshot")
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkLoopedCUDAActivationTrace(b *testing.B) {
+	const vocab = 8192
+	m := newLoopedTestVocab(b, "q4", 32, 3, vocab)
+	row := make([]float32, 64)
+	for i := range row {
+		row[i] = float32(i%7-3) / 3
+	}
+	logits := make([]float32, vocab)
+	step := func() {
+		if _, err := m.ForwardLoopedTokenTraceGPU(row, true, logits, 3, 2, true); err != nil {
+			b.Fatal(err)
+		}
+	}
+	step()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if i%32 == 0 {
+			if err := m.ResetLoopedStateGPU(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		step()
 	}
 }

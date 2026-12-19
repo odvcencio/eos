@@ -71,7 +71,7 @@ func assertMaxAbsRel(t *testing.T, name string, got, want []float32, maxAbsTol, 
 	return maxAbs, maxRel
 }
 
-func uploadAsBF16(t *testing.T, k *FastKernels, data []float32) uint64 {
+func uploadAsBF16(t testing.TB, k *FastKernels, data []float32) uint64 {
 	t.Helper()
 	f32Ptr, err := k.UploadF32(data)
 	if err != nil {
@@ -255,7 +255,7 @@ func TestFastTransformerMatMulParity(t *testing.T) {
 	}
 }
 
-func requireFastKernels(t *testing.T) *FastKernels {
+func requireFastKernels(t testing.TB) *FastKernels {
 	t.Helper()
 	rt, err := newDeviceRuntime()
 	if err != nil || rt == nil {

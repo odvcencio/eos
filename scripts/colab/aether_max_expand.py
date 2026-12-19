@@ -39,6 +39,10 @@ INCIDENTS = "incidents"
 SCHEMAS[INCIDENTS] = (("a_when", "b_tracking", "c_lead"), ("symbol", "date", "ticket", "person"))
 DOMAINS[INCIDENTS] = {"failure": ("outage", "incident", "responder"),
                       "maintenance": ("downtime", "change", "engineer")}
+LOGISTICS = "logistics"
+SCHEMAS[LOGISTICS] = (("a_operator", "b_route", "c_manifest"), ("date", "person", "symbol", "ticket"))
+DOMAINS[LOGISTICS] = {"freight": ("driver", "depot", "shipment"),
+                      "warehouse": ("picker", "aisle", "order")}
 ORIGINAL = ("software", "operations")
 
 LAYOUTS = {
@@ -63,10 +67,18 @@ def entities(name, split):
     symbols = [a + "." + b for a in "audit binary cargo change depot event fleet guard host issues jobs kit ledger mail panel queue".split()
                for b in "accept check collect confirm deliver expand inspect load notify open put queue read rotate submit verify".split()]
     dates = [(datetime.date(2040, 1, 1) + datetime.timedelta(days=i)).isoformat() for i in range(800)]
-    # Keep both earlier partitions byte-identical. The third schema uses
-    # a separate vocabulary and a different chain of entity types.
-    if name == INCIDENTS:
-        offset -= len(ORIGINAL) * (TRAIN + VALID + TEST)
+    # The original two domains share a vocabulary. Each later domain
+    # partitions its own vocabulary starting at zero.
+    if name == LOGISTICS:
+        offset %= TRAIN + VALID + TEST
+        names = [a + " " + b for a in "Anya Joel Vera Miles Rosa Raul Sara Rory Hugo Neil Nora Gwen".split()
+                 for b in "Lowe Byrd Grant Nash Webb Page Reese Burt Wade Bell West Hope".split()]
+        symbols = [a + "." + b for a in "rail gate dock wharf crate train truck rack lift cart belt store".split()
+                   for b in "west east south north pack sort load stack send hold move scan".split()]
+        dates = [(datetime.date(2062, 1, 1) + datetime.timedelta(days=i)).isoformat() for i in range(256)]
+        refs = [f"LG-{i}" for i in range(1000, 9000)]
+    elif name == INCIDENTS:
+        offset %= TRAIN + VALID + TEST
         names = [a + " " + b for a in "Rina Brett Jude Amir Liv Flynn Arun Adi Teo Gus Lily Mona".split()
                  for b in "Davis Baird May Long Fry Park Chen Diaz Kirk Lin Neal Tran".split()]
         symbols = [a + "." + b for a in "alerts timer broker search billing traces edge mirror api docs log runner".split()
@@ -243,7 +255,9 @@ def prior(path):
 
 
 def schemas(args):
-    return tuple(SCHEMAS) if args.incidents else ORIGINAL
+    if args.logistics:
+        return (*ORIGINAL, INCIDENTS, LOGISTICS)
+    return (*ORIGINAL, INCIDENTS) if args.incidents else ORIGINAL
 
 
 def fit(args):
@@ -440,6 +454,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--banks", type=int, default=0)
     parser.add_argument("--incidents", action="store_true", help="add incident and maintenance chains, with replay")
+    parser.add_argument("--logistics", action="store_true", help="add date-led logistics chains and replay all earlier domains")
     parser.add_argument("--control", type=Path, help="prior semantic adapter for both warm start and evaluation")
     parser.add_argument("--replay", type=Path, help="optional states.jsonl from the original short teacher")
     parser.add_argument("--stage", choices=("all", "prepare", "trace", "fit", "evaluate"), default="all")

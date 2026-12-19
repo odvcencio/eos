@@ -3,6 +3,7 @@ package mistral
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"m31labs.dev/eos/runtime/backend"
@@ -12,11 +13,15 @@ import (
 // One bank holds all the projections of an expert. Admit and evict them
 // together. A hit later in this layer must survive every earlier miss.
 type expertBank struct {
-	planner    *moecache.Planner
-	slots      [][3]gpuWeight
-	staging    []byte
-	layers     map[int]int
-	parts      []matrixPart
+	planner *moecache.Planner
+	slots   [][3]gpuWeight
+	staging []byte
+	layers  map[int]int
+	parts   []matrixPart
+	// Only one batch may own the staging buffer and per-route slots.
+	fills      []expertFill
+	order      []int
+	busy       bool
 	size, topK int
 	mx         bool
 }
@@ -80,7 +85,7 @@ type deviceBatch struct {
 	g         *accelerator
 	plan      moecache.Plan
 	selection tokenSelection
-	entries   map[int]*expertFill
+	entries   []expertFill
 }
 type expertFill struct {
 	moecache.Assignment
@@ -94,6 +99,9 @@ type expertFill struct {
 
 func (g *accelerator) beginExperts(w *Weights, layer int, prefix string, scores, bias []float32) (*deviceBatch, error) {
 	b := &g.bank
+	if b.busy {
+		return nil, fmt.Errorf("mistral: previous expert batch still active")
+	}
 	if b.mx {
 		i, ok := b.layers[layer]
 		if !ok {
@@ -113,13 +121,18 @@ func (g *accelerator) beginExperts(w *Weights, layer int, prefix string, scores,
 	if err != nil {
 		return nil, err
 	}
-	a := &deviceBatch{g: g, plan: plan, selection: tokenSelection{ids: ids, weights: weights}, entries: make(map[int]*expertFill, len(ids))}
+	if b.fills == nil {
+		b.fills = make([]expertFill, b.topK)
+		b.order = make([]int, 0, b.topK)
+	}
+	b.busy = true
+	a := &deviceBatch{g: g, plan: plan, selection: tokenSelection{ids: ids, weights: weights, order: b.order}, entries: b.fills}
 	g.stats.ExpertHits += uint64(len(plan.Hits) * len(b.parts))
 	g.stats.ExpertMisses += uint64(len(plan.Misses) * len(b.parts))
 	g.stats.Evictions += uint64(len(plan.Evict))
 	for _, hit := range plan.Hits {
 		a.selection.order = append(a.selection.order, hit.Rows[0])
-		a.entries[hit.Key.Expert] = &expertFill{Assignment: hit, slot: &b.slots[hit.Slot]}
+		a.entries[hit.Rows[0]] = expertFill{Assignment: hit, slot: &b.slots[hit.Slot]}
 	}
 	// Reserve at most one 64 MiB window per decoder. Larger top-k sets
 	// reuse one additional expert buffer synchronously for their tail.
@@ -129,8 +142,8 @@ func (g *accelerator) beginExperts(w *Weights, layer int, prefix string, scores,
 	}
 	for i, miss := range plan.Misses {
 		a.selection.order = append(a.selection.order, miss.Rows[0])
-		e := &expertFill{Assignment: miss, base: fmt.Sprintf("%s.experts.%d", strings.TrimSuffix(prefix, "."), miss.Key.Expert)}
-		a.entries[miss.Key.Expert] = e
+		e := &a.entries[miss.Rows[0]]
+		*e = expertFill{Assignment: miss, base: fmt.Sprintf("%s.experts.%d", strings.TrimSuffix(prefix, "."), miss.Key.Expert)}
 		if miss.Admit {
 			e.slot = &b.slots[miss.Slot]
 		}
@@ -179,7 +192,13 @@ func (b *expertBank) read(w *Weights, e *expertFill) error {
 }
 
 func (a *deviceBatch) project(w *Weights, id int, kind string, x []float32) ([]float32, error) {
-	g, e := a.g, a.entries[id]
+	// Router IDs are distinct and top-k is small (4 or 10). Indexing by
+	// router row avoids a map and separate heap object for each expert.
+	row := slices.Index(a.selection.ids, id)
+	if row < 0 || row >= len(a.entries) {
+		return nil, fmt.Errorf("mistral: unknown or released GPU expert")
+	}
+	g, e := a.g, &a.entries[row]
 	b := &g.bank
 	idx, format := 0, 3
 	if b.mx {
@@ -191,7 +210,7 @@ func (a *deviceBatch) project(w *Weights, id int, kind string, x []float32) ([]f
 		idx = 1
 	}
 	p := b.parts[idx]
-	if e == nil || len(x) != p.cols {
+	if len(x) != p.cols {
 		return nil, fmt.Errorf("mistral: invalid expert request")
 	}
 	if e.Slot >= 0 && !e.Admit {
@@ -233,8 +252,12 @@ func (a *deviceBatch) project(w *Weights, id int, kind string, x []float32) ([]f
 
 // Reads borrow the decoder's host buffers, including on decode failure.
 func (a *deviceBatch) finish() error {
+	if a.entries == nil {
+		return nil
+	}
 	var err error
-	for _, e := range a.entries {
+	for i := range a.entries {
+		e := &a.entries[i]
 		if e.done != nil {
 			<-e.done
 		}
@@ -242,5 +265,9 @@ func (a *deviceBatch) finish() error {
 			err = errors.Join(err, a.g.bank.planner.Abort(e.Slot, e.Generation))
 		}
 	}
-	return errors.Join(err, a.g.bank.planner.Release(a.plan))
+	err = errors.Join(err, a.g.bank.planner.Release(a.plan))
+	clear(a.entries)
+	a.entries = nil
+	a.g.bank.busy = false
+	return err
 }

@@ -47,6 +47,17 @@ def student(teacher, shared):
     return model
 
 
+def training_schedule(config, step, steps):
+    """Use each physical block once during the first half of shared training."""
+    if config.loop_passes != 2:
+        raise ValueError("staged depth requires --shared")
+    if not 1 <= step <= steps:
+        raise ValueError("training step out of range")
+    if step <= steps // 2:
+        return tuple(range(config.num_layers))
+    return config.schedule()
+
+
 def batch(data, rng):
     # No replacement between sources. Both arms draw the same random windows.
     blocks = []
@@ -101,18 +112,22 @@ def evaluate(net):
 def train(args):
     if args.steps < 1:
         raise ValueError("expected positive number of steps")
+    if args.stage_depth and not args.shared:
+        raise ValueError("--stage-depth requires --shared")
     torch.manual_seed(SEED)
     rng = np.random.default_rng(SEED)
     teacher, _ = load_base(args.base)
     teacher.eval().requires_grad_(False)
     net = student(teacher, args.shared).train()
+    full_schedule = net.schedule
     out = args.out
     out.mkdir(parents=True, exist_ok=False)
     data = {name: np.memmap(OUT / f"{name}.bin", mode="r", dtype="<u2") for name in SOURCES}
     report = {
         "base": source_id(args.base),
         "params": sum(p.numel() for p in net.parameters()),
-        "schedule": net.schedule,
+        "schedule": full_schedule,
+        "one_pass_steps": args.steps // 2 if args.stage_depth else 0,
         "steps": args.steps,
         "seed": SEED,
         "lr": args.lr,
@@ -123,6 +138,7 @@ def train(args):
     print("start", report["params"], net.schedule, report["start"]["mean"], report["teacher"]["mean"])
     best = math.inf
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.05, fused=True)
+    # Torch guards the schedule tuple. Only two distinct schedules occur.
     loss_fn = objective if args.eager else torch.compile(objective, dynamic=False)
     sampling = torch.arange(0, LENGTH, 4, device="cuda")[None, :] + torch.arange(4, device="cuda")[:, None]
     start = time.monotonic()
@@ -133,6 +149,8 @@ def train(args):
         rate = args.lr * min(1.0, frac / 0.04) * (0.07 + 0.93 * 0.5 * (1 + math.cos(math.pi * frac)))
         opt.param_groups[0]["lr"] = rate
         opt.zero_grad(set_to_none=True)
+        if args.stage_depth:
+            net.schedule = training_schedule(net.config, i, args.steps)
         loss, hard = loss_fn(net, teacher, packed, sampling[i % 4])
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -146,12 +164,14 @@ def train(args):
                 raise FloatingPointError("nonfinite training loss")
             record = {
                 "step": i,
+                "training_layers": len(net.schedule),
                 "tokens": t,
                 "train_ce": round(train_loss, 6),
                 "tokens_s": int(t / (time.monotonic() - start)),
                 "peak_mib": torch.cuda.max_memory_allocated() >> 20,
             }
             if i % 1024 == 0 or i == args.steps:
+                net.schedule = full_schedule
                 dev = evaluate(net)
                 record["dev"] = dev
                 if dev["mean"] < best:
@@ -173,6 +193,7 @@ if __name__ == "__main__":
     ap.add_argument("--base", type=Path, default=Path("pretrained"))
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--shared", action="store_true")
+    ap.add_argument("--stage-depth", action="store_true", help="use a single pass for the first half of shared training")
     ap.add_argument("--steps", type=int, default=6144)
     ap.add_argument("--lr", type=float, default=0.00048)
     ap.add_argument("--eager", action="store_true")

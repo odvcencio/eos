@@ -2410,11 +2410,63 @@ func (ld *residentLoopedDevice) prepareLoopedAttention(l int, layer *loopedLayer
 	return inputs, nil
 }
 
-func (ld *residentLoopedDevice) forwardLayerGPU(l, pass int, msgPtr uint64, hasMsg bool) error {
-	return ld.forwardLayerGPUTrace(l, pass, msgPtr, hasMsg, false, false, nil)
+// The vocabulary head runs last. Until then its output buffer can hold
+// snapshots of small activations without allocating more device memory.
+// Enqueue each copy on the compute stream before its source is overwritten.
+// The model lock spans the entire trace, including the last readback.
+type loopedTraceCopies struct {
+	ld    *residentLoopedDevice
+	words int
+	parts []loopedTracePart
 }
 
-func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64, hasMsg, captureFull, captureAttn bool, out *backend.LoopedLayerTraceData) error {
+type loopedTracePart struct {
+	dst *[]float32
+	n   int
+}
+
+func (c *loopedTraceCopies) save(dst *[]float32, n int, src uint64) error {
+	m := c.ld.model
+	if n <= 0 || src == 0 || n > m.vocabRows || m.vocabRows < c.ld.hidden {
+		v, err := c.ld.downloadF32(n, src)
+		*dst = v
+		return err
+	}
+	if n > m.vocabRows-c.words {
+		if err := c.flush(); err != nil {
+			return err
+		}
+	}
+	if err := c.ld.copyFloats(m.vocabLogits+uint64(c.words)*4, src, n); err != nil {
+		return err
+	}
+	c.parts = append(c.parts, loopedTracePart{dst, n})
+	c.words += n
+	return nil
+}
+
+func (c *loopedTraceCopies) flush() error {
+	if c.words == 0 {
+		return nil
+	}
+	values, err := c.ld.downloadF32(c.words, c.ld.model.vocabLogits)
+	if err != nil {
+		return err
+	}
+	for _, p := range c.parts {
+		*p.dst = values[:p.n:p.n]
+		values = values[p.n:]
+	}
+	c.parts = c.parts[:0]
+	c.words = 0
+	return nil
+}
+
+func (ld *residentLoopedDevice) forwardLayerGPU(l, pass int, msgPtr uint64, hasMsg bool) error {
+	return ld.forwardLayerGPUTrace(l, pass, msgPtr, hasMsg, false, false, nil, nil)
+}
+
+func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64, hasMsg, captureFull, captureAttn bool, out *backend.LoopedLayerTraceData, copies *loopedTraceCopies) error {
 	m := ld.model
 	r := ld.model.r
 	layer := &ld.layers[l]
@@ -2464,13 +2516,9 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err := ld.applyLoRA(l, backend.MoETargetAttnK, inputs.k, ld.kProj, hidden, kvDim); err != nil {
 		return err
 	}
-	if out != nil && captureFull && captureAttn {
-		if slot.histS > 0 {
-			if v, cerr := ld.downloadF32(kvDim*slot.histS, slot.kConv); cerr != nil {
-				return cerr
-			} else {
-				out.PreKConv = v
-			}
+	if out != nil && captureFull && captureAttn && slot.histS > 0 {
+		if err := copies.save(&out.PreKConv, kvDim*slot.histS, slot.kConv); err != nil {
+			return err
 		}
 	}
 	if layer.sliding {
@@ -2498,13 +2546,9 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err := ld.applyLoRA(l, backend.MoETargetAttnV, inputs.v, ld.vProj, hidden, kvDim); err != nil {
 		return err
 	}
-	if out != nil && captureFull && captureAttn {
-		if slot.histS > 0 {
-			if v, cerr := ld.downloadF32(kvDim*slot.histS, slot.vConv); cerr != nil {
-				return cerr
-			} else {
-				out.PreVConv = v
-			}
+	if out != nil && captureFull && captureAttn && slot.histS > 0 {
+		if err := copies.save(&out.PreVConv, kvDim*slot.histS, slot.vConv); err != nil {
+			return err
 		}
 	}
 	if layer.sliding {
@@ -2725,19 +2769,15 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			{&out.Input, hidden, hIn},
 			{&out.Output, hidden, ld.hCur},
 		} {
-			v, cerr := ld.downloadF32(dl.n, dl.ptr)
-			if cerr != nil {
-				return cerr
+			if err := copies.save(dl.dst, dl.n, dl.ptr); err != nil {
+				return err
 			}
-			*dl.dst = v
 		}
 		if captureFull {
 			if layer.sliding {
-				v, cerr := ld.downloadF32(hidden, inputs.h)
-				if cerr != nil {
-					return cerr
+				if err := copies.save(&out.HAttn, hidden, inputs.h); err != nil {
+					return err
 				}
-				out.HAttn = v
 			}
 			for _, dl := range []struct {
 				dst *[]float32
@@ -2762,11 +2802,9 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 					*dl.dst = make([]float32, dl.n)
 					continue
 				}
-				v, cerr := ld.downloadF32(dl.n, dl.ptr)
-				if cerr != nil {
-					return cerr
+				if err := copies.save(dl.dst, dl.n, dl.ptr); err != nil {
+					return err
 				}
-				*dl.dst = v
 			}
 		}
 	}
@@ -3289,17 +3327,22 @@ func (m *ResidentExperts) ForwardLoopedTokenTraceGPU(embedRow []float32, compute
 		effectivePasses = 1
 	}
 	trace := &backend.LoopedTokenTraceData{Pos: ld.pos}
+	copies := loopedTraceCopies{ld: ld}
+	if computeLogits {
+		// Pending readbacks retain pointers into the layer array.
+		count := ld.numLayers + (effectivePasses-1)*(ld.loopEnd-ld.loopStart)
+		trace.Layers = make([]backend.LoopedLayerTraceData, count)
+	}
 	logicalIdx := 0
 	runLayer := func(l, pass int, msgPtr uint64, hasMsg bool) error {
 		var out *backend.LoopedLayerTraceData
 		captureFull := false
 		if computeLogits {
-			trace.Layers = append(trace.Layers, backend.LoopedLayerTraceData{Layer: l, Pass: pass})
-			out = &trace.Layers[len(trace.Layers)-1]
+			out = &trace.Layers[logicalIdx]
 			captureFull = logicalIdx >= minTraceLogical
 		}
 		logicalIdx++
-		return ld.forwardLayerGPUTrace(l, pass, msgPtr, hasMsg, captureFull, captureAttnState, out)
+		return ld.forwardLayerGPUTrace(l, pass, msgPtr, hasMsg, captureFull, captureAttnState, out, &copies)
 	}
 	// Traced tokens always use host-counter kernels (their untraced
 	// layers also pass out == nil); device counters are resynced from
@@ -3319,10 +3362,8 @@ func (m *ResidentExperts) ForwardLoopedTokenTraceGPU(embedRow []float32, compute
 			return err
 		}
 		if computeLogits {
-			if v, derr := ld.downloadF32(ld.hidden, ld.hCur); derr != nil {
-				return derr
-			} else {
-				trace.Hidden = v
+			if err := copies.save(&trace.Hidden, ld.hidden, ld.hCur); err != nil {
+				return err
 			}
 		}
 		for l := 0; l < ld.loopStart; l++ {
@@ -3377,18 +3418,17 @@ func (m *ResidentExperts) ForwardLoopedTokenTraceGPU(embedRow []float32, compute
 		} else if err := ld.copyFloats(ld.finalBuf, ld.hCur, ld.hidden); err != nil {
 			return err
 		}
-		if v, derr := ld.downloadF32(ld.hidden, ld.finalBuf); derr != nil {
-			return derr
-		} else {
-			trace.Final = v
+		if err := copies.save(&trace.Final, ld.hidden, ld.finalBuf); err != nil {
+			return err
 		}
 		if err := ld.rmsWeighted(ld.finalBuf, ld.finalNorm, ld.normBuf, ld.hidden); err != nil {
 			return err
 		}
-		if v, derr := ld.downloadF32(ld.hidden, ld.normBuf); derr != nil {
-			return derr
-		} else {
-			trace.Normed = v
+		if err := copies.save(&trace.Normed, ld.hidden, ld.normBuf); err != nil {
+			return err
+		}
+		if err := copies.flush(); err != nil {
+			return err
 		}
 		if err := ld.launchQ4Matvec(m.vocabWeights, ld.normBuf, m.vocabLogits, vocabRows, ld.hidden, 0); err != nil {
 			return err

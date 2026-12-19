@@ -1,7 +1,6 @@
 package mistral
 
 import (
-	"container/heap"
 	"fmt"
 	"math"
 	"slices"
@@ -19,7 +18,7 @@ type nanoMQA struct {
 	attend func(q, k, v []float32, positions []int) ([]float32, error)
 
 	// Reuse selection and softmax scratch across heads and tokens.
-	candidates       nanoHeap
+	candidates       []nanoCandidate
 	positions        []int
 	logits, weighted []float64
 }
@@ -94,19 +93,6 @@ func (c nanoCandidate) worse(other nanoCandidate) bool {
 	return c.score < other.score || c.score == other.score && c.pos > other.pos
 }
 
-type nanoHeap []nanoCandidate
-
-func (h nanoHeap) Len() int           { return len(h) }
-func (h nanoHeap) Less(i, j int) bool { return h[i].worse(h[j]) }
-func (h nanoHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *nanoHeap) Push(x any)        { *h = append(*h, x.(nanoCandidate)) }
-func (h *nanoHeap) Pop() any {
-	n := len(*h) - 1
-	x := (*h)[n]
-	*h = (*h)[:n]
-	return x
-}
-
 func nanoDot(x, y []float32) float64 {
 	var sum float64
 	for i, v := range x {
@@ -115,31 +101,58 @@ func nanoDot(x, y []float32) float64 {
 	return sum
 }
 
+// Each index head scores the same key. Interleave four independent dot
+// products so the key is loaded and converted once, without changing the
+// accumulation order within a head or between heads.
+func nanoIndexScore(iq, key, weights []float32) float64 {
+	d := len(key)
+	var score float64
+	for len(weights) >= 4 {
+		q0, q1, q2, q3 := iq[:d], iq[d:2*d], iq[2*d:3*d], iq[3*d:4*d]
+		var s0, s1, s2, s3 float64
+		for i, v := range key {
+			k := float64(v)
+			s0 += float64(q0[i]) * k
+			s1 += float64(q1[i]) * k
+			s2 += float64(q2[i]) * k
+			s3 += float64(q3[i]) * k
+		}
+		for i, dot := range [4]float64{s0, s1, s2, s3} {
+			if dot > 0 {
+				score += float64(weights[i]) * dot
+			}
+		}
+		iq, weights = iq[4*d:], weights[4:]
+	}
+	for h, weight := range weights {
+		if dot := nanoDot(iq[h*d:(h+1)*d], key); dot > 0 {
+			score += float64(weight) * dot
+		}
+	}
+	return score
+}
+
 func (a *nanoMQA) selectPositions(iq, indexKeys, iw []float32) []int {
 	if a.candidates == nil {
-		a.candidates = make(nanoHeap, a.topK)
+		a.candidates = make([]nanoCandidate, a.topK)
 		a.positions = make([]int, a.topK)
 	}
 	for pos := 0; pos <= a.length; pos++ {
 		key := indexKeys[pos*a.indexDim : (pos+1)*a.indexDim]
-		var score float64
-		for h, weight := range iw {
-			query := iq[h*a.indexDim : (h+1)*a.indexDim]
-			if dot := nanoDot(query, key); dot > 0 {
-				score += float64(weight) * dot
-			}
-		}
+		score := nanoIndexScore(iq, key, iw)
 		// The common positive scale 1/sqrt(indexDim*indexHeads) cannot
 		// affect ranking. Heapify the first K once, then replace in place.
 		c := nanoCandidate{pos, score}
 		if pos < a.topK {
 			a.candidates[pos] = c
 			if pos+1 == a.topK {
-				heap.Init(&a.candidates)
+				for i := a.topK/2 - 1; i >= 0; i-- {
+					a.siftDown(i)
+				}
 			}
 		} else if a.candidates[0].worse(c) {
 			a.candidates[0] = c
-			heap.Fix(&a.candidates, 0)
+			a.siftDown(0)
 		}
 	}
 	for i, c := range a.candidates {
@@ -148,6 +161,26 @@ func (a *nanoMQA) selectPositions(iq, indexKeys, iw []float32) []int {
 	// Match the chronological reduction order of masked attention.
 	slices.Sort(a.positions)
 	return a.positions
+}
+
+// siftDown maintains the worst retained candidate at the root without
+// interface dispatch or the temporary values used by container/heap.
+func (a *nanoMQA) siftDown(root int) {
+	n := a.topK
+	for {
+		child := root*2 + 1
+		if child >= n {
+			return
+		}
+		if child+1 < n && a.candidates[child+1].worse(a.candidates[child]) {
+			child++
+		}
+		if !a.candidates[child].worse(a.candidates[root]) {
+			return
+		}
+		a.candidates[root], a.candidates[child] = a.candidates[child], a.candidates[root]
+		root = child
+	}
 }
 
 func (a *nanoMQA) attendCPU(q, keys, values []float32, positions []int) []float32 {

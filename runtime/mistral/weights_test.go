@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-func putWeightFile(t *testing.T, dir, name, header string, data []byte) {
+func putWeightFile(t testing.TB, dir, name, header string, data []byte) {
 	t.Helper()
 	f, err := os.Create(filepath.Join(dir, name))
 	if err != nil {
@@ -31,7 +31,7 @@ func putWeightFile(t *testing.T, dir, name, header string, data []byte) {
 	}
 }
 
-func openTestWeights(t *testing.T, dir string) *Weights {
+func openTestWeights(t testing.TB, dir string) *Weights {
 	t.Helper()
 	w, err := OpenWeights(dir)
 	if err != nil {

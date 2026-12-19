@@ -259,3 +259,7 @@ We inspected the [Inkling 2 Mini Base checkpoint](https://huggingface.co/thinkin
 - The small language models handle specific short-answer skills much better than open-domain questions. They can generate plausible false answers and choose an incorrect note. These are experimental models. There is no automatic change to the production default.
 
 Model and dataset revisions are recorded for reproducibility. Review the upstream terms before redistributing artifacts or data.
+
+### Train a shared decoder in two stages
+
+To try a shorter first stage, run `python3 depth.py --base pretrained --out staged --shared --stage-depth` with the prepared corpora. For the first half of training, the student visits each of its seven layers once. It then repeats the middle three layers for ten visits. Validation and export always use all ten visits. Compare against `--shared` alone with the same steps, seed and base. For an even number of steps this cuts student layer visits by 15%. The teacher, output projection and optimizer still run at each step.
