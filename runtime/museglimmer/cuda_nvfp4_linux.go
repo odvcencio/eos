@@ -58,45 +58,50 @@ type LayerBenchResult struct {
 }
 
 type nvfp4Driver struct {
-	init    func(uint32) int32
-	device  func(*int32, int32) int32
-	attr    func(*int32, int32, int32) int32
-	name    func(*byte, int32, int32) int32
-	retain  func(*uintptr, int32) int32
-	release func(int32) int32
-	push    func(uintptr) int32
-	pop     func(*uintptr) int32
-	memInfo func(*uintptr, *uintptr) int32
-	alloc   func(*uint64, uintptr) int32
-	free    func(uint64) int32
-	htoD    func(uint64, unsafe.Pointer, uintptr) int32
-	dtoH    func(unsafe.Pointer, uint64, uintptr) int32
+	init      func(uint32) int32
+	device    func(*int32, int32) int32
+	attr      func(*int32, int32, int32) int32
+	name      func(*byte, int32, int32) int32
+	retain    func(*uintptr, int32) int32
+	release   func(int32) int32
+	push      func(uintptr) int32
+	pop       func(*uintptr) int32
+	memInfo   func(*uintptr, *uintptr) int32
+	alloc     func(*uint64, uintptr) int32
+	free      func(uint64) int32
+	htoD      func(uint64, unsafe.Pointer, uintptr) int32
+	dtoH      func(unsafe.Pointer, uint64, uintptr) int32
 	dtoD      func(uint64, uint64, uintptr) int32
 	memsetD32 func(uint64, uint32, uintptr) int32
 	hasMemset bool
-	load    func(*uintptr, unsafe.Pointer) int32
-	fn      func(*uintptr, uintptr, *byte) int32
-	unload  func(uintptr) int32
-	launch  func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, *unsafe.Pointer, uintptr) int32
-	sync    func() int32
+	load      func(*uintptr, unsafe.Pointer) int32
+	fn        func(*uintptr, uintptr, *byte) int32
+	unload    func(uintptr) int32
+	launch    func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, *unsafe.Pointer, uintptr) int32
+	sync      func() int32
 
 	// Optional CUDA Stream / Graph / Pinned Host Memory symbols.
-	streamCreate  func(*uintptr, uint32) int32
-	streamDestroy func(uintptr) int32
-	streamSync    func(uintptr) int32
-	beginCapture  func(uintptr, int32) int32
-	endCapture    func(uintptr, *uintptr) int32
-	graphInst     func(*uintptr, uintptr, uint64) int32
-	graphDestroy  func(uintptr) int32
-	graphLaunch   func(uintptr, uintptr) int32
-	graphExecDest func(uintptr) int32
-	htoDAsync     func(uint64, unsafe.Pointer, uintptr, uintptr) int32
-	dtoHAsync     func(unsafe.Pointer, uint64, uintptr, uintptr) int32
-	hostAlloc     func(*unsafe.Pointer, uintptr, uint32) int32
-	hostFree      func(unsafe.Pointer) int32
-	hasGraphs     bool
-	hasPinned     bool
-	hasDtoD       bool
+	streamCreate    func(*uintptr, uint32) int32
+	streamDestroy   func(uintptr) int32
+	streamSync      func(uintptr) int32
+	beginCapture    func(uintptr, int32) int32
+	endCapture      func(uintptr, *uintptr) int32
+	graphInst       func(*uintptr, uintptr, uint64) int32
+	graphDestroy    func(uintptr) int32
+	graphLaunch     func(uintptr, uintptr) int32
+	graphExecDest   func(uintptr) int32
+	htoDAsync       func(uint64, unsafe.Pointer, uintptr, uintptr) int32
+	dtoHAsync       func(unsafe.Pointer, uint64, uintptr, uintptr) int32
+	hostAlloc       func(*unsafe.Pointer, uintptr, uint32) int32
+	hostFree        func(unsafe.Pointer) int32
+	hasGraphs       bool
+	hasPinned       bool
+	hasDtoD         bool
+	eventCreate     func(*uintptr, uint32) int32
+	eventDestroy    func(uintptr) int32
+	eventRecord     func(uintptr, uintptr) int32
+	streamWaitEvent func(uintptr, uintptr, uint32) int32
+	hasEvents       bool
 }
 
 type CUDANVFP4Runner struct {
@@ -221,6 +226,24 @@ func openDriver(device int) (uintptr, nvfp4Driver, int32, CUDAHardwareInfo, erro
 		purego.RegisterFunc(s.ptr, addr)
 	}
 	d.hasPinned = pinOK
+	eventOK := true
+	for _, s := range []struct {
+		name string
+		ptr  any
+	}{
+		{"cuEventCreate", &d.eventCreate},
+		{"cuEventDestroy_v2", &d.eventDestroy},
+		{"cuEventRecord", &d.eventRecord},
+		{"cuStreamWaitEvent", &d.streamWaitEvent},
+	} {
+		addr, e := purego.Dlsym(lib, s.name)
+		if e != nil {
+			eventOK = false
+			break
+		}
+		purego.RegisterFunc(s.ptr, addr)
+	}
+	d.hasEvents = eventOK
 	if e := cudaErr("cuInit", d.init(0)); e != nil {
 		_ = purego.Dlclose(lib)
 		return 0, d, 0, info, fmt.Errorf("%w: %v", ErrCUDAUnavailable, e)
