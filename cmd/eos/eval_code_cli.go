@@ -19,6 +19,10 @@ func runEvalCode(args []string) error {
 	fs.SetOutput(flag.CommandLine.Output())
 	modelPath := fs.String("model", "", "sealed .mll causal LM package path")
 	bundleDir := fs.String("bundle", "", "attested consumer bundle directory or eos-bundle.json path")
+	endpointURL := fs.String("endpoint", "", "OpenAI-compatible text generation endpoint URL")
+	endpointModel := fs.String("endpoint-model", "", "model name for --endpoint")
+	endpointAPI := fs.String("endpoint-api", "completions", "endpoint API mode: completions or chat")
+	tokenizerPath := fs.String("tokenizer", "", "HF tokenizer.json path (required with --endpoint)")
 	langRaw := fs.String("lang", "", "comma-separated languages to evaluate (e.g. go,python,typescript,rust)")
 	maxTasks := fs.Int("max-tasks", 0, "maximum benchmark tasks to evaluate (0 = all matching tasks)")
 	maxTokens := fs.Int("max-tokens", 32, "maximum new tokens generated per task")
@@ -45,6 +49,85 @@ func runEvalCode(args []string) error {
 	jsonOut := fs.Bool("json", false, "write JSON evaluation report")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	endpoint := strings.TrimSpace(*endpointURL)
+	if endpoint != "" {
+		checkpointFlag := ""
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "model", "bundle", "moe-dir":
+				checkpointFlag = f.Name
+			}
+		})
+		if checkpointFlag != "" {
+			return fmt.Errorf("--endpoint conflicts with --%s", checkpointFlag)
+		}
+		if strings.TrimSpace(*compareRef) != "" {
+			return fmt.Errorf("--compare-ref is not supported with --endpoint")
+		}
+		if strings.TrimSpace(*recurrentModel) != "" || *recurrentBanks != 0 || *pleWorkers != 0 || strings.TrimSpace(*moeNeedle) != "" {
+			return fmt.Errorf("recurrent MoE options and --needle are not supported with --endpoint")
+		}
+		if strings.ToLower(strings.TrimSpace(*moeSpeculative)) != "off" {
+			return fmt.Errorf("--speculative is not supported with --endpoint")
+		}
+		maxTokensVisited := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "max-tokens" {
+				maxTokensVisited = true
+			}
+		})
+		effectiveMaxTokens := *maxTokens
+		if !maxTokensVisited {
+			effectiveMaxTokens = 64
+		}
+		if effectiveMaxTokens < 1 {
+			return fmt.Errorf("invalid --max-tokens %d: want at least 1", effectiveMaxTokens)
+		}
+		if strings.TrimSpace(*endpointModel) == "" {
+			return fmt.Errorf("--endpoint-model is required with --endpoint")
+		}
+		if strings.TrimSpace(*tokenizerPath) == "" {
+			return fmt.Errorf("--tokenizer is required with --endpoint")
+		}
+		var endpointLanguages []string
+		if strings.TrimSpace(*langRaw) != "" {
+			for _, part := range strings.Split(*langRaw, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					endpointLanguages = append(endpointLanguages, p)
+				}
+			}
+		}
+		var endpointExecTasks []eosruntime.CodeExecTask
+		if strings.TrimSpace(*execTasksPath) != "" {
+			loaded, err := eosruntime.LoadCodeExecTasks(strings.TrimSpace(*execTasksPath))
+			if err != nil {
+				return fmt.Errorf("load --exec-tasks: %w", err)
+			}
+			endpointExecTasks = loaded
+		}
+		opts := eosruntime.LoopedCodeBenchOptions{
+			Languages: endpointLanguages, MaxTasks: *maxTasks, MaxGenTokens: effectiveMaxTokens, MaxSeqLen: *maxSeqLen,
+			Temperature: 0, ExecTasks: endpointExecTasks,
+			BaseReportPath: strings.TrimSpace(*baseReportPath), HostOnly: *hostOnly,
+		}
+		return evalCodeEndpointRun(endpoint, *endpointModel, *endpointAPI, *tokenizerPath, opts, *jsonOut)
+	}
+	if strings.TrimSpace(*endpointModel) != "" {
+		return fmt.Errorf("--endpoint-model requires --endpoint")
+	}
+	if strings.TrimSpace(*tokenizerPath) != "" {
+		return fmt.Errorf("--tokenizer requires --endpoint")
+	}
+	endpointAPIVisited := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "endpoint-api" {
+			endpointAPIVisited = true
+		}
+	})
+	if endpointAPIVisited {
+		return fmt.Errorf("--endpoint-api requires --endpoint")
 	}
 
 	if strings.TrimSpace(*modelPath) == "" && strings.TrimSpace(*bundleDir) == "" && strings.TrimSpace(*moeDir) == "" {

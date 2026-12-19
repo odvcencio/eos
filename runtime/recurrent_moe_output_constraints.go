@@ -15,6 +15,68 @@ func recurrentMoEDecodeOptions(raw json.RawMessage, dst any) error {
 	return dec.Decode(dst)
 }
 
+// recurrentMoEIngressValidateN accepts an absent or null n and n == 1. The
+// RecurrentMoE handlers return one choice per request, so a larger n would
+// otherwise be ignored without notice.
+func recurrentMoEIngressValidateN(raw json.RawMessage) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil || n != 1 {
+		return fmt.Errorf("n must be 1 for RecurrentMoE completions; use the TTC samples or best_of options to request multiple candidates")
+	}
+	return nil
+}
+
+// recurrentMoEIngressValidateTools rejects tool definitions that the chat
+// formatter would show the model but parseRecurrentMoEToolSchemas would skip:
+// every tool needs a name, names must be unique, and parameters, when given,
+// must be a JSON object. Like that parser, it accepts the OpenAI shape
+// ({"type":"function","function":{...}}) and the flat shape ({"name":...}),
+// and it does not restrict name characters, so dotted names such as
+// math.factorial keep working. Forced tool calls still apply the stricter
+// OpenAI name rule in recurrentMoEToolPattern.
+func recurrentMoEIngressValidateTools(tools []json.RawMessage) error {
+	seen := make(map[string]struct{}, len(tools))
+	for i, raw := range tools {
+		var tool struct {
+			Type     string `json:"type"`
+			Function struct {
+				Name       string          `json:"name"`
+				Parameters json.RawMessage `json:"parameters"`
+			} `json:"function"`
+			Name       string          `json:"name"`
+			Parameters json.RawMessage `json:"parameters"`
+		}
+		if err := json.Unmarshal(raw, &tool); err != nil {
+			return fmt.Errorf("tool %d must be a JSON object: %w", i, err)
+		}
+		if tool.Type != "" && tool.Type != "function" {
+			return fmt.Errorf("tool %d has type %q; only function tools are supported", i, tool.Type)
+		}
+		name, parameters := tool.Function.Name, tool.Function.Parameters
+		if name == "" {
+			name, parameters = tool.Name, tool.Parameters
+		}
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("tool %d has no function name", i)
+		}
+		if _, exists := seen[name]; exists {
+			return fmt.Errorf("duplicate function name %q", name)
+		}
+		seen[name] = struct{}{}
+		if p := strings.TrimSpace(string(parameters)); p != "" && p != "null" {
+			var object map[string]json.RawMessage
+			if err := json.Unmarshal(parameters, &object); err != nil || object == nil {
+				return fmt.Errorf("tool %q parameters must be a JSON object", name)
+			}
+		}
+	}
+	return nil
+}
+
 func (req *recurrentMoECompletionRequest) validateOutputOptions() error {
 	var pattern string
 	if len(req.ResponseFormat) > 0 && string(req.ResponseFormat) != "null" {

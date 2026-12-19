@@ -117,6 +117,7 @@ type recurrentMoECompletionRequest struct {
 	Messages                 []recurrentMoEChatMessage `json:"messages"`
 	MaxTokens                int                `json:"max_tokens,omitempty"`
 	MaxCompletionTokens      int                `json:"max_completion_tokens,omitempty"`
+	N                        json.RawMessage    `json:"n,omitempty"`
 	Temperature              float64            `json:"temperature,omitempty"`
 	TopK                     int                `json:"top_k,omitempty"`
 	TopP                     float64            `json:"top_p,omitempty"`
@@ -173,6 +174,14 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 	var req recurrentMoECompletionRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid completion request: %v", err))
+		return
+	}
+	if err := recurrentMoEIngressValidateN(req.N); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := recurrentMoEIngressValidateTools(req.Tools); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := req.validateOutputOptions(); err != nil {

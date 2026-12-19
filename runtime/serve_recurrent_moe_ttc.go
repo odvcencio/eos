@@ -342,7 +342,7 @@ func (s *EmbedServer) executeRecurrentMoETTC(w http.ResponseWriter, r *http.Requ
 			"prompt_tokens":           len(input),
 			"completion_tokens":       len(res.Winner.Tokens),
 			"total_completion_tokens": res.Stats.TotalGeneratedTokens,
-			"total_tokens":            len(input) + res.Stats.TotalGeneratedTokens,
+			"total_tokens":            len(input) + len(res.Winner.Tokens),
 		}
 		if writeRecurrentMoEEvent(w, chunk) == nil {
 			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
@@ -360,7 +360,7 @@ func (s *EmbedServer) executeRecurrentMoETTC(w http.ResponseWriter, r *http.Requ
 			"prompt_tokens":            len(input),
 			"completion_tokens":        len(res.Winner.Tokens),
 			"total_completion_tokens":  res.Stats.TotalGeneratedTokens,
-			"total_tokens":             len(input) + res.Stats.TotalGeneratedTokens,
+			"total_tokens":             len(input) + len(res.Winner.Tokens),
 		},
 		"ttc": map[string]any{
 			"winner_index": res.WinnerIndex,

@@ -14,28 +14,29 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Frontier suite and mode names.
 const (
-	SuiteHumanEvalPlus      = "humaneval_plus"
-	SuiteMBPPPlus           = "mbpp_plus"
-	SuitePolyglot           = "polyglot"
-	SuiteBFCL               = "bfcl"
-	SuiteRetention          = "retention"
-	SuiteLiveCodeBench      = "livecodebench"
-	SuiteBigCodeBenchHard   = "bigcodebench_hard"
-	SuiteAiderPolyglot      = "aider_polyglot"
-	SuiteDeepSWE            = "deepswe"
-	SuiteSWEBenchProV2      = "swebench_pro_v2"
-	SuiteTerminalBench      = "terminal_bench"
-	SuiteCodeFresh2026Q4    = "codefresh_2026q4"
-	ModeCompletion          = "completion"
-	ModeChat                = "chat"
-	ReferenceHEPlus         = 87.2
-	GPT4oHEPlus             = 87.2
-	Qwen32BHEPlus           = 87.2
+	SuiteHumanEvalPlus    = "humaneval_plus"
+	SuiteMBPPPlus         = "mbpp_plus"
+	SuitePolyglot         = "polyglot"
+	SuiteBFCL             = "bfcl"
+	SuiteRetention        = "retention"
+	SuiteLiveCodeBench    = "livecodebench"
+	SuiteBigCodeBenchHard = "bigcodebench_hard"
+	SuiteAiderPolyglot    = "aider_polyglot"
+	SuiteDeepSWE          = "deepswe"
+	SuiteSWEBenchProV2    = "swebench_pro_v2"
+	SuiteTerminalBench    = "terminal_bench"
+	SuiteCodeFresh2026Q4  = "codefresh_2026q4"
+	ModeCompletion        = "completion"
+	ModeChat              = "chat"
+	ReferenceHEPlus       = 87.2
+	GPT4oHEPlus           = 87.2
+	Qwen32BHEPlus         = 87.2
 )
 
 // FrontierTask is one evaluation prompt.
@@ -157,36 +158,38 @@ func rawFieldInt(m map[string]json.RawMessage, keys ...string) int {
 
 // ModelReport summarizes one model evaluation.
 type ModelReport struct {
-	ModelName        string             `json:"model_name"`
-	BaseModelName    string             `json:"base_model_name"`
-	Class            string             `json:"class"`
-	Hardware         string             `json:"hardware"`
-	VRAMUsedMiB      float64            `json:"vram_used_mib"`
-	VRAMTotalMiB     float64            `json:"vram_total_mib"`
-	VRAMGiB          float64            `json:"vram_gib"`
-	TokensPerSec     float64            `json:"tokens_per_sec"`
-	HumanEvalBase    float64            `json:"human_eval_base"`
-	HumanEvalPlus    float64            `json:"human_eval_plus"`
-	MBPPBase         float64            `json:"mbpp_base"`
-	MBPPPlus         float64            `json:"mbpp_plus"`
-	BFCLPassRate     float64            `json:"bfcl_pass_rate"`
-	PolyglotPassAt1  float64            `json:"polyglot_pass_at_1"`
-	PolyglotCompile  float64            `json:"polyglot_compile"`
-	ASTValidRate     float64            `json:"ast_valid_rate"`
-	DeltaVsBase      float64            `json:"delta_vs_base"`
-	PctOfGPT4oHEPlus float64            `json:"pct_of_gpt4o_he_plus"`
-	PctOfQwen32BHEPlus float64          `json:"pct_of_qwen32b_he_plus"`
-	HEPlusPerGiB     float64            `json:"he_plus_per_gib"`
-	Extra            map[string]float64 `json:"extra"`
+	ModelName             string             `json:"model_name"`
+	BaseModelName         string             `json:"base_model_name"`
+	Class                 string             `json:"class"`
+	Hardware              string             `json:"hardware"`
+	VRAMUsedMiB           float64            `json:"vram_used_mib"`
+	VRAMTotalMiB          float64            `json:"vram_total_mib"`
+	VRAMGiB               float64            `json:"vram_gib"`
+	TokensPerSec          float64            `json:"tokens_per_sec"`
+	WallClockSeconds      float64            `json:"wall_clock_seconds"`
+	WallClockTokensPerSec float64            `json:"wall_clock_tokens_per_sec"`
+	HumanEvalBase         float64            `json:"human_eval_base"`
+	HumanEvalPlus         float64            `json:"human_eval_plus"`
+	MBPPBase              float64            `json:"mbpp_base"`
+	MBPPPlus              float64            `json:"mbpp_plus"`
+	BFCLPassRate          float64            `json:"bfcl_pass_rate"`
+	PolyglotPassAt1       float64            `json:"polyglot_pass_at_1"`
+	PolyglotCompile       float64            `json:"polyglot_compile"`
+	ASTValidRate          float64            `json:"ast_valid_rate"`
+	DeltaVsBase           float64            `json:"delta_vs_base"`
+	PctOfGPT4oHEPlus      float64            `json:"pct_of_gpt4o_he_plus"`
+	PctOfQwen32BHEPlus    float64            `json:"pct_of_qwen32b_he_plus"`
+	HEPlusPerGiB          float64            `json:"he_plus_per_gib"`
+	Extra                 map[string]float64 `json:"extra"`
 }
 
 // Scoreboard compares models against frontier baselines.
 type Scoreboard struct {
-	GeneratedAt time.Time           `json:"generated_at"`
-	FrontierRef string              `json:"frontier_ref"`
-	Models      []ModelReport       `json:"models"`
-	Baselines   []FrontierBaseline  `json:"baselines"`
-	Markdown    string              `json:"markdown"`
+	GeneratedAt time.Time          `json:"generated_at"`
+	FrontierRef string             `json:"frontier_ref"`
+	Models      []ModelReport      `json:"models"`
+	Baselines   []FrontierBaseline `json:"baselines"`
+	Markdown    string             `json:"markdown"`
 }
 
 // EvalConfig configures endpoint evaluation runs.
@@ -212,6 +215,7 @@ type EvalConfig struct {
 	VerifyTimeout time.Duration
 	MaxTokens     int
 	Temperature   float64
+	Concurrency   int
 	Tasks         []FrontierTask
 	FrontierTasks []FrontierTask
 	TaskList      []FrontierTask
@@ -435,9 +439,9 @@ type rawMessage struct {
 }
 
 type rawChoice struct {
-	Text       string       `json:"text"`
-	Message    *rawMessage  `json:"message"`
-	ToolCalls  []rawToolCall `json:"tool_calls"`
+	Text      string        `json:"text"`
+	Message   *rawMessage   `json:"message"`
+	ToolCalls []rawToolCall `json:"tool_calls"`
 }
 
 type rawUsage struct {
@@ -1219,8 +1223,16 @@ func estimateTokens(resp parsedResponse) int {
 
 // EvaluateEndpoint evaluates models via HTTP endpoint.
 func EvaluateEndpoint(ctx context.Context, cfg EvalConfig) (ModelReport, error) {
+	runStartedAt := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if cfg.Concurrency < 0 {
+		return ModelReport{}, fmt.Errorf("evalfrontier: concurrency must be at least 1, got %d", cfg.Concurrency)
+	}
+	concurrency := cfg.Concurrency
+	if concurrency == 0 {
+		concurrency = 1
 	}
 	if cfg.baseURL() == "" {
 		return ModelReport{}, fmt.Errorf("evalfrontier: missing base URL")
@@ -1249,13 +1261,94 @@ func EvaluateEndpoint(ctx context.Context, cfg EvalConfig) (ModelReport, error) 
 	genericPass := map[string]int{}
 	var httpDuration time.Duration
 	var totalTokens int
-	for _, task := range tasks {
+	setRunTiming := func() {
+		report.WallClockSeconds = time.Since(runStartedAt).Seconds()
+		if report.WallClockSeconds > 0 {
+			report.WallClockTokensPerSec = float64(totalTokens) / report.WallClockSeconds
+		}
+	}
+	type taskResponse struct {
+		response parsedResponse
+		duration time.Duration
+	}
+	var parallelResponses []taskResponse
+	if concurrency > 1 && len(tasks) > 0 {
+		parallelResponses = make([]taskResponse, len(tasks))
+		workerCount := concurrency
+		if workerCount > len(tasks) {
+			workerCount = len(tasks)
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobs := make(chan int)
+		var workers sync.WaitGroup
+		var errOnce sync.Once
+		var firstErr error
+		workers.Add(workerCount)
+		for worker := 0; worker < workerCount; worker++ {
+			go func() {
+				defer workers.Done()
+				for {
+					select {
+					case <-runCtx.Done():
+						return
+					case i, ok := <-jobs:
+						if !ok {
+							return
+						}
+						if err := runCtx.Err(); err != nil {
+							return
+						}
+						response, duration, err := callEndpoint(runCtx, cfg, tasks[i])
+						if err != nil {
+							errOnce.Do(func() {
+								firstErr = err
+								cancel()
+							})
+							return
+						}
+						parallelResponses[i] = taskResponse{response: response, duration: duration}
+					}
+				}
+			}()
+		}
+	sendTasks:
+		for i := range tasks {
+			select {
+			case <-runCtx.Done():
+				break sendTasks
+			case jobs <- i:
+			}
+		}
+		close(jobs)
+		workers.Wait()
+		cancel()
+		if firstErr != nil {
+			setRunTiming()
+			return report, firstErr
+		}
 		if err := ctx.Err(); err != nil {
+			setRunTiming()
 			return report, err
 		}
-		resp, dur, err := callEndpoint(ctx, cfg, task)
-		if err != nil {
+	}
+	for i, task := range tasks {
+		if err := ctx.Err(); err != nil {
+			setRunTiming()
 			return report, err
+		}
+		var resp parsedResponse
+		var dur time.Duration
+		if concurrency == 1 {
+			var err error
+			resp, dur, err = callEndpoint(ctx, cfg, task)
+			if err != nil {
+				setRunTiming()
+				return report, err
+			}
+		} else {
+			resp = parallelResponses[i].response
+			dur = parallelResponses[i].duration
 		}
 		httpDuration += dur
 		totalTokens += estimateTokens(resp)
@@ -1340,6 +1433,7 @@ func EvaluateEndpoint(ctx context.Context, cfg EvalConfig) (ModelReport, error) 
 	if report.VRAMGiB == 0 && report.VRAMUsedMiB > 0 {
 		report.VRAMGiB = report.VRAMUsedMiB / 1024
 	}
+	setRunTiming()
 	return report, nil
 }
 
@@ -1404,34 +1498,34 @@ func BuildScoreboard(reports []ModelReport) Scoreboard {
 // mirror the well-known suites for convenient access. Report is set for
 // model rows and Baseline for reference rows.
 type Frontier2026Row struct {
-	Model                  string             `json:"model"`
-	Name                   string             `json:"name,omitempty"`
-	Provider               string             `json:"provider,omitempty"`
-	Year                   int                `json:"year,omitempty"`
-	ParamsBillions         float64            `json:"params_billions,omitempty"`
-	ActiveParamsBillions   float64            `json:"active_params_billions,omitempty"`
-	ResidentGiB            float64            `json:"resident_gib,omitempty"`
-	Source                 string             `json:"source,omitempty"`
-	IsReference            bool               `json:"is_reference,omitempty"`
-	HumanEvalPlus          float64            `json:"human_eval_plus,omitempty"`
-	MBPPPlus               float64            `json:"mbpp_plus,omitempty"`
-	DeepSWE                float64            `json:"deep_swe,omitempty"`
-	SWEBenchProV2Hard      float64            `json:"swe_bench_pro_v2_hard,omitempty"`
-	SWEBenchProV2          float64            `json:"swe_bench_pro_v2,omitempty"`
-	TerminalBench21        float64            `json:"terminal_bench_2_1,omitempty"`
-	TerminalBench41        float64            `json:"terminal_bench_4_1,omitempty"`
-	TerminalBench          float64            `json:"terminal_bench,omitempty"`
-	LiveCodeBenchV6        float64            `json:"live_code_bench_v6,omitempty"`
-	LiveCodeBench          float64            `json:"live_code_bench,omitempty"`
-	AiderPolyglot          float64            `json:"aider_polyglot,omitempty"`
-	BigCodeBenchHard       float64            `json:"big_code_bench_hard,omitempty"`
-	FrontierCodeV2         float64            `json:"frontier_code_v2,omitempty"`
-	MCPAtlas               float64            `json:"mcp_atlas,omitempty"`
-	CodeFresh2026Q4        float64            `json:"codefresh_2026q4,omitempty"`
-	Suites                 map[string]float64 `json:"suites,omitempty"`
-	Scores                 map[string]float64 `json:"scores,omitempty"`
-	Report                 *ModelReport       `json:"report,omitempty"`
-	Baseline               *FrontierBaseline  `json:"baseline,omitempty"`
+	Model                string             `json:"model"`
+	Name                 string             `json:"name,omitempty"`
+	Provider             string             `json:"provider,omitempty"`
+	Year                 int                `json:"year,omitempty"`
+	ParamsBillions       float64            `json:"params_billions,omitempty"`
+	ActiveParamsBillions float64            `json:"active_params_billions,omitempty"`
+	ResidentGiB          float64            `json:"resident_gib,omitempty"`
+	Source               string             `json:"source,omitempty"`
+	IsReference          bool               `json:"is_reference,omitempty"`
+	HumanEvalPlus        float64            `json:"human_eval_plus,omitempty"`
+	MBPPPlus             float64            `json:"mbpp_plus,omitempty"`
+	DeepSWE              float64            `json:"deep_swe,omitempty"`
+	SWEBenchProV2Hard    float64            `json:"swe_bench_pro_v2_hard,omitempty"`
+	SWEBenchProV2        float64            `json:"swe_bench_pro_v2,omitempty"`
+	TerminalBench21      float64            `json:"terminal_bench_2_1,omitempty"`
+	TerminalBench41      float64            `json:"terminal_bench_4_1,omitempty"`
+	TerminalBench        float64            `json:"terminal_bench,omitempty"`
+	LiveCodeBenchV6      float64            `json:"live_code_bench_v6,omitempty"`
+	LiveCodeBench        float64            `json:"live_code_bench,omitempty"`
+	AiderPolyglot        float64            `json:"aider_polyglot,omitempty"`
+	BigCodeBenchHard     float64            `json:"big_code_bench_hard,omitempty"`
+	FrontierCodeV2       float64            `json:"frontier_code_v2,omitempty"`
+	MCPAtlas             float64            `json:"mcp_atlas,omitempty"`
+	CodeFresh2026Q4      float64            `json:"codefresh_2026q4,omitempty"`
+	Suites               map[string]float64 `json:"suites,omitempty"`
+	Scores               map[string]float64 `json:"scores,omitempty"`
+	Report               *ModelReport       `json:"report,omitempty"`
+	Baseline             *FrontierBaseline  `json:"baseline,omitempty"`
 }
 
 // Frontier2026Scoreboard compares models against December 2026 baselines.
@@ -1491,17 +1585,17 @@ func frontier2026RowFromReport(r ModelReport) Frontier2026Row {
 	}
 	row := Frontier2026Row{
 		Model: r.ModelName, Name: r.ModelName,
-		ResidentGiB: resident,
+		ResidentGiB:   resident,
 		HumanEvalPlus: suites[SuiteHumanEvalPlus], MBPPPlus: suites[SuiteMBPPPlus],
-		DeepSWE: suites[SuiteDeepSWE],
+		DeepSWE:           suites[SuiteDeepSWE],
 		SWEBenchProV2Hard: suites[SuiteSWEBenchProV2], SWEBenchProV2: suites[SuiteSWEBenchProV2],
-		TerminalBench: suites[SuiteTerminalBench],
+		TerminalBench:   suites[SuiteTerminalBench],
 		TerminalBench21: suites["terminal_bench_2_1"], TerminalBench41: suites["terminal_bench_4_1"],
 		LiveCodeBenchV6: suites[SuiteLiveCodeBench], LiveCodeBench: suites[SuiteLiveCodeBench],
 		AiderPolyglot: suites[SuiteAiderPolyglot], BigCodeBenchHard: suites[SuiteBigCodeBenchHard],
 		FrontierCodeV2: suites["frontier_code_v2"], MCPAtlas: suites["mcp_atlas"],
 		CodeFresh2026Q4: suites[SuiteCodeFresh2026Q4],
-		Suites: suites, Scores: suites, Report: &report,
+		Suites:          suites, Scores: suites, Report: &report,
 	}
 	return row
 }
@@ -1586,7 +1680,7 @@ func Build2026Scoreboard(reports []ModelReport, baselines []FrontierBaseline) Fr
 	sb := Frontier2026Scoreboard{
 		GeneratedAt: time.Now().UTC(),
 		FrontierRef: "December 2026 frontier benchmarks (2026-frontier-benchmarks)",
-		Models: models, Rows: rows, References: references, ReferenceRows: references,
+		Models:      models, Rows: rows, References: references, ReferenceRows: references,
 		Baselines: baseCopy, Suites: frontier2026Suites(),
 	}
 	sb.Markdown = FormatFrontier2026ScoreboardMarkdown(sb)
