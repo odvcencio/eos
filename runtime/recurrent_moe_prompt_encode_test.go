@@ -65,3 +65,88 @@ func TestRecurrentMoESharedPrefixEncodingBypass(t *testing.T) {
 	tok.addedByFirst['\n'] = []int{len(tok.addedTokens) - 1}
 	check()
 }
+
+func TestRecurrentMoESharedPrefixEncodingShortSemanticArchive(t *testing.T) {
+	tok := semanticTestTokenizer(t)
+	// Exercise an actual BPE merge at the blank line between archive and question.
+	const blankLine = 2048
+	tok.mergeRanks[bpePair{"Ċ", "Ċ"}] = 0
+	tok.vocab["ĊĊ"] = blankLine
+	tok.idToToken[blankLine] = "ĊĊ"
+	const minimum = 4 << 10
+	prefix := semanticUser + strings.Repeat("a", minimum-len(semanticUser)-2) + "\n\n"
+	wantPrefix := tok.Encode(prefix)
+	if wantPrefix[len(wantPrefix)-1] != blankLine {
+		t.Fatal("fixture did not merge the blank line")
+	}
+	for _, tc := range []struct {
+		name, flag string
+		version    int
+		wantCut    bool
+	}{
+		{"disabled", "0", 2, false},
+		{"noncanonical flag", "true", 2, false},
+		{"no adapter", "1", 0, false},
+		{"numeric adapter", "1", 1, false},
+		{"semantic adapter", "1", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("EOS_RECURRENT_MOE_ARCHIVE_CUT", tc.flag)
+			m := &RecurrentMoETextModel{}
+			if tc.version != 0 {
+				m.evidence = &recurrentMoEEvidenceAdapter{Version: tc.version}
+			}
+			slot := recurrentMoELMSlot{
+				model:  RecurrentMoEServerModel{Tokenizer: tok, MaxContext: 8192, Decoder: m},
+				shared: &recurrentMoESharedPrefix{},
+			}
+			// A long question cannot bring an undersized archive over the threshold.
+			short := strings.Replace(prefix, "aa", "a", 1) + "QA-123?"
+			if ids, cut := slot.encodePrompt(short); cut != 0 || slot.encoded.Load() != nil || !slices.Equal(ids, tok.Encode(short)) {
+				t.Fatal("split below minimum archive size")
+			}
+			var cached *recurrentMoEEncodedArchive
+			for i, question := range []string{"QA-123?", " Bob Smith?"} {
+				prompt := prefix + question + "<|im_end|>"
+				ids, cut := slot.encodePrompt(prompt)
+				if !slices.Equal(ids, tok.Encode(prompt)) {
+					t.Fatalf("request %d changed prompt token IDs", i)
+				}
+				entry := slot.encoded.Load()
+				if !tc.wantCut {
+					if cut != 0 || entry != nil {
+						t.Fatal("short archive split without semantic opt-in")
+					}
+					continue
+				}
+				if cut != len(wantPrefix) || !slices.Equal(ids[:cut], wantPrefix) || entry == nil || entry.prefix != prefix {
+					t.Fatalf("request %d has wrong archive boundary %d", i, cut)
+				}
+				if i > 0 && cached != entry {
+					t.Fatal("missed warm archive")
+				}
+				cached = entry
+				ids[0] = -1
+			}
+		})
+	}
+}
+
+func TestRecurrentMoESharedPrefixEncodingPreservesPrefillPartition(t *testing.T) {
+	t.Setenv("EOS_RECURRENT_MOE_ARCHIVE_CUT", "1")
+	tok := semanticTestTokenizer(t)
+	m := &RecurrentMoETextModel{evidence: &recurrentMoEEvidenceAdapter{Version: 2}}
+	slot := recurrentMoELMSlot{model: RecurrentMoEServerModel{Tokenizer: tok, MaxContext: 8192, Decoder: m}, shared: &recurrentMoESharedPrefix{}}
+	prefix := semanticUser + strings.Repeat("a", 4113) + "\n\n"
+	archive := tok.Encode(prefix)
+	for _, tc := range []struct{ block, index, common int }{{64, 4, 64}, {64, 24, 192}, {1024, 4, 1024}, {8192, 8, 8192}} {
+		m.prefillBlockSize, m.cfg.IndexerBlock = tc.block, tc.index
+		for _, suffix := range []string{"QA-123?", "Bob Smith?"} {
+			prompt := prefix + suffix
+			got, n := slot.encodePrompt(prompt)
+			if !slices.Equal(got, tok.Encode(prompt)) || n != len(archive)/tc.common*tc.common || !slices.Equal(slot.encoded.Load().ids, archive) {
+				t.Fatalf("prefill block %d indexer %d archive length %d got cut %d", tc.block, tc.index, len(archive), n)
+			}
+		}
+	}
+}

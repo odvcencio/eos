@@ -5,9 +5,60 @@ package cuda
 import (
 	"math"
 	"slices"
+	"strconv"
 	"testing"
 	"unsafe"
 )
+
+func TestLoopedLoRAReleaseEvictsGraphs(t *testing.T) {
+	g := &routedDecodeGraphs{executables: make(map[uintptr]struct{})}
+	r := &RoutedQ4{decodeGraphs: g}
+	m := &ResidentExperts{r: r}
+	h := &loopedLoRAHandleImpl{model: m, allocs: []uint64{99}}
+	other := &loopedLoRAHandleImpl{model: m}
+	ld := &residentLoopedDevice{
+		model: m, active: other, handles: []*loopedLoRAHandleImpl{h, other},
+		graphs: map[loopedGraphKey]uintptr{
+			{mode: 0, maxPass: 3, activeLoRA: h}:     1,
+			{mode: 1, maxPass: 1, activeLoRA: h}:     2,
+			{mode: 2, maxPass: 3, activeLoRA: h}:     3,
+			{mode: 3, maxPass: 3, activeLoRA: h}:     4,
+			{mode: 1, maxPass: 3, activeLoRA: other}: 5,
+			{mode: 1, maxPass: 3}:                    6,
+		},
+	}
+	setLoopedDevice(m, ld)
+	t.Cleanup(func() { setLoopedDevice(m, nil) })
+	for _, exec := range ld.graphs {
+		g.executables[exec] = struct{}{}
+	}
+	r.d.push = func(uintptr) int32 { return 0 }
+	r.d.pop = func(*uintptr) int32 { return 0 }
+	g.destroyExec = func(exec uintptr) int32 {
+		if _, ok := g.executables[exec]; !ok || exec > 4 {
+			t.Fatalf("unexpected graph destruction %d", exec)
+		}
+		return 0
+	}
+	freed := false
+	r.d.free = func(ptr uint64) int32 {
+		if ptr != 99 || freed || len(ld.graphs) != 2 || len(g.executables) != 2 {
+			t.Fatalf("adapter freed out of order, graphs = %v, execs = %v", ld.graphs, g.executables)
+		}
+		freed = true
+		return 0
+	}
+	for range 2 {
+		if err := h.Release(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !freed || ld.active != other || !slices.Equal(ld.handles, []*loopedLoRAHandleImpl{other}) ||
+		ld.graphs[loopedGraphKey{mode: 1, maxPass: 3, activeLoRA: other}] != 5 ||
+		ld.graphs[loopedGraphKey{mode: 1, maxPass: 3}] != 6 {
+		t.Fatalf("unexpected state after release, freed = %t, graphs = %v", freed, ld.graphs)
+	}
+}
 
 func TestLoopedMessageBatches(t *testing.T) {
 	full := make([][]float32, 4)
@@ -229,7 +280,16 @@ func TestLoopedParallelAttentionDispatch(t *testing.T) {
 }
 
 func TestLoopedCUDAParallelAttentionParity(t *testing.T) {
-	const heads, kvHeads, dim, ring, dRel, extent = 6, 2, 128, 313, 32, 97
+	for _, ring := range []int{313, 824, loopedMaxPositions} {
+		t.Run(strconv.Itoa(ring), func(t *testing.T) {
+			checkLoopedCUDAParallelAttentionParity(t, ring)
+		})
+	}
+}
+
+func checkLoopedCUDAParallelAttentionParity(t *testing.T, ring int) {
+	const heads, kvHeads, dim, dRel, extent = 6, 2, 128, 32, 97
+	const current = loopedMaxPositions
 	m := newLoopedTestGPU(t, "fp32", 16, 2)
 	ld := m.loopedDevice()
 	if ld.kAttnDev == 0 || ld.kAttnScoresDev == 0 || ld.kAttnValuesDev == 0 {
@@ -258,11 +318,11 @@ func TestLoopedCUDAParallelAttentionParity(t *testing.T) {
 		positions := make([]float32, ring)
 		for i := range positions {
 			// A wrapped ring, with holes and future entries.
-			pos := 1000 - (i+53)%ring
+			pos := current - (i+53)%ring
 			if i%23 == 7 {
 				pos = -1
 			} else if i%19 == 11 {
-				pos = 1010
+				pos = current + 10
 			}
 			positions[i] = math.Float32frombits(uint32(pos))
 		}
@@ -272,13 +332,14 @@ func TestLoopedCUDAParallelAttentionParity(t *testing.T) {
 		}
 		slot := &loopedSlotDev{maxLen: ring, posCache: upload(positions), visitDev: upload([]float32{0})}
 		q, rel, sinks, gate := vector(heads*dim), vector(heads*dRel), vector(heads), vector(heads*dim)
+		lowSinks := upload([]float32{-2e30, -1e30, -1e31, -10, 0, 10})
 		ld.attnOut = vector(heads * dim)
 		ld.attnScoreWords = loopedParallelScoreWords(heads, ring)
 		scores := vector(ld.attnScoreWords)
 		for _, format := range []int{0, 1} {
 			ld.kvFormat = format
 			cache := func() (uint64, uint64) {
-				const count = ring * kvHeads * dim
+				count := ring * kvHeads * dim
 				if format == 0 {
 					return vector(count), 0
 				}
@@ -308,14 +369,18 @@ func TestLoopedCUDAParallelAttentionParity(t *testing.T) {
 			}{
 				{0, 0, 0, 0, 0},
 				{1, 0, rel, sinks, gate},
+				{2, 0, rel, lowSinks, gate},
+				{3, 0, rel, 0, gate},
 				{31, 10, 0, 0, 0}, // all masked
+				{31, 10, 0, lowSinks, gate},
 				{33, 70, rel, 0, gate},
 				{257, 0, 0, sinks, 0},
+				{ring, 0, rel, sinks, gate},
 				{ring + 97, 0, rel, 0, gate},
 				{ring + 98, 65, rel, sinks, gate},
 			} {
 				layer.sliding = tc.window != 0
-				if err := ld.fillWords(ld.posDev, 1000, 1); err != nil {
+				if err := ld.fillWords(ld.posDev, current, 1); err != nil {
 					return err
 				}
 				if err := ld.fillWords(slot.visitDev, uint32(tc.visit), 1); err != nil {

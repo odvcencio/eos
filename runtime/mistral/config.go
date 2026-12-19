@@ -1,5 +1,5 @@
 // Package mistral inspects native Mistral checkpoints and provides a CPU
-// reference decoder for Mistral Small 4 text models.
+// reference and device decoders for Small 4 and Nano text models.
 package mistral
 
 import (
@@ -16,6 +16,9 @@ const maxMetadataBytes = 8 << 20
 
 // Config contains the native params.json fields used by the estimator and decoder.
 type Config struct {
+	HiddenDim                 uint64              `json:"hidden_dim,omitempty"`
+	NoPE                      string              `json:"nope,omitempty"`
+	Residual                  *ResidualConfig     `json:"residual,omitempty"`
 	FFNType                   string              `json:"ffn_type,omitempty"`
 	SquaredReLUTanhClampScale float64             `json:"squared_relu_tanh_clamp_scale,omitempty"`
 	QRank                     uint64              `json:"q_lora_rank,omitempty"`
@@ -60,18 +63,39 @@ type Converted struct {
 	PackMxfp4RoutedExperts bool `json:"PackMxfp4RoutedExperts"`
 }
 
+type ResidualConfig struct {
+	Wide struct {
+		Count     uint64 `json:"num_residuals"`
+		Embedding bool   `json:"wide_embedding"`
+		Retention struct {
+			MaxForget float64 `json:"max_forget"`
+		} `json:"retention"`
+	} `json:"wide_residual"`
+}
 type GDPConfig struct {
+	ValueHeads uint64 `json:"n_v_heads"`
+	Kernel     uint64 `json:"conv_kernel_size"`
+	Steps      uint64 `json:"num_householder"`
+	OutputGate string `json:"output_gate"`
+	Decay      struct {
+		Activation string   `json:"activation"`
+		LowerBound *float64 `json:"lower_bound"`
+	} `json:"decay"`
 	QKHeadDim uint64 `json:"qk_head_dim"`
 	VHeadDim  uint64 `json:"v_head_dim"`
 	Heads     uint64 `json:"n_qk_heads"`
 }
 
 type DSAConfig struct {
-	TopK       uint64 `json:"topk"`
-	HeadDim    uint64 `json:"head_dim"`
-	Heads      uint64 `json:"n_heads"`
-	FP8KV      bool   `json:"fp8_kv_cache"`
-	FP8Indexer bool   `json:"fp8_indexer"`
+	NormEps    float64 `json:"norm_eps"`
+	RopeDim    uint64  `json:"rope_head_dim"`
+	MatchNoPE  bool    `json:"match_nope"`
+	Sharing    string  `json:"sharing"`
+	TopK       uint64  `json:"topk"`
+	HeadDim    uint64  `json:"head_dim"`
+	Heads      uint64  `json:"n_heads"`
+	FP8KV      bool    `json:"fp8_kv_cache"`
+	FP8Indexer bool    `json:"fp8_indexer"`
 }
 
 type YaRNConfig struct {
@@ -88,6 +112,9 @@ type Llama4Scaling struct {
 }
 
 type MoEConfig struct {
+	Shortcut         bool    `json:"shortcut_moe_pos1,omitempty"`
+	Groups           uint64  `json:"num_expert_groups,omitempty"`
+	GroupsPerToken   uint64  `json:"num_expert_groups_per_tok,omitempty"`
 	RoutedScale      float64 `json:"routed_scale,omitempty"`
 	RenormStrategy   string  `json:"renorm_strategy,omitempty"`
 	LatentNorm       bool    `json:"expert_latent_rms_norm,omitempty"`

@@ -14,11 +14,24 @@ type recurrentMoESemanticTail struct {
 	openers []int
 }
 
+// A planner owns the copy trie for a draft and its verification. Both passes
+// read the same archive and tokenizer, so attend can reuse the paths while
+// replacing every mass from the new hidden state. The live root is read-only.
+type semanticDraftPlanner struct {
+	work recurrentMoESemanticReadout
+}
+
+func (r recurrentMoESemanticReadout) draftPlanner() *semanticDraftPlanner {
+	r.tree, r.paths = nil, nil
+	return &semanticDraftPlanner{work: r}
+}
+
 // planSemanticTail copies the grammar cursor. The current field reads the
 // existing trie. Later fields accumulate their masses in a private trie.
 // Offsets index the continuation beginning with the last emitted token.
-func (r recurrentMoESemanticReadout) planSemanticTail(prefix string, generated []int32, g *recurrentMoEGrammar,
+func (p *semanticDraftPlanner) planSemanticTail(prefix string, generated []int32, g *recurrentMoEGrammar,
 	vocab int, end int32, stops []int32, limit int, query func(field, offset int) []float32) (recurrentMoESemanticTail, error) {
+	r := &p.work
 	if g == nil || g.prog == nil || g.complete || query == nil || r.tokenizer == nil || r.memory == nil ||
 		r.adapter == nil || r.root == nil || r.start < 0 || len(generated) != r.start+1 || limit <= 0 {
 		return recurrentMoESemanticTail{}, nil
@@ -27,7 +40,10 @@ func (r recurrentMoESemanticReadout) planSemanticTail(prefix string, generated [
 	fg := g.fork()
 	seq := make([]int32, len(generated), len(generated)+limit)
 	copy(seq, generated)
-	r.tree, r.paths = nil, nil
+	// A tail-only verification must start at the same live first field as
+	// its proposal, even if the proposal advanced into later fields.
+	root, start, null := r.root, r.start, r.null
+	defer func() { r.root, r.start, r.null = root, start, null }()
 	var openers []int
 	for len(seq)-len(generated) < limit {
 		var id int32
@@ -131,11 +147,12 @@ func (m *RecurrentMoETextModel) verifySemanticDraft(ctx context.Context, r *recu
 	if whole && (len(r.adapter.DraftFirst) != m.cfg.HiddenSize || len(r.adapter.Draft) == 0) {
 		return nil, nil
 	}
+	planner := r.draftPlanner()
 	build := func(query func(field, offset int) []float32) (recurrentMoESemanticTail, error) {
 		if whole {
-			return r.planSemanticAnswer(g, vocab, end, stops, limit, query)
+			return planner.planSemanticAnswer(g, vocab, end, stops, limit, query)
 		}
-		return r.planSemanticTail(prefix, generated, g, vocab, end, stops, limit, query)
+		return planner.planSemanticTail(prefix, generated, g, vocab, end, stops, limit, query)
 	}
 	plan, err := build(func(field, _ int) []float32 {
 		if whole {

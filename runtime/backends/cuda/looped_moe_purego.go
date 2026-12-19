@@ -37,11 +37,11 @@ var _ backend.LoopedMoEBatchPrefillExecutor = (*ResidentExperts)(nil)
 // (prefill), 1 is greedy (body plus head plus argmax), 2 is top-k,
 // and 3 ends at the normalized input to the vocabulary head. The active
 // adapter pointer is part of the key because LoRA kernels (and their
-// device pointers) differ between adapters; zero means no adapter.
+// device pointers) differ between adapters. Nil means no adapter.
 type loopedGraphKey struct {
 	mode       int
 	maxPass    int
-	activeLoRA uintptr
+	activeLoRA *loopedLoRAHandleImpl
 }
 
 // Returned (wrapped by no error) when graph capture fails before any
@@ -1264,10 +1264,29 @@ func (h *loopedLoRAHandleImpl) Release() error {
 		return nil
 	}
 	h.released = true
+	var err error
 	if ld := h.model.loopedDevice(); ld != nil {
+		// Captured kernels retain the adapter's device addresses. Evict all
+		// modes and pass counts before freeing any of its allocations.
+		var execs []uintptr
+		for key, exec := range ld.graphs {
+			if key.activeLoRA == h {
+				delete(ld.graphs, key)
+				execs = append(execs, exec)
+			}
+		}
+		if len(execs) > 0 {
+			err = r.withContext(func() error {
+				var releaseErr error
+				for _, exec := range execs {
+					releaseErr = errors.Join(releaseErr, r.decodeGraphs.release(exec))
+				}
+				return releaseErr
+			})
+		}
 		if ld.active == h {
 			ld.active = nil
-			_ = ld.refreshRouterBiasLocked()
+			err = errors.Join(err, ld.refreshRouterBiasLocked())
 		}
 		for i, other := range ld.handles {
 			if other == h {
@@ -1276,7 +1295,7 @@ func (h *loopedLoRAHandleImpl) Release() error {
 			}
 		}
 	}
-	return h.freeAllocsLocked()
+	return errors.Join(err, h.freeAllocsLocked())
 }
 
 func (ld *residentLoopedDevice) refreshRouterBiasLocked() error {
@@ -2267,11 +2286,7 @@ func (ld *residentLoopedDevice) launchLoopedGraphInContextLocked(mode, effective
 	if err := ld.syncLoopedDevCountersLocked(embedRow); err != nil {
 		return false, err
 	}
-	var activePtr uintptr
-	if ld.active != nil {
-		activePtr = uintptr(unsafe.Pointer(ld.active))
-	}
-	key := loopedGraphKey{mode: mode, maxPass: effectivePasses, activeLoRA: activePtr}
+	key := loopedGraphKey{mode: mode, maxPass: effectivePasses, activeLoRA: ld.active}
 	exec, ok := ld.graphs[key]
 	if !ok {
 		ld.capturing = true
@@ -3016,11 +3031,7 @@ func (m *ResidentExperts) loopedGraphRows(embedRows [][]float32, maxPass int, pr
 			// Capture the selected graph once for this
 			// (effectivePasses, active adapter) pair and reuse it for
 			// every prompt token below.
-			var activePtr uintptr
-			if ld.active != nil {
-				activePtr = uintptr(unsafe.Pointer(ld.active))
-			}
-			key := loopedGraphKey{mode: mode, maxPass: effectivePasses, activeLoRA: activePtr}
+			key := loopedGraphKey{mode: mode, maxPass: effectivePasses, activeLoRA: ld.active}
 			bodyExec, ok := ld.graphs[key]
 			if !ok {
 				ld.capturing = true

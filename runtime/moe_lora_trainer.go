@@ -1,8 +1,11 @@
 package eosruntime
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -46,6 +49,9 @@ type MoELoRATrainConfig struct {
 	NeedleID       string
 	BaseModel      string
 	Accelerator    backend.LoopedMoETrainAccelerator
+
+	ShuffleEpochs       bool   // Sample each eligible row once per shuffled epoch.
+	ShuffleParentSHA256 string // Required for a v1 parent and subsequent resumes of its shuffled run.
 }
 
 // Holds one training example.
@@ -70,15 +76,17 @@ func (s MoELoRATrainSample) effectiveWeight() float32 {
 
 // Reports training outcome.
 type MoELoRATrainReport struct {
-	Steps          int
-	InitialLoss    float64
-	FinalLoss      float64
-	EvalLoss       float64
-	ElapsedSeconds float64
-	TokensPerSec   float64
-	GradNorm       float64
-	OutputPath     string
-	CheckpointPath string
+	Steps                  int
+	InitialLoss            float64
+	FinalLoss              float64
+	EvalLoss               float64
+	ElapsedSeconds         float64
+	TokensPerSec           float64 // All next-token positions, including masked prompts.
+	SupervisedTokens       int64   // Loss-bearing positions in this invocation only.
+	SupervisedTokensPerSec float64
+	GradNorm               float64
+	OutputPath             string
+	CheckpointPath         string
 }
 
 var moeAllTargets = []backend.MoENeedleTarget{
@@ -320,6 +328,9 @@ type moeTrainer struct {
 	rng       *moeRNG
 	baseCache map[string][][]float32
 	baseOrder []string
+	// Each token finishes its backward pass before the next loss. The
+	// vocabulary-sized derivatives never need to live in a token trace.
+	logitGrad, softcapGrad []float32
 }
 
 func newMoELoRATrainer(dec *LoopedMoEDecoder, tok *HFBPETokenizer, cfg MoELoRATrainConfig, rng *moeRNG) (*moeTrainer, error) {
@@ -519,17 +530,89 @@ func (t *moeTrainer) zeroGrads() {
 	}
 }
 
+// The epoch and cursor follow from the optimizer step and samples per step.
+// Rebuild only the current permutation when resuming, even in mid-epoch.
+type moeEpochSampler struct {
+	seed, startStep int64
+	parent          []byte
+	fingerprint     []byte
+	order           []int
+	epoch           uint64
+}
+
+func newMoEEpochSampler(cfg MoELoRATrainConfig, corpus []MoELoRATrainSample, model LoopedMoEConfig) (*moeEpochSampler, error) {
+	if cfg.ShuffleParentSHA256 != "" && (!cfg.ShuffleEpochs || strings.TrimSpace(cfg.ResumePath) == "") {
+		return nil, fmt.Errorf("--shuffle-parent-sha256 requires --shuffle-epochs and --resume")
+	}
+	if !cfg.ShuffleEpochs {
+		return nil, nil
+	}
+	parent, err := hex.DecodeString(cfg.ShuffleParentSHA256)
+	if err != nil || (len(parent) != 0 && len(parent) != sha256.Size) {
+		return nil, fmt.Errorf("--shuffle-parent-sha256 must be a 64-digit SHA-256 hex digest")
+	}
+	// Bind the order to the effective tokenized rows, including masks and
+	// weights. Hash one row at a time to avoid another copy of the corpus.
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	if err := enc.Encode([]any{cfg.BatchSize, cfg.GradAccum, cfg.BaseModel, ComputeLoopedGeometryHash(model), parent}); err != nil {
+		return nil, err
+	}
+	for i := range corpus {
+		if err := enc.Encode(&corpus[i]); err != nil {
+			return nil, err
+		}
+	}
+	return &moeEpochSampler{
+		seed: cfg.Seed, parent: parent, fingerprint: h.Sum(nil),
+		order: make([]int, len(corpus)), epoch: math.MaxUint64,
+	}, nil
+}
+
+func (s *moeEpochSampler) index(draw uint64) int {
+	n := uint64(len(s.order))
+	epoch := draw / n
+	if epoch != s.epoch {
+		s.epoch = epoch
+		for i := range s.order {
+			s.order[i] = i
+		}
+		// Use a separate deterministic RNG stream for every Fisher-Yates shuffle.
+		stream := newMoeRNG(s.seed)
+		stream.state += epoch * 0x9e3779b97f4a7c15
+		r := moeRNG{state: stream.next()}
+		for i := len(s.order) - 1; i > 0; i-- {
+			j := r.intn(i + 1)
+			s.order[i], s.order[j] = s.order[j], s.order[i]
+		}
+	}
+	return s.order[draw%n]
+}
+
 const moeCkptMagic = "EOSCKPT1"
 
 func saveMoELoRACheckpoint(path string, params []*loraParam, step int64, rngState uint64) error {
+	return saveMoELoRASamplerCheckpoint(path, params, step, rngState, nil)
+}
+
+func saveMoELoRASamplerCheckpoint(path string, params []*loraParam, step int64, rngState uint64, sampler *moeEpochSampler) error {
 	if strings.TrimSpace(path) == "" {
 		return fmt.Errorf("checkpoint path is required")
 	}
 	var buf []byte
 	buf = append(buf, moeCkptMagic...)
-	buf = v3AppendU32(buf, 1)
+	version := uint32(1)
+	if sampler != nil {
+		version = 2 // Older readers must reject a shuffled checkpoint.
+	}
+	buf = v3AppendU32(buf, version)
 	buf = v3AppendU64(buf, uint64(step))
 	buf = v3AppendU64(buf, rngState)
+	if sampler != nil {
+		buf = v3AppendU64(buf, uint64(sampler.startStep))
+		buf = v3AppendU64(buf, uint64(sampler.seed))
+		buf = append(buf, sampler.fingerprint...)
+	}
 	buf = v3AppendU32(buf, uint32(len(params)))
 	for _, p := range params {
 		var tmp [4]byte
@@ -648,6 +731,10 @@ func (r *moeCkptReader) f32slice() []float32 {
 }
 
 func loadMoELoRACheckpoint(path string, params []*loraParam, byKey map[string]*loraParam) (int64, uint64, error) {
+	return loadMoELoRASamplerCheckpoint(path, params, byKey, nil)
+}
+
+func loadMoELoRASamplerCheckpoint(path string, params []*loraParam, byKey map[string]*loraParam, sampler *moeEpochSampler) (int64, uint64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return 0, 0, fmt.Errorf("read checkpoint: %w", err)
@@ -657,11 +744,37 @@ func loadMoELoRACheckpoint(path string, params []*loraParam, byKey map[string]*l
 	if r.err == nil && string(magic) != moeCkptMagic {
 		r.err = fmt.Errorf("checkpoint magic mismatch")
 	}
-	if r.err == nil && r.u32() != 1 {
-		r.err = fmt.Errorf("checkpoint version unsupported")
-	}
+	version := r.u32()
 	step := int64(r.u64())
 	rngState := r.u64()
+	if r.err != nil {
+		return 0, 0, r.err
+	}
+	switch version {
+	case 1:
+		if sampler != nil {
+			digest := sha256.Sum256(data)
+			if !bytes.Equal(sampler.parent, digest[:]) {
+				return 0, 0, fmt.Errorf("starting shuffled epochs from v1 requires a matching --shuffle-parent-sha256")
+			}
+			sampler.startStep = step
+		}
+	case 2:
+		if sampler == nil {
+			return 0, 0, fmt.Errorf("shuffled checkpoint requires --shuffle-epochs")
+		}
+		sampler.startStep = int64(r.u64())
+		seed := int64(r.u64())
+		fingerprint := r.bytes(sha256.Size)
+		if r.err != nil {
+			return 0, 0, r.err
+		}
+		if sampler.startStep < 0 || sampler.startStep > step || seed != sampler.seed || !bytes.Equal(fingerprint, sampler.fingerprint) {
+			return 0, 0, fmt.Errorf("shuffled checkpoint mismatch: check start step, seed, corpus, batch size, gradient accumulation, base model and parent digest")
+		}
+	default:
+		return 0, 0, fmt.Errorf("checkpoint version unsupported")
+	}
 	n := int(r.u32())
 	if r.err != nil {
 		return 0, 0, r.err
@@ -1365,10 +1478,10 @@ func moeDynConvForward(x, dynInput, staticW []float32, wp *LinearWeight, preStat
 	return dst
 }
 
-func moeDynConvBackward(dy, x, dynInput, staticW []float32, wp *LinearWeight, preState []float32, channels, kvHeads, kernel int) ([]float32, []float32) {
+func moeDynConvBackward(dy, x, dynInput, staticW []float32, wp *LinearWeight, preState []float32, channels, kvHeads, kernel int, needDynGrad bool) ([]float32, []float32) {
 	dx := moeZeroF32(channels)
 	var dDynInput []float32
-	if dynInput != nil {
+	if needDynGrad && dynInput != nil {
 		dDynInput = moeZeroF32(len(dynInput))
 	}
 	if kernel <= 0 || channels <= 0 {
@@ -1380,7 +1493,10 @@ func moeDynConvBackward(dy, x, dynInput, staticW []float32, wp *LinearWeight, pr
 	if wp != nil && kvHeads > 0 && dynInput != nil {
 		dyn = applyDenseLinear(wp, dynInput, kvHeads*kernel)
 	}
-	dDyn := moeZeroF32(len(dyn))
+	var dDyn []float32
+	if needDynGrad {
+		dDyn = moeZeroF32(len(dyn))
+	}
 	headDim := channels
 	if kvHeads > 0 {
 		headDim = channels / kvHeads
@@ -1413,6 +1529,13 @@ func moeDynConvBackward(dy, x, dynInput, staticW []float32, wp *LinearWeight, pr
 					combined += float64(dyn[idx])
 				}
 			}
+			// Only lag zero depends on this token's K or V projection.
+			if lag == 0 {
+				dx[c] = float32(dyc * scale * (combined + 1))
+			}
+			if !needDynGrad {
+				break
+			}
 			var token float64
 			if lag == 0 {
 				if c < len(x) {
@@ -1420,9 +1543,6 @@ func moeDynConvBackward(dy, x, dynInput, staticW []float32, wp *LinearWeight, pr
 				}
 			} else if idx := c*hist + (kernel - 1 - lag); idx >= 0 && idx < len(preState) {
 				token = float64(preState[idx])
-			}
-			if lag == 0 {
-				dx[c] = float32(dyc * scale * (combined + 1))
 			}
 			if dyn != nil {
 				if idx := head*kernel + lag; idx >= 0 && idx < len(dDyn) {
@@ -1514,7 +1634,10 @@ func moeLinearTranspose(w *LinearWeight, dy []float32, cols int) []float32 {
 					} else {
 						scale = w.Scales[r*numGroups+j/gs]
 					}
-					result[j] += nib * float32(dyr) * scale
+					// Q4 stores zero as 8. Match LinearWeight.LookupRow before
+					// multiplying by the output gradient.
+					weight := float32((nib - 8) * scale)
+					result[j] += float32(weight * dyr)
 				}
 			}
 			return result
@@ -1628,10 +1751,8 @@ func (bw *moeBackCtx) minLogicalIdx() int {
 }
 
 type moeConvSnap struct {
-	kConv       []float32
-	vConv       []float32
-	postAttn    []float32
-	postMLPConv []float32
+	kConv []float32
+	vConv []float32
 }
 
 func moeSnapshotConv(state *LoopedMoEState) map[int]moeConvSnap {
@@ -1642,7 +1763,6 @@ func moeSnapshotConv(state *LoopedMoEState) map[int]moeConvSnap {
 	for i, slot := range state.slots {
 		out[i] = moeConvSnap{
 			kConv: moeCloneF32(slot.kConv), vConv: moeCloneF32(slot.vConv),
-			postAttn: moeCloneF32(slot.postAttnConv), postMLPConv: moeCloneF32(slot.postMLPConv),
 		}
 	}
 	return out
@@ -1660,18 +1780,18 @@ type moeLayerMeta struct {
 }
 
 type moeBackCtx struct {
-	dec       *LoopedMoEDecoder
-	state     *LoopedMoEState
-	trace     *LoopedTokenTrace
-	byKey     map[string]*loraParam
-	acc       backend.LoopedMoETrainAccelerator
-	preConv   map[int]moeConvSnap
-	versions  [][]float32
-	grads     [][]float32
-	metas     []moeLayerMeta
-	finalVer  int
-	finalBlk  []int
-	tokenPos  int
+	dec      *LoopedMoEDecoder
+	state    *LoopedMoEState
+	trace    *LoopedTokenTrace
+	byKey    map[string]*loraParam
+	acc      backend.LoopedMoETrainAccelerator
+	preConv  map[int]moeConvSnap
+	versions [][]float32
+	grads    [][]float32
+	metas    []moeLayerMeta
+	finalVer int
+	finalBlk []int
+	tokenPos int
 }
 
 func (bw *moeBackCtx) addGrad(ver int, g []float32) {
@@ -2289,16 +2409,14 @@ func (bw *moeBackCtx) computeMessages(loopIdx int, prevBlocks []int, prevHidden 
 	return outs
 }
 
-func (bw *moeBackCtx) buildVersions() {
+func (bw *moeBackCtx) buildVersions(minIdx int) {
 	hidden := bw.dec.cfg.HiddenSize
 	cfg := bw.dec.cfg
-	bw.versions = [][]float32{moeCloneF32(bw.trace.Hidden)}
-	bw.grads = [][]float32{moeZeroF32(hidden)}
-	newVer := func(val []float32) int {
-		bw.versions = append(bw.versions, val)
-		bw.grads = append(bw.grads, moeZeroF32(hidden))
-		return len(bw.versions) - 1
-	}
+	// Frozen outputs still participate in block attention. Only the trainable
+	// suffix needs gradient buffers, layer metadata and recurrent messages.
+	bw.versions = make([][]float32, len(bw.trace.Layers)+1)
+	bw.versions[0] = bw.trace.Hidden
+	bw.grads = make([][]float32, len(bw.versions))
 	cur := 0
 	var blocks []int
 	preLoopVer := -1
@@ -2329,22 +2447,27 @@ func (bw *moeBackCtx) buildVersions() {
 			preLoopVer = cur
 			preLoopLen = len(blocks)
 		}
-		meta := moeLayerMeta{
-			inVer: cur, blocks: append([]int(nil), blocks...),
-			boundary: cfg.IsBlockBoundary(lt.Layer), prevHidden: -1, loopIdx: -1,
+		outVer := i + 1
+		bw.versions[outVer] = lt.Output
+		boundary := cfg.IsBlockBoundary(lt.Layer)
+		if i >= minIdx {
+			bw.grads[outVer] = moeZeroF32(hidden)
+			meta := moeLayerMeta{
+				inVer: cur, outVer: outVer, blocks: append([]int(nil), blocks...),
+				boundary: boundary, prevHidden: -1, loopIdx: -1,
+			}
+			if lt.Pass > 0 {
+				meta.prevBlocks = prevBlocksGlobal
+				meta.prevHidden = prevHiddenGlobal
+				meta.loopIdx = lt.Layer - cfg.loopStart()
+				meta.messages = bw.computeMessages(meta.loopIdx, meta.prevBlocks, meta.prevHidden)
+			}
+			bw.metas[i] = meta
 		}
-		if lt.Pass > 0 {
-			meta.prevBlocks = append([]int(nil), prevBlocksGlobal...)
-			meta.prevHidden = prevHiddenGlobal
-			meta.loopIdx = lt.Layer - cfg.loopStart()
-			meta.messages = bw.computeMessages(meta.loopIdx, meta.prevBlocks, meta.prevHidden)
-		}
-		meta.outVer = newVer(lt.Output)
-		bw.metas[i] = meta
-		if meta.boundary {
+		if boundary {
 			blocks = append(blocks, cur)
 		}
-		cur = meta.outVer
+		cur = outVer
 	}
 	bw.finalVer = cur
 	bw.finalBlk = append([]int(nil), blocks...)
@@ -2393,10 +2516,10 @@ func (bw *moeBackCtx) layerBackward(idx int, isEarliest bool) error {
 	routes, rerr := biasedTopKRoute(lt.RouterLogits, lt.RouterBias, cfg.expertsPerToken(), cfg.scoringFunc(), dec.routeScale)
 	if rerr == nil && len(routes) > 0 {
 		type routeTmp struct {
-			id    int
+			id     int
 			weight float32
-			dW    float64
-			score float64
+			dW     float64
+			score  float64
 		}
 		var rts []routeTmp
 		skipExpert := isEarliest && !bw.layerHasAttnOrEarlierTarget(layer) && !bw.hasParam(layer, backend.MoETargetRouter) && !bw.hasParam(layer, backend.MoETargetRouterBias)
@@ -2579,7 +2702,14 @@ func (bw *moeBackCtx) layerBackward(idx int, isEarliest bool) error {
 			dGate[i] = dao * attnRaw * sig * (1 - sig)
 		}
 	}
-	dQIn := bw.linearTranspose(layer, "gate_attn", lw.gateAttn, dGate, hidden)
+	// At the first trained layer only adapter gradients are consumed.
+	// Recurrent gates can also train on Q/K/V input gradients, so retain
+	// the full path when this invocation carries messages.
+	needInputs := !isEarliest || meta.messages != nil
+	var dQIn []float32
+	if needInputs {
+		dQIn = bw.linearTranspose(layer, "gate_attn", lw.gateAttn, dGate, hidden)
+	}
 	if err := bw.loraAccum(layer, backend.MoETargetAttnGate, lt.QIn, dGate, dQIn); err != nil {
 		return err
 	}
@@ -2616,36 +2746,40 @@ func (bw *moeBackCtx) layerBackward(idx int, isEarliest bool) error {
 			dQproj[i] *= lw.qL2Scale[i]
 		}
 	}
-	moeAddInto(dQIn, bw.linearTranspose(layer, "wq", lw.wq, dQproj, hidden))
+	if needInputs {
+		moeAddInto(dQIn, bw.linearTranspose(layer, "wq", lw.wq, dQproj, hidden))
+	}
 	if err := bw.loraAccum(layer, backend.MoETargetAttnQ, lt.QIn, dQproj, dQIn); err != nil {
 		return err
 	}
-	// Rel and sink paths flow into QIn.
-	dRelAdj := moeCloneF32(dRel)
-	if !lw.sliding {
-		for i := range dRelAdj {
-			dRelAdj[i] *= ls
+	if needInputs {
+		// Rel and sink paths flow into QIn.
+		dRelAdj := moeCloneF32(dRel)
+		if !lw.sliding {
+			for i := range dRelAdj {
+				dRelAdj[i] *= ls
+			}
 		}
-	}
-	relBase := moeZeroF32(len(lt.Rel))
-	if lw.wr != nil && len(lt.Rel) > 0 {
-		lw.wr.MatVec(relBase, lt.QIn, nil)
-	}
-	relPre := moeCloneF32(relBase)
-	for i := range relPre {
-		if i < len(lw.relL2Scale) {
-			relPre[i] *= lw.relL2Scale[i]
+		relBase := moeZeroF32(len(lt.Rel))
+		if lw.wr != nil && len(lt.Rel) > 0 {
+			lw.wr.MatVec(relBase, lt.QIn, nil)
 		}
-	}
-	dRelClip := moeL2ClipBackward(dRelAdj, relPre, lw.heads, lw.dRel, cfg.RelL2ClipThreshold)
-	dRelProj := moeCloneF32(dRelClip)
-	for i := range dRelProj {
-		if i < len(lw.relL2Scale) {
-			dRelProj[i] *= lw.relL2Scale[i]
+		relPre := moeCloneF32(relBase)
+		for i := range relPre {
+			if i < len(lw.relL2Scale) {
+				relPre[i] *= lw.relL2Scale[i]
+			}
 		}
+		dRelClip := moeL2ClipBackward(dRelAdj, relPre, lw.heads, lw.dRel, cfg.RelL2ClipThreshold)
+		dRelProj := moeCloneF32(dRelClip)
+		for i := range dRelProj {
+			if i < len(lw.relL2Scale) {
+				dRelProj[i] *= lw.relL2Scale[i]
+			}
+		}
+		moeAddInto(dQIn, bw.linearTranspose(layer, "wr", lw.wr, dRelProj, hidden))
+		moeAddInto(dQIn, moeLinearTranspose(lw.sinkProj, dSink, hidden))
 	}
-	moeAddInto(dQIn, bw.linearTranspose(layer, "wr", lw.wr, dRelProj, hidden))
-	moeAddInto(dQIn, moeLinearTranspose(lw.sinkProj, dSink, hidden))
 	// K path.
 	kProj := bw.basePlusLoRA(lw.wk, lt.KIn, layer, backend.MoETargetAttnK, kvDim)
 	var kConvPre []float32
@@ -2655,16 +2789,21 @@ func (bw *moeBackCtx) layerBackward(idx int, isEarliest bool) error {
 		kConvPre = moeDynConvForward(kProj, lt.KIn, lw.kStaticW, lw.kWeightProj, snap.kConv, kvDim, lw.kvHeads, dec.sconvKernel)
 	}
 	dKconv := moeL2ClipBackward(dKcur, kConvPre, lw.kvHeads, lw.headDim, cfg.QKL2ClipThreshold)
-	dKIn := moeZeroF32(hidden)
+	var dKIn []float32
+	if needInputs {
+		dKIn = moeZeroF32(hidden)
+	}
 	var dKproj []float32
 	if lw.sliding {
 		dKproj = moeStaticConvBackward(dKconv, lw.kSconv, kvDim, dec.sconvKernel)
 	} else {
 		var dDynIn []float32
-		dKproj, dDynIn = moeDynConvBackward(dKconv, kProj, lt.KIn, lw.kStaticW, lw.kWeightProj, snap.kConv, kvDim, lw.kvHeads, dec.sconvKernel)
+		dKproj, dDynIn = moeDynConvBackward(dKconv, kProj, lt.KIn, lw.kStaticW, lw.kWeightProj, snap.kConv, kvDim, lw.kvHeads, dec.sconvKernel, needInputs)
 		moeAddInto(dKIn, dDynIn)
 	}
-	moeAddInto(dKIn, bw.linearTranspose(layer, "wk", lw.wk, dKproj, hidden))
+	if needInputs {
+		moeAddInto(dKIn, bw.linearTranspose(layer, "wk", lw.wk, dKproj, hidden))
+	}
 	if err := bw.loraAccum(layer, backend.MoETargetAttnK, lt.KIn, dKproj, dKIn); err != nil {
 		return err
 	}
@@ -2689,20 +2828,28 @@ func (bw *moeBackCtx) layerBackward(idx int, isEarliest bool) error {
 		seg := moeRMSNormBackward(dVcur[start:end], vConvPre[start:end], nil, eps)
 		copy(dVconv[start:end], seg)
 	}
-	dVIn := moeZeroF32(hidden)
+	var dVIn []float32
+	if needInputs {
+		dVIn = moeZeroF32(hidden)
+	}
 	var dVproj []float32
 	if lw.sliding {
 		dVproj = moeStaticConvBackward(dVconv, lw.vSconv, kvDim, dec.sconvKernel)
 	} else {
 		var dDynIn []float32
-		dVproj, dDynIn = moeDynConvBackward(dVconv, vProj, lt.VIn, lw.vStaticW, lw.vWeightProj, snap.vConv, kvDim, lw.kvHeads, dec.sconvKernel)
+		dVproj, dDynIn = moeDynConvBackward(dVconv, vProj, lt.VIn, lw.vStaticW, lw.vWeightProj, snap.vConv, kvDim, lw.kvHeads, dec.sconvKernel, needInputs)
 		moeAddInto(dVIn, dDynIn)
 	}
-	moeAddInto(dVIn, bw.linearTranspose(layer, "wv", lw.wv, dVproj, hidden))
+	if needInputs {
+		moeAddInto(dVIn, bw.linearTranspose(layer, "wv", lw.wv, dVproj, hidden))
+	}
 	if err := bw.loraAccum(layer, backend.MoETargetAttnV, lt.VIn, dVproj, dVIn); err != nil {
 		return err
 	}
 
+	if !needInputs {
+		return nil
+	}
 	blocksVals := bw.versionVals(meta.blocks)
 	rank := cfg.effectiveGateRank()
 	if lw.sliding {
@@ -2715,9 +2862,9 @@ func (bw *moeBackCtx) layerBackward(idx int, isEarliest bool) error {
 		} else {
 			dHAttn = moeZeroF32(hidden)
 			type branch struct {
-				tgt backend.MoENeedleTarget
-				d   []float32
-				idx int
+				tgt  backend.MoENeedleTarget
+				d    []float32
+				idx  int
 				ctrl gateController
 			}
 			branches := []branch{
@@ -2851,9 +2998,14 @@ func moeBackwardToken(t *moeTrainer, state *LoopedMoEState, trace *LoopedTokenTr
 		dec: dec, state: state, trace: trace, byKey: t.byKey,
 		acc: t.cfg.Accelerator, preConv: preConv, tokenPos: trace.Pos,
 	}
-	dPre := moeCloneF32(dLogitsPost)
+	dPre := dLogitsPost
 	if capVal := dec.cfg.FinalLogitSoftcapping; capVal > 0 && trace.Logits != nil {
+		if len(t.softcapGrad) != len(dLogitsPost) {
+			t.softcapGrad = make([]float32, len(dLogitsPost))
+		}
+		dPre = t.softcapGrad
 		for i := range dPre {
+			dPre[i] = dLogitsPost[i]
 			if i < len(trace.Logits) {
 				r := float64(trace.Logits[i]) / float64(capVal)
 				f := 1 - r*r
@@ -2916,7 +3068,7 @@ func moeBackwardToken(t *moeTrainer, state *LoopedMoEState, trace *LoopedTokenTr
 		finalIn = trace.FinalHidden
 	}
 	dFinal := moeRMSNormBackward(dNormed, finalIn, dec.finalNorm, eps)
-	bw.buildVersions()
+	bw.buildVersions(minIdx)
 	finalVers := append(append([]int(nil), bw.finalBlk...), bw.finalVer)
 	finalVals := bw.versionVals(finalVers)
 	dSt := moeBlockResBackward([][]float32{dFinal}, [][]float32{dec.outputQuery}, finalVals, eps)
@@ -2933,9 +3085,15 @@ func moeBackwardToken(t *moeTrainer, state *LoopedMoEState, trace *LoopedTokenTr
 	return nil
 }
 
-func moeCEKLBackward(logits, base []float32, label int, lambdaKL float32, acc backend.LoopedMoETrainAccelerator) ([]float32, float64, float64, error) {
+// The returned gradient is borrowed until the next loss on this trainer.
+func (t *moeTrainer) moeCEKLBackward(logits, base []float32, label int, lambdaKL float32, acc backend.LoopedMoETrainAccelerator) ([]float32, float64, float64, error) {
 	vocab := len(logits)
-	dLogits := moeZeroF32(vocab)
+	if len(t.logitGrad) != vocab {
+		t.logitGrad = make([]float32, vocab)
+	} else {
+		clear(t.logitGrad)
+	}
+	dLogits := t.logitGrad
 	if vocab == 0 || label < 0 || label >= vocab {
 		return dLogits, 0, 0, fmt.Errorf("invalid CE label %d for vocab %d", label, vocab)
 	}
@@ -3055,7 +3213,7 @@ func (t *moeTrainer) sampleLossGrad(sample MoELoRATrainSample, baseLogits [][]fl
 		if baseLogits != nil && pos < len(baseLogits) {
 			basePos = baseLogits[pos]
 		}
-		dLogits, ce, kl, err := moeCEKLBackward(logits, basePos, seq[pos+1], t.cfg.LambdaKL, t.cfg.Accelerator)
+		dLogits, ce, kl, err := t.moeCEKLBackward(logits, basePos, seq[pos+1], t.cfg.LambdaKL, t.cfg.Accelerator)
 		if err != nil {
 			return 0, 0, 0, err
 		}
@@ -3067,7 +3225,7 @@ func (t *moeTrainer) sampleLossGrad(sample MoELoRATrainSample, baseLogits [][]fl
 			// unweighted) by the per-sample RLVR weight before it
 			// accumulates into trainer params: >1 amplifies,
 			// 0 masks out, negative (GRPO advantage) negates.
-			scale := float32(1.0 / float64(validTotal)) * sample.effectiveWeight()
+			scale := float32(1.0/float64(validTotal)) * sample.effectiveWeight()
 			for i := range dLogits {
 				dLogits[i] *= scale
 			}
@@ -3323,6 +3481,10 @@ func TrainMoELoRA(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenize
 	if err != nil {
 		return report, nil, err
 	}
+	sampler, err := newMoEEpochSampler(cfg, corpus, dec.cfg)
+	if err != nil {
+		return report, nil, err
+	}
 	rng := newMoeRNG(cfg.Seed)
 	trainer, err := newMoELoRATrainer(dec, tok, cfg, rng)
 	if err != nil {
@@ -3331,7 +3493,7 @@ func TrainMoELoRA(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenize
 	var savedStep int64
 	resumed := false
 	if strings.TrimSpace(cfg.ResumePath) != "" {
-		step, rngState, err := loadMoELoRACheckpoint(cfg.ResumePath, trainer.params, trainer.byKey)
+		step, rngState, err := loadMoELoRASamplerCheckpoint(cfg.ResumePath, trainer.params, trainer.byKey, sampler)
 		if err != nil {
 			return report, nil, err
 		}
@@ -3369,11 +3531,15 @@ func TrainMoELoRA(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenize
 	start := time.Now()
 	var tokensTrained int64
 	lastGradNorm := 0.0
-	divisor := float32(cfg.GradAccum * cfg.BatchSize)
+	samplesPerStep := cfg.GradAccum * cfg.BatchSize
+	divisor := float32(samplesPerStep)
+	save := func(step int64) error {
+		return saveMoELoRASamplerCheckpoint(cfg.CheckpointPath, trainer.params, step, rng.state, sampler)
+	}
 	for local := int64(0); local < runSteps; local++ {
 		if err := ctx.Err(); err != nil {
 			if cfg.CheckpointPath != "" {
-				_ = saveMoELoRACheckpoint(cfg.CheckpointPath, trainer.params, savedStep+local, rng.state)
+				_ = save(savedStep + local)
 			}
 			return report, trainer.buildNeedle(), err
 		}
@@ -3386,9 +3552,15 @@ func TrainMoELoRA(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenize
 			sample MoELoRATrainSample
 			base   [][]float32
 		}
-		stepPairs := make([]stepPair, 0, cfg.BatchSize*cfg.GradAccum)
-		for n := 0; n < cfg.BatchSize*cfg.GradAccum; n++ {
-			idx := rng.intn(len(corpus))
+		stepPairs := make([]stepPair, 0, samplesPerStep)
+		for n := range samplesPerStep {
+			var idx int
+			if sampler != nil {
+				draw := uint64(gstep-sampler.startStep)*uint64(samplesPerStep) + uint64(n)
+				idx = sampler.index(draw)
+			} else {
+				idx = rng.intn(len(corpus))
+			}
 			stepPairs = append(stepPairs, stepPair{idx: idx, sample: corpus[idx]})
 		}
 		if cfg.LambdaKL > 0 {
@@ -3424,6 +3596,7 @@ func TrainMoELoRA(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenize
 			ceSum += ce * float64(valid)
 			klSum += kl * float64(valid)
 			validSum += valid
+			report.SupervisedTokens += int64(valid)
 		}
 		if divisor > 0 && divisor != 1 {
 			for _, p := range trainer.params {
@@ -3489,14 +3662,14 @@ func TrainMoELoRA(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenize
 			fmt.Printf("moe-lora step %d loss %.6f grad_norm %.6f lr %.6g\n", gstep+1, loss, gradNorm, lr)
 		}
 		if cfg.CheckpointPath != "" && cfg.SaveEvery > 0 && (gstep+1)%int64(cfg.SaveEvery) == 0 {
-			if err := saveMoELoRACheckpoint(cfg.CheckpointPath, trainer.params, gstep+1, rng.state); err != nil {
+			if err := save(gstep + 1); err != nil {
 				return report, nil, err
 			}
 		}
 	}
 	finalStep := savedStep + runSteps
 	if cfg.CheckpointPath != "" {
-		if err := saveMoELoRACheckpoint(cfg.CheckpointPath, trainer.params, finalStep, rng.state); err != nil {
+		if err := save(finalStep); err != nil {
 			return report, nil, err
 		}
 	}
@@ -3545,6 +3718,7 @@ func TrainMoELoRA(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenize
 	report.ElapsedSeconds = elapsed
 	if elapsed > 0 {
 		report.TokensPerSec = float64(tokensTrained) / elapsed
+		report.SupervisedTokensPerSec = float64(report.SupervisedTokens) / elapsed
 	}
 	report.GradNorm = lastGradNorm
 	report.CheckpointPath = cfg.CheckpointPath

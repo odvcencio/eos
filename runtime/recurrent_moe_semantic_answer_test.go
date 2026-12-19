@@ -176,6 +176,8 @@ func TestRecurrentMoESemanticAnswerPlan(t *testing.T) {
 	beforePending := slices.Clone(g.pending)
 	beforeNodes := draftSnapshot(root)
 	beforeDraftFirst := slices.Clone(r.adapter.DraftFirst)
+	planner := r.draftPlanner()
+	var firstFieldTree *recurrentMoECopyNode
 
 	litA := tok.Encode(`{"a":"`)
 	valA := tok.Encode("Alice Johnson")
@@ -195,12 +197,15 @@ func TestRecurrentMoESemanticAnswerPlan(t *testing.T) {
 	}
 
 	query := func(field, _ int) []float32 {
+		if field == 1 && firstFieldTree == nil {
+			firstFieldTree = planner.work.tree
+		}
 		if field > 1 {
 			return nil
 		}
 		return []float32{1, 0}
 	}
-	plan, err := r.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, 128, query)
+	plan, err := planner.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, 128, query)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,19 +226,32 @@ func TestRecurrentMoESemanticAnswerPlan(t *testing.T) {
 	}
 
 	// The exact limit succeeds; one token short cannot complete both fields.
-	if exact, err := r.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, len(expected), query); err != nil || !slices.Equal(exact.ids, expected) {
+	if exact, err := planner.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, len(expected), query); err != nil || !slices.Equal(exact.ids, expected) {
 		t.Fatalf("exact-limit plan = %+v err=%v", exact, err)
 	}
+	if firstFieldTree == nil || firstFieldTree == root || planner.work.tree != firstFieldTree {
+		t.Fatal("expected a single private trie across both fields and verification")
+	}
+	// A fresh negative second query must reject the otherwise identical draft.
+	rejected, err := planner.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, 128, func(field, _ int) []float32 {
+		if field == 1 {
+			return []float32{-1, 0}
+		}
+		return []float32{1, 0}
+	})
+	if err != nil || len(rejected.ids) != 0 {
+		t.Fatalf("stale mass after second query: plan=%+v err=%v", rejected, err)
+	}
 	for _, limit := range []int{0, 1, len(expected) - 1} {
-		if short, err := r.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, limit, query); err != nil || len(short.ids) != 0 || len(short.openers) != 0 {
+		if short, err := planner.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, limit, query); err != nil || len(short.ids) != 0 || len(short.openers) != 0 {
 			t.Fatalf("limit %d plan = %+v err=%v", limit, short, err)
 		}
 	}
 
-	if nilPlan, err := r.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, 128, nil); err != nil || len(nilPlan.ids) != 0 {
+	if nilPlan, err := planner.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, 128, nil); err != nil || len(nilPlan.ids) != 0 {
 		t.Fatalf("nil-query plan = %+v err=%v", nilPlan, err)
 	}
-	if emptyPlan, err := r.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, 128, func(int, int) []float32 { return nil }); err != nil || len(emptyPlan.ids) != 0 {
+	if emptyPlan, err := planner.planSemanticAnswer(g, int(tok.maxVocabID)+1, -1, nil, 128, func(int, int) []float32 { return nil }); err != nil || len(emptyPlan.ids) != 0 {
 		t.Fatalf("empty-query plan = %+v err=%v", emptyPlan, err)
 	}
 
@@ -269,14 +287,15 @@ func TestRecurrentMoESemanticAnswerAdapter(t *testing.T) {
 
 func TestRecurrentMoESemanticAnswerStopsAndOffsets(t *testing.T) {
 	r, g, tok, _ := semanticAnswerFixtureFor(t)
+	planner := r.draftPlanner()
 	vocab := int(tok.maxVocabID) + 1
 	query := func(int, int) []float32 { return []float32{1, 0} }
-	p, err := r.planSemanticAnswer(g, vocab, -1, nil, 128, query)
+	p, err := planner.planSemanticAnswer(g, vocab, -1, nil, 128, query)
 	if err != nil || len(p.openers) != 2 {
 		t.Fatalf("plan=%v err=%v", p, err)
 	}
 	for _, stop := range []int32{p.ids[0], p.ids[p.openers[0]+1], p.ids[len(p.ids)-1]} {
-		v, err := r.planSemanticAnswer(g, vocab, -1, []int32{stop}, 128, query)
+		v, err := planner.planSemanticAnswer(g, vocab, -1, []int32{stop}, 128, query)
 		if err != nil || len(v.ids) > 0 {
 			t.Fatalf("ignored stop %d plan=%v err=%v", stop, v, err)
 		}

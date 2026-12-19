@@ -40,6 +40,12 @@ Rerun the training cell on the **same VM** after an interruption. Completed stag
 
 The two follow-up notebooks run on an L4 or A100. If you want to train the selective reader or calibrate the date example later, select `export_notes` in the optional download cell of the compact or research language run. Save `EOS-Notes.zip` as well as the main checkpoint archive. It includes the public training question index and both public evaluation splits for these experiments.
 
+## Reduce memory during decoder pretraining
+
+Run `python3 pretrain.py --loss-chunk-tokens 4096` from the prepared training directory to calculate full-vocabulary loss for 4,096 positions at a time. The default batch contains 32,768 positions. A smaller chunk reduces logit storage and adds kernel launches. The option also applies during validation. Keep the same value on resume. Zero selects the original loss and works with older checkpoints.
+
+The sampler stores each corpus token in two bytes on the GPU. It widens only the selected training windows to 32-bit IDs. Check `peak_mib`, `tokens_s` and validation loss together when comparing runs. Floating-point gradient accumulation order can change with chunk size.
+
 ## Build and unpack
 
 Run from the EOS checkout. The optional `grammar_subset` tag omits the programming-language grammars from these two narrowly scoped binaries. Use the normal build for the full EOS CLI and compiler. On a cross-build host, set `GOOS` and `GOARCH` to the installation target. Preserve the source revision and append `+dirty` for local changes when using the snapshot fallback in [compactversion](../../../internal/compactversion/revision.go).

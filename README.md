@@ -224,7 +224,7 @@ On CUDA, batched attention and output projections use NVFP4 weights with BF16 in
 
 For experimental greedy drafting, add `--dflash "$assistant"`. The CPU assistant takes the latest committed target row, the anchor and up to seven mask positions. It reuses the target embedding and language head and ranks candidates with the learned transition scores. The target verifies the block and stops drafting after two rounds without a match. CPU drafting can increase latency and host memory use. Check `spec_proposed`, `spec_accepted` and decode time before enabling it.
 
-### Inspect a Mistral checkpoint
+### Inspect or run a Mistral checkpoint
 
 ```sh
 go run ./cmd/eos-mistral --model "$checkpoint" --context 131072 --batch 1 --cache-bytes 2
@@ -232,13 +232,18 @@ go run ./cmd/eos-mistral --model "$checkpoint" --context 131072 --batch 1 --cach
 
 The inspector reads local `params.json` files for Mistral Small 4 and NemoChonk Nano. It estimates primary attention cache bytes and reads the declared tensor payload size when a safetensors index is available. Budget separately for the sparse attention index, recurrent state, scales and workspace. This mode reads metadata only.
 
-To run text inference with a native Small 4 NVFP4 checkpoint, supply token IDs from its tokenizer. For example, to predict two tokens after the beginning-of-sequence token and cache up to 3 GiB of packed expert payloads, run
+Run one greedy text sequence with token IDs from the checkpoint's tokenizer. Eos reads the original Small 4 NVFP4 or NemoChonk Nano MXFP4 safetensors. For example, predict five IDs after token 1 on CUDA.
 
 ```sh
-go run ./cmd/eos-mistral --model "$checkpoint" --tokens 1 --generate 2 --expert-cache-mib 3072
+go run ./cmd/eos-mistral --model "$checkpoint" --backend cuda \
+  --dense-cache-mib 8192 --expert-cache-mib 4096 --tokens 1 --generate 5
 ```
 
-The CPU reference decoder reads native safetensors, uses float32 activations, and returns greedy token IDs. It stores compressed attention latents and rotary keys. The optional expert budget includes the shared experts and a scratch slot. Dense projections, attention state, operating system file cache and workspace consume additional memory. Omit the budget to stream all projections. This mode supports a single text sequence. Nano supports inspection and routing primitives only.
+Use `--backend metal` on a Mac with CGo enabled. The selected GPU runs projections, attention and Nano's recurrent updates. The host handles router selection, nonlinearities and sparse index selection. The decoder starts reading selected expert weights while the GPU works. It computes hits first and sums in router order. The output includes token IDs, winning logits, first-token time, decode throughput and weight traffic. Decode throughput excludes the first token.
+
+The two GPU budgets apply to packed weight payloads. Dense and shared matrices use the first budget. Whole routed experts use the second. A zero budget streams those weights. Leave room for the largest temporary projection, GPU state, activations and driver allocations. The FP32 attention cache grows from at most 128 rows per layer. Its high-water allocation survives a sequence reset. Nano stores an additional index key per position when the requested length exceeds its sparse cutoff. A sparse lookup still needs access to old keys.
+
+For the CPU reference, omit the backend and both budgets. Small 4 also accepts a CPU `--expert-cache-mib` budget that includes shared experts and scratch. This command takes token IDs and returns token IDs. It does not implement chat formatting, image input or speculative drafting.
 
 ### 3. Native Streaming Speech Synthesis (`eos speech`)
 

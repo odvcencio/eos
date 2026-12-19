@@ -219,10 +219,16 @@ def main():
         help="Total optimizer steps, including the parent",
     )
     parser.add_argument("--stage", choices=("train", "evaluate", "all"), default="all")
+    parser.add_argument("--reasoning", action="store_true", help="include computation practice and 24 new transfer tests")
+    parser.add_argument("--shuffle-epochs", action="store_true", help="visit each eligible training row once per shuffled epoch")
     args = parser.parse_args()
     root, parent, eos = args.root.resolve(), args.parent.resolve(), args.eos.resolve()
     mini.check_base(root)
-    data, groups = splits()
+    if args.reasoning:
+        import aether_mini_reasoning
+        data, groups = aether_mini_reasoning.splits()
+    else:
+        data, groups = splits()
     print(
         "Corpus",
         len(data.splitlines()),
@@ -231,7 +237,7 @@ def main():
         flush=True,
     )
     if args.stage in ("train", "all"):
-        mini.train(eos, root, args.steps, continuation=(parent, data))
+        mini.train(eos, root, args.steps, continuation=(parent, data), shuffle_epochs=args.shuffle_epochs)
     if args.stage in ("evaluate", "all"):
         recipe = json.loads((root / "recipe.json").read_text())
         if (

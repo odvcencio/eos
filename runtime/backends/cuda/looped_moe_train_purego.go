@@ -588,6 +588,10 @@ func (m *ResidentExperts) AdamWUpdate(param, grad, mState, vState []float32, lr,
 	return err
 }
 
+// A Mini softmax has 201,024 entries. Borrow storage for the duration of
+// one call so simultaneous trainers never share a live probability row.
+var loopedLossRows = sync.Pool{New: func() any { return new([]float64) }}
+
 // CrossEntropyKLBackward computes mean cross-entropy and teacher KL losses
 // over valid tokens and the matching logit gradient on the host. The loss is
 // CE(logits, targets) + lambdaKL*KL(softmax(baseLogits) || softmax(logits));
@@ -620,10 +624,23 @@ func (m *ResidentExperts) CrossEntropyKLBackward(logits, baseLogits []float32, t
 	for i := range dLogits {
 		dLogits[i] = 0
 	}
-	probs := make([]float64, vocab)
+	n := vocab
+	if hasTeacher {
+		n += vocab
+	}
+	buf := loopedLossRows.Get().(*[]float64)
+	if cap(*buf) < n {
+		*buf = make([]float64, n)
+	}
+	// Do not keep unusually large vocabularies in the pool.
+	if cap(*buf) <= 1<<20 {
+		defer loopedLossRows.Put(buf)
+	}
+	rowBuf := (*buf)[:n]
+	probs := rowBuf[:vocab]
 	var qprobs []float64
 	if hasTeacher {
-		qprobs = make([]float64, vocab)
+		qprobs = rowBuf[vocab:]
 	}
 	var ceSum, klSum float64
 	valid := 0
@@ -649,9 +666,6 @@ func (m *ResidentExperts) CrossEntropyKLBackward(logits, baseLogits []float32, t
 			sumExp += e
 		}
 		lse := mx + math.Log(sumExp)
-		for i := range probs {
-			probs[i] /= sumExp
-		}
 		ceSum += lse - float64(row[target])
 		if hasTeacher {
 			brow := baseLogits[t*vocab : t*vocab+vocab]
@@ -677,12 +691,13 @@ func (m *ResidentExperts) CrossEntropyKLBackward(logits, baseLogits []float32, t
 		}
 		if len(dLogits) != 0 {
 			for i := range probs {
-				g := probs[i]
+				p := probs[i] / sumExp
+				g := p
 				if int32(i) == target {
 					g--
 				}
 				if hasTeacher {
-					g += lam * (probs[i] - qprobs[i])
+					g += lam * (p - qprobs[i])
 				}
 				dLogits[t*vocab+i] = float32(g)
 			}
@@ -692,7 +707,7 @@ func (m *ResidentExperts) CrossEntropyKLBackward(logits, baseLogits []float32, t
 	if valid == 0 {
 		return 0, 0, 0, nil
 	}
-	if len(dLogits) != 0 {
+	if len(dLogits) != 0 && valid > 1 {
 		inv := float32(1.0 / float64(valid))
 		for i := range dLogits {
 			dLogits[i] *= inv

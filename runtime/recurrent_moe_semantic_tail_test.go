@@ -102,10 +102,11 @@ func draftSnapshot(root *recurrentMoECopyNode) []draftNodeSnap {
 
 func TestRecurrentMoESemanticDraftPlan(t *testing.T) {
 	f := draftTestFixtureFor(t)
+	planner := f.r.draftPlanner()
 	beforeCur := slices.Clone(f.g.cur)
 	beforePending := len(f.g.pending)
 	beforeNodes := draftSnapshot(f.root)
-	draft, err := f.r.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 128, draftTestQuery([]float32{1, 0}))
+	draft, err := planner.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 128, draftTestQuery([]float32{1, 0}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,8 +130,12 @@ func TestRecurrentMoESemanticDraftPlan(t *testing.T) {
 	if f.r.root != f.root || f.r.tree != f.root || !slices.Equal(draftSnapshot(f.root), beforeNodes) {
 		t.Fatal("shared tree mutated")
 	}
-	for _, query := range [][]float32{{1, 0}, {-1, 0}} {
-		replay, err := f.r.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 128, draftTestQuery(query))
+	tree := planner.work.tree
+	for _, query := range [][]float32{{1, 0}, {-1, 0}, {1, 0}} {
+		replay, err := planner.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 128, draftTestQuery(query))
+		if tree == nil || tree == f.root || tree != planner.work.tree || planner.work.root != f.root {
+			t.Fatal("tail replay must reuse the private trie and restore the live cursor")
+		}
 		if err != nil || slices.Equal(replay.ids, draft.ids) != (query[0] > 0) || slices.Equal(replay.openers, draft.openers) != (query[0] > 0) {
 			t.Fatalf("row %v replay = %+v err=%v", query, replay, err)
 		}
@@ -139,30 +144,31 @@ func TestRecurrentMoESemanticDraftPlan(t *testing.T) {
 
 func TestRecurrentMoESemanticDraftGuards(t *testing.T) {
 	f := draftTestFixtureFor(t)
-	if tail, err := f.r.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 128, draftTestQuery([]float32{0, 1})); err != nil || len(tail.ids) != 0 {
+	planner := f.r.draftPlanner()
+	if tail, err := planner.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 128, draftTestQuery([]float32{0, 1})); err != nil || len(tail.ids) != 0 {
 		t.Fatalf("no confidence = %+v %v", tail, err)
 	}
-	if tail, err := f.r.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 128, func(int, int) []float32 { return nil }); err != nil || len(tail.ids) != 0 {
+	if tail, err := planner.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 128, func(int, int) []float32 { return nil }); err != nil || len(tail.ids) != 0 {
 		t.Fatalf("nil query = %+v %v", tail, err)
 	}
-	if tail, err := f.r.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, []int32{f.x}, 128, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
+	if tail, err := planner.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, []int32{f.x}, 128, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
 		t.Fatalf("stop = %+v %v", tail, err)
 	}
-	if tail, err := f.r.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, f.x, nil, 128, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
+	if tail, err := planner.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, f.x, nil, 128, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
 		t.Fatalf("end = %+v %v", tail, err)
 	}
 	for _, limit := range []int{0, 1} {
-		if tail, err := f.r.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, limit, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
+		if tail, err := planner.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, limit, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
 			t.Fatalf("limit %d = %+v %v", limit, tail, err)
 		}
 	}
-	if tail, err := f.r.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 999, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) == 0 || len(tail.ids) > 128 {
+	if tail, err := planner.planSemanticTail(f.prefix, f.generated, f.g, f.vocab, -1, nil, 999, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) == 0 || len(tail.ids) > 128 {
 		t.Fatalf("capped = %+v %v", tail, err)
 	}
-	if tail, err := f.r.planSemanticTail(f.prefix, f.generated, nil, f.vocab, -1, nil, 128, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
+	if tail, err := planner.planSemanticTail(f.prefix, f.generated, nil, f.vocab, -1, nil, 128, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
 		t.Fatalf("nil grammar = %+v %v", tail, err)
 	}
-	if tail, err := f.r.planSemanticTail(f.prefix, f.generated, &recurrentMoEGrammar{}, f.vocab, -1, nil, 128, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
+	if tail, err := planner.planSemanticTail(f.prefix, f.generated, &recurrentMoEGrammar{}, f.vocab, -1, nil, 128, draftTestQuery([]float32{1, 0})); err != nil || len(tail.ids) != 0 {
 		t.Fatalf("invalid grammar = %+v %v", tail, err)
 	}
 }
@@ -353,6 +359,7 @@ func TestRecurrentMoESemanticDraftAdapterCompatibility(t *testing.T) {
 
 func TestRecurrentMoESemanticDraftAcceptAndLateStopRejectPreserveSharedInputs(t *testing.T) {
 	f := draftTestFixtureFor(t)
+	planner := f.r.draftPlanner()
 	generated := make([]int32, 1, 144)
 	generated[0] = f.x
 	for i := 1; i < cap(generated); i++ {
@@ -371,7 +378,7 @@ func TestRecurrentMoESemanticDraftAcceptAndLateStopRejectPreserveSharedInputs(t 
 		}
 	}
 
-	accept, err := f.r.planSemanticTail(f.prefix, generated, f.g, f.vocab, -1, nil, 128, draftTestQuery([]float32{1, 0}))
+	accept, err := planner.planSemanticTail(f.prefix, generated, f.g, f.vocab, -1, nil, 128, draftTestQuery([]float32{1, 0}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +398,7 @@ func TestRecurrentMoESemanticDraftAcceptAndLateStopRejectPreserveSharedInputs(t 
 	if stopAt < 0 {
 		t.Fatalf("no unique late token in accept ids %v", accept.ids)
 	}
-	reject, err := f.r.planSemanticTail(f.prefix, generated, f.g, f.vocab, -1, []int32{accept.ids[stopAt]}, 128, draftTestQuery([]float32{1, 0}))
+	reject, err := planner.planSemanticTail(f.prefix, generated, f.g, f.vocab, -1, []int32{accept.ids[stopAt]}, 128, draftTestQuery([]float32{1, 0}))
 	if err != nil {
 		t.Fatal(err)
 	}

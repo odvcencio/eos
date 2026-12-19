@@ -271,19 +271,25 @@ def check_base(root):
         raise ValueError("wrong Mini base or revision")
 
 
-def checkpoint_step(path):
+def checkpoint_header(path):
     with path.open("rb") as f:
-        header = f.read(20)
-    if (
-        len(header) != 20
-        or header[:8] != b"EOSCKPT1"
-        or struct.unpack_from("<I", header, 8)[0] != 1
-    ):
+        header = f.read(80)
+    if len(header) < 20 or header[:8] != b"EOSCKPT1":
         raise ValueError("unexpected Eos checkpoint header")
-    return struct.unpack_from("<Q", header, 12)[0]
+    version, step = struct.unpack_from("<IQ", header, 8)
+    if version == 2:
+        if len(header) < 80 or struct.unpack_from("<Q", header, 28)[0] > step:
+            raise ValueError("invalid shuffled Eos checkpoint header")
+    elif version != 1:
+        raise ValueError("unexpected Eos checkpoint version")
+    return version, step
 
 
-def train(eos, root, steps, *, continuation=None, seq_len=128):
+def checkpoint_step(path):
+    return checkpoint_header(path)[1]
+
+
+def train(eos, root, steps, *, continuation=None, seq_len=128, shuffle_epochs=False):
     check_base(root)
     data = training_data() if continuation is None else continuation[1]
     digest = hashlib.sha256(data.encode()).hexdigest()
@@ -337,6 +343,8 @@ def train(eos, root, steps, *, continuation=None, seq_len=128):
         "aether-mini-daily",
         "--json",
     ]
+    if shuffle_epochs:
+        options.append("--shuffle-epochs")
     recipe = dict(base=BASE, corpus_sha256=digest, options=options)
     source = ckpt
     if continuation is not None:
@@ -347,13 +355,24 @@ def train(eos, root, steps, *, continuation=None, seq_len=128):
         previous = json.loads((parent / "recipe.json").read_text())
         if previous["base"] != BASE:
             raise ValueError("wrong parent model")
-        previous_steps = checkpoint_step(parent_ckpt)
+        version, previous_steps = checkpoint_header(parent_ckpt)
         if previous_steps >= steps:
             raise ValueError("continuation requires a larger total step count")
         recipe.update(
             parent_steps=previous_steps,
             parent_sha256=hashlib.sha256(parent_ckpt.read_bytes()).hexdigest(),
         )
+        if version == 2:
+            if not shuffle_epochs or previous["corpus_sha256"] != digest:
+                raise ValueError("a shuffled parent requires --shuffle-epochs and its original corpus")
+            # The sampler fingerprint binds the original migration, even
+            # when the immediate parent has since advanced a few epochs.
+            old = previous["options"]
+            if "--shuffle-parent-sha256" in old:
+                i = old.index("--shuffle-parent-sha256")
+                options.extend(old[i:i + 2])
+        elif shuffle_epochs:
+            options.extend(["--shuffle-parent-sha256", recipe["parent_sha256"]])
         if not ckpt.exists():
             source = parent_ckpt
     if ckpt.exists() and (

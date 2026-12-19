@@ -56,7 +56,7 @@ func TestRecurrentMoESemanticVerifyJointPlan(t *testing.T) {
 	const want = `{"a":"Alice Johnson","b":"Alice Johnson"}`
 
 	r0, g0, tok0, _ := semanticAnswerFixtureFor(t)
-	prePlan, err := r0.planSemanticAnswer(g0, int(tok0.maxVocabID)+1, -1, nil, 128, func(int, int) []float32 {
+	prePlan, err := r0.draftPlanner().planSemanticAnswer(g0, int(tok0.maxVocabID)+1, -1, nil, 128, func(int, int) []float32 {
 		return []float32{1, 0}
 	})
 	if err != nil || len(prePlan.openers) != 2 {

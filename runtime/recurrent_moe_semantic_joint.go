@@ -51,7 +51,8 @@ func (m *RecurrentMoETextModel) verifyJointPlan(ctx context.Context, r *recurren
 	if len(r.adapter.DraftFirst) != m.cfg.HiddenSize || len(r.adapter.Draft) == 0 {
 		return nil, nil
 	}
-	plan, err := r.planSemanticAnswer(g, vocab, end, stops, limit, func(field, _ int) []float32 {
+	planner := r.draftPlanner()
+	plan, err := planner.planSemanticAnswer(g, vocab, end, stops, limit, func(field, _ int) []float32 {
 		if field == 0 {
 			return r.adapter.DraftFirst
 		}
@@ -94,7 +95,7 @@ func (m *RecurrentMoETextModel) verifyJointPlan(ctx context.Context, r *recurren
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	actual, err := r.planSemanticAnswer(g, vocab, end, stops, limit, func(field, offset int) []float32 {
+	actual, err := planner.planSemanticAnswer(g, vocab, end, stops, limit, func(field, offset int) []float32 {
 		if field < 0 || field >= len(plan.openers) {
 			return nil
 		}

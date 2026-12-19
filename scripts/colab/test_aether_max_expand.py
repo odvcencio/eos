@@ -28,7 +28,14 @@ class MaxExpandTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.teachers = {name: run.curriculum(name) for name in run.SCHEMAS}
-        cls.tests = run.suites()
+        cls.tests = run.suites(run.SCHEMAS)
+
+    def test_incident_expansion_is_optional(self):
+        original = run.suites()
+        self.assertEqual(list(original), ["software", "operations", "retention"])
+        self.assertEqual({k: self.tests[k] for k in original}, original)
+        self.assertEqual(len(self.tests["incidents"]["examples"]), 24)
+        run.verify(teacher_rows(self.teachers["incidents"]), self.teachers["incidents"])
 
     def test_domains_and_splits_are_disjoint(self):
         seen = set()
