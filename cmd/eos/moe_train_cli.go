@@ -57,6 +57,8 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 	expertFormatFlag := fs.String("expert-format", "tq3", "routed expert packing: tq3|q4")
 	denseFormatFlag := fs.String("dense-format", "q4", "dense matrix format: q4|f32")
 	seedFlag := fs.Int64("seed", 42, "training random seed")
+	shuffleEpochs := fs.Bool("shuffle-epochs", false, "sample every eligible row once per shuffled epoch using --seed (checkpoint v2)")
+	shuffleParent := fs.String("shuffle-parent-sha256", "", "SHA-256 of the v1 parent when starting shuffled epochs, also required for its v2 resumes")
 	logEveryFlag := fs.Int("log-every", 0, "training log interval in steps (0=default)")
 	jsonOut := fs.Bool("json", false, "print the report as JSON")
 	if err := fs.Parse(args); err != nil {
@@ -183,6 +185,9 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 		BaseModel:      baseModel,
 		SaveEvery:      *saveEveryFlag,
 		LogEvery:       logEvery,
+
+		ShuffleEpochs:       *shuffleEpochs,
+		ShuffleParentSHA256: strings.TrimSpace(*shuffleParent),
 	}
 	if acc, ok := any(opened.Experts).(backend.LoopedMoETrainAccelerator); ok && acc != nil {
 		trainCfg.Accelerator = acc
@@ -224,7 +229,9 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 		"eval_loss": trainReport.EvalLoss, "EvalLoss": trainReport.EvalLoss,
 		"elapsed_seconds": trainReport.ElapsedSeconds, "ElapsedSeconds": trainReport.ElapsedSeconds,
 		"tokens_per_sec": trainReport.TokensPerSec, "TokensPerSec": trainReport.TokensPerSec,
-		"grad_norm": trainReport.GradNorm, "GradNorm": trainReport.GradNorm,
+		"supervised_tokens":         trainReport.SupervisedTokens,
+		"supervised_tokens_per_sec": trainReport.SupervisedTokensPerSec,
+		"grad_norm":                 trainReport.GradNorm, "GradNorm": trainReport.GradNorm,
 		"output_path": outPath, "out": outPath, "output": outPath, "OutputPath": outPath,
 		"checkpoint_path": strings.TrimSpace(ckptPath), "ckpt": strings.TrimSpace(ckptPath),
 		"train_output_path": trainReport.OutputPath, "train_checkpoint_path": trainReport.CheckpointPath,
@@ -234,10 +241,14 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 		"rank": *rankFlag, "alpha": *alphaFlag,
 		"targets": targetNames, "layers": layers, "freeze_vocab": *freezeVocabFlag,
 		"quant_out": quantOut, "quant_format": info["quant_format"],
-		"seed": *seedFlag,
+		"seed":   *seedFlag,
 		"sha256": info["sha256"], "payload_sha256": info["payload_sha256"],
 		"geometry_hash": info["geometry_hash"],
-		"needle_info": info,
+		"needle_info":   info,
+	}
+	if *shuffleEpochs {
+		report["shuffle_epochs"] = true
+		report["shuffle_parent_sha256"] = trainCfg.ShuffleParentSHA256
 	}
 	if *jsonOut {
 		return writeMoEJSON(report)
@@ -251,6 +262,7 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 	fmt.Fprintf(os.Stdout, "eval_loss: %v\n", trainReport.EvalLoss)
 	fmt.Fprintf(os.Stdout, "elapsed_seconds: %v\n", trainReport.ElapsedSeconds)
 	fmt.Fprintf(os.Stdout, "tokens_per_sec: %v\n", trainReport.TokensPerSec)
+	fmt.Fprintf(os.Stdout, "supervised_tokens_per_sec: %v\n", trainReport.SupervisedTokensPerSec)
 	fmt.Fprintf(os.Stdout, "grad_norm: %v\n", trainReport.GradNorm)
 	fmt.Fprintf(os.Stdout, "quant_format: %v\n", info["quant_format"])
 	fmt.Fprintf(os.Stdout, "sha256: %v\n", info["sha256"])
@@ -352,13 +364,13 @@ func runMoEPackNeedle(ctx context.Context, args []string) error {
 		"id": info["id"], "adapter_id": info["id"], "name": info["name"],
 		"base_model": info["base_model"],
 		"rank":       info["rank"], "alpha": info["alpha"],
-		"targets":          info["targets"],
-		"quant":            quant, "quant_format": info["quant_format"], "quantization": info["quant_format"],
-		"geometry_hash":    info["geometry_hash"], "base_geometry_hash": info["base_geometry_hash"],
+		"targets": info["targets"],
+		"quant":   quant, "quant_format": info["quant_format"], "quantization": info["quant_format"],
+		"geometry_hash": info["geometry_hash"], "base_geometry_hash": info["base_geometry_hash"],
 		"sha256": info["sha256"], "payload_sha256": info["payload_sha256"], "digest": info["digest"],
 		"projection_count": info["projection_count"], "num_projections": info["num_projections"],
 		"projections": info["projections"],
-		"needle_info":   info,
+		"needle_info": info,
 	}
 	if *jsonOut {
 		return writeMoEJSON(report)
@@ -498,37 +510,37 @@ func runMoEMergeNeedle(ctx context.Context, args []string) error {
 		"needle_id": info["id"], "id": info["id"],
 		"out": outPath, "output": outPath, "output_path": outPath,
 		"compatible": compatible, "verified": compatible,
-		"verified_projections": verified,
-		"projection_count":     len(needle.Weights.Projections),
-		"num_projections":      len(needle.Weights.Projections),
-		"projections":          len(needle.Weights.Projections),
-		"incompatible_projections": issues,
-		"issues":                   issues,
-		"merged":                   mergedCount > 0,
-		"merged_projections":       mergedCount,
-		"merged_cache_entries":     mergedCount,
-		"merged_entries":           mergedCount,
-		"merged_targets":           mergedTargets,
-		"merged_target_names":      mergedTargets,
-		"verified_targets":         verifiedTargets,
+		"verified_projections":        verified,
+		"projection_count":            len(needle.Weights.Projections),
+		"num_projections":             len(needle.Weights.Projections),
+		"projections":                 len(needle.Weights.Projections),
+		"incompatible_projections":    issues,
+		"issues":                      issues,
+		"merged":                      mergedCount > 0,
+		"merged_projections":          mergedCount,
+		"merged_cache_entries":        mergedCount,
+		"merged_entries":              mergedCount,
+		"merged_targets":              mergedTargets,
+		"merged_target_names":         mergedTargets,
+		"verified_targets":            verifiedTargets,
 		"tensor_verified_projections": shapeMatched,
-		"dense_cache":               source.HasDenseQ4Cache(),
-		"has_dense_cache":           source.HasDenseQ4Cache(),
-		"geometry_hash":             needleHash,
-		"needle_geometry_hash":      needleHash,
-		"computed_geometry_hash":    computedHash,
-		"geometry_hash_matches":     hashMatches,
-		"geometry_match":            hashMatches,
-		"hidden_size":               cfg.HiddenSize,
-		"vocab_size":                cfg.VocabSize,
-		"num_layers":                moeLayerCount(cfg),
-		"layers":                    moeLayerCount(cfg),
-		"sha256":                    info["sha256"],
-		"payload_sha256":            info["payload_sha256"],
-		"targets":                   info["targets"],
-		"rank":                      info["rank"],
-		"quant_format":              info["quant_format"],
-		"needle_info":               info,
+		"dense_cache":                 source.HasDenseQ4Cache(),
+		"has_dense_cache":             source.HasDenseQ4Cache(),
+		"geometry_hash":               needleHash,
+		"needle_geometry_hash":        needleHash,
+		"computed_geometry_hash":      computedHash,
+		"geometry_hash_matches":       hashMatches,
+		"geometry_match":              hashMatches,
+		"hidden_size":                 cfg.HiddenSize,
+		"vocab_size":                  cfg.VocabSize,
+		"num_layers":                  moeLayerCount(cfg),
+		"layers":                      moeLayerCount(cfg),
+		"sha256":                      info["sha256"],
+		"payload_sha256":              info["payload_sha256"],
+		"targets":                     info["targets"],
+		"rank":                        info["rank"],
+		"quant_format":                info["quant_format"],
+		"needle_info":                 info,
 	}
 	if outPath != "" {
 		if strings.HasSuffix(strings.ToLower(outPath), ".json") {
@@ -763,7 +775,7 @@ func runMoEBench(ctx context.Context, args []string) error {
 			"prefill_ms": prefillMS, "prefill_tok_s": prefillTokS,
 			"decode_ms": decodeMS, "decode_tok_s": decodeTokS,
 			"generated_tokens": len(generated), "generated_token_ids": generated,
-			"prompt_tokens": len(promptIDs),
+			"prompt_tokens":               len(promptIDs),
 			"speculative_acceptance_rate": runAcceptance,
 		})
 	}
@@ -785,14 +797,14 @@ func runMoEBench(ctx context.Context, args []string) error {
 	report := map[string]any{
 		"dir": source.Dir, "model": source.Model, "revision": source.Revision,
 		"inference_class": inferenceClass,
-		"backend": opened.ActiveBackend, "requested_backend": requested,
-		"device": *deviceFlag,
+		"backend":         opened.ActiveBackend, "requested_backend": requested,
+		"device":        *deviceFlag,
 		"expert_format": string(packing), "dense_format": string(denseFmt), "kv_format": string(kvFmt),
-		"speculative": strings.ToLower(strings.TrimSpace(*speculativeFlag)),
-		"expert_bytes": opened.ExpertBytes,
+		"speculative":   strings.ToLower(strings.TrimSpace(*speculativeFlag)),
+		"expert_bytes":  opened.ExpertBytes,
 		"prompt_tokens": len(promptIDs), "prompt_token_ids": promptIDs,
 		"max_tokens": *maxTokensFlag,
-		"runs": *runsFlag, "num_runs": *runsFlag, "iterations": *runsFlag,
+		"runs":       *runsFlag, "num_runs": *runsFlag, "iterations": *runsFlag,
 		"per_run": runsRep, "run_details": runsRep,
 		"cold_load_seconds": coldLoadSeconds, "cold_load_s": coldLoadSeconds,
 		"load_seconds": coldLoadSeconds, "load_ms": coldLoadMS, "cold_load_ms": coldLoadMS,
@@ -800,7 +812,7 @@ func runMoEBench(ctx context.Context, args []string) error {
 		"cached_load_seconds": warmLoadSeconds, "cached_load_ms": warmLoadMS,
 		"warm_cached_load_seconds": warmLoadSeconds, "warm_cached_load_ms": warmLoadMS,
 		"second_load_ms": warmLoadMS,
-		"loads_ms": []float64{coldLoadMS, warmLoadMS},
+		"loads_ms":       []float64{coldLoadMS, warmLoadMS},
 		"loads": []map[string]any{
 			{"kind": "cold", "cold": true, "run": 0, "load_ms": coldLoadMS, "load_seconds": coldLoadSeconds},
 			{"kind": "warm", "cold": false, "run": 1, "load_ms": warmLoadMS, "load_seconds": warmLoadSeconds},
@@ -810,13 +822,13 @@ func runMoEBench(ctx context.Context, args []string) error {
 		"prefill_ms": avgPrefillMS, "mean_prefill_ms": avgPrefillMS,
 		"decode_tok_s": decodeTokS, "decode_tokens_per_sec": decodeTokS,
 		"decode_ms": avgDecodeMS, "mean_decode_ms": avgDecodeMS,
-		"generated_tokens": totalGenerated,
+		"generated_tokens":            totalGenerated,
 		"speculative_acceptance_rate": acceptance, "acceptance_rate": acceptance, "spec_acceptance_rate": acceptance,
 		"speculative_stats": map[string]any{
 			"drafted": specTotals.Drafted, "accepted": specTotals.Accepted,
 			"rollbacks": specTotals.Rollbacks, "loop_draft_steps": specTotals.LoopDraftSteps,
 		},
-		"heap": heap,
+		"heap":             heap,
 		"heap_alloc_bytes": heap["heap_alloc_bytes"], "heap_sys_bytes": heap["heap_sys_bytes"],
 		"heap_idle_bytes": heap["heap_idle_bytes"], "heap_inuse_bytes": heap["heap_inuse_bytes"],
 		"sys_bytes": heap["sys_bytes"], "total_alloc_bytes": heap["total_alloc_bytes"],
@@ -1125,17 +1137,17 @@ func moeNeedleInfoReport(needle *eos.MoENeedleV3, path string) map[string]any {
 	return map[string]any{
 		"needle": path, "path": path, "file": path,
 		"id": id, "adapter_id": id, "name": spec.Name,
-		"description": spec.Description,
+		"description":    spec.Description,
 		"format_version": spec.FormatVersion, "version": spec.FormatVersion,
 		"inference_class": string(spec.InferenceClass),
 		"base_model":      spec.BaseModel,
 		"geometry_hash":   spec.GeometryHash, "base_geometry_hash": spec.BaseGeometryHash,
-		"operator_abi":  spec.OperatorABI,
-		"quant_format":  spec.QuantFormat, "quantization": spec.QuantFormat,
-		"rank":   rank,
-		"alpha":  alpha,
+		"operator_abi": spec.OperatorABI,
+		"quant_format": spec.QuantFormat, "quantization": spec.QuantFormat,
+		"rank":    rank,
+		"alpha":   alpha,
 		"targets": moeNeedleTargetNames(needle),
-		"sha256": sha, "payload_sha256": sha, "digest": sha, "sha": sha,
+		"sha256":  sha, "payload_sha256": sha, "digest": sha, "sha": sha,
 		"projection_count": len(projections), "num_projections": len(projections),
 		"projections": projections,
 	}
@@ -1163,16 +1175,16 @@ func moeHeapReport() map[string]any {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	return map[string]any{
-		"heap_alloc_bytes":  ms.HeapAlloc,
-		"heap_sys_bytes":    ms.HeapSys,
-		"heap_idle_bytes":   ms.HeapIdle,
-		"heap_inuse_bytes":  ms.HeapInuse,
+		"heap_alloc_bytes":    ms.HeapAlloc,
+		"heap_sys_bytes":      ms.HeapSys,
+		"heap_idle_bytes":     ms.HeapIdle,
+		"heap_inuse_bytes":    ms.HeapInuse,
 		"heap_released_bytes": ms.HeapReleased,
-		"sys_bytes":         ms.Sys,
-		"total_alloc_bytes": ms.TotalAlloc,
-		"next_gc_bytes":     ms.NextGC,
-		"num_gc":            ms.NumGC,
-		"gccpu_fraction":    ms.GCCPUFraction,
+		"sys_bytes":           ms.Sys,
+		"total_alloc_bytes":   ms.TotalAlloc,
+		"next_gc_bytes":       ms.NextGC,
+		"num_gc":              ms.NumGC,
+		"gccpu_fraction":      ms.GCCPUFraction,
 	}
 }
 

@@ -1,11 +1,17 @@
 package eosruntime
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"m31labs.dev/eos/runtime/backend"
@@ -30,8 +36,8 @@ func moeTestTokenizer(t *testing.T) *HFBPETokenizer {
 		"version":      "1.0",
 		"added_tokens": []any{},
 		"model": map[string]any{
-			"type":  "BPE",
-			"vocab": vocab,
+			"type":   "BPE",
+			"vocab":  vocab,
 			"merges": []any{},
 		},
 	}
@@ -137,7 +143,7 @@ func TestLoopedMoELoRAGradientCheck(t *testing.T) {
 				t.Fatalf("lambda=%v missing param %s layer %d", lambda, chk.tgt, chk.layer)
 			}
 			type entry struct {
-				name string
+				name  string
 				slice []float32
 				grads []float32
 			}
@@ -296,6 +302,160 @@ func TestLoopedMoELoRAVocabHeadOnlyExact(t *testing.T) {
 	})
 }
 
+func TestLoopedMoELoRAQ4Transpose(t *testing.T) {
+	const rows, cols = 3, 7
+	data := []float32{
+		-2, 0, 3, 4, -5, 6, -7,
+		0, -1, 0, 2, 0, -3, 0,
+		1, 2, 3, -4, -5, -6, 7,
+	}
+	dy := []float32{0.375, -2.5, 0.25}
+	// Exercise a group boundary inside a byte, odd row padding and
+	// the single-scale-per-row fast path.
+	for _, group := range []int{3, 64} {
+		q4, err := QuantizeLinearWeight(rows, cols, data, WeightFormatQ4, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dense := make([]float32, rows*cols)
+		for r := range rows {
+			if err := q4.LookupRow(r, dense[r*cols:(r+1)*cols]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f32, err := NewLinearWeightF32(rows, cols, dense)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := moeLinearTranspose(q4, dy, cols)
+		want := moeLinearTranspose(f32, dy, cols)
+		if !slices.Equal(got, want) {
+			t.Fatalf("group %d: Q4 transpose %v, dequantized transpose %v", group, got, want)
+		}
+	}
+}
+
+// Count projection requests while leaving the numerical work on the CPU.
+type moeProjectionCounter struct {
+	backend.LoopedMoEDeviceExecutor
+	backend.LoopedMoEDeviceTraceExecutor
+	layer int
+	calls []string
+}
+
+func (c *moeProjectionCounter) BackwardLoopedProjGPU(layer int, proj string, dy, dx []float32) (bool, error) {
+	if layer == c.layer {
+		c.calls = append(c.calls, proj)
+	}
+	return false, nil
+}
+
+func TestLoopedMoELoRAFrozenPrefixGradients(t *testing.T) {
+	synth := buildSyntheticFixture(t)
+	for _, tc := range []struct {
+		name   string
+		layers []int
+	}{
+		{"sliding", []int{4, 5}},
+		{"full", []int{5}},
+		{"recurrent", []int{2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := moeTestDecoder(t, synth)
+			cfg := MoELoRATrainConfig{
+				Rank: 4, Alpha: 8, TrainLayers: tc.layers,
+				Targets: []backend.MoENeedleTarget{
+					backend.MoETargetAttnQ, backend.MoETargetAttnK, backend.MoETargetAttnV,
+					backend.MoETargetAttnOut, backend.MoETargetMLPParallel,
+					backend.MoETargetAttnGate, backend.MoETargetCtrlAttn,
+				},
+			}
+			tr, err := newMoELoRATrainer(dec, moeTestTokenizer(t), cfg, newMoeRNG(42))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range tr.params {
+				for i := range p.proj.BF32 {
+					p.proj.BF32[i] = float32(tr.rng.norm() * 0.08)
+				}
+			}
+			if err := tr.attachNeedle(); err != nil {
+				t.Fatal(err)
+			}
+			state := dec.NewState()
+			if err := dec.prefillPromptPrefix(state, []int{1, 2, 3}); err != nil {
+				t.Fatal(err)
+			}
+			logits, trace, pre, err := dec.ForwardLoopedTokenTrainRange(state, 4, 0, 0, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dy, _, _, err := tr.moeCEKLBackward(logits, nil, 5, 0, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			counter := &moeProjectionCounter{layer: tc.layers[0]}
+			dec.deviceExec, dec.gpuActive = counter, true
+			backward := func() []float32 {
+				t.Helper()
+				counter.calls = nil
+				tr.zeroGrads()
+				if err := moeBackwardToken(tr, state, trace, dy, pre); err != nil {
+					t.Fatal(err)
+				}
+				var grads []float32
+				for _, p := range tr.params {
+					grads = append(grads, p.dA...)
+					grads = append(grads, p.dB...)
+				}
+				return grads
+			}
+			got := backward()
+			prunedCalls := counter.calls
+			// A zero-rank marker moves the boundary to layer 0 without
+			// changing the forward trace or the trainable projections.
+			tr.byKey[moeParamKey(0, backend.MoETargetMLPParallel)] = &loraParam{
+				proj: backend.MoELoRAProjection{Layer: 0, Target: backend.MoETargetMLPParallel},
+			}
+			want := backward()
+			if !slices.Equal(got, want) {
+				t.Fatal("adapter gradients changed when pruning the frozen prefix")
+			}
+			if len(prunedCalls) != len(counter.calls)-5 || len(prunedCalls) == 0 || prunedCalls[len(prunedCalls)-1] != "wo" {
+				t.Fatalf("projection calls in layer %d: pruned %v, full %v", counter.layer, prunedCalls, counter.calls)
+			}
+		})
+	}
+}
+
+func TestLoopedMoELoRALossScratch(t *testing.T) {
+	var trainer moeTrainer
+	for _, n := range []int{11, 11, 3, 21, 11} {
+		logits := make([]float32, n)
+		var first *float32
+		for _, label := range []int{0, n - 1} {
+			grad, _, _, err := trainer.moeCEKLBackward(logits, nil, label, 0, nil)
+			if err != nil || len(grad) != n {
+				t.Fatalf("loss length %d, error %v", len(grad), err)
+			}
+			if first != nil && first != &grad[0] {
+				t.Fatal("loss reallocated the same-sized gradient")
+			}
+			first = &grad[0]
+			for i, g := range grad {
+				want := 1 / float64(n)
+				if i == label {
+					want--
+				}
+				if g != float32(want) {
+					t.Fatalf("incorrect gradient for label %d at %d", label, i)
+				}
+				grad[i] = float32(math.NaN())
+			}
+		}
+	}
+}
+
 func moeTestCorpusPath(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "corpus.jsonl")
@@ -336,6 +496,102 @@ func moeTestTrainConfig(corpus string, steps int, ckpt, out, resume string, seed
 			backend.MoETargetCtrlAttn, backend.MoETargetCtrlK, backend.MoETargetCtrlV,
 			backend.MoETargetCtrlMLP,
 		},
+	}
+}
+
+func TestLoopedMoELoRAEpochOrder(t *testing.T) {
+	cfg := MoELoRATrainConfig{ShuffleEpochs: true, Seed: 42}
+	s, err := newMoEEpochSampler(cfg, make([]MoELoRATrainSample, 11), LoopedMoEConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first []int
+	for epoch := range 3 {
+		seen := make([]bool, len(s.order))
+		for i := range seen {
+			idx := s.index(uint64(epoch*len(seen) + i))
+			if seen[idx] {
+				t.Fatalf("epoch %d repeated row %d", epoch, idx)
+			}
+			seen[idx] = true
+		}
+		if slices.Equal(first, s.order) {
+			t.Fatalf("epoch %d repeated the first permutation", epoch)
+		}
+		if epoch == 0 {
+			first = slices.Clone(s.order)
+		}
+	}
+}
+
+func TestLoopedMoELoRAEpochResume(t *testing.T) {
+	synth := buildSyntheticFixture(t)
+	tok := moeTestTokenizer(t)
+	dir := t.TempDir()
+	read := func(path string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	run := func(cfg MoELoRATrainConfig) error {
+		_, _, err := TrainMoELoRA(t.Context(), moeTestDecoder(t, synth), tok, cfg)
+		return err
+	}
+	// The fixture has eight rows. Three draws per step cross an epoch
+	// boundary inside an update. Keep the learning rate constant.
+	cfg := moeTestTrainConfig(moeTestCorpusPath(t), 1, filepath.Join(dir, "parent"), "", "", 41)
+	cfg.BatchSize, cfg.GradAccum, cfg.SkipEval = 1, 3, true
+	cfg.TrainLayers = []int{5}
+	cfg.Targets = []backend.MoENeedleTarget{backend.MoETargetMLPParallel}
+	if err := run(cfg); err != nil {
+		t.Fatal(err)
+	}
+	parent := read(cfg.CheckpointPath)
+	if binary.LittleEndian.Uint32(parent[8:]) != 1 {
+		t.Fatal("default sampler changed its checkpoint version")
+	}
+	cfg.ResumePath, cfg.CheckpointPath = cfg.CheckpointPath, filepath.Join(dir, "whole")
+	cfg.ShuffleEpochs, cfg.Steps = true, 6
+	if err := run(cfg); err == nil || !strings.Contains(err.Error(), "--shuffle-parent-sha256") {
+		t.Fatalf("unconfirmed v1 parent: %v", err)
+	}
+	cfg.ShuffleParentSHA256 = fmt.Sprintf("%x", sha256.Sum256(parent))
+	if err := run(cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := read(cfg.CheckpointPath)
+	cfg.CheckpointPath, cfg.Steps = filepath.Join(dir, "split"), 3
+	if err := run(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ResumePath, cfg.Steps = cfg.CheckpointPath, 6
+	if err := run(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(read(cfg.CheckpointPath), want) {
+		t.Fatal("resumed and uninterrupted shuffled checkpoints differ")
+	}
+	cfg.Steps = 0
+	for name, change := range map[string]func(*MoELoRATrainConfig){
+		"sampler": func(c *MoELoRATrainConfig) { c.ShuffleEpochs, c.ShuffleParentSHA256 = false, "" },
+		"parent":  func(c *MoELoRATrainConfig) { c.ShuffleParentSHA256 = strings.Repeat("0", 64) },
+		"seed":    func(c *MoELoRATrainConfig) { c.Seed++ },
+		"batch":   func(c *MoELoRATrainConfig) { c.GradAccum++ },
+		"corpus": func(c *MoELoRATrainConfig) {
+			c.CorpusPath = filepath.Join(dir, "changed")
+			if err := os.WriteFile(c.CorpusPath, bytes.Replace(read(cfg.CorpusPath), []byte("x"), []byte("z"), 1), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		bad := cfg
+		change(&bad)
+		if err := run(bad); err == nil || !strings.Contains(err.Error(), "shuffled checkpoint") {
+			t.Fatalf("changed %s: %v", name, err)
+		}
 	}
 }
 

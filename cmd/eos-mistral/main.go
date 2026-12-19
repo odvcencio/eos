@@ -1,4 +1,4 @@
-// Command eos-mistral inspects native checkpoints and runs Small 4 text token IDs.
+// Command eos-mistral inspects native checkpoints and runs Small 4 and Nano text token IDs.
 package main
 
 import (
@@ -20,8 +20,10 @@ func run(args []string) error {
 	context := flags.Uint64("context", 4096, "tokens per sequence")
 	batch := flags.Uint64("batch", 1, "concurrent sequences")
 	width := flags.Uint64("cache-bytes", 2, "hypothetical bytes per cache element")
-	tokens := flags.String("tokens", "", "comma-separated prompt token IDs for Small 4 CPU reference decoding")
-	cache := flags.Uint64("expert-cache-mib", 0, "packed Small 4 CPU expert payload budget in MiB (zero streams weights)")
+	tokens := flags.String("tokens", "", "comma-separated prompt token IDs for text decoding")
+	cache := flags.Uint64("expert-cache-mib", 0, "packed expert payload budget in MiB (zero streams weights)")
+	backend := flags.String("backend", "cpu", "text inference backend (cpu, cuda, metal)")
+	dense := flags.Uint64("dense-cache-mib", 8192, "GPU payload budget for dense and shared projections in MiB")
 	generate := flags.Int("generate", 1, "greedy tokens to predict with -tokens")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -37,10 +39,20 @@ func run(args []string) error {
 		if *batch != 1 {
 			return fmt.Errorf("reference decoding requires -batch 1")
 		}
-		return generateTokens(*dir, c, *tokens, *generate, *context, *cache)
+		if *backend == "cpu" {
+			flags.Visit(func(f *flag.Flag) {
+				if f.Name == "dense-cache-mib" {
+					err = fmt.Errorf("-dense-cache-mib requires a GPU backend")
+				}
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return generateTokens(*dir, c, *tokens, *generate, *context, *cache, *backend, *dense)
 	}
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "generate" || f.Name == "expert-cache-mib" {
+		if f.Name == "generate" || f.Name == "expert-cache-mib" || f.Name == "backend" || f.Name == "dense-cache-mib" {
 			err = fmt.Errorf("-%s requires -tokens", f.Name)
 		}
 	})
@@ -100,9 +112,12 @@ func promptIDs(prompt string, n int, vocab, limit uint64) ([]int, error) {
 	return ids, nil
 }
 
-func generateTokens(dir string, c mistral.Config, prompt string, n int, limit, cache uint64) error {
-	if c.Pattern != "" {
-		return fmt.Errorf("reference decoding supports Small 4 MLA text checkpoints only")
+func generateTokens(dir string, c mistral.Config, prompt string, n int, limit, cache uint64, backend string, dense uint64) error {
+	if cache > ^uint64(0)>>20 || dense > ^uint64(0)>>20 {
+		return fmt.Errorf("weight cache budget overflow")
+	}
+	if backend != "cpu" && backend != "cuda" && backend != "metal" {
+		return fmt.Errorf("invalid backend %q", backend)
 	}
 	ids, err := promptIDs(prompt, n, c.VocabSize, min(limit, c.MaxContext))
 	if err != nil {
@@ -113,31 +128,51 @@ func generateTokens(dir string, c mistral.Config, prompt string, n int, limit, c
 		return err
 	}
 	defer weights.Close()
-	dec, err := mistral.NewDecoder(c, weights, len(ids)+n-1)
+	var dec *mistral.Decoder
+	label := backend
+	if backend == "cpu" {
+		label = "cpu-reference"
+		dec, err = mistral.NewDecoder(c, weights, len(ids)+n-1)
+		if err == nil {
+			err = dec.EnableExpertCache(cache << 20)
+		}
+	} else {
+		device, e := mistral.OpenDevice(backend)
+		if e != nil {
+			return e
+		}
+		defer device.Close()
+		dec, err = mistral.NewGPUDecoder(c, weights, len(ids)+n-1, device, dense<<20, cache<<20)
+	}
 	if err != nil {
 		return err
 	}
-	if cache > ^uint64(0)>>20 {
-		return fmt.Errorf("expert cache budget overflow")
-	}
-	if err := dec.EnableExpertCache(cache << 20); err != nil {
-		return err
-	}
 	result := struct {
+		Device       *mistral.DeviceStats      `json:"device,omitempty"`
+		Prefill      float64                   `json:"prefill_seconds"`
+		Decode       float64                   `json:"decode_seconds"`
+		DecodeTPS    float64                   `json:"decode_tokens_per_second,omitempty"`
+		Top          []float32                 `json:"selected_logits"`
 		Cache        *mistral.ExpertCacheStats `json:"expert_cache,omitempty"`
 		Backend      string                    `json:"backend"`
 		PromptTokens int                       `json:"prompt_tokens"`
 		Generated    []int                     `json:"token_ids"`
 		Seconds      float64                   `json:"inference_seconds"`
-	}{Backend: "cpu-reference", PromptTokens: len(ids)}
+	}{Backend: label, PromptTokens: len(ids)}
 	start := time.Now()
 	var logits []float32
-	for _, id := range ids {
-		logits, err = dec.Step(id)
+	for i, id := range ids {
+		if i+1 == len(ids) {
+			logits, err = dec.Step(id)
+		} else {
+			err = dec.Consume(id)
+		}
 		if err != nil {
 			return err
 		}
 	}
+	first := time.Now()
+	result.Prefill = first.Sub(start).Seconds()
 	for {
 		best := 0
 		for i, v := range logits {
@@ -145,6 +180,7 @@ func generateTokens(dir string, c mistral.Config, prompt string, n int, limit, c
 				best = i
 			}
 		}
+		result.Top = append(result.Top, logits[best])
 		result.Generated = append(result.Generated, best)
 		if len(result.Generated) == n {
 			break
@@ -154,6 +190,11 @@ func generateTokens(dir string, c mistral.Config, prompt string, n int, limit, c
 			return err
 		}
 	}
+	if n > 1 {
+		result.Decode = time.Since(first).Seconds()
+		result.DecodeTPS = float64(n-1) / result.Decode
+	}
+	result.Device = dec.DeviceStats()
 	result.Cache = dec.ExpertCacheStats()
 	result.Seconds = time.Since(start).Seconds()
 	return json.NewEncoder(os.Stdout).Encode(result)

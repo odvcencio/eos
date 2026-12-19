@@ -55,14 +55,14 @@ static __device__ __forceinline__ float block_sum_f(float v, float* warp_sums) {
     return r;
 }
 
-static __device__ __forceinline__ float block_max_f(float v, float* warp_sums) {
+static __device__ __forceinline__ float block_max_f(float v, float* warp_sums, float padding) {
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
     v = warp_max_f(v);
     if (lane == 0) warp_sums[warp] = v;
     __syncthreads();
     if (warp == 0) {
-        float w = lane < (int)(blockDim.x >> 5) ? warp_sums[lane] : 0.0f;
+        float w = lane < (int)(blockDim.x >> 5) ? warp_sums[lane] : padding;
         w = warp_max_f(w);
         if (lane == 0) warp_sums[0] = w;
     }
@@ -589,7 +589,7 @@ static __device__ __forceinline__ float head_absmax_scale(const float* src, int 
     float m = 0.0f;
     const float* base = src + (size_t)head * headDim;
     for (int j = (int)threadIdx.x; j < headDim; j += (int)blockDim.x) m = fmaxf(m, fabsf(base[j]));
-    m = block_max_f(m, red);
+    m = block_max_f(m, red, 0.0f);
     return (m > 0.0f) ? m / 7.0f : 0.0f;
 }
 
@@ -1535,33 +1535,29 @@ extern "C" __global__ void eos_looped_attn_values_dev(const float* scores, const
                                                        const void* vCache, const float* vScales, float* attnOut,
                                                        int kvHeads, int headDim, const int* visitPtr, int maxLen, int kvFormat) {
     extern __shared__ float weights[];
-    __shared__ float mx, den;
-    __shared__ int has;
+    __shared__ float red[32], den;
     int head = (int)blockIdx.x;
     int kh = min(head / max((int)gridDim.x / kvHeads, 1), kvHeads - 1);
     int limit = min(*visitPtr, maxLen);
     const float sentinel = -1.0e30f;
     float* out = attnOut + (size_t)head * headDim;
     for (int j = (int)threadIdx.x; j < headDim; j += (int)blockDim.x) out[j] = 0.0f;
+    // Fold the peak into the parallel load. The sentinel masks cache rows
+    // only, so a sink below it still participates when all rows are masked.
+    float peak = sentinel;
     for (int ring = (int)threadIdx.x; ring < limit; ring += (int)blockDim.x) {
-        weights[ring] = scores[(size_t)head * maxLen + ring];
+        float s = scores[(size_t)head * maxLen + ring];
+        weights[ring] = s;
+        if (s > peak) peak = s;
     }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        bool found = sinks != 0;
-        float peak = found ? sinks[head] : sentinel;
-        for (int ring = 0; ring < limit; ring++) {
-            float s = weights[ring];
-            if (s > sentinel) {
-                if (!found || s > peak) peak = s;
-                found = true;
-            }
-        }
-        mx = peak;
-        has = found;
+    // Padding with zero would shift the softmax for all-negative scores.
+    float mx = block_max_f(peak, red, sentinel);
+    if (sinks != 0) {
+        float sink = sinks[head];
+        if (!(mx > sentinel && mx > sink)) mx = sink;
+    } else if (!(mx > sentinel)) {
+        return;
     }
-    __syncthreads();
-    if (!has) return;
     for (int ring = (int)threadIdx.x; ring < limit; ring += (int)blockDim.x) {
         float s = weights[ring];
         if (s > sentinel) weights[ring] = expf(s - mx);
@@ -1583,6 +1579,9 @@ extern "C" __global__ void eos_looped_attn_values_dev(const float* scores, const
     __syncthreads();
     for (int j = (int)threadIdx.x; j < headDim; j += (int)blockDim.x) {
         float acc = 0.0f;
+        // Expose independent value loads while retaining one accumulator
+        // and the scalar kernel's physical ring order, including the tail.
+        #pragma unroll 4
         for (int ring = 0; ring < limit; ring++) {
             float w = weights[ring];
             if (w <= sentinel) continue;

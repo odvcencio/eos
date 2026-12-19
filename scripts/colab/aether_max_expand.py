@@ -35,6 +35,12 @@ DOMAINS = {
     "software": {"review": ("patch", "reviewer", "merge"), "build": ("package", "publisher", "release")},
     "operations": {"oncall": ("incident", "shift", "runbook"), "delivery": ("parcel", "arrival", "scanner")},
 }
+INCIDENTS = "incidents"
+SCHEMAS[INCIDENTS] = (("a_when", "b_tracking", "c_lead"), ("symbol", "date", "ticket", "person"))
+DOMAINS[INCIDENTS] = {"failure": ("outage", "incident", "responder"),
+                      "maintenance": ("downtime", "change", "engineer")}
+ORIGINAL = ("software", "operations")
+
 LAYOUTS = {
     "train": ("{status} {role}: {left} -> {right}", "{left}|{role}|{right}|{status}"),
     "validation": ("[{role}] {left} = {right} ({status})",),
@@ -57,8 +63,20 @@ def entities(name, split):
     symbols = [a + "." + b for a in "audit binary cargo change depot event fleet guard host issues jobs kit ledger mail panel queue".split()
                for b in "accept check collect confirm deliver expand inspect load notify open put queue read rotate submit verify".split()]
     dates = [(datetime.date(2040, 1, 1) + datetime.timedelta(days=i)).isoformat() for i in range(800)]
+    # Keep both earlier partitions byte-identical. The third schema uses
+    # a separate vocabulary and a different chain of entity types.
+    if name == INCIDENTS:
+        offset -= len(ORIGINAL) * (TRAIN + VALID + TEST)
+        names = [a + " " + b for a in "Rina Brett Jude Amir Liv Flynn Arun Adi Teo Gus Lily Mona".split()
+                 for b in "Davis Baird May Long Fry Park Chen Diaz Kirk Lin Neal Tran".split()]
+        symbols = [a + "." + b for a in "alerts timer broker search billing traces edge mirror api docs log runner".split()
+                   for b in "check poll start watch store stop audit refresh decode flush sort scan".split()]
+        dates = [(datetime.date(2051, 1, 1) + datetime.timedelta(days=i)).isoformat() for i in range(256)]
+        refs = [f"IT-{i}" for i in range(1000, 9000)]
+    else:
+        refs = [f"ZX-{i}" for i in range(1000, 9000)]
     columns = dict(person=column("person", names), symbol=column("symbol", symbols),
-                   date=column("date", dates), ticket=column("ticket", [f"ZX-{i}" for i in range(1000, 9000)]))
+                   date=column("date", dates), ticket=column("ticket", refs))
     return list(zip(*(columns[k] for k in SCHEMAS[name][1]), strict=True))
 
 
@@ -224,10 +242,14 @@ def prior(path):
     return dict(zip(keys, adapter["w"], strict=True)), digest(text)
 
 
+def schemas(args):
+    return tuple(SCHEMAS) if args.incidents else ORIGINAL
+
+
 def fit(args):
     initial, control_hash = prior(args.control)
     train, valid, provenance = [], [], {}
-    for name in SCHEMAS:
+    for name in schemas(args):
         tr, va, provenance[name] = load_trace(args.out, name)
         train.extend(tr)
         valid.extend(va)
@@ -284,7 +306,7 @@ def fit(args):
 
     # Only new training examples enter the speculative field centroids.
     # Eos verifies each proposal using the target model before emitting it.
-    h = torch.tensor([r["hidden"] for r in train[:TRAIN * len(SCHEMAS) * 3]], dtype=torch.float32)
+    h = torch.tensor([r["hidden"] for r in train[:TRAIN * len(schemas(args)) * 3]], dtype=torch.float32)
     centroids = F.normalize(F.normalize(h, dim=1).reshape(-1, 3, 2048).mean(0), dim=1).tolist()
     adapter = dict(version=2, revision=short.REVISION, hidden=2048, keys=keys, query=[],
                    w=best_weights.tolist(), draft_first=centroids[0], draft=centroids[1:])
@@ -296,9 +318,8 @@ def fit(args):
     print(json.dumps(report), flush=True)
 
 
-def suites():
-    return dict(software=curriculum("software", True), operations=curriculum("operations", True),
-                retention=short.challenge())
+def suites(names=ORIGINAL):
+    return {**{name: curriculum(name, True) for name in names}, "retention": short.challenge()}
 
 
 def payload(suite, case):
@@ -390,7 +411,7 @@ def run_arm(args, tests, name, adapter):
 
 
 def evaluate(args):
-    tests = suites()
+    tests = suites(schemas(args))
     if json.loads((args.out / "holdout.json").read_text()) != tests:
         raise ValueError("changed evaluation cases")
     metrics = json.loads((args.out / "fit/metrics.json").read_text())
@@ -402,7 +423,7 @@ def evaluate(args):
     after = run_arm(args, tests, "trained", adapter)
     report = dict(revision=short.REVISION, banks=args.banks, adapter_sha256=metrics["adapter_sha256"],
                   control_sha256=metrics["control_sha256"],
-                  runtime={k: v for k, v in os.environ.items() if k.startswith("EOS_RECURRENT_MOE_SEMANTIC_")})
+                  runtime={k: v for k, v in os.environ.items() if k.startswith("EOS_RECURRENT_MOE_SEMANTIC_") or k == "EOS_RECURRENT_MOE_ARCHIVE_CUT"})
     for name in tests:
         control, first = before[name]
         trained, second = after[name]
@@ -418,6 +439,7 @@ def main():
     parser.add_argument("--cache", type=Path, default=Path("/content/max"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--banks", type=int, default=0)
+    parser.add_argument("--incidents", action="store_true", help="add incident and maintenance chains, with replay")
     parser.add_argument("--control", type=Path, help="prior semantic adapter for both warm start and evaluation")
     parser.add_argument("--replay", type=Path, help="optional states.jsonl from the original short teacher")
     parser.add_argument("--stage", choices=("all", "prepare", "trace", "fit", "evaluate"), default="all")
@@ -425,11 +447,11 @@ def main():
     prior(args.control)
     if args.stage in ("all", "prepare"):
         args.out.mkdir(parents=True, exist_ok=True)
-        for name in SCHEMAS:
+        for name in schemas(args):
             short.save(args.out / f"{name}.json", curriculum(name))
-        short.save(args.out / "holdout.json", suites())
+        short.save(args.out / "holdout.json", suites(schemas(args)))
     if args.stage in ("all", "trace"):
-        for name in SCHEMAS:
+        for name in schemas(args):
             trace(args, name)
     if args.stage == "fit":
         fit(args)

@@ -370,6 +370,18 @@ func (w *Weights) Project(name string, x []float32, rows int) ([]float32, error)
 	if _, ok := w.tensors[name+".weight"]; !ok {
 		return w.projectNVFP4(name, x, rows)
 	}
+	if t := w.tensors[name+".weight"]; t.dtype == "U8" {
+		src, err := w.mxSource(name, rows, cols)
+		if err != nil {
+			return nil, err
+		}
+		codes := make([]byte, rows*src.codes.shape[1])
+		scales := make([]byte, rows*src.scales.shape[1])
+		if err := src.readRows(0, codes, scales); err != nil {
+			return nil, err
+		}
+		return MXFP4MatVec(codes, scales, x, rows, cols)
+	}
 	t, err := w.tensor(name+".weight", rows, cols)
 	if err != nil {
 		return nil, err
@@ -513,4 +525,22 @@ func (w *Weights) projectNVFP4(name string, x []float32, rows int) ([]float32, e
 		copy(out[start:], part)
 	}
 	return out, nil
+}
+
+// Native Nano stores E2M1 codes and UE8M0 scales as unsigned bytes. Dense
+// parameters are already BF16 in model units despite optional FP8 cast scales.
+func (w *Weights) mxSource(name string, rows, cols int) (packedSource, error) {
+	var src packedSource
+	codes, err := w.tensor(name+".weight", rows, (cols+1)/2)
+	if err != nil {
+		return src, err
+	}
+	scales, err := w.tensor(name+".weight_scale", rows, (cols+31)/32)
+	if err != nil {
+		return src, err
+	}
+	if codes.dtype != "U8" || scales.dtype != "U8" || rows > deviceTileBytes/(codes.shape[1]+scales.shape[1]) {
+		return src, fmt.Errorf("mistral: invalid MXFP4 payload %s", name)
+	}
+	return packedSource{codes, scales, 1}, nil
 }

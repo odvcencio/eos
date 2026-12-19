@@ -21,11 +21,16 @@ func Routed(c Config, x, routerLogits, bias []float32, scale float32, project fu
 // latent_norm as RMSNorm with routed_expert_norm.weight and the model epsilon.
 // It runs once on the weighted sum immediately before latent_out.
 func RoutedWithSharedInput(c Config, routed, shared, routerLogits, bias []float32, scale float32, project func(expert int, projection string, input []float32) ([]float32, error)) ([]float32, error) {
-	return routeToken(c, routed, shared, routerLogits, bias, scale, nil, project)
+	return routeToken(c, routed, shared, routerLogits, bias, scale, nil, nil, project)
+}
+
+type tokenSelection struct {
+	ids, order []int
+	weights    []float64
 }
 
 func routeToken(c Config, routed, shared, routerLogits, bias []float32, scale float32,
-	prepare func([]int, []float64) error,
+	prepare func([]int, []float64) error, selected *tokenSelection,
 	project func(int, string, []float32) ([]float32, error)) ([]float32, error) {
 	m := c.MoE
 	if m == nil || m.Experts == 0 || uint64(len(routerLogits)) != m.Experts ||
@@ -50,7 +55,13 @@ func routeToken(c Config, routed, shared, routerLogits, bias []float32, scale fl
 	if !finiteVector(routed) || !finiteVector(shared) || !finiteVector(routerLogits) || !finiteVector(bias) {
 		return nil, fmt.Errorf("mistral: non-finite MoE input")
 	}
-	ids, weights := routedTopK(routerLogits, bias, int(m.ExpertsPerToken))
+	var ids []int
+	var weights []float64
+	if selected != nil {
+		ids, weights = selected.ids, selected.weights
+	} else {
+		ids, weights = routedTopK(routerLogits, bias, int(m.ExpertsPerToken))
+	}
 	if prepare != nil {
 		if err := prepare(ids, weights); err != nil {
 			return nil, err
@@ -105,10 +116,27 @@ func routeToken(c Config, routed, shared, routerLogits, bias []float32, scale fl
 		}
 	}
 	out := make([]float32, len(in))
+	// Execute hot experts while the cold reads are in flight. Keep each
+	// contribution separate until it can be summed in the original order.
+	var parts [][]float32
+	if selected != nil {
+		parts = make([][]float32, len(ids))
+		for _, j := range selected.order {
+			parts[j], err = expert(ids[j], in)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	for j, id := range ids {
-		v, err := expert(id, in)
-		if err != nil {
-			return nil, err
+		var v []float32
+		if selected == nil {
+			v, err = expert(id, in)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			v = parts[j]
 		}
 		w := float32(weights[j]) * scale
 		for i := range out {

@@ -36,6 +36,12 @@ The target includes the parent's steps. From step 32 this adds 320 updates with 
 
 Use `--stage train` to defer evaluation or `--stage evaluate` to score existing exports. The driver checks the parent checkpoint, training data and Q4 export hashes. It starts one server per adapter. Open `daily-comparison.json` to see gains and losses on 72 fresh questions and the two earlier sets. These checks cover short synthetic answers. Review the actual responses in `daily-eval-*.json` before replacing an adapter.
 
+Add `--reasoning` for a continuation with 8,238 training rows and 24 extra tests. They cover arithmetic, quantities, clocks, dates, list indexing and remainders. The new questions use different wording and input ranges. The original 174 questions remain unchanged.
+
+Add `--shuffle-epochs` to sample eligible rows without replacement. The first shuffled run can start from an existing version 1 checkpoint. The driver pins its SHA-256 digest and writes a version 2 checkpoint. Future resumes need the same seed, effective corpus, batch settings and migration digest. Reuse the original command and directory to recover an interrupted run. Older binaries reject shuffled checkpoints. The default sampler still uses replacement.
+
+Use `supervised_tokens_per_sec` in the training report to compare how quickly two runs process answer tokens. The existing `tokens_per_sec` also counts masked prompt positions. Export-only commands report zero supervised tokens.
+
 ### Max evidence adapter
 
 Prepare the [Max TQ3 cache](../../docs/qwen4-serving.md) under `/content/max` for revision `c06f0c19d9411aba77f8d5948f69ae825c7161cb`. Use a fresh output directory.
@@ -61,6 +67,10 @@ EOS_RECURRENT_MOE_SEMANTIC_BLOCK=8 EOS_RECURRENT_MOE_SEMANTIC_DRAFT=1 \
 The driver initializes the copy head from the control adapter. It verifies the source of each answer against Eos teacher traces for 128 training and 32 validation chains. The optimizer runs 400 updates. It selects weights using validation loss with and without link features. To include the earlier training and validation chains, add `--replay /content/max-short/states.jsonl`. The control alone supplies weights, without replay.
 
 Use a fresh output directory. To run in stages, use `--stage prepare`, `trace`, `fit` and `evaluate` in order with the same arguments. The new weights and validation metrics are under `fit/`. Inspect `comparison.json` and the two response files for complete answers on 24 software and 24 operations chains, plus 24 earlier challenge questions. The semantic adapter only applies to supported structured requests. It keeps the base weights frozen and requires serial serving.
+
+Add `--incidents` at every stage to include 64 training and 16 validation chains for incident response and maintenance. The paired evaluation then covers 96 held-out questions across four suites. Use the software and operations adapter as the control to continue training.
+
+For repeated questions about the same archive, try `EOS_RECURRENT_MOE_ARCHIVE_CUT=1` with the version 2 adapter and shared prefix caching. For archives from 4 KiB to below 64 KiB it checkpoints the last complete prefill block that also aligns with the sparse indexer. This preserves the original prefill partition. Check the cached prompt count and compare whole replies with the flag disabled. The optional `EOS_RECURRENT_MOE_SEMANTIC_JOINT=1` also tries verifying the proposed answer with the remaining prompt in one pass. It needs the block, draft and answer settings above. Keep the prefill block size, GPU and adapter fixed when checking parity.
 
 ### Max streaming throughput
 

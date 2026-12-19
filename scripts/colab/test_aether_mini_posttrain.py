@@ -89,6 +89,28 @@ class MiniTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "base"):
             mini.train("unused", self.root, 32)
 
+    def test_shuffle_migration_pins_parent_and_corpus(self):
+        parent = self.root / "parent"
+        parent.mkdir()
+        old = b"EOSCKPT1" + struct.pack("<IQ", 1, 32)
+        (parent / "mini.eosckpt").write_bytes(old)
+        (parent / "recipe.json").write_text(json.dumps(dict(base=mini.BASE)))
+        with patch.object(mini.subprocess, "Popen", side_effect=RuntimeError("stop")) as run:
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                mini.train("unused", self.root, 36, continuation=(parent, "rows"), shuffle_epochs=True)
+            cmd = run.call_args.args[0]
+            self.assertIn("--shuffle-epochs", cmd)
+            self.assertEqual(cmd[cmd.index("--shuffle-parent-sha256") + 1],
+                             hashlib.sha256(old).hexdigest())
+        ckpt = self.root / "mini.eosckpt"
+        ckpt.write_bytes(b"EOSCKPT1" + struct.pack("<IQQQQ32sI", 2, 36, 1, 32, 35, b"f", 1))
+        self.assertEqual(mini.checkpoint_step(ckpt), 36)
+        child = self.root / "child"
+        (child / "base").mkdir(parents=True)
+        (child / "base/source.json").write_bytes((self.root / "base/source.json").read_bytes())
+        with self.assertRaisesRegex(ValueError, "shuffled parent"):
+            mini.train("unused", child, 38, continuation=(self.root, "different"), shuffle_epochs=True)
+
     def test_resume_uses_total_steps_and_export_only(self):
         ckpt = self.root / "mini.eosckpt"
         calls = []

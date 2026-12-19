@@ -123,14 +123,16 @@ static __device__ void tq3_row_dot2(const unsigned char* __restrict__ weight, in
     const unsigned char* rowPtr0 = weight + (size_t)rIdx[0] * rowBytes;
     const unsigned char* rowPtr1 = weight + (size_t)rIdx[1] * rowBytes;
     __shared__ __align__(16) uint4 sW[4][24];
-    const bool useVec4 = ((groups & 3) == 0) && ((((size_t)rowPtr0 | (size_t)rowPtr1) & 15u) == 0);
-    if (useVec4) {
+    // A group is 48 bytes. Stage only complete, aligned four-group tiles.
+    // The scalar loop handles the remaining groups or an unaligned bank.
+    const int vecGroups = (((size_t)rowPtr0 | (size_t)rowPtr1) & 15u) == 0 ? groups & ~3 : 0;
+    if (vecGroups) {
         const int warp = threadIdx.x >> 5;
         unsigned int* sU = reinterpret_cast<unsigned int*>(&sW[warp][0]);
         const uint4* vecPtr = (lane < 12) ? (reinterpret_cast<const uint4*>(rowPtr0) + lane)
             : ((valid[1] && lane < 24) ? (reinterpret_cast<const uint4*>(rowPtr1) + (lane - 12)) : nullptr);
         #pragma unroll 1
-        for (int g4 = 0; g4 < groups; g4 += 4) {
+        for (int g4 = 0; g4 < vecGroups; g4 += 4) {
             if (vecPtr) sW[warp][lane] = __ldg(vecPtr + (g4 >> 2) * 12);
             __syncwarp();
             #pragma unroll
@@ -154,11 +156,12 @@ static __device__ void tq3_row_dot2(const unsigned char* __restrict__ weight, in
                     sum[r] = tq3_accumulate4(sum[r], value, c0, c1, c2, c3, norm);
                 }
             }
-            if (g4 + 4 < groups) __syncwarp();
+            if (g4 + 4 < vecGroups) __syncwarp();
         }
-    } else {
+    }
+    if (vecGroups < groups) {
         #pragma unroll 1
-        for (int group = 0; group < groups; ++group) {
+        for (int group = vecGroups; group < groups; ++group) {
             const int off = group * 48;
             const unsigned int* p0 = reinterpret_cast<const unsigned int*>(rowPtr0 + off);
             const unsigned int* p1 = reinterpret_cast<const unsigned int*>(rowPtr1 + off);

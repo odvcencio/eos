@@ -40,6 +40,9 @@ func (d *Decoder) EnableExpertCache(bytes uint64) error {
 		d.cache = nil
 		return nil
 	}
+	if d.gpu != nil || d.nano != nil {
+		return fmt.Errorf("mistral: CPU NVFP4 cache requires Small 4 CPU decoder")
+	}
 	m := d.c.MoE
 	input, width := int(d.c.Dim), int(m.HiddenDim)
 	gate, err := packedBytes(width, input)

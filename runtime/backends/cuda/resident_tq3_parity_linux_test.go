@@ -18,13 +18,17 @@ func TestRecurrentMoECUDATQ3ShortBatchBits(t *testing.T) {
 	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
 		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
+	t.Run("wholeTiles", func(t *testing.T) { checkTQ3ShortBatchBits(t, 512, 512) })
+	t.Run("mini", func(t *testing.T) { checkTQ3ShortBatchBits(t, 2304, 1152) })
+	t.Run("threeGroupTail", func(t *testing.T) { checkTQ3ShortBatchBits(t, 896, 384) })
+}
+
+func checkTQ3ShortBatchBits(t *testing.T, hidden, expertWidth int) {
 	const (
-		hidden      = 512
-		expertWidth = 512
-		numLayers   = 1
-		numExperts  = 8
-		topK        = 4
-		tokens      = 16
+		numLayers  = 1
+		numExperts = 8
+		topK       = 4
+		tokens     = 16
 	)
 	// Deterministic inputs and routes shared by both cases.
 	inRng := rand.New(rand.NewSource(90210))
@@ -76,6 +80,25 @@ func TestRecurrentMoECUDATQ3ShortBatchBits(t *testing.T) {
 		if err := m.EnableTQ3PrefillWithTile(tokens, tc.tile); err != nil {
 			t.Fatalf("tile%d: EnableTQ3PrefillWithTile: %v", tc.tile, err)
 		}
+		// Offset the same packed banks by one word for an independent
+		// scalar reference. The codes and FP32 norms stay word-aligned.
+		aligned := m.banks[0]
+		if err := m.r.withContext(func() error {
+			for col, stride := range []int{m.gateBytes, m.downBytes} {
+				n := numExperts * stride
+				var base uint64
+				if err := m.r.allocate(&base, n+4, true); err != nil {
+					return err
+				}
+				m.banks[0][col] = base + 4
+				if err := routedCUDAError("copy scalar TQ3 bank", m.r.d.copyAsync(base+4, aligned[col], uintptr(n), 0)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		// Independent per-token references, computed once for this case.
 		refs := make([]float32, tokens*hidden)
 		nonzero := 0
@@ -96,6 +119,19 @@ func TestRecurrentMoECUDATQ3ShortBatchBits(t *testing.T) {
 		}
 		if nonzero == 0 {
 			t.Fatalf("tile%d: all-zero reference outputs (broken setup)", tc.tile)
+		}
+		m.banks[0] = aligned
+		gotToken := make([]float32, hidden)
+		for tok := range tokens {
+			if err := m.ForwardResident(0, gotToken, inputs[tok*hidden:(tok+1)*hidden], routesAll[tok*topK:(tok+1)*topK]); err != nil {
+				t.Fatal(err)
+			}
+			for j, v := range gotToken {
+				want := refs[tok*hidden+j]
+				if math.Float32bits(v) != math.Float32bits(want) {
+					t.Fatalf("tile%d tok%d idx%d: vector %08x != scalar %08x", tc.tile, tok, j, math.Float32bits(v), math.Float32bits(want))
+				}
+			}
 		}
 		for n := 2; n <= tokens; n++ {
 			got := make([]float32, n*hidden)

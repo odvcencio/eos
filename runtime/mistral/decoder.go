@@ -5,9 +5,12 @@ import (
 	"math"
 )
 
-// Decoder evaluates a Mistral Small 4 text sequence one token at a time.
+// Decoder evaluates a Small 4 or Nano text sequence one token at a time.
 // It holds the latent and rotary caches. The caller owns the open Weights.
 type Decoder struct {
+	gpu                *accelerator
+	nano               []nanoLayer
+	fixed              map[string][]float32
 	cache              *expertCache
 	c                  Config
 	w                  *Weights
@@ -25,7 +28,10 @@ func NewDecoder(c Config, w *Weights, capacity int) (*Decoder, error) {
 	if w == nil || c.Layers > uint64(len(w.tensors)) || capacity <= 0 || uint64(capacity) > c.MaxContext {
 		return nil, fmt.Errorf("mistral: invalid weights or decoder capacity")
 	}
-	if c.Pattern != "" || c.KVHeads != c.Heads || c.QRank == 0 || c.VocabSize == 0 || c.RopeDim%2 != 0 ||
+	if c.Pattern != "" {
+		return newNanoDecoder(c, w, capacity)
+	}
+	if c.KVHeads != c.Heads || c.QRank == 0 || c.VocabSize == 0 || c.RopeDim%2 != 0 ||
 		c.MoE.HiddenDim == 0 || c.MoE.SharedExperts > 1 || c.MoE.LatentDim != 0 || c.MoE.ExpertsFakeQuant != "" ||
 		c.MoE.LatentNorm || c.MoE.BiasSpace != "" || c.MoE.RenormStrategy != "" {
 		return nil, fmt.Errorf("mistral: unsupported Small 4 decoder layout")
@@ -63,7 +69,7 @@ func NewDecoder(c Config, w *Weights, capacity int) (*Decoder, error) {
 		y := *c.YaRN
 		c.YaRN = &y
 	}
-	d := &Decoder{c: c, w: w, capacity: capacity, attention: make([]*MLA, c.Layers)}
+	d := &Decoder{fixed: make(map[string][]float32), c: c, w: w, capacity: capacity, attention: make([]*MLA, c.Layers)}
 	for i := range d.attention {
 		a, err := NewMLA(c, capacity)
 		if err != nil {
@@ -79,16 +85,43 @@ func (d *Decoder) Len() int { return d.position }
 
 // Reset discards the whole sequence while retaining allocated storage.
 func (d *Decoder) Reset() {
+	for _, l := range d.nano {
+		if l.gdp != nil {
+			l.gdp.reset()
+		}
+		if l.mqa != nil {
+			_ = l.mqa.truncate(0)
+		}
+	}
 	for _, a := range d.attention {
+		if d.gpu != nil {
+			a.length = 0
+			continue
+		}
 		a.Reset()
 	}
 	d.position = 0
 }
 
 // Truncate keeps the first n tokens so decoding can resume from that prefix.
+// Nano has recurrent state and only supports resetting or keeping the whole prefix.
 func (d *Decoder) Truncate(n int) error {
 	if n < 0 || n > d.position {
 		return fmt.Errorf("mistral: invalid decoder prefix length %d", n)
+	}
+	if n == 0 {
+		d.Reset()
+		return nil
+	}
+	if d.nano != nil && n != d.position {
+		return fmt.Errorf("mistral: replay required to truncate a recurrent sequence")
+	}
+	if d.gpu != nil {
+		for _, a := range d.attention {
+			a.length = n
+		}
+		d.position = n
+		return nil
 	}
 	for _, a := range d.attention {
 		if err := a.Truncate(n); err != nil {
@@ -114,9 +147,14 @@ func decoderAttentionScale(c Config, pos int) float64 {
 	return scale
 }
 
-// Step returns next-token logits. If any projection fails, all layers retain
-// the same prefix they had on entry, including layers which already advanced.
-func (d *Decoder) Step(token int) (logits []float32, err error) {
+// Step returns next-token logits. A failed Small 4 projection restores the
+// prefix. A failed Nano layer resets the stream as GDP updates are destructive.
+func (d *Decoder) Step(token int) ([]float32, error) { return d.advance(token, true) }
+
+// Consume evaluates a non-final prompt token without computing unused logits.
+func (d *Decoder) Consume(token int) error { _, err := d.advance(token, false); return err }
+
+func (d *Decoder) advance(token int, readout bool) (logits []float32, err error) {
 	if d == nil || d.w == nil {
 		return nil, fmt.Errorf("mistral: uninitialized decoder")
 	}
@@ -129,25 +167,38 @@ func (d *Decoder) Step(token int) (logits []float32, err error) {
 	}
 	defer func() {
 		if err != nil {
-			// Each layer has either advanced once or kept its original length.
-			_ = d.Truncate(d.position)
+			if d.nano != nil {
+				d.Reset()
+			} else {
+				_ = d.Truncate(d.position)
+			}
 		}
 	}()
+	if d.nano != nil {
+		x, err = d.nanoForward(x)
+		if err != nil {
+			return nil, err
+		}
+	}
 	scale := decoderAttentionScale(d.c, d.position)
 	for layer, a := range d.attention {
 		prefix := fmt.Sprintf("layers.%d", layer)
-		if err := d.attend(prefix, a, x, scale); err != nil {
+		if err := d.attend(layer, prefix, a, x, scale); err != nil {
 			return nil, fmt.Errorf("%s attention: %w", prefix, err)
 		}
 		if err := d.feedForward(layer, prefix, x); err != nil {
 			return nil, fmt.Errorf("%s feed-forward: %w", prefix, err)
 		}
 	}
+	if !readout {
+		d.position++
+		return nil, nil
+	}
 	n, err := d.norm("norm", x)
 	if err != nil {
 		return nil, err
 	}
-	logits, err = d.w.Project("output", n, int(d.c.VocabSize))
+	logits, err = d.project("output", n, int(d.c.VocabSize))
 	if err != nil {
 		return nil, err
 	}
@@ -160,14 +211,14 @@ func (d *Decoder) Step(token int) (logits []float32, err error) {
 	return logits, nil
 }
 
-func (d *Decoder) attend(prefix string, a *MLA, x []float32, scale float64) error {
+func (d *Decoder) attend(layer int, prefix string, a *MLA, x []float32, scale float64) error {
 	n, err := d.norm(prefix+".attention_norm", x)
 	if err != nil {
 		return err
 	}
 	p := prefix + ".attention."
 	c := d.c
-	qa, err := d.w.Project(p+"wq_a", n, int(c.QRank))
+	qa, err := d.project(p+"wq_a", n, int(c.QRank))
 	if err != nil {
 		return err
 	}
@@ -175,11 +226,11 @@ func (d *Decoder) attend(prefix string, a *MLA, x []float32, scale float64) erro
 	if err != nil {
 		return err
 	}
-	q, err := d.w.Project(p+"wq_b", qa, int(c.Heads*c.HeadDim))
+	q, err := d.project(p+"wq_b", qa, int(c.Heads*c.HeadDim))
 	if err != nil {
 		return err
 	}
-	compressed, err := d.w.Project(p+"wkv_a_with_mqa", n, int(c.KVRank+c.RopeDim))
+	compressed, err := d.project(p+"wkv_a_with_mqa", n, int(c.KVRank+c.RopeDim))
 	if err != nil {
 		return err
 	}
@@ -187,16 +238,24 @@ func (d *Decoder) attend(prefix string, a *MLA, x []float32, scale float64) erro
 	if err != nil {
 		return err
 	}
-	// MLA needs the expansion matrix to attend to every cached latent.
-	kvB, err := d.w.Matrix(p+"wkv_b", int(c.Heads*(c.NopeDim+c.ValueDim)), int(c.KVRank))
-	if err != nil {
-		return err
+	var att []float32
+	if d.gpu == nil {
+		kvB, err := d.w.Matrix(p+"wkv_b", int(c.Heads*(c.NopeDim+c.ValueDim)), int(c.KVRank))
+		if err != nil {
+			return err
+		}
+		att, err = a.Step(q, kv, compressed[c.KVRank:], kvB, c.RopeTheta, scale)
+		if err != nil {
+			return err
+		}
+	} else {
+		att, err = d.gpuMLA(layer, p+"wkv_b", a, q, kv, compressed[c.KVRank:], scale)
+		if err != nil {
+			return err
+		}
+		a.length++
 	}
-	att, err := a.Step(q, kv, compressed[c.KVRank:], kvB, c.RopeTheta, scale)
-	if err != nil {
-		return err
-	}
-	proj, err := d.w.Project(p+"wo", att, len(x))
+	proj, err := d.project(p+"wo", att, len(x))
 	if err != nil {
 		return err
 	}
@@ -212,11 +271,21 @@ func (d *Decoder) feedForward(layer int, prefix string, x []float32) error {
 		return err
 	}
 	m := d.c.MoE
-	gate, err := d.w.Project(prefix+".gate", n, int(m.Experts))
+	gate, err := d.project(prefix+".gate", n, int(m.Experts))
 	if err != nil {
 		return err
 	}
 	var release func() error
+	var batch *deviceBatch
+	var selected *tokenSelection
+	if d.gpu != nil {
+		batch, err = d.gpu.beginExperts(d.w, layer, prefix, gate, nil)
+		if err != nil {
+			return err
+		}
+		release = batch.finish
+		selected = &batch.selection
+	}
 	var prepare func([]int, []float64) error
 	if d.cache != nil {
 		prepare = func(ids []int, weights []float64) error {
@@ -225,7 +294,10 @@ func (d *Decoder) feedForward(layer int, prefix string, x []float32) error {
 			return err
 		}
 	}
-	out, err := routeToken(d.c, n, n, gate, nil, float32(m.RoutedScale), prepare, func(expert int, kind string, in []float32) ([]float32, error) {
+	out, err := routeToken(d.c, n, n, gate, nil, float32(m.RoutedScale), prepare, selected, func(expert int, kind string, in []float32) ([]float32, error) {
+		if batch != nil && expert >= 0 {
+			return batch.project(d.w, expert, kind, in)
+		}
 		base := prefix + ".shared_experts"
 		if expert >= 0 {
 			base = fmt.Sprintf("%s.experts.%d", prefix, expert)
@@ -235,11 +307,11 @@ func (d *Decoder) feedForward(layer int, prefix string, x []float32) error {
 		}
 		switch kind {
 		case "gate":
-			return d.w.Project(base+".w1", in, int(m.HiddenDim))
+			return d.project(base+".w1", in, int(m.HiddenDim))
 		case "up":
-			return d.w.Project(base+".w3", in, int(m.HiddenDim))
+			return d.project(base+".w3", in, int(m.HiddenDim))
 		case "down":
-			return d.w.Project(base+".w2", in, len(x))
+			return d.project(base+".w2", in, len(x))
 		default:
 			return nil, fmt.Errorf("mistral: unsupported expert projection %q", kind)
 		}
@@ -259,7 +331,7 @@ func (d *Decoder) feedForward(layer int, prefix string, x []float32) error {
 }
 
 func (d *Decoder) norm(name string, x []float32) ([]float32, error) {
-	w, err := d.w.Vector(name, len(x))
+	w, err := d.constant(name+".weight", len(x))
 	if err != nil {
 		return nil, err
 	}

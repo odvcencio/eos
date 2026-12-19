@@ -71,18 +71,20 @@ static __device__ __forceinline__ void tq3_short_matvec(
     }
 
     __shared__ __align__(16) uint4 sW[4][24];
-    const bool useVec4 = ((group_count & 3) == 0) &&
-                         ((((size_t)packed[0] | (size_t)(RowsPerWarp > 1 && hasRow[1] ? packed[1] : packed[0])) & 15u) == 0);
+    // Each 48-byte group preserves alignment. Never stage a partial tile
+    // across the end of a row, and fall back to scalar loads for unaligned banks.
+    const size_t rowPtrs = (size_t)packed[0] | (size_t)(RowsPerWarp > 1 ? packed[1] : packed[0]);
+    const int vecGroups = RowsPerWarp <= 2 && (rowPtrs & 15u) == 0 ? group_count & ~3 : 0;
 
     if (count == 1) {
         const int off0 = (tokens ? tokens[first] : first) * vecStride + lane;
         float s0[RowsPerWarp] = {};
-        if (useVec4 && RowsPerWarp <= 2) {
+        if (vecGroups) {
             unsigned int* sU = reinterpret_cast<unsigned int*>(&sW[warp][0]);
             const uint4* vecPtr = (lane < 12) ? (reinterpret_cast<const uint4*>(packed[0]) + lane)
                 : ((RowsPerWarp > 1 && hasRow[1] && lane < 24) ? (reinterpret_cast<const uint4*>(packed[1]) + (lane - 12)) : nullptr);
             #pragma unroll 1
-            for (int g4 = 0; g4 < group_count; g4 += 4) {
+            for (int g4 = 0; g4 < vecGroups; g4 += 4) {
                 if (vecPtr) sW[warp][lane] = __ldg(vecPtr + (g4 >> 2) * 12);
                 __syncwarp();
                 #pragma unroll
@@ -106,11 +108,12 @@ static __device__ __forceinline__ void tq3_short_matvec(
                         s0[r] = tq3_accumulate4<Decode>(s0[r], x, c0, c1, c2, c3, norm);
                     }
                 }
-                if (g4 + 4 < group_count) __syncwarp();
+                if (g4 + 4 < vecGroups) __syncwarp();
             }
-        } else {
+        }
+        if (vecGroups < group_count) {
             #pragma unroll 1
-            for (int g = 0; g < group_count; ++g) {
+            for (int g = vecGroups; g < group_count; ++g) {
                 unsigned int w0[RowsPerWarp], w1[RowsPerWarp];
                 #pragma unroll
                 for (int r = 0; r < RowsPerWarp; ++r) {
@@ -149,12 +152,12 @@ static __device__ __forceinline__ void tq3_short_matvec(
         const int off0 = (tokens ? tokens[first] : first) * vecStride + lane;
         const int off1 = (tokens ? tokens[first + 1] : first + 1) * vecStride + lane;
         float s0[RowsPerWarp] = {}, s1[RowsPerWarp] = {};
-        if (useVec4 && RowsPerWarp <= 2) {
+        if (vecGroups) {
             unsigned int* sU = reinterpret_cast<unsigned int*>(&sW[warp][0]);
             const uint4* vecPtr = (lane < 12) ? (reinterpret_cast<const uint4*>(packed[0]) + lane)
                 : ((RowsPerWarp > 1 && hasRow[1] && lane < 24) ? (reinterpret_cast<const uint4*>(packed[1]) + (lane - 12)) : nullptr);
             #pragma unroll 1
-            for (int g4 = 0; g4 < group_count; g4 += 4) {
+            for (int g4 = 0; g4 < vecGroups; g4 += 4) {
                 if (vecPtr) sW[warp][lane] = __ldg(vecPtr + (g4 >> 2) * 12);
                 __syncwarp();
                 #pragma unroll
@@ -181,11 +184,12 @@ static __device__ __forceinline__ void tq3_short_matvec(
                         s1[r] = tq3_accumulate4<Decode>(s1[r], x1, c0, c1, c2, c3, norm);
                     }
                 }
-                if (g4 + 4 < group_count) __syncwarp();
+                if (g4 + 4 < vecGroups) __syncwarp();
             }
-        } else {
+        }
+        if (vecGroups < group_count) {
             #pragma unroll 1
-            for (int g = 0; g < group_count; ++g) {
+            for (int g = vecGroups; g < group_count; ++g) {
                 unsigned int w0[RowsPerWarp], w1[RowsPerWarp];
                 #pragma unroll
                 for (int r = 0; r < RowsPerWarp; ++r) {
@@ -233,12 +237,12 @@ static __device__ __forceinline__ void tq3_short_matvec(
         const int off1 = (tokens ? tokens[first + 1] : first + 1) * vecStride + lane;
         const int off2 = (tokens ? tokens[first + 2] : first + 2) * vecStride + lane;
         float s0[RowsPerWarp] = {}, s1[RowsPerWarp] = {}, s2[RowsPerWarp] = {};
-        if (useVec4 && RowsPerWarp <= 2) {
+        if (vecGroups) {
             unsigned int* sU = reinterpret_cast<unsigned int*>(&sW[warp][0]);
             const uint4* vecPtr = (lane < 12) ? (reinterpret_cast<const uint4*>(packed[0]) + lane)
                 : ((RowsPerWarp > 1 && hasRow[1] && lane < 24) ? (reinterpret_cast<const uint4*>(packed[1]) + (lane - 12)) : nullptr);
             #pragma unroll 1
-            for (int g4 = 0; g4 < group_count; g4 += 4) {
+            for (int g4 = 0; g4 < vecGroups; g4 += 4) {
                 if (vecPtr) sW[warp][lane] = __ldg(vecPtr + (g4 >> 2) * 12);
                 __syncwarp();
                 #pragma unroll
@@ -267,11 +271,12 @@ static __device__ __forceinline__ void tq3_short_matvec(
                         s2[r] = tq3_accumulate4<Decode>(s2[r], x2, c0, c1, c2, c3, norm);
                     }
                 }
-                if (g4 + 4 < group_count) __syncwarp();
+                if (g4 + 4 < vecGroups) __syncwarp();
             }
-        } else {
+        }
+        if (vecGroups < group_count) {
             #pragma unroll 1
-            for (int g = 0; g < group_count; ++g) {
+            for (int g = vecGroups; g < group_count; ++g) {
                 unsigned int w0[RowsPerWarp], w1[RowsPerWarp];
                 #pragma unroll
                 for (int r = 0; r < RowsPerWarp; ++r) {

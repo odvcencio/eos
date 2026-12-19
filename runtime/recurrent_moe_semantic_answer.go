@@ -9,15 +9,15 @@ import (
 // The first required literal ends at a string opener. Only a provable
 // first copy permits tail planning. Map its relative row offsets back to
 // the input starting at the first generated token, never a downstream row.
-func (r recurrentMoESemanticReadout) planSemanticAnswer(g *recurrentMoEGrammar, vocab int, end int32, stops []int32,
+func (p *semanticDraftPlanner) planSemanticAnswer(g *recurrentMoEGrammar, vocab int, end int32, stops []int32,
 	limit int, query func(field, offset int) []float32) (recurrentMoESemanticTail, error) {
+	r := &p.work
 	if g == nil || g.prog == nil || g.complete || query == nil || r.tokenizer == nil || r.memory == nil ||
 		r.adapter == nil || vocab <= 0 || limit <= 0 {
 		return recurrentMoESemanticTail{}, nil
 	}
 	limit = min(limit, 128)
 
-	r.tree, r.paths = nil, nil
 	r.root = nil
 	r.start = 0
 	r.null = 0
@@ -65,7 +65,7 @@ func (r recurrentMoESemanticReadout) planSemanticAnswer(g *recurrentMoEGrammar, 
 	}
 
 	base := len(generated)
-	tail, err := r.planSemanticTail(run.prefix+piece, generated, fg, vocab, end, stops, remaining, func(field, offset int) []float32 {
+	tail, err := p.planSemanticTail(run.prefix+piece, generated, fg, vocab, end, stops, remaining, func(field, offset int) []float32 {
 		if field < 0 || offset <= 0 {
 			return nil
 		}
