@@ -1,5 +1,5 @@
-// Package mistral inspects native Mistral model metadata. It does not load
-// weights or execute models.
+// Package mistral inspects native Mistral checkpoints and provides a CPU
+// reference decoder for Mistral Small 4 text models.
 package mistral
 
 import (
@@ -14,26 +14,33 @@ import (
 
 const maxMetadataBytes = 8 << 20
 
-// Config contains the fields used for cache estimates from native params.json.
-// Other fields are retained by the checkpoint and ignored by this inspector.
+// Config contains the native params.json fields used by the estimator and decoder.
 type Config struct {
-	Dim                uint64              `json:"dim"`
-	Layers             uint64              `json:"n_layers"`
-	Heads              uint64              `json:"n_heads"`
-	KVHeads            uint64              `json:"n_kv_heads"`
-	HeadDim            uint64              `json:"head_dim"`
-	MaxContext         uint64              `json:"max_position_embeddings"`
-	KVRank             uint64              `json:"kv_lora_rank"`
-	RopeDim            uint64              `json:"qk_rope_head_dim"`
-	NopeDim            uint64              `json:"qk_nope_head_dim"`
-	ValueDim           uint64              `json:"v_head_dim"`
-	Pattern            string              `json:"hybrid_layer_pattern"`
-	GDP                *GDPConfig          `json:"gdp"`
-	DSA                *DSAConfig          `json:"dsa"`
-	MoE                *MoEConfig          `json:"moe"`
-	QuantizationConfig *QuantizationConfig `json:"quantization_config,omitempty"`
-	Quantization       *Quantization       `json:"quantization,omitempty"`
-	Converted          *Converted          `json:"converted,omitempty"`
+	FFNType                   string              `json:"ffn_type,omitempty"`
+	SquaredReLUTanhClampScale float64             `json:"squared_relu_tanh_clamp_scale,omitempty"`
+	QRank                     uint64              `json:"q_lora_rank,omitempty"`
+	VocabSize                 uint64              `json:"vocab_size,omitempty"`
+	NormEps                   float64             `json:"norm_eps,omitempty"`
+	RopeTheta                 float64             `json:"rope_theta,omitempty"`
+	YaRN                      *YaRNConfig         `json:"yarn,omitempty"`
+	Llama4Scaling             *Llama4Scaling      `json:"llama_4_scaling,omitempty"`
+	Dim                       uint64              `json:"dim"`
+	Layers                    uint64              `json:"n_layers"`
+	Heads                     uint64              `json:"n_heads"`
+	KVHeads                   uint64              `json:"n_kv_heads"`
+	HeadDim                   uint64              `json:"head_dim"`
+	MaxContext                uint64              `json:"max_position_embeddings"`
+	KVRank                    uint64              `json:"kv_lora_rank"`
+	RopeDim                   uint64              `json:"qk_rope_head_dim"`
+	NopeDim                   uint64              `json:"qk_nope_head_dim"`
+	ValueDim                  uint64              `json:"v_head_dim"`
+	Pattern                   string              `json:"hybrid_layer_pattern"`
+	GDP                       *GDPConfig          `json:"gdp"`
+	DSA                       *DSAConfig          `json:"dsa"`
+	MoE                       *MoEConfig          `json:"moe"`
+	QuantizationConfig        *QuantizationConfig `json:"quantization_config,omitempty"`
+	Quantization              *Quantization       `json:"quantization,omitempty"`
+	Converted                 *Converted          `json:"converted,omitempty"`
 }
 
 // QuantizationConfig describes the declared compressed-tensors format.
@@ -67,13 +74,30 @@ type DSAConfig struct {
 	FP8Indexer bool   `json:"fp8_indexer"`
 }
 
+type YaRNConfig struct {
+	Factor      float64 `json:"factor"`
+	Beta        float64 `json:"beta"`
+	Alpha       float64 `json:"alpha"`
+	ApplyScale  bool    `json:"apply_scale"`
+	OriginalMax uint64  `json:"original_max_position_embeddings"`
+}
+
+type Llama4Scaling struct {
+	Beta        float64 `json:"beta"`
+	OriginalMax uint64  `json:"original_max_position_embeddings"`
+}
+
 type MoEConfig struct {
-	Experts          uint64 `json:"num_experts"`
-	ExpertsPerToken  uint64 `json:"num_experts_per_tok"`
-	HiddenDim        uint64 `json:"expert_hidden_dim,omitempty"`
-	LatentDim        uint64 `json:"expert_latent_dim,omitempty"`
-	SharedExperts    uint64 `json:"num_shared_experts"`
-	ExpertsFakeQuant string `json:"experts_fake_quant,omitempty"`
+	RoutedScale      float64 `json:"routed_scale,omitempty"`
+	RenormStrategy   string  `json:"renorm_strategy,omitempty"`
+	LatentNorm       bool    `json:"expert_latent_rms_norm,omitempty"`
+	BiasSpace        string  `json:"router_bias_space,omitempty"`
+	Experts          uint64  `json:"num_experts"`
+	ExpertsPerToken  uint64  `json:"num_experts_per_tok"`
+	HiddenDim        uint64  `json:"expert_hidden_dim,omitempty"`
+	LatentDim        uint64  `json:"expert_latent_dim,omitempty"`
+	SharedExperts    uint64  `json:"num_shared_experts"`
+	ExpertsFakeQuant string  `json:"experts_fake_quant,omitempty"`
 }
 
 // ReadConfig reads and validates a native params.json file.

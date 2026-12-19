@@ -512,6 +512,43 @@ static void gm_append_kv(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalEngine
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
+static void gm_encode_logits(EosGlimmerMetalEngine *e, id<MTLComputeCommandEncoder> enc) {
+    const int H = e->hidden, V = e->vocab;
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMV];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
+    [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dNorm offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dLMOut offset:0 atIndex:4];
+    [enc setBytes:&V length:4 atIndex:5];
+    [enc setBytes:&H length:4 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+// Between verification rounds dNorm and dLMOut are idle. Use the target
+// head directly on the assistant's normalized row without writing target KV.
+static int gm_draft_logits(EosGlimmerMetalEngine *e, const float *h, char **err) {
+    @autoreleasepool {
+        memcpy(gm_contents(e->dNorm), h, (size_t)e->hidden * 4);
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)e->queue;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) {
+            *err = gm_dup_msg("Metal draft logits encoder failed");
+            return 1;
+        }
+        gm_encode_logits(e, enc);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            *err = gm_dup_err("Metal draft logits failed", cb.error);
+            return 1;
+        }
+        return 0;
+    }
+}
+
 // A single command buffer covers the entire token, including optional tap copies.
 static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int greedy,
                           int *outBestID, float *outLogits, char **err) {
@@ -813,15 +850,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBestVal offset:0 atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
         } else {
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMV];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
-            [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dNorm offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dLMOut offset:0 atIndex:4];
-            [enc setBytes:&V length:4 atIndex:5];
-            [enc setBytes:&H length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            gm_encode_logits(e, enc);
         }
 
         [enc endEncoding];
@@ -1647,30 +1676,42 @@ func (e *MetalEngine) configureTaps(d TokenDrafter) ([][]float32, error) {
 
 // The anchor is the newly emitted token's input embedding. Its predecessor's
 // residuals are read only after the Metal command buffer has completed.
-func (e *MetalEngine) propose(d TokenDrafter, taps [][]float32, row int, history []int, maxDraft int) []int {
+func (e *MetalEngine) propose(d TokenDrafter, taps [][]float32, row int, history []int, maxDraft int) ([]int, error) {
 	h := e.cfg.TextConfig.HiddenSize
 	for i, tap := range taps {
 		ptr := unsafe.Add(C.gm_contents(e.eng.dTaps), (i*metalMaxBatch+row)*h*4)
 		copy(tap, unsafe.Slice((*float32)(ptr), h))
 	}
-	token := history[len(history)-1]
-	if token < 0 || token >= e.vocab {
-		return nil
+	embed := func(token int) ([]float32, error) {
+		if token < 0 || token >= e.vocab {
+			return nil, fmt.Errorf("invalid Metal embedding row %d", token)
+		}
+		codes := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.codes), token*(h/2))), h/2)
+		scales := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.scales), token*(h/16))), h/16)
+		return DequantNVFP4(codes, scales, float32(e.eng.embed.scale2), 1, h)
 	}
-	codes := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.codes), token*(h/2))), h/2)
-	scales := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.scales), token*(h/16))), h/16)
-	anchor, err := DequantNVFP4(codes, scales, float32(e.eng.embed.scale2), 1, h)
+	logits := func(hidden []float32) ([]float32, error) {
+		var cerr *C.char
+		if C.gm_draft_logits(e.eng, (*C.float)(&hidden[0]), &cerr) != 0 {
+			return nil, takeCErr(cerr)
+		}
+		return unsafe.Slice((*float32)(C.gm_contents(e.eng.dLMOut)), e.vocab), nil
+	}
+	anchor, err := embed(history[len(history)-1])
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	draft := d.Propose(anchor, taps, history, maxDraft)
+	draft, err := proposeWithTarget(d, anchor, taps, history, maxDraft, e.vocab, embed, logits, float32(e.cfg.TextConfig.OutputMultiplier))
+	if err != nil {
+		return nil, err
+	}
 	draft = draft[:min(len(draft), maxDraft)]
 	for i, id := range draft {
 		if id < 0 || id >= e.vocab {
-			return draft[:i]
+			return draft[:i], nil
 		}
 	}
-	return draft
+	return draft, nil
 }
 
 func (e *MetalEngine) Reset() {
@@ -1890,7 +1931,11 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				}
 				var draft []int
 				if drafter != nil {
-					draft = e.propose(drafter, taps, tapRow, history, maxDraft)
+					var err error
+					draft, err = e.propose(drafter, taps, tapRow, history, maxDraft)
+					if err != nil {
+						return gen, e.stats, err
+					}
 				}
 				if len(draft) == 0 {
 					draft = lookupDraft(history, maxDraft)

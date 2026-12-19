@@ -9,7 +9,7 @@ import (
 	"slices"
 )
 
-// RealDFlash2Drafter uses one target tap row as context for a single query.
+// RealDFlash2Drafter uses the latest committed target tap row as context.
 // Its proposals always require target verification. It keeps no speculative KV.
 type RealDFlash2Drafter struct {
 	Config                 AssistantConfig
@@ -301,113 +301,13 @@ func (d *RealDFlash2Drafter) QuantizeINT8() error {
 	return nil
 }
 
-// A single draft position uses the zero-lag coefficients of both filters.
-// The output filter reuses the parameters predicted from the input.
-func (c *draftConv) prepare(x []float32, group int) []float32 {
-	if c.base == nil {
+// Without a target embedding table, evaluate only the supplied anchor.
+func (d *RealDFlash2Drafter) draftHidden(anchor []float32, taps [][]float32) []float32 {
+	rows := d.draftRows(anchor, nil, taps, 0)
+	if len(rows) == 0 {
 		return nil
 	}
-	kernel := c.proj.apply(x)
-	for i := range x {
-		x[i] *= c.base[i] + kernel[i/group]
-	}
-	return kernel[len(kernel)/2:]
-}
-
-func (c *draftConv) finish(x, kernel []float32, group int) {
-	if kernel == nil {
-		return
-	}
-	for i := range x {
-		x[i] *= c.base[len(c.base)/2+i] + kernel[i/group]
-	}
-}
-
-// The fused target row is at position 0 and the anchor is at 1. The
-// absolute position cancels out of their rotary dot product.
-func draftRoPE(x []float32, theta float64) {
-	half := len(x) / 2
-	for i := 0; i < half; i++ {
-		s, c := math.Sincos(math.Pow(theta, -float64(i)/float64(half)))
-		u, v := float64(x[i]), float64(x[i+half])
-		x[i], x[i+half] = float32(c*u-s*v), float32(s*u+c*v)
-	}
-}
-
-func (l *draftLayer) attention(x, context []float32, c AssistantConfig, theta float64) []float32 {
-	q := l.q.apply(x)
-	k0, v0 := l.k.apply(context), l.v.apply(context)
-	k1, v1 := l.k.apply(x), l.v.apply(x)
-	dim, group := c.HeadDim, c.NumAttentionHeads/c.NumKeyValueHeads
-	scale := 1 / math.Sqrt(float64(dim))
-	for j := 0; j < c.NumKeyValueHeads; j++ {
-		k := j * dim
-		key0 := norm(k0[k:k+dim], l.kNorm, c.RMSNormEps)
-		key1 := norm(k1[k:k+dim], l.kNorm, c.RMSNormEps)
-		draftRoPE(key1, theta)
-		for g := 0; g < group; g++ {
-			view := q[(j*group+g)*dim:][:dim]
-			query := norm(view, l.qNorm, c.RMSNormEps)
-			draftRoPE(query, theta)
-			// The two-entry softmax needs only the score difference.
-			var delta float64
-			for a, v := range query {
-				delta += float64(v) * (float64(key1[a]) - float64(key0[a]))
-			}
-			p0 := float32(1 / (1 + math.Exp(delta*scale)))
-			for a := range view {
-				view[a] = p0*v0[k+a] + (1-p0)*v1[k+a]
-			}
-		}
-	}
-	return l.o.apply(q)
-}
-
-func (d *RealDFlash2Drafter) draftHidden(anchorEmbed []float32, taps [][]float32) []float32 {
-	c := d.Config
-	h := c.HiddenSize
-	if h <= 0 || len(anchorEmbed) != h || len(taps) != len(d.targetIDs) || len(taps) == 0 ||
-		len(d.layers) != c.NumHiddenLayers || len(d.layers) == 0 || d.fc.cols != len(taps)*h || d.fc.rows != h {
-		return nil
-	}
-	concat := make([]float32, 0, d.fc.cols)
-	for _, tap := range taps {
-		if len(tap) != h {
-			return nil
-		}
-		concat = append(concat, tap...)
-	}
-	context := d.fc.apply(concat)
-	if d.hiddenNorm != nil {
-		context = norm(context, d.hiddenNorm, c.RMSNormEps)
-	}
-	x := slices.Clone(anchorEmbed)
-	group := c.DFlashConfig.ConvGroupSize
-	for i := range d.layers {
-		l := &d.layers[i]
-		y := norm(x, l.inputNorm, c.RMSNormEps)
-		filter := l.attentionConv.prepare(y, group)
-		att := l.attention(y, context, c, d.theta)
-		l.attentionConv.finish(att, filter, group)
-		for j := range x {
-			x[j] += att[j]
-		}
-		y = norm(x, l.postNorm, c.RMSNormEps)
-		filter = l.mlpConv.prepare(y, group)
-		gate, up := l.gate.apply(y), l.up.apply(y)
-		for j, v := range gate {
-			gate[j] = v / (1 + float32(math.Exp(-float64(v)))) * up[j]
-		}
-		mlp := l.down.apply(gate)
-		l.mlpConv.finish(mlp, filter, group)
-		for j := range x {
-			x[j] += mlp[j]
-		}
-	}
-	if d.normW != nil {
-		x = norm(x, d.normW, c.RMSNormEps)
-	}
-	return x
+	return rows[0]
 }
 
 // The assistant checkpoint alone lacks the target LM head. In that case
