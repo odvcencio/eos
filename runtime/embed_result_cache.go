@@ -40,15 +40,26 @@ func newEmbeddingResultCache(budget int64) *embeddingResultCache {
 // float32 payload. The budget accounts for entries, not Go allocator overhead.
 func embeddingRowBytes(dim int) int64 { return 256 + 4*int64(dim) }
 
-func (c *embeddingResultCache) get(key embeddingResultKey) []float32 {
+type embeddingLookup struct {
+	key         embeddingResultKey
+	first, last int
+	vector      []float32
+}
+
+// Cache entries are immutable. Borrow them while building the response and
+// clone outside the lock. The final occurrence decides each hit's LRU order.
+func (c *embeddingResultCache) lookup(batch []embeddingLookup, positions []int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	el := c.rows[key]
-	if el == nil {
-		return nil
+	for i, j := range positions {
+		if batch[j].last != i {
+			continue
+		}
+		if el := c.rows[batch[j].key]; el != nil {
+			c.lru.MoveToFront(el)
+			batch[j].vector = el.Value.(embeddingResultEntry).vector
+		}
 	}
-	c.lru.MoveToFront(el)
-	return slices.Clone(el.Value.(embeddingResultEntry).vector)
 }
 
 func (c *embeddingResultCache) put(key embeddingResultKey, vector []float32) {
@@ -79,57 +90,61 @@ func (slot *embedServerModelSlot) embedNative(ctx context.Context, role string, 
 	if cache == nil {
 		return slot.emb.EmbedBatch(ctx, role, texts)
 	}
-	out := make([][]float32, len(texts))
-	var missing []string
-	var keys []embeddingResultKey
-	var positions []int
-	var seen map[[sha256.Size]byte]int
+	// Plaintext keys stay local to this request. Hash each distinct text once.
+	seen := make(map[string]int)
+	batch := make([]embeddingLookup, 0, min(8, len(texts)))
+	// Reuse the byte conversion for the next digest. Sum256 never retains it.
+	var input []byte
+	positions := make([]int, len(texts))
 	for i, text := range texts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		key := embeddingResultKey{slot, role, sha256.Sum256([]byte(text))}
-		if out[i] = cache.get(key); out[i] != nil {
-			continue
-		}
-		if positions == nil {
-			positions = make([]int, len(texts))
-			seen = make(map[[sha256.Size]byte]int)
-		}
-		j, ok := seen[key.textHash]
+		j, ok := seen[text]
 		if !ok {
-			j = len(missing)
-			seen[key.textHash] = j
-			missing = append(missing, text)
-			keys = append(keys, key)
+			j = len(batch)
+			seen[text] = j
+			input = append(input[:0], text...)
+			key := embeddingResultKey{slot, role, sha256.Sum256(input)}
+			batch = append(batch, embeddingLookup{key: key, first: i})
 		}
+		batch[j].last = i
 		positions[i] = j
 	}
-	if len(missing) == 0 {
-		return out, nil
-	}
-	rows, err := slot.emb.EmbedBatch(ctx, role, missing)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(rows) != len(missing) {
-		return nil, fmt.Errorf("embedder returned %d rows for %d texts", len(rows), len(missing))
-	}
-	for _, row := range rows {
-		if len(row) != slot.identity.Dim {
-			return nil, fmt.Errorf("embedder returned dimension %d, want %d", len(row), slot.identity.Dim)
+	cache.lookup(batch, positions)
+	var missing []string
+	for i := range batch {
+		if batch[i].vector == nil {
+			missing = append(missing, texts[batch[i].first])
 		}
 	}
-	for j, row := range rows {
-		cache.put(keys[j], row)
+	if len(missing) > 0 {
+		rows, err := slot.emb.EmbedBatch(ctx, role, missing)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(rows) != len(missing) {
+			return nil, fmt.Errorf("embedder returned %d rows for %d texts", len(rows), len(missing))
+		}
+		for _, row := range rows {
+			if len(row) != slot.identity.Dim {
+				return nil, fmt.Errorf("embedder returned dimension %d, want %d", len(row), slot.identity.Dim)
+			}
+		}
+		for i := range batch {
+			if batch[i].vector == nil {
+				batch[i].vector = rows[0]
+				cache.put(batch[i].key, rows[0])
+				rows = rows[1:]
+			}
+		}
 	}
+	out := make([][]float32, len(texts))
 	for i, j := range positions {
-		if out[i] == nil {
-			out[i] = slices.Clone(rows[j])
-		}
+		out[i] = slices.Clone(batch[j].vector)
 	}
 	return out, nil
 }

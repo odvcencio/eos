@@ -3,7 +3,6 @@ package mistral
 import (
 	"fmt"
 	"math"
-	"sort"
 )
 
 // Routed evaluates one MoE token when both branches use the same input.
@@ -176,24 +175,30 @@ func routeToken(c Config, routed, shared, routerLogits, bias []float32, scale fl
 // routedTopK uses the score bias for selection only. Normalizing in log space
 // keeps selected sigmoid weights meaningful even for very negative logits.
 func routedTopK(logits, bias []float32, k int) ([]int, []float64) {
-	ids := make([]int, len(logits))
-	scores := make([]float64, len(logits))
-	for i, v := range logits {
-		ids[i] = i
-		scores[i] = float64(v)
-		if len(bias) != 0 {
-			scores[i] = 1/(1+math.Exp(-scores[i])) + float64(bias[i])
-		}
-	}
-	sort.Slice(ids, func(i, j int) bool {
-		a, b := ids[i], ids[j]
-		if scores[a] == scores[b] {
-			return a < b
-		}
-		return scores[a] > scores[b]
-	})
-	ids = ids[:k]
+	// K is small (4 or 10). Keep the winners ordered and reuse the scores
+	// for normalization. Strict comparisons preserve earlier IDs on ties.
+	ids := make([]int, k)
 	weights := make([]float64, k)
+	if k == 0 {
+		return ids, weights
+	}
+	size := 0
+	for i, v := range logits {
+		score := float64(v)
+		if len(bias) != 0 {
+			score = 1/(1+math.Exp(-score)) + float64(bias[i])
+		}
+		if size == k && score <= weights[k-1] {
+			continue
+		}
+		pos := min(size, k-1)
+		for pos > 0 && score > weights[pos-1] {
+			ids[pos], weights[pos] = ids[pos-1], weights[pos-1]
+			pos--
+		}
+		ids[pos], weights[pos] = i, score
+		size = min(size+1, k)
+	}
 	peak := math.Inf(-1)
 	for j, id := range ids {
 		v := float64(logits[id])

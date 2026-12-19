@@ -1726,7 +1726,24 @@ func (e *SM120Engine) launchOn3D(stream uintptr, k uintptr, gx, gy, gz, threads 
 	return err
 }
 
+// Batched verification streams each spilled layer once for all proposed
+// tokens. Graph capture and DFlash taps still require resident layers.
+func (e *SM120Engine) canSpeculate(opts GenerateOptions, greedy bool) bool {
+	if !greedy || !e.lmOnGPU {
+		return false
+	}
+	if opts.Drafter != nil {
+		return e.cpuLayers == 0
+	}
+	return opts.SpeculateLookup
+}
+
 func (e *SM120Engine) ensureVerifyBuffers() error {
+	// Multi-slot generation also uses the split and argmax scratch.
+	return e.ensureVerifyWorkspace(true)
+}
+
+func (e *SM120Engine) ensureVerifyWorkspace(split bool) error {
 	allocLazy := func(dst *uint64, n int) error {
 		if *dst != 0 {
 			return nil
@@ -1739,6 +1756,11 @@ func (e *SM120Engine) ensureVerifyBuffers() error {
 	}
 	if err := allocLazy(&e.dBLMOut, glimmerMaxBatch*e.vocab*4); err != nil {
 		return err
+	}
+	// The streamed path uses kArgmaxBatch, with no splits or graph scratch.
+	if !split {
+		e.stats.GPUUsedMiB = float64(e.gpuUsedB) / (1024 * 1024)
+		return nil
 	}
 	if err := allocLazy(&e.dVerifySplitM, glimmerMaxBatch*e.nQ*glimmerVerifySplits*4); err != nil {
 		return err
@@ -1982,7 +2004,7 @@ func (e *SM120Engine) ensureVerifyGraph8() uintptr {
 // verifier (using fixed B=8 CUDA Graph when available) and returns B greedy predictions.
 func (e *SM120Engine) runVerifyBatchGPU(tokens []int) ([]int, error) {
 	B := len(tokens)
-	if err := e.ensureVerifyBuffers(); err != nil {
+	if err := e.ensureVerifyWorkspace(e.cpuLayers == 0); err != nil {
 		return nil, err
 	}
 	if g := e.ensureVerifyGraph8(); g != 0 {
@@ -2423,16 +2445,18 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 	prefillDur := time.Since(tPrefill)
 
-	// History tracks prompt + all committed generated tokens for zero-VRAM prompt-lookup speculation.
+	// History tracks the prompt and committed tokens for prompt lookup.
 	history := make([]int, len(promptIDs), len(promptIDs)+maxTok)
 	copy(history, promptIDs)
 	gen := make([]int, 0, maxTok)
 
 	var specRounds, specProposed, specAccepted, specCommitted int
-	canSpec := (opts.SpeculateLookup || opts.Drafter != nil) && greedy && e.cpuLayers == 0 && e.lmOnGPU
-	// Pre-warm lazy verify8 scratch and CUDA Graph BEFORE tDecode starts!
+	canSpec := e.canSpeculate(opts, greedy)
+	// Fall back to ordinary greedy decode if the optional workspace does not fit.
 	if canSpec {
-		if verr := e.ensureVerifyBuffers(); verr == nil {
+		if verr := e.ensureVerifyWorkspace(e.cpuLayers == 0); verr != nil {
+			canSpec = false
+		} else if e.cpuLayers == 0 {
 			_ = e.ensureVerifyGraph8()
 		}
 	}

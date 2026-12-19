@@ -124,6 +124,17 @@ func TestHybridIndex(t *testing.T) {
 			scores = append(scores, overlap(terms, row[vectorBytes:256]))
 		}
 		slices.SortFunc(all, rankHit)
+		full := slices.Clone(all)
+		for i, h := range full {
+			full[i].Score += bonus * scores[h.Row]
+		}
+		slices.SortFunc(full, rankHit)
+		for _, k := range []int{1, 10, 101, 550} {
+			got, err := idx.SearchExact(q, k)
+			if err != nil || !slices.Equal(got, full[:min(k, len(full))]) {
+				t.Fatalf("full score mismatch for %q k=%d: %v", q, k, err)
+			}
+		}
 		all = all[:shortlist]
 		for i, h := range all {
 			all[i].Score += .2 * scores[h.Row]
@@ -150,5 +161,29 @@ func TestHybridIndex(t *testing.T) {
 		if _, err := m.OpenIndex(bytes.NewReader(corrupt), int64(len(corrupt))); err == nil {
 			t.Fatal("accepted invalid row")
 		}
+	}
+}
+
+func TestHybridExactBeyondShortlist(t *testing.T) {
+	m, err := Decode(focusArchive(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// All rows have identical vector codes. Only the last has a query tag.
+	data := make([]byte, indexHeaderSize+257*256)
+	m.hybridRow(data[len(data)-256:], "a")
+	clear(data[len(data)-256 : len(data)-64])
+	idx := &Index{model: m, src: bytes.NewReader(data), count: 257, hybrid: true}
+	fast, err := idx.Search("a", 1)
+	if err != nil || len(fast) != 1 || fast[0].Row != 0 {
+		t.Fatal(fast, err)
+	}
+	full, err := idx.SearchExact("a", 1)
+	if err != nil || len(full) != 1 || full[0].Row != 256 || full[0].Score != bonus {
+		t.Fatal(full, err)
+	}
+	idx.src = bytes.NewReader(data[:len(data)-1])
+	if _, err := idx.SearchExact("a", 1); err == nil {
+		t.Fatal("accepted a truncated final row")
 	}
 }
