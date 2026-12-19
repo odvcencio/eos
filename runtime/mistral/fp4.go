@@ -1,0 +1,108 @@
+package mistral
+
+import (
+	"errors"
+	"fmt"
+	"math"
+)
+
+var errFP4Shape = errors.New("mistral: invalid FP4 matvec shape or buffer length")
+
+// NVFP4MatVec computes y = W*x for row-major NVFP4 weights. Each byte stores
+// two E2M1 values (low nibble first); one positive E4M3FN scale is used per
+// group of 16 columns, and multiplier is the positive finite tensor scale.
+// packed must contain exactly rows*ceil(cols/2) bytes and scales exactly
+// rows*ceil(cols/16) bytes. The unused high nibble of an odd final column is
+// ignored.
+func NVFP4MatVec(packed, scales []byte, multiplier float32, x []float32, rows, cols int) ([]float32, error) {
+	if err := validateFP4MatVec(packed, scales, x, rows, cols, 16); err != nil {
+		return nil, err
+	}
+	if !(multiplier > 0) || math.IsInf(float64(multiplier), 0) {
+		return nil, errors.New("mistral: NVFP4 tensor multiplier must be positive and finite")
+	}
+	return fp4MatVec(packed, scales, x, rows, cols, 16, multiplier, decodeE4M3FNScale)
+}
+
+// MXFP4MatVec computes y = W*x for row-major MXFP4 weights. Each byte stores
+// two E2M1 values (low nibble first), with one UE8M0 scale per group of 32
+// columns. packed must contain exactly rows*ceil(cols/2) bytes and scales
+// exactly rows*ceil(cols/32) bytes. The unused high nibble of an odd final
+// column is ignored. UE8M0 encodings 0..254 represent 2^(e-127); 255 is reserved.
+func MXFP4MatVec(packed, scales []byte, x []float32, rows, cols int) ([]float32, error) {
+	if err := validateFP4MatVec(packed, scales, x, rows, cols, 32); err != nil {
+		return nil, err
+	}
+	return fp4MatVec(packed, scales, x, rows, cols, 32, 1, func(s byte) (float32, bool) {
+		if s == 0xff {
+			return 0, false
+		}
+		return float32(math.Ldexp(1, int(s)-127)), true
+	})
+}
+
+func fp4MatVec(packed, scales []byte, x []float32, rows, cols, block int, multiplier float32, decodeScale func(byte) (float32, bool)) ([]float32, error) {
+	out := make([]float32, rows)
+	blocks := 1 + (cols-1)/block
+	stride := cols/2 + cols%2
+	for r := 0; r < rows; r++ {
+		data := packed[r*stride : (r+1)*stride]
+		var sum float32
+		for i, s := range scales[r*blocks : (r+1)*blocks] {
+			factor, ok := decodeScale(s)
+			if !ok {
+				return nil, fmt.Errorf("mistral: invalid FP4 scale 0x%02x at row %d block %d", s, r, i)
+			}
+			for c := i * block; c < min((i+1)*block, cols); c++ {
+				n := data[c/2] >> (4 * (c % 2)) & 15
+				sum += decodeE2M1(n) * factor * multiplier * x[c]
+			}
+		}
+		out[r] = sum
+	}
+	return out, nil
+}
+
+func validateFP4MatVec(packed, scales []byte, x []float32, rows, cols, block int) error {
+	if rows <= 0 || cols <= 0 || len(x) != cols {
+		return errFP4Shape
+	}
+	// Check arithmetic before deriving expected lengths or indexing buffers.
+	if rows > math.MaxInt/cols || rows > math.MaxInt/(cols/2+cols%2) {
+		return errFP4Shape
+	}
+	blocksPerRow := 1 + (cols-1)/block
+	if rows > math.MaxInt/blocksPerRow {
+		return errFP4Shape
+	}
+	if len(packed) != rows*(cols/2+cols%2) || len(scales) != rows*blocksPerRow {
+		return errFP4Shape
+	}
+	return nil
+}
+
+func decodeE2M1(n byte) float32 {
+	sign := float32(1)
+	if n&8 != 0 {
+		sign = -1
+	}
+	e, m := (n>>1)&3, n&1
+	var v float32
+	if e == 0 {
+		v = float32(m) * 0.5
+	} else {
+		v = float32(1+float32(m)*0.5) * float32(uint32(1)<<(e-1))
+	}
+	return sign * v
+}
+
+func decodeE4M3FNScale(b byte) (float32, bool) {
+	if b&0x80 != 0 || b == 0x7f || b == 0 {
+		return 0, false
+	}
+	e, m := (b>>3)&0x0f, b&7
+	if e == 0 {
+		return float32(m) * float32(math.Ldexp(1, -9)), m != 0
+	}
+	return float32(1+float32(m)/8) * float32(math.Ldexp(1, int(e)-7)), true
+}

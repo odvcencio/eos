@@ -80,6 +80,7 @@ type RoutedQ4 struct {
 	allocations                 []uint64
 	hostAllocations             []unsafe.Pointer
 	cache                       *routedQ4Cache
+	hot                         *hotExperts
 	stats                       RoutedQ4Stats
 }
 
@@ -547,6 +548,17 @@ func (r *RoutedQ4) readExpertOutput(dst []float32, count int) error {
 func (r *RoutedQ4) Stats() RoutedQ4Stats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if h := r.hot; h != nil && r.lib != 0 {
+		// Read counters on demand only, never during routing or graph capture.
+		var counters [4]uint64
+		err := r.withContext(func() error {
+			return routedCUDAError("download hot expert counters", r.d.download(unsafe.Pointer(&counters[0]), h.stats, unsafe.Sizeof(counters)))
+		})
+		if err == nil {
+			r.stats.CacheHits, r.stats.CacheMisses = counters[0], counters[1]
+			r.stats.CacheEvictions, r.stats.ExpertBytesUploaded = counters[2], counters[3]
+		}
+	}
 	return r.stats
 }
 
@@ -560,6 +572,9 @@ func (r *RoutedQ4) Close() error {
 		var freeErr error
 		if r.decodeGraphs != nil {
 			freeErr = r.decodeGraphs.close()
+		}
+		if r.hot != nil {
+			freeErr = errors.Join(freeErr, r.hot.close())
 		}
 		for _, ptr := range r.allocations {
 			freeErr = errors.Join(freeErr, routedCUDAError("cuMemFree", r.d.free(ptr)))

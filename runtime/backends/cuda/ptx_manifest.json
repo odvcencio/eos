@@ -106,10 +106,10 @@
     }
   },
   "routed_q4.ptx.gz": {
-    "ptx_gz_sha256": "9e733c4cafe610091ad28d36a4dd706d335fc1748a167736f9d96bfcf7743546",
-    "ptx_sha256": "b68c524e55d3f209ac54072eeacc6897fa423476a2fe80e3d3385341ed6818d5",
+    "ptx_gz_sha256": "fd1b2bbe432521fff86dd7cfe0bb55b157dea17c7ba756f551c0ff8243a49ea3",
+    "ptx_sha256": "81e3e914dbb0b151898d44b74d608a35ca2a2c6259dd1bc276593eb2c3121fc5",
     "source": "routed_q4.cu",
-    "source_sha256": "e9ac7bae6dbb048a58dd93515176d5bbf6d5de5323e90f4c415f25fa9e1fc6e0",
+    "source_sha256": "ddb8b723253495b28dcb377c86bfd22df8c2cd6ffd444e7d3b3f60b8b6d5fa65",
     "headers": {
       "tq3_accumulate.cuh": "5983839283c362d62515864a19c7a87b54870e0b1bba753fde160ef198a7406c"
     }

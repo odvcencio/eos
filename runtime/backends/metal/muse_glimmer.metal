@@ -491,7 +491,9 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_dev(
         *reinterpret_cast<device float2*>(q + off + j0) = float2(y0 * qkScale, y1 * qkScale);
     } else {
         int kvDim = nKV * headDim;
-        int slot = (isSliding != 0) ? (pos % slidingWindow) : (pos % maxSlots);
+        // Sliding attention uses a padded ring so later rows in a batch
+        // cannot overwrite context that its first row still attends to.
+        int slot = pos % maxSlots;
         int cBase = slot * kvDim + off;
         *reinterpret_cast<device half2*>(kCache + cBase + i0) = half2(half(x0), half(x1));
         *reinterpret_cast<device half2*>(kCache + cBase + j0) = half2(half(y0), half(y1));
@@ -559,7 +561,7 @@ kernel void glimmer_metal_gqa_decode_split_dev(
 
     for (int i = sStart; i < sEnd; ++i) {
         int pos = startPos + i;
-        int slot = pos % cap;
+        int slot = pos % maxSlots;
         int base = slot * kvDim + kvOff;
         float4 kf = float4(*reinterpret_cast<device const half4*>(kCache + base));
         float sc = simd_sum(dot(qv, kf));
@@ -951,7 +953,7 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_batch_dev(
         *reinterpret_cast<device float2*>(q + rowOff + i0) = float2(x0 * qkScale, x1 * qkScale);
         *reinterpret_cast<device float2*>(q + rowOff + j0) = float2(y0 * qkScale, y1 * qkScale);
     } else {
-        int slot = (isSliding != 0) ? (pos % slidingWindow) : (pos % maxSlots);
+        int slot = pos % maxSlots;
         int cBase = slot * kvDim + off;
         *reinterpret_cast<device half2*>(kCache + cBase + i0) = half2(half(x0), half(x1));
         *reinterpret_cast<device half2*>(kCache + cBase + j0) = half2(half(y0), half(y1));
@@ -1003,7 +1005,7 @@ kernel void glimmer_metal_gqa_prefill_gate_batch_dev(
     float4 acc = float4(0.0f);
     for (int i = 0; i < activeLen; ++i) {
         int pos = startPos + i;
-        int slot = pos % cap;
+        int slot = pos % maxSlots;
         int base = slot * kvDim + kvOff;
         float4 kf = float4(*reinterpret_cast<device const half4*>(kCache + base));
         float sc = simd_sum(dot(qv, kf));
@@ -1146,31 +1148,17 @@ inline float4 glimmer_metal_q4_unpack4(ushort pk, ushort scH) {
     );
 }
 
-// 22) QK-norm + RoPE + Q4 KV append (1 simdgroup/head, zero CTA barriers).
-kernel void glimmer_metal_qk_norm_rope_kv_append_q4(
-    device float* q                  [[buffer(0)]],
-    device float* k                  [[buffer(1)]],
-    device const float* v            [[buffer(2)]],
-    device uchar* kCodes             [[buffer(3)]],
-    device ushort* kScales           [[buffer(4)]],
-    device uchar* vCodes             [[buffer(5)]],
-    device ushort* vScales           [[buffer(6)]],
-    device const float2* ropeTable   [[buffer(7)]],
-    constant int& maxRoPEPos         [[buffer(8)]],
-    constant int& nQ                 [[buffer(9)]],
-    constant int& nKV                [[buffer(10)]],
-    constant int& headDim            [[buffer(11)]],
-    device const int* dState         [[buffer(12)]],
-    constant int& maxSlots           [[buffer(13)]],
-    constant float& ropeTheta        [[buffer(14)]],
-    constant float& qkScale          [[buffer(15)]],
-    constant float& eps              [[buffer(16)]],
-    uint bid                         [[threadgroup_position_in_grid]],
-    uint lane                        [[thread_index_in_simdgroup]]
+// Shared by single-token decode and batched prefill. One SIMD group owns
+// one 128-element head. The caller advances Q/K/V to the active token.
+inline void glimmer_append_q4_head(
+    device float* q, device float* k, device const float* v,
+    device uchar* kCodes, device ushort* kScales,
+    device uchar* vCodes, device ushort* vScales,
+    device const float2* ropeTable, int maxRoPEPos,
+    int nQ, int nKV, int headDim, int pos, int maxSlots,
+    float ropeTheta, float qkScale, float eps,
+    uint bid, uint lane, threadgroup float* sK, threadgroup float* sV
 ) {
-    threadgroup float sK[128];
-    threadgroup float sV[128];
-    int pos = dState[0];
     bool isQ = (int(bid) < nQ);
     int head = isQ ? int(bid) : (int(bid) - nQ);
     int off = head * headDim;
@@ -1234,6 +1222,34 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_q4(
             vScales[sBase] = vsOut;
         }
     }
+}
+
+// 22) QK-norm + RoPE + Q4 KV append (1 simdgroup/head, zero CTA barriers).
+kernel void glimmer_metal_qk_norm_rope_kv_append_q4(
+    device float* q                  [[buffer(0)]],
+    device float* k                  [[buffer(1)]],
+    device const float* v            [[buffer(2)]],
+    device uchar* kCodes             [[buffer(3)]],
+    device ushort* kScales           [[buffer(4)]],
+    device uchar* vCodes             [[buffer(5)]],
+    device ushort* vScales           [[buffer(6)]],
+    device const float2* ropeTable   [[buffer(7)]],
+    constant int& maxRoPEPos         [[buffer(8)]],
+    constant int& nQ                 [[buffer(9)]],
+    constant int& nKV                [[buffer(10)]],
+    constant int& headDim            [[buffer(11)]],
+    device const int* dState         [[buffer(12)]],
+    constant int& maxSlots           [[buffer(13)]],
+    constant float& ropeTheta        [[buffer(14)]],
+    constant float& qkScale          [[buffer(15)]],
+    constant float& eps              [[buffer(16)]],
+    uint bid                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sK[128], sV[128];
+    glimmer_append_q4_head(q, k, v, kCodes, kScales, vCodes, vScales,
+                           ropeTable, maxRoPEPos, nQ, nKV, headDim, dState[0], maxSlots,
+                           ropeTheta, qkScale, eps, bid, lane, sK, sV);
 }
 
 // 23) Split-KV Flash-Decoding reading Q4 full-attention KV cache.
@@ -1658,6 +1674,30 @@ kernel void glimmer_metal_nvfp4_gemm_b8_mma(
     glimmer_mma_b8_k64_16r(wCodes, wScales, wGlobalScale, x, out, rBase, uint(rows), uint(cols), min(uint(B), 8u), sLut, sW, sX, sO, sg, lane, tid);
 }
 
+inline void glimmer_mma_qkv_tile(
+    device const uchar* qC, device const uchar* qS, float qScale,
+    device const uchar* kC, device const uchar* kS, float kScale,
+    device const uchar* vC, device const uchar* vS, float vScale,
+    device const uchar* gC, device const uchar* gS, float gScale,
+    device const half* x, device float* outQ, device float* outK,
+    device float* outV, device float* outGate,
+    uint qd, uint kvd, uint cols, uint validB, uint tgRow,
+    threadgroup const half2* sLut, threadgroup half (*sW)[16 * 64],
+    threadgroup half* sX, threadgroup float (*sO)[128],
+    uint sg, uint lane, uint tid
+) {
+    device const uchar* wC;
+    device const uchar* wS;
+    float ws;
+    device float* dst;
+    uint rows, rBase;
+    if (tgRow < qd) { wC = qC; wS = qS; ws = qScale; dst = outQ; rows = qd; rBase = tgRow + sg * 16u; }
+    else if (tgRow < qd + kvd) { wC = kC; wS = kS; ws = kScale; dst = outK; rows = kvd; rBase = (tgRow - qd) + sg * 16u; }
+    else if (tgRow < qd + 2u * kvd) { wC = vC; wS = vS; ws = vScale; dst = outV; rows = kvd; rBase = (tgRow - qd - kvd) + sg * 16u; }
+    else { wC = gC; wS = gS; ws = gScale; dst = outGate; rows = qd; rBase = (tgRow - qd - 2u * kvd) + sg * 16u; }
+    glimmer_mma_b8_k64_16r(wC, wS, ws, x, dst, rBase, rows, cols, validB, sLut, sW, sX, sO, sg, lane, tid);
+}
+
 // 30) Fused Q+K+V+Gate hardware simdgroup_half8x8 B<=8 GEMM (requires qDim, kvDim % 64 == 0).
 kernel void glimmer_metal_nvfp4_qkv_gate_b8_mma(
     device const uchar* qC           [[buffer(0)]],
@@ -1695,50 +1735,21 @@ kernel void glimmer_metal_nvfp4_qkv_gate_b8_mma(
     sLut[tid + 128u] = lut256[tid + 128u];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint qd = uint(qDim), kvd = uint(kvDim);
-    uint tgRow = tg * 64u;
-    device const uchar* wC;
-    device const uchar* wS;
-    float ws;
-    device float* dst;
-    uint rows, rBase;
-    if (tgRow < qd) { wC = qC; wS = qS; ws = qScale; dst = outQ; rows = qd; rBase = tgRow + sg * 16u; }
-    else if (tgRow < qd + kvd) { wC = kC; wS = kS; ws = kScale; dst = outK; rows = kvd; rBase = (tgRow - qd) + sg * 16u; }
-    else if (tgRow < qd + 2u * kvd) { wC = vC; wS = vS; ws = vScale; dst = outV; rows = kvd; rBase = (tgRow - qd - kvd) + sg * 16u; }
-    else { wC = gC; wS = gS; ws = gScale; dst = outGate; rows = qd; rBase = (tgRow - qd - 2u * kvd) + sg * 16u; }
-    glimmer_mma_b8_k64_16r(wC, wS, ws, x, dst, rBase, rows, uint(cols), min(uint(B), 8u), sLut, sW, sX, sO, sg, lane, tid);
+    glimmer_mma_qkv_tile(qC, qS, qScale, kC, kS, kScale, vC, vS, vScale, gC, gS, gScale,
+                         x, outQ, outK, outV, outGate, qd, kvd, uint(cols), min(uint(B), 8u),
+                         tg * 64u, sLut, sW, sX, sO, sg, lane, tid);
 }
 
-// 31) Fused MLP Gate+Up+SwiGLU hardware simdgroup_half8x8 B<=8 GEMM. Grid: (ceil(inter/32)), Thr: 128.
-kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_mma(
-    device const uchar* gC           [[buffer(0)]],
-    device const uchar* gS           [[buffer(1)]],
-    constant float& gScale           [[buffer(2)]],
-    device const uchar* uC           [[buffer(3)]],
-    device const uchar* uS           [[buffer(4)]],
-    constant float& uScale           [[buffer(5)]],
-    device const half* x             [[buffer(6)]],
-    device float* out                [[buffer(7)]],
-    constant int& inter              [[buffer(8)]],
-    constant int& cols               [[buffer(9)]],
-    constant int& B                  [[buffer(10)]],
-    constant half2* lut256           [[buffer(11)]],
-    uint tg                          [[threadgroup_position_in_grid]],
-    uint sg                          [[simdgroup_index_in_threadgroup]],
-    uint lane                        [[thread_index_in_simdgroup]],
-    uint tid                         [[thread_index_in_threadgroup]]
+inline void glimmer_mma_swiglu_tile(
+    device const uchar* gC, device const uchar* gS, float gScale,
+    device const uchar* uC, device const uchar* uS, float uScale,
+    device const half* x, device float* out, uint iu, uint cols, uint bu, uint rBase,
+    threadgroup const half2* sLut, threadgroup half (*sWG)[8 * 64],
+    threadgroup half (*sWU)[8 * 64], threadgroup half* sX,
+    threadgroup float (*sOG)[64], threadgroup float (*sOU)[64],
+    uint sg, uint lane, uint tid
 ) {
-    threadgroup half2 sLut[256];
-    threadgroup half sWG[4][8 * 64];
-    threadgroup half sWU[4][8 * 64];
-    threadgroup half sX[64 * 8];
-    threadgroup float sOG[4][64];
-    threadgroup float sOU[4][64];
-    sLut[tid] = lut256[tid];
-    sLut[tid + 128u] = lut256[tid + 128u];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint iu = uint(inter), bu = min(uint(B), 8u);
-    uint rBase = tg * 32u + sg * 8u;
-    uint p64 = uint(cols) >> 6, cs = uint(cols) >> 1, ss = uint(cols) >> 4;
+    uint p64 = cols >> 6, cs = cols >> 1, ss = cols >> 4;
     simdgroup_float8x8 accG = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 accU = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     uint rLocal = lane >> 2, gLocal = lane & 3u;
@@ -1750,7 +1761,7 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_mma(
     for (uint kBlk = 0; kBlk < p64; ++kBlk) {
         uint bIdx = tid >> 4, kQ = tid & 15u, kb = kQ << 2;
         if (bIdx < bu) {
-            half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * uint(cols) + (kBlk << 6) + kb);
+            half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + (kBlk << 6) + kb);
             sX[(kb + 0u) * 8u + bIdx] = xv.x;
             sX[(kb + 1u) * 8u + bIdx] = xv.y;
             sX[(kb + 2u) * 8u + bIdx] = xv.z;
@@ -1802,4 +1813,235 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_mma(
             out[(ulong)bb * iu + rr] = (gv / (1.0f + exp(-gv))) * uv;
         }
     }
+}
+
+// 31) Fused MLP Gate+Up+SwiGLU hardware simdgroup_half8x8 B<=8 GEMM. Grid: (ceil(inter/32)), Thr: 128.
+kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_mma(
+    device const uchar* gC           [[buffer(0)]],
+    device const uchar* gS           [[buffer(1)]],
+    constant float& gScale           [[buffer(2)]],
+    device const uchar* uC           [[buffer(3)]],
+    device const uchar* uS           [[buffer(4)]],
+    constant float& uScale           [[buffer(5)]],
+    device const half* x             [[buffer(6)]],
+    device float* out                [[buffer(7)]],
+    constant int& inter              [[buffer(8)]],
+    constant int& cols               [[buffer(9)]],
+    constant int& B                  [[buffer(10)]],
+    constant half2* lut256           [[buffer(11)]],
+    uint tg                          [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    threadgroup half2 sLut[256];
+    threadgroup half sWG[4][8 * 64];
+    threadgroup half sWU[4][8 * 64];
+    threadgroup half sX[64 * 8];
+    threadgroup float sOG[4][64];
+    threadgroup float sOU[4][64];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    glimmer_mma_swiglu_tile(gC, gS, gScale, uC, uS, uScale, x, out,
+                            uint(inter), uint(cols), min(uint(B), 8u), tg * 32u + sg * 8u,
+                            sLut, sWG, sWU, sX, sOG, sOU, sg, lane, tid);
+}
+
+// 32–34) Tile the batch across the Y dimension. Each 128-thread group
+// processes up to eight tokens with the same tile math as B<=8.
+kernel void glimmer_metal_nvfp4_gemm_b64_mma(
+    device const uchar* wCodes       [[buffer(0)]],
+    device const uchar* wScales      [[buffer(1)]],
+    constant float& wGlobalScale     [[buffer(2)]],
+    device const half* x             [[buffer(3)]],
+    device float* out                [[buffer(4)]],
+    constant int& rows               [[buffer(5)]],
+    constant int& cols               [[buffer(6)]],
+    constant int& B                  [[buffer(7)]],
+    constant half2* lut256           [[buffer(8)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    uint bBase = tg.y * 8u;
+    if (bBase >= uint(B)) return;
+    uint validB = min(8u, uint(B) - bBase);
+    threadgroup half2 sLut[256];
+    threadgroup half sW[4][16 * 64];
+    threadgroup half sX[64 * 8];
+    threadgroup float sO[4][128];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rBase = tg.x * 64u + sg * 16u;
+    glimmer_mma_b8_k64_16r(wCodes, wScales, wGlobalScale,
+                          x + (ulong)bBase * uint(cols), out + (ulong)bBase * uint(rows),
+                          rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sO, sg, lane, tid);
+}
+
+// Q and KV dimensions must be multiples of 64.
+kernel void glimmer_metal_nvfp4_qkv_gate_b64_mma(
+    device const uchar* qC           [[buffer(0)]],
+    device const uchar* qS           [[buffer(1)]],
+    constant float& qScale           [[buffer(2)]],
+    device const uchar* kC           [[buffer(3)]],
+    device const uchar* kS           [[buffer(4)]],
+    constant float& kScale           [[buffer(5)]],
+    device const uchar* vC           [[buffer(6)]],
+    device const uchar* vS           [[buffer(7)]],
+    constant float& vScale           [[buffer(8)]],
+    device const uchar* gC           [[buffer(9)]],
+    device const uchar* gS           [[buffer(10)]],
+    constant float& gScale           [[buffer(11)]],
+    device const half* x             [[buffer(12)]],
+    device float* outQ               [[buffer(13)]],
+    device float* outK               [[buffer(14)]],
+    device float* outV               [[buffer(15)]],
+    device float* outGate            [[buffer(16)]],
+    constant int& qDim               [[buffer(17)]],
+    constant int& kvDim              [[buffer(18)]],
+    constant int& cols               [[buffer(19)]],
+    constant int& B                  [[buffer(20)]],
+    constant half2* lut256           [[buffer(21)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    uint bBase = tg.y * 8u;
+    if (bBase >= uint(B)) return;
+    uint validB = min(8u, uint(B) - bBase);
+    threadgroup half2 sLut[256];
+    threadgroup half sW[4][16 * 64];
+    threadgroup half sX[64 * 8];
+    threadgroup float sO[4][128];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint qd = uint(qDim), kvd = uint(kvDim);
+    glimmer_mma_qkv_tile(qC, qS, qScale, kC, kS, kScale, vC, vS, vScale, gC, gS, gScale,
+                         x + (ulong)bBase * uint(cols), outQ + (ulong)bBase * qd,
+                         outK + (ulong)bBase * kvd, outV + (ulong)bBase * kvd,
+                         outGate + (ulong)bBase * qd, qd, kvd, uint(cols), validB,
+                         tg.x * 64u, sLut, sW, sX, sO, sg, lane, tid);
+}
+
+// Gate+up produces 32 intermediate rows per threadgroup.
+kernel void glimmer_metal_nvfp4_gate_up_swiglu_b64_mma(
+    device const uchar* gC           [[buffer(0)]],
+    device const uchar* gS           [[buffer(1)]],
+    constant float& gScale           [[buffer(2)]],
+    device const uchar* uC           [[buffer(3)]],
+    device const uchar* uS           [[buffer(4)]],
+    constant float& uScale           [[buffer(5)]],
+    device const half* x             [[buffer(6)]],
+    device float* out                [[buffer(7)]],
+    constant int& inter              [[buffer(8)]],
+    constant int& cols               [[buffer(9)]],
+    constant int& B                  [[buffer(10)]],
+    constant half2* lut256           [[buffer(11)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    uint bBase = tg.y * 8u;
+    if (bBase >= uint(B)) return;
+    uint validB = min(8u, uint(B) - bBase);
+    threadgroup half2 sLut[256];
+    threadgroup half sWG[4][8 * 64];
+    threadgroup half sWU[4][8 * 64];
+    threadgroup half sX[64 * 8];
+    threadgroup float sOG[4][64];
+    threadgroup float sOU[4][64];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    glimmer_mma_swiglu_tile(gC, gS, gScale, uC, uS, uScale,
+                            x + (ulong)bBase * uint(cols), out + (ulong)bBase * uint(inter),
+                            uint(inter), uint(cols), validB, tg.x * 32u + sg * 8u,
+                            sLut, sWG, sWU, sX, sOG, sOU, sg, lane, tid);
+}
+
+// 35–36) Batched Q4 full-attention KV. One SIMD group per (head, token).
+// The host keeps full-attention batches within the allocated context.
+kernel void glimmer_metal_qk_norm_rope_kv_append_q4_batch_dev(
+    device float* q                  [[buffer(0)]],
+    device float* k                  [[buffer(1)]],
+    device const float* v            [[buffer(2)]],
+    device uchar* kCodes             [[buffer(3)]],
+    device ushort* kScales           [[buffer(4)]],
+    device uchar* vCodes             [[buffer(5)]],
+    device ushort* vScales           [[buffer(6)]],
+    device const float2* ropeTable   [[buffer(7)]],
+    constant int& maxRoPEPos         [[buffer(8)]],
+    constant int& nQ                 [[buffer(9)]],
+    constant int& nKV                [[buffer(10)]],
+    constant int& headDim            [[buffer(11)]],
+    device const int* dVerifyState   [[buffer(12)]],
+    constant int& maxSlots           [[buffer(13)]],
+    constant float& ropeTheta        [[buffer(14)]],
+    constant float& qkScale          [[buffer(15)]],
+    constant float& eps              [[buffer(16)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sK[128], sV[128];
+    if (int(tg.y) >= dVerifyState[1]) return;
+    int pos = dVerifyState[0] + int(tg.y);
+    ulong qOff = ulong(tg.y) * uint(nQ * headDim);
+    ulong kvOff = ulong(tg.y) * uint(nKV * headDim);
+    glimmer_append_q4_head(q + qOff, k + kvOff, v + kvOff, kCodes, kScales, vCodes, vScales,
+                           ropeTable, maxRoPEPos, nQ, nKV, headDim, pos, maxSlots,
+                           ropeTheta, qkScale, eps, tg.x, lane, sK, sV);
+}
+
+kernel void glimmer_metal_gqa_prefill_gate_q4_batch_dev(
+    device const float* q            [[buffer(0)]],
+    device const float* gate         [[buffer(1)]],
+    device const uchar* kCodes       [[buffer(2)]],
+    device const ushort* kScales     [[buffer(3)]],
+    device const uchar* vCodes       [[buffer(4)]],
+    device const ushort* vScales     [[buffer(5)]],
+    device float* out                [[buffer(6)]],
+    constant int& nQ                 [[buffer(7)]],
+    constant int& nKV                [[buffer(8)]],
+    constant int& headDim            [[buffer(9)]],
+    device const int* dVerifyState   [[buffer(10)]],
+    constant int& maxSlots           [[buffer(11)]],
+    constant float& attnScale        [[buffer(12)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    if (int(tg.y) >= dVerifyState[1]) return;
+    int seqLen = dVerifyState[0] + int(tg.y) + 1;
+    int activeLen = min(seqLen, maxSlots);
+    int startPos = seqLen - activeLen;
+    int kvh = int(tg.x) / (nQ / nKV);
+    ulong qOff = ((ulong)tg.y * uint(nQ) + tg.x) * uint(headDim) + (lane << 2);
+    float4 qv = *reinterpret_cast<device const float4*>(q + qOff) * attnScale;
+    float m = -1e30f, l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < activeLen; ++i) {
+        int slot = (startPos + i) % maxSlots;
+        ulong kv = (ulong)slot * uint(nKV) + uint(kvh);
+        ulong cb = kv * 64u + (lane << 1);
+        ulong sb = kv * 8u + (lane >> 2);
+        ushort pkK = *reinterpret_cast<device const ushort*>(kCodes + cb);
+        float4 kf = glimmer_metal_q4_unpack4(pkK, kScales[sb]);
+        float sc = simd_sum(dot(qv, kf));
+        float newM = max(sc, m);
+        float alpha = exp(m - newM);
+        float beta = exp(sc - newM);
+        ushort pkV = *reinterpret_cast<device const ushort*>(vCodes + cb);
+        float4 vf = glimmer_metal_q4_unpack4(pkV, vScales[sb]);
+        l = l * alpha + beta;
+        acc = acc * alpha + beta * vf;
+        m = newM;
+    }
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
+    *reinterpret_cast<device float4*>(out + qOff) = (acc * invL) / (1.0f + exp(-gv));
 }

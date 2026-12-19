@@ -207,11 +207,12 @@ type SM120Engine struct {
 	pxBuf                                                                 []float32
 
 	// Target layer tap capture buffer for DFlash-2 speculative drafter.
-	dTaps     uint64
-	tapIDs    []int
-	tapMap    map[int]int
-	tapsHost  [][]float32
-	tapsFlat  []float32
+	dTaps       uint64
+	tapIDs      []int
+	tapMap      map[int]int
+	tapsHost    [][]float32
+	captureTaps bool
+	tapRow      int
 	dSlotMeta uint64
 	slotMetaH []int32
 	// Dedicated multi-slot sliding KV pool (allocated lazily on first PrefillSlot if VRAM permits).
@@ -1192,10 +1193,8 @@ func (e *SM120Engine) runDecodeStepOnStream(stream uintptr, runLMHead, greedy bo
 			unsafe.Pointer(&h32), unsafe.Pointer(&postEps), unsafe.Pointer(&preEps), unsafe.Pointer(&nextAddOne)); err != nil {
 			return err
 		}
-		if e.dTaps != 0 && e.tapMap != nil {
-			if ti, ok := e.tapMap[li]; ok && e.d.hasDtoD {
-				_ = e.d.dtoD(e.dTaps+uint64(ti*e.hidden*4), e.dX, uintptr(e.hidden*4))
-			}
+		if err := e.captureTap(li, e.dX, 1); err != nil {
+			return err
 		}
 		runtime.KeepAlive(qs)
 		runtime.KeepAlive(ks)
@@ -1276,7 +1275,8 @@ func (e *SM120Engine) launchLMHeadFromNorm(stream uintptr, greedy bool) error {
 }
 
 func (e *SM120Engine) ensureDecodeGraph(greedy bool) uintptr {
-	if !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU {
+	// The shared graph has no request-specific tap copies.
+	if e.captureTaps || !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU {
 		return 0
 	}
 	if greedy {
@@ -1713,6 +1713,9 @@ func (e *SM120Engine) runBatchLayersGPUWithOverrides(tokens []int, basePos int, 
 			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
 			return err
 		}
+		if err := e.captureTap(li, e.dBX, B); err != nil {
+			return err
+		}
 		runtime.KeepAlive(qs)
 		runtime.KeepAlive(ks)
 		runtime.KeepAlive(vs)
@@ -2007,7 +2010,8 @@ func (e *SM120Engine) runVerifyBatch8OnStream(stream uintptr) error {
 }
 
 func (e *SM120Engine) ensureVerifyGraph8() uintptr {
-	if !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU || e.dBLMOut == 0 || e.dVerifySplitO == 0 || e.dArgmaxBS1Vals == 0 {
+	// The shared graph has no request-specific tap copies.
+	if e.captureTaps || !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU || e.dBLMOut == 0 || e.dVerifySplitO == 0 || e.dArgmaxBS1Vals == 0 {
 		return 0
 	}
 	if e.graphVerify8 != 0 {
@@ -2394,6 +2398,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		return nil, e.stats, err
 	}
 	unlock := func() {
+		e.captureTaps = false
 		var p uintptr
 		_ = e.d.pop(&p)
 		runtime.UnlockOSThread()
@@ -2401,8 +2406,10 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 
 	// Wire optional DFlash-2 target layer taps before prefill/decode.
-	if opts.Drafter != nil {
-		if terr := e.ensureTaps(opts.Drafter.TargetLayerIDs()); terr != nil {
+	if opts.Drafter != nil && greedy && e.cpuLayers == 0 && e.lmOnGPU && maxTok >= 3 {
+		ids := opts.Drafter.TargetLayerIDs()
+		e.captureTaps = len(ids) > 0
+		if terr := e.ensureTaps(ids); terr != nil {
 			unlock()
 			return nil, e.stats, terr
 		}
@@ -2530,7 +2537,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		for len(gen) < maxTok {
 			rem := maxTok - len(gen)
 			// Safe sliding-window check: never let speculative KV writes overwrite live ring entries!
-			if canSpec && rem >= 2 && (e.seqLen+glimmerMaxBatch <= e.slidingWindow || e.fullKVBits == 4) && e.seqLen+glimmerMaxBatch <= e.maxFullSlots {
+			if canSpec && rem >= 2 && e.seqLen+glimmerMaxBatch <= e.slidingWindow && e.seqLen+glimmerMaxBatch <= e.maxFullSlots {
 				maxDraft := glimmerMaxBatch - 1
 				if rem-1 < maxDraft {
 					maxDraft = rem - 1
@@ -2538,7 +2545,11 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				var draft []int
 				if opts.Drafter != nil {
 					if err := e.dequantEmbedRow(e.xBuf, nextTok); err == nil {
-						taps := e.readTapsHost()
+						taps, err := e.readTapsHost()
+						if err != nil {
+							unlock()
+							return gen, e.stats, err
+						}
 						draft = opts.Drafter.Propose(e.xBuf, taps, history, maxDraft)
 					}
 				} else {
@@ -2583,10 +2594,16 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 							stopped = true
 						}
 					}
+					truncateDraft(opts.Drafter, len(draft), accepted)
 					specAccepted += accepted
 					committed := accepted + 1
 					specCommitted += committed
 					e.seqLen = basePos + committed
+					e.tapRow = committed - 1
+					if stopColdDraft(opts.Drafter, specRounds, specAccepted) {
+						canSpec = false
+						e.captureTaps = false
+					}
 					if stopped {
 						break
 					}
@@ -2594,42 +2611,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				}
 			}
 
-			// Solo CUDA Graph decode step (eager with tap capture when DFlash-2 drafter is attached).
-			if opts.Drafter != nil && e.dTaps != 0 && e.cpuLayers == 0 && e.lmOnGPU {
-				if err = e.dequantEmbedRow(e.xBuf, nextTok); err != nil {
-					unlock()
-					return gen, e.stats, err
-				}
-				e.stateBuf[0] = int32(e.seqLen)
-				e.stateBuf[1] = int32(e.seqLen + 1)
-				if err = e.htoDStream(0, e.dX, unsafe.Pointer(&e.xBuf[0]), uintptr(e.hidden*4)); err != nil {
-					unlock()
-					return gen, e.stats, err
-				}
-				if err = e.htoDStream(0, e.dState, unsafe.Pointer(&e.stateBuf[0]), 8); err != nil {
-					unlock()
-					return gen, e.stats, err
-				}
-				if err = e.runDecodeStepOnStream(0, true, greedy); err != nil {
-					unlock()
-					return gen, e.stats, err
-				}
-				e.seqLen++
-				if greedy {
-					if err = e.dtoHStream(0, unsafe.Pointer(&e.bestIDBuf[0]), e.dBestID, 4); err != nil {
-						unlock()
-						return gen, e.stats, err
-					}
-					nextTok = int(e.bestIDBuf[0])
-				} else {
-					if err = e.dtoHStream(0, unsafe.Pointer(&e.logitsBuf[0]), e.dLMOut, uintptr(e.vocab*4)); err != nil {
-						unlock()
-						return gen, e.stats, err
-					}
-				}
-			} else {
-				nextTok, err = e.stepTokenWithGraph(nextTok, greedy)
-			}
+			nextTok, err = e.stepTokenWithGraph(nextTok, greedy)
 			if err != nil {
 				unlock()
 				return gen, e.stats, err

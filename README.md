@@ -164,6 +164,17 @@ For follow-up requests on a trusted local server, keep the common prompt text at
 
 For Max on a GPU that fits all the expert banks, try `EOS_RECURRENT_MOE_GRAPH_FORK=1` with the resident profile and Q4 KV cache. Measure a single client first. Then increase `--recurrent-moe-max-batch` with simultaneous clients and compare combined throughput, per-client speed and time to first token. The evidence and semantic adapters require a batch limit of one.
 
+When Mini or Max keeps some CUDA experts in pinned host memory, try caching frequently used experts on the GPU. For example, compare these two Mini runs with the same checkpoint and prompt.
+
+```sh
+for slots in 0 16; do
+  EOS_CUDA_HOT_EXPERT_SLOTS=$slots eos moe generate --dir "$mini" --backend cuda \
+    --uva-layers 2 --expert-format tq3 --prompt "$prompt" --max-tokens 64 --json
+done
+```
+
+`EOS_CUDA_HOT_EXPERT_SLOTS` defaults to zero. Set it between the number of experts selected per token and the smaller of 1024 or the layer's expert count. The cache uses extra VRAM only for layers with offloaded Q4 or TQ3 banks. Budget the slot count times the packed bytes per expert in each offloaded bank, plus routing metadata. Max also supports down-only offload via `--recurrent-moe-expert-uva-banks`. Compare token IDs, decode time and GPU memory on your workload. Fully resident layers bypass the cache.
+
 See [Mini and Max on Colab](scripts/colab/README.md#aether-mini-and-max) for the streaming benchmark, adapter training, checkpoint continuation and paired evaluations.
 
 Send `"stream": true` for live text. Mini holds back partial UTF-8 characters and potential stop strings. For live streams, read `X-Eos-Latency-Ms` and `X-Eos-Tokens-Per-Sec` from the HTTP trailers. Multi-candidate selection and strict JSON wait until the result is ready.
@@ -195,6 +206,25 @@ Mini and Max accept the same strict JSON schema subset on `/v1/completions` and 
 Use greedy decoding with one candidate and no stop strings, tools or suffix. If the token budget expires before the object closes, both endpoints return HTTP 422 before sending partial JSON. Validate the answer separately from its format.
 
 For Max, point `--moe-dir` at the prepared checkpoint directory containing `config.json`. Add `--recurrent-moe-model owner/repo@revision` if the cache lacks source metadata. Missing n-gram rows may require network access. Compare cold and warm runs separately. On CUDA, `--recurrent-moe-expert-uva-banks N` puts N expert banks in pinned host memory. The recurrent report marks teacher-forced scoring as skipped. Its syntax and pattern scores measure generated text. Use `--exec-tasks` only in an isolated environment because it executes generated code.
+
+### Run Glimmer on CUDA or Metal
+
+```sh
+go run ./cmd/eos-glimmer generate --model "$glimmer" --prompt-file prompt.txt \
+  --kv-bits 4 --prefill-batch 64 --max-ctx 2048 --temp 0 --json
+```
+
+On Metal, `--prefill-batch` accepts up to 64 rows. `--kv-bits 4` compresses full-attention keys and values and keeps sliding attention in FP16. Use `--kv-bits 16` for comparison. Set `--max-ctx` to cover the prompt and reply. The Metal engine uses unified memory and does not enforce the CUDA VRAM cap.
+
+For experimental greedy drafting, add `--dflash "$assistant"`. The CPU drafter uses one target row and one query through the assistant layers. It proposes one token using the checkpoint's candidate selector when the LM head is absent. The target verifies the proposal and stops using the assistant after two rounds with no matches. This can increase latency and host memory use. Check `spec_proposed`, `spec_accepted` and decode time before enabling it.
+
+### Inspect a Mistral checkpoint
+
+```sh
+go run ./cmd/eos-mistral --model "$checkpoint" --context 131072 --batch 1 --cache-bytes 2
+```
+
+The inspector reads local `params.json` files for Mistral Small 4 and NemoChonk Nano. It estimates primary attention cache bytes and reads the declared tensor payload size when a safetensors index is available. Budget separately for the sparse attention index, recurrent state, scales and workspace. The command does not load weights or generate tokens.
 
 ### 3. Native Streaming Speech Synthesis (`eos speech`)
 

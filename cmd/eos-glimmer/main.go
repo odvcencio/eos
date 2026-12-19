@@ -52,6 +52,19 @@ type glimmerEngine interface {
 	Close() error
 }
 
+type drafterSetter interface {
+	SetDrafter(museglimmer.TokenDrafter)
+}
+
+func attachDrafter(eng glimmerEngine, drafter museglimmer.TokenDrafter) bool {
+	setter, ok := eng.(drafterSetter)
+	if !ok {
+		return false
+	}
+	setter.SetDrafter(drafter)
+	return true
+}
+
 func openGlimmerEngine(modelDir string, vramGB float64, kvBits int) (glimmerEngine, error) {
 	return openGlimmerEngineWithOptions(modelDir, museglimmer.SM120Options{
 		VRAMCapGiB: vramGB,
@@ -62,7 +75,7 @@ func openGlimmerEngine(modelDir string, vramGB float64, kvBits int) (glimmerEngi
 func openGlimmerEngineWithOptions(modelDir string, opts museglimmer.SM120Options) (glimmerEngine, error) {
 	eng, err := museglimmer.OpenSM120EngineWithOptions(modelDir, opts)
 	if errors.Is(err, museglimmer.ErrCUDAUnavailable) {
-		return museglimmer.OpenMetalEngine(modelDir, opts.VRAMCapGiB, opts.FullKVBits)
+		return museglimmer.OpenMetalEngineWithOptions(modelDir, opts)
 	}
 	return eng, err
 }
@@ -114,7 +127,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  eos-glimmer inspect <dir> [--ctx 131072] [--kv-bits 4] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer plan [--vram-gb 0] [--ctx 131072] [--kv-bits 4] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer bench-sm120 [--hidden 6656] [--inter 19968] [--tokens 1] [--iters 20] [--json]")
-	fmt.Fprintln(w, "  eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 64] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--json]")
+	fmt.Fprintln(w, "  eos-glimmer generate --model <dir> (--prompt <text> | --prompt-file <path>) [--max-tokens 64] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--max-batch 4] [--max-ctx 32768] [--prefill-batch 64] [--vram-gb 0] [--kv-bits 4]")
 	fmt.Fprintln(w, "  eos-glimmer demo [--json]")
 }
@@ -525,11 +538,26 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func resolvePromptText(prompt, promptFile string) (string, error) {
+	if promptFile == "" {
+		return prompt, nil
+	}
+	data, err := os.ReadFile(promptFile)
+	if err != nil {
+		return "", fmt.Errorf("read prompt file %q: %w", promptFile, err)
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("prompt file %q is empty", promptFile)
+	}
+	return string(data), nil
+}
+
 func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	modelDir := fs.String("model", "", "path to Muse-Glimmer-1.5-30B-NVFP4 directory")
 	prompt := fs.String("prompt", "", "input prompt text")
+	promptFile := fs.String("prompt-file", "", "path to a file containing input prompt text")
 	maxTokens := fs.Int("max-tokens", 48, "maximum generated tokens")
 	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB (0 uses live free VRAM)")
 	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits (4 or 16)")
@@ -545,14 +573,19 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	speculate := fs.Bool("speculate", false, "enable zero-VRAM prompt-lookup speculative decoding (greedy)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
-		"model": true, "prompt": true, "max-tokens": true, "vram-gb": true, "kv-bits": true,
+		"model": true, "prompt": true, "prompt-file": true, "max-tokens": true, "vram-gb": true, "kv-bits": true,
 		"max-ctx": true, "prefill-batch": true, "image": true, "image-max-dim": true, "dflash": true,
 		"temp": true, "top-p": true, "reasoning": true,
 	})); err != nil {
 		return 2
 	}
-	if *modelDir == "" || *prompt == "" {
-		fmt.Fprintln(stderr, "usage: eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 48] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--reasoning off] [--speculate] [--json]")
+	promptText, err := resolvePromptText(*prompt, *promptFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-glimmer: %v\n", err)
+		return 1
+	}
+	if *modelDir == "" || promptText == "" {
+		fmt.Fprintln(stderr, "usage: eos-glimmer generate --model <dir> (--prompt <text> | --prompt-file <path>) [--max-tokens 48] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--reasoning off] [--speculate] [--json]")
 		return 2
 	}
 	tok, err := eosruntime.LoadHFBPETokenizerFromDir(*modelDir)
@@ -603,12 +636,15 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "eos-glimmer: load dflash: %v\n", derr)
 			return 1
 		}
+		if qerr := df.QuantizeINT8(); qerr != nil {
+			fmt.Fprintf(stderr, "warning: dflash INT8 quantize skipped: %v\n", qerr)
+		}
 		drafter = df
 		if !*asJSON {
 			fmt.Fprintf(stderr, "loaded DFlash-2 assistant from %s (%d tensors, taps=%v)\n", *dflashDir, df.TensorCount(), df.TargetLayerIDs())
 		}
 	}
-	promptText := *prompt
+	promptForJSON := promptText
 	if *chat {
 		promptText = formatChatMessagesWithReasoning([]chatMessage{{Role: "user", Content: promptText}}, *reasoning)
 	}
@@ -636,6 +672,10 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer eng.Close()
+	if drafter != nil {
+		attachDrafter(eng, drafter)
+		*speculate = true
+	}
 
 	st0 := eng.Stats()
 	if !*asJSON {
@@ -676,7 +716,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	resp := tok.Decode(gen32)
 	if *asJSON {
 		return writeJSON(stdout, stderr, generateOutput{
-			Prompt:   *prompt,
+			Prompt:   promptForJSON,
 			Response: resp,
 			TokenIDs: genIDs,
 			Stats:    stats,
