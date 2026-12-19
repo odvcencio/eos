@@ -176,6 +176,30 @@ func TestGlimmerGEMVAndFusedKernelsParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkCos("glimmer_nvfp4_gemv", got, matVec(refW, rows, cols))
+	// Each request must produce the same bits as a standalone projection.
+	{
+		xx := append([]float32(nil), x...)
+		for _, v := range x {
+			xx = append(xx, -v)
+		}
+		in, out := alloc(len(xx)*4), alloc(2*rows*4)
+		if err := cudaErr("upload grouped input", d.htoD(in, unsafe.Pointer(&xx[0]), uintptr(len(xx)*4))); err != nil {
+			t.Fatal(err)
+		}
+		params[3], params[4] = unsafe.Pointer(&in), unsafe.Pointer(&out)
+		if err := cudaErr("launch grouped gemv", d.launch(ops.kGEMV, uint32((rows+3)/4), 2, 1, 128, 1, 1, 0, 0, &params[0], 0)); err != nil {
+			t.Fatal(err)
+		}
+		y := make([]float32, 2*rows)
+		if err := cudaErr("read grouped gemv", d.dtoH(unsafe.Pointer(&y[0]), out, uintptr(len(y)*4))); err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range got {
+			if y[i] != v || y[rows+i] != -v {
+				t.Fatalf("grouped gemv row %d: %g %g, want +/- %g", i, y[i], y[rows+i], v)
+			}
+		}
+	}
 
 	// 2. glimmer_nvfp4_qkv_gate_gemv
 	mQ, refQ := makeMat(qDim, cols)
@@ -463,6 +487,55 @@ func TestGlimmerWaveUKernelsParity(t *testing.T) {
 	nq32, nkv32, hd32 := int32(nQ), int32(nKV), int32(hd)
 	ms32, isl32, sw32, sp32 := int32(maxSlots), int32(1), int32(maxSlots), int32(splits)
 	attnScale := float32(1.0 / math.Sqrt(float64(hd)))
+
+	// A three-row tile at positions 5..7 crosses a six-row ring. Each
+	// query sees just four positions. Zero scores give uniform attention,
+	// and the zero gate halves the result.
+	{
+		const tile, stride, window, base = 3, 6, 4, 5
+		zeros := make([]float32, tile*qDim)
+		values := make([]uint16, stride*kvDim)
+		for pos := base - window + 1; pos < base+tile; pos++ {
+			for i := range kvDim {
+				values[(pos%stride)*kvDim+i] = f32ToF16Bits(float32(pos))
+			}
+		}
+		query, val, out := alloc(len(zeros)*4), alloc(len(values)*2), alloc(len(zeros)*4)
+		if err := cudaErr("upload zeros", d.htoD(query, unsafe.Pointer(&zeros[0]), uintptr(len(zeros)*4))); err != nil {
+			t.Fatal(err)
+		}
+		if err := cudaErr("upload ring", d.htoD(val, unsafe.Pointer(&values[0]), uintptr(len(values)*2))); err != nil {
+			t.Fatal(err)
+		}
+		start, logical, physical := int32(base), int32(window), int32(stride)
+		args := []unsafe.Pointer{
+			unsafe.Pointer(&query), unsafe.Pointer(&query), unsafe.Pointer(&dKC), unsafe.Pointer(&val), unsafe.Pointer(&out),
+			unsafe.Pointer(&nq32), unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32),
+			unsafe.Pointer(&start), unsafe.Pointer(&ms32), unsafe.Pointer(&isl32), unsafe.Pointer(&logical), unsafe.Pointer(&physical), unsafe.Pointer(&attnScale),
+		}
+		check := func(kernel uintptr, params []unsafe.Pointer, count int) {
+			t.Helper()
+			if err := cudaErr("launch wrapped attention", d.launch(kernel, nQ, uint32(count), 1, 32, 1, 1, 0, 0, &params[0], 0)); err != nil {
+				t.Fatal(err)
+			}
+			result := make([]float32, count*qDim)
+			if err := cudaErr("read wrapped attention", d.dtoH(unsafe.Pointer(&result[0]), out, uintptr(len(result)*4))); err != nil {
+				t.Fatal(err)
+			}
+			for i, v := range result {
+				want := float32(base+i/qDim)*0.5 - 0.75
+				if v != want {
+					t.Fatalf("wrapped attention %d rows at %d: got %g want %g", count, i, v, want)
+				}
+			}
+		}
+		check(ops.kGQAPrefillBatch, args, tile)
+		meta := [2]int32{0, base}
+		if err := cudaErr("upload ring metadata", d.htoD(dState, unsafe.Pointer(&meta[0]), 8)); err != nil {
+			t.Fatal(err)
+		}
+		check(ops.kGQADecodeMultislot, append(args[:8:8], unsafe.Pointer(&dState), unsafe.Pointer(&physical), unsafe.Pointer(&logical), unsafe.Pointer(&attnScale)), 1)
+	}
 
 	// U1: Split-KV GQA parity across empty-split, partial-split, and full-context cases.
 	for _, seqLen := range []int{1, 17, 65, 256, 1024, 2048} {

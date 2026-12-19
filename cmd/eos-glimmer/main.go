@@ -127,8 +127,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  eos-glimmer inspect <dir> [--ctx 131072] [--kv-bits 4] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer plan [--vram-gb 0] [--ctx 131072] [--kv-bits 4] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer bench-sm120 [--hidden 6656] [--inter 19968] [--tokens 1] [--iters 20] [--json]")
-	fmt.Fprintln(w, "  eos-glimmer generate --model <dir> (--prompt <text> | --prompt-file <path>) [--max-tokens 64] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--json]")
-	fmt.Fprintln(w, "  eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--max-batch 4] [--max-ctx 32768] [--prefill-batch 64] [--vram-gb 0] [--kv-bits 4]")
+	fmt.Fprintln(w, "  eos-glimmer generate --model <dir> (--prompt <text> | --prompt-file <path>) [--max-tokens 64] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--pin-spill-mib 0] [--kv-bits 4] [--temp 0] [--chat=true] [--json]")
+	fmt.Fprintln(w, "  eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--max-batch 4] [--slot-prefill] [--max-ctx 32768] [--prefill-batch 64] [--vram-gb 0] [--pin-spill-mib 0] [--kv-bits 4]")
 	fmt.Fprintln(w, "  eos-glimmer demo [--json]")
 }
 
@@ -491,18 +491,20 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	modelDir := fs.String("model", "", "path to Muse-Glimmer-1.5-30B-NVFP4 directory")
 	addr := fs.String("addr", "127.0.0.1:8080", "listen address")
 	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB (0 uses live free VRAM)")
+	pinSpill := fs.Uint64("pin-spill-mib", 0, "maximum MiB of host memory to pin for staged CUDA layers (0 disables)")
 	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits (4 or 16)")
 	maxCtx := fs.Int("max-ctx", 0, "full-attention KV cache context slots (0=auto: 32768 for Q4)")
 	prefillBatch := fs.Int("prefill-batch", 64, "prefill tile batch size (8..128)")
+	slotPrefill := fs.Bool("slot-prefill", false, "use batched CUDA prompt prefill inside each server slot")
 	maxBatch := fs.Int("max-batch", 4, "maximum concurrent continuous batching slots (1..8)")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
-		"model": true, "addr": true, "vram-gb": true, "kv-bits": true,
+		"model": true, "addr": true, "vram-gb": true, "pin-spill-mib": true, "kv-bits": true,
 		"max-ctx": true, "prefill-batch": true, "max-batch": true,
 	})); err != nil {
 		return 2
 	}
 	if *modelDir == "" {
-		fmt.Fprintln(stderr, "usage: eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--max-batch 4] [--max-ctx 32768] [--prefill-batch 64] [--vram-gb 0] [--kv-bits 4]")
+		fmt.Fprintln(stderr, "usage: eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--max-batch 4] [--slot-prefill] [--max-ctx 32768] [--prefill-batch 64] [--vram-gb 0] [--pin-spill-mib 0] [--kv-bits 4]")
 		return 2
 	}
 	tok, err := eosruntime.LoadHFBPETokenizerFromDir(*modelDir)
@@ -511,11 +513,13 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	eng, err := openGlimmerEngineWithOptions(*modelDir, museglimmer.SM120Options{
+		PinSpillMiB:   *pinSpill,
 		VRAMCapGiB:    *vramGB,
 		FullKVBits:    *kvBits,
 		MaxFullSlots:  *maxCtx,
 		PrefillBatch:  *prefillBatch,
 		MaxBatchSlots: *maxBatch,
+		SlotPrefill:   *slotPrefill,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "eos-glimmer: open engine: %v\n", err)
@@ -523,8 +527,8 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	}
 	defer eng.Close()
 	st := eng.Stats()
-	fmt.Fprintf(stderr, "serving Muse-Glimmer-1.5-30B-NVFP4 on http://%s (gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d max_batch=%d gpu_used=%.1fMiB load=%.1fms)\n",
-		*addr, st.GPULayers, st.CPULayers, st.LMHeadOnGPU, st.FullKVBits, st.MaxFullSlots, st.PrefillBatch, st.MaxBatchSlots, st.GPUUsedMiB, st.LoadMS)
+	fmt.Fprintf(stderr, "serving Muse-Glimmer-1.5-30B-NVFP4 on http://%s (gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d max_batch=%d gpu_used=%.1fMiB pinned_spill=%.1fMiB load=%.1fms)\n",
+		*addr, st.GPULayers, st.CPULayers, st.LMHeadOnGPU, st.FullKVBits, st.MaxFullSlots, st.PrefillBatch, st.MaxBatchSlots, st.GPUUsedMiB, st.PinnedSpillMiB, st.LoadMS)
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           newServeMuxWithOptions("muse-glimmer-1.5-30b-nvfp4", eng, tok, *maxBatch, *modelDir),
@@ -560,6 +564,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	promptFile := fs.String("prompt-file", "", "path to a file containing input prompt text")
 	maxTokens := fs.Int("max-tokens", 48, "maximum generated tokens")
 	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB (0 uses live free VRAM)")
+	pinSpill := fs.Uint64("pin-spill-mib", 0, "maximum MiB of host memory to pin for staged CUDA layers (0 disables)")
 	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits (4 or 16)")
 	maxCtx := fs.Int("max-ctx", 0, "full-attention KV cache context slots (0=auto: 32768 for Q4)")
 	prefillBatch := fs.Int("prefill-batch", 64, "prefill tile batch size (8..128)")
@@ -573,7 +578,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	speculate := fs.Bool("speculate", false, "enable greedy prompt lookup, including CUDA with host-staged layers")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
-		"model": true, "prompt": true, "prompt-file": true, "max-tokens": true, "vram-gb": true, "kv-bits": true,
+		"model": true, "prompt": true, "prompt-file": true, "max-tokens": true, "vram-gb": true, "pin-spill-mib": true, "kv-bits": true,
 		"max-ctx": true, "prefill-batch": true, "image": true, "image-max-dim": true, "dflash": true,
 		"temp": true, "top-p": true, "reasoning": true,
 	})); err != nil {
@@ -585,7 +590,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if *modelDir == "" || promptText == "" {
-		fmt.Fprintln(stderr, "usage: eos-glimmer generate --model <dir> (--prompt <text> | --prompt-file <path>) [--max-tokens 48] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--reasoning off] [--speculate] [--json]")
+		fmt.Fprintln(stderr, "usage: eos-glimmer generate --model <dir> (--prompt <text> | --prompt-file <path>) [--max-tokens 48] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--pin-spill-mib 0] [--kv-bits 4] [--temp 0] [--chat=true] [--reasoning off] [--speculate] [--json]")
 		return 2
 	}
 	tok, err := eosruntime.LoadHFBPETokenizerFromDir(*modelDir)
@@ -662,6 +667,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	}
 
 	eng, err := openGlimmerEngineWithOptions(*modelDir, museglimmer.SM120Options{
+		PinSpillMiB:  *pinSpill,
 		VRAMCapGiB:   *vramGB,
 		FullKVBits:   *kvBits,
 		MaxFullSlots: *maxCtx,

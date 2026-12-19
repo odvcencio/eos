@@ -26,14 +26,14 @@ func (m *mockBatchEngine) Config() museglimmer.Config { return museglimmer.Defau
 func (m *mockBatchEngine) Stats() museglimmer.GenerateStats {
 	return museglimmer.GenerateStats{DeviceName: "mock-batch", GPULayers: 52, MaxBatchSlots: m.maxSlots}
 }
-func (m *mockBatchEngine) Reset()                                 {}
-func (m *mockBatchEngine) ForwardToken(int) ([]float32, error)    { return nil, nil }
-func (m *mockBatchEngine) ForwardTokenGreedy(int) (int, error)    { return 1, nil }
-func (m *mockBatchEngine) Close() error                           { return nil }
+func (m *mockBatchEngine) Reset()                              {}
+func (m *mockBatchEngine) ForwardToken(int) ([]float32, error) { return nil, nil }
+func (m *mockBatchEngine) ForwardTokenGreedy(int) (int, error) { return 1, nil }
+func (m *mockBatchEngine) Close() error                        { return nil }
 func (m *mockBatchEngine) Generate([]int, museglimmer.GenerateOptions) ([]int, museglimmer.GenerateStats, error) {
 	return []int{glimmerEOT}, m.Stats(), nil
 }
-func (m *mockBatchEngine) MaxBatchSlots() int { return m.maxSlots }
+func (m *mockBatchEngine) MaxBatchSlots() int  { return m.maxSlots }
 func (m *mockBatchEngine) SlotContextCap() int { return 8192 }
 func (m *mockBatchEngine) ResetSlot(slot int) {
 	m.mu.Lock()
@@ -131,5 +131,33 @@ func TestServeContinuousBatchingConcurrent(t *testing.T) {
 	t.Logf("continuous batching: total_steps=%d max_concurrent_batch=%d", steps, maxB)
 	if steps == 0 {
 		t.Fatalf("expected StepBatchSlots to be called")
+	}
+}
+
+func TestSlotStatsChargeFirstTokenToPrefill(t *testing.T) {
+	start := time.Unix(0, 0)
+	a := activeSlotState{req: &batchRequest{promptIDs: make([]int, 12)}, gen: []int{1}, start: start, first: start.Add(500 * time.Millisecond)}
+	base := museglimmer.GenerateStats{GeneratedTokens: 10, DecodeMS: 30, DecodeTokPerSec: 8}
+	first := a.stats(base, a.first)
+	if first.PromptTokens != 12 || first.GeneratedTokens != 1 || first.PrefillMS != 500 || first.PrefillTokPerSec != 24 || first.DecodeMS != 0 || first.DecodeTokPerSec != 0 {
+		t.Fatalf("first token %+v", first)
+	}
+	a.gen = append(a.gen, 2, 3, 4)
+	full := a.stats(base, a.first.Add(250*time.Millisecond))
+	if full.GeneratedTokens != 4 || full.DecodeMS != 250 || full.DecodeTokPerSec != 12 {
+		t.Fatalf("full reply %+v", full)
+	}
+}
+
+func TestPinSpillFlagOrder(t *testing.T) {
+	for _, args := range [][]string{
+		{"generate", "--pin-spill-mib", "3000", "--speculate", "--json"},
+		{"serve", "--pin-spill-mib", "3000", "--slot-prefill", "--max-batch", "2"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(args, &stdout, &stderr)
+		if code != 2 || !strings.Contains(stderr.String(), "usage: eos-glimmer "+args[0]) {
+			t.Fatalf("flags %v: %d %s", args, code, stderr.String())
+		}
 	}
 }

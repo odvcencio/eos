@@ -90,17 +90,28 @@ func (e *SM120Engine) ensurePrefillBuffers() int {
 	runtime.KeepAlive(ones)
 	e.pxBuf = make([]float32, cand*e.hidden)
 	e.prefillAllocB = cand
+	e.statsMu.Lock()
 	e.stats.PrefillBatch = cand
 	e.stats.GPUUsedMiB = float64(e.gpuUsedB) / (1024 * 1024)
+	e.statsMu.Unlock()
 	return cand
 }
 
 // runPrefillBatchGPU runs up to prefillAllocB (64/128) tokens simultaneously across
 // all layers with BF16 attention inputs and NVFP4 feed-forward activations.
 func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides map[int][]float32, overrideOff int) error {
+	return e.runPrefillTile(tokens, basePos, overrides, overrideOff, -1)
+}
+
+// A negative slot selects the single-sequence cache. In a serving slot,
+// rebase the KV pointers, leaving rotary positions local to the request.
+func (e *SM120Engine) runPrefillTile(tokens []int, basePos int, overrides map[int][]float32, overrideOff, slot int) error {
 	B := len(tokens)
 	if B < 1 || B > e.prefillAllocB {
 		return fmt.Errorf("prefill batch %d out of range [1,%d]", B, e.prefillAllocB)
+	}
+	if slot >= 0 && (slot >= e.maxBatchSlots || basePos < 0 || basePos > e.slotTileLimit(B)-B) {
+		return fmt.Errorf("glimmer: prefill tile exceeds slot KV partition")
 	}
 	for b, tok := range tokens {
 		if ov, ok := overrides[overrideOff+b]; ok && len(ov) == e.hidden {
@@ -121,6 +132,10 @@ func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides ma
 	basePos32 := int32(basePos)
 	maxRoPE32 := int32(e.maxRoPEPos)
 	maxSlots32, sw32 := int32(e.maxFullSlots), int32(e.slidingWindow)
+	if slot >= 0 {
+		maxSlots32, sw32 = int32(e.slotCapFull), int32(e.slotCapSlide)
+	}
+	window32 := min(sw32, int32(e.slidingWindow))
 	preEps := float32(e.cfg.TextConfig.RMSNormEps)
 	postEps := float32(e.cfg.TextConfig.PostNormEps)
 	if postEps <= 0 {
@@ -165,6 +180,10 @@ func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides ma
 			if serr != nil {
 				return serr
 			}
+		}
+		if slot >= 0 {
+			local := e.slotLayer(li, slot)
+			dl = &local
 		}
 		isSlid32 := int32(0)
 		if dl.isSliding {
@@ -213,8 +232,8 @@ func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides ma
 				unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutGate),
 				unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dPAttn),
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-				unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
-				unsafe.Pointer(&attnScale)); err != nil {
+				unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&window32),
+				unsafe.Pointer(&sw32), unsafe.Pointer(&attnScale)); err != nil {
 				return err
 			}
 		}
@@ -389,6 +408,22 @@ func (e *SM120Engine) SlotContextCap() int {
 	return capFull
 }
 
+// The same allocation also serves single-sequence generation, which needs
+// at least one full sliding window. Divide the rest into equal slot rings.
+func (e *SM120Engine) tiledSlidingRows() int {
+	// At the end of a tile, the first query can still need the previous
+	// window minus one row. Reserve room for the remaining new keys.
+	ring := e.slidingWindow + max(0, e.prefillMaxB-1)
+	return max(e.slidingWindow, min(ring, e.SlotContextCap())*e.maxBatchSlots)
+}
+
+func (e *SM120Engine) slotTileLimit(tile int) int {
+	if e.slidingWindow > 0 && e.slotCapSlide >= e.slidingWindow+tile-1 {
+		return e.slotCapFull
+	}
+	return min(e.slotCapFull, e.slotCapSlide)
+}
+
 func (e *SM120Engine) ResetSlot(slot int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -402,20 +437,27 @@ func (e *SM120Engine) ensureMultiSlotState() error {
 		return nil
 	}
 	if e.dSlotMeta == 0 {
-		if err := cudaErr("alloc dSlotMeta", e.d.alloc(&e.dSlotMeta, uintptr(glimmerMaxBatch*2*4))); err != nil {
+		if err := cudaErr("alloc dSlotMeta", e.d.alloc(&e.dSlotMeta, uintptr(len(e.slotMetaH)*4))); err != nil {
 			return err
 		}
-		e.gpuUsedB += int64(glimmerMaxBatch * 2 * 4)
+		e.gpuUsedB += int64(len(e.slotMetaH) * 4)
 	}
 	if err := e.ensureVerifyBuffers(); err != nil {
 		return err
 	}
-	e.slotCapFull = e.maxFullSlots / max(1, e.maxBatchSlots)
-	// Partition sliding KV cleanly across maxBatchSlots with ZERO extra VRAM by default.
-	// If free VRAM permits >= 320 MiB extra, give every slot the full slidingWindow (2048).
+	e.slotCapFull = e.SlotContextCap()
+	if e.slotCapFull == 0 {
+		return fmt.Errorf("glimmer: context too small for %d slots", e.maxBatchSlots)
+	}
+	if e.slotPrefill {
+		e.slotCapSlide = e.tiledSlidingRows() / e.maxBatchSlots
+		e.multiSlotOn = true
+		return nil
+	}
+	// Legacy serial service grows a separate pool if spare VRAM permits.
 	e.slotCapSlide = e.slidingWindow / max(1, e.maxBatchSlots)
 	var freeB, totalB uintptr
-	if e.d.memInfo(&freeB, &totalB) == 0 {
+	if e.maxBatchSlots > 1 && e.d.memInfo(&freeB, &totalB) == 0 {
 		nSlide := 0
 		for _, dl := range e.devLayers {
 			if dl.isSliding {
@@ -444,7 +486,9 @@ func (e *SM120Engine) ensureMultiSlotState() error {
 			if ok {
 				e.slotCapSlide = e.slidingWindow
 				e.gpuUsedB += int64(need)
+				e.statsMu.Lock()
 				e.stats.GPUUsedMiB = float64(e.gpuUsedB) / (1024 * 1024)
+				e.statsMu.Unlock()
 			} else {
 				for li := range e.slotSlideK {
 					if e.slotSlideK[li] != 0 {
@@ -472,6 +516,30 @@ func (e *SM120Engine) slotSlidingKV(li int) (uint64, uint64, int) {
 	return e.devLayers[li].kCache, e.devLayers[li].vCache, e.slotCapSlide
 }
 
+// slotLayer returns a copy so the next slot always starts from the base
+// pointers. Q4 uses one packed byte per two coordinates and FP16 block scales.
+func (e *SM120Engine) slotLayer(li, slot int) devLayer {
+	dl := e.devLayers[li]
+	rows := slot * e.slotCapFull
+	if dl.isSliding {
+		dl.kCache, dl.vCache, _ = e.slotSlidingKV(li)
+		rows = slot * e.slotCapSlide
+	}
+	if dl.isQ4KV {
+		codes := uint64(rows * e.nKV * 64)
+		scales := uint64(rows * e.nKV * 8 * 2)
+		dl.kCodes += codes
+		dl.vCodes += codes
+		dl.kScales += scales
+		dl.vScales += scales
+	} else {
+		offset := uint64(rows * e.kvDim * 2)
+		dl.kCache += offset
+		dl.vCache += offset
+	}
+	return dl
+}
+
 // PrefillSlot prefills a prompt directly into KV partition `slot` and returns the
 // first greedy output token. Leaves all other active slots untouched!
 func (e *SM120Engine) PrefillSlot(slot int, promptIDs []int, overrides map[int][]float32) (int, error) {
@@ -497,8 +565,31 @@ func (e *SM120Engine) PrefillSlot(slot int, promptIDs []int, overrides map[int][
 		return 0, err
 	}
 	e.slotSeqLens[slot] = 0
+	// The sliding ring has space for a full tile. When the full-attention
+	// cache wraps, switch to the one-token path to avoid overwriting history.
+	off := 0
+	if e.slotPrefill && len(promptIDs) > glimmerMaxBatch {
+		if tile := e.ensurePrefillBuffers(); tile > glimmerMaxBatch {
+			limit := min(len(promptIDs), e.slotTileLimit(tile))
+			for off < limit {
+				n := min(tile, limit-off)
+				if n == 1 {
+					break
+				}
+				if err := e.runPrefillTile(promptIDs[off:off+n], off, overrides, off, slot); err != nil {
+					return 0, err
+				}
+				off += n
+				e.slotSeqLens[slot] = off
+				if off == len(promptIDs) {
+					return e.runLMHeadFromRow(e.dPX+uint64((n-1)*e.hidden*4), true, false)
+				}
+			}
+		}
+	}
 	var lastTok int
-	for i, tok := range promptIDs {
+	for i := off; i < len(promptIDs); i++ {
+		tok := promptIDs[i]
 		ov := map[int][]float32(nil)
 		if v, ok := overrides[i]; ok {
 			ov = map[int][]float32{0: v}
@@ -519,6 +610,13 @@ func (e *SM120Engine) PrefillSlot(slot int, promptIDs []int, overrides map[int][
 func (e *SM120Engine) StepBatchSlots(slots []int, tokenIDs []int) ([]int, error) {
 	if len(slots) == 0 || len(slots) != len(tokenIDs) {
 		return nil, fmt.Errorf("invalid StepBatchSlots args")
+	}
+	var seen uint32
+	for _, slot := range slots {
+		if slot < 0 || slot >= e.maxBatchSlots || seen&(1<<slot) != 0 {
+			return nil, fmt.Errorf("invalid or duplicate slot %d", slot)
+		}
+		seen |= 1 << slot
 	}
 	if len(slots) > e.maxBatchSlots {
 		return nil, fmt.Errorf("batch %d exceeds maxBatchSlots %d", len(slots), e.maxBatchSlots)
@@ -542,6 +640,12 @@ func (e *SM120Engine) StepBatchSlots(slots []int, tokenIDs []int) ([]int, error)
 }
 
 func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHead bool, overrides map[int][]float32) ([]int, error) {
+	// Use identical projection arithmetic as requests enter and leave
+	// a continuous batch. Otherwise a one-row GEMV can round differently.
+	project := e.projectAttention
+	if e.slotPrefill {
+		project = e.projectGEMV
+	}
 	B := len(slots)
 	for b := 0; b < B; b++ {
 		if ov, ok := overrides[b]; ok && len(ov) == e.hidden {
@@ -549,7 +653,6 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 		} else if err := e.dequantEmbedRow(e.bxBuf[b*e.hidden:(b+1)*e.hidden], tokenIDs[b]); err != nil {
 			return nil, err
 		}
-		e.slotMetaH[b*2] = int32(slots[b]) // replaced per layer type below? Better: store slotID, compute offset per layer? Actually upload two arrays or do slotBase per layer type!
 	}
 	if err := e.htoDStream(0, e.dBX, unsafe.Pointer(&e.bxBuf[0]), uintptr(B*e.hidden*4)); err != nil {
 		return nil, err
@@ -571,20 +674,17 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
 	var nullPtr uint64
 
-	// Prepare two small metadata buffers: slideMeta and fullMeta (only 64 bytes each!).
-	slideMeta := make([]int32, B*2)
-	fullMeta := make([]int32, B*2)
-	for b := 0; b < B; b++ {
-		s := slots[b]
-		pos := e.slotSeqLens[s]
-		slideMeta[b*2] = int32(s * e.slotCapSlide)
-		slideMeta[b*2+1] = int32(pos)
-		fullMeta[b*2] = int32(s * e.slotCapFull)
-		fullMeta[b*2+1] = int32(pos)
+	// Upload both address tables once per decode step. Switching between
+	// sliding and full attention then only changes a kernel argument.
+	slideMeta, fullMeta := e.slotMetaH[:2*B], e.slotMetaH[2*B:4*B]
+	for b, s := range slots {
+		pos := int32(e.slotSeqLens[s])
+		slideMeta[2*b], slideMeta[2*b+1] = int32(s*e.slotCapSlide), pos
+		fullMeta[2*b], fullMeta[2*b+1] = int32(s*e.slotCapFull), pos
 	}
-	// Upload fullMeta to dSlotMeta and slideMeta to dVerifyState? Wait: dVerifyState is only 8 bytes!
-	// Allocate dSlotMeta with 2*8*4 bytes for fullMeta + reuse small upload on layer switch?
-	// Even faster: keep slideMeta cached in dSlotMeta (only 39 sliding layers) and upload fullMeta only when switching, or use a tiny 2-region upload!
+	if err := cudaErr("upload slot metadata", e.d.htoD(e.dSlotMeta, unsafe.Pointer(&e.slotMetaH[0]), uintptr(4*B*4))); err != nil {
+		return nil, err
+	}
 	if err := e.launch(e.ops.kRMSNormBatch, 1, uint32(B), 256,
 		unsafe.Pointer(&e.dBX), unsafe.Pointer(&nullPtr), unsafe.Pointer(&e.dBX),
 		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
@@ -593,7 +693,6 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 
 	hBlocks := uint32((e.hidden + 15) / 16)
 	iBlocks := uint32((e.inter + 15) / 16)
-	lastWasSlide := -1
 
 	for li := range e.layers {
 		dl := &e.devLayers[li]
@@ -604,23 +703,10 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				return nil, serr
 			}
 		}
-		isSlide := 0
-		if dl.isSliding {
-			isSlide = 1
+		meta := e.dSlotMeta
+		if !dl.isSliding {
+			meta += uint64(B * 8)
 		}
-		if isSlide != lastWasSlide {
-			if isSlide == 1 {
-				if err := cudaErr("upload slideMeta", e.d.htoD(e.dSlotMeta, unsafe.Pointer(&slideMeta[0]), uintptr(B*8))); err != nil {
-					return nil, err
-				}
-			} else {
-				if err := cudaErr("upload fullMeta", e.d.htoD(e.dSlotMeta, unsafe.Pointer(&fullMeta[0]), uintptr(B*8))); err != nil {
-					return nil, err
-				}
-			}
-			lastWasSlide = isSlide
-		}
-
 		ropeT := dl.ropeTheta
 		mgs, mus, mds := dl.mlpGate.scale2, dl.mlpUp.scale2, dl.mlpDown.scale2
 
@@ -629,7 +715,7 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
 			return nil, err
 		}
-		if err := e.attentionQKVGate(0, dl, e.dBNorm, e.dBOutQ, e.dBOutK, e.dBOutV, e.dBOutGate, q32, kv32, h32, b32); err != nil {
+		if err := projectQKVGate(project, 0, dl, e.dBNorm, e.dBOutQ, e.dBOutK, e.dBOutV, e.dBOutGate, q32, kv32, h32, b32); err != nil {
 			return nil, err
 		}
 
@@ -640,7 +726,7 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
 				unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-				unsafe.Pointer(&e.dSlotMeta), unsafe.Pointer(&cap32),
+				unsafe.Pointer(&meta), unsafe.Pointer(&cap32),
 				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
 				return nil, err
 			}
@@ -649,7 +735,7 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
 				unsafe.Pointer(&e.dBAttn),
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-				unsafe.Pointer(&e.dSlotMeta), unsafe.Pointer(&cap32),
+				unsafe.Pointer(&meta), unsafe.Pointer(&cap32),
 				unsafe.Pointer(&attnScale)); err != nil {
 				return nil, err
 			}
@@ -660,12 +746,16 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				kc, vc, sCap = e.slotSlidingKV(li)
 			}
 			cap32 := int32(sCap)
+			window32 := cap32
+			if dl.isSliding {
+				window32 = min(cap32, int32(e.slidingWindow))
+			}
 			if err := e.launch(e.ops.kQKNormRoPEMultislot, uint32(e.nQ+e.nKV), uint32(B), 32,
 				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutK), unsafe.Pointer(&e.dBOutV),
 				unsafe.Pointer(&kc), unsafe.Pointer(&vc),
 				unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-				unsafe.Pointer(&e.dSlotMeta), unsafe.Pointer(&cap32),
+				unsafe.Pointer(&meta), unsafe.Pointer(&cap32),
 				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
 				return nil, err
 			}
@@ -673,14 +763,14 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
 				unsafe.Pointer(&kc), unsafe.Pointer(&vc), unsafe.Pointer(&e.dBAttn),
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-				unsafe.Pointer(&e.dSlotMeta), unsafe.Pointer(&cap32),
+				unsafe.Pointer(&meta), unsafe.Pointer(&cap32), unsafe.Pointer(&window32),
 				unsafe.Pointer(&attnScale)); err != nil {
 				return nil, err
 			}
 			runtime.KeepAlive(cap32)
 		}
 
-		if err := e.projectAttention(0, dl.o, e.dBAttn, e.dBOutH, h32, q32, b32); err != nil {
+		if err := project(0, dl.o, e.dBAttn, e.dBOutH, h32, q32, b32); err != nil {
 			return nil, err
 		}
 		if err := e.launch(e.ops.kPostAddBatch, 1, uint32(B), 256,
@@ -738,7 +828,7 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&zero32)); err != nil {
 		return nil, err
 	}
-	if err := e.projectAttention(0, e.lmDev, e.dBNorm, e.dBLMOut, v32, h32, b32); err != nil {
+	if err := project(0, e.lmDev, e.dBNorm, e.dBLMOut, v32, h32, b32); err != nil {
 		return nil, err
 	}
 	argGrid32 := int32(glimmerVerifyArgGrid)

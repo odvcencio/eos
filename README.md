@@ -222,6 +222,19 @@ On Metal, `--prefill-batch` accepts up to 64 rows. `--kv-bits 4` compresses full
 
 On CUDA, batched attention and output projections use NVFP4 weights with BF16 inputs and float32 accumulation. Feed-forward layers keep their FP4 activation kernels.
 
+For a CUDA server with four concurrent requests and a 12 GiB VRAM budget, try
+
+```sh
+go run ./cmd/eos-glimmer serve --model "$glimmer" --vram-gb 12 --kv-bits 4 \
+  --max-batch 4 --max-ctx 8192 --slot-prefill --prefill-batch 128 --pin-spill-mib 3000
+```
+
+`--slot-prefill` processes prompt tokens in groups inside each request's KV cache. The server reserves an explicit `--max-ctx` before placing weights. The example keeps 2,048 tokens of full attention per request, including the reply. Larger contexts can move more layers to host memory. With automatic sizing, check `max_full_slots` and `max_batch_slots` at `/v1/stats` to see how much context each request gets. The server falls back to one token at a time when the full-attention cache wraps. Tiled prefill can change rounding and token choices compared with serial prefill.
+
+Both `generate` and `serve` accept `--pin-spill-mib`. It limits how much host RAM CUDA can lock for staged weights. Each pinned layer takes one transfer per pass. Layers above the limit or refused by the driver use ordinary host memory. The default is zero. Compare `pinned_spill_mib` with `spill_mib` to check coverage. For greedy generation with text repeated in the prompt, also try `--speculate`.
+
+CUDA timing counts the first output token in prefill. The server's per-request `eos_stats` starts at admission, excludes queue time and includes time shared with other requests during decode.
+
 For experimental greedy drafting, add `--dflash "$assistant"`. The CPU assistant takes the latest committed target row, the anchor and up to seven mask positions. It reuses the target embedding and language head and ranks candidates with the learned transition scores. The target verifies the block and stops drafting after two rounds without a match. CPU drafting can increase latency and host memory use. Check `spec_proposed`, `spec_accepted` and decode time before enabling it.
 
 ### Inspect or run a Mistral checkpoint
