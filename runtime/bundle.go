@@ -24,6 +24,9 @@ const (
 	ConsumerBundleManifestName = "eos-bundle.json"
 )
 
+// bundleHardeningMaxManifestBytes caps eos-bundle.json before it is read and parsed.
+const bundleHardeningMaxManifestBytes int64 = 16 << 20
+
 // HardwareProfile describes a target consumer or resource-constrained execution envelope.
 type HardwareProfile struct {
 	Name                   string      `json:"name"`
@@ -346,12 +349,37 @@ func InspectPretrainedLMPackage(path string) (PretrainedLMInfo, error) {
 	if err != nil {
 		return PretrainedLMInfo{}, err
 	}
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return PretrainedLMInfo{}, err
 	}
-	if !eosartifact.IsMLLBytes(data) {
+	defer file.Close()
+
+	// Check the MLL magic before reading the rest, so a large non-MLL file is
+	// rejected without loading it into memory.
+	magic := make([]byte, len(mll.Magic))
+	if _, err := io.ReadFull(file, magic); err != nil {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return PretrainedLMInfo{}, fmt.Errorf("file %q is not a sealed .mll package", path)
+		}
+		return PretrainedLMInfo{}, err
+	}
+	if !eosartifact.IsMLLBytes(magic) {
 		return PretrainedLMInfo{}, fmt.Errorf("file %q is not a sealed .mll package", path)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return PretrainedLMInfo{}, err
+	}
+	size := info.Size()
+	if size < int64(len(magic)) || int64(int(size)) != size {
+		return PretrainedLMInfo{}, fmt.Errorf("sealed .mll %q has unsupported size %d", path, size)
+	}
+	// Read the file once into a buffer of its exact size, as os.ReadFile did.
+	data := make([]byte, int(size))
+	copy(data, magic)
+	if _, err := io.ReadFull(file, data[len(magic):]); err != nil {
+		return PretrainedLMInfo{}, fmt.Errorf("read sealed .mll %q: %w", path, err)
 	}
 	reader, err := mll.ReadBytes(data, mll.WithDigestVerification())
 	if err != nil {
@@ -876,9 +904,24 @@ func LoadConsumerBundle(bundlePath string) (*LoadedBundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(manifestPath)
+	manifestFile, err := os.Open(manifestPath)
 	if err != nil {
 		return nil, fmt.Errorf("read bundle manifest %q: %w", manifestPath, err)
+	}
+	defer manifestFile.Close()
+	manifestInfo, err := manifestFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat bundle manifest %q: %w", manifestPath, err)
+	}
+	if manifestInfo.Size() > bundleHardeningMaxManifestBytes {
+		return nil, fmt.Errorf("bundle manifest %q exceeds the 16 MiB size limit", manifestPath)
+	}
+	raw, err := io.ReadAll(io.LimitReader(manifestFile, bundleHardeningMaxManifestBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read bundle manifest %q: %w", manifestPath, err)
+	}
+	if int64(len(raw)) > bundleHardeningMaxManifestBytes {
+		return nil, fmt.Errorf("bundle manifest %q exceeds the 16 MiB size limit", manifestPath)
 	}
 	var m BundleManifest
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -998,6 +1041,21 @@ func resolveBundleRelPath(rootDir, rel string) (string, error) {
 	full := filepath.Join(rootDir, cleaned)
 	relCheck, err := filepath.Rel(rootDir, full)
 	if err != nil || strings.HasPrefix(relCheck, "..") {
+		return "", fmt.Errorf("path %q escapes bundle root", rel)
+	}
+
+	// The lexical check above does not see symlinks: resolve both paths and
+	// require the member to stay inside the bundle root.
+	resolvedRoot, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve bundle root %q: %w", rootDir, err)
+	}
+	resolvedFull, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return "", fmt.Errorf("resolve bundle member %q: %w", rel, err)
+	}
+	resolvedRel, err := filepath.Rel(resolvedRoot, resolvedFull)
+	if err != nil || resolvedRel == ".." || strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q escapes bundle root", rel)
 	}
 	return full, nil
