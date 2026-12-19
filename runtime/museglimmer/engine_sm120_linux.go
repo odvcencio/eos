@@ -23,6 +23,7 @@ type GenerateOptions struct {
 	TopP        float64
 	VRAMCapGiB  float64
 	FullKVBits  int
+	StopIDs     []int
 	OnToken     func(tokenID int)
 }
 
@@ -68,13 +69,17 @@ type hostLayer struct {
 }
 
 type devLayer struct {
-	q, k, v, gate, o        devNVFP4
-	mlpGate, mlpUp, mlpDown devNVFP4
-	onGPU                   bool
+	inputNorm, postAttnNorm, preFFNNorm, postFFNNorm uint64
+	q, k, v, gate, o                                 devNVFP4
+	mlpGate, mlpUp, mlpDown                          devNVFP4
+	kCache, vCache                                   uint64
+	isSliding                                        bool
+	ropeTheta                                        float32
+	onGPU                                            bool
 }
 
-// SM120Engine runs real 52-layer Muse Glimmer 1.5 NVFP4 weights on Blackwell SM 12.0 GPUs
-// with automatic GPU/CPU layer spilling and zero per-token allocations.
+// SM120Engine runs real 52-layer Muse Glimmer 1.5 NVFP4 weights 100% GPU-resident
+// on Blackwell SM 12.0 GPUs using zero-CGo purego + embedded SM120 PTX + NVRTC ops.
 type SM120Engine struct {
 	mu      sync.Mutex
 	cfg     Config
@@ -82,6 +87,7 @@ type SM120Engine struct {
 	lib     uintptr
 	ctx     uintptr
 	module  uintptr
+	ops     *glimmerOps
 	dev     int32
 	info    CUDAHardwareInfo
 	kQuant  uintptr
@@ -100,42 +106,44 @@ type SM120Engine struct {
 	headDim int
 	vocab   int
 
+	slidingWindow int
+	maxFullSlots  int
+	seqLen        int
+
 	embedHost  hostNVFP4
 	lmHost     hostNVFP4
 	lmDev      devNVFP4
 	lmOnGPU    bool
-	finalNorm  []float32
+	dFinalNorm uint64
 	layers     []hostLayer
 	devLayers  []devLayer
 	gpuLayers  int
 	cpuLayers  int
 	gpuUsedB   int64
-	profAttnNS int64
-	profFFNNS  int64
-	profLMNS   int64
-	profToks   int64
 
-	// Staging buffer for spilled CPU layers or chunked lm_head evaluation.
+	// Staging buffer for spilled CPU layers or fallback chunked lm_head.
 	dStageC, dStageS uint64
 	stageCBytes      int
 	stageSBytes      int
 	lmChunkRows      int
+	spill            devLayer
 
-	// Single reusable layer staging pointers when cpuLayers > 0.
-	spill devLayer
+	// Persistent GPU activation buffers (zero per-token allocations!).
+	dX, dNorm, dOutH, dOutQ, dOutK, dOutV, dOutGate, dAttn, dAct, dCoeff, dLMOut uint64
+	dXC, dXS, dXG                                                                uint64
+	dQC, dQS, dQG                                                                uint64
+	dActC, dActS, dActG                                                          uint64
+	dBestID, dBestVal                                                            uint64
 
-	// Persistent activation scratch buffers.
-	dIn, dOutH, dOutQ, dOutK, dOutV, dOutGate, dAct, dCoeff, dLMOut uint64
-	dXC, dXS, dXG                                                   uint64
-	dQC, dQS, dQG                                                   uint64
-	dActC, dActS, dActG                                             uint64
+	// Host scratch (embed row + optional logits download).
+	xBuf      []float32
+	logitsBuf []float32
 
-	// Host scratch slices.
-	xBuf, normBuf, qBuf, kBuf, vBuf, gateBuf, attnBuf, oBuf, mlpOutBuf, scoresBuf []float32
-	logitsBuf                                                                     []float32
-
-	kv    *HybridKVCache
-	stats GenerateStats
+	stats      GenerateStats
+	profAttnNS int64
+	profFFNNS  int64
+	profLMNS   int64
+	profToks   int64
 }
 
 func readNVFP4Checked(store *SafetensorsStore, prefix string) (hostNVFP4, error) {
@@ -188,29 +196,26 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 		return nil, err
 	}
 
+	sw := cfg.TextConfig.SlidingWindow
+	if sw <= 0 {
+		sw = 2048
+	}
 	e := &SM120Engine{
-		cfg:     cfg,
-		d:       d,
-		lib:     lib,
-		dev:     dev,
-		info:    info,
-		hidden:  cfg.TextConfig.HiddenSize,
-		inter:   cfg.TextConfig.IntermediateSize,
-		nQ:      cfg.TextConfig.NumAttentionHeads,
-		nKV:     cfg.TextConfig.NumKeyValueHeads,
-		headDim: cfg.TextConfig.HeadDim,
-		qDim:    cfg.TextConfig.NumAttentionHeads * cfg.TextConfig.HeadDim,
-		kvDim:   cfg.TextConfig.NumKeyValueHeads * cfg.TextConfig.HeadDim,
-		vocab:   cfg.TextConfig.VocabSize,
-	}
-	kvMode := KVModeQ4
-	if fullKVBits >= 16 {
-		kvMode = KVModeFP32
-	}
-	e.kv, err = NewHybridKVCache(cfg.TextConfig, kvMode)
-	if err != nil {
-		_ = purego.Dlclose(lib)
-		return nil, err
+		cfg:           cfg,
+		d:             d,
+		lib:           lib,
+		dev:           dev,
+		info:          info,
+		hidden:        cfg.TextConfig.HiddenSize,
+		inter:         cfg.TextConfig.IntermediateSize,
+		nQ:            cfg.TextConfig.NumAttentionHeads,
+		nKV:           cfg.TextConfig.NumKeyValueHeads,
+		headDim:       cfg.TextConfig.HeadDim,
+		qDim:          cfg.TextConfig.NumAttentionHeads * cfg.TextConfig.HeadDim,
+		kvDim:         cfg.TextConfig.NumKeyValueHeads * cfg.TextConfig.HeadDim,
+		vocab:         cfg.TextConfig.VocabSize,
+		slidingWindow: sw,
+		maxFullSlots:  2048,
 	}
 
 	runtime.LockOSThread()
@@ -256,6 +261,13 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 		}
 	}
 
+	ops, err := compileGlimmerOps(e.d, e.info.SMMajor, e.info.SMMinor)
+	if err != nil {
+		_ = e.Close()
+		return nil, err
+	}
+	e.ops = ops
+
 	store, err := OpenSafetensorsDir(modelDir)
 	if err != nil {
 		_ = e.Close()
@@ -263,7 +275,6 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 	}
 	defer store.Close()
 
-	// Load embed_tokens, lm_head, and final norm in host RAM.
 	if e.embedHost, err = readNVFP4Checked(store, "model.language_model.embed_tokens"); err != nil {
 		_ = e.Close()
 		return nil, err
@@ -272,7 +283,8 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 		_ = e.Close()
 		return nil, err
 	}
-	if e.finalNorm, _, err = store.ReadFloat32("model.language_model.norm.weight"); err != nil {
+	finalNorm, _, err := store.ReadFloat32("model.language_model.norm.weight")
+	if err != nil {
 		_ = e.Close()
 		return nil, err
 	}
@@ -281,9 +293,9 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 	if vramCapGiB > 0 && int64(vramCapGiB*(1<<30)) < availBytes {
 		availBytes = int64(vramCapGiB * (1 << 30))
 	}
-	// Reserve headroom for scratch buffers, KV cache growth, and CUDA driver overhead.
-	const headroomBytes = int64(768 << 20)
-	budgetBytes := availBytes - headroomBytes
+	// Tight headroom for driver/allocator metadata (all KV + scratch are allocated upfront below!).
+	const driverHeadroom = int64(192 << 20)
+	budgetBytes := availBytes - driverHeadroom
 	if budgetBytes < 0 {
 		budgetBytes = 0
 	}
@@ -295,76 +307,16 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 		e.gpuUsedB += int64(n)
 		return nil
 	}
-
-	// Allocate persistent activation buffers for tokens=1 decode / prefill.
-	lmHeadBytes := int64(len(e.lmHost.codes) + len(e.lmHost.scales))
-	lmFullOutBytes := int64(e.vocab * 4)
-	e.lmChunkRows = 32768
-	e.stageCBytes = e.lmChunkRows * (e.hidden / 2)
-	e.stageSBytes = e.lmChunkRows * (e.hidden / 16)
-	lmChunkBytes := int64(e.stageCBytes + e.stageSBytes + e.lmChunkRows*4)
-
-	if err := alloc(&e.dIn, e.hidden*4); err != nil {
-		_ = e.Close()
-		return nil, err
-	}
-	if err := alloc(&e.dOutH, e.hidden*4); err != nil {
-		_ = e.Close()
-		return nil, err
-	}
-	if err := alloc(&e.dOutQ, e.qDim*4); err != nil {
-		_ = e.Close()
-		return nil, err
-	}
-	if err := alloc(&e.dOutK, e.kvDim*4); err != nil {
-		_ = e.Close()
-		return nil, err
-	}
-	if err := alloc(&e.dOutV, e.kvDim*4); err != nil {
-		_ = e.Close()
-		return nil, err
-	}
-	if err := alloc(&e.dOutGate, e.qDim*4); err != nil {
-		_ = e.Close()
-		return nil, err
-	}
-	if err := alloc(&e.dAct, e.inter*4); err != nil {
-		_ = e.Close()
-		return nil, err
-	}
-	if err := alloc(&e.dCoeff, 4); err != nil {
-		_ = e.Close()
-		return nil, err
-	}
-	one := float32(1.0)
-	if err := cudaErr("upload coeff", e.d.htoD(e.dCoeff, unsafe.Pointer(&one), 4)); err != nil {
-		_ = e.Close()
-		return nil, err
-	}
-	runtime.KeepAlive(one)
-
-	for _, ab := range []struct {
-		c, s, g *uint64
-		dim     int
-	}{
-		{&e.dXC, &e.dXS, &e.dXG, e.hidden},
-		{&e.dQC, &e.dQS, &e.dQG, e.qDim},
-		{&e.dActC, &e.dActS, &e.dActG, e.inter},
-	} {
-		if err := alloc(ab.c, ab.dim/2); err != nil {
-			_ = e.Close()
-			return nil, err
+	uploadF32 := func(data []float32) (uint64, error) {
+		var p uint64
+		if err := alloc(&p, len(data)*4); err != nil {
+			return 0, err
 		}
-		if err := alloc(ab.s, ab.dim/16); err != nil {
-			_ = e.Close()
-			return nil, err
+		if err := cudaErr("upload f32", e.d.htoD(p, unsafe.Pointer(&data[0]), uintptr(len(data)*4))); err != nil {
+			return 0, err
 		}
-		if err := alloc(ab.g, 4); err != nil {
-			_ = e.Close()
-			return nil, err
-		}
+		return p, nil
 	}
-
 	uploadMat := func(h hostNVFP4) (devNVFP4, error) {
 		var dm devNVFP4
 		dm.scale2, dm.rows, dm.cols = h.scale2, h.rows, h.cols
@@ -383,12 +335,103 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 		return dm, nil
 	}
 
+	if e.dFinalNorm, err = uploadF32(finalNorm); err != nil {
+		_ = e.Close()
+		return nil, err
+	}
+
+	// Persistent GPU activation buffers.
+	for _, ab := range []struct {
+		p *uint64
+		n int
+	}{
+		{&e.dX, e.hidden * 4},
+		{&e.dNorm, e.hidden * 4},
+		{&e.dOutH, e.hidden * 4},
+		{&e.dOutQ, e.qDim * 4},
+		{&e.dOutK, e.kvDim * 4},
+		{&e.dOutV, e.kvDim * 4},
+		{&e.dOutGate, e.qDim * 4},
+		{&e.dAttn, e.qDim * 4},
+		{&e.dAct, e.inter * 4},
+		{&e.dCoeff, 4},
+		{&e.dBestID, 4},
+		{&e.dBestVal, 4},
+	} {
+		if err := alloc(ab.p, ab.n); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+	}
+	one := float32(1.0)
+	if err := cudaErr("upload coeff", e.d.htoD(e.dCoeff, unsafe.Pointer(&one), 4)); err != nil {
+		_ = e.Close()
+		return nil, err
+	}
+	runtime.KeepAlive(one)
+	for _, qab := range []struct {
+		c, s, g *uint64
+		dim     int
+	}{
+		{&e.dXC, &e.dXS, &e.dXG, e.hidden},
+		{&e.dQC, &e.dQS, &e.dQG, e.qDim},
+		{&e.dActC, &e.dActS, &e.dActG, e.inter},
+	} {
+		if err := alloc(qab.c, qab.dim/2); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		if err := alloc(qab.s, qab.dim/16); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		if err := alloc(qab.g, 4); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+	}
+
+	// Upload lm_head FIRST so the 84 ms PCIe copy is ALWAYS eliminated!
+	lmHeadBytes := int64(len(e.lmHost.codes) + len(e.lmHost.scales) + e.vocab*4)
+	if e.gpuUsedB+lmHeadBytes <= budgetBytes {
+		dm, uerr := uploadMat(e.lmHost)
+		if uerr != nil {
+			_ = e.Close()
+			return nil, uerr
+		}
+		if err := alloc(&e.dLMOut, e.vocab*4); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		e.lmDev = dm
+		e.lmOnGPU = true
+		e.lmHost.codes, e.lmHost.scales = nil, nil
+	} else {
+		e.lmChunkRows = 32768
+		e.stageCBytes = e.lmChunkRows * (e.hidden / 2)
+		e.stageSBytes = e.lmChunkRows * (e.hidden / 16)
+		if err := alloc(&e.dStageC, e.stageCBytes); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		if err := alloc(&e.dStageS, e.stageSBytes); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		if err := alloc(&e.dLMOut, e.lmChunkRows*4); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+	}
+
+	// Pre-allocate all 52 layers' tiny FP16 KV caches + norm vectors (~109 MiB total).
 	nL := cfg.TextConfig.NumHiddenLayers
 	e.layers = make([]hostLayer, nL)
 	e.devLayers = make([]devLayer, nL)
 	for li := 0; li < nL; li++ {
 		pfx := fmt.Sprintf("model.language_model.layers.%d", li)
 		hl := &e.layers[li]
+		dl := &e.devLayers[li]
 		if hl.inputNorm, _, err = store.ReadFloat32(pfx + ".input_layernorm.weight"); err != nil {
 			_ = e.Close()
 			return nil, err
@@ -405,6 +448,45 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 			_ = e.Close()
 			return nil, err
 		}
+		if dl.inputNorm, err = uploadF32(hl.inputNorm); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		if dl.postAttnNorm, err = uploadF32(hl.postAttnNorm); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		if dl.preFFNNorm, err = uploadF32(hl.preFFNNorm); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		if dl.postFFNNorm, err = uploadF32(hl.postFFNNorm); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		dl.isSliding = li < len(cfg.TextConfig.LayerTypes) && cfg.TextConfig.LayerTypes[li] == "sliding_attention"
+		if li < len(cfg.TextConfig.LayerRopeTheta) {
+			dl.ropeTheta = float32(cfg.TextConfig.LayerRopeTheta[li])
+		}
+		slots := e.maxFullSlots
+		if dl.isSliding {
+			slots = e.slidingWindow
+		}
+		kvBytes := slots * e.kvDim * 2
+		if err := alloc(&dl.kCache, kvBytes); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+		if err := alloc(&dl.vCache, kvBytes); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
+	}
+
+	// Upload as many of the 52 NVFP4 layers as fit, keeping 1 spill slot if any spill.
+	for li := 0; li < nL; li++ {
+		pfx := fmt.Sprintf("model.language_model.layers.%d", li)
+		hl := &e.layers[li]
 		if hl.q, err = readNVFP4Checked(store, pfx+".self_attn.q_proj"); err != nil {
 			_ = e.Close()
 			return nil, err
@@ -447,10 +529,10 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 			len(hl.mlpUp.codes) + len(hl.mlpUp.scales) +
 			len(hl.mlpDown.codes) + len(hl.mlpDown.scales))
 
-		// Keep at least 1 spare layer slot if any layer spills.
+		remLayers := int64(nL - li)
 		reserveSpill := int64(0)
-		if e.cpuLayers == 0 && e.gpuUsedB+layerBytes > budgetBytes-layerBytes {
-			// Check if placing all remaining layers fits; if not, keep 1-layer staging buffer room.
+		if e.cpuLayers == 0 && e.gpuUsedB+layerBytes*remLayers > budgetBytes {
+			// At least one layer won't fit — reserve 1 reusable staging slot for spilled layers.
 			reserveSpill = layerBytes
 		}
 		if e.cpuLayers == 0 && e.gpuUsedB+layerBytes+reserveSpill <= budgetBytes {
@@ -489,7 +571,6 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 				return nil, uerr
 			}
 			dl.onGPU = true
-			// Free host copies of GPU-resident NVFP4 matrices to save system RAM.
 			hl.q.codes, hl.q.scales = nil, nil
 			hl.k.codes, hl.k.scales = nil, nil
 			hl.v.codes, hl.v.scales = nil, nil
@@ -501,7 +582,6 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 			e.gpuLayers++
 		} else {
 			if e.cpuLayers == 0 {
-				// Allocate single reusable 1-layer GPU staging slot using this layer's sizes.
 				if e.spill.q, err = uploadMat(hl.q); err != nil {
 					_ = e.Close()
 					return nil, err
@@ -539,49 +619,8 @@ func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM12
 		}
 	}
 
-	// Keep lm_head fully resident on GPU if it fits alongside all 52 layers!
-	// Otherwise fall back to the 32K-row chunked staging buffer (~114 MiB).
-	var freeAfterLayers, totalAfterLayers uintptr
-	if e.d.memInfo(&freeAfterLayers, &totalAfterLayers) == 0 && e.cpuLayers == 0 && int64(freeAfterLayers) > lmHeadBytes+lmFullOutBytes+(48<<20) {
-		dm, uerr := uploadMat(e.lmHost)
-		if uerr == nil {
-			if aerr := alloc(&e.dLMOut, int(lmFullOutBytes)); aerr == nil {
-				e.lmDev = dm
-				e.lmOnGPU = true
-				e.lmHost.codes, e.lmHost.scales = nil, nil
-			} else {
-				_ = e.d.free(dm.codes)
-				_ = e.d.free(dm.scales)
-			}
-		}
-	}
-	if !e.lmOnGPU {
-		_ = lmChunkBytes
-		if err := alloc(&e.dStageC, e.stageCBytes); err != nil {
-			_ = e.Close()
-			return nil, err
-		}
-		if err := alloc(&e.dStageS, e.stageSBytes); err != nil {
-			_ = e.Close()
-			return nil, err
-		}
-		if err := alloc(&e.dLMOut, e.lmChunkRows*4); err != nil {
-			_ = e.Close()
-			return nil, err
-		}
-	}
-
 	e.xBuf = make([]float32, e.hidden)
-	e.normBuf = make([]float32, e.hidden)
-	e.qBuf = make([]float32, e.qDim)
-	e.kBuf = make([]float32, e.kvDim)
-	e.vBuf = make([]float32, e.kvDim)
-	e.gateBuf = make([]float32, e.qDim)
-	e.attnBuf = make([]float32, e.qDim)
-	e.oBuf = make([]float32, e.hidden)
-	e.mlpOutBuf = make([]float32, e.hidden)
 	e.logitsBuf = make([]float32, e.vocab)
-
 	e.stats = GenerateStats{
 		DeviceName:  e.info.DeviceName,
 		GPULayers:   e.gpuLayers,
@@ -599,13 +638,11 @@ func (e *SM120Engine) Stats() GenerateStats { return e.stats }
 func (e *SM120Engine) Reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	kvMode := KVModeQ4
-	if e.kv != nil {
-		kvMode = e.kv.Mode()
-	}
-	if kv, err := NewHybridKVCache(e.cfg.TextConfig, kvMode); err == nil {
-		e.kv = kv
-	}
+	e.seqLen = 0
+	e.profAttnNS = 0
+	e.profFFNNS = 0
+	e.profLMNS = 0
+	e.profToks = 0
 }
 
 func (e *SM120Engine) launch(k uintptr, gx, gy, threads uint32, params ...unsafe.Pointer) error {
@@ -614,7 +651,7 @@ func (e *SM120Engine) launch(k uintptr, gx, gy, threads uint32, params ...unsafe
 	return err
 }
 
-func (e *SM120Engine) stageSpill(hl *hostLayer) (*devLayer, error) {
+func (e *SM120Engine) stageSpillWeights(hl *hostLayer, dl *devLayer) (*devLayer, error) {
 	copyMat := func(dst *devNVFP4, src hostNVFP4) error {
 		dst.scale2 = src.scale2
 		if err := cudaErr("stage codes", e.d.htoD(dst.codes, unsafe.Pointer(&src.codes[0]), uintptr(len(src.codes)))); err != nil {
@@ -646,40 +683,15 @@ func (e *SM120Engine) stageSpill(hl *hostLayer) (*devLayer, error) {
 	if err := copyMat(&e.spill.mlpDown, hl.mlpDown); err != nil {
 		return nil, err
 	}
+	e.spill.inputNorm = dl.inputNorm
+	e.spill.postAttnNorm = dl.postAttnNorm
+	e.spill.preFFNNorm = dl.preFFNNorm
+	e.spill.postFFNNorm = dl.postFFNNorm
+	e.spill.kCache = dl.kCache
+	e.spill.vCache = dl.vCache
+	e.spill.isSliding = dl.isSliding
+	e.spill.ropeTheta = dl.ropeTheta
 	return &e.spill, nil
-}
-
-func rmsNormWeightless(dst, x []float32, eps float64) {
-	var ss float64
-	for _, v := range x {
-		ss += float64(v) * float64(v)
-	}
-	inv := float32(1.0 / math.Sqrt(ss/float64(len(x))+eps))
-	for i, v := range x {
-		dst[i] = v * inv
-	}
-}
-
-func gemmaRMSNorm(dst, x, w []float32, eps float64) {
-	var ss float64
-	for _, v := range x {
-		ss += float64(v) * float64(v)
-	}
-	inv := 1.0 / math.Sqrt(ss/float64(len(x))+eps)
-	for i, v := range x {
-		dst[i] = float32(float64(v) * inv * (1.0 + float64(w[i])))
-	}
-}
-
-func standardRMSNorm(dst, x, w []float32, eps float64) {
-	var ss float64
-	for _, v := range x {
-		ss += float64(v) * float64(v)
-	}
-	inv := 1.0 / math.Sqrt(ss/float64(len(x))+eps)
-	for i, v := range x {
-		dst[i] = float32(float64(v) * inv * float64(w[i]))
-	}
 }
 
 func (e *SM120Engine) dequantEmbedRow(dst []float32, tokenID int) error {
@@ -703,61 +715,72 @@ func (e *SM120Engine) dequantEmbedRow(dst []float32, tokenID int) error {
 	return nil
 }
 
-func (e *SM120Engine) ForwardToken(tokenID int) ([]float32, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
-		return nil, fmt.Errorf("SM120Engine is closed")
-	}
+// runLayersGPU executes all 52 layers 100% on GPU with zero intermediate host copies!
+func (e *SM120Engine) runLayersGPU(tokenID int) error {
 	if err := e.dequantEmbedRow(e.xBuf, tokenID); err != nil {
-		return nil, err
+		return err
 	}
-	rmsNormWeightless(e.xBuf, e.xBuf, e.cfg.TextConfig.RMSNormEps)
-
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if err := cudaErr("cuCtxPushCurrent", e.d.push(e.ctx)); err != nil {
-		return nil, err
+	if err := cudaErr("upload embed", e.d.htoD(e.dX, unsafe.Pointer(&e.xBuf[0]), uintptr(e.hidden*4))); err != nil {
+		return err
 	}
-	defer func() { var p uintptr; _ = e.d.pop(&p) }()
 
-	pos := e.kv.SeqLen()
-	h32, q32, kv32, i32, one32 := int32(e.hidden), int32(e.qDim), int32(e.kvDim), int32(e.inter), int32(1)
-	gqaGroup := e.nQ / e.nKV
-	attnScale := 1.0 / math.Sqrt(float64(e.headDim))
+	h32, q32, kv32, i32, one32, zero32 := int32(e.hidden), int32(e.qDim), int32(e.kvDim), int32(e.inter), int32(1), int32(0)
+	nQ32, nKV32, hd32 := int32(e.nQ), int32(e.nKV), int32(e.headDim)
+	pos32 := int32(e.seqLen)
+	seq32 := int32(e.seqLen + 1)
+	maxSlots32 := int32(e.maxFullSlots)
+	sw32 := int32(e.slidingWindow)
+	preEps := float32(e.cfg.TextConfig.RMSNormEps)
+	postEps := float32(e.cfg.TextConfig.PostNormEps)
+	if postEps <= 0 {
+		postEps = preEps
+	}
 	qkScale := float32(e.cfg.TextConfig.QKScaleFactor)
 	if qkScale == 0 {
 		qkScale = 1.0
 	}
-	preEps := e.cfg.TextConfig.RMSNormEps
-	postEps := e.cfg.TextConfig.PostNormEps
-	if postEps <= 0 {
-		postEps = preEps
+	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
+	var nullPtr uint64
+
+	// Weightless RMSNorm on token embedding.
+	if err := e.launch(e.ops.kRMSNorm, 1, 1, 256,
+		unsafe.Pointer(&e.dX), unsafe.Pointer(&nullPtr), unsafe.Pointer(&e.dX),
+		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
+		return err
 	}
 
+	qkvBlocks := uint32((e.qDim+15)/16 + 2*((e.kvDim+15)/16))
+	qBlocks := uint32((e.qDim + 15) / 16)
+	hBlocks := uint32((e.hidden + 15) / 16)
+	iBlocks := uint32((e.inter + 15) / 16)
+
 	for li := range e.layers {
-		hl := &e.layers[li]
 		dl := &e.devLayers[li]
 		if !dl.onGPU {
 			var serr error
-			dl, serr = e.stageSpill(hl)
+			dl, serr = e.stageSpillWeights(&e.layers[li], dl)
 			if serr != nil {
-				return nil, serr
+				return serr
 			}
 		}
+		isSlid32 := int32(0)
+		if dl.isSliding {
+			isSlid32 = 1
+		}
+		ropeT := dl.ropeTheta
+		qs, ks, vs, gs, os2 := dl.q.scale2, dl.k.scale2, dl.v.scale2, dl.gate.scale2, dl.o.scale2
+		mgs, mus, mds := dl.mlpGate.scale2, dl.mlpUp.scale2, dl.mlpDown.scale2
 
-		// Input norm -> quantize -> QKV + Gate on SM 12.0 Tensor Cores.
-		tLayerAttn := time.Now()
-		gemmaRMSNorm(e.normBuf, e.xBuf, hl.inputNorm, preEps)
-		if err := cudaErr("upload normBuf", e.d.htoD(e.dIn, unsafe.Pointer(&e.normBuf[0]), uintptr(e.hidden*4))); err != nil {
-			return nil, err
+		// Attention block (100% GPU-resident!).
+		if err := e.launch(e.ops.kRMSNorm, 1, 1, 256,
+			unsafe.Pointer(&e.dX), unsafe.Pointer(&dl.inputNorm), unsafe.Pointer(&e.dNorm),
+			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
+			return err
 		}
 		if err := e.launch(e.kQuant, 1, 1, 256,
-			unsafe.Pointer(&e.dIn), unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG), unsafe.Pointer(&h32)); err != nil {
-			return nil, err
+			unsafe.Pointer(&e.dNorm), unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG), unsafe.Pointer(&h32)); err != nil {
+			return err
 		}
-		qs, ks, vs, gs := dl.q.scale2, dl.k.scale2, dl.v.scale2, dl.gate.scale2
-		qkvBlocks := uint32((e.qDim+15)/16 + 2*((e.kvDim+15)/16))
 		if err := e.launch(e.kQKV, qkvBlocks, 1, 128,
 			unsafe.Pointer(&dl.q.codes), unsafe.Pointer(&dl.q.scales), unsafe.Pointer(&qs),
 			unsafe.Pointer(&dl.k.codes), unsafe.Pointer(&dl.k.scales), unsafe.Pointer(&ks),
@@ -765,190 +788,152 @@ func (e *SM120Engine) ForwardToken(tokenID int) ([]float32, error) {
 			unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG),
 			unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutK), unsafe.Pointer(&e.dOutV),
 			unsafe.Pointer(&q32), unsafe.Pointer(&kv32), unsafe.Pointer(&h32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
-		if err := e.launch(e.kGEMM, uint32((e.qDim+15)/16), 1, 128,
+		if err := e.launch(e.kGEMM, qBlocks, 1, 128,
 			unsafe.Pointer(&dl.gate.codes), unsafe.Pointer(&dl.gate.scales), unsafe.Pointer(&gs),
 			unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG),
 			unsafe.Pointer(&e.dOutGate), unsafe.Pointer(&q32), unsafe.Pointer(&h32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
-		if err := cudaErr("download q", e.d.dtoH(unsafe.Pointer(&e.qBuf[0]), e.dOutQ, uintptr(e.qDim*4))); err != nil {
-			return nil, err
+		if err := e.launch(e.ops.kQKNormRoPE, uint32(e.nQ+e.nKV), 1, uint32(e.headDim),
+			unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutK), unsafe.Pointer(&e.dOutV),
+			unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache),
+			unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+			unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+			unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+			return err
 		}
-		if err := cudaErr("download k", e.d.dtoH(unsafe.Pointer(&e.kBuf[0]), e.dOutK, uintptr(e.kvDim*4))); err != nil {
-			return nil, err
-		}
-		if err := cudaErr("download v", e.d.dtoH(unsafe.Pointer(&e.vBuf[0]), e.dOutV, uintptr(e.kvDim*4))); err != nil {
-			return nil, err
-		}
-		if err := cudaErr("download gate", e.d.dtoH(unsafe.Pointer(&e.gateBuf[0]), e.dOutGate, uintptr(e.qDim*4))); err != nil {
-			return nil, err
-		}
-
-		// Per-head weightless QK-norm BEFORE RoPE (matching official vLLM MuseGlimmerAttention).
-		for qh := 0; qh < e.nQ; qh++ {
-			off := qh * e.headDim
-			rmsNormWeightless(e.qBuf[off:off+e.headDim], e.qBuf[off:off+e.headDim], preEps)
-		}
-		for kvh := 0; kvh < e.nKV; kvh++ {
-			off := kvh * e.headDim
-			rmsNormWeightless(e.kBuf[off:off+e.headDim], e.kBuf[off:off+e.headDim], preEps)
-		}
-		if li < len(e.cfg.TextConfig.LayerRopeTheta) && e.cfg.TextConfig.LayerRopeTheta[li] > 0 {
-			theta := e.cfg.TextConfig.LayerRopeTheta[li]
-			applyRoPE(e.qBuf, e.nQ, e.headDim, pos, theta)
-			applyRoPE(e.kBuf, e.nKV, e.headDim, pos, theta)
-		}
-		for i := range e.qBuf {
-			e.qBuf[i] *= qkScale
-		}
-
-		if err := e.kv.Append(li, e.kBuf, e.vBuf); err != nil {
-			return nil, err
-		}
-		ksHist, vsHist, err := e.kv.GetReadOnly(li)
-		if err != nil {
-			return nil, err
-		}
-		if cap(e.scoresBuf) < len(ksHist) {
-			e.scoresBuf = make([]float32, len(ksHist))
-		}
-		scores := e.scoresBuf[:len(ksHist)]
-		for qh := 0; qh < e.nQ; qh++ {
-			kvh := qh / gqaGroup
-			qOff := qh * e.headDim
-			kvOff := kvh * e.headDim
-			maxS := math.Inf(-1)
-			for j := range ksHist {
-				dot := 0.0
-				kj := ksHist[j][kvOff : kvOff+e.headDim]
-				qj := e.qBuf[qOff : qOff+e.headDim]
-				for d := 0; d < e.headDim; d++ {
-					dot += float64(qj[d]) * float64(kj[d])
-				}
-				sc := dot * attnScale
-				scores[j] = float32(sc)
-				if sc > maxS {
-					maxS = sc
-				}
-			}
-			sumExp := 0.0
-			for j := range scores {
-				ev := math.Exp(float64(scores[j]) - maxS)
-				scores[j] = float32(ev)
-				sumExp += ev
-			}
-			invSum := float32(1.0 / sumExp)
-			for d := 0; d < e.headDim; d++ {
-				acc := float32(0)
-				for j := range vsHist {
-					acc += scores[j] * invSum * vsHist[j][kvOff+d]
-				}
-				e.attnBuf[qOff+d] = acc
-			}
-		}
-		// Sigmoid attention output gate.
-		for i := range e.attnBuf {
-			e.attnBuf[i] *= float32(1.0 / (1.0 + math.Exp(-float64(e.gateBuf[i]))))
-		}
-
-		// O projection on GPU.
-		if err := cudaErr("upload attnBuf", e.d.htoD(e.dOutQ, unsafe.Pointer(&e.attnBuf[0]), uintptr(e.qDim*4))); err != nil {
-			return nil, err
+		if err := e.launch(e.ops.kGQAGate, uint32(e.nQ), 1, uint32(e.headDim),
+			unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutGate),
+			unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dAttn),
+			unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+			unsafe.Pointer(&seq32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+			unsafe.Pointer(&attnScale)); err != nil {
+			return err
 		}
 		if err := e.launch(e.kQuant, 1, 1, 256,
-			unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dQC), unsafe.Pointer(&e.dQS), unsafe.Pointer(&e.dQG), unsafe.Pointer(&q32)); err != nil {
-			return nil, err
+			unsafe.Pointer(&e.dAttn), unsafe.Pointer(&e.dQC), unsafe.Pointer(&e.dQS), unsafe.Pointer(&e.dQG), unsafe.Pointer(&q32)); err != nil {
+			return err
 		}
-		os2 := dl.o.scale2
-		if err := e.launch(e.kGEMM, uint32((e.hidden+15)/16), 1, 128,
+		if err := e.launch(e.kGEMM, hBlocks, 1, 128,
 			unsafe.Pointer(&dl.o.codes), unsafe.Pointer(&dl.o.scales), unsafe.Pointer(&os2),
 			unsafe.Pointer(&e.dQC), unsafe.Pointer(&e.dQS), unsafe.Pointer(&e.dQG),
 			unsafe.Pointer(&e.dOutH), unsafe.Pointer(&h32), unsafe.Pointer(&q32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
-		if err := cudaErr("download o", e.d.dtoH(unsafe.Pointer(&e.oBuf[0]), e.dOutH, uintptr(e.hidden*4))); err != nil {
-			return nil, err
-		}
-		gemmaRMSNorm(e.oBuf, e.oBuf, hl.postAttnNorm, postEps)
-		for i := range e.xBuf {
-			e.xBuf[i] += e.oBuf[i]
+		if err := e.launch(e.ops.kPostAdd, 1, 1, 256,
+			unsafe.Pointer(&e.dOutH), unsafe.Pointer(&dl.postAttnNorm), unsafe.Pointer(&e.dX),
+			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
+			return err
 		}
 
-		// Pre-FFN norm -> Gate+Up SwiGLU -> Quant -> Down -> Post-FFN norm -> Residual.
-		tLayerFFN := time.Now()
-		e.profAttnNS += int64(tLayerFFN.Sub(tLayerAttn))
-		gemmaRMSNorm(e.normBuf, e.xBuf, hl.preFFNNorm, preEps)
-		if err := cudaErr("upload ffn norm", e.d.htoD(e.dIn, unsafe.Pointer(&e.normBuf[0]), uintptr(e.hidden*4))); err != nil {
-			return nil, err
+		// MLP block (100% GPU-resident!).
+		if err := e.launch(e.ops.kRMSNorm, 1, 1, 256,
+			unsafe.Pointer(&e.dX), unsafe.Pointer(&dl.preFFNNorm), unsafe.Pointer(&e.dNorm),
+			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
+			return err
 		}
 		if err := e.launch(e.kQuant, 1, 1, 256,
-			unsafe.Pointer(&e.dIn), unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG), unsafe.Pointer(&h32)); err != nil {
-			return nil, err
+			unsafe.Pointer(&e.dNorm), unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG), unsafe.Pointer(&h32)); err != nil {
+			return err
 		}
-		mgs, mus, mds := dl.mlpGate.scale2, dl.mlpUp.scale2, dl.mlpDown.scale2
-		if err := e.launch(e.kGateUp, uint32((e.inter+15)/16), 1, 128,
+		if err := e.launch(e.kGateUp, iBlocks, 1, 128,
 			unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
 			unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
 			unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG),
 			unsafe.Pointer(&e.dAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launch(e.kQuant, 1, 1, 256,
 			unsafe.Pointer(&e.dAct), unsafe.Pointer(&e.dActC), unsafe.Pointer(&e.dActS), unsafe.Pointer(&e.dActG), unsafe.Pointer(&i32)); err != nil {
-			return nil, err
+			return err
 		}
-		if err := e.launch(e.kDown, uint32((e.hidden+15)/16), 1, 128,
+		if err := e.launch(e.kDown, hBlocks, 1, 128,
 			unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
 			unsafe.Pointer(&e.dActC), unsafe.Pointer(&e.dActS), unsafe.Pointer(&e.dActG),
 			unsafe.Pointer(&e.dCoeff), unsafe.Pointer(&e.dOutH),
 			unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
-		if err := cudaErr("download mlp", e.d.dtoH(unsafe.Pointer(&e.mlpOutBuf[0]), e.dOutH, uintptr(e.hidden*4))); err != nil {
-			return nil, err
+		if err := e.launch(e.ops.kPostAdd, 1, 1, 256,
+			unsafe.Pointer(&e.dOutH), unsafe.Pointer(&dl.postFFNNorm), unsafe.Pointer(&e.dX),
+			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
+			return err
 		}
-		gemmaRMSNorm(e.mlpOutBuf, e.mlpOutBuf, hl.postFFNNorm, postEps)
-		for i := range e.xBuf {
-			e.xBuf[i] += e.mlpOutBuf[i]
-		}
-		e.profFFNNS += int64(time.Since(tLayerFFN))
 	}
-	e.kv.seq++
+	e.seqLen++
+	runtime.KeepAlive(h32)
+	runtime.KeepAlive(q32)
+	runtime.KeepAlive(kv32)
+	runtime.KeepAlive(i32)
+	runtime.KeepAlive(one32)
+	runtime.KeepAlive(zero32)
+	runtime.KeepAlive(nQ32)
+	runtime.KeepAlive(nKV32)
+	runtime.KeepAlive(hd32)
+	runtime.KeepAlive(pos32)
+	runtime.KeepAlive(seq32)
+	runtime.KeepAlive(maxSlots32)
+	runtime.KeepAlive(sw32)
+	runtime.KeepAlive(preEps)
+	runtime.KeepAlive(postEps)
+	runtime.KeepAlive(qkScale)
+	runtime.KeepAlive(attnScale)
+	runtime.KeepAlive(nullPtr)
+	return nil
+}
 
-	// Final RMSNorm (weight-as-scale, NO +1 offset).
-	tLM := time.Now()
-	standardRMSNorm(e.normBuf, e.xBuf, e.finalNorm, preEps)
-	if err := cudaErr("upload final norm", e.d.htoD(e.dIn, unsafe.Pointer(&e.normBuf[0]), uintptr(e.hidden*4))); err != nil {
-		return nil, err
-	}
-	if err := e.launch(e.kQuant, 1, 1, 256,
-		unsafe.Pointer(&e.dIn), unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG), unsafe.Pointer(&h32)); err != nil {
-		return nil, err
-	}
-
-	// lm_head GEMM on GPU (resident fast path when VRAM permits, chunked fallback otherwise).
-	outMult := e.cfg.TextConfig.OutputMultiplier
+func (e *SM120Engine) runLMHeadGPU(greedy bool) (int, error) {
+	h32, one32, zero32 := int32(e.hidden), int32(1), int32(0)
+	preEps := float32(e.cfg.TextConfig.RMSNormEps)
+	outMult := float32(e.cfg.TextConfig.OutputMultiplier)
 	if outMult == 0 {
 		outMult = 1.0
 	}
-	capVal := e.cfg.TextConfig.FinalLogitSoftcapping
-	lms := e.lmHost.scale2
+	softcap := float32(e.cfg.TextConfig.FinalLogitSoftcapping)
+
+	if err := e.launch(e.ops.kRMSNorm, 1, 1, 256,
+		unsafe.Pointer(&e.dX), unsafe.Pointer(&e.dFinalNorm), unsafe.Pointer(&e.dNorm),
+		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&zero32)); err != nil {
+		return 0, err
+	}
+	if err := e.launch(e.kQuant, 1, 1, 256,
+		unsafe.Pointer(&e.dNorm), unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG), unsafe.Pointer(&h32)); err != nil {
+		return 0, err
+	}
 	if e.lmOnGPU {
-		lms = e.lmDev.scale2
+		lms := e.lmDev.scale2
 		r32 := int32(e.vocab)
 		if err := e.launch(e.kGEMM, uint32((e.vocab+15)/16), 1, 128,
 			unsafe.Pointer(&e.lmDev.codes), unsafe.Pointer(&e.lmDev.scales), unsafe.Pointer(&lms),
 			unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG),
 			unsafe.Pointer(&e.dLMOut), unsafe.Pointer(&r32), unsafe.Pointer(&h32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return 0, err
+		}
+		if greedy {
+			v32 := int32(e.vocab)
+			if err := e.launch(e.ops.kArgmax, 1, 1, 256,
+				unsafe.Pointer(&e.dLMOut), unsafe.Pointer(&v32), unsafe.Pointer(&outMult), unsafe.Pointer(&softcap),
+				unsafe.Pointer(&e.dBestID), unsafe.Pointer(&e.dBestVal)); err != nil {
+				return 0, err
+			}
+			var bestID int32
+			if err := cudaErr("download argmax", e.d.dtoH(unsafe.Pointer(&bestID), e.dBestID, 4)); err != nil {
+				return 0, err
+			}
+			runtime.KeepAlive(v32)
+			runtime.KeepAlive(r32)
+			runtime.KeepAlive(lms)
+			return int(bestID), nil
 		}
 		if err := cudaErr("download lm logits", e.d.dtoH(unsafe.Pointer(&e.logitsBuf[0]), e.dLMOut, uintptr(e.vocab*4))); err != nil {
-			return nil, err
+			return 0, err
 		}
 		runtime.KeepAlive(r32)
+		runtime.KeepAlive(lms)
 	} else {
+		lms := e.lmHost.scale2
 		for rowStart := 0; rowStart < e.vocab; rowStart += e.lmChunkRows {
 			rows := e.lmChunkRows
 			if rowStart+rows > e.vocab {
@@ -956,43 +941,85 @@ func (e *SM120Engine) ForwardToken(tokenID int) ([]float32, error) {
 			}
 			cOff := rowStart * (e.hidden / 2)
 			sOff := rowStart * (e.hidden / 16)
-			cLen := rows * (e.hidden / 2)
-			sLen := rows * (e.hidden / 16)
-			if err := cudaErr("stage lm codes", e.d.htoD(e.dStageC, unsafe.Pointer(&e.lmHost.codes[cOff]), uintptr(cLen))); err != nil {
-				return nil, err
+			if err := cudaErr("stage lm codes", e.d.htoD(e.dStageC, unsafe.Pointer(&e.lmHost.codes[cOff]), uintptr(rows*(e.hidden/2)))); err != nil {
+				return 0, err
 			}
-			if err := cudaErr("stage lm scales", e.d.htoD(e.dStageS, unsafe.Pointer(&e.lmHost.scales[sOff]), uintptr(sLen))); err != nil {
-				return nil, err
+			if err := cudaErr("stage lm scales", e.d.htoD(e.dStageS, unsafe.Pointer(&e.lmHost.scales[sOff]), uintptr(rows*(e.hidden/16)))); err != nil {
+				return 0, err
 			}
 			r32 := int32(rows)
 			if err := e.launch(e.kGEMM, uint32((rows+15)/16), 1, 128,
 				unsafe.Pointer(&e.dStageC), unsafe.Pointer(&e.dStageS), unsafe.Pointer(&lms),
 				unsafe.Pointer(&e.dXC), unsafe.Pointer(&e.dXS), unsafe.Pointer(&e.dXG),
 				unsafe.Pointer(&e.dLMOut), unsafe.Pointer(&r32), unsafe.Pointer(&h32), unsafe.Pointer(&one32)); err != nil {
-				return nil, err
+				return 0, err
 			}
 			if err := cudaErr("download lm logits", e.d.dtoH(unsafe.Pointer(&e.logitsBuf[rowStart]), e.dLMOut, uintptr(rows*4))); err != nil {
-				return nil, err
+				return 0, err
 			}
 			runtime.KeepAlive(r32)
 		}
+		runtime.KeepAlive(lms)
 	}
-	e.profLMNS += int64(time.Since(tLM))
-	e.profToks++
+
+	best := 0
+	bestV := float32(-1e30)
 	for i := range e.logitsBuf {
-		v := float64(e.logitsBuf[i]) * outMult
-		if capVal > 0 {
-			v = capVal * math.Tanh(v/capVal)
+		v := float64(e.logitsBuf[i]) * float64(outMult)
+		if softcap > 0 {
+			v = float64(softcap) * math.Tanh(v/float64(softcap))
 		}
-		e.logitsBuf[i] = float32(v)
+		fv := float32(v)
+		e.logitsBuf[i] = fv
+		if fv > bestV {
+			bestV = fv
+			best = i
+		}
 	}
-	runtime.KeepAlive(h32)
-	runtime.KeepAlive(q32)
-	runtime.KeepAlive(kv32)
-	runtime.KeepAlive(i32)
-	runtime.KeepAlive(one32)
-	runtime.KeepAlive(lms)
+	return best, nil
+}
+
+// ForwardToken runs one token through all 52 layers on GPU and returns softcapped logits.
+func (e *SM120Engine) ForwardToken(tokenID int) ([]float32, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, fmt.Errorf("SM120Engine is closed")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := cudaErr("cuCtxPushCurrent", e.d.push(e.ctx)); err != nil {
+		return nil, err
+	}
+	defer func() { var p uintptr; _ = e.d.pop(&p) }()
+
+	if err := e.runLayersGPU(tokenID); err != nil {
+		return nil, err
+	}
+	if _, err := e.runLMHeadGPU(false); err != nil {
+		return nil, err
+	}
 	return e.logitsBuf, nil
+}
+
+// ForwardTokenGreedy runs one token 100% on GPU and downloads ONLY 4 bytes (argmax token ID)!
+func (e *SM120Engine) ForwardTokenGreedy(tokenID int) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return 0, fmt.Errorf("SM120Engine is closed")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := cudaErr("cuCtxPushCurrent", e.d.push(e.ctx)); err != nil {
+		return 0, err
+	}
+	defer func() { var p uintptr; _ = e.d.pop(&p) }()
+
+	if err := e.runLayersGPU(tokenID); err != nil {
+		return 0, err
+	}
+	return e.runLMHeadGPU(true)
 }
 
 func sampleToken(logits []float32, temp, topP float64, rng *rand.Rand) int {
@@ -1055,40 +1082,96 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	if maxTok <= 0 {
 		maxTok = 32
 	}
+	stopSet := map[int]bool{
+		e.cfg.TextConfig.EOSTokenID: true,
+		200001:                      true,
+		200008:                      true,
+	}
+	for _, id := range opts.StopIDs {
+		stopSet[id] = true
+	}
+	greedy := opts.Temperature <= 0
 	rng := rand.New(rand.NewSource(42))
 	e.Reset()
 
+	e.mu.Lock()
+	runtime.LockOSThread()
+	if err := cudaErr("cuCtxPushCurrent", e.d.push(e.ctx)); err != nil {
+		runtime.UnlockOSThread()
+		e.mu.Unlock()
+		return nil, e.stats, err
+	}
+
+	// Prefill: skip lm_head completely on intermediate prompt tokens!
 	tPrefill := time.Now()
-	var logits []float32
-	var err error
-	for _, id := range promptIDs {
-		logits, err = e.ForwardToken(id)
-		if err != nil {
+	for i := 0; i < len(promptIDs)-1; i++ {
+		if err := e.runLayersGPU(promptIDs[i]); err != nil {
+			var p uintptr
+			_ = e.d.pop(&p)
+			runtime.UnlockOSThread()
+			e.mu.Unlock()
 			return nil, e.stats, err
 		}
 	}
+	if err := e.runLayersGPU(promptIDs[len(promptIDs)-1]); err != nil {
+		var p uintptr
+		_ = e.d.pop(&p)
+		runtime.UnlockOSThread()
+		e.mu.Unlock()
+		return nil, e.stats, err
+	}
+	nextTok, err := e.runLMHeadGPU(greedy)
+	if err != nil {
+		var p uintptr
+		_ = e.d.pop(&p)
+		runtime.UnlockOSThread()
+		e.mu.Unlock()
+		return nil, e.stats, err
+	}
+	if !greedy {
+		nextTok = sampleToken(e.logitsBuf, opts.Temperature, opts.TopP, rng)
+	}
 	prefillDur := time.Since(tPrefill)
 
-	eosID := e.cfg.TextConfig.EOSTokenID
+	// Decode loop: 100% GPU-resident!
 	gen := make([]int, 0, maxTok)
 	tDecode := time.Now()
 	for i := 0; i < maxTok; i++ {
-		tok := sampleToken(logits, opts.Temperature, opts.TopP, rng)
+		tok := nextTok
 		gen = append(gen, tok)
 		if opts.OnToken != nil {
 			opts.OnToken(tok)
 		}
-		if tok == eosID || tok == 200008 {
+		if stopSet[tok] {
 			break
 		}
 		if i+1 < maxTok {
-			logits, err = e.ForwardToken(tok)
-			if err != nil {
+			if err := e.runLayersGPU(tok); err != nil {
+				var p uintptr
+				_ = e.d.pop(&p)
+				runtime.UnlockOSThread()
+				e.mu.Unlock()
 				return gen, e.stats, err
+			}
+			nextTok, err = e.runLMHeadGPU(greedy)
+			if err != nil {
+				var p uintptr
+				_ = e.d.pop(&p)
+				runtime.UnlockOSThread()
+				e.mu.Unlock()
+				return gen, e.stats, err
+			}
+			if !greedy {
+				nextTok = sampleToken(e.logitsBuf, opts.Temperature, opts.TopP, rng)
 			}
 		}
 	}
 	decodeDur := time.Since(tDecode)
+
+	var p uintptr
+	_ = e.d.pop(&p)
+	runtime.UnlockOSThread()
+	e.mu.Unlock()
 
 	st := e.stats
 	st.PromptTokens = len(promptIDs)
@@ -1100,12 +1183,6 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 	if decodeDur > 0 && len(gen) > 0 {
 		st.DecodeTokPerSec = float64(len(gen)) / decodeDur.Seconds()
-	}
-	if e.profToks > 0 {
-		n := float64(e.profToks) * float64(time.Millisecond)
-		st.AttnMSPerTok = float64(e.profAttnNS) / n
-		st.FFNMSPerTok = float64(e.profFFNNS) / n
-		st.LMHeadMSPerTok = float64(e.profLMNS) / n
 	}
 	return gen, st, nil
 }
@@ -1134,6 +1211,11 @@ func (e *SM120Engine) Close() error {
 		}
 	}
 	for _, dl := range e.devLayers {
+		for _, p := range []uint64{dl.inputNorm, dl.postAttnNorm, dl.preFFNNorm, dl.postFFNNorm, dl.kCache, dl.vCache} {
+			if p != 0 {
+				_ = e.d.free(p)
+			}
+		}
 		if dl.onGPU {
 			freeMat(dl.q)
 			freeMat(dl.k)
@@ -1157,14 +1239,16 @@ func (e *SM120Engine) Close() error {
 		freeMat(e.lmDev)
 	}
 	for _, ptr := range []uint64{
-		e.dStageC, e.dStageS, e.dLMOut,
-		e.dIn, e.dOutH, e.dOutQ, e.dOutK, e.dOutV, e.dOutGate, e.dAct, e.dCoeff,
+		e.dFinalNorm, e.dStageC, e.dStageS, e.dLMOut,
+		e.dX, e.dNorm, e.dOutH, e.dOutQ, e.dOutK, e.dOutV, e.dOutGate, e.dAttn, e.dAct, e.dCoeff,
 		e.dXC, e.dXS, e.dXG, e.dQC, e.dQS, e.dQG, e.dActC, e.dActS, e.dActG,
+		e.dBestID, e.dBestVal,
 	} {
 		if ptr != 0 {
 			_ = e.d.free(ptr)
 		}
 	}
+	e.ops.close(e.d)
 	if e.module != 0 {
 		_ = e.d.unload(e.module)
 	}

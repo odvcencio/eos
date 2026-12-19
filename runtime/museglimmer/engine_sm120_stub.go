@@ -9,6 +9,7 @@ type GenerateOptions struct {
 	TopP        float64
 	VRAMCapGiB  float64
 	FullKVBits  int
+	StopIDs     []int
 	OnToken     func(tokenID int)
 }
 
@@ -41,6 +42,7 @@ func (e *SM120Engine) Config() Config                      { return Config{} }
 func (e *SM120Engine) Stats() GenerateStats                { return GenerateStats{} }
 func (e *SM120Engine) Reset()                              {}
 func (e *SM120Engine) ForwardToken(int) ([]float32, error) { return nil, ErrCUDAUnavailable }
+func (e *SM120Engine) ForwardTokenGreedy(int) (int, error) { return 0, ErrCUDAUnavailable }
 func (e *SM120Engine) Generate([]int, GenerateOptions) ([]int, GenerateStats, error) {
 	return nil, GenerateStats{}, ErrCUDAUnavailable
 }

@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"m31labs.dev/eos/runtime/museglimmer"
@@ -88,5 +91,24 @@ func TestPlanJSON(t *testing.T) {
 	}
 	if parsed.Plan.GPULayers+parsed.Plan.CPULayers != 52 || parsed.Plan.GPUUsedGiB > 13.0 {
 		t.Fatalf("unexpected plan: %+v", parsed.Plan)
+	}
+}
+
+func TestChatFormatAndServeEndpoints(t *testing.T) {
+	got := formatChatPrompt("hi")
+	want := "<|start|>user<|message|>hi<|eom|><|start|>assistant to=user<|message|>"
+	if got != want {
+		t.Fatalf("formatChatPrompt = %q, want %q", got, want)
+	}
+	mux := newServeMux("test-model", nil, nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("/healthz unexpected: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"test-model"`) {
+		t.Fatalf("/v1/models unexpected: %d %s", rec.Code, rec.Body.String())
 	}
 }
