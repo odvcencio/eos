@@ -33,6 +33,8 @@ type selfContactWorkspace struct {
 	bounds       []meshContactBounds
 	planes       [][]plane4
 	wide, merged []int
+	mergedCell   int
+	mergedValid  bool
 }
 
 func (w *selfContactWorkspace) rebuild(c *ClothMesh, positions []float32, rq float32) {
@@ -47,6 +49,7 @@ func (w *selfContactWorkspace) rebuild(c *ClothMesh, positions []float32, rq flo
 		w.bounds = make([]meshContactBounds, c.NumTris)
 	}
 	clear(w.cells)
+	w.mergedValid = false
 	w.wide = w.wide[:0]
 	invCell := 1 / max(rq*2, 0.05)
 	for v := range n {
@@ -94,12 +97,16 @@ func (w *selfContactWorkspace) rebuild(c *ClothMesh, positions []float32, rq flo
 // never changes the accumulation order of the other contacts. The returned
 // slice is only live until the next query.
 func (w *selfContactWorkspace) candidates(v int) []int {
-	local, wide := w.buckets[w.vertexCell[v]], w.wide
+	cell := w.vertexCell[v]
+	local, wide := w.buckets[cell], w.wide
 	if len(wide) == 0 {
 		return local
 	}
 	if len(local) == 0 {
 		return wide
+	}
+	if w.mergedValid && w.mergedCell == cell {
+		return w.merged
 	}
 	out := w.merged[:0]
 	for len(local) > 0 && len(wide) > 0 {
@@ -112,5 +119,6 @@ func (w *selfContactWorkspace) candidates(v int) []int {
 		}
 	}
 	w.merged = append(append(out, local...), wide...)
+	w.mergedCell, w.mergedValid = cell, true
 	return w.merged
 }

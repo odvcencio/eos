@@ -136,3 +136,45 @@ func TestSelfContactReusesStorage(t *testing.T) {
 		t.Fatal("contact gradient changed between identical queries")
 	}
 }
+
+func TestSelfContactMergedCandidates(t *testing.T) {
+	var w selfContactWorkspace
+	// A local face shares a cell with two vertices. The stretched face
+	// crosses both cells. Rebuild with different face IDs.
+	positions := []float32{0, 0, 0, .01, 0, 0, 0, .01, 0, 1, 0, 0, 2, 0, 0, 1, .01, 0}
+	c := &ClothMesh{NumTris: 2, Triangles: []uint32{0, 1, 2, 3, 4, 5}}
+	w.rebuild(c, positions, .01)
+	for _, v := range []int{0, 1, 3, 2} {
+		want := []int{0, 1}
+		if v == 3 {
+			want = []int{1}
+		}
+		if got := w.candidates(v); !slices.Equal(got, want) {
+			t.Fatalf("vertex %d: %v, want %v", v, got, want)
+		}
+	}
+	// Cell zero is reused with different candidates, including both lists.
+	c.Triangles = []uint32{3, 4, 5, 0, 1, 2, 0, 1, 2}
+	c.NumTris = 3
+	w.rebuild(c, positions, .01)
+	if got := w.candidates(0); !slices.Equal(got, []int{0, 1, 2}) {
+		t.Fatalf("stale candidates %v", got)
+	}
+}
+
+func BenchmarkSelfContactGroupedCandidates(b *testing.B) {
+	w := selfContactWorkspace{buckets: make([][]int, 2), vertexCell: make([]int, 16)}
+	for i := range w.vertexCell {
+		w.vertexCell[i] = i / 8
+	}
+	for i := range 64 {
+		w.wide = append(w.wide, 3*i)
+		for j := range w.buckets {
+			w.buckets[j] = append(w.buckets[j], 3*i+j+1)
+		}
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		w.candidates(i % len(w.vertexCell))
+	}
+}
