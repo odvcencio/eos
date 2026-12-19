@@ -136,6 +136,12 @@ func LoadMoERLVRTasks(path string) ([]MoERLVRTask, error) {
 
 // assembleRLVRCandidate prepares the full executable program for execution verification
 // without altering the stored completion string trained by TrainMoELoRA.
+// AssembleRLVRCandidate builds the program the execution verifier runs from a
+// task and one model completion, the same way RunMoERLVR does.
+func AssembleRLVRCandidate(task MoERLVRTask, completion string) string {
+	return assembleRLVRCandidate(task, completion)
+}
+
 func assembleRLVRCandidate(task MoERLVRTask, completion string) string {
 	trimmed := strings.TrimSpace(completion)
 	if trimmed == "" {
@@ -352,22 +358,31 @@ func RunMoERLVR(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenizer,
 	report.ElapsedSeconds = time.Since(started).Seconds()
 
 	if report.OutCorpusPath != "" {
-		if err := os.MkdirAll(filepath.Dir(report.OutCorpusPath), 0o755); err != nil {
-			return report, kept, fmt.Errorf("create out-corpus dir: %w", err)
-		}
-		var sb strings.Builder
-		for _, rec := range kept {
-			line, err := json.Marshal(rec)
-			if err != nil {
-				return report, kept, fmt.Errorf("marshal rlvr record: %w", err)
-			}
-			sb.Write(line)
-			sb.WriteByte('\n')
-		}
-		if err := os.WriteFile(report.OutCorpusPath, []byte(sb.String()), 0o644); err != nil {
-			return report, kept, fmt.Errorf("write out-corpus %q: %w", report.OutCorpusPath, err)
+		if err := WriteMoERLVRCorpus(report.OutCorpusPath, kept); err != nil {
+			return report, kept, err
 		}
 	}
 
 	return report, kept, nil
+}
+
+// WriteMoERLVRCorpus writes records as the weighted replay corpus JSONL that
+// TrainMoELoRA reads, one record per line.
+func WriteMoERLVRCorpus(path string, records []MoERLVRRecord) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create out-corpus dir: %w", err)
+	}
+	var sb strings.Builder
+	for _, rec := range records {
+		line, err := json.Marshal(rec)
+		if err != nil {
+			return fmt.Errorf("marshal rlvr record: %w", err)
+		}
+		sb.Write(line)
+		sb.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o644); err != nil {
+		return fmt.Errorf("write out-corpus %q: %w", path, err)
+	}
+	return nil
 }
