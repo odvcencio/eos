@@ -651,11 +651,13 @@ kernel void glimmer_metal_rmsnorm_batch(
     constant int& hasW               [[buffer(5)]],
     constant int& addOne             [[buffer(6)]],
     uint2 tg                         [[threadgroup_position_in_grid]],
-    uint tid                         [[thread_position_in_threadgroup]],
-    uint tsize                       [[threads_per_threadgroup]],
+    uint2 tid2                       [[thread_position_in_threadgroup]],
+    uint2 tsize2                     [[threads_per_threadgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
+    uint tid = tid2.x;
+    uint tsize = tsize2.x;
     threadgroup float wSum[16];
     uint nu = uint(n);
     ulong rowOff = (ulong)tg.y * nu;
@@ -682,11 +684,13 @@ kernel void glimmer_metal_postnorm_res_add_batch(
     constant int& n                  [[buffer(3)]],
     constant float& eps              [[buffer(4)]],
     uint2 tg                         [[threadgroup_position_in_grid]],
-    uint tid                         [[thread_position_in_threadgroup]],
-    uint tsize                       [[threads_per_threadgroup]],
+    uint2 tid2                       [[thread_position_in_threadgroup]],
+    uint2 tsize2                     [[threads_per_threadgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
+    uint tid = tid2.x;
+    uint tsize = tsize2.x;
     threadgroup float wSum[16];
     uint nu = uint(n);
     ulong rowOff = (ulong)tg.y * nu;
@@ -1026,11 +1030,13 @@ kernel void glimmer_metal_argmax_batch_s1(
     device int* blockBestIdx         [[buffer(3)]],
     uint2 tg                         [[threadgroup_position_in_grid]],
     uint2 ntg                        [[threadgroups_per_grid]],
-    uint tid                         [[thread_position_in_threadgroup]],
-    uint tsize                       [[threads_per_threadgroup]],
+    uint2 tid2                       [[thread_position_in_threadgroup]],
+    uint2 tsize2                     [[threads_per_threadgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
+    uint tid = tid2.x;
+    uint tsize = tsize2.x;
     threadgroup float sVal[256];
     threadgroup int sIdx[256];
     uint vu = uint(vocab);
