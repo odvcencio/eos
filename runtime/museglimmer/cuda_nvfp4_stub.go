@@ -15,6 +15,11 @@ type CUDAHardwareInfo struct {
 	TotalVRAMBytes uint64 `json:"total_vram_bytes"`
 }
 
+type BenchOptions struct {
+	WarmupMS  int `json:"warmup_ms"`
+	ColdL2MiB int `json:"cold_l2_mib"`
+}
+
 type LayerBenchResult struct {
 	DeviceName              string  `json:"device_name"`
 	SMMajor                 int     `json:"sm_major"`
@@ -23,9 +28,16 @@ type LayerBenchResult struct {
 	Inter                   int     `json:"inter"`
 	Tokens                  int     `json:"tokens"`
 	Iters                   int     `json:"iters"`
+	WarmupMS                int     `json:"warmup_ms"`
+	ColdL2MiB               int     `json:"cold_l2_mib"`
+	FusedPromoted           bool    `json:"fused_promoted"`
 	LayerWeightMiB          float64 `json:"layer_weight_mib"`
 	ElapsedMS               float64 `json:"elapsed_ms"`
 	MSPerLayer              float64 `json:"ms_per_layer"`
+	P50MS                   float64 `json:"p50_ms"`
+	P95MS                   float64 `json:"p95_ms"`
+	MinMS                   float64 `json:"min_ms"`
+	MaxMS                   float64 `json:"max_ms"`
 	Projected52LayerTokPerS float64 `json:"projected_52_layer_tok_per_sec"`
 	EffectiveGBPerSec       float64 `json:"effective_gb_per_sec"`
 }
@@ -41,6 +53,9 @@ func (r *CUDANVFP4Runner) MatMul(wCodes, wScales []byte, wGlobalScale float32, x
 	return nil, ErrCUDAUnavailable
 }
 func (r *CUDANVFP4Runner) BenchmarkGlimmerLayer(hidden, inter, tokens, iters int) (LayerBenchResult, error) {
+	return LayerBenchResult{}, ErrCUDAUnavailable
+}
+func (r *CUDANVFP4Runner) BenchmarkGlimmerLayerWithOptions(hidden, inter, tokens, iters int, opts BenchOptions) (LayerBenchResult, error) {
 	return LayerBenchResult{}, ErrCUDAUnavailable
 }
 func (r *CUDANVFP4Runner) Close() error { return nil }

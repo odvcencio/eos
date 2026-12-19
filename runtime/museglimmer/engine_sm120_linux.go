@@ -227,6 +227,7 @@ type SM120Engine struct {
 	logitsBuf         []float32
 
 	stats      GenerateStats
+	fusion     FusionFlags
 	profAttnNS int64
 	profFFNNS  int64
 	profLMNS   int64
@@ -366,6 +367,7 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 		maxBatchSlots: maxBatchSlots,
 		slotSeqLens:   make([]int, maxBatchSlots),
 		slotMetaH:     make([]int32, glimmerMaxBatch*2),
+		fusion:        FusionFlagsFromEnv(),
 	}
 
 	runtime.LockOSThread()
@@ -1058,16 +1060,41 @@ func (e *SM120Engine) runDecodeStepOnStream(stream uintptr, runLMHead, greedy bo
 		qs, ks, vs, gs, os2 := dl.q.scale2, dl.k.scale2, dl.v.scale2, dl.gate.scale2, dl.o.scale2
 		mgs, mus, mds := dl.mlpGate.scale2, dl.mlpUp.scale2, dl.mlpDown.scale2
 
-		// Fused Q+K+V+Gate GEMV (1 launch!)
-		if err := e.launchOn(stream, e.ops.kQKVGateGEMV, qkvGateBlocks, 1, 128,
-			unsafe.Pointer(&dl.q.codes), unsafe.Pointer(&dl.q.scales), unsafe.Pointer(&qs),
-			unsafe.Pointer(&dl.k.codes), unsafe.Pointer(&dl.k.scales), unsafe.Pointer(&ks),
-			unsafe.Pointer(&dl.v.codes), unsafe.Pointer(&dl.v.scales), unsafe.Pointer(&vs),
-			unsafe.Pointer(&dl.gate.codes), unsafe.Pointer(&dl.gate.scales), unsafe.Pointer(&gs),
-			unsafe.Pointer(&e.dNorm),
-			unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutK), unsafe.Pointer(&e.dOutV), unsafe.Pointer(&e.dOutGate),
-			unsafe.Pointer(&q32), unsafe.Pointer(&kv32), unsafe.Pointer(&h32)); err != nil {
-			return err
+		if e.fusion.QKVGate {
+			// Fused Q+K+V+Gate GEMV (1 launch!)
+			if err := e.launchOn(stream, e.ops.kQKVGateGEMV, qkvGateBlocks, 1, 128,
+				unsafe.Pointer(&dl.q.codes), unsafe.Pointer(&dl.q.scales), unsafe.Pointer(&qs),
+				unsafe.Pointer(&dl.k.codes), unsafe.Pointer(&dl.k.scales), unsafe.Pointer(&ks),
+				unsafe.Pointer(&dl.v.codes), unsafe.Pointer(&dl.v.scales), unsafe.Pointer(&vs),
+				unsafe.Pointer(&dl.gate.codes), unsafe.Pointer(&dl.gate.scales), unsafe.Pointer(&gs),
+				unsafe.Pointer(&e.dNorm),
+				unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&e.dOutK), unsafe.Pointer(&e.dOutV), unsafe.Pointer(&e.dOutGate),
+				unsafe.Pointer(&q32), unsafe.Pointer(&kv32), unsafe.Pointer(&h32)); err != nil {
+				return err
+			}
+		} else {
+			qBlocks := uint32((e.qDim + 3) / 4)
+			kvBlocks := uint32((e.kvDim + 3) / 4)
+			if err := e.launchOn(stream, e.ops.kGEMV, qBlocks, 1, 128,
+				unsafe.Pointer(&dl.q.codes), unsafe.Pointer(&dl.q.scales), unsafe.Pointer(&qs),
+				unsafe.Pointer(&e.dNorm), unsafe.Pointer(&e.dOutQ), unsafe.Pointer(&q32), unsafe.Pointer(&h32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(stream, e.ops.kGEMV, kvBlocks, 1, 128,
+				unsafe.Pointer(&dl.k.codes), unsafe.Pointer(&dl.k.scales), unsafe.Pointer(&ks),
+				unsafe.Pointer(&e.dNorm), unsafe.Pointer(&e.dOutK), unsafe.Pointer(&kv32), unsafe.Pointer(&h32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(stream, e.ops.kGEMV, kvBlocks, 1, 128,
+				unsafe.Pointer(&dl.v.codes), unsafe.Pointer(&dl.v.scales), unsafe.Pointer(&vs),
+				unsafe.Pointer(&e.dNorm), unsafe.Pointer(&e.dOutV), unsafe.Pointer(&kv32), unsafe.Pointer(&h32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(stream, e.ops.kGEMV, qBlocks, 1, 128,
+				unsafe.Pointer(&dl.gate.codes), unsafe.Pointer(&dl.gate.scales), unsafe.Pointer(&gs),
+				unsafe.Pointer(&e.dNorm), unsafe.Pointer(&e.dOutGate), unsafe.Pointer(&q32), unsafe.Pointer(&h32)); err != nil {
+				return err
+			}
 		}
 		if dl.isQ4KV {
 			if err := e.launchOn(stream, e.ops.kQKNormRoPEQ4Dev, uint32(e.nQ+e.nKV), 1, 32,

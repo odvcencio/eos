@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/rand"
 	"runtime"
+	"sort"
 	"sync"
 	"time"
 	"unsafe"
@@ -29,6 +30,11 @@ type CUDAHardwareInfo struct {
 	TotalVRAMBytes uint64 `json:"total_vram_bytes"`
 }
 
+type BenchOptions struct {
+	WarmupMS  int `json:"warmup_ms"`
+	ColdL2MiB int `json:"cold_l2_mib"`
+}
+
 type LayerBenchResult struct {
 	DeviceName              string  `json:"device_name"`
 	SMMajor                 int     `json:"sm_major"`
@@ -37,9 +43,16 @@ type LayerBenchResult struct {
 	Inter                   int     `json:"inter"`
 	Tokens                  int     `json:"tokens"`
 	Iters                   int     `json:"iters"`
+	WarmupMS                int     `json:"warmup_ms"`
+	ColdL2MiB               int     `json:"cold_l2_mib"`
+	FusedPromoted           bool    `json:"fused_promoted"`
 	LayerWeightMiB          float64 `json:"layer_weight_mib"`
 	ElapsedMS               float64 `json:"elapsed_ms"`
 	MSPerLayer              float64 `json:"ms_per_layer"`
+	P50MS                   float64 `json:"p50_ms"`
+	P95MS                   float64 `json:"p95_ms"`
+	MinMS                   float64 `json:"min_ms"`
+	MaxMS                   float64 `json:"max_ms"`
 	Projected52LayerTokPerS float64 `json:"projected_52_layer_tok_per_sec"`
 	EffectiveGBPerSec       float64 `json:"effective_gb_per_sec"`
 }
@@ -58,7 +71,9 @@ type nvfp4Driver struct {
 	free    func(uint64) int32
 	htoD    func(uint64, unsafe.Pointer, uintptr) int32
 	dtoH    func(unsafe.Pointer, uint64, uintptr) int32
-	dtoD    func(uint64, uint64, uintptr) int32
+	dtoD      func(uint64, uint64, uintptr) int32
+	memsetD32 func(uint64, uint32, uintptr) int32
+	hasMemset bool
 	load    func(*uintptr, unsafe.Pointer) int32
 	fn      func(*uintptr, uintptr, *byte) int32
 	unload  func(uintptr) int32
@@ -159,6 +174,10 @@ func openDriver(device int) (uintptr, nvfp4Driver, int32, CUDAHardwareInfo, erro
 	if addr, e := purego.Dlsym(lib, "cuMemcpyDtoD_v2"); e == nil {
 		purego.RegisterFunc(&d.dtoD, addr)
 		d.hasDtoD = true
+	}
+	if addr, e := purego.Dlsym(lib, "cuMemsetD32_v2"); e == nil {
+		purego.RegisterFunc(&d.memsetD32, addr)
+		d.hasMemset = true
 	}
 	graphOK := true
 	for _, s := range []struct {
@@ -453,13 +472,28 @@ func (r *CUDANVFP4Runner) MatMul(wCodes, wScales []byte, wGlobalScale float32, x
 }
 
 // BenchmarkGlimmerLayer allocates one full Muse Glimmer 1.5 NVFP4 layer (Q/K/V/Gate/O + SwiGLU MLP)
-// on GPU, runs warmup + timed SM 12.0 Tensor Core iterations, and reports throughput metrics.
+// on GPU, runs SM120 P-state clock-ramp warmup (>=120 ms) + 168 MiB cold-L2 flush before every
+// timed launch, and reports honest cold-L2 throughput and latency percentiles.
 func (r *CUDANVFP4Runner) BenchmarkGlimmerLayer(hidden, inter, tokens, iters int) (LayerBenchResult, error) {
+	return r.BenchmarkGlimmerLayerWithOptions(hidden, inter, tokens, iters, BenchOptions{
+		WarmupMS:  120,
+		ColdL2MiB: 168,
+	})
+}
+
+func (r *CUDANVFP4Runner) BenchmarkGlimmerLayerWithOptions(hidden, inter, tokens, iters int, opts BenchOptions) (LayerBenchResult, error) {
 	if r == nil {
 		return LayerBenchResult{}, ErrCUDAUnavailable
 	}
 	if hidden <= 0 || inter <= 0 || tokens <= 0 || iters <= 0 || hidden%16 != 0 || inter%16 != 0 {
 		return LayerBenchResult{}, fmt.Errorf("invalid benchmark dimensions hidden=%d inter=%d tokens=%d iters=%d", hidden, inter, tokens, iters)
+	}
+	flags := FusionFlagsFromEnv()
+	if opts.WarmupMS < 0 {
+		opts.WarmupMS = 0
+	}
+	if opts.ColdL2MiB < 0 {
+		opts.ColdL2MiB = 0
 	}
 	// Muse Glimmer uses 32 Q heads / 2 KV heads (qDim=hidden proxy, kvDim=hidden/16 rounded up to 16).
 	qRows := hidden
@@ -683,29 +717,75 @@ func (r *CUDANVFP4Runner) BenchmarkGlimmerLayer(hidden, inter, tokens, iters int
 			unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&t32), unsafe.Pointer(&one32))
 	}
 
-	for w := 0; w < 2; w++ {
+	// Optional cold-L2 flush buffer (168 MiB default on SM120 so microbenches never lie with L2 hits).
+	var dFlush uint64
+	flushBytes := 0
+	if opts.ColdL2MiB > 0 && r.d.hasMemset {
+		flushBytes = opts.ColdL2MiB << 20
+		if fb, ferr := alloc(flushBytes); ferr == nil {
+			dFlush = fb
+		} else {
+			flushBytes = 0
+		}
+	}
+
+	// SM120 P-state boost clock-ramp warmup (>= 120 ms by default).
+	if err := runOnce(); err != nil {
+		return LayerBenchResult{}, err
+	}
+	if err := cudaErr("cuCtxSynchronize(warmup0)", r.d.sync()); err != nil {
+		return LayerBenchResult{}, err
+	}
+	warmupTarget := time.Duration(opts.WarmupMS) * time.Millisecond
+	warmStart := time.Now()
+	for w := 0; w < 2 || time.Since(warmStart) < warmupTarget; w++ {
 		if err := runOnce(); err != nil {
 			return LayerBenchResult{}, err
 		}
+		if w%2 == 1 {
+			if err := cudaErr("cuCtxSynchronize(warmup)", r.d.sync()); err != nil {
+				return LayerBenchResult{}, err
+			}
+		}
 	}
-	if err := cudaErr("cuCtxSynchronize(warmup)", r.d.sync()); err != nil {
+	if err := cudaErr("cuCtxSynchronize(warmup_end)", r.d.sync()); err != nil {
 		return LayerBenchResult{}, err
 	}
 
-	start := time.Now()
+	// Per-iteration cold-L2 flush + honest per-launch wall timing.
+	samples := make([]float64, iters)
+	totalMS := 0.0
 	for i := 0; i < iters; i++ {
+		if dFlush != 0 && flushBytes > 0 {
+			if err := cudaErr("cuMemsetD32_v2(flush)", r.d.memsetD32(dFlush, uint32(i+1), uintptr(flushBytes/4))); err != nil {
+				return LayerBenchResult{}, err
+			}
+			if err := cudaErr("cuCtxSynchronize(flush)", r.d.sync()); err != nil {
+				return LayerBenchResult{}, err
+			}
+		}
+		t0 := time.Now()
 		if err := runOnce(); err != nil {
 			return LayerBenchResult{}, err
 		}
+		if err := cudaErr("cuCtxSynchronize(iter)", r.d.sync()); err != nil {
+			return LayerBenchResult{}, err
+		}
+		ms := float64(time.Since(t0)) / float64(time.Millisecond)
+		samples[i] = ms
+		totalMS += ms
 	}
-	if err := cudaErr("cuCtxSynchronize(bench)", r.d.sync()); err != nil {
-		return LayerBenchResult{}, err
-	}
-	elapsed := time.Since(start)
-	elapsedMS := float64(elapsed) / float64(time.Millisecond)
-	msPerLayer := elapsedMS / float64(iters)
+	sorted := append([]float64(nil), samples...)
+	sort.Float64s(sorted)
+	p50 := sorted[len(sorted)/2]
+	p95Idx := int(float64(len(sorted)-1) * 0.95)
+	p95 := sorted[p95Idx]
+	minMS := sorted[0]
+	maxMS := sorted[len(sorted)-1]
+	elapsedMS := totalMS
+	msPerLayer := p50
 	tokPerSec := float64(tokens) * 1000.0 / (msPerLayer * 52.0)
-	gbPerSec := (float64(totalWeightBytes) * float64(iters)) / (elapsed.Seconds() * 1e9)
+	gbPerSec := float64(totalWeightBytes) / (msPerLayer * 1e6)
 
 	runtime.KeepAlive(h32)
 	runtime.KeepAlive(q32)
@@ -723,9 +803,16 @@ func (r *CUDANVFP4Runner) BenchmarkGlimmerLayer(hidden, inter, tokens, iters int
 		Inter:                   inter,
 		Tokens:                  tokens,
 		Iters:                   iters,
+		WarmupMS:                opts.WarmupMS,
+		ColdL2MiB:               flushBytes >> 20,
+		FusedPromoted:           flags.AllPromoted,
 		LayerWeightMiB:          float64(totalWeightBytes) / (1024 * 1024),
 		ElapsedMS:               elapsedMS,
 		MSPerLayer:              msPerLayer,
+		P50MS:                   p50,
+		P95MS:                   p95,
+		MinMS:                   minMS,
+		MaxMS:                   maxMS,
 		Projected52LayerTokPerS: tokPerSec,
 		EffectiveGBPerSec:       gbPerSec,
 	}, nil

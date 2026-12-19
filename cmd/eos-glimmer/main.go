@@ -753,8 +753,13 @@ func cmdBenchSM120(args []string, stdout, stderr io.Writer) int {
 	inter := fs.Int("inter", 19968, "intermediate size")
 	tokens := fs.Int("tokens", 1, "tokens per verify/decode step")
 	iters := fs.Int("iters", 20, "benchmark iterations")
+	warmupMS := fs.Int("warmup-ms", 120, "SM120 P-state boost clock-ramp warmup (ms)")
+	coldL2MB := fs.Int("cold-l2-mb", 168, "cold-L2 flush buffer size (MiB, 0 disables)")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(reorderArgs(args, map[string]bool{"hidden": true, "inter": true, "tokens": true, "iters": true})); err != nil {
+	if err := fs.Parse(reorderArgs(args, map[string]bool{
+		"hidden": true, "inter": true, "tokens": true, "iters": true,
+		"warmup-ms": true, "cold-l2-mb": true,
+	})); err != nil {
 		return 2
 	}
 	if fs.NArg() != 0 {
@@ -767,7 +772,10 @@ func cmdBenchSM120(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer runner.Close()
-	res, err := runner.BenchmarkGlimmerLayer(*hidden, *inter, *tokens, *iters)
+	res, err := runner.BenchmarkGlimmerLayerWithOptions(*hidden, *inter, *tokens, *iters, museglimmer.BenchOptions{
+		WarmupMS:  *warmupMS,
+		ColdL2MiB: *coldL2MB,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "eos-glimmer: %v\n", err)
 		return 1
@@ -775,10 +783,10 @@ func cmdBenchSM120(args []string, stdout, stderr io.Writer) int {
 	if *asJSON {
 		return writeJSON(stdout, stderr, res)
 	}
-	fmt.Fprintf(stdout, "SM120 NVFP4 Layer Bench: %s (sm_%d%d) hidden=%d inter=%d tokens=%d iters=%d\n",
-		res.DeviceName, res.SMMajor, res.SMMinor, res.Hidden, res.Inter, res.Tokens, res.Iters)
-	fmt.Fprintf(stdout, "  layer_weights=%.1fMiB ms_per_layer=%.3f projected_52L=%.1ftok/s eff_bw=%.1fGB/s\n",
-		res.LayerWeightMiB, res.MSPerLayer, res.Projected52LayerTokPerS, res.EffectiveGBPerSec)
+	fmt.Fprintf(stdout, "SM120 NVFP4 Layer Bench: %s (sm_%d%d) hidden=%d inter=%d tokens=%d iters=%d warmup=%dms cold_l2=%dMiB fused=%v\n",
+		res.DeviceName, res.SMMajor, res.SMMinor, res.Hidden, res.Inter, res.Tokens, res.Iters, res.WarmupMS, res.ColdL2MiB, res.FusedPromoted)
+	fmt.Fprintf(stdout, "  layer_weights=%.1fMiB ms_per_layer=%.3f (p50=%.3f p95=%.3f min=%.3f max=%.3f) projected_52L=%.1ftok/s eff_bw=%.1fGB/s\n",
+		res.LayerWeightMiB, res.MSPerLayer, res.P50MS, res.P95MS, res.MinMS, res.MaxMS, res.Projected52LayerTokPerS, res.EffectiveGBPerSec)
 	return 0
 }
 
