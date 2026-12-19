@@ -434,6 +434,57 @@ kernel void dflash_metal_lmhead_topk_s1(
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (nb <= 7u) {
+        for (uint r = rowStart; r < vocab; r += stride) {
+            device const uchar* cRow = codes + ulong(r) * rowBytes;
+            device const uchar* sRow = scales + ulong(r) * nGroups;
+            float acc[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            if (aligned) {
+                uint fullGroups = hidden >> 4;
+                device const uint2* c8 = reinterpret_cast<device const uint2*>(cRow);
+                for (uint g = lane; g < fullGroups; g += 32u) {
+                    float sc = df_ue4m3(sRow[g]);
+                    if (sc == 0.0f) continue;
+                    uint2 p = c8[g];
+                    uint base = g << 4;
+                    float e0  = df_e2m1((p.x) & 0xfu),        e1  = df_e2m1((p.x >> 4) & 0xfu);
+                    float e2  = df_e2m1((p.x >> 8) & 0xfu),   e3  = df_e2m1((p.x >> 12) & 0xfu);
+                    float e4  = df_e2m1((p.x >> 16) & 0xfu),  e5  = df_e2m1((p.x >> 20) & 0xfu);
+                    float e6  = df_e2m1((p.x >> 24) & 0xfu),  e7  = df_e2m1((p.x >> 28) & 0xfu);
+                    float e8  = df_e2m1((p.y) & 0xfu),        e9  = df_e2m1((p.y >> 4) & 0xfu);
+                    float e10 = df_e2m1((p.y >> 8) & 0xfu),   e11 = df_e2m1((p.y >> 12) & 0xfu);
+                    float e12 = df_e2m1((p.y >> 16) & 0xfu),  e13 = df_e2m1((p.y >> 20) & 0xfu);
+                    float e14 = df_e2m1((p.y >> 24) & 0xfu),  e15 = df_e2m1((p.y >> 28) & 0xfu);
+                    for (uint b = 0u; b < 7u; b++) {
+                        if (b < nb) {
+                            device const float4* hb4 = reinterpret_cast<device const float4*>(h + ulong(b) * hidden + base);
+                            float4 v0 = hb4[0], v1 = hb4[1], v2 = hb4[2], v3 = hb4[3];
+                            float gs = fma(e0, v0.x, fma(e1, v0.y, fma(e2, v0.z, e3 * v0.w)));
+                            gs = fma(e4, v1.x, fma(e5, v1.y, fma(e6, v1.z, fma(e7, v1.w, gs))));
+                            gs = fma(e8, v2.x, fma(e9, v2.y, fma(e10, v2.z, fma(e11, v2.w, gs))));
+                            gs = fma(e12, v3.x, fma(e13, v3.y, fma(e14, v3.z, fma(e15, v3.w, gs))));
+                            acc[b] = fma(gs, sc, acc[b]);
+                        }
+                    }
+                }
+            } else {
+                for (uint c = lane; c < hidden; c += 32u) {
+                    uchar bv = cRow[c >> 1];
+                    uint nib = (c & 1u) ? (bv >> 4) : (bv & 0xfu);
+                    float wv = df_e2m1(nib) * df_ue4m3(sRow[c >> 4]);
+                    for (uint b = 0u; b < 7u; b++) {
+                        if (b < nb) acc[b] = fma(wv, h[ulong(b) * hidden + c], acc[b]);
+                    }
+                }
+            }
+            for (uint b = 0u; b < 7u; b++) {
+                if (b < nb) {
+                    float logit = simd_sum(acc[b]) * scale2;
+                    if (lane == 0u) df_topk_insert_tg(smV[sg][b], smI[sg][b], kk, logit, int(r));
+                }
+            }
+        }
+    } else {
     for (uint r = rowStart; r < vocab; r += stride) {
         device const uchar* cRow = codes + ulong(r) * rowBytes;
         device const uchar* sRow = scales + ulong(r) * nGroups;
@@ -487,6 +538,7 @@ kernel void dflash_metal_lmhead_topk_s1(
             float logit = simd_sum(acc[b]) * scale2;
             if (lane == 0u) df_topk_insert_tg(smV[sg][b], smI[sg][b], kk, logit, int(r));
         }
+    }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

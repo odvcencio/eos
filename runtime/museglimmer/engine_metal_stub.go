@@ -34,3 +34,6 @@ func (e *MetalEngine) Generate([]int, GenerateOptions) ([]int, GenerateStats, er
 }
 func (e *MetalEngine) Close() error              { return nil }
 func (e *MetalEngine) SetDrafter(d TokenDrafter) {}
+func (e *MetalEngine) AttachDFlash2GPU(*RealDFlash2Drafter, string) error {
+	return ErrMetalUnavailable
+}

@@ -460,7 +460,8 @@ __device__ __forceinline__ void df_topk_insert(float* vals, int* ids, int k, flo
 // registers, then warp-0 merges the 4 warps' top-K lists per batch row into:
 //   outVals[(b * gridDim.x + blockIdx.x) * k + j]
 //   outIDs [(b * gridDim.x + blockIdx.x) * k + j]
-extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s1(
+template<int MAX_B>
+__device__ __forceinline__ void df_lmhead_topk_s1_impl(
     const unsigned char* __restrict__ codes,
     const unsigned char* __restrict__ scales,
     float scale2,
@@ -469,10 +470,6 @@ extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s1(
     int* __restrict__ outIDs,
     int vocab, int hidden, int batch, int k)
 {
-    if (batch <= 0 || k <= 0) return;
-    if (batch > 15) batch = 15;
-    if (k > 16) k = 16;
-
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int stride = gridDim.x * 4;
@@ -482,15 +479,16 @@ extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s1(
     const bool aligned = ((hidden & 15) == 0) && ((rowBytes & 7) == 0) && ((((size_t)codes) & 7u) == 0u);
     const float negInf = -3.402823466e+38f;
 
-    // Only lane 0 of each warp maintains its local top-K list in registers (15*16 max).
-    // Store in shared memory indexed by [warp][b][j] so registers stay low.
-    __shared__ float smV[4][15][16];
-    __shared__ int smI[4][15][16];
+    __shared__ float smV[4][MAX_B][16];
+    __shared__ int smI[4][MAX_B][16];
     if (lane == 0) {
-        for (int b = 0; b < batch; b++) {
-            for (int j = 0; j < k; j++) {
-                smV[warp][b][j] = negInf;
-                smI[warp][b][j] = 0x7fffffff;
+        #pragma unroll
+        for (int b = 0; b < MAX_B; b++) {
+            if (b < batch) {
+                for (int j = 0; j < k; j++) {
+                    smV[warp][b][j] = negInf;
+                    smI[warp][b][j] = 0x7fffffff;
+                }
             }
         }
     }
@@ -499,9 +497,9 @@ extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s1(
     for (int r = rowStart; r < vocab; r += stride) {
         const unsigned char* cRow = codes + (size_t)r * rowBytes;
         const unsigned char* sRow = scales + (size_t)r * nGroups;
-        float acc[15];
+        float acc[MAX_B];
         #pragma unroll
-        for (int b = 0; b < 15; b++) acc[b] = 0.0f;
+        for (int b = 0; b < MAX_B; b++) acc[b] = 0.0f;
 
         if (aligned && ((((size_t)h) & 15u) == 0u)) {
             const uint2* c8 = (const uint2*)cRow;
@@ -527,17 +525,20 @@ extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s1(
                 const float e13 = df_e2m1((p.y >> 20) & 0xfu);
                 const float e14 = df_e2m1((p.y >> 24) & 0xfu);
                 const float e15 = df_e2m1((p.y >> 28) & 0xfu);
-                for (int b = 0; b < batch; b++) {
-                    const float4* hb4 = (const float4*)(h + (size_t)b * hidden + base);
-                    const float4 v0 = hb4[0];
-                    const float4 v1 = hb4[1];
-                    const float4 v2 = hb4[2];
-                    const float4 v3 = hb4[3];
-                    float gsum = fmaf(e0, v0.x, fmaf(e1, v0.y, fmaf(e2, v0.z, e3 * v0.w)));
-                    gsum = fmaf(e4, v1.x, fmaf(e5, v1.y, fmaf(e6, v1.z, fmaf(e7, v1.w, gsum))));
-                    gsum = fmaf(e8, v2.x, fmaf(e9, v2.y, fmaf(e10, v2.z, fmaf(e11, v2.w, gsum))));
-                    gsum = fmaf(e12, v3.x, fmaf(e13, v3.y, fmaf(e14, v3.z, fmaf(e15, v3.w, gsum))));
-                    acc[b] = fmaf(gsum, sc, acc[b]);
+                #pragma unroll
+                for (int b = 0; b < MAX_B; b++) {
+                    if (b < batch) {
+                        const float4* hb4 = (const float4*)(h + (size_t)b * hidden + base);
+                        const float4 v0 = hb4[0];
+                        const float4 v1 = hb4[1];
+                        const float4 v2 = hb4[2];
+                        const float4 v3 = hb4[3];
+                        float gsum = fmaf(e0, v0.x, fmaf(e1, v0.y, fmaf(e2, v0.z, e3 * v0.w)));
+                        gsum = fmaf(e4, v1.x, fmaf(e5, v1.y, fmaf(e6, v1.z, fmaf(e7, v1.w, gsum))));
+                        gsum = fmaf(e8, v2.x, fmaf(e9, v2.y, fmaf(e10, v2.z, fmaf(e11, v2.w, gsum))));
+                        gsum = fmaf(e12, v3.x, fmaf(e13, v3.y, fmaf(e14, v3.z, fmaf(e15, v3.w, gsum))));
+                        acc[b] = fmaf(gsum, sc, acc[b]);
+                    }
                 }
             }
         } else {
@@ -545,22 +546,25 @@ extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s1(
                 const unsigned char bv = cRow[c >> 1];
                 const unsigned int nib = (c & 1) ? (bv >> 4) : (bv & 0xfu);
                 const float wv = df_e2m1(nib) * df_ue4m3(sRow[c >> 4]);
-                for (int b = 0; b < batch; b++) {
-                    acc[b] = fmaf(wv, h[(size_t)b * hidden + c], acc[b]);
+                #pragma unroll
+                for (int b = 0; b < MAX_B; b++) {
+                    if (b < batch) acc[b] = fmaf(wv, h[(size_t)b * hidden + c], acc[b]);
                 }
             }
         }
 
-        for (int b = 0; b < batch; b++) {
-            float logit = df_warp_sum(acc[b]) * scale2;
-            if (lane == 0) {
-                df_topk_insert(smV[warp][b], smI[warp][b], k, logit, r);
+        #pragma unroll
+        for (int b = 0; b < MAX_B; b++) {
+            if (b < batch) {
+                float logit = df_warp_sum(acc[b]) * scale2;
+                if (lane == 0) {
+                    df_topk_insert(smV[warp][b], smI[warp][b], k, logit, r);
+                }
             }
         }
     }
     __syncthreads();
 
-    // Thread b < batch merges all 4 warps' top-K lists for batch row b.
     if (threadIdx.x < batch) {
         const int b = threadIdx.x;
         float bestV[16];
@@ -582,6 +586,25 @@ extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s1(
             outVals[outOff + j] = bestV[j];
             outIDs[outOff + j] = bestI[j];
         }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s1(
+    const unsigned char* __restrict__ codes,
+    const unsigned char* __restrict__ scales,
+    float scale2,
+    const float* __restrict__ h,
+    float* __restrict__ outVals,
+    int* __restrict__ outIDs,
+    int vocab, int hidden, int batch, int k)
+{
+    if (batch <= 0 || k <= 0) return;
+    if (k > 16) k = 16;
+    if (batch <= 7) {
+        df_lmhead_topk_s1_impl<7>(codes, scales, scale2, h, outVals, outIDs, vocab, hidden, batch, k);
+    } else {
+        if (batch > 15) batch = 15;
+        df_lmhead_topk_s1_impl<15>(codes, scales, scale2, h, outVals, outIDs, vocab, hidden, batch, k);
     }
 }
 

@@ -16,17 +16,23 @@ func TestSpillLookupEligibility(t *testing.T) {
 	if !e.canSpeculate(opts, true) || e.canSpeculate(opts, false) || e.canSpeculate(GenerateOptions{}, true) {
 		t.Fatal("expected opt-in greedy lookup with a resident head")
 	}
-	// No tap access is legal for a host-staged layer.
+	// GPU-native DFlash-2 can draft with host-staged layers when lm_head is resident.
 	opts.Drafter = struct{ TokenDrafter }{}
-	if e.canSpeculate(opts, true) {
-		t.Fatal("DFlash requires resident layers")
+	if !e.canSpeculate(opts, true) {
+		t.Fatal("expected DFlash eligible with resident lm_head")
+	}
+	if e.canSpeculate(opts, false) {
+		t.Fatal("drafter requires greedy decoding")
 	}
 	e.cpuLayers = 0
 	if !e.canSpeculate(opts, true) {
 		t.Fatal("resident drafter disabled")
 	}
-	opts.Drafter = nil
 	e.lmOnGPU = false
+	if e.canSpeculate(opts, true) {
+		t.Fatal("drafter requires a resident language head")
+	}
+	opts.Drafter = nil
 	if e.canSpeculate(opts, true) {
 		t.Fatal("verification requires a resident language head")
 	}

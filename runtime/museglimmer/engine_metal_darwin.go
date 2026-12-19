@@ -1367,10 +1367,12 @@ type MetalEngine struct {
 	seqLen int
 	closed bool
 
-	drafter   TokenDrafter
-	vocab     int
-	logitsBuf []float32
-	stats     GenerateStats
+	drafter    TokenDrafter
+	dflashGPU  *dflash2MetalEngine
+	dflashMask []float32
+	vocab      int
+	logitsBuf  []float32
+	stats      GenerateStats
 }
 
 // OpenMetalEngine loads Muse Glimmer 1.5 NVFP4 weights into Apple Silicon unified memory
@@ -1640,6 +1642,49 @@ func (e *MetalEngine) SetDrafter(d TokenDrafter) {
 	e.drafter = d
 }
 
+// AttachDFlash2GPU uploads a real DFlash-2 assistant into shared Metal unified memory
+// sharing the target engine's MTLDevice, MTLCommandQueue, and lm_head zero-copy.
+// Must be called BEFORE QuantizeINT8 clears raw NVFP4/BF16 weights.
+func (e *MetalEngine) AttachDFlash2GPU(d *RealDFlash2Drafter, mode string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.eng == nil {
+		return fmt.Errorf("dflash2 metal: target engine closed")
+	}
+	if mode == "cpu" {
+		return nil
+	}
+	if mode == "staged" {
+		mode = "gpu" // unified memory on Apple Silicon has no PCIe staging benefit
+	}
+	eng, err := newDFlash2MetalEngine(e.eng.device, e.eng.queue, e.eng.lmHead.codes, e.eng.lmHead.scales, float32(e.eng.lmHead.scale2), d)
+	if err != nil {
+		return err
+	}
+	h := e.cfg.TextConfig.HiddenSize
+	maskTok := d.Config.DFlashConfig.MaskTokenID
+	if maskTok < 0 || maskTok >= e.vocab {
+		eng.Close()
+		return fmt.Errorf("dflash2 metal: invalid mask token ID %d", maskTok)
+	}
+	codes := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.codes), maskTok*(h/2))), h/2)
+	scales := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.scales), maskTok*(h/16))), h/16)
+	mask, err := DequantNVFP4(codes, scales, float32(e.eng.embed.scale2), 1, h)
+	if err != nil {
+		eng.Close()
+		return err
+	}
+	if e.dflashGPU != nil {
+		e.dflashGPU.Close()
+	}
+	e.dflashGPU = eng
+	e.dflashMask = mask
+	e.drafter = d
+	e.stats.DFlashMode = "metal-gpu"
+	e.stats.GPUUsedMiB += float64(eng.MetalBytes()) / (1024 * 1024)
+	return nil
+}
+
 // configureTaps runs under the engine lock. Each requested layer writes into
 // its original list position, including when target IDs are out of order.
 func (e *MetalEngine) configureTaps(d TokenDrafter) ([][]float32, error) {
@@ -1701,9 +1746,17 @@ func (e *MetalEngine) propose(d TokenDrafter, taps [][]float32, row int, history
 	if err != nil {
 		return nil, err
 	}
-	draft, err := proposeWithTarget(d, anchor, taps, history, maxDraft, e.vocab, embed, logits, float32(e.cfg.TextConfig.OutputMultiplier))
-	if err != nil {
-		return nil, err
+	var draft []int
+	if e.dflashGPU != nil && len(e.dflashMask) == h {
+		draft, err = e.dflashGPU.DraftBatch(anchor, e.dflashMask, taps, history[len(history)-1], maxDraft, float32(e.cfg.TextConfig.OutputMultiplier))
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		draft, err = proposeWithTarget(d, anchor, taps, history, maxDraft, e.vocab, embed, logits, float32(e.cfg.TextConfig.OutputMultiplier))
+		if err != nil {
+			return nil, err
+		}
 	}
 	draft = draft[:min(len(draft), maxDraft)]
 	for i, id := range draft {
@@ -2036,6 +2089,10 @@ func (e *MetalEngine) Close() error {
 		return nil
 	}
 	e.closed = true
+	if e.dflashGPU != nil {
+		e.dflashGPU.Close()
+		e.dflashGPU = nil
+	}
 	if e.eng != nil {
 		C.gm_destroy(e.eng)
 		e.eng = nil
