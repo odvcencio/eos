@@ -46,6 +46,7 @@ func runEvalFrontierRun(args []string) error {
 	tasksPath := fs.String("tasks", "", "frontier tasks JSON/JSONL path")
 	vramGiB := fs.Float64("vram-gib", 0, "model VRAM in GiB")
 	maxTokens := fs.Int("max-tokens", 384, "maximum generation tokens per task")
+	concurrency := fs.Int("concurrency", 1, "maximum number of tasks to run concurrently")
 	timeoutRaw := fs.String("timeout", "120", "per-task timeout in seconds or duration")
 	outPath := fs.String("out", "", "write ModelReport JSON to path")
 	jsonOut := fs.Bool("json", false, "print JSON report")
@@ -53,7 +54,7 @@ func runEvalFrontierRun(args []string) error {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: eos eval-frontier run [--endpoint URL] [--model NAME] [--base-model NAME] [--class CLASS] [--mode auto|completion|chat] [--suite SUITE] [--tasks PATH] [--vram-gib GIB] [--max-tokens N] [--timeout SECONDS|DURATION] [--out PATH] [--json]")
+		return fmt.Errorf("usage: eos eval-frontier run [--endpoint URL] [--model NAME] [--base-model NAME] [--class CLASS] [--mode auto|completion|chat] [--suite SUITE] [--tasks PATH] [--vram-gib GIB] [--max-tokens N] [--concurrency N] [--timeout SECONDS|DURATION] [--out PATH] [--json]")
 	}
 	modeNorm := strings.ToLower(strings.TrimSpace(*mode))
 	switch modeNorm {
@@ -74,6 +75,9 @@ func runEvalFrontierRun(args []string) error {
 	if *maxTokens < 1 {
 		return fmt.Errorf("invalid --max-tokens %d: want at least 1", *maxTokens)
 	}
+	if *concurrency < 1 {
+		return fmt.Errorf("invalid --concurrency %d: want at least 1", *concurrency)
+	}
 	if *vramGiB < 0 {
 		return fmt.Errorf("invalid --vram-gib %v: want >= 0", *vramGiB)
 	}
@@ -86,6 +90,7 @@ func runEvalFrontierRun(args []string) error {
 		Class:         strings.TrimSpace(*class),
 		VRAMGiB:       *vramGiB,
 		MaxTokens:     *maxTokens,
+		Concurrency:   *concurrency,
 		Timeout:       timeout,
 	}
 	if strings.TrimSpace(*tasksPath) != "" {

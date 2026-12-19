@@ -10,7 +10,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -49,18 +52,18 @@ func TestDefaultFrontierBaselines(t *testing.T) {
 		he, hePlus, mbpp, mbppPlus float64
 	}
 	expected := map[string]want{
-		"O1 Preview (Sept 2024)":          {96.3, 89.0, 95.5, 80.2},
-		"GPT 4o (Aug 2024)":               {92.7, 87.2, 87.6, 72.2},
-		"Qwen2.5-Coder-32B-Instruct":      {92.1, 87.2, 90.5, 77.0},
-		"DeepSeek-V3 (Nov 2024)":          {91.5, 86.6, 87.6, 73.0},
-		"GPT 4o Mini (July 2024)":         {88.4, 83.5, 85.4, 72.2},
-		"DeepSeek-Coder-V2-Instruct":      {85.4, 82.3, 89.4, 75.1},
-		"CodeQwen1.5-7B-Chat":             {83.5, 78.7, 79.4, 69.0},
-		"OpenCoder-8B-Instruct":           {81.7, 77.4, 82.0, 71.4},
-		"Codestral-22B-v0.1":              {79.9, 73.8, 72.5, 61.9},
-		"Llama3.1-8B-instruct":            {69.5, 62.8, 68.3, 55.6},
-		"DeepSeek-Coder-1.3B-instruct":    {65.9, 60.4, 65.3, 54.8},
-		"Phi-3-mini-4k-instruct":          {64.6, 59.1, 65.9, 54.2},
+		"O1 Preview (Sept 2024)":       {96.3, 89.0, 95.5, 80.2},
+		"GPT 4o (Aug 2024)":            {92.7, 87.2, 87.6, 72.2},
+		"Qwen2.5-Coder-32B-Instruct":   {92.1, 87.2, 90.5, 77.0},
+		"DeepSeek-V3 (Nov 2024)":       {91.5, 86.6, 87.6, 73.0},
+		"GPT 4o Mini (July 2024)":      {88.4, 83.5, 85.4, 72.2},
+		"DeepSeek-Coder-V2-Instruct":   {85.4, 82.3, 89.4, 75.1},
+		"CodeQwen1.5-7B-Chat":          {83.5, 78.7, 79.4, 69.0},
+		"OpenCoder-8B-Instruct":        {81.7, 77.4, 82.0, 71.4},
+		"Codestral-22B-v0.1":           {79.9, 73.8, 72.5, 61.9},
+		"Llama3.1-8B-instruct":         {69.5, 62.8, 68.3, 55.6},
+		"DeepSeek-Coder-1.3B-instruct": {65.9, 60.4, 65.3, 54.8},
+		"Phi-3-mini-4k-instruct":       {64.6, 59.1, 65.9, 54.2},
 	}
 	for model, w := range expected {
 		b, ok := byModel[model]
@@ -230,6 +233,263 @@ func TestEvaluateEndpointHTTPError(t *testing.T) {
 	_, err := EvaluateEndpoint(context.Background(), EvalConfig{BaseURL: srv.URL, ModelName: "eos-test", Tasks: []FrontierTask{{ID: "x", Suite: "bfcl", Prompt: "hi", ExpectedTool: "get_weather"}}, Timeout: 5 * time.Second})
 	if err == nil {
 		t.Fatal("expected HTTP error")
+	}
+}
+
+func TestEvaluateEndpointConcurrentTaskOrderAndLimit(t *testing.T) {
+	const concurrency = 4
+	tasks := make([]FrontierTask, concurrency)
+	responseGates := make([]chan struct{}, concurrency)
+	for i := range tasks {
+		tasks[i] = FrontierTask{
+			ID:               fmt.Sprintf("task-%d", i),
+			Suite:            SuiteBFCL,
+			Mode:             ModeChat,
+			Prompt:           fmt.Sprintf("task-%d", i),
+			ExpectedTool:     fmt.Sprintf("tool-%d", i),
+			ExpectedArgsJSON: fmt.Sprintf(`{"index":%d}`, i),
+		}
+		responseGates[i] = make(chan struct{})
+	}
+	close(responseGates[concurrency-1])
+
+	allRequestsReady := make(chan struct{})
+	responseOrder := make(chan int, concurrency)
+	var inFlight, peakInFlight, requestCount, arrived int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		active := atomic.AddInt32(&inFlight, 1)
+		defer atomic.AddInt32(&inFlight, -1)
+		for peak := atomic.LoadInt32(&peakInFlight); active > peak; peak = atomic.LoadInt32(&peakInFlight) {
+			if atomic.CompareAndSwapInt32(&peakInFlight, peak, active) {
+				break
+			}
+		}
+		atomic.AddInt32(&requestCount, 1)
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("request path = %q", r.URL.Path)
+		}
+		var request struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		if len(request.Messages) == 0 {
+			t.Errorf("request has no messages")
+			return
+		}
+		index, err := strconv.Atoi(strings.TrimPrefix(request.Messages[len(request.Messages)-1].Content, "task-"))
+		if err != nil || index < 0 || index >= concurrency {
+			t.Errorf("unexpected task prompt %q", request.Messages[len(request.Messages)-1].Content)
+			return
+		}
+		if atomic.AddInt32(&arrived, 1) == concurrency {
+			close(allRequestsReady)
+		}
+		select {
+		case <-allRequestsReady:
+		case <-r.Context().Done():
+			return
+		}
+		select {
+		case <-responseGates[index]:
+		case <-r.Context().Done():
+			return
+		}
+		fmt.Fprintf(w, `{"choices":[{"message":{"tool_calls":[{"function":{"name":"tool-%d","arguments":"{\"index\":%d}"}}]}}],"usage":{"completion_tokens":2}}`, index, index)
+		responseOrder <- index
+		if index > 0 {
+			close(responseGates[index-1])
+		}
+	}))
+	defer srv.Close()
+
+	report, err := EvaluateEndpoint(context.Background(), EvalConfig{
+		BaseURL:     srv.URL,
+		ModelName:   "eos-test",
+		Tasks:       tasks,
+		Concurrency: concurrency,
+		Timeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("EvaluateEndpoint: %v", err)
+	}
+	if got := atomic.LoadInt32(&peakInFlight); got <= 1 || got > concurrency {
+		t.Fatalf("peak requests in flight = %d, want 2..%d", got, concurrency)
+	}
+	if got := atomic.LoadInt32(&requestCount); got != concurrency {
+		t.Fatalf("request count = %d, want %d", got, concurrency)
+	}
+	for want := concurrency - 1; want >= 0; want-- {
+		select {
+		case got := <-responseOrder:
+			if got != want {
+				t.Fatalf("endpoint response %d arrived at position %d, want reverse order", got, concurrency-1-want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for endpoint responses")
+		}
+	}
+	if report.BFCLPassRate != 100 {
+		t.Fatalf("BFCLPassRate = %.2f, want 100 with task-ordered results", report.BFCLPassRate)
+	}
+	if report.WallClockSeconds <= 0 || report.WallClockTokensPerSec <= 0 {
+		t.Fatalf("wall-clock timing fields not populated: duration=%.6f throughput=%.6f", report.WallClockSeconds, report.WallClockTokensPerSec)
+	}
+	if got, want := report.WallClockTokensPerSec*report.WallClockSeconds, float64(concurrency*2); math.Abs(got-want) > 0.000001 {
+		t.Fatalf("wall-clock token throughput represents %.6f tokens, want %.0f", got, want)
+	}
+}
+
+func TestEvaluateEndpointConcurrentErrorCancelsRemaining(t *testing.T) {
+	const concurrency = 4
+	const taskCount = 8
+	tasks := make([]FrontierTask, taskCount)
+	for i := range tasks {
+		tasks[i] = FrontierTask{
+			ID:           fmt.Sprintf("task-%d", i),
+			Suite:        SuiteBFCL,
+			Mode:         ModeChat,
+			Prompt:       fmt.Sprintf("task-%d", i),
+			ExpectedTool: "tool",
+		}
+	}
+	allRequestsReady := make(chan struct{})
+	cancelledRequests := make(chan struct{}, concurrency-1)
+	var inFlight, peakInFlight, requestCount int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		active := atomic.AddInt32(&inFlight, 1)
+		defer atomic.AddInt32(&inFlight, -1)
+		for peak := atomic.LoadInt32(&peakInFlight); active > peak; peak = atomic.LoadInt32(&peakInFlight) {
+			if atomic.CompareAndSwapInt32(&peakInFlight, peak, active) {
+				break
+			}
+		}
+		count := atomic.AddInt32(&requestCount, 1)
+		if count == concurrency {
+			close(allRequestsReady)
+		}
+		var request struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		if len(request.Messages) == 0 {
+			t.Errorf("request has no messages")
+			return
+		}
+		select {
+		case <-allRequestsReady:
+		case <-r.Context().Done():
+			return
+		}
+		if request.Messages[len(request.Messages)-1].Content == "task-0" {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		<-r.Context().Done()
+		cancelledRequests <- struct{}{}
+	}))
+	defer srv.Close()
+
+	_, err := EvaluateEndpoint(context.Background(), EvalConfig{
+		BaseURL:     srv.URL,
+		ModelName:   "eos-test",
+		Tasks:       tasks,
+		Concurrency: concurrency,
+		Timeout:     5 * time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("EvaluateEndpoint error = %v, want endpoint error containing boom", err)
+	}
+	if got := atomic.LoadInt32(&requestCount); got >= taskCount || got > concurrency {
+		t.Fatalf("request count after endpoint error = %d, want at most %d and fewer than %d tasks", got, concurrency, taskCount)
+	}
+	for i := 0; i < concurrency-1; i++ {
+		select {
+		case <-cancelledRequests:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d outstanding requests were cancelled", i)
+		}
+	}
+}
+
+func TestEvaluateEndpointConcurrencyOneMatchesSerial(t *testing.T) {
+	const taskCount = 4
+	tasks := make([]FrontierTask, taskCount)
+	for i := range tasks {
+		tasks[i] = FrontierTask{
+			ID:               fmt.Sprintf("task-%d", i),
+			Suite:            SuiteBFCL,
+			Mode:             ModeChat,
+			Prompt:           fmt.Sprintf("task-%d", i),
+			ExpectedTool:     fmt.Sprintf("tool-%d", i),
+			ExpectedArgsJSON: fmt.Sprintf(`{"index":%d}`, i),
+		}
+	}
+	var inFlight, peakInFlight int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		active := atomic.AddInt32(&inFlight, 1)
+		defer atomic.AddInt32(&inFlight, -1)
+		for peak := atomic.LoadInt32(&peakInFlight); active > peak; peak = atomic.LoadInt32(&peakInFlight) {
+			if atomic.CompareAndSwapInt32(&peakInFlight, peak, active) {
+				break
+			}
+		}
+		var request struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		if len(request.Messages) == 0 {
+			t.Errorf("request has no messages")
+			return
+		}
+		index, err := strconv.Atoi(strings.TrimPrefix(request.Messages[len(request.Messages)-1].Content, "task-"))
+		if err != nil || index < 0 || index >= taskCount {
+			t.Errorf("unexpected task prompt %q", request.Messages[len(request.Messages)-1].Content)
+			return
+		}
+		fmt.Fprintf(w, `{"choices":[{"message":{"tool_calls":[{"function":{"name":"tool-%d","arguments":"{\"index\":%d}"}}]}}],"usage":{"completion_tokens":2}}`, index, index)
+	}))
+	defer srv.Close()
+
+	baseConfig := EvalConfig{BaseURL: srv.URL, ModelName: "eos-test", Tasks: tasks, Timeout: 5 * time.Second}
+	serialConfig := baseConfig
+	serialConfig.Concurrency = 1
+	concurrencyOne, err := EvaluateEndpoint(context.Background(), serialConfig)
+	if err != nil {
+		t.Fatalf("EvaluateEndpoint with concurrency 1: %v", err)
+	}
+	if got := atomic.LoadInt32(&peakInFlight); got != 1 {
+		t.Fatalf("peak requests in flight with concurrency 1 = %d, want 1", got)
+	}
+	serial, err := EvaluateEndpoint(context.Background(), baseConfig)
+	if err != nil {
+		t.Fatalf("serial EvaluateEndpoint: %v", err)
+	}
+	if got := atomic.LoadInt32(&peakInFlight); got != 1 {
+		t.Fatalf("peak requests in flight for default serial run = %d, want 1", got)
+	}
+	concurrencyOne.TokensPerSec = 0
+	concurrencyOne.WallClockSeconds = 0
+	concurrencyOne.WallClockTokensPerSec = 0
+	serial.TokensPerSec = 0
+	serial.WallClockSeconds = 0
+	serial.WallClockTokensPerSec = 0
+	if !reflect.DeepEqual(concurrencyOne, serial) {
+		t.Fatalf("concurrency 1 differs from serial result:\nconcurrency 1: %+v\nserial: %+v", concurrencyOne, serial)
 	}
 }
 
