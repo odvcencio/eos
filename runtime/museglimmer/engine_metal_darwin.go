@@ -10,6 +10,8 @@ package museglimmer
 #include <stdlib.h>
 #include <string.h>
 
+enum { gmMaxPrefill = 64, gmMaxVerify = 8, gmMaxTaps = 5 };
+
 typedef struct {
     int available;
     char name[256];
@@ -33,7 +35,9 @@ typedef struct {
     EosGlimmerMetalMat mlpGate, mlpUp, mlpDown;
     void *kCache;
     void *vCache;
-    int isSliding;
+    void *kCodes, *kScales, *vCodes, *vScales;
+    int isSliding, isQ4KV, slots;
+    int tapIndex; // One-based index in the assistant's target layer list.
     float ropeTheta;
 } EosGlimmerMetalLayer;
 
@@ -42,7 +46,7 @@ typedef struct {
     void *queue;
     void *library;
 
-    // 21 compute pipeline states matching runtime/backends/metal/muse_glimmer.metal.
+    // Compute pipelines from runtime/backends/metal/muse_glimmer.metal.
     void *pEmbedDequant;
     void *pEmbedNormPrenorm;
     void *pPostAddPrenorm;
@@ -74,13 +78,15 @@ typedef struct {
     void *pGEMMB8MMA;
     void *pQKVGateB8MMA;
     void *pGateUpSwiGLUB8MMA;
+    void *pGEMMB64MMA, *pQKVGateB64MMA, *pGateUpSwiGLUB64MMA;
+    void *pQKNormRoPEQ4, *pGQASplitQ4Dev, *pQKNormRoPEQ4BatchDev, *pGQAPrefillQ4BatchDev;
     void *dLut256;
     void *dXH;
     int useTuned;
 
     int numLayers;
     int hidden, inter, qDim, kvDim, nQ, nKV, headDim, vocab;
-    int slidingWindow, maxFullSlots, maxRoPEPos;
+    int slidingWindow, maxFullSlots, maxRoPEPos, fullKVBits;
     float preEps, postEps, qkScale, attnScale, outMult, softcap;
 
     EosGlimmerMetalMat embed;
@@ -96,7 +102,9 @@ typedef struct {
     void *dArgmaxVals, *dArgmaxIdx;
     void *dBestID, *dBestVal, *dLMOut;
 
-    // Batched B <= 8 prefill / speculative verify scratch.
+    // Up to 64 prefill rows, with at most 8 LM-head or speculative rows.
+    void *dTaps; // [target layer, verification row, hidden]
+    int captureTaps;
     void *dBX, *dBNorm, *dBOutH, *dBOutQ, *dBOutK, *dBOutV, *dBOutGate, *dBAttn, *dBAct;
     void *dBLMOut, *dTokenIDs, *dVerifyState; // [basePos, validB]
     void *dArgmaxBS1Vals, *dArgmaxBS1Idx, *dBestIDs;
@@ -138,6 +146,7 @@ static int gm_query_info(EosGlimmerMetalInfo *out) {
 
 static void* gm_alloc_shared(EosGlimmerMetalEngine *e, size_t bytes, const void *src, char **err) {
     @autoreleasepool {
+        if (err && *err) return NULL;
         if (bytes == 0) bytes = 16;
         id<MTLDevice> dev = (__bridge id<MTLDevice>)e->device;
         id<MTLBuffer> buf = src
@@ -187,6 +196,8 @@ static void gm_destroy(EosGlimmerMetalEngine *e) {
                 gm_free_mat(&l->mlpGate); gm_free_mat(&l->mlpUp); gm_free_mat(&l->mlpDown);
                 gm_release(l->kCache);
                 gm_release(l->vCache);
+                gm_release(l->kCodes); gm_release(l->kScales);
+                gm_release(l->vCodes); gm_release(l->vScales);
             }
             free(e->layers);
         }
@@ -206,7 +217,7 @@ static void gm_destroy(EosGlimmerMetalEngine *e) {
         gm_release(e->dBOutGate); gm_release(e->dBAttn); gm_release(e->dBAct);
         gm_release(e->dBLMOut); gm_release(e->dTokenIDs); gm_release(e->dVerifyState);
         gm_release(e->dArgmaxBS1Vals); gm_release(e->dArgmaxBS1Idx); gm_release(e->dBestIDs);
-        gm_release(e->dNullW);
+        gm_release(e->dNullW); gm_release(e->dTaps);
 
         gm_release(e->pEmbedDequant); gm_release(e->pEmbedNormPrenorm); gm_release(e->pPostAddPrenorm);
         gm_release(e->pGEMV); gm_release(e->pQKVGateGEMV); gm_release(e->pGateUpSwiGLUGEMV);
@@ -219,6 +230,9 @@ static void gm_destroy(EosGlimmerMetalEngine *e) {
         gm_release(e->pF32ToF16); gm_release(e->pGEMVH); gm_release(e->pQKVGateGEMVH);
         gm_release(e->pGateUpSwiGLUGEMVH); gm_release(e->pLMHeadS1H);
         gm_release(e->pGEMMB8MMA); gm_release(e->pQKVGateB8MMA); gm_release(e->pGateUpSwiGLUB8MMA);
+        gm_release(e->pGEMMB64MMA); gm_release(e->pQKVGateB64MMA); gm_release(e->pGateUpSwiGLUB64MMA);
+        gm_release(e->pQKNormRoPEQ4); gm_release(e->pGQASplitQ4Dev);
+        gm_release(e->pQKNormRoPEQ4BatchDev); gm_release(e->pGQAPrefillQ4BatchDev);
         gm_release(e->dLut256); gm_release(e->dXH);
 
         gm_release(e->library);
@@ -230,7 +244,7 @@ static void gm_destroy(EosGlimmerMetalEngine *e) {
 
 static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
                                         int hidden, int inter, int nQ, int nKV, int headDim, int vocab,
-                                        int slidingWindow, int maxFullSlots, int maxRoPEPos,
+                                        int slidingWindow, int maxFullSlots, int maxRoPEPos, int fullKVBits,
                                         float preEps, float postEps, float qkScale,
                                         float outMult, float softcap, char **err) {
     @autoreleasepool {
@@ -267,6 +281,7 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
         e->vocab = vocab;
         e->slidingWindow = slidingWindow;
         e->maxFullSlots = maxFullSlots;
+        e->fullKVBits = fullKVBits;
         e->maxRoPEPos = maxRoPEPos;
         e->preEps = preEps; e->postEps = postEps;
         e->qkScale = qkScale;
@@ -304,6 +319,13 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             {"glimmer_metal_nvfp4_gemm_b8_mma", &e->pGEMMB8MMA},
             {"glimmer_metal_nvfp4_qkv_gate_b8_mma", &e->pQKVGateB8MMA},
             {"glimmer_metal_nvfp4_gate_up_swiglu_b8_mma", &e->pGateUpSwiGLUB8MMA},
+            {"glimmer_metal_nvfp4_gemm_b64_mma", &e->pGEMMB64MMA},
+            {"glimmer_metal_nvfp4_qkv_gate_b64_mma", &e->pQKVGateB64MMA},
+            {"glimmer_metal_nvfp4_gate_up_swiglu_b64_mma", &e->pGateUpSwiGLUB64MMA},
+            {"glimmer_metal_qk_norm_rope_kv_append_q4", &e->pQKNormRoPEQ4},
+            {"glimmer_metal_gqa_decode_split_q4_dev", &e->pGQASplitQ4Dev},
+            {"glimmer_metal_qk_norm_rope_kv_append_q4_batch_dev", &e->pQKNormRoPEQ4BatchDev},
+            {"glimmer_metal_gqa_prefill_gate_q4_batch_dev", &e->pGQAPrefillQ4BatchDev},
         };
         for (size_t i = 0; i < sizeof(psoSpecs)/sizeof(psoSpecs[0]); ++i) {
             *psoSpecs[i].dst = gm_make_pso(dev, lib, psoSpecs[i].name, err);
@@ -315,7 +337,7 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
 
         const int splits = 32;
         const int lmGrid = 1024;
-        const int maxB = 8;
+        const int maxB = gmMaxPrefill;
         const int bArgGrid = 64;
 
         e->dX = gm_alloc_shared(e, (size_t)hidden * 4, NULL, err);
@@ -346,12 +368,12 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
         e->dBOutGate = gm_alloc_shared(e, (size_t)maxB * e->qDim * 4, NULL, err);
         e->dBAttn = gm_alloc_shared(e, (size_t)maxB * e->qDim * 4, NULL, err);
         e->dBAct = gm_alloc_shared(e, (size_t)maxB * inter * 4, NULL, err);
-        e->dBLMOut = gm_alloc_shared(e, (size_t)maxB * vocab * 4, NULL, err);
+        e->dBLMOut = gm_alloc_shared(e, (size_t)gmMaxVerify * vocab * 4, NULL, err);
         e->dTokenIDs = gm_alloc_shared(e, (size_t)maxB * sizeof(int), NULL, err);
         e->dVerifyState = gm_alloc_shared(e, 2 * sizeof(int), NULL, err);
-        e->dArgmaxBS1Vals = gm_alloc_shared(e, (size_t)maxB * bArgGrid * 4, NULL, err);
-        e->dArgmaxBS1Idx = gm_alloc_shared(e, (size_t)maxB * bArgGrid * 4, NULL, err);
-        e->dBestIDs = gm_alloc_shared(e, (size_t)maxB * sizeof(int), NULL, err);
+        e->dArgmaxBS1Vals = gm_alloc_shared(e, (size_t)gmMaxVerify * bArgGrid * 4, NULL, err);
+        e->dArgmaxBS1Idx = gm_alloc_shared(e, (size_t)gmMaxVerify * bArgGrid * 4, NULL, err);
+        e->dBestIDs = gm_alloc_shared(e, (size_t)gmMaxVerify * sizeof(int), NULL, err);
         e->dNullW = gm_alloc_shared(e, 16, NULL, err);
         {
             static const float e2m1[16] = {0,0.5f,1,1.5f,2,3,4,6,-0.0f,-0.5f,-1,-1.5f,-2,-3,-4,-6};
@@ -367,7 +389,7 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             e->dXH = gm_alloc_shared(e, (size_t)maxB * (size_t)maxDim * 2, NULL, err);
             e->useTuned = ((hidden % 64 == 0) && (inter % 64 == 0) && (e->qDim % 64 == 0) && (e->kvDim % 64 == 0)) ? 1 : 0;
         }
-        if (!e->dX || !e->dNorm || !e->dLMOut || !e->dBLMOut || !e->dBestIDs || !e->dLut256 || !e->dXH) {
+        if (*err) {
             gm_destroy(e);
             return NULL;
         }
@@ -396,13 +418,49 @@ static int gm_set_layer_meta(EosGlimmerMetalEngine *e, int li,
     l->postAttnNorm = gm_alloc_shared(e, nBytes, paN, err);
     l->preFFNNorm = gm_alloc_shared(e, nBytes, pfN, err);
     l->postFFNNorm = gm_alloc_shared(e, nBytes, pffN, err);
-    int slots = isSliding ? e->slidingWindow : e->maxFullSlots;
-    size_t kvBytes = (size_t)slots * e->kvDim * 2;
-    l->kCache = gm_alloc_shared(e, kvBytes, NULL, err);
-    l->vCache = gm_alloc_shared(e, kvBytes, NULL, err);
+    // A whole batch appends before attention starts. Keep the oldest key
+    // required by its first query live until the last row has been written.
+    l->slots = isSliding ? e->slidingWindow + gmMaxPrefill - 1 : e->maxFullSlots;
     l->isSliding = isSliding;
+    l->isQ4KV = !isSliding && e->fullKVBits == 4;
     l->ropeTheta = ropeTheta;
-    return (l->inNorm && l->postAttnNorm && l->preFFNNorm && l->postFFNNorm && l->kCache && l->vCache) ? 0 : 1;
+    if (l->isQ4KV) {
+        size_t heads = (size_t)l->slots * e->nKV;
+        l->kCodes = gm_alloc_shared(e, heads * 64, NULL, err);
+        l->vCodes = gm_alloc_shared(e, heads * 64, NULL, err);
+        l->kScales = gm_alloc_shared(e, heads * 8 * sizeof(uint16_t), NULL, err);
+        l->vScales = gm_alloc_shared(e, heads * 8 * sizeof(uint16_t), NULL, err);
+    } else {
+        size_t kvBytes = (size_t)l->slots * e->kvDim * 2;
+        l->kCache = gm_alloc_shared(e, kvBytes, NULL, err);
+        l->vCache = gm_alloc_shared(e, kvBytes, NULL, err);
+    }
+    return *err != NULL;
+}
+
+static void *gm_contents(void *buffer) {
+    return [(__bridge id<MTLBuffer>)buffer contents];
+}
+
+// Save every verification row so a rejected suffix never becomes the next
+// proposal's context. The caller selects the last committed row after scoring.
+static id<MTLComputeCommandEncoder> gm_capture_tap(EosGlimmerMetalEngine *e,
+        id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc,
+        int tapIndex, void *residual, int rows, char **err) {
+    [enc endEncoding];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) {
+        *err = gm_dup_msg("Metal tap blit encoder failed");
+        return nil;
+    }
+    size_t rowBytes = (size_t)e->hidden * sizeof(float);
+    [blit copyFromBuffer:(__bridge id<MTLBuffer>)residual sourceOffset:0
+                toBuffer:(__bridge id<MTLBuffer>)e->dTaps
+       destinationOffset:(tapIndex - 1) * gmMaxVerify * rowBytes size:rows * rowBytes];
+    [blit endEncoding];
+    id<MTLComputeCommandEncoder> next = [cb computeCommandEncoder];
+    if (!next) *err = gm_dup_msg("Metal compute encoder after tap failed");
+    return next;
 }
 
 static void gm_f32_to_f16(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalEngine *e,
@@ -416,8 +474,45 @@ static void gm_f32_to_f16(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalEngin
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
-// Single Objective-C call, single MTLCommandBuffer, single serial MTLComputeCommandEncoder
-// for ALL 52 layers + lm_head (Metal's zero-CGo-overhead equivalent of CUDA Graph!).
+// The single-token and batch append kernels use the same bindings. The
+// packed kernels replace the two sliding-window arguments with scale arrays.
+static void gm_append_kv(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalEngine *e,
+                         EosGlimmerMetalLayer *l, int batch) {
+    const int batched = batch > 0;
+    void *pso = batched ? (l->isQ4KV ? e->pQKNormRoPEQ4BatchDev : e->pQKNormRoPEBatchDev)
+                        : (l->isQ4KV ? e->pQKNormRoPEQ4 : e->pQKNormRoPEDev);
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(batched ? e->dBOutQ : e->dOutQ) offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(batched ? e->dBOutK : e->dOutK) offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(batched ? e->dBOutV : e->dOutV) offset:0 atIndex:2];
+    if (l->isQ4KV) {
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->kCodes offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->kScales offset:0 atIndex:4];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->vCodes offset:0 atIndex:5];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->vScales offset:0 atIndex:6];
+    } else {
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:4];
+        [enc setBytes:&l->isSliding length:4 atIndex:12];
+        [enc setBytes:&e->slidingWindow length:4 atIndex:13];
+    }
+    const NSUInteger extra = l->isQ4KV ? 2 : 0;
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->ropeTable offset:0 atIndex:5+extra];
+    [enc setBytes:&e->maxRoPEPos length:4 atIndex:6+extra];
+    [enc setBytes:&e->nQ length:4 atIndex:7+extra];
+    [enc setBytes:&e->nKV length:4 atIndex:8+extra];
+    [enc setBytes:&e->headDim length:4 atIndex:9+extra];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(batched ? e->dVerifyState : e->dState) offset:0 atIndex:10+extra];
+    [enc setBytes:&l->slots length:4 atIndex:11+extra];
+    [enc setBytes:&l->ropeTheta length:4 atIndex:14];
+    [enc setBytes:&e->qkScale length:4 atIndex:15];
+    [enc setBytes:&e->preEps length:4 atIndex:16];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->nQ + e->nKV), batched ? batch : 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+// A single command buffer covers the entire token, including optional tap copies.
 static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int greedy,
                           int *outBestID, float *outLogits, char **err) {
     @autoreleasepool {
@@ -437,8 +532,8 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
         const int H = e->hidden, I = e->inter, Q = e->qDim, KV = e->kvDim, V = e->vocab;
         const int nQ = e->nQ, nKV = e->nKV, hd = e->headDim;
         const int one = 1, zero = 0, splits = 32, lmGrid = 1024;
-        const int maxRoPE = e->maxRoPEPos, maxSlots = e->maxFullSlots, sw = e->slidingWindow;
-        const float preEps = e->preEps, postEps = e->postEps, qkScale = e->qkScale, attnScale = e->attnScale;
+        const int sw = e->slidingWindow;
+        const float preEps = e->preEps, postEps = e->postEps, attnScale = e->attnScale;
         const float outMult = e->outMult, softcap = e->softcap;
 
         // 1) Direct GPU NVFP4 embedding lookup.
@@ -465,6 +560,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
 
         for (int li = 0; li < e->numLayers; ++li) {
             EosGlimmerMetalLayer *l = &e->layers[li];
+            const int maxSlots = l->slots;
 
             // Fused Q+K+V+Gate GEMV
             if (e->useTuned) {
@@ -518,44 +614,32 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // Zero-barrier 1-simdgroup QK-norm + RoPE + FP16 KV append
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKNormRoPEDev];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutQ offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutK offset:0 atIndex:1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutV offset:0 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:4];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->ropeTable offset:0 atIndex:5];
-            [enc setBytes:&maxRoPE length:4 atIndex:6];
-            [enc setBytes:&nQ length:4 atIndex:7];
-            [enc setBytes:&nKV length:4 atIndex:8];
-            [enc setBytes:&hd length:4 atIndex:9];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dState offset:0 atIndex:10];
-            [enc setBytes:&maxSlots length:4 atIndex:11];
-            [enc setBytes:&l->isSliding length:4 atIndex:12];
-            [enc setBytes:&sw length:4 atIndex:13];
-            [enc setBytes:&l->ropeTheta length:4 atIndex:14];
-            [enc setBytes:&qkScale length:4 atIndex:15];
-            [enc setBytes:&preEps length:4 atIndex:16];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nQ + nKV), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_append_kv(enc, e, l, 0);
 
             // Split-KV Flash-Decoding (256 TGs, 4 Q heads/TG, zero barriers)
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQASplitDev];
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)(l->isQ4KV ? e->pGQASplitQ4Dev : e->pGQASplitDev)];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutQ offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:4];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitO offset:0 atIndex:5];
-            [enc setBytes:&nQ length:4 atIndex:6];
-            [enc setBytes:&nKV length:4 atIndex:7];
-            [enc setBytes:&hd length:4 atIndex:8];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dState offset:0 atIndex:9];
-            [enc setBytes:&splits length:4 atIndex:10];
-            [enc setBytes:&maxSlots length:4 atIndex:11];
-            [enc setBytes:&l->isSliding length:4 atIndex:12];
-            [enc setBytes:&sw length:4 atIndex:13];
+            if (l->isQ4KV) {
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->kCodes offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->kScales offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->vCodes offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->vScales offset:0 atIndex:4];
+            } else {
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:2];
+                [enc setBytes:&l->isSliding length:4 atIndex:12];
+                [enc setBytes:&sw length:4 atIndex:13];
+            }
+            const NSUInteger extra = l->isQ4KV ? 2 : 0;
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:3+extra];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:4+extra];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitO offset:0 atIndex:5+extra];
+            [enc setBytes:&nQ length:4 atIndex:6+extra];
+            [enc setBytes:&nKV length:4 atIndex:7+extra];
+            [enc setBytes:&hd length:4 atIndex:8+extra];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dState offset:0 atIndex:9+extra];
+            [enc setBytes:&splits length:4 atIndex:10+extra];
+            [enc setBytes:&maxSlots length:4 atIndex:11+extra];
             [enc setBytes:&attnScale length:4 atIndex:14];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)splits, (NSUInteger)((nQ + 3) / 4), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -685,6 +769,10 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             [enc setBytes:&nextAddOne length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (e->captureTaps && l->tapIndex) {
+                enc = gm_capture_tap(e, cb, enc, l->tapIndex, e->dX, 1, err);
+                if (!enc) return 1;
+            }
         }
 
         if (greedy) {
@@ -752,11 +840,14 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
     }
 }
 
-// Single Objective-C call, single MTLCommandBuffer, single serial MTLComputeCommandEncoder
-// for batched B<=8 weight-stationary prefill / speculative verification!
+// Prefill may skip the output head. Verification produces one prediction per row.
 static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tokens, int B,
                            int runLMHead, int *outBestIDs, char **err) {
     @autoreleasepool {
+        if (B < 1 || B > gmMaxPrefill || (B > gmMaxVerify && (runLMHead || !e->useTuned))) {
+            *err = gm_dup_msg("unsupported Metal prefill or verification batch");
+            return 1;
+        }
         int *vs = (int*)[(__bridge id<MTLBuffer>)e->dVerifyState contents];
         vs[0] = basePos;
         vs[1] = B;
@@ -774,8 +865,13 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
         const int H = e->hidden, I = e->inter, Q = e->qDim, KV = e->kvDim, V = e->vocab;
         const int nQ = e->nQ, nKV = e->nKV, hd = e->headDim;
         const int one = 1, zero = 0, bArgGrid = 64;
-        const int maxRoPE = e->maxRoPEPos, maxSlots = e->maxFullSlots, sw = e->slidingWindow;
-        const float preEps = e->preEps, postEps = e->postEps, qkScale = e->qkScale, attnScale = e->attnScale;
+        const int sw = e->slidingWindow;
+        const float preEps = e->preEps, postEps = e->postEps, attnScale = e->attnScale;
+
+        const NSUInteger tiles = (NSUInteger)((B + 7) / 8);
+        void *gemm = B > gmMaxVerify ? e->pGEMMB64MMA : e->pGEMMB8MMA;
+        void *qkv = B > gmMaxVerify ? e->pQKVGateB64MMA : e->pQKVGateB8MMA;
+        void *gateUp = B > gmMaxVerify ? e->pGateUpSwiGLUB64MMA : e->pGateUpSwiGLUB8MMA;
 
         // Direct GPU batched embed lookup.
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedDequantBatch];
@@ -804,6 +900,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
 
         for (int li = 0; li < e->numLayers; ++li) {
             EosGlimmerMetalLayer *l = &e->layers[li];
+            const int maxSlots = l->slots;
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:0];
@@ -818,7 +915,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
 
             if (e->useTuned) {
                 gm_f32_to_f16(enc, e, e->dBNorm, B * H);
-                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVGateB8MMA];
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)qkv];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->q.scales offset:0 atIndex:1];
                 [enc setBytes:&l->q.scale2 length:4 atIndex:2];
@@ -841,7 +938,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
                 [enc setBytes:&H length:4 atIndex:19];
                 [enc setBytes:&B length:4 atIndex:20];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:21];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV) / 64), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV) / 64), tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVGateB8];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
@@ -869,47 +966,36 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
             }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKNormRoPEBatchDev];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutK offset:0 atIndex:1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutV offset:0 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:4];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->ropeTable offset:0 atIndex:5];
-            [enc setBytes:&maxRoPE length:4 atIndex:6];
-            [enc setBytes:&nQ length:4 atIndex:7];
-            [enc setBytes:&nKV length:4 atIndex:8];
-            [enc setBytes:&hd length:4 atIndex:9];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dVerifyState offset:0 atIndex:10];
-            [enc setBytes:&maxSlots length:4 atIndex:11];
-            [enc setBytes:&l->isSliding length:4 atIndex:12];
-            [enc setBytes:&sw length:4 atIndex:13];
-            [enc setBytes:&l->ropeTheta length:4 atIndex:14];
-            [enc setBytes:&qkScale length:4 atIndex:15];
-            [enc setBytes:&preEps length:4 atIndex:16];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nQ + nKV), (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_append_kv(enc, e, l, B);
 
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQAPrefillBatchDev];
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)(l->isQ4KV ? e->pGQAPrefillQ4BatchDev : e->pGQAPrefillBatchDev)];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
-            [enc setBytes:&nQ length:4 atIndex:5];
-            [enc setBytes:&nKV length:4 atIndex:6];
-            [enc setBytes:&hd length:4 atIndex:7];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dVerifyState offset:0 atIndex:8];
-            [enc setBytes:&maxSlots length:4 atIndex:9];
-            [enc setBytes:&l->isSliding length:4 atIndex:10];
-            [enc setBytes:&sw length:4 atIndex:11];
+            if (l->isQ4KV) {
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->kCodes offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->kScales offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->vCodes offset:0 atIndex:4];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->vScales offset:0 atIndex:5];
+            } else {
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:3];
+                [enc setBytes:&l->isSliding length:4 atIndex:10];
+                [enc setBytes:&sw length:4 atIndex:11];
+            }
+            const NSUInteger extra = l->isQ4KV ? 2 : 0;
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4+extra];
+            [enc setBytes:&nQ length:4 atIndex:5+extra];
+            [enc setBytes:&nKV length:4 atIndex:6+extra];
+            [enc setBytes:&hd length:4 atIndex:7+extra];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dVerifyState offset:0 atIndex:8+extra];
+            [enc setBytes:&maxSlots length:4 atIndex:9+extra];
             [enc setBytes:&attnScale length:4 atIndex:12];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             if (e->useTuned) {
                 gm_f32_to_f16(enc, e, e->dBAttn, B * Q);
-                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8MMA];
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->o.scales offset:0 atIndex:1];
                 [enc setBytes:&l->o.scale2 length:4 atIndex:2];
@@ -919,7 +1005,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
                 [enc setBytes:&Q length:4 atIndex:6];
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
@@ -956,7 +1042,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
 
             if (e->useTuned) {
                 gm_f32_to_f16(enc, e, e->dBNorm, B * H);
-                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpSwiGLUB8MMA];
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gateUp];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.scales offset:0 atIndex:1];
                 [enc setBytes:&l->mlpGate.scale2 length:4 atIndex:2];
@@ -969,7 +1055,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
                 [enc setBytes:&H length:4 atIndex:9];
                 [enc setBytes:&B length:4 atIndex:10];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:11];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 31) / 32), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 31) / 32), tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpSwiGLUB8];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
@@ -989,7 +1075,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
 
             if (e->useTuned) {
                 gm_f32_to_f16(enc, e, e->dBAct, B * I);
-                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8MMA];
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.scales offset:0 atIndex:1];
                 [enc setBytes:&l->mlpDown.scale2 length:4 atIndex:2];
@@ -999,7 +1085,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
                 [enc setBytes:&I length:4 atIndex:6];
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
@@ -1022,6 +1108,10 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
             [enc setBytes:&postEps length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (runLMHead && e->captureTaps && l->tapIndex) {
+                enc = gm_capture_tap(e, cb, enc, l->tapIndex, e->dBX, B, err);
+                if (!enc) return 1;
+            }
         }
 
         if (runLMHead) {
@@ -1038,7 +1128,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
 
             if (e->useTuned) {
                 gm_f32_to_f16(enc, e, e->dBNorm, B * H);
-                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8MMA];
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
                 [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
@@ -1108,7 +1198,10 @@ import (
 	"m31labs.dev/eos/runtime/backends/metal"
 )
 
-const metalMaxBatch = 8
+const (
+	metalMaxBatch   = int(C.gmMaxVerify)
+	metalMaxPrefill = int(C.gmMaxPrefill)
+)
 
 // ErrMetalUnavailable indicates Apple Silicon Metal is unavailable on this host.
 var ErrMetalUnavailable = errors.New("museglimmer: Apple Silicon Metal unavailable")
@@ -1236,7 +1329,7 @@ func takeCErr(ce *C.char) error {
 }
 
 // MetalEngine runs Muse Glimmer 1.5 NVFP4 weights natively on Apple Silicon Metal
-// using zero-copy MTLResourceStorageModeShared unified memory and single-encoder dispatch.
+// using shared buffers and one command buffer per step.
 type MetalEngine struct {
 	mu     sync.Mutex
 	cfg    Config
@@ -1245,15 +1338,21 @@ type MetalEngine struct {
 	seqLen int
 	closed bool
 
-	slidingWindow int
-	vocab         int
-	logitsBuf     []float32
-	stats         GenerateStats
+	drafter   TokenDrafter
+	vocab     int
+	logitsBuf []float32
+	stats     GenerateStats
 }
 
 // OpenMetalEngine loads Muse Glimmer 1.5 NVFP4 weights into Apple Silicon unified memory
-// and compiles all 21 Metal 3.1 compute pipelines upfront.
+// and compiles the Metal compute pipelines upfront.
 func OpenMetalEngine(modelDir string, vramCapGiB float64, fullKVBits int) (*MetalEngine, error) {
+	return OpenMetalEngineWithOptions(modelDir, SM120Options{VRAMCapGiB: vramCapGiB, FullKVBits: fullKVBits})
+}
+
+// OpenMetalEngineWithOptions accepts the shared context, precision and prefill
+// options. Apple Silicon uses unified memory and a maximum prefill tile of 64.
+func OpenMetalEngineWithOptions(modelDir string, opts SM120Options) (*MetalEngine, error) {
 	loadStart := time.Now()
 	info, err := QueryMetalHardware()
 	if err != nil {
@@ -1263,11 +1362,40 @@ func OpenMetalEngine(modelDir string, vramCapGiB float64, fullKVBits int) (*Meta
 	if err != nil {
 		return nil, err
 	}
-	sw := cfg.TextConfig.SlidingWindow
+	tc := cfg.TextConfig
+	if tc.HeadDim != 128 || tc.NumKeyValueHeads < 1 || tc.NumAttentionHeads < 1 ||
+		tc.NumAttentionHeads%tc.NumKeyValueHeads != 0 || tc.NumHiddenLayers < 1 ||
+		tc.HiddenSize < 16 || tc.HiddenSize%16 != 0 || tc.IntermediateSize < 16 ||
+		tc.IntermediateSize%16 != 0 || tc.VocabSize < 1 {
+		return nil, fmt.Errorf("museglimmer metal: unsupported attention or projection geometry")
+	}
+	sw := tc.SlidingWindow
 	if sw <= 0 {
 		sw = 2048
 	}
-	maxFull := 2048
+	fullKVBits := opts.FullKVBits
+	if fullKVBits == 0 {
+		fullKVBits = 4
+	}
+	if fullKVBits != 4 && fullKVBits != 16 {
+		return nil, fmt.Errorf("museglimmer metal: full KV precision must be 4 or 16")
+	}
+	maxFull := opts.MaxFullSlots
+	if maxFull <= 0 {
+		maxFull = 2048
+		if fullKVBits == 4 {
+			maxFull = 32768
+			if info.UnifiedMemoryBytes >= 32<<30 {
+				maxFull = 131072
+			}
+		}
+	}
+	if tc.MaxPositionEmbeddings > 0 {
+		maxFull = min(maxFull, tc.MaxPositionEmbeddings)
+	}
+	if maxFull > math.MaxInt32/(tc.NumKeyValueHeads*tc.HeadDim) || sw > math.MaxInt32/(tc.NumKeyValueHeads*tc.HeadDim)-metalMaxPrefill {
+		return nil, fmt.Errorf("museglimmer metal: context exceeds kernel index range")
+	}
 	maxRoPE := sw
 	if maxRoPE < 2048 {
 		maxRoPE = 2048
@@ -1294,7 +1422,7 @@ func OpenMetalEngine(modelDir string, vramCapGiB float64, fullKVBits int) (*Meta
 		C.int(cfg.TextConfig.HiddenSize), C.int(cfg.TextConfig.IntermediateSize),
 		C.int(cfg.TextConfig.NumAttentionHeads), C.int(cfg.TextConfig.NumKeyValueHeads),
 		C.int(cfg.TextConfig.HeadDim), C.int(cfg.TextConfig.VocabSize),
-		C.int(sw), C.int(maxFull), C.int(maxRoPE),
+		C.int(sw), C.int(maxFull), C.int(maxRoPE), C.int(fullKVBits),
 		C.float(preEps), C.float(postEps), C.float(qkScale),
 		C.float(outMult), C.float(softcap), &cerr)
 	if ce == nil {
@@ -1302,12 +1430,11 @@ func OpenMetalEngine(modelDir string, vramCapGiB float64, fullKVBits int) (*Meta
 	}
 
 	e := &MetalEngine{
-		cfg:           cfg,
-		info:          info,
-		eng:           ce,
-		slidingWindow: sw,
-		vocab:         cfg.TextConfig.VocabSize,
-		logitsBuf:     make([]float32, cfg.TextConfig.VocabSize),
+		cfg:       cfg,
+		info:      info,
+		eng:       ce,
+		vocab:     cfg.TextConfig.VocabSize,
+		logitsBuf: make([]float32, cfg.TextConfig.VocabSize),
 	}
 
 	store, err := OpenSafetensorsDir(modelDir)
@@ -1333,6 +1460,10 @@ func OpenMetalEngine(modelDir string, vramCapGiB float64, fullKVBits int) (*Meta
 	if err != nil {
 		_ = e.Close()
 		return nil, err
+	}
+	if embed.rows != tc.VocabSize || embed.cols != tc.HiddenSize {
+		_ = e.Close()
+		return nil, fmt.Errorf("museglimmer metal: token embedding shape %dx%d, want %dx%d", embed.rows, embed.cols, tc.VocabSize, tc.HiddenSize)
 	}
 	if err := uploadMat(&e.eng.embed, embed); err != nil {
 		_ = e.Close()
@@ -1447,7 +1578,18 @@ func OpenMetalEngine(modelDir string, vramCapGiB float64, fullKVBits int) (*Meta
 		}
 	}
 
+	prefill := opts.PrefillBatch
+	if prefill <= 0 {
+		prefill = metalMaxPrefill
+	}
+	prefill = min(max(prefill, metalMaxBatch), metalMaxPrefill)
+	if e.eng.useTuned == 0 {
+		prefill = metalMaxBatch
+	}
 	e.stats = GenerateStats{
+		FullKVBits:    fullKVBits,
+		MaxFullSlots:  maxFull,
+		PrefillBatch:  prefill,
 		DeviceName:    info.DeviceName,
 		GPULayers:     nL,
 		CPULayers:     0,
@@ -1462,6 +1604,75 @@ func OpenMetalEngine(modelDir string, vramCapGiB float64, fullKVBits int) (*Meta
 func (e *MetalEngine) Config() Config       { return e.cfg }
 func (e *MetalEngine) Stats() GenerateStats { return e.stats }
 
+// SetDrafter installs the default greedy proposer. A per-request drafter takes precedence.
+func (e *MetalEngine) SetDrafter(d TokenDrafter) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.drafter = d
+}
+
+// configureTaps runs under the engine lock. Each requested layer writes into
+// its original list position, including when target IDs are out of order.
+func (e *MetalEngine) configureTaps(d TokenDrafter) ([][]float32, error) {
+	ids := d.TargetLayerIDs()
+	if len(ids) > int(C.gmMaxTaps) {
+		return nil, fmt.Errorf("Metal drafter requests %d taps, limit is %d", len(ids), C.gmMaxTaps)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	layers := unsafe.Slice(e.eng.layers, e.cfg.TextConfig.NumHiddenLayers)
+	for i := range layers {
+		layers[i].tapIndex = 0
+	}
+	h := e.cfg.TextConfig.HiddenSize
+	taps := make([][]float32, len(ids))
+	for i, id := range ids {
+		if id < 0 || id >= len(layers) || layers[id].tapIndex != 0 {
+			return nil, fmt.Errorf("invalid or duplicate Metal drafter layer %d", id)
+		}
+		layers[id].tapIndex = C.int(i + 1)
+		taps[i] = make([]float32, h)
+	}
+	if e.eng.dTaps == nil {
+		var cerr *C.char
+		e.eng.dTaps = C.gm_alloc_shared(e.eng, C.size_t(int(C.gmMaxTaps)*metalMaxBatch*h*4), nil, &cerr)
+		if e.eng.dTaps == nil {
+			return nil, takeCErr(cerr)
+		}
+	}
+	e.eng.captureTaps = 1
+	return taps, nil
+}
+
+// The anchor is the newly emitted token's input embedding. Its predecessor's
+// residuals are read only after the Metal command buffer has completed.
+func (e *MetalEngine) propose(d TokenDrafter, taps [][]float32, row int, history []int, maxDraft int) []int {
+	h := e.cfg.TextConfig.HiddenSize
+	for i, tap := range taps {
+		ptr := unsafe.Add(C.gm_contents(e.eng.dTaps), (i*metalMaxBatch+row)*h*4)
+		copy(tap, unsafe.Slice((*float32)(ptr), h))
+	}
+	token := history[len(history)-1]
+	if token < 0 || token >= e.vocab {
+		return nil
+	}
+	codes := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.codes), token*(h/2))), h/2)
+	scales := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.scales), token*(h/16))), h/16)
+	anchor, err := DequantNVFP4(codes, scales, float32(e.eng.embed.scale2), 1, h)
+	if err != nil {
+		return nil
+	}
+	draft := d.Propose(anchor, taps, history, maxDraft)
+	draft = draft[:min(len(draft), maxDraft)]
+	for i, id := range draft {
+		if id < 0 || id >= e.vocab {
+			return draft[:i]
+		}
+	}
+	return draft
+}
+
 func (e *MetalEngine) Reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1473,6 +1684,9 @@ func (e *MetalEngine) ForwardToken(tokenID int) ([]float32, error) {
 	defer e.mu.Unlock()
 	if e.closed {
 		return nil, fmt.Errorf("MetalEngine is closed")
+	}
+	if tokenID < 0 || tokenID >= e.vocab || e.seqLen >= e.stats.MaxFullSlots {
+		return nil, fmt.Errorf("Metal token %d or context position %d out of range", tokenID, e.seqLen)
 	}
 	var cerr *C.char
 	var dummy C.int
@@ -1501,6 +1715,9 @@ func (e *MetalEngine) ForwardTokenGreedy(tokenID int) (int, error) {
 	if e.closed {
 		return 0, fmt.Errorf("MetalEngine is closed")
 	}
+	if tokenID < 0 || tokenID >= e.vocab || e.seqLen >= e.stats.MaxFullSlots {
+		return 0, fmt.Errorf("Metal token %d or context position %d out of range", tokenID, e.seqLen)
+	}
 	var cerr *C.char
 	var bestID C.int
 	if C.gm_decode_step(e.eng, C.int(e.seqLen), C.int(tokenID), 1, &bestID, nil, &cerr) != 0 {
@@ -1528,7 +1745,6 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 	greedy := opts.Temperature <= 0
 	rng := rand.New(rand.NewSource(42))
-	e.Reset()
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1536,7 +1752,30 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		return nil, e.stats, fmt.Errorf("MetalEngine is closed")
 	}
 
-	cTokens := make([]C.int, metalMaxBatch)
+	if len(promptIDs) > e.stats.MaxFullSlots || maxTok-1 > e.stats.MaxFullSlots-len(promptIDs) {
+		return nil, e.stats, fmt.Errorf("Metal prompt (%d) and generation (%d) exceed the %d-slot context", len(promptIDs), maxTok, e.stats.MaxFullSlots)
+	}
+	for _, id := range promptIDs {
+		if id < 0 || id >= e.vocab {
+			return nil, e.stats, fmt.Errorf("Metal prompt token %d outside [0,%d)", id, e.vocab)
+		}
+	}
+	e.seqLen = 0
+	drafter := opts.Drafter
+	if drafter == nil {
+		drafter = e.drafter
+	}
+	var taps [][]float32
+	tapRow := 0
+	if greedy && drafter != nil && maxTok >= 3 {
+		var err error
+		taps, err = e.configureTaps(drafter)
+		if err != nil {
+			return nil, e.stats, err
+		}
+		defer func() { e.eng.captureTaps = 0 }()
+	}
+	cTokens := make([]C.int, metalMaxPrefill)
 	cPreds := make([]C.int, metalMaxBatch)
 
 	runBatch := func(toks []int, runLMHead bool) ([]int, error) {
@@ -1562,6 +1801,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 
 	stepOne := func(tok int) (int, error) {
+		tapRow = 0
 		var cerr *C.char
 		var bestID C.int
 		if greedy {
@@ -1595,12 +1835,14 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	off := 0
 	for off < len(promptIDs) {
 		rem := len(promptIDs) - off
-		isLast := rem <= metalMaxBatch
-		batchLen := rem
-		if batchLen > metalMaxBatch {
-			batchLen = metalMaxBatch
+		// Leave one to eight rows for the LM head, or only the final
+		// token when the sampler needs all vocabulary logits.
+		batchLen := min(rem, e.stats.PrefillBatch)
+		if rem > metalMaxBatch || !greedy && rem > 1 {
+			batchLen = min(batchLen, rem-1)
 		}
-		if batchLen == 1 || (isLast && !greedy) {
+		isLast := batchLen == rem
+		if batchLen == 1 && isLast {
 			for i := 0; i < batchLen; i++ {
 				tok, err := stepOne(promptIDs[off+i])
 				if err != nil {
@@ -1617,7 +1859,8 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		}
 		e.seqLen += batchLen
 		if isLast {
-			nextTok = preds[batchLen-1]
+			tapRow = batchLen - 1
+			nextTok = preds[tapRow]
 		}
 		off += batchLen
 	}
@@ -1640,12 +1883,18 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	if !emit(nextTok) {
 		for len(gen) < maxTok {
 			rem := maxTok - len(gen)
-			if opts.SpeculateLookup && greedy && rem >= 2 && e.seqLen+metalMaxBatch <= e.slidingWindow {
+			if (opts.SpeculateLookup || drafter != nil) && greedy && rem >= 2 {
 				maxDraft := metalMaxBatch - 1
 				if rem-1 < maxDraft {
 					maxDraft = rem - 1
 				}
-				draft := lookupDraft(history, maxDraft)
+				var draft []int
+				if drafter != nil {
+					draft = e.propose(drafter, taps, tapRow, history, maxDraft)
+				}
+				if len(draft) == 0 {
+					draft = lookupDraft(history, maxDraft)
+				}
 				if len(draft) >= 1 {
 					basePos := e.seqLen
 					batch := make([]int, 1+len(draft))
@@ -1681,10 +1930,18 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 							stopped = true
 						}
 					}
+					truncateDraft(drafter, len(draft), accepted)
 					specAccepted += accepted
 					committed := accepted + 1
 					specCommitted += committed
+					// A rejected suffix occupies only unused KV slots. Resume
+					// from the last committed row in both KV and hidden taps.
 					e.seqLen = basePos + committed
+					tapRow = committed - 1
+					if stopColdDraft(drafter, specRounds, specAccepted) {
+						drafter = nil
+						e.eng.captureTaps = 0
+					}
 					if stopped {
 						break
 					}
@@ -1704,6 +1961,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	decodeDur := time.Since(tDecode)
 
 	st := e.stats
+	st.GPUUsedMiB = float64(e.eng.usedBytes) / (1024 * 1024)
 	st.PromptTokens = len(promptIDs)
 	st.GeneratedTokens = len(gen)
 	st.PrefillMS = float64(prefillDur) / float64(time.Millisecond)

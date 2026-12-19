@@ -21,6 +21,9 @@ type MetalEngine struct{}
 func OpenMetalEngine(modelDir string, vramCapGiB float64, fullKVBits int) (*MetalEngine, error) {
 	return nil, ErrMetalUnavailable
 }
+func OpenMetalEngineWithOptions(modelDir string, opts SM120Options) (*MetalEngine, error) {
+	return nil, ErrMetalUnavailable
+}
 func (e *MetalEngine) Config() Config                      { return Config{} }
 func (e *MetalEngine) Stats() GenerateStats                { return GenerateStats{} }
 func (e *MetalEngine) Reset()                              {}
@@ -29,4 +32,5 @@ func (e *MetalEngine) ForwardTokenGreedy(int) (int, error) { return 0, ErrMetalU
 func (e *MetalEngine) Generate([]int, GenerateOptions) ([]int, GenerateStats, error) {
 	return nil, GenerateStats{}, ErrMetalUnavailable
 }
-func (e *MetalEngine) Close() error { return nil }
+func (e *MetalEngine) Close() error              { return nil }
+func (e *MetalEngine) SetDrafter(d TokenDrafter) {}

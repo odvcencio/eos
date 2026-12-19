@@ -1,6 +1,8 @@
 package metal
 
 import (
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -30,13 +32,51 @@ func TestMuseGlimmerMetalSource(t *testing.T) {
 			t.Errorf("forbidden token %q", token)
 		}
 	}
-	for _, spec := range MuseGlimmerMetalKernels() {
-		if !strings.Contains(source, "kernel void "+spec.Name+"(") {
-			t.Errorf("missing kernel %s", spec.Name)
+	kernels := MuseGlimmerMetalKernels()
+	if len(kernels) != 36 {
+		t.Fatalf("got %d kernels, want 36", len(kernels))
+	}
+	seen := make(map[string]bool)
+	for _, spec := range kernels {
+		if seen[spec.Name] || spec.Name != spec.Entry || strings.Count(source, "kernel void "+spec.Name+"(") != 1 {
+			t.Errorf("missing, mismatched or duplicate kernel %s", spec.Name)
 		}
+		seen[spec.Name] = true
 		h := spec.SourceHash()
 		if len(h) != 64 || h != spec.SourceHash() {
 			t.Errorf("invalid or non-deterministic hash for %s", spec.Name)
 		}
+	}
+}
+
+// The command encoder binds by index. Check the full binding order, including
+// the two extra Q4 scale buffers that shift the remaining arguments.
+func TestMuseGlimmerMetalBatchBindings(t *testing.T) {
+	binding := regexp.MustCompile(`(\w+)\s*\[\[buffer\((\d+)\)\]\]`)
+	for name, args := range map[string]string{
+		"nvfp4_gemm_b64_mma":                  "wCodes wScales wGlobalScale x out rows cols B lut256",
+		"nvfp4_qkv_gate_b64_mma":              "qC qS qScale kC kS kScale vC vS vScale gC gS gScale x outQ outK outV outGate qDim kvDim cols B lut256",
+		"nvfp4_gate_up_swiglu_b64_mma":        "gC gS gScale uC uS uScale x out inter cols B lut256",
+		"qk_norm_rope_kv_append_q4_batch_dev": "q k v kCodes kScales vCodes vScales ropeTable maxRoPEPos nQ nKV headDim dVerifyState maxSlots ropeTheta qkScale eps",
+		"gqa_prefill_gate_q4_batch_dev":       "q gate kCodes kScales vCodes vScales out nQ nKV headDim dVerifyState maxSlots attnScale",
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec, ok := LookupMuseGlimmerMetalKernel("glimmer_metal_" + name)
+			if !ok {
+				t.Fatal("missing kernel registration")
+			}
+			_, rest, _ := strings.Cut(spec.Source, "kernel void "+spec.Entry+"(")
+			signature, _, _ := strings.Cut(rest, "{")
+			got := binding.FindAllStringSubmatch(signature, -1)
+			want := strings.Fields(args)
+			if len(got) != len(want) {
+				t.Fatalf("got %d bindings, want %d", len(got), len(want))
+			}
+			for i, arg := range want {
+				if got[i][1] != arg || got[i][2] != strconv.Itoa(i) {
+					t.Errorf("got %s, want %s at buffer %d", got[i][0], arg, i)
+				}
+			}
+		})
 	}
 }

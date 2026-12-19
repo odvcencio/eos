@@ -10,6 +10,7 @@ import (
 // QuantizedLinearCPU stores a linear weight matrix compressed in host RAM as either:
 //   - INT8 (per-row symmetric: ~2x smaller than BF16, ~4x smaller than FP32)
 //   - INT4 (16-elem group symmetric nibbles q+8 + FP32 scale: ~4x smaller than BF16, ~8x smaller than FP32)
+//
 // Ideal for keeping DFlash-2 (~1.87 GB -> ~0.5-0.9 GB) fast on DDR5 CPU without using GPU VRAM.
 type QuantizedLinearCPU struct {
 	Bits   int // 4 or 8
@@ -137,49 +138,52 @@ func (q *QuantizedLinearCPU) MatVec(x, out []float32) {
 	if workers < 1 {
 		workers = 1
 	}
+	if workers == 1 || q.Rows*q.Cols < 65536 {
+		q.matVecRows(x, out, 0, q.Rows)
+		return
+	}
 	rowsPer := (q.Rows + workers - 1) / workers
 	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
-		r0 := w * rowsPer
-		r1 := r0 + rowsPer
-		if r1 > q.Rows {
-			r1 = q.Rows
-		}
-		go func(rs, re int) {
+	for start := 0; start < q.Rows; start += rowsPer {
+		wg.Add(1)
+		go func(start int) {
 			defer wg.Done()
-			if q.Bits == 8 {
-				for r := rs; r < re; r++ {
-					row := q.Q8[r*q.Cols : (r+1)*q.Cols]
-					res := dotInt8F32(row, x) * q.Scales[r]
-					if r < len(q.Bias) {
-						res += q.Bias[r]
-					}
-					out[r] = res
-				}
-				return
-			}
-			groups := q.Cols / 16
-			for r := rs; r < re; r++ {
-				sBase := r * groups
-				cBase := r * (q.Cols / 2)
-				var total float32
-				for g := 0; g < groups; g++ {
-					cb := cBase + g*8
-					xb := g * 16
-					var gs float32
-					for j := 0; j < 8; j++ {
-						b := q.Q4[cb+j]
-						gs += float32(int(b&0x0f)-8)*x[xb+j*2] + float32(int(b>>4)-8)*x[xb+j*2+1]
-					}
-					total += gs * q.Scales[sBase+g]
-				}
-				if r < len(q.Bias) {
-					total += q.Bias[r]
-				}
-				out[r] = total
-			}
-		}(r0, r1)
+			q.matVecRows(x, out, start, min(start+rowsPer, q.Rows))
+		}(start)
 	}
 	wg.Wait()
+}
+
+func (q *QuantizedLinearCPU) matVecRows(x, out []float32, rs, re int) {
+	if q.Bits == 8 {
+		for r := rs; r < re; r++ {
+			row := q.Q8[r*q.Cols : (r+1)*q.Cols]
+			res := dotInt8F32(row, x) * q.Scales[r]
+			if r < len(q.Bias) {
+				res += q.Bias[r]
+			}
+			out[r] = res
+		}
+		return
+	}
+	groups := q.Cols / 16
+	for r := rs; r < re; r++ {
+		sBase := r * groups
+		cBase := r * (q.Cols / 2)
+		var total float32
+		for g := 0; g < groups; g++ {
+			cb := cBase + g*8
+			xb := g * 16
+			var gs float32
+			for j := 0; j < 8; j++ {
+				b := q.Q4[cb+j]
+				gs += float32(int(b&0x0f)-8)*x[xb+j*2] + float32(int(b>>4)-8)*x[xb+j*2+1]
+			}
+			total += gs * q.Scales[sBase+g]
+		}
+		if r < len(q.Bias) {
+			total += q.Bias[r]
+		}
+		out[r] = total
+	}
 }

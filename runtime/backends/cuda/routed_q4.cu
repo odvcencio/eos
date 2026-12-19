@@ -202,11 +202,8 @@ static __device__ void tq3_row_dot2(const unsigned char* __restrict__ weight, in
     }
 }
 
-extern "C" __global__ void eos_resident_expert_matvec(const unsigned char* bank, const float* x, float* out,
-                                                     const int* ids, const float* centroids, int is_tq3,
-                                                     int rows, int cols, int weight_stride, int input_stride) {
-    int slot = blockIdx.y;
-    const unsigned char* weight = bank + (size_t)ids[slot] * weight_stride;
+static __device__ __forceinline__ void expert_rows(const unsigned char* weight, const float* x, float* out,
+                                                    const float* centroids, int is_tq3, int rows, int cols, int input_stride, int slot) {
     const float* input = x + slot * input_stride;
     if (is_tq3) {
         int row0 = 8 * blockIdx.x + 2 * (threadIdx.x >> 5);
@@ -220,6 +217,70 @@ extern "C" __global__ void eos_resident_expert_matvec(const unsigned char* bank,
         float sum = row_dot(weight, row, rows, cols, input);
         if ((threadIdx.x & 31) == 0) out[slot * rows + row] = sum;
     }
+}
+
+extern "C" __global__ void eos_resident_expert_matvec(const unsigned char* bank, const float* x, float* out,
+                                                     const int* ids, const float* centroids, int is_tq3,
+                                                     int rows, int cols, int weight_stride, int input_stride) {
+    int slot = blockIdx.y;
+    const unsigned char* weight = bank + (size_t)ids[slot] * weight_stride;
+    expert_rows(weight, x, out, centroids, is_tq3, rows, cols, input_stride, slot);
+}
+
+// A single planner protects all current hits before assigning cold pages.
+// Negative routes are pending fills. Only the first occurrence copies a page.
+extern "C" __global__ void eos_hot_plan(const int* ids, int* tags, int* ages, int* routes,
+                                         unsigned long long* stats, int count, int slots, int bytes) {
+    if (blockIdx.x || threadIdx.x) return;
+    unsigned long long hits = 0, misses = 0, evictions = 0;
+    for (int i = 0; i < count; ++i) routes[i] = -1;
+    for (int s = 0; s < slots; ++s) if (ages[s] < 2147483647) ++ages[s];
+    // Discover all resident hits first, so a later route hit is never evicted.
+    for (int i = 0; i < count; ++i) {
+        int found = -1;
+        for (int s = 0; s < slots; ++s) if (tags[s] == ids[i]) { found = s; break; }
+        if (found >= 0) { routes[i] = found; ages[found] = 0; ++hits; }
+    }
+    for (int i = 0; i < count; ++i) {
+        if (routes[i] >= 0) continue;
+        int earlier = -1;
+        for (int j = 0; j < i; ++j) if (ids[j] == ids[i]) { earlier = j; break; }
+        if (earlier >= 0) { routes[i] = routes[earlier]; ++hits; continue; }
+        int chosen = -1;
+        for (int s = 0; s < slots; ++s) if (ages[s] != 0 && tags[s] == -1) { chosen = s; break; }
+        if (chosen < 0) {
+            int oldest = -1;
+            for (int s = 0; s < slots; ++s) if (ages[s] != 0 && (oldest < 0 || ages[s] > ages[oldest])) oldest = s;
+            chosen = oldest;
+        }
+        // slots >= count guarantees an unprotected slot.
+        if (tags[chosen] != -1) ++evictions;
+        tags[chosen] = ids[i]; ages[chosen] = 0;
+        routes[i] = ~chosen; ++misses;
+    }
+    stats[0] += hits; stats[1] += misses; stats[2] += evictions;
+    stats[3] += misses * (unsigned long long)bytes;
+}
+
+extern "C" __global__ void eos_hot_fill(const unsigned char* bank, unsigned char* cache,
+                                         const int* ids, const int* routes, int stride) {
+    int i = blockIdx.y;
+    size_t off = (size_t)blockIdx.x * 4096 + (size_t)threadIdx.x * 16;
+    if (off + 16 > (size_t)stride || routes[i] >= 0) return;
+    for (int j = 0; j < i; ++j) if (ids[j] == ids[i]) return;
+    uint4 v = *reinterpret_cast<const uint4*>(bank + (size_t)ids[i] * stride + off);
+    *reinterpret_cast<uint4*>(cache + (size_t)(~routes[i]) * stride + off) = v;
+}
+
+extern "C" __global__ void eos_hot_matvec(const unsigned char* bank, const float* x, float* out,
+                                           const int* ids, const float* centroids, int is_tq3,
+                                           int rows, int cols, int weight_stride, int input_stride, int misses) {
+    int slot = blockIdx.y;
+    int route = ids[slot];
+    if ((route < 0) != (misses != 0)) return;
+    int cache_slot = route < 0 ? ~route : route;
+    const unsigned char* weight = bank + (size_t)cache_slot * weight_stride;
+    expert_rows(weight, x, out, centroids, is_tq3, rows, cols, input_stride, slot);
 }
 
 // 1-barrier 128-point FWHT: 5 warp-shuffle stages + 1 __syncthreads() + 2x2 radix-4

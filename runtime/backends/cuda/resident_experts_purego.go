@@ -327,6 +327,9 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 			return fmt.Errorf("%s expert bank needs %.2f GiB of free VRAM, CUDA reports %.2f GiB on %s", packing,
 				float64(gpuNeed)/(1<<30), float64(available)/(1<<30), r.stats.Device)
 		}
+		if err := m.initHotExperts(uint64(available)-gpuNeed); err != nil {
+			return err
+		}
 		if pool != nil {
 			for layer := range layers {
 				for col, stride := range []int{gateOriginal, downOriginal} {
@@ -734,10 +737,30 @@ func (m *ResidentExperts) ForwardResident(layer int, dst, input []float32, route
 // enqueueRouted consumes the resident route ID and coefficient buffers. The
 // activation can come from an upload or the preceding device operator.
 func (m *ResidentExperts) enqueueRouted(layer int, input uint64, count int) error {
+	if h := m.r.hot; h != nil && h.layers[layer].bytes != 0 {
+		if h.failed != nil {
+			return h.failed
+		}
+		// A failed fill may have updated tags without populating the payload.
+		err := h.planAndFill(m, layer, count)
+		if err == nil {
+			err = m.routedProjections(input, count, func(col int, x, out uint64, rows, cols, stride, inputStride int) error {
+				return h.multiply(m, layer, col, x, out, rows, cols, stride, inputStride, count)
+			})
+		}
+		h.failed = err
+		return err
+	}
 	return m.enqueueRoutedBanks(m.banks[layer], input, count)
 }
 
 func (m *ResidentExperts) enqueueRoutedBanks(banks [2]uint64, input uint64, count int) error {
+	return m.routedProjections(input, count, func(col int, x, out uint64, rows, cols, stride, inputStride int) error {
+		return m.multiply(banks[col], x, out, rows, cols, stride, inputStride, count)
+	})
+}
+
+func (m *ResidentExperts) routedProjections(input uint64, count int, multiply func(int, uint64, uint64, int, int, int, int) error) error {
 	r, x := m.r, input
 	activation := r.activated
 	if m.tq3 != 0 {
@@ -746,7 +769,7 @@ func (m *ResidentExperts) enqueueRoutedBanks(banks [2]uint64, input uint64, coun
 		}
 		x = m.inputRot
 	}
-	if err := m.multiply(banks[0], x, r.gateOut, 2*r.width, r.hidden, m.gateBytes, 0, count); err != nil {
+	if err := multiply(0, x, r.gateOut, 2*r.width, r.hidden, m.gateBytes, 0); err != nil {
 		return err
 	}
 	if m.tq3 != 0 {
@@ -759,7 +782,7 @@ func (m *ResidentExperts) enqueueRoutedBanks(banks [2]uint64, input uint64, coun
 			return err
 		}
 	}
-	return m.multiply(banks[1], activation, r.partial, r.hidden, r.width, m.downBytes, r.width, count)
+	return multiply(1, activation, r.partial, r.hidden, r.width, m.downBytes, r.width)
 }
 
 // LoadQ4VocabHead uploads one group-64 output projection to the expert context.

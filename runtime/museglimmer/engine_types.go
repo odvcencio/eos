@@ -26,3 +26,18 @@ type BatchEngine interface {
 	PrefillSlot(slot int, promptIDs []int, overrides map[int][]float32) (firstToken int, err error)
 	StepBatchSlots(slots []int, tokenIDs []int) (nextTokens []int, err error)
 }
+
+// DraftTruncater lets a stateful TokenDrafter discard an uncommitted suffix.
+// After a partial match, accepted is the number of tokens to keep from the
+// most recent proposal. It excludes the target's anchor and correction.
+type DraftTruncater interface {
+	TruncateDraft(accepted int)
+}
+
+func truncateDraft(d TokenDrafter, proposed, accepted int) {
+	if accepted < proposed {
+		if state, ok := d.(DraftTruncater); ok {
+			state.TruncateDraft(accepted)
+		}
+	}
+}
