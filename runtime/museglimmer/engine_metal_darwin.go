@@ -65,6 +65,19 @@ typedef struct {
     void *pArgmaxBatchS1;
     void *pArgmaxBatchS2;
 
+    // Metal 4 tuned LUT256 + half4 (B=1) and hardware simdgroup_half8x8 MMA (B<=8) pipelines.
+    void *pF32ToF16;
+    void *pGEMVH;
+    void *pQKVGateGEMVH;
+    void *pGateUpSwiGLUGEMVH;
+    void *pLMHeadS1H;
+    void *pGEMMB8MMA;
+    void *pQKVGateB8MMA;
+    void *pGateUpSwiGLUB8MMA;
+    void *dLut256;
+    void *dXH;
+    int useTuned;
+
     int numLayers;
     int hidden, inter, qDim, kvDim, nQ, nKV, headDim, vocab;
     int slidingWindow, maxFullSlots, maxRoPEPos;
@@ -203,6 +216,10 @@ static void gm_destroy(EosGlimmerMetalEngine *e) {
         gm_release(e->pGEMMB8); gm_release(e->pQKVGateB8); gm_release(e->pGateUpSwiGLUB8);
         gm_release(e->pQKNormRoPEBatchDev); gm_release(e->pGQAPrefillBatchDev);
         gm_release(e->pArgmaxBatchS1); gm_release(e->pArgmaxBatchS2);
+        gm_release(e->pF32ToF16); gm_release(e->pGEMVH); gm_release(e->pQKVGateGEMVH);
+        gm_release(e->pGateUpSwiGLUGEMVH); gm_release(e->pLMHeadS1H);
+        gm_release(e->pGEMMB8MMA); gm_release(e->pQKVGateB8MMA); gm_release(e->pGateUpSwiGLUB8MMA);
+        gm_release(e->dLut256); gm_release(e->dXH);
 
         gm_release(e->library);
         gm_release(e->queue);
@@ -279,6 +296,14 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             {"glimmer_metal_gqa_prefill_gate_batch_dev", &e->pGQAPrefillBatchDev},
             {"glimmer_metal_argmax_batch_s1", &e->pArgmaxBatchS1},
             {"glimmer_metal_argmax_batch_s2", &e->pArgmaxBatchS2},
+            {"glimmer_metal_f32_to_f16", &e->pF32ToF16},
+            {"glimmer_metal_nvfp4_gemv_h", &e->pGEMVH},
+            {"glimmer_metal_nvfp4_qkv_gate_gemv_h", &e->pQKVGateGEMVH},
+            {"glimmer_metal_nvfp4_gate_up_swiglu_gemv_h", &e->pGateUpSwiGLUGEMVH},
+            {"glimmer_metal_nvfp4_lmhead_argmax_s1_h", &e->pLMHeadS1H},
+            {"glimmer_metal_nvfp4_gemm_b8_mma", &e->pGEMMB8MMA},
+            {"glimmer_metal_nvfp4_qkv_gate_b8_mma", &e->pQKVGateB8MMA},
+            {"glimmer_metal_nvfp4_gate_up_swiglu_b8_mma", &e->pGateUpSwiGLUB8MMA},
         };
         for (size_t i = 0; i < sizeof(psoSpecs)/sizeof(psoSpecs[0]); ++i) {
             *psoSpecs[i].dst = gm_make_pso(dev, lib, psoSpecs[i].name, err);
@@ -328,7 +353,21 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
         e->dArgmaxBS1Idx = gm_alloc_shared(e, (size_t)maxB * bArgGrid * 4, NULL, err);
         e->dBestIDs = gm_alloc_shared(e, (size_t)maxB * sizeof(int), NULL, err);
         e->dNullW = gm_alloc_shared(e, 16, NULL, err);
-        if (!e->dX || !e->dNorm || !e->dLMOut || !e->dBLMOut || !e->dBestIDs) {
+        {
+            static const float e2m1[16] = {0,0.5f,1,1.5f,2,3,4,6,-0.0f,-0.5f,-1,-1.5f,-2,-3,-4,-6};
+            _Float16 lutH[512];
+            for (int i = 0; i < 256; ++i) {
+                lutH[i * 2 + 0] = (_Float16)e2m1[i & 15];
+                lutH[i * 2 + 1] = (_Float16)e2m1[(i >> 4) & 15];
+            }
+            e->dLut256 = gm_alloc_shared(e, sizeof(lutH), lutH, err);
+            int maxDim = hidden;
+            if (inter > maxDim) maxDim = inter;
+            if (e->qDim > maxDim) maxDim = e->qDim;
+            e->dXH = gm_alloc_shared(e, (size_t)maxB * (size_t)maxDim * 2, NULL, err);
+            e->useTuned = ((hidden % 64 == 0) && (inter % 64 == 0) && (e->qDim % 64 == 0) && (e->kvDim % 64 == 0)) ? 1 : 0;
+        }
+        if (!e->dX || !e->dNorm || !e->dLMOut || !e->dBLMOut || !e->dBestIDs || !e->dLut256 || !e->dXH) {
             gm_destroy(e);
             return NULL;
         }
@@ -364,6 +403,17 @@ static int gm_set_layer_meta(EosGlimmerMetalEngine *e, int li,
     l->isSliding = isSliding;
     l->ropeTheta = ropeTheta;
     return (l->inNorm && l->postAttnNorm && l->preFFNNorm && l->postFFNNorm && l->kCache && l->vCache) ? 0 : 1;
+}
+
+static void gm_f32_to_f16(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalEngine *e,
+                          void *srcF32, int count) {
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pF32ToF16];
+    [enc setBuffer:(__bridge id<MTLBuffer>)srcF32 offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:1];
+    [enc setBytes:&count length:4 atIndex:2];
+    NSUInteger n4 = (NSUInteger)((count + 3) / 4);
+    [enc dispatchThreadgroups:MTLSizeMake((n4 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 // Single Objective-C call, single MTLCommandBuffer, single serial MTLComputeCommandEncoder
@@ -417,28 +467,55 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             EosGlimmerMetalLayer *l = &e->layers[li];
 
             // Fused Q+K+V+Gate GEMV
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVGateGEMV];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->q.scales offset:0 atIndex:1];
-            [enc setBytes:&l->q.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->k.codes offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->k.scales offset:0 atIndex:4];
-            [enc setBytes:&l->k.scale2 length:4 atIndex:5];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->v.codes offset:0 atIndex:6];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->v.scales offset:0 atIndex:7];
-            [enc setBytes:&l->v.scale2 length:4 atIndex:8];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.codes offset:0 atIndex:9];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.scales offset:0 atIndex:10];
-            [enc setBytes:&l->gate.scale2 length:4 atIndex:11];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dNorm offset:0 atIndex:12];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutQ offset:0 atIndex:13];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutK offset:0 atIndex:14];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutV offset:0 atIndex:15];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutGate offset:0 atIndex:16];
-            [enc setBytes:&Q length:4 atIndex:17];
-            [enc setBytes:&KV length:4 atIndex:18];
-            [enc setBytes:&H length:4 atIndex:19];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dNorm, H);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVGateGEMVH];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->q.scales offset:0 atIndex:1];
+                [enc setBytes:&l->q.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->k.codes offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->k.scales offset:0 atIndex:4];
+                [enc setBytes:&l->k.scale2 length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->v.codes offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->v.scales offset:0 atIndex:7];
+                [enc setBytes:&l->v.scale2 length:4 atIndex:8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.codes offset:0 atIndex:9];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.scales offset:0 atIndex:10];
+                [enc setBytes:&l->gate.scale2 length:4 atIndex:11];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:12];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutQ offset:0 atIndex:13];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutK offset:0 atIndex:14];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutV offset:0 atIndex:15];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutGate offset:0 atIndex:16];
+                [enc setBytes:&Q length:4 atIndex:17];
+                [enc setBytes:&KV length:4 atIndex:18];
+                [enc setBytes:&H length:4 atIndex:19];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:20];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 7) / 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVGateGEMV];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->q.scales offset:0 atIndex:1];
+                [enc setBytes:&l->q.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->k.codes offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->k.scales offset:0 atIndex:4];
+                [enc setBytes:&l->k.scale2 length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->v.codes offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->v.scales offset:0 atIndex:7];
+                [enc setBytes:&l->v.scale2 length:4 atIndex:8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.codes offset:0 atIndex:9];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.scales offset:0 atIndex:10];
+                [enc setBytes:&l->gate.scale2 length:4 atIndex:11];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dNorm offset:0 atIndex:12];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutQ offset:0 atIndex:13];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutK offset:0 atIndex:14];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutV offset:0 atIndex:15];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutGate offset:0 atIndex:16];
+                [enc setBytes:&Q length:4 atIndex:17];
+                [enc setBytes:&KV length:4 atIndex:18];
+                [enc setBytes:&H length:4 atIndex:19];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // Zero-barrier 1-simdgroup QK-norm + RoPE + FP16 KV append
@@ -496,15 +573,29 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // o_proj GEMV
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMV];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->o.scales offset:0 atIndex:1];
-            [enc setBytes:&l->o.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dAttn offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutH offset:0 atIndex:4];
-            [enc setBytes:&H length:4 atIndex:5];
-            [enc setBytes:&Q length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dAttn, Q);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMVH];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->o.scales offset:0 atIndex:1];
+                [enc setBytes:&l->o.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutH offset:0 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBytes:&Q length:4 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 7) / 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMV];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->o.scales offset:0 atIndex:1];
+                [enc setBytes:&l->o.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dAttn offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutH offset:0 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBytes:&Q length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // postAttnNorm + residual + preFFNNorm
@@ -522,30 +613,61 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // Fused Gate+Up+SwiGLU GEMV
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpSwiGLUGEMV];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.scales offset:0 atIndex:1];
-            [enc setBytes:&l->mlpGate.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.codes offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.scales offset:0 atIndex:4];
-            [enc setBytes:&l->mlpUp.scale2 length:4 atIndex:5];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dNorm offset:0 atIndex:6];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dAct offset:0 atIndex:7];
-            [enc setBytes:&I length:4 atIndex:8];
-            [enc setBytes:&H length:4 atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dNorm, H);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpSwiGLUGEMVH];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.scales offset:0 atIndex:1];
+                [enc setBytes:&l->mlpGate.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.codes offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.scales offset:0 atIndex:4];
+                [enc setBytes:&l->mlpUp.scale2 length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dAct offset:0 atIndex:7];
+                [enc setBytes:&I length:4 atIndex:8];
+                [enc setBytes:&H length:4 atIndex:9];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 7) / 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpSwiGLUGEMV];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.scales offset:0 atIndex:1];
+                [enc setBytes:&l->mlpGate.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.codes offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.scales offset:0 atIndex:4];
+                [enc setBytes:&l->mlpUp.scale2 length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dNorm offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dAct offset:0 atIndex:7];
+                [enc setBytes:&I length:4 atIndex:8];
+                [enc setBytes:&H length:4 atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // mlpDown GEMV
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMV];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.scales offset:0 atIndex:1];
-            [enc setBytes:&l->mlpDown.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dAct offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutH offset:0 atIndex:4];
-            [enc setBytes:&H length:4 atIndex:5];
-            [enc setBytes:&I length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dAct, I);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMVH];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.scales offset:0 atIndex:1];
+                [enc setBytes:&l->mlpDown.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutH offset:0 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBytes:&I length:4 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 7) / 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMV];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.scales offset:0 atIndex:1];
+                [enc setBytes:&l->mlpDown.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dAct offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutH offset:0 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBytes:&I length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // postFFNNorm + residual + next inputNorm (or finalNorm with addOne=0)
@@ -566,16 +688,31 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
         }
 
         if (greedy) {
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pLMHeadS1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
-            [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dNorm offset:0 atIndex:3];
-            [enc setBytes:&V length:4 atIndex:4];
-            [enc setBytes:&H length:4 atIndex:5];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxVals offset:0 atIndex:6];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxIdx offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)lmGrid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dNorm, H);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pLMHeadS1H];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
+                [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+                [enc setBytes:&V length:4 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxVals offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxIdx offset:0 atIndex:7];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)lmGrid, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pLMHeadS1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
+                [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dNorm offset:0 atIndex:3];
+                [enc setBytes:&V length:4 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxVals offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxIdx offset:0 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)lmGrid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pLMHeadS2];
@@ -679,29 +816,57 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVGateB8];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->q.scales offset:0 atIndex:1];
-            [enc setBytes:&l->q.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->k.codes offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->k.scales offset:0 atIndex:4];
-            [enc setBytes:&l->k.scale2 length:4 atIndex:5];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->v.codes offset:0 atIndex:6];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->v.scales offset:0 atIndex:7];
-            [enc setBytes:&l->v.scale2 length:4 atIndex:8];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.codes offset:0 atIndex:9];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.scales offset:0 atIndex:10];
-            [enc setBytes:&l->gate.scale2 length:4 atIndex:11];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:12];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:13];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutK offset:0 atIndex:14];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutV offset:0 atIndex:15];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:16];
-            [enc setBytes:&Q length:4 atIndex:17];
-            [enc setBytes:&KV length:4 atIndex:18];
-            [enc setBytes:&H length:4 atIndex:19];
-            [enc setBytes:&B length:4 atIndex:20];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dBNorm, B * H);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVGateB8MMA];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->q.scales offset:0 atIndex:1];
+                [enc setBytes:&l->q.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->k.codes offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->k.scales offset:0 atIndex:4];
+                [enc setBytes:&l->k.scale2 length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->v.codes offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->v.scales offset:0 atIndex:7];
+                [enc setBytes:&l->v.scale2 length:4 atIndex:8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.codes offset:0 atIndex:9];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.scales offset:0 atIndex:10];
+                [enc setBytes:&l->gate.scale2 length:4 atIndex:11];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:12];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:13];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutK offset:0 atIndex:14];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutV offset:0 atIndex:15];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:16];
+                [enc setBytes:&Q length:4 atIndex:17];
+                [enc setBytes:&KV length:4 atIndex:18];
+                [enc setBytes:&H length:4 atIndex:19];
+                [enc setBytes:&B length:4 atIndex:20];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:21];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV) / 64), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVGateB8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->q.scales offset:0 atIndex:1];
+                [enc setBytes:&l->q.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->k.codes offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->k.scales offset:0 atIndex:4];
+                [enc setBytes:&l->k.scale2 length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->v.codes offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->v.scales offset:0 atIndex:7];
+                [enc setBytes:&l->v.scale2 length:4 atIndex:8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.codes offset:0 atIndex:9];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->gate.scales offset:0 atIndex:10];
+                [enc setBytes:&l->gate.scale2 length:4 atIndex:11];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:12];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:13];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutK offset:0 atIndex:14];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutV offset:0 atIndex:15];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:16];
+                [enc setBytes:&Q length:4 atIndex:17];
+                [enc setBytes:&KV length:4 atIndex:18];
+                [enc setBytes:&H length:4 atIndex:19];
+                [enc setBytes:&B length:4 atIndex:20];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKNormRoPEBatchDev];
@@ -742,16 +907,31 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->o.scales offset:0 atIndex:1];
-            [enc setBytes:&l->o.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:4];
-            [enc setBytes:&H length:4 atIndex:5];
-            [enc setBytes:&Q length:4 atIndex:6];
-            [enc setBytes:&B length:4 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dBAttn, B * Q);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8MMA];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->o.scales offset:0 atIndex:1];
+                [enc setBytes:&l->o.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBytes:&Q length:4 atIndex:6];
+                [enc setBytes:&B length:4 atIndex:7];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->o.scales offset:0 atIndex:1];
+                [enc setBytes:&l->o.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBytes:&Q length:4 atIndex:6];
+                [enc setBytes:&B length:4 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddBatch];
@@ -774,31 +954,64 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpSwiGLUB8];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.scales offset:0 atIndex:1];
-            [enc setBytes:&l->mlpGate.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.codes offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.scales offset:0 atIndex:4];
-            [enc setBytes:&l->mlpUp.scale2 length:4 atIndex:5];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:6];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAct offset:0 atIndex:7];
-            [enc setBytes:&I length:4 atIndex:8];
-            [enc setBytes:&H length:4 atIndex:9];
-            [enc setBytes:&B length:4 atIndex:10];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dBNorm, B * H);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpSwiGLUB8MMA];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.scales offset:0 atIndex:1];
+                [enc setBytes:&l->mlpGate.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.codes offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.scales offset:0 atIndex:4];
+                [enc setBytes:&l->mlpUp.scale2 length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAct offset:0 atIndex:7];
+                [enc setBytes:&I length:4 atIndex:8];
+                [enc setBytes:&H length:4 atIndex:9];
+                [enc setBytes:&B length:4 atIndex:10];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 31) / 32), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpSwiGLUB8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.scales offset:0 atIndex:1];
+                [enc setBytes:&l->mlpGate.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.codes offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpUp.scales offset:0 atIndex:4];
+                [enc setBytes:&l->mlpUp.scale2 length:4 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAct offset:0 atIndex:7];
+                [enc setBytes:&I length:4 atIndex:8];
+                [enc setBytes:&H length:4 atIndex:9];
+                [enc setBytes:&B length:4 atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.scales offset:0 atIndex:1];
-            [enc setBytes:&l->mlpDown.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAct offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:4];
-            [enc setBytes:&H length:4 atIndex:5];
-            [enc setBytes:&I length:4 atIndex:6];
-            [enc setBytes:&B length:4 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dBAct, B * I);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8MMA];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.scales offset:0 atIndex:1];
+                [enc setBytes:&l->mlpDown.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBytes:&I length:4 atIndex:6];
+                [enc setBytes:&B length:4 atIndex:7];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.scales offset:0 atIndex:1];
+                [enc setBytes:&l->mlpDown.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAct offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBytes:&I length:4 atIndex:6];
+                [enc setBytes:&B length:4 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddBatch];
@@ -823,16 +1036,31 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
-            [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:4];
-            [enc setBytes:&V length:4 atIndex:5];
-            [enc setBytes:&H length:4 atIndex:6];
-            [enc setBytes:&B length:4 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (e->useTuned) {
+                gm_f32_to_f16(enc, e, e->dBNorm, B * H);
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8MMA];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
+                [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:4];
+                [enc setBytes:&V length:4 atIndex:5];
+                [enc setBytes:&H length:4 atIndex:6];
+                [enc setBytes:&B length:4 atIndex:7];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 63) / 64), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
+                [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:4];
+                [enc setBytes:&V length:4 atIndex:5];
+                [enc setBytes:&H length:4 atIndex:6];
+                [enc setBytes:&B length:4 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS1];
