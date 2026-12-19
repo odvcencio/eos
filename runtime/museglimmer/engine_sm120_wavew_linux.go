@@ -1,0 +1,803 @@
+//go:build linux && (amd64 || arm64)
+
+package museglimmer
+
+import (
+	"fmt"
+	"math"
+	"runtime"
+	"unsafe"
+)
+
+// ensurePrefillBuffers lazily allocates the B=64/128 prefill tile arena on first
+// prompt > 8 tokens, halving automatically if free VRAM is tight.
+func (e *SM120Engine) ensurePrefillBuffers() int {
+	if e.prefillAllocB > glimmerMaxBatch {
+		return e.prefillAllocB
+	}
+	var freeB, totalB uintptr
+	if e.d.memInfo(&freeB, &totalB) != 0 {
+		return glimmerMaxBatch
+	}
+	// Reserve 96 MiB headroom above prefill arena for driver/graph metadata.
+	const headroom = uint64(96 << 20)
+	cand := e.prefillMaxB
+	for cand > glimmerMaxBatch {
+		need := uint64(cand*(2*e.hidden*4+e.hidden*4+2*e.qDim*4+2*e.kvDim*4+e.qDim*4+e.inter*4+4) +
+			cand*(e.hidden/2+e.hidden/16+4+e.qDim/2+e.qDim/16+4+e.inter/2+e.inter/16+4))
+		if uint64(freeB) > need+headroom {
+			break
+		}
+		cand /= 2
+	}
+	if cand <= glimmerMaxBatch {
+		return glimmerMaxBatch
+	}
+	alloc := func(dst *uint64, n int) error {
+		if err := cudaErr("prefill alloc", e.d.alloc(dst, uintptr(n))); err != nil {
+			return err
+		}
+		e.gpuUsedB += int64(n)
+		return nil
+	}
+	freeAll := func() {
+		for _, p := range []*uint64{
+			&e.dPX, &e.dPNorm, &e.dPOutH, &e.dPOutQ, &e.dPOutK, &e.dPOutV, &e.dPOutGate, &e.dPAttn, &e.dPAct, &e.dPCoeff,
+			&e.dPXC, &e.dPXS, &e.dPXG, &e.dPQC, &e.dPQS, &e.dBQGP, &e.dPActC, &e.dPActS, &e.dPActG,
+		} {
+			if *p != 0 {
+				_ = e.d.free(*p)
+				*p = 0
+			}
+		}
+	}
+	for _, ab := range []struct {
+		p *uint64
+		n int
+	}{
+		{&e.dPX, cand * e.hidden * 4},
+		{&e.dPNorm, cand * e.hidden * 4},
+		{&e.dPOutH, cand * e.hidden * 4},
+		{&e.dPOutQ, cand * e.qDim * 4},
+		{&e.dPOutK, cand * e.kvDim * 4},
+		{&e.dPOutV, cand * e.kvDim * 4},
+		{&e.dPOutGate, cand * e.qDim * 4},
+		{&e.dPAttn, cand * e.qDim * 4},
+		{&e.dPAct, cand * e.inter * 4},
+		{&e.dPCoeff, cand * 4},
+		{&e.dPXC, cand * (e.hidden / 2)},
+		{&e.dPXS, cand * (e.hidden / 16)},
+		{&e.dPXG, cand * 4},
+		{&e.dPQC, cand * (e.qDim / 2)},
+		{&e.dPQS, cand * (e.qDim / 16)},
+		{&e.dBQGP, cand * 4},
+		{&e.dPActC, cand * (e.inter / 2)},
+		{&e.dPActS, cand * (e.inter / 16)},
+		{&e.dPActG, cand * 4},
+	} {
+		if err := alloc(ab.p, ab.n); err != nil {
+			freeAll()
+			return glimmerMaxBatch
+		}
+	}
+	ones := make([]float32, cand)
+	for i := range ones {
+		ones[i] = 1.0
+	}
+	if err := cudaErr("upload pcoeff", e.d.htoD(e.dPCoeff, unsafe.Pointer(&ones[0]), uintptr(cand*4))); err != nil {
+		freeAll()
+		return glimmerMaxBatch
+	}
+	runtime.KeepAlive(ones)
+	e.pxBuf = make([]float32, cand*e.hidden)
+	e.prefillAllocB = cand
+	e.stats.PrefillBatch = cand
+	e.stats.GPUUsedMiB = float64(e.gpuUsedB) / (1024 * 1024)
+	return cand
+}
+
+// runPrefillBatchGPU runs up to prefillAllocB (64/128) tokens simultaneously across
+// all 52 layers via grid.y = (B + 7)/8 tiling on the SM 12.0 NVFP4 _b8 Tensor Core kernels.
+func (e *SM120Engine) runPrefillBatchGPU(tokens []int, basePos int, overrides map[int][]float32, overrideOff int) error {
+	B := len(tokens)
+	if B < 1 || B > e.prefillAllocB {
+		return fmt.Errorf("prefill batch %d out of range [1,%d]", B, e.prefillAllocB)
+	}
+	for b, tok := range tokens {
+		if ov, ok := overrides[overrideOff+b]; ok && len(ov) == e.hidden {
+			copy(e.pxBuf[b*e.hidden:(b+1)*e.hidden], ov)
+			continue
+		}
+		if err := e.dequantEmbedRow(e.pxBuf[b*e.hidden:(b+1)*e.hidden], tok); err != nil {
+			return err
+		}
+	}
+	if err := e.htoDStream(0, e.dPX, unsafe.Pointer(&e.pxBuf[0]), uintptr(B*e.hidden*4)); err != nil {
+		return err
+	}
+
+	h32, q32, kv32, i32 := int32(e.hidden), int32(e.qDim), int32(e.kvDim), int32(e.inter)
+	one32, zero32, b32 := int32(1), int32(0), int32(B)
+	nQ32, nKV32, hd32 := int32(e.nQ), int32(e.nKV), int32(e.headDim)
+	basePos32 := int32(basePos)
+	maxRoPE32 := int32(e.maxRoPEPos)
+	maxSlots32, sw32 := int32(e.maxFullSlots), int32(e.slidingWindow)
+	preEps := float32(e.cfg.TextConfig.RMSNormEps)
+	postEps := float32(e.cfg.TextConfig.PostNormEps)
+	if postEps <= 0 {
+		postEps = preEps
+	}
+	qkScale := float32(e.cfg.TextConfig.QKScaleFactor)
+	if qkScale == 0 {
+		qkScale = 1.0
+	}
+	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
+	var nullPtr uint64
+
+	if err := e.launch(e.ops.kRMSNormBatch, 1, uint32(B), 256,
+		unsafe.Pointer(&e.dPX), unsafe.Pointer(&nullPtr), unsafe.Pointer(&e.dPX),
+		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
+		return err
+	}
+
+	gy := uint32((B + 7) / 8)
+	qkvBlocks := uint32((e.qDim+15)/16 + 2*((e.kvDim+15)/16))
+	qBlocks := uint32((e.qDim + 15) / 16)
+	hBlocks := uint32((e.hidden + 15) / 16)
+	iBlocks := uint32((e.inter + 15) / 16)
+
+	for li := range e.layers {
+		dl := &e.devLayers[li]
+		if !dl.onGPU {
+			var serr error
+			dl, serr = e.stageSpillWeights(&e.layers[li], dl)
+			if serr != nil {
+				return serr
+			}
+		}
+		isSlid32 := int32(0)
+		if dl.isSliding {
+			isSlid32 = 1
+		}
+		ropeT := dl.ropeTheta
+		qs, ks, vs, gs, os2 := dl.q.scale2, dl.k.scale2, dl.v.scale2, dl.gate.scale2, dl.o.scale2
+		mgs, mus, mds := dl.mlpGate.scale2, dl.mlpUp.scale2, dl.mlpDown.scale2
+
+		if err := e.launch(e.ops.kRMSNormBatch, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dPX), unsafe.Pointer(&dl.inputNorm), unsafe.Pointer(&e.dPNorm),
+			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.kQuant, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dPNorm), unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG), unsafe.Pointer(&h32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.kQKV, qkvBlocks, gy, 128,
+			unsafe.Pointer(&dl.q.codes), unsafe.Pointer(&dl.q.scales), unsafe.Pointer(&qs),
+			unsafe.Pointer(&dl.k.codes), unsafe.Pointer(&dl.k.scales), unsafe.Pointer(&ks),
+			unsafe.Pointer(&dl.v.codes), unsafe.Pointer(&dl.v.scales), unsafe.Pointer(&vs),
+			unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG),
+			unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutK), unsafe.Pointer(&e.dPOutV),
+			unsafe.Pointer(&q32), unsafe.Pointer(&kv32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.kGEMM, qBlocks, gy, 128,
+			unsafe.Pointer(&dl.gate.codes), unsafe.Pointer(&dl.gate.scales), unsafe.Pointer(&gs),
+			unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG),
+			unsafe.Pointer(&e.dPOutGate), unsafe.Pointer(&q32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+			return err
+		}
+		if dl.isQ4KV {
+			if err := e.launch(e.ops.kQKNormRoPEQ4Batch, uint32(e.nQ+e.nKV), uint32(B), 32,
+				unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutK), unsafe.Pointer(&e.dPOutV),
+				unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+				unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32),
+				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+				return err
+			}
+			if err := e.launch(e.ops.kGQAPrefillBatchQ4, uint32(e.nQ), uint32(B), 32,
+				unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutGate),
+				unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+				unsafe.Pointer(&e.dPAttn),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32),
+				unsafe.Pointer(&attnScale)); err != nil {
+				return err
+			}
+		} else {
+			if err := e.launch(e.ops.kQKNormRoPEBatch, uint32(e.nQ+e.nKV), uint32(B), uint32(e.headDim),
+				unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutK), unsafe.Pointer(&e.dPOutV),
+				unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+				return err
+			}
+			if err := e.launch(e.ops.kGQAPrefillBatch, uint32(e.nQ), uint32(B), 32,
+				unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutGate),
+				unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dPAttn),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+				unsafe.Pointer(&attnScale)); err != nil {
+				return err
+			}
+		}
+		if err := e.launch(e.kQuant, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dPAttn), unsafe.Pointer(&e.dPQC), unsafe.Pointer(&e.dPQS), unsafe.Pointer(&e.dBQGP), unsafe.Pointer(&q32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.kGEMM, hBlocks, gy, 128,
+			unsafe.Pointer(&dl.o.codes), unsafe.Pointer(&dl.o.scales), unsafe.Pointer(&os2),
+			unsafe.Pointer(&e.dPQC), unsafe.Pointer(&e.dPQS), unsafe.Pointer(&e.dBQGP),
+			unsafe.Pointer(&e.dPOutH), unsafe.Pointer(&h32), unsafe.Pointer(&q32), unsafe.Pointer(&b32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.ops.kPostAddBatch, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dPOutH), unsafe.Pointer(&dl.postAttnNorm), unsafe.Pointer(&e.dPX),
+			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
+			return err
+		}
+		if err := e.launch(e.ops.kRMSNormBatch, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dPX), unsafe.Pointer(&dl.preFFNNorm), unsafe.Pointer(&e.dPNorm),
+			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.kQuant, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dPNorm), unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG), unsafe.Pointer(&h32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.kGateUp, iBlocks, gy, 128,
+			unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
+			unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
+			unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG),
+			unsafe.Pointer(&e.dPAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.kQuant, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dPAct), unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG), unsafe.Pointer(&i32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.kDown, hBlocks, gy, 128,
+			unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
+			unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG),
+			unsafe.Pointer(&e.dPCoeff), unsafe.Pointer(&e.dPOutH),
+			unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
+			return err
+		}
+		if err := e.launch(e.ops.kPostAddBatch, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dPOutH), unsafe.Pointer(&dl.postFFNNorm), unsafe.Pointer(&e.dPX),
+			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
+			return err
+		}
+		if e.dTaps != 0 && e.tapMap != nil && e.d.hasDtoD {
+			if ti, ok := e.tapMap[li]; ok {
+				lastRow := e.dPX + uint64((B-1)*e.hidden*4)
+				_ = e.d.dtoD(e.dTaps+uint64(ti*e.hidden*4), lastRow, uintptr(e.hidden*4))
+			}
+		}
+		runtime.KeepAlive(qs)
+		runtime.KeepAlive(ks)
+		runtime.KeepAlive(vs)
+		runtime.KeepAlive(gs)
+		runtime.KeepAlive(os2)
+		runtime.KeepAlive(mgs)
+		runtime.KeepAlive(mus)
+		runtime.KeepAlive(mds)
+		runtime.KeepAlive(ropeT)
+		runtime.KeepAlive(isSlid32)
+	}
+	runtime.KeepAlive(h32)
+	runtime.KeepAlive(q32)
+	runtime.KeepAlive(kv32)
+	runtime.KeepAlive(i32)
+	runtime.KeepAlive(one32)
+	runtime.KeepAlive(zero32)
+	runtime.KeepAlive(b32)
+	runtime.KeepAlive(nQ32)
+	runtime.KeepAlive(nKV32)
+	runtime.KeepAlive(hd32)
+	runtime.KeepAlive(basePos32)
+	runtime.KeepAlive(maxRoPE32)
+	runtime.KeepAlive(maxSlots32)
+	runtime.KeepAlive(sw32)
+	runtime.KeepAlive(preEps)
+	runtime.KeepAlive(postEps)
+	runtime.KeepAlive(qkScale)
+	runtime.KeepAlive(attnScale)
+	runtime.KeepAlive(nullPtr)
+	return nil
+}
+
+// ensureTaps allocates the tiny target-layer tap capture buffer (5 * 6656 * 4 = 133 KB).
+func (e *SM120Engine) ensureTaps(layerIDs []int) error {
+	if len(layerIDs) == 0 {
+		return nil
+	}
+	same := len(e.tapIDs) == len(layerIDs) && e.dTaps != 0
+	if same {
+		for i := range layerIDs {
+			if e.tapIDs[i] != layerIDs[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return nil
+		}
+	}
+	if e.dTaps != 0 {
+		_ = e.d.free(e.dTaps)
+		e.dTaps = 0
+	}
+	bytes := len(layerIDs) * e.hidden * 4
+	if err := cudaErr("alloc dTaps", e.d.alloc(&e.dTaps, uintptr(bytes))); err != nil {
+		return err
+	}
+	e.gpuUsedB += int64(bytes)
+	e.tapIDs = append([]int(nil), layerIDs...)
+	e.tapMap = make(map[int]int, len(layerIDs))
+	for i, id := range layerIDs {
+		e.tapMap[id] = i
+	}
+	e.tapsFlat = make([]float32, len(layerIDs)*e.hidden)
+	e.tapsHost = make([][]float32, len(layerIDs))
+	for i := range layerIDs {
+		e.tapsHost[i] = e.tapsFlat[i*e.hidden : (i+1)*e.hidden]
+	}
+	return nil
+}
+
+func (e *SM120Engine) readTapsHost() [][]float32 {
+	if e.dTaps == 0 || len(e.tapsFlat) == 0 {
+		return nil
+	}
+	if err := cudaErr("dtoH dTaps", e.d.dtoH(unsafe.Pointer(&e.tapsFlat[0]), e.dTaps, uintptr(len(e.tapsFlat)*4))); err != nil {
+		return nil
+	}
+	return e.tapsHost
+}
+
+// ============================================================================
+// Wave W5: Multi-Slot Continuous Batching API (implements BatchEngine)
+// ============================================================================
+
+func (e *SM120Engine) MaxBatchSlots() int { return e.maxBatchSlots }
+
+func (e *SM120Engine) SlotContextCap() int {
+	capFull := e.maxFullSlots / max(1, e.maxBatchSlots)
+	return capFull
+}
+
+func (e *SM120Engine) ResetSlot(slot int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if slot >= 0 && slot < len(e.slotSeqLens) {
+		e.slotSeqLens[slot] = 0
+	}
+}
+
+func (e *SM120Engine) ensureMultiSlotState() error {
+	if e.multiSlotOn {
+		return nil
+	}
+	if e.dSlotMeta == 0 {
+		if err := cudaErr("alloc dSlotMeta", e.d.alloc(&e.dSlotMeta, uintptr(glimmerMaxBatch*2*4))); err != nil {
+			return err
+		}
+		e.gpuUsedB += int64(glimmerMaxBatch * 2 * 4)
+	}
+	if err := e.ensureVerifyBuffers(); err != nil {
+		return err
+	}
+	e.slotCapFull = e.maxFullSlots / max(1, e.maxBatchSlots)
+	// Partition sliding KV cleanly across maxBatchSlots with ZERO extra VRAM by default.
+	// If free VRAM permits >= 320 MiB extra, give every slot the full slidingWindow (2048).
+	e.slotCapSlide = e.slidingWindow / max(1, e.maxBatchSlots)
+	var freeB, totalB uintptr
+	if e.d.memInfo(&freeB, &totalB) == 0 {
+		nSlide := 0
+		for _, dl := range e.devLayers {
+			if dl.isSliding {
+				nSlide++
+			}
+		}
+		need := uint64(nSlide) * uint64(e.maxBatchSlots) * uint64(e.slidingWindow*e.kvDim*2*2)
+		if uint64(freeB) > need+uint64(128<<20) {
+			e.slotSlideK = make([]uint64, len(e.devLayers))
+			e.slotSlideV = make([]uint64, len(e.devLayers))
+			perBytes := e.maxBatchSlots * e.slidingWindow * e.kvDim * 2
+			ok := true
+			for li, dl := range e.devLayers {
+				if !dl.isSliding {
+					continue
+				}
+				if e.d.alloc(&e.slotSlideK[li], uintptr(perBytes)) != 0 {
+					ok = false
+					break
+				}
+				if e.d.alloc(&e.slotSlideV[li], uintptr(perBytes)) != 0 {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				e.slotCapSlide = e.slidingWindow
+				e.gpuUsedB += int64(need)
+				e.stats.GPUUsedMiB = float64(e.gpuUsedB) / (1024 * 1024)
+			} else {
+				for li := range e.slotSlideK {
+					if e.slotSlideK[li] != 0 {
+						_ = e.d.free(e.slotSlideK[li])
+						e.slotSlideK[li] = 0
+					}
+					if e.slotSlideV[li] != 0 {
+						_ = e.d.free(e.slotSlideV[li])
+						e.slotSlideV[li] = 0
+					}
+				}
+				e.slotSlideK = nil
+				e.slotSlideV = nil
+			}
+		}
+	}
+	e.multiSlotOn = true
+	return nil
+}
+
+func (e *SM120Engine) slotSlidingKV(li int) (uint64, uint64, int) {
+	if e.slotSlideK != nil && e.slotSlideK[li] != 0 {
+		return e.slotSlideK[li], e.slotSlideV[li], e.slidingWindow
+	}
+	return e.devLayers[li].kCache, e.devLayers[li].vCache, e.slotCapSlide
+}
+
+// PrefillSlot prefills a prompt directly into KV partition `slot` and returns the
+// first greedy output token. Leaves all other active slots untouched!
+func (e *SM120Engine) PrefillSlot(slot int, promptIDs []int, overrides map[int][]float32) (int, error) {
+	if slot < 0 || slot >= e.maxBatchSlots {
+		return 0, fmt.Errorf("slot %d out of range [0,%d)", slot, e.maxBatchSlots)
+	}
+	if len(promptIDs) == 0 {
+		return 0, fmt.Errorf("promptIDs is empty")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return 0, fmt.Errorf("SM120Engine is closed")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := cudaErr("cuCtxPushCurrent", e.d.push(e.ctx)); err != nil {
+		return 0, err
+	}
+	defer func() { var p uintptr; _ = e.d.pop(&p) }()
+
+	if err := e.ensureMultiSlotState(); err != nil {
+		return 0, err
+	}
+	e.slotSeqLens[slot] = 0
+	var lastTok int
+	for i, tok := range promptIDs {
+		ov := map[int][]float32(nil)
+		if v, ok := overrides[i]; ok {
+			ov = map[int][]float32{0: v}
+		}
+		toks, err := e.stepBatchSlotsLocked([]int{slot}, []int{tok}, i == len(promptIDs)-1, ov)
+		if err != nil {
+			return 0, err
+		}
+		if i == len(promptIDs)-1 {
+			lastTok = toks[0]
+		}
+	}
+	return lastTok, nil
+}
+
+// StepBatchSlots advances up to maxBatchSlots active users simultaneously in ONE
+// single 52-layer SM 12.0 NVFP4 _b8 Tensor Core forward pass!
+func (e *SM120Engine) StepBatchSlots(slots []int, tokenIDs []int) ([]int, error) {
+	if len(slots) == 0 || len(slots) != len(tokenIDs) {
+		return nil, fmt.Errorf("invalid StepBatchSlots args")
+	}
+	if len(slots) > e.maxBatchSlots {
+		return nil, fmt.Errorf("batch %d exceeds maxBatchSlots %d", len(slots), e.maxBatchSlots)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, fmt.Errorf("SM120Engine is closed")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := cudaErr("cuCtxPushCurrent", e.d.push(e.ctx)); err != nil {
+		return nil, err
+	}
+	defer func() { var p uintptr; _ = e.d.pop(&p) }()
+
+	if err := e.ensureMultiSlotState(); err != nil {
+		return nil, err
+	}
+	return e.stepBatchSlotsLocked(slots, tokenIDs, true, nil)
+}
+
+func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHead bool, overrides map[int][]float32) ([]int, error) {
+	B := len(slots)
+	for b := 0; b < B; b++ {
+		if ov, ok := overrides[b]; ok && len(ov) == e.hidden {
+			copy(e.bxBuf[b*e.hidden:(b+1)*e.hidden], ov)
+		} else if err := e.dequantEmbedRow(e.bxBuf[b*e.hidden:(b+1)*e.hidden], tokenIDs[b]); err != nil {
+			return nil, err
+		}
+		e.slotMetaH[b*2] = int32(slots[b]) // replaced per layer type below? Better: store slotID, compute offset per layer? Actually upload two arrays or do slotBase per layer type!
+	}
+	if err := e.htoDStream(0, e.dBX, unsafe.Pointer(&e.bxBuf[0]), uintptr(B*e.hidden*4)); err != nil {
+		return nil, err
+	}
+
+	h32, q32, kv32, i32, v32 := int32(e.hidden), int32(e.qDim), int32(e.kvDim), int32(e.inter), int32(e.vocab)
+	one32, zero32, b32 := int32(1), int32(0), int32(B)
+	nQ32, nKV32, hd32 := int32(e.nQ), int32(e.nKV), int32(e.headDim)
+	maxRoPE32 := int32(e.maxRoPEPos)
+	preEps := float32(e.cfg.TextConfig.RMSNormEps)
+	postEps := float32(e.cfg.TextConfig.PostNormEps)
+	if postEps <= 0 {
+		postEps = preEps
+	}
+	qkScale := float32(e.cfg.TextConfig.QKScaleFactor)
+	if qkScale == 0 {
+		qkScale = 1.0
+	}
+	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
+	var nullPtr uint64
+
+	// Prepare two small metadata buffers: slideMeta and fullMeta (only 64 bytes each!).
+	slideMeta := make([]int32, B*2)
+	fullMeta := make([]int32, B*2)
+	for b := 0; b < B; b++ {
+		s := slots[b]
+		pos := e.slotSeqLens[s]
+		slideMeta[b*2] = int32(s * e.slotCapSlide)
+		slideMeta[b*2+1] = int32(pos)
+		fullMeta[b*2] = int32(s * e.slotCapFull)
+		fullMeta[b*2+1] = int32(pos)
+	}
+	// Upload fullMeta to dSlotMeta and slideMeta to dVerifyState? Wait: dVerifyState is only 8 bytes!
+	// Allocate dSlotMeta with 2*8*4 bytes for fullMeta + reuse small upload on layer switch?
+	// Even faster: keep slideMeta cached in dSlotMeta (only 39 sliding layers) and upload fullMeta only when switching, or use a tiny 2-region upload!
+	if err := e.launch(e.ops.kRMSNormBatch, 1, uint32(B), 256,
+		unsafe.Pointer(&e.dBX), unsafe.Pointer(&nullPtr), unsafe.Pointer(&e.dBX),
+		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
+		return nil, err
+	}
+
+	qkvBlocks := uint32((e.qDim+15)/16 + 2*((e.kvDim+15)/16))
+	qBlocks := uint32((e.qDim + 15) / 16)
+	hBlocks := uint32((e.hidden + 15) / 16)
+	iBlocks := uint32((e.inter + 15) / 16)
+	lastWasSlide := -1
+
+	for li := range e.layers {
+		dl := &e.devLayers[li]
+		if !dl.onGPU {
+			var serr error
+			dl, serr = e.stageSpillWeights(&e.layers[li], dl)
+			if serr != nil {
+				return nil, serr
+			}
+		}
+		isSlide := 0
+		if dl.isSliding {
+			isSlide = 1
+		}
+		if isSlide != lastWasSlide {
+			if isSlide == 1 {
+				if err := cudaErr("upload slideMeta", e.d.htoD(e.dSlotMeta, unsafe.Pointer(&slideMeta[0]), uintptr(B*8))); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := cudaErr("upload fullMeta", e.d.htoD(e.dSlotMeta, unsafe.Pointer(&fullMeta[0]), uintptr(B*8))); err != nil {
+					return nil, err
+				}
+			}
+			lastWasSlide = isSlide
+		}
+
+		ropeT := dl.ropeTheta
+		qs, ks, vs, gs, os2 := dl.q.scale2, dl.k.scale2, dl.v.scale2, dl.gate.scale2, dl.o.scale2
+		mgs, mus, mds := dl.mlpGate.scale2, dl.mlpUp.scale2, dl.mlpDown.scale2
+
+		if err := e.launch(e.ops.kRMSNormBatch, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dBX), unsafe.Pointer(&dl.inputNorm), unsafe.Pointer(&e.dBNorm),
+			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.kQuant, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dBNorm), unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG), unsafe.Pointer(&h32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.kQKV, qkvBlocks, 1, 128,
+			unsafe.Pointer(&dl.q.codes), unsafe.Pointer(&dl.q.scales), unsafe.Pointer(&qs),
+			unsafe.Pointer(&dl.k.codes), unsafe.Pointer(&dl.k.scales), unsafe.Pointer(&ks),
+			unsafe.Pointer(&dl.v.codes), unsafe.Pointer(&dl.v.scales), unsafe.Pointer(&vs),
+			unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG),
+			unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutK), unsafe.Pointer(&e.dBOutV),
+			unsafe.Pointer(&q32), unsafe.Pointer(&kv32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.kGEMM, qBlocks, 1, 128,
+			unsafe.Pointer(&dl.gate.codes), unsafe.Pointer(&dl.gate.scales), unsafe.Pointer(&gs),
+			unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG),
+			unsafe.Pointer(&e.dBOutGate), unsafe.Pointer(&q32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+			return nil, err
+		}
+
+		if dl.isQ4KV {
+			cap32 := int32(e.slotCapFull)
+			if err := e.launch(e.ops.kQKNormRoPEQ4Multislot, uint32(e.nQ+e.nKV), uint32(B), 32,
+				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutK), unsafe.Pointer(&e.dBOutV),
+				unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+				unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&e.dSlotMeta), unsafe.Pointer(&cap32),
+				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+				return nil, err
+			}
+			if err := e.launch(e.ops.kGQADecodeQ4Multislot, uint32(e.nQ), uint32(B), 32,
+				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
+				unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+				unsafe.Pointer(&e.dBAttn),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&e.dSlotMeta), unsafe.Pointer(&cap32),
+				unsafe.Pointer(&attnScale)); err != nil {
+				return nil, err
+			}
+			runtime.KeepAlive(cap32)
+		} else {
+			kc, vc, sCap := dl.kCache, dl.vCache, e.slotCapFull
+			if dl.isSliding {
+				kc, vc, sCap = e.slotSlidingKV(li)
+			}
+			cap32 := int32(sCap)
+			if err := e.launch(e.ops.kQKNormRoPEMultislot, uint32(e.nQ+e.nKV), uint32(B), 32,
+				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutK), unsafe.Pointer(&e.dBOutV),
+				unsafe.Pointer(&kc), unsafe.Pointer(&vc),
+				unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&e.dSlotMeta), unsafe.Pointer(&cap32),
+				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+				return nil, err
+			}
+			if err := e.launch(e.ops.kGQADecodeMultislot, uint32(e.nQ), uint32(B), 32,
+				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
+				unsafe.Pointer(&kc), unsafe.Pointer(&vc), unsafe.Pointer(&e.dBAttn),
+				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&e.dSlotMeta), unsafe.Pointer(&cap32),
+				unsafe.Pointer(&attnScale)); err != nil {
+				return nil, err
+			}
+			runtime.KeepAlive(cap32)
+		}
+
+		if err := e.launch(e.kQuant, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dBAttn), unsafe.Pointer(&e.dBQC), unsafe.Pointer(&e.dBQS), unsafe.Pointer(&e.dBQG), unsafe.Pointer(&q32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.kGEMM, hBlocks, 1, 128,
+			unsafe.Pointer(&dl.o.codes), unsafe.Pointer(&dl.o.scales), unsafe.Pointer(&os2),
+			unsafe.Pointer(&e.dBQC), unsafe.Pointer(&e.dBQS), unsafe.Pointer(&e.dBQG),
+			unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&h32), unsafe.Pointer(&q32), unsafe.Pointer(&b32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.ops.kPostAddBatch, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&dl.postAttnNorm), unsafe.Pointer(&e.dBX),
+			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.ops.kRMSNormBatch, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dBX), unsafe.Pointer(&dl.preFFNNorm), unsafe.Pointer(&e.dBNorm),
+			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.kQuant, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dBNorm), unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG), unsafe.Pointer(&h32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.kGateUp, iBlocks, 1, 128,
+			unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
+			unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
+			unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG),
+			unsafe.Pointer(&e.dBAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.kQuant, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dBAct), unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG), unsafe.Pointer(&i32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.kDown, hBlocks, 1, 128,
+			unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
+			unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG),
+			unsafe.Pointer(&e.dBCoeff), unsafe.Pointer(&e.dBOutH),
+			unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
+			return nil, err
+		}
+		if err := e.launch(e.ops.kPostAddBatch, 1, uint32(B), 256,
+			unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&dl.postFFNNorm), unsafe.Pointer(&e.dBX),
+			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
+			return nil, err
+		}
+		runtime.KeepAlive(qs)
+		runtime.KeepAlive(ks)
+		runtime.KeepAlive(vs)
+		runtime.KeepAlive(gs)
+		runtime.KeepAlive(os2)
+		runtime.KeepAlive(mgs)
+		runtime.KeepAlive(mus)
+		runtime.KeepAlive(mds)
+		runtime.KeepAlive(ropeT)
+	}
+
+	for b := 0; b < B; b++ {
+		e.slotSeqLens[slots[b]]++
+	}
+	if !runLMHead {
+		return nil, nil
+	}
+
+	lms := e.lmDev.scale2
+	if err := e.launch(e.ops.kRMSNormBatch, 1, uint32(B), 256,
+		unsafe.Pointer(&e.dBX), unsafe.Pointer(&e.dFinalNorm), unsafe.Pointer(&e.dBNorm),
+		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&zero32)); err != nil {
+		return nil, err
+	}
+	if err := e.launch(e.kQuant, 1, uint32(B), 256,
+		unsafe.Pointer(&e.dBNorm), unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG), unsafe.Pointer(&h32)); err != nil {
+		return nil, err
+	}
+	if err := e.launch(e.kGEMM, uint32((e.vocab+15)/16), 1, 128,
+		unsafe.Pointer(&e.lmDev.codes), unsafe.Pointer(&e.lmDev.scales), unsafe.Pointer(&lms),
+		unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG),
+		unsafe.Pointer(&e.dBLMOut), unsafe.Pointer(&v32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+		return nil, err
+	}
+	argGrid32 := int32(glimmerVerifyArgGrid)
+	if err := e.launch(e.ops.kArgmaxBatchS1, uint32(glimmerVerifyArgGrid), uint32(B), 256,
+		unsafe.Pointer(&e.dBLMOut), unsafe.Pointer(&v32), unsafe.Pointer(&e.dArgmaxBS1Vals), unsafe.Pointer(&e.dArgmaxBS1Idx)); err != nil {
+		return nil, err
+	}
+	if err := e.launch(e.ops.kArgmaxBatchS2, 1, uint32(B), 64,
+		unsafe.Pointer(&e.dArgmaxBS1Vals), unsafe.Pointer(&e.dArgmaxBS1Idx), unsafe.Pointer(&argGrid32), unsafe.Pointer(&e.dBestIDs)); err != nil {
+		return nil, err
+	}
+	if err := cudaErr("download slot bestIDs", e.d.dtoH(unsafe.Pointer(&e.bestIDBuf[0]), e.dBestIDs, uintptr(B*4))); err != nil {
+		return nil, err
+	}
+	runtime.KeepAlive(slideMeta)
+	runtime.KeepAlive(fullMeta)
+	runtime.KeepAlive(argGrid32)
+	runtime.KeepAlive(h32)
+	runtime.KeepAlive(q32)
+	runtime.KeepAlive(kv32)
+	runtime.KeepAlive(i32)
+	runtime.KeepAlive(v32)
+	runtime.KeepAlive(one32)
+	runtime.KeepAlive(zero32)
+	runtime.KeepAlive(b32)
+	runtime.KeepAlive(nQ32)
+	runtime.KeepAlive(nKV32)
+	runtime.KeepAlive(hd32)
+	runtime.KeepAlive(maxRoPE32)
+	runtime.KeepAlive(preEps)
+	runtime.KeepAlive(postEps)
+	runtime.KeepAlive(qkScale)
+	runtime.KeepAlive(attnScale)
+	runtime.KeepAlive(lms)
+	runtime.KeepAlive(nullPtr)
+
+	out := make([]int, B)
+	for b := 0; b < B; b++ {
+		out[b] = int(e.bestIDBuf[b])
+	}
+	return out, nil
+}

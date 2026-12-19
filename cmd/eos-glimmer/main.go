@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -52,9 +53,16 @@ type glimmerEngine interface {
 }
 
 func openGlimmerEngine(modelDir string, vramGB float64, kvBits int) (glimmerEngine, error) {
-	eng, err := museglimmer.OpenSM120Engine(modelDir, vramGB, kvBits)
+	return openGlimmerEngineWithOptions(modelDir, museglimmer.SM120Options{
+		VRAMCapGiB: vramGB,
+		FullKVBits: kvBits,
+	})
+}
+
+func openGlimmerEngineWithOptions(modelDir string, opts museglimmer.SM120Options) (glimmerEngine, error) {
+	eng, err := museglimmer.OpenSM120EngineWithOptions(modelDir, opts)
 	if errors.Is(err, museglimmer.ErrCUDAUnavailable) {
-		return museglimmer.OpenMetalEngine(modelDir, vramGB, kvBits)
+		return museglimmer.OpenMetalEngine(modelDir, opts.VRAMCapGiB, opts.FullKVBits)
 	}
 	return eng, err
 }
@@ -106,8 +114,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  eos-glimmer inspect <dir> [--ctx 131072] [--kv-bits 4] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer plan [--vram-gb 0] [--ctx 131072] [--kv-bits 4] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer bench-sm120 [--hidden 6656] [--inter 19968] [--tokens 1] [--iters 20] [--json]")
-	fmt.Fprintln(w, "  eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 64] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--json]")
-	fmt.Fprintln(w, "  eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--vram-gb 0] [--kv-bits 4]")
+	fmt.Fprintln(w, "  eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 64] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--json]")
+	fmt.Fprintln(w, "  eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--max-batch 4] [--max-ctx 32768] [--prefill-batch 64] [--vram-gb 0] [--kv-bits 4]")
 	fmt.Fprintln(w, "  eos-glimmer demo [--json]")
 }
 
@@ -164,8 +172,63 @@ func formatChatPrompt(userPrompt string) string {
 }
 
 type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role      string   `json:"role"`
+	Content   string   `json:"content"`
+	ImageURLs []string `json:"-"`
+}
+
+func (m *chatMessage) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.Role = raw.Role
+	if len(raw.Content) == 0 {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw.Content, &s); err == nil {
+		m.Content = s
+		return nil
+	}
+	var parts []struct {
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		ImageURL struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
+	}
+	if err := json.Unmarshal(raw.Content, &parts); err != nil {
+		return err
+	}
+	var textParts []string
+	for _, p := range parts {
+		switch p.Type {
+		case "text":
+			textParts = append(textParts, p.Text)
+		case "image_url":
+			if p.ImageURL.URL != "" {
+				m.ImageURLs = append(m.ImageURLs, p.ImageURL.URL)
+			}
+		}
+	}
+	m.Content = strings.Join(textParts, "\n")
+	return nil
+}
+
+func decodeDataURL(u string) ([]byte, error) {
+	if idx := strings.Index(u, ","); idx >= 0 && strings.HasPrefix(u, "data:") {
+		meta := u[:idx]
+		payload := u[idx+1:]
+		if strings.Contains(meta, ";base64") {
+			return base64.StdEncoding.DecodeString(payload)
+		}
+		return []byte(payload), nil
+	}
+	return os.ReadFile(u)
 }
 
 func formatChatMessages(msgs []chatMessage) string {
@@ -211,11 +274,44 @@ func formatChatMessagesWithReasoning(msgs []chatMessage, reasoning string) strin
 }
 
 func newServeMux(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokenizer) *http.ServeMux {
-	var mu sync.Mutex
+	return newServeMuxWithOptions(modelID, eng, tok, 4, "")
+}
+
+func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokenizer, maxBatch int, modelDir string) *http.ServeMux {
+	batcher := newServeBatcher(eng, maxBatch)
+	var visionOnce sync.Once
+	var visionTower *museglimmer.RealVisionTower
+	var visionErr error
+	loadVision := func() (*museglimmer.RealVisionTower, error) {
+		visionOnce.Do(func() {
+			if modelDir == "" {
+				visionErr = fmt.Errorf("modelDir not configured for vision_tower")
+				return
+			}
+			visionTower, visionErr = museglimmer.LoadVisionTowerFromDir(modelDir)
+		})
+		return visionTower, visionErr
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "model": modelID})
+		resp := map[string]any{"ok": true, "model": modelID}
+		for k, v := range batcher.stats() {
+			resp[k] = v
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mux.HandleFunc("/v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		resp := map[string]any{"model": modelID}
+		for k, v := range batcher.stats() {
+			resp[k] = v
+		}
+		if eng != nil {
+			resp["engine"] = eng.Stats()
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -241,24 +337,60 @@ func newServeMux(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokeniz
 			TopP        float64       `json:"top_p"`
 			Stream      bool          `json:"stream"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		if req.MaxTokens <= 0 {
 			req.MaxTokens = 256
 		}
+		var overrides map[int][]float32
+		var imgIDs []int
+		for _, m := range req.Messages {
+			for _, u := range m.ImageURLs {
+				vt, err := loadVision()
+				if err != nil {
+					http.Error(w, "vision_tower load failed: "+err.Error(), http.StatusInternalServerError)
+					return
+				}
+				raw, err := decodeDataURL(u)
+				if err != nil {
+					http.Error(w, "decode image_url: "+err.Error(), http.StatusBadRequest)
+					return
+				}
+				patches, gh, gw, err := museglimmer.PreprocessImageBytes(raw, vt.Config.VisionConfig, 224)
+				if err != nil {
+					http.Error(w, "preprocess image: "+err.Error(), http.StatusBadRequest)
+					return
+				}
+				embeds, err := vt.EncodeImage(patches, gh, gw)
+				if err != nil {
+					http.Error(w, "encode image: "+err.Error(), http.StatusInternalServerError)
+					return
+				}
+				if overrides == nil {
+					overrides = make(map[int][]float32, len(embeds))
+				}
+				imgTok := vt.Config.ImageTokenID
+				if imgTok <= 0 {
+					imgTok = 200092
+				}
+				for _, emb := range embeds {
+					overrides[1+len(imgIDs)] = emb
+					imgIDs = append(imgIDs, imgTok)
+				}
+			}
+		}
 		text := formatChatMessages(req.Messages)
 		enc := tok.Encode(text)
-		promptIDs := make([]int, 0, len(enc)+1)
+		promptIDs := make([]int, 0, len(enc)+1+len(imgIDs))
 		promptIDs = append(promptIDs, glimmerBOS)
+		promptIDs = append(promptIDs, imgIDs...)
 		for _, id := range enc {
 			promptIDs = append(promptIDs, int(id))
 		}
 		created := time.Now().Unix()
 
-		mu.Lock()
-		defer mu.Unlock()
 		if req.Stream {
 			fl, ok := w.(http.Flusher)
 			if !ok {
@@ -268,12 +400,15 @@ func newServeMux(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokeniz
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("Connection", "keep-alive")
-			_, _, err := eng.Generate(promptIDs, museglimmer.GenerateOptions{
-				MaxTokens:   req.MaxTokens,
-				Temperature: req.Temperature,
-				TopP:        req.TopP,
-				StopIDs:     glimmerStopIDs,
-				OnToken: func(id int) {
+			var writeMu sync.Mutex
+			res := batcher.submit(&batchRequest{
+				promptIDs:   promptIDs,
+				overrides:   overrides,
+				maxTokens:   req.MaxTokens,
+				temperature: req.Temperature,
+				topP:        req.TopP,
+				stopIDs:     glimmerStopIDs,
+				onToken: func(id int) {
 					if isGlimmerStop(id) {
 						return
 					}
@@ -283,33 +418,39 @@ func newServeMux(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokeniz
 						"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": piece}, "finish_reason": nil}},
 					}
 					b, _ := json.Marshal(chunk)
+					writeMu.Lock()
 					fmt.Fprintf(w, "data: %s\n\n", b)
 					fl.Flush()
+					writeMu.Unlock()
 				},
 			})
-			if err == nil {
+			if res.err == nil {
 				done := map[string]any{
 					"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": modelID,
 					"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
 				}
 				b, _ := json.Marshal(done)
+				writeMu.Lock()
 				fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
 				fl.Flush()
+				writeMu.Unlock()
 			}
 			return
 		}
-		genIDs, stats, err := eng.Generate(promptIDs, museglimmer.GenerateOptions{
-			MaxTokens:   req.MaxTokens,
-			Temperature: req.Temperature,
-			TopP:        req.TopP,
-			StopIDs:     glimmerStopIDs,
+		res := batcher.submit(&batchRequest{
+			promptIDs:   promptIDs,
+			overrides:   overrides,
+			maxTokens:   req.MaxTokens,
+			temperature: req.Temperature,
+			topP:        req.TopP,
+			stopIDs:     glimmerStopIDs,
 		})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+		if res.err != nil {
+			http.Error(w, res.err.Error(), http.StatusInternalServerError)
 			return
 		}
 		var out32 []int32
-		for _, id := range genIDs {
+		for _, id := range res.tokens {
 			if isGlimmerStop(id) {
 				break
 			}
@@ -322,10 +463,10 @@ func newServeMux(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokeniz
 				"index": 0, "message": map[string]any{"role": "assistant", "content": tok.Decode(out32)}, "finish_reason": "stop",
 			}},
 			"usage": map[string]any{
-				"prompt_tokens": stats.PromptTokens, "completion_tokens": stats.GeneratedTokens,
-				"total_tokens": stats.PromptTokens + stats.GeneratedTokens,
+				"prompt_tokens": res.stats.PromptTokens, "completion_tokens": res.stats.GeneratedTokens,
+				"total_tokens": res.stats.PromptTokens + res.stats.GeneratedTokens,
 			},
-			"eos_stats": stats,
+			"eos_stats": res.stats,
 		})
 	})
 	return mux
@@ -337,12 +478,18 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	modelDir := fs.String("model", "", "path to Muse-Glimmer-1.5-30B-NVFP4 directory")
 	addr := fs.String("addr", "127.0.0.1:8080", "listen address")
 	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB (0 uses live free VRAM)")
-	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits")
-	if err := fs.Parse(reorderArgs(args, map[string]bool{"model": true, "addr": true, "vram-gb": true, "kv-bits": true})); err != nil {
+	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits (4 or 16)")
+	maxCtx := fs.Int("max-ctx", 0, "full-attention KV cache context slots (0=auto: 32768 for Q4)")
+	prefillBatch := fs.Int("prefill-batch", 64, "prefill tile batch size (8..128)")
+	maxBatch := fs.Int("max-batch", 4, "maximum concurrent continuous batching slots (1..8)")
+	if err := fs.Parse(reorderArgs(args, map[string]bool{
+		"model": true, "addr": true, "vram-gb": true, "kv-bits": true,
+		"max-ctx": true, "prefill-batch": true, "max-batch": true,
+	})); err != nil {
 		return 2
 	}
 	if *modelDir == "" {
-		fmt.Fprintln(stderr, "usage: eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--vram-gb 0] [--kv-bits 4]")
+		fmt.Fprintln(stderr, "usage: eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--max-batch 4] [--max-ctx 32768] [--prefill-batch 64] [--vram-gb 0] [--kv-bits 4]")
 		return 2
 	}
 	tok, err := eosruntime.LoadHFBPETokenizerFromDir(*modelDir)
@@ -350,18 +497,24 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "eos-glimmer: load tokenizer: %v\n", err)
 		return 1
 	}
-	eng, err := openGlimmerEngine(*modelDir, *vramGB, *kvBits)
+	eng, err := openGlimmerEngineWithOptions(*modelDir, museglimmer.SM120Options{
+		VRAMCapGiB:    *vramGB,
+		FullKVBits:    *kvBits,
+		MaxFullSlots:  *maxCtx,
+		PrefillBatch:  *prefillBatch,
+		MaxBatchSlots: *maxBatch,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "eos-glimmer: open engine: %v\n", err)
 		return 1
 	}
 	defer eng.Close()
 	st := eng.Stats()
-	fmt.Fprintf(stderr, "serving Muse-Glimmer-1.5-30B-NVFP4 on http://%s (gpu_layers=%d cpu_layers=%d lm_head_gpu=%v gpu_used=%.1fMiB load=%.1fms)\n",
-		*addr, st.GPULayers, st.CPULayers, st.LMHeadOnGPU, st.GPUUsedMiB, st.LoadMS)
+	fmt.Fprintf(stderr, "serving Muse-Glimmer-1.5-30B-NVFP4 on http://%s (gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d max_batch=%d gpu_used=%.1fMiB load=%.1fms)\n",
+		*addr, st.GPULayers, st.CPULayers, st.LMHeadOnGPU, st.FullKVBits, st.MaxFullSlots, st.PrefillBatch, st.MaxBatchSlots, st.GPUUsedMiB, st.LoadMS)
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newServeMux("muse-glimmer-1.5-30b-nvfp4", eng, tok),
+		Handler:           newServeMuxWithOptions("muse-glimmer-1.5-30b-nvfp4", eng, tok, *maxBatch, *modelDir),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -380,6 +533,11 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	maxTokens := fs.Int("max-tokens", 48, "maximum generated tokens")
 	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB (0 uses live free VRAM)")
 	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits (4 or 16)")
+	maxCtx := fs.Int("max-ctx", 0, "full-attention KV cache context slots (0=auto: 32768 for Q4)")
+	prefillBatch := fs.Int("prefill-batch", 64, "prefill tile batch size (8..128)")
+	imagePath := fs.String("image", "", "optional PNG/JPEG image path to encode via vision_tower")
+	imageMaxDim := fs.Int("image-max-dim", 224, "max resized image edge before patchify (multiple of 28)")
+	dflashDir := fs.String("dflash", "", "optional DFlash-2 assistant directory for speculative drafting")
 	temp := fs.Float64("temp", 0, "sampling temperature (0 = greedy)")
 	topP := fs.Float64("top-p", 0.95, "top-p nucleus cutoff")
 	chat := fs.Bool("chat", true, "wrap prompt in Muse Glimmer 1.5 chat template")
@@ -387,12 +545,14 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	speculate := fs.Bool("speculate", false, "enable zero-VRAM prompt-lookup speculative decoding (greedy)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
-		"model": true, "prompt": true, "max-tokens": true, "vram-gb": true, "kv-bits": true, "temp": true, "top-p": true, "reasoning": true,
+		"model": true, "prompt": true, "max-tokens": true, "vram-gb": true, "kv-bits": true,
+		"max-ctx": true, "prefill-batch": true, "image": true, "image-max-dim": true, "dflash": true,
+		"temp": true, "top-p": true, "reasoning": true,
 	})); err != nil {
 		return 2
 	}
 	if *modelDir == "" || *prompt == "" {
-		fmt.Fprintln(stderr, "usage: eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 48] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--reasoning off] [--speculate] [--json]")
+		fmt.Fprintln(stderr, "usage: eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 48] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--chat=true] [--reasoning off] [--speculate] [--json]")
 		return 2
 	}
 	tok, err := eosruntime.LoadHFBPETokenizerFromDir(*modelDir)
@@ -400,22 +560,77 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "eos-glimmer: load tokenizer: %v\n", err)
 		return 1
 	}
+	cfg, _ := museglimmer.LoadConfigFile(*modelDir + "/config.json")
+	var overrides map[int][]float32
+	var imgIDs []int
+	if *imagePath != "" {
+		if !*asJSON {
+			fmt.Fprintf(stderr, "loading vision_tower from %s...\n", *modelDir)
+		}
+		vt, verr := museglimmer.LoadVisionTowerFromDir(*modelDir)
+		if verr != nil {
+			fmt.Fprintf(stderr, "eos-glimmer: load vision_tower: %v\n", verr)
+			return 1
+		}
+		patches, gh, gw, perr := museglimmer.PreprocessImageFile(*imagePath, vt.Config.VisionConfig, *imageMaxDim)
+		if perr != nil {
+			fmt.Fprintf(stderr, "eos-glimmer: preprocess image: %v\n", perr)
+			return 1
+		}
+		if !*asJSON {
+			fmt.Fprintf(stderr, "encoding image %s (%dx%d patches -> %d visual tokens across %d layers)...\n",
+				*imagePath, gh, gw, (gh/2)*(gw/2), vt.LayerCount())
+		}
+		embeds, eerr := vt.EncodeImage(patches, gh, gw)
+		if eerr != nil {
+			fmt.Fprintf(stderr, "eos-glimmer: encode image: %v\n", eerr)
+			return 1
+		}
+		overrides = make(map[int][]float32, len(embeds))
+		imgTok := cfg.ImageTokenID
+		if imgTok <= 0 {
+			imgTok = 200092
+		}
+		for i, emb := range embeds {
+			overrides[1+i] = emb
+			imgIDs = append(imgIDs, imgTok)
+		}
+	}
+	var drafter museglimmer.TokenDrafter
+	if *dflashDir != "" {
+		df, derr := museglimmer.LoadDFlash2Assistant(*dflashDir)
+		if derr != nil {
+			fmt.Fprintf(stderr, "eos-glimmer: load dflash: %v\n", derr)
+			return 1
+		}
+		drafter = df
+		if !*asJSON {
+			fmt.Fprintf(stderr, "loaded DFlash-2 assistant from %s (%d tensors, taps=%v)\n", *dflashDir, df.TensorCount(), df.TargetLayerIDs())
+		}
+	}
 	promptText := *prompt
 	if *chat {
 		promptText = formatChatMessagesWithReasoning([]chatMessage{{Role: "user", Content: promptText}}, *reasoning)
 	}
 	enc := tok.Encode(promptText)
-	promptIDs := make([]int, len(enc))
-	for i, id := range enc {
-		promptIDs[i] = int(id)
+	promptIDs := make([]int, 0, len(enc)+1+len(imgIDs))
+	if cfg.TextConfig.BOSTokenID > 0 {
+		promptIDs = append(promptIDs, cfg.TextConfig.BOSTokenID)
 	}
-	// Prepend BOS if tokenizer didn't.
-	cfg, _ := museglimmer.LoadConfigFile(*modelDir + "/config.json")
-	if cfg.TextConfig.BOSTokenID > 0 && (len(promptIDs) == 0 || promptIDs[0] != cfg.TextConfig.BOSTokenID) {
-		promptIDs = append([]int{cfg.TextConfig.BOSTokenID}, promptIDs...)
+	promptIDs = append(promptIDs, imgIDs...)
+	for _, id := range enc {
+		promptIDs = append(promptIDs, int(id))
+	}
+	if cfg.TextConfig.BOSTokenID > 0 && len(imgIDs) == 0 && len(promptIDs) > 1 && promptIDs[1] == cfg.TextConfig.BOSTokenID {
+		promptIDs = promptIDs[1:]
 	}
 
-	eng, err := openGlimmerEngine(*modelDir, *vramGB, *kvBits)
+	eng, err := openGlimmerEngineWithOptions(*modelDir, museglimmer.SM120Options{
+		VRAMCapGiB:   *vramGB,
+		FullKVBits:   *kvBits,
+		MaxFullSlots: *maxCtx,
+		PrefillBatch: *prefillBatch,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "eos-glimmer: open engine: %v\n", err)
 		return 1
@@ -424,17 +639,19 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 
 	st0 := eng.Stats()
 	if !*asJSON {
-		fmt.Fprintf(stderr, "loaded %s: gpu_layers=%d cpu_layers=%d lm_head_gpu=%v gpu_used=%.1fMiB load=%.1fms\n",
-			st0.DeviceName, st0.GPULayers, st0.CPULayers, st0.LMHeadOnGPU, st0.GPUUsedMiB, st0.LoadMS)
+		fmt.Fprintf(stderr, "loaded %s: gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d gpu_used=%.1fMiB load=%.1fms\n",
+			st0.DeviceName, st0.GPULayers, st0.CPULayers, st0.LMHeadOnGPU, st0.FullKVBits, st0.MaxFullSlots, st0.PrefillBatch, st0.GPUUsedMiB, st0.LoadMS)
 	}
 	opts := museglimmer.GenerateOptions{
-		MaxTokens:       *maxTokens,
-		Temperature:     *temp,
-		TopP:            *topP,
-		VRAMCapGiB:      *vramGB,
-		FullKVBits:      *kvBits,
-		StopIDs:         glimmerStopIDs,
-		SpeculateLookup: *speculate,
+		MaxTokens:          *maxTokens,
+		Temperature:        *temp,
+		TopP:               *topP,
+		VRAMCapGiB:         *vramGB,
+		FullKVBits:         *kvBits,
+		StopIDs:            glimmerStopIDs,
+		SpeculateLookup:    *speculate,
+		EmbeddingOverrides: overrides,
+		Drafter:            drafter,
 	}
 	if !*asJSON {
 		opts.OnToken = func(id int) {

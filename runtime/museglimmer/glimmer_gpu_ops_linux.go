@@ -1593,38 +1593,791 @@ extern "C" __global__ void glimmer_softcap_argmax(
         outBestVal[0] = sVal[0];
     }
 }
+
+// ============================================================================
+// Wave W: GPU Symmetric Q4 Full-Attention KV Cache (16-elem group, FP16 scale)
+// 13 full layers x 32K slots = 117.0 MiB total (vs 26 MiB FP16 @ 2K slots).
+// Encoding per 16 elems: uint8[8] packed nibbles (q+8, q in [-7..+7]) + uint16 FP16 scale.
+// ============================================================================
+
+__device__ __forceinline__ unsigned short glimmer_q4_pack4(
+    float v0, float v1, float v2, float v3,
+    unsigned short* scaleOut,
+    int lane
+) {
+    float m = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    float scale = (m > 0.0f) ? (m * (1.0f / 7.0f)) : 0.0f;
+    float invScale = (m > 0.0f) ? (7.0f / m) : 0.0f;
+    int q0 = (int)rintf(v0 * invScale); if (q0 < -7) q0 = -7; if (q0 > 7) q0 = 7;
+    int q1 = (int)rintf(v1 * invScale); if (q1 < -7) q1 = -7; if (q1 > 7) q1 = 7;
+    int q2 = (int)rintf(v2 * invScale); if (q2 < -7) q2 = -7; if (q2 > 7) q2 = 7;
+    int q3 = (int)rintf(v3 * invScale); if (q3 < -7) q3 = -7; if (q3 > 7) q3 = 7;
+    q0 += 8; q1 += 8; q2 += 8; q3 += 8;
+    if ((lane & 3) == 0) {
+        *scaleOut = f32_to_f16(scale);
+    }
+    return (unsigned short)((q0 | (q1 << 4)) | ((q2 | (q3 << 4)) << 8));
+}
+
+__device__ __forceinline__ float4 glimmer_q4_unpack4(unsigned short pk, unsigned short scH) {
+    float sc = f16_to_f32(scH);
+    float4 o;
+    o.x = ((float)(pk & 0x0fu) - 8.0f) * sc;
+    o.y = ((float)((pk >> 4) & 0x0fu) - 8.0f) * sc;
+    o.z = ((float)((pk >> 8) & 0x0fu) - 8.0f) * sc;
+    o.w = ((float)((pk >> 12) & 0x0fu) - 8.0f) * sc;
+    return o;
+}
+
+__device__ __forceinline__ void glimmer_q4_write_kv_warp(
+    int head,
+    int nKV,
+    int slot,
+    const float* sK,
+    const float* sV,
+    unsigned char* __restrict__ kCodes,
+    unsigned short* __restrict__ kScales,
+    unsigned char* __restrict__ vCodes,
+    unsigned short* __restrict__ vScales,
+    int lane
+) {
+    int dBase = lane << 2;
+    int grp = lane >> 2;
+    int codeStride = nKV * 64;
+    int scaleStride = nKV * 8;
+    size_t cBase = (size_t)slot * codeStride + head * 64 + (lane << 1);
+    size_t sBase = (size_t)slot * scaleStride + head * 8 + grp;
+
+    float4 kv = *reinterpret_cast<const float4*>(sK + dBase);
+    float4 vv = *reinterpret_cast<const float4*>(sV + dBase);
+    unsigned short ksOut = 0, vsOut = 0;
+    unsigned short pkK = glimmer_q4_pack4(kv.x, kv.y, kv.z, kv.w, &ksOut, lane);
+    unsigned short pkV = glimmer_q4_pack4(vv.x, vv.y, vv.z, vv.w, &vsOut, lane);
+    *reinterpret_cast<unsigned short*>(kCodes + cBase) = pkK;
+    *reinterpret_cast<unsigned short*>(vCodes + cBase) = pkV;
+    if ((lane & 3) == 0) {
+        kScales[sBase] = ksOut;
+        vScales[sBase] = vsOut;
+    }
+}
+
+// Shared helper for QK-norm + half-split RoPE + Q4 KV append (1 warp per head, headDim=128).
+__device__ __forceinline__ void glimmer_qk_norm_rope_q4_body(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    unsigned char* __restrict__ kCodes,
+    unsigned short* __restrict__ kScales,
+    unsigned char* __restrict__ vCodes,
+    unsigned short* __restrict__ vScales,
+    const float2* __restrict__ ropeTable,
+    int maxRoPEPos,
+    int nQ,
+    int nKV,
+    int headDim,
+    int bid,
+    int b,
+    int pos,
+    int slot,
+    float ropeTheta,
+    float qkScale,
+    float eps,
+    float* sK,
+    float* sV
+) {
+    int lane = threadIdx.x;
+    int isQ = (bid < nQ);
+    int head = isQ ? bid : (bid - nQ);
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    int off = head * headDim;
+    size_t rowOff = isQ ? ((size_t)b * qDim + off) : ((size_t)b * kvDim + off);
+    int i0 = lane << 1;
+    int i1 = i0 + 1;
+    int j0 = i0 + 64;
+
+    float* src = isQ ? (q + rowOff) : (k + rowOff);
+    float2 lo = *reinterpret_cast<const float2*>(src + i0);
+    float2 hi = *reinterpret_cast<const float2*>(src + j0);
+    float ss = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
+    ss = glimmer_warp_sum_f32(ss);
+    float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    float x0 = lo.x * inv, x1 = lo.y * inv;
+    float y0 = hi.x * inv, y1 = hi.y * inv;
+
+    if (ropeTheta > 0.0f) {
+        float2 cs0, cs1;
+        if (ropeTable != nullptr && pos < maxRoPEPos) {
+            const float2* rp = ropeTable + (size_t)pos * 64;
+            cs0 = __ldg(rp + i0);
+            cs1 = __ldg(rp + i1);
+        } else {
+            float f0 = (float)pos / powf(ropeTheta, (float)(2 * i0) * (1.0f / 128.0f));
+            float f1 = (float)pos / powf(ropeTheta, (float)(2 * i1) * (1.0f / 128.0f));
+            cs0 = make_float2(cosf(f0), sinf(f0));
+            cs1 = make_float2(cosf(f1), sinf(f1));
+        }
+        float nx0 = x0 * cs0.x - y0 * cs0.y;
+        float ny0 = x0 * cs0.y + y0 * cs0.x;
+        float nx1 = x1 * cs1.x - y1 * cs1.y;
+        float ny1 = x1 * cs1.y + y1 * cs1.x;
+        x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
+    }
+
+    if (isQ) {
+        *reinterpret_cast<float2*>(q + rowOff + i0) = make_float2(x0 * qkScale, x1 * qkScale);
+        *reinterpret_cast<float2*>(q + rowOff + j0) = make_float2(y0 * qkScale, y1 * qkScale);
+    } else {
+        *reinterpret_cast<float2*>(sK + i0) = make_float2(x0, x1);
+        *reinterpret_cast<float2*>(sK + j0) = make_float2(y0, y1);
+        float2 vlo = *reinterpret_cast<const float2*>(v + rowOff + i0);
+        float2 vhi = *reinterpret_cast<const float2*>(v + rowOff + j0);
+        *reinterpret_cast<float2*>(sV + i0) = vlo;
+        *reinterpret_cast<float2*>(sV + j0) = vhi;
+        __syncwarp();
+        glimmer_q4_write_kv_warp(head, nKV, slot, sK, sV, kCodes, kScales, vCodes, vScales, lane);
+    }
+}
+
+// Grid: (nQ + nKV), Block: 32.
+extern "C" __global__ void glimmer_qk_norm_rope_kv_append_q4_dev(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    unsigned char* __restrict__ kCodes,
+    unsigned short* __restrict__ kScales,
+    unsigned char* __restrict__ vCodes,
+    unsigned short* __restrict__ vScales,
+    const float2* __restrict__ ropeTable,
+    int maxRoPEPos,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dState,
+    int maxSlots,
+    float ropeTheta,
+    float qkScale,
+    float eps
+) {
+    __shared__ float sK[128];
+    __shared__ float sV[128];
+    int pos = dState[0];
+    int slot = pos % maxSlots;
+    glimmer_qk_norm_rope_q4_body(
+        q, k, v, kCodes, kScales, vCodes, vScales,
+        ropeTable, maxRoPEPos, nQ, nKV, headDim,
+        blockIdx.x, 0, pos, slot, ropeTheta, qkScale, eps, sK, sV);
+}
+
+// Grid: (nQ + nKV, B), Block: 32.
+extern "C" __global__ void glimmer_qk_norm_rope_kv_append_q4_batch(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    unsigned char* __restrict__ kCodes,
+    unsigned short* __restrict__ kScales,
+    unsigned char* __restrict__ vCodes,
+    unsigned short* __restrict__ vScales,
+    const float2* __restrict__ ropeTable,
+    int maxRoPEPos,
+    int nQ,
+    int nKV,
+    int headDim,
+    int basePos,
+    int maxSlots,
+    float ropeTheta,
+    float qkScale,
+    float eps
+) {
+    __shared__ float sK[128];
+    __shared__ float sV[128];
+    int b = blockIdx.y;
+    int pos = basePos + b;
+    int slot = pos % maxSlots;
+    glimmer_qk_norm_rope_q4_body(
+        q, k, v, kCodes, kScales, vCodes, vScales,
+        ropeTable, maxRoPEPos, nQ, nKV, headDim,
+        blockIdx.x, b, pos, slot, ropeTheta, qkScale, eps, sK, sV);
+}
+
+// Grid: (nQ + nKV, 8), Block: 32. Skips dummy rows b >= dVerifyState[1].
+extern "C" __global__ void glimmer_qk_norm_rope_kv_append_q4_batch_dev(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    unsigned char* __restrict__ kCodes,
+    unsigned short* __restrict__ kScales,
+    unsigned char* __restrict__ vCodes,
+    unsigned short* __restrict__ vScales,
+    const float2* __restrict__ ropeTable,
+    int maxRoPEPos,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dVerifyState,
+    int maxSlots,
+    float ropeTheta,
+    float qkScale,
+    float eps
+) {
+    int b = blockIdx.y;
+    if (b >= dVerifyState[1]) return;
+    __shared__ float sK[128];
+    __shared__ float sV[128];
+    int pos = dVerifyState[0] + b;
+    int slot = pos % maxSlots;
+    glimmer_qk_norm_rope_q4_body(
+        q, k, v, kCodes, kScales, vCodes, vScales,
+        ropeTable, maxRoPEPos, nQ, nKV, headDim,
+        blockIdx.x, b, pos, slot, ropeTheta, qkScale, eps, sK, sV);
+}
+
+// Split-KV Flash-Decoding reading Q4 full-attention KV cache.
+// Grid: (numSplits, nQ / 4), Block: 128 (4 warps, 1 warp/Q head, zero __syncthreads()!).
+extern "C" __global__ __launch_bounds__(128, 4) void glimmer_gqa_decode_split_q4_dev(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ kCodes,
+    const unsigned short* __restrict__ kScales,
+    const unsigned char* __restrict__ vCodes,
+    const unsigned short* __restrict__ vScales,
+    float* __restrict__ partialM,
+    float* __restrict__ partialL,
+    float* __restrict__ partialO,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dState,
+    int numSplits,
+    int maxSlots,
+    float attnScale
+) {
+    int split = blockIdx.x;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qh = blockIdx.y * 4 + warp;
+    if (qh >= nQ) return;
+
+    int seqLen = dState[1];
+    int activeLen = seqLen < maxSlots ? seqLen : maxSlots;
+    int startPos = seqLen > maxSlots ? (seqLen - maxSlots) : 0;
+
+    int perSplit = (activeLen + numSplits - 1) / numSplits;
+    int sStart = split * perSplit;
+    int sEnd = sStart + perSplit;
+    if (sEnd > activeLen) sEnd = activeLen;
+
+    int pIdx = qh * numSplits + split;
+    if (sStart >= sEnd) {
+        if (lane == 0) {
+            partialM[pIdx] = -1e30f;
+            partialL[pIdx] = 0.0f;
+        }
+        return;
+    }
+
+    int kvh = qh / (nQ / nKV);
+    int dBase = lane << 2;
+    int grp = lane >> 2;
+    int codeStride = nKV * 64;
+    int scaleStride = nKV * 8;
+    int kcOff = kvh * 64 + (lane << 1);
+    int ksOff = kvh * 8 + grp;
+
+    float4 qv = *reinterpret_cast<const float4*>(q + qh * headDim + dBase);
+    qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int i = sStart; i < sEnd; ++i) {
+        int slot = (startPos + i) % maxSlots;
+        size_t cb = (size_t)slot * codeStride + kcOff;
+        size_t sb = (size_t)slot * scaleStride + ksOff;
+        unsigned short pkK = *reinterpret_cast<const unsigned short*>(kCodes + cb);
+        float4 kf = glimmer_q4_unpack4(pkK, kScales[sb]);
+        float dot = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+        float sc = glimmer_warp_sum_f32(dot);
+
+        float newM = sc > m ? sc : m;
+        float alpha = __expf(m - newM);
+        float beta = __expf(sc - newM);
+        unsigned short pkV = *reinterpret_cast<const unsigned short*>(vCodes + cb);
+        float4 vf = glimmer_q4_unpack4(pkV, vScales[sb]);
+        l = l * alpha + beta;
+        a0 = a0 * alpha + beta * vf.x;
+        a1 = a1 * alpha + beta * vf.y;
+        a2 = a2 * alpha + beta * vf.z;
+        a3 = a3 * alpha + beta * vf.w;
+        m = newM;
+    }
+
+    if (lane == 0) {
+        partialM[pIdx] = m;
+        partialL[pIdx] = l;
+    }
+    *reinterpret_cast<float4*>(partialO + (size_t)pIdx * headDim + dBase) = make_float4(a0, a1, a2, a3);
+}
+
+// Causal batched prefill attention reading Q4 full-attention KV cache.
+// Grid: (nQ, B), Block: 32.
+extern "C" __global__ void glimmer_gqa_prefill_batch_q4(
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const unsigned char* __restrict__ kCodes,
+    const unsigned short* __restrict__ kScales,
+    const unsigned char* __restrict__ vCodes,
+    const unsigned short* __restrict__ vScales,
+    float* __restrict__ out,
+    int nQ,
+    int nKV,
+    int headDim,
+    int basePos,
+    int maxSlots,
+    float attnScale
+) {
+    int qh = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x;
+    int kvh = qh / (nQ / nKV);
+    int qDim = nQ * headDim;
+    int dBase = lane << 2;
+    int grp = lane >> 2;
+    int codeStride = nKV * 64;
+    int scaleStride = nKV * 8;
+    int kcOff = kvh * 64 + (lane << 1);
+    int ksOff = kvh * 8 + grp;
+    size_t qOff = (size_t)b * qDim + qh * headDim + dBase;
+    float4 qv = *reinterpret_cast<const float4*>(q + qOff);
+    qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
+
+    int seqLen = basePos + b + 1;
+    int activeLen = seqLen < maxSlots ? seqLen : maxSlots;
+    int startPos = seqLen > maxSlots ? (seqLen - maxSlots) : 0;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int i = 0; i < activeLen; ++i) {
+        int slot = (startPos + i) % maxSlots;
+        size_t cb = (size_t)slot * codeStride + kcOff;
+        size_t sb = (size_t)slot * scaleStride + ksOff;
+        unsigned short pkK = *reinterpret_cast<const unsigned short*>(kCodes + cb);
+        float4 kf = glimmer_q4_unpack4(pkK, kScales[sb]);
+        float dot = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+        float sc = glimmer_warp_sum_f32(dot);
+        float newM = sc > m ? sc : m;
+        float alpha = __expf(m - newM);
+        float beta = __expf(sc - newM);
+        unsigned short pkV = *reinterpret_cast<const unsigned short*>(vCodes + cb);
+        float4 vf = glimmer_q4_unpack4(pkV, vScales[sb]);
+        l = l * alpha + beta;
+        a0 = a0 * alpha + beta * vf.x;
+        a1 = a1 * alpha + beta * vf.y;
+        a2 = a2 * alpha + beta * vf.z;
+        a3 = a3 * alpha + beta * vf.w;
+        m = newM;
+    }
+
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<const float4*>(gate + qOff);
+    float4 res;
+    res.x = (a0 * invL) / (1.0f + __expf(-gv.x));
+    res.y = (a1 * invL) / (1.0f + __expf(-gv.y));
+    res.z = (a2 * invL) / (1.0f + __expf(-gv.z));
+    res.w = (a3 * invL) / (1.0f + __expf(-gv.w));
+    *reinterpret_cast<float4*>(out + qOff) = res;
+}
+
+// Split-KV batched verify attention reading Q4 full-attention KV cache.
+// Grid: (numSplits, nQ / 4, 8), Block: 128.
+extern "C" __global__ __launch_bounds__(128, 4) void glimmer_gqa_verify_split_q4_dev(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ kCodes,
+    const unsigned short* __restrict__ kScales,
+    const unsigned char* __restrict__ vCodes,
+    const unsigned short* __restrict__ vScales,
+    float* __restrict__ partialM,
+    float* __restrict__ partialL,
+    float* __restrict__ partialO,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dVerifyState,
+    int numSplits,
+    int maxSlots,
+    float attnScale
+) {
+    int b = blockIdx.z;
+    if (b >= dVerifyState[1]) return;
+    int split = blockIdx.x;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qh = blockIdx.y * 4 + warp;
+    if (qh >= nQ) return;
+
+    int seqLen = dVerifyState[0] + b + 1;
+    int activeLen = seqLen < maxSlots ? seqLen : maxSlots;
+    int startPos = seqLen > maxSlots ? (seqLen - maxSlots) : 0;
+
+    int perSplit = (activeLen + numSplits - 1) / numSplits;
+    int sStart = split * perSplit;
+    int sEnd = sStart + perSplit;
+    if (sEnd > activeLen) sEnd = activeLen;
+
+    int pIdx = (b * nQ + qh) * numSplits + split;
+    if (sStart >= sEnd) {
+        if (lane == 0) {
+            partialM[pIdx] = -1e30f;
+            partialL[pIdx] = 0.0f;
+        }
+        return;
+    }
+
+    int kvh = qh / (nQ / nKV);
+    int dBase = lane << 2;
+    int grp = lane >> 2;
+    int qDim = nQ * headDim;
+    int codeStride = nKV * 64;
+    int scaleStride = nKV * 8;
+    int kcOff = kvh * 64 + (lane << 1);
+    int ksOff = kvh * 8 + grp;
+    size_t qOff = (size_t)b * qDim + qh * headDim + dBase;
+    float4 qv = *reinterpret_cast<const float4*>(q + qOff);
+    qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int i = sStart; i < sEnd; ++i) {
+        int slot = (startPos + i) % maxSlots;
+        size_t cb = (size_t)slot * codeStride + kcOff;
+        size_t sb = (size_t)slot * scaleStride + ksOff;
+        unsigned short pkK = *reinterpret_cast<const unsigned short*>(kCodes + cb);
+        float4 kf = glimmer_q4_unpack4(pkK, kScales[sb]);
+        float dot = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+        float sc = glimmer_warp_sum_f32(dot);
+        float newM = sc > m ? sc : m;
+        float alpha = __expf(m - newM);
+        float beta = __expf(sc - newM);
+        unsigned short pkV = *reinterpret_cast<const unsigned short*>(vCodes + cb);
+        float4 vf = glimmer_q4_unpack4(pkV, vScales[sb]);
+        l = l * alpha + beta;
+        a0 = a0 * alpha + beta * vf.x;
+        a1 = a1 * alpha + beta * vf.y;
+        a2 = a2 * alpha + beta * vf.z;
+        a3 = a3 * alpha + beta * vf.w;
+        m = newM;
+    }
+
+    if (lane == 0) {
+        partialM[pIdx] = m;
+        partialL[pIdx] = l;
+    }
+    *reinterpret_cast<float4*>(partialO + (size_t)pIdx * headDim + dBase) = make_float4(a0, a1, a2, a3);
+}
+
+// ============================================================================
+// Wave W5: Multi-Slot Continuous Batching Kernels (disjoint KV slot partitions)
+// dSlotMeta[2*b + 0] = slotBase (multiple of slotCap)
+// dSlotMeta[2*b + 1] = pos (token position inside sequence b)
+// ============================================================================
+
+// FP16 sliding/full multi-slot QK-norm + RoPE + KV append.
+// Grid: (nQ + nKV, activeB), Block: 32.
+extern "C" __global__ void glimmer_qk_norm_rope_kv_append_multislot(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    unsigned short* __restrict__ kCache,
+    unsigned short* __restrict__ vCache,
+    const float2* __restrict__ ropeTable,
+    int maxRoPEPos,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dSlotMeta,
+    int slotCap,
+    float ropeTheta,
+    float qkScale,
+    float eps
+) {
+    int b = blockIdx.y;
+    int slotBase = dSlotMeta[b * 2];
+    int pos = dSlotMeta[b * 2 + 1];
+    int bid = blockIdx.x;
+    int lane = threadIdx.x;
+    int isQ = (bid < nQ);
+    int head = isQ ? bid : (bid - nQ);
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    int off = head * headDim;
+    size_t rowOff = isQ ? ((size_t)b * qDim + off) : ((size_t)b * kvDim + off);
+    int i0 = lane << 1;
+    int i1 = i0 + 1;
+    int j0 = i0 + 64;
+
+    float* src = isQ ? (q + rowOff) : (k + rowOff);
+    float2 lo = *reinterpret_cast<const float2*>(src + i0);
+    float2 hi = *reinterpret_cast<const float2*>(src + j0);
+    float ss = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
+    ss = glimmer_warp_sum_f32(ss);
+    float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    float x0 = lo.x * inv, x1 = lo.y * inv;
+    float y0 = hi.x * inv, y1 = hi.y * inv;
+
+    if (ropeTheta > 0.0f) {
+        float2 cs0, cs1;
+        if (ropeTable != nullptr && pos < maxRoPEPos) {
+            const float2* rp = ropeTable + (size_t)pos * 64;
+            cs0 = __ldg(rp + i0);
+            cs1 = __ldg(rp + i1);
+        } else {
+            float f0 = (float)pos / powf(ropeTheta, (float)(2 * i0) * (1.0f / 128.0f));
+            float f1 = (float)pos / powf(ropeTheta, (float)(2 * i1) * (1.0f / 128.0f));
+            cs0 = make_float2(cosf(f0), sinf(f0));
+            cs1 = make_float2(cosf(f1), sinf(f1));
+        }
+        float nx0 = x0 * cs0.x - y0 * cs0.y;
+        float ny0 = x0 * cs0.y + y0 * cs0.x;
+        float nx1 = x1 * cs1.x - y1 * cs1.y;
+        float ny1 = x1 * cs1.y + y1 * cs1.x;
+        x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
+    }
+
+    if (isQ) {
+        *reinterpret_cast<float2*>(q + rowOff + i0) = make_float2(x0 * qkScale, x1 * qkScale);
+        *reinterpret_cast<float2*>(q + rowOff + j0) = make_float2(y0 * qkScale, y1 * qkScale);
+    } else {
+        int slot = slotBase + (pos % slotCap);
+        size_t cBase = (size_t)slot * kvDim + off;
+        unsigned int kh0 = (unsigned int)f32_to_f16(x0) | ((unsigned int)f32_to_f16(x1) << 16);
+        unsigned int kh1 = (unsigned int)f32_to_f16(y0) | ((unsigned int)f32_to_f16(y1) << 16);
+        *reinterpret_cast<unsigned int*>(kCache + cBase + i0) = kh0;
+        *reinterpret_cast<unsigned int*>(kCache + cBase + j0) = kh1;
+        float2 vlo = *reinterpret_cast<const float2*>(v + rowOff + i0);
+        float2 vhi = *reinterpret_cast<const float2*>(v + rowOff + j0);
+        unsigned int vh0 = (unsigned int)f32_to_f16(vlo.x) | ((unsigned int)f32_to_f16(vlo.y) << 16);
+        unsigned int vh1 = (unsigned int)f32_to_f16(vhi.x) | ((unsigned int)f32_to_f16(vhi.y) << 16);
+        *reinterpret_cast<unsigned int*>(vCache + cBase + i0) = vh0;
+        *reinterpret_cast<unsigned int*>(vCache + cBase + j0) = vh1;
+    }
+}
+
+// Q4 full-attention multi-slot QK-norm + RoPE + KV append.
+// Grid: (nQ + nKV, activeB), Block: 32.
+extern "C" __global__ void glimmer_qk_norm_rope_kv_append_q4_multislot(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    unsigned char* __restrict__ kCodes,
+    unsigned short* __restrict__ kScales,
+    unsigned char* __restrict__ vCodes,
+    unsigned short* __restrict__ vScales,
+    const float2* __restrict__ ropeTable,
+    int maxRoPEPos,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dSlotMeta,
+    int slotCap,
+    float ropeTheta,
+    float qkScale,
+    float eps
+) {
+    __shared__ float sK[128];
+    __shared__ float sV[128];
+    int b = blockIdx.y;
+    int slotBase = dSlotMeta[b * 2];
+    int pos = dSlotMeta[b * 2 + 1];
+    int slot = slotBase + (pos % slotCap);
+    glimmer_qk_norm_rope_q4_body(
+        q, k, v, kCodes, kScales, vCodes, vScales,
+        ropeTable, maxRoPEPos, nQ, nKV, headDim,
+        blockIdx.x, b, pos, slot, ropeTheta, qkScale, eps, sK, sV);
+}
+
+// FP16 multi-slot decode attention. Grid: (nQ, activeB), Block: 32.
+extern "C" __global__ void glimmer_gqa_decode_multislot(
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const unsigned short* __restrict__ kCache,
+    const unsigned short* __restrict__ vCache,
+    float* __restrict__ out,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dSlotMeta,
+    int slotCap,
+    float attnScale
+) {
+    int qh = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x;
+    int slotBase = dSlotMeta[b * 2];
+    int seqLen = dSlotMeta[b * 2 + 1] + 1;
+    int activeLen = seqLen < slotCap ? seqLen : slotCap;
+    int startPos = seqLen > slotCap ? (seqLen - slotCap) : 0;
+
+    int kvh = qh / (nQ / nKV);
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    int dBase = lane << 2;
+    size_t qOff = (size_t)b * qDim + qh * headDim + dBase;
+    int kvOff = kvh * headDim + dBase;
+    float4 qv = *reinterpret_cast<const float4*>(q + qOff);
+    qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int i = 0; i < activeLen; ++i) {
+        int slot = slotBase + ((startPos + i) % slotCap);
+        size_t base = (size_t)slot * kvDim + kvOff;
+        uint2 kh = *reinterpret_cast<const uint2*>(kCache + base);
+        float4 kf = glimmer_half4_to_f4(kh);
+        float dot = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+        float sc = glimmer_warp_sum_f32(dot);
+        float newM = sc > m ? sc : m;
+        float alpha = __expf(m - newM);
+        float beta = __expf(sc - newM);
+        uint2 vh = *reinterpret_cast<const uint2*>(vCache + base);
+        float4 vf = glimmer_half4_to_f4(vh);
+        l = l * alpha + beta;
+        a0 = a0 * alpha + beta * vf.x;
+        a1 = a1 * alpha + beta * vf.y;
+        a2 = a2 * alpha + beta * vf.z;
+        a3 = a3 * alpha + beta * vf.w;
+        m = newM;
+    }
+
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<const float4*>(gate + qOff);
+    float4 res;
+    res.x = (a0 * invL) / (1.0f + __expf(-gv.x));
+    res.y = (a1 * invL) / (1.0f + __expf(-gv.y));
+    res.z = (a2 * invL) / (1.0f + __expf(-gv.z));
+    res.w = (a3 * invL) / (1.0f + __expf(-gv.w));
+    *reinterpret_cast<float4*>(out + qOff) = res;
+}
+
+// Q4 multi-slot decode attention. Grid: (nQ, activeB), Block: 32.
+extern "C" __global__ void glimmer_gqa_decode_q4_multislot(
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const unsigned char* __restrict__ kCodes,
+    const unsigned short* __restrict__ kScales,
+    const unsigned char* __restrict__ vCodes,
+    const unsigned short* __restrict__ vScales,
+    float* __restrict__ out,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dSlotMeta,
+    int slotCap,
+    float attnScale
+) {
+    int qh = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x;
+    int slotBase = dSlotMeta[b * 2];
+    int seqLen = dSlotMeta[b * 2 + 1] + 1;
+    int activeLen = seqLen < slotCap ? seqLen : slotCap;
+    int startPos = seqLen > slotCap ? (seqLen - slotCap) : 0;
+
+    int kvh = qh / (nQ / nKV);
+    int qDim = nQ * headDim;
+    int dBase = lane << 2;
+    int grp = lane >> 2;
+    int codeStride = nKV * 64;
+    int scaleStride = nKV * 8;
+    int kcOff = kvh * 64 + (lane << 1);
+    int ksOff = kvh * 8 + grp;
+    size_t qOff = (size_t)b * qDim + qh * headDim + dBase;
+    float4 qv = *reinterpret_cast<const float4*>(q + qOff);
+    qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int i = 0; i < activeLen; ++i) {
+        int slot = slotBase + ((startPos + i) % slotCap);
+        size_t cb = (size_t)slot * codeStride + kcOff;
+        size_t sb = (size_t)slot * scaleStride + ksOff;
+        unsigned short pkK = *reinterpret_cast<const unsigned short*>(kCodes + cb);
+        float4 kf = glimmer_q4_unpack4(pkK, kScales[sb]);
+        float dot = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+        float sc = glimmer_warp_sum_f32(dot);
+        float newM = sc > m ? sc : m;
+        float alpha = __expf(m - newM);
+        float beta = __expf(sc - newM);
+        unsigned short pkV = *reinterpret_cast<const unsigned short*>(vCodes + cb);
+        float4 vf = glimmer_q4_unpack4(pkV, vScales[sb]);
+        l = l * alpha + beta;
+        a0 = a0 * alpha + beta * vf.x;
+        a1 = a1 * alpha + beta * vf.y;
+        a2 = a2 * alpha + beta * vf.z;
+        a3 = a3 * alpha + beta * vf.w;
+        m = newM;
+    }
+
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<const float4*>(gate + qOff);
+    float4 res;
+    res.x = (a0 * invL) / (1.0f + __expf(-gv.x));
+    res.y = (a1 * invL) / (1.0f + __expf(-gv.y));
+    res.z = (a2 * invL) / (1.0f + __expf(-gv.z));
+    res.w = (a3 * invL) / (1.0f + __expf(-gv.w));
+    *reinterpret_cast<float4*>(out + qOff) = res;
+}
 `
 
 type glimmerOps struct {
-	nvrtcLib            uintptr
-	module              uintptr
-	kRMSNorm            uintptr
-	kPostAdd            uintptr
-	kQKNormRoPE         uintptr
-	kGQAGate            uintptr
-	kArgmax             uintptr
-	kGEMV               uintptr
-	kQKVGateGEMV        uintptr
-	kGateUpSwiGLUGEMV   uintptr
-	kLMHeadArgmax1      uintptr
-	kLMHeadArgmax2      uintptr
-	kEmbedNormPrenorm   uintptr
-	kPostAddPrenorm     uintptr
-	kQKNormRoPEDev      uintptr
-	kQKNormRoPEBatchDev uintptr
-	kGQAGateDev         uintptr
-	kGQASplitDev        uintptr
-	kGQAMergeGateDev    uintptr
-	kRMSNormBatch       uintptr
-	kPostAddBatch       uintptr
-	kQKNormRoPEBatch    uintptr
-	kGQAPrefillBatch    uintptr
-	kGQAPrefillBatchDev uintptr
-	kGQAVerifySplitDev  uintptr
-	kGQAVerifyMergeDev  uintptr
-	kArgmaxBatch        uintptr
-	kArgmaxBatchS1      uintptr
-	kArgmaxBatchS2      uintptr
+	nvrtcLib                uintptr
+	module                  uintptr
+	kRMSNorm                uintptr
+	kPostAdd                uintptr
+	kQKNormRoPE             uintptr
+	kGQAGate                uintptr
+	kArgmax                 uintptr
+	kGEMV                   uintptr
+	kQKVGateGEMV            uintptr
+	kGateUpSwiGLUGEMV       uintptr
+	kLMHeadArgmax1          uintptr
+	kLMHeadArgmax2          uintptr
+	kEmbedNormPrenorm       uintptr
+	kPostAddPrenorm         uintptr
+	kQKNormRoPEDev          uintptr
+	kQKNormRoPEBatchDev     uintptr
+	kQKNormRoPEQ4Dev        uintptr
+	kQKNormRoPEQ4Batch      uintptr
+	kQKNormRoPEQ4BatchDev   uintptr
+	kQKNormRoPEMultislot    uintptr
+	kQKNormRoPEQ4Multislot  uintptr
+	kGQAGateDev             uintptr
+	kGQASplitDev            uintptr
+	kGQASplitQ4Dev          uintptr
+	kGQAMergeGateDev        uintptr
+	kRMSNormBatch           uintptr
+	kPostAddBatch           uintptr
+	kQKNormRoPEBatch        uintptr
+	kGQAPrefillBatch        uintptr
+	kGQAPrefillBatchQ4      uintptr
+	kGQAPrefillBatchDev     uintptr
+	kGQAVerifySplitDev      uintptr
+	kGQAVerifySplitQ4Dev    uintptr
+	kGQAVerifyMergeDev      uintptr
+	kGQADecodeMultislot     uintptr
+	kGQADecodeQ4Multislot   uintptr
+	kArgmaxBatch            uintptr
+	kArgmaxBatchS1          uintptr
+	kArgmaxBatchS2          uintptr
 }
 
 type nvrtcOpsAPI struct {
@@ -1755,16 +2508,26 @@ func compileGlimmerOps(d nvfp4Driver, smMajor, smMinor int) (*glimmerOps, error)
 		{"glimmer_postnorm_add_prenorm_f32", &ops.kPostAddPrenorm},
 		{"glimmer_qk_norm_rope_kv_append_dev", &ops.kQKNormRoPEDev},
 		{"glimmer_qk_norm_rope_kv_append_batch_dev", &ops.kQKNormRoPEBatchDev},
+		{"glimmer_qk_norm_rope_kv_append_q4_dev", &ops.kQKNormRoPEQ4Dev},
+		{"glimmer_qk_norm_rope_kv_append_q4_batch", &ops.kQKNormRoPEQ4Batch},
+		{"glimmer_qk_norm_rope_kv_append_q4_batch_dev", &ops.kQKNormRoPEQ4BatchDev},
+		{"glimmer_qk_norm_rope_kv_append_multislot", &ops.kQKNormRoPEMultislot},
+		{"glimmer_qk_norm_rope_kv_append_q4_multislot", &ops.kQKNormRoPEQ4Multislot},
 		{"glimmer_gqa_decode_gate_dev", &ops.kGQAGateDev},
 		{"glimmer_gqa_decode_split_dev", &ops.kGQASplitDev},
+		{"glimmer_gqa_decode_split_q4_dev", &ops.kGQASplitQ4Dev},
 		{"glimmer_gqa_decode_merge_gate_dev", &ops.kGQAMergeGateDev},
 		{"glimmer_rmsnorm_batch_f32", &ops.kRMSNormBatch},
 		{"glimmer_postnorm_res_add_batch_f32", &ops.kPostAddBatch},
 		{"glimmer_qk_norm_rope_kv_append_batch", &ops.kQKNormRoPEBatch},
 		{"glimmer_gqa_prefill_gate_batch", &ops.kGQAPrefillBatch},
+		{"glimmer_gqa_prefill_batch_q4", &ops.kGQAPrefillBatchQ4},
 		{"glimmer_gqa_prefill_gate_batch_dev", &ops.kGQAPrefillBatchDev},
 		{"glimmer_gqa_verify_split_dev", &ops.kGQAVerifySplitDev},
+		{"glimmer_gqa_verify_split_q4_dev", &ops.kGQAVerifySplitQ4Dev},
 		{"glimmer_gqa_verify_merge_gate_dev", &ops.kGQAVerifyMergeDev},
+		{"glimmer_gqa_decode_multislot", &ops.kGQADecodeMultislot},
+		{"glimmer_gqa_decode_q4_multislot", &ops.kGQADecodeQ4Multislot},
 		{"glimmer_argmax_batch", &ops.kArgmaxBatch},
 		{"glimmer_argmax_batch_s1", &ops.kArgmaxBatchS1},
 		{"glimmer_argmax_batch_s2", &ops.kArgmaxBatchS2},

@@ -4,14 +4,16 @@ package museglimmer
 
 // GenerateOptions configures real SM 12.0 NVFP4 token generation.
 type GenerateOptions struct {
-	MaxTokens       int
-	Temperature     float64
-	TopP            float64
-	VRAMCapGiB      float64
-	FullKVBits      int
-	StopIDs         []int
-	SpeculateLookup bool
-	OnToken         func(tokenID int)
+	MaxTokens          int
+	Temperature        float64
+	TopP               float64
+	VRAMCapGiB         float64
+	FullKVBits         int
+	StopIDs            []int
+	SpeculateLookup    bool
+	EmbeddingOverrides map[int][]float32
+	Drafter            TokenDrafter
+	OnToken            func(tokenID int)
 }
 
 // GenerateStats summarizes VRAM placement and throughput for a generation run.
@@ -29,6 +31,10 @@ type GenerateStats struct {
 	GPUUsedMiB          float64 `json:"gpu_used_mib"`
 	LMHeadOnGPU         bool    `json:"lm_head_on_gpu"`
 	GraphCaptured       bool    `json:"graph_captured"`
+	FullKVBits          int     `json:"full_kv_bits,omitempty"`
+	MaxFullSlots        int     `json:"max_full_slots,omitempty"`
+	PrefillBatch        int     `json:"prefill_batch,omitempty"`
+	MaxBatchSlots       int     `json:"max_batch_slots,omitempty"`
 	SpecRounds          int     `json:"spec_rounds,omitempty"`
 	SpecProposed        int     `json:"spec_proposed,omitempty"`
 	SpecAccepted        int     `json:"spec_accepted,omitempty"`
@@ -42,6 +48,9 @@ type GenerateStats struct {
 type SM120Engine struct{}
 
 func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM120Engine, error) {
+	return nil, ErrCUDAUnavailable
+}
+func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engine, error) {
 	return nil, ErrCUDAUnavailable
 }
 func (e *SM120Engine) Config() Config                      { return Config{} }

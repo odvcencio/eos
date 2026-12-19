@@ -1,0 +1,245 @@
+package main
+
+import (
+	"sync"
+	"sync/atomic"
+
+	"m31labs.dev/eos/runtime/museglimmer"
+)
+
+type batchRequest struct {
+	promptIDs   []int
+	overrides   map[int][]float32
+	maxTokens   int
+	temperature float64
+	topP        float64
+	stopIDs     []int
+	onToken     func(tokenID int)
+	done        chan batchResult
+}
+
+type batchResult struct {
+	tokens []int
+	stats  museglimmer.GenerateStats
+	err    error
+}
+
+// serveBatcher schedules concurrent /v1/chat/completions requests across GPU KV slots.
+// When the underlying engine implements museglimmer.BatchEngine, all active requests
+// advance together in lockstep via StepBatchSlots; otherwise it safely serializes
+// requests on a FIFO queue so tests with mock engines remain race-free.
+type serveBatcher struct {
+	eng          glimmerEngine
+	batchEng     museglimmer.BatchEngine
+	maxBatch     int
+	reqCh        chan *batchRequest
+	activeSlots  atomic.Int64
+	queuedReqs   atomic.Int64
+	batchedSteps atomic.Int64
+	stopOnce     sync.Once
+	stopCh       chan struct{}
+	wg           sync.WaitGroup
+}
+
+func newServeBatcher(eng glimmerEngine, maxBatch int) *serveBatcher {
+	var be museglimmer.BatchEngine
+	if b, ok := eng.(museglimmer.BatchEngine); ok && b.MaxBatchSlots() > 0 {
+		be = b
+		if maxBatch <= 0 || maxBatch > b.MaxBatchSlots() {
+			maxBatch = b.MaxBatchSlots()
+		}
+	} else {
+		maxBatch = 1
+	}
+	sb := &serveBatcher{
+		eng:      eng,
+		batchEng: be,
+		maxBatch: maxBatch,
+		reqCh:    make(chan *batchRequest, 64),
+		stopCh:   make(chan struct{}),
+	}
+	sb.wg.Add(1)
+	go sb.loop()
+	return sb
+}
+
+func (s *serveBatcher) close() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+	s.wg.Wait()
+}
+
+func (s *serveBatcher) stats() map[string]any {
+	return map[string]any{
+		"max_batch":           s.maxBatch,
+		"active_slots":        s.activeSlots.Load(),
+		"queued_requests":     s.queuedReqs.Load(),
+		"total_batched_steps": s.batchedSteps.Load(),
+		"continuous_batching": s.batchEng != nil,
+	}
+}
+
+func (s *serveBatcher) submit(req *batchRequest) batchResult {
+	req.done = make(chan batchResult, 1)
+	s.queuedReqs.Add(1)
+	s.reqCh <- req
+	return <-req.done
+}
+
+type activeSlotState struct {
+	slot    int
+	req     *batchRequest
+	lastTok int
+	gen     []int
+	stopSet map[int]bool
+}
+
+func (s *serveBatcher) loop() {
+	defer s.wg.Done()
+	if s.batchEng == nil {
+		for {
+			select {
+			case <-s.stopCh:
+				return
+			case req := <-s.reqCh:
+				s.queuedReqs.Add(-1)
+				s.activeSlots.Add(1)
+				toks, st, err := s.eng.Generate(req.promptIDs, museglimmer.GenerateOptions{
+					MaxTokens:          req.maxTokens,
+					Temperature:        req.temperature,
+					TopP:               req.topP,
+					StopIDs:            req.stopIDs,
+					EmbeddingOverrides: req.overrides,
+					OnToken:            req.onToken,
+				})
+				s.activeSlots.Add(-1)
+				req.done <- batchResult{tokens: toks, stats: st, err: err}
+			}
+		}
+	}
+
+	freeSlots := make([]int, s.maxBatch)
+	for i := 0; i < s.maxBatch; i++ {
+		freeSlots[i] = i
+	}
+	active := make([]*activeSlotState, 0, s.maxBatch)
+	pending := make([]*batchRequest, 0, 16)
+
+	admit := func(req *batchRequest) {
+		slot := freeSlots[len(freeSlots)-1]
+		freeSlots = freeSlots[:len(freeSlots)-1]
+		s.activeSlots.Add(1)
+		stopSet := make(map[int]bool, len(req.stopIDs)+2)
+		stopSet[glimmerEOS] = true
+		stopSet[glimmerEOT] = true
+		for _, id := range req.stopIDs {
+			stopSet[id] = true
+		}
+		firstTok, err := s.batchEng.PrefillSlot(slot, req.promptIDs, req.overrides)
+		if err != nil {
+			s.activeSlots.Add(-1)
+			s.batchEng.ResetSlot(slot)
+			freeSlots = append(freeSlots, slot)
+			req.done <- batchResult{err: err}
+			return
+		}
+		st := &activeSlotState{
+			slot:    slot,
+			req:     req,
+			lastTok: firstTok,
+			gen:     make([]int, 0, req.maxTokens),
+			stopSet: stopSet,
+		}
+		st.gen = append(st.gen, firstTok)
+		if req.onToken != nil {
+			req.onToken(firstTok)
+		}
+		if stopSet[firstTok] || len(st.gen) >= req.maxTokens {
+			s.activeSlots.Add(-1)
+			s.batchEng.ResetSlot(slot)
+			freeSlots = append(freeSlots, slot)
+			baseStats := s.eng.Stats()
+			baseStats.PromptTokens = len(req.promptIDs)
+			baseStats.GeneratedTokens = len(st.gen)
+			req.done <- batchResult{tokens: st.gen, stats: baseStats}
+			return
+		}
+		active = append(active, st)
+	}
+
+	for {
+		// If nothing active, wait for at least one request or shutdown.
+		if len(active) == 0 && len(pending) == 0 {
+			select {
+			case <-s.stopCh:
+				return
+			case req := <-s.reqCh:
+				s.queuedReqs.Add(-1)
+				pending = append(pending, req)
+			}
+		}
+		// Drain any immediately queued requests non-blockingly so concurrent arrivals join the same batch!
+		for draining := true; draining; {
+			select {
+			case req := <-s.reqCh:
+				s.queuedReqs.Add(-1)
+				pending = append(pending, req)
+			default:
+				draining = false
+			}
+		}
+		// Admit as many pending requests as we have free KV slots.
+		for len(pending) > 0 && len(freeSlots) > 0 {
+			req := pending[0]
+			pending = pending[1:]
+			admit(req)
+		}
+		if len(active) == 0 {
+			continue
+		}
+
+		// Step ALL active slots together in one batched forward pass!
+		slotIDs := make([]int, len(active))
+		tokIDs := make([]int, len(active))
+		for i, a := range active {
+			slotIDs[i] = a.slot
+			tokIDs[i] = a.lastTok
+		}
+		nextToks, err := s.batchEng.StepBatchSlots(slotIDs, tokIDs)
+		s.batchedSteps.Add(1)
+		if err != nil {
+			for _, a := range active {
+				s.activeSlots.Add(-1)
+				s.batchEng.ResetSlot(a.slot)
+				freeSlots = append(freeSlots, a.slot)
+				a.req.done <- batchResult{tokens: a.gen, err: err}
+			}
+			active = active[:0]
+			continue
+		}
+
+		keep := active[:0]
+		baseStats := s.eng.Stats()
+		for i, a := range active {
+			tok := nextToks[i]
+			a.lastTok = tok
+			a.gen = append(a.gen, tok)
+			if a.req.onToken != nil {
+				a.req.onToken(tok)
+			}
+			if a.stopSet[tok] || len(a.gen) >= a.req.maxTokens {
+				s.activeSlots.Add(-1)
+				s.batchEng.ResetSlot(a.slot)
+				freeSlots = append(freeSlots, a.slot)
+				st := baseStats
+				st.PromptTokens = len(a.req.promptIDs)
+				st.GeneratedTokens = len(a.gen)
+				a.req.done <- batchResult{tokens: a.gen, stats: st}
+				continue
+			}
+			keep = append(keep, a)
+		}
+		active = keep
+	}
+}

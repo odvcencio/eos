@@ -1,0 +1,135 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	eosruntime "m31labs.dev/eos/runtime"
+	"m31labs.dev/eos/runtime/museglimmer"
+)
+
+type mockBatchEngine struct {
+	mu       sync.Mutex
+	maxSlots int
+	maxBatch int
+	stepCall int
+	tokIDs   map[int]int
+}
+
+func (m *mockBatchEngine) Config() museglimmer.Config { return museglimmer.DefaultGlimmer15Config() }
+func (m *mockBatchEngine) Stats() museglimmer.GenerateStats {
+	return museglimmer.GenerateStats{DeviceName: "mock-batch", GPULayers: 52, MaxBatchSlots: m.maxSlots}
+}
+func (m *mockBatchEngine) Reset()                                 {}
+func (m *mockBatchEngine) ForwardToken(int) ([]float32, error)    { return nil, nil }
+func (m *mockBatchEngine) ForwardTokenGreedy(int) (int, error)    { return 1, nil }
+func (m *mockBatchEngine) Close() error                           { return nil }
+func (m *mockBatchEngine) Generate([]int, museglimmer.GenerateOptions) ([]int, museglimmer.GenerateStats, error) {
+	return []int{glimmerEOT}, m.Stats(), nil
+}
+func (m *mockBatchEngine) MaxBatchSlots() int { return m.maxSlots }
+func (m *mockBatchEngine) SlotContextCap() int { return 8192 }
+func (m *mockBatchEngine) ResetSlot(slot int) {
+	m.mu.Lock()
+	delete(m.tokIDs, slot)
+	m.mu.Unlock()
+}
+func (m *mockBatchEngine) PrefillSlot(slot int, promptIDs []int, overrides map[int][]float32) (int, error) {
+	m.mu.Lock()
+	if m.tokIDs == nil {
+		m.tokIDs = map[int]int{}
+	}
+	m.tokIDs[slot] = 1
+	m.mu.Unlock()
+	time.Sleep(5 * time.Millisecond)
+	return 100 + slot, nil
+}
+func (m *mockBatchEngine) StepBatchSlots(slots []int, tokenIDs []int) ([]int, error) {
+	m.mu.Lock()
+	m.stepCall++
+	if len(slots) > m.maxBatch {
+		m.maxBatch = len(slots)
+	}
+	out := make([]int, len(slots))
+	for i, s := range slots {
+		m.tokIDs[s]++
+		if m.tokIDs[s] >= 4 {
+			out[i] = glimmerEOT
+		} else {
+			out[i] = 100 + s
+		}
+	}
+	m.mu.Unlock()
+	time.Sleep(2 * time.Millisecond)
+	return out, nil
+}
+
+func TestChatMessageMultimodalUnmarshal(t *testing.T) {
+	raw := `{"role":"user","content":[{"type":"text","text":"Describe this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}`
+	var m chatMessage
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if m.Content != "Describe this" || len(m.ImageURLs) != 1 {
+		t.Fatalf("unexpected message: %+v", m)
+	}
+}
+
+func TestServeContinuousBatchingConcurrent(t *testing.T) {
+	eng := &mockBatchEngine{maxSlots: 4}
+	// Minimal mock tokenizer built via test helper or empty vocab? Load real dir if present else skip.
+	const modelDir = "/home/draco/work/eos/datasets/muse-glimmer-1.5-30b-nvfp4"
+	tok, err := eosruntime.LoadHFBPETokenizerFromDir(modelDir)
+	if err != nil {
+		t.Skipf("tokenizer unavailable: %v", err)
+	}
+	mux := newServeMuxWithOptions("muse-glimmer-test", eng, tok, 4, "")
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			body := `{"model":"muse-glimmer-test","messages":[{"role":"user","content":"hi"}],"max_tokens":6,"stream":` +
+				func() string {
+					if idx%2 == 0 {
+						return "true"
+					}
+					return "false"
+				}() + `}`
+			resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				var b bytes.Buffer
+				_, _ = b.ReadFrom(resp.Body)
+				errs <- http.ErrAbortHandler
+				t.Errorf("req %d status %d: %s", idx, resp.StatusCode, b.String())
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent request failed: %v", e)
+	}
+	eng.mu.Lock()
+	steps, maxB := eng.stepCall, eng.maxBatch
+	eng.mu.Unlock()
+	t.Logf("continuous batching: total_steps=%d max_concurrent_batch=%d", steps, maxB)
+	if steps == 0 {
+		t.Fatalf("expected StepBatchSlots to be called")
+	}
+}
