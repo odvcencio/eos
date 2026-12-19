@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -38,6 +39,24 @@ type inspectOutput struct {
 type planOutput struct {
 	Hardware museglimmer.CUDAHardwareInfo `json:"hardware"`
 	Plan     museglimmer.SplitPlan        `json:"plan"`
+}
+
+type glimmerEngine interface {
+	Config() museglimmer.Config
+	Stats() museglimmer.GenerateStats
+	Reset()
+	ForwardToken(int) ([]float32, error)
+	ForwardTokenGreedy(int) (int, error)
+	Generate([]int, museglimmer.GenerateOptions) ([]int, museglimmer.GenerateStats, error)
+	Close() error
+}
+
+func openGlimmerEngine(modelDir string, vramGB float64, kvBits int) (glimmerEngine, error) {
+	eng, err := museglimmer.OpenSM120Engine(modelDir, vramGB, kvBits)
+	if errors.Is(err, museglimmer.ErrCUDAUnavailable) {
+		return museglimmer.OpenMetalEngine(modelDir, vramGB, kvBits)
+	}
+	return eng, err
 }
 
 type generateOutput struct {
@@ -191,7 +210,7 @@ func formatChatMessagesWithReasoning(msgs []chatMessage, reasoning string) strin
 	return b.String()
 }
 
-func newServeMux(modelID string, eng *museglimmer.SM120Engine, tok *eosruntime.HFBPETokenizer) *http.ServeMux {
+func newServeMux(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokenizer) *http.ServeMux {
 	var mu sync.Mutex
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -331,7 +350,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "eos-glimmer: load tokenizer: %v\n", err)
 		return 1
 	}
-	eng, err := museglimmer.OpenSM120Engine(*modelDir, *vramGB, *kvBits)
+	eng, err := openGlimmerEngine(*modelDir, *vramGB, *kvBits)
 	if err != nil {
 		fmt.Fprintf(stderr, "eos-glimmer: open engine: %v\n", err)
 		return 1
@@ -396,7 +415,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 		promptIDs = append([]int{cfg.TextConfig.BOSTokenID}, promptIDs...)
 	}
 
-	eng, err := museglimmer.OpenSM120Engine(*modelDir, *vramGB, *kvBits)
+	eng, err := openGlimmerEngine(*modelDir, *vramGB, *kvBits)
 	if err != nil {
 		fmt.Fprintf(stderr, "eos-glimmer: open engine: %v\n", err)
 		return 1
@@ -473,9 +492,20 @@ func cmdPlan(args []string, stdout, stderr io.Writer) int {
 	}
 	hw, _ := museglimmer.QueryCUDAHardware(0)
 	avail := *vramGB
+	var metalName string
+	var metalMemoryBytes uint64
+	if !hw.Available {
+		mhw, merr := museglimmer.QueryMetalHardware()
+		if merr == nil && mhw.Available && mhw.UnifiedMemoryBytes > 0 {
+			metalName = mhw.DeviceName
+			metalMemoryBytes = mhw.UnifiedMemoryBytes
+		}
+	}
 	if avail <= 0 {
 		if hw.Available && hw.FreeVRAMBytes > 0 {
 			avail = float64(hw.FreeVRAMBytes) / (1 << 30)
+		} else if metalMemoryBytes > 0 {
+			avail = float64(metalMemoryBytes) / (1 << 30)
 		} else {
 			avail = 13.0
 		}
@@ -489,6 +519,8 @@ func cmdPlan(args []string, stdout, stderr io.Writer) int {
 	if hw.Available {
 		fmt.Fprintf(stdout, "  gpu=%s (sm_%d%d) free=%.2fGiB / total=%.2fGiB\n",
 			hw.DeviceName, hw.SMMajor, hw.SMMinor, float64(hw.FreeVRAMBytes)/(1<<30), float64(hw.TotalVRAMBytes)/(1<<30))
+	} else if metalMemoryBytes > 0 {
+		fmt.Fprintf(stdout, "  apple_silicon=%s unified_memory=%.2fGiB\n", metalName, float64(metalMemoryBytes)/(1<<30))
 	}
 	fmt.Fprintf(stdout, "  gpu_layers=%d cpu_layers=%d offload_embeds=%v vision_cpu=%v\n",
 		plan.GPULayers, plan.CPULayers, plan.OffloadEmbeds, plan.VisionOnCPU)

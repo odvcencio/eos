@@ -20,6 +20,8 @@ const (
 	glimmerMaxBatch         = 8
 	glimmerLMHeadArgmaxGrid = 560 // 8 * 70 SMs on RTX 5070 Ti
 	glimmerGQASplits        = 32  // 256 CTAs for nQ=32, QGROUP=4
+	glimmerVerifySplits     = 16  // 16 * 8 * 8 = 1024 CTAs max for B=8 verify
+	glimmerVerifyArgGrid    = 64  // 64 * 8 = 512 CTAs across 70 SMs
 	cuStreamCaptureThread   = 2
 	cuHostAllocPortable     = 1
 )
@@ -172,6 +174,8 @@ type SM120Engine struct {
 	dBQC, dBQS, dBQG                                                      uint64
 	dBActC, dBActS, dBActG                                                uint64
 	dBLMOut                                                               uint64
+	dVerifySplitM, dVerifySplitL, dVerifySplitO                           uint64
+	dArgmaxBS1Vals, dArgmaxBS1Idx                                         uint64
 	dBCoeff                                                               uint64
 
 	// Host scratch (pinned when cuMemHostAlloc is available).
@@ -1486,6 +1490,45 @@ func (e *SM120Engine) runBatchLayersGPU(tokens []int) error {
 	return nil
 }
 
+func (e *SM120Engine) launchOn3D(stream uintptr, k uintptr, gx, gy, gz, threads uint32, params ...unsafe.Pointer) error {
+	err := cudaErr("cuLaunchKernel", e.d.launch(k, gx, gy, gz, threads, 1, 1, 0, stream, &params[0], 0))
+	runtime.KeepAlive(params)
+	return err
+}
+
+func (e *SM120Engine) ensureVerifyBuffers() error {
+	allocLazy := func(dst *uint64, n int) error {
+		if *dst != 0 {
+			return nil
+		}
+		if err := cudaErr("lazy verify alloc", e.d.alloc(dst, uintptr(n))); err != nil {
+			return err
+		}
+		e.gpuUsedB += int64(n)
+		return nil
+	}
+	if err := allocLazy(&e.dBLMOut, glimmerMaxBatch*e.vocab*4); err != nil {
+		return err
+	}
+	if err := allocLazy(&e.dVerifySplitM, glimmerMaxBatch*e.nQ*glimmerVerifySplits*4); err != nil {
+		return err
+	}
+	if err := allocLazy(&e.dVerifySplitL, glimmerMaxBatch*e.nQ*glimmerVerifySplits*4); err != nil {
+		return err
+	}
+	if err := allocLazy(&e.dVerifySplitO, glimmerMaxBatch*e.nQ*glimmerVerifySplits*e.headDim*4); err != nil {
+		return err
+	}
+	if err := allocLazy(&e.dArgmaxBS1Vals, glimmerMaxBatch*glimmerVerifyArgGrid*4); err != nil {
+		return err
+	}
+	if err := allocLazy(&e.dArgmaxBS1Idx, glimmerMaxBatch*glimmerVerifyArgGrid*4); err != nil {
+		return err
+	}
+	e.stats.GPUUsedMiB = float64(e.gpuUsedB) / (1024 * 1024)
+	return nil
+}
+
 // runVerifyBatch8OnStream runs fixed B=8 Tensor Core verification into dBestIDs.
 // Dummy rows b >= dVerifyState[1] never write KV cache. Safe for CUDA Graph capture!
 func (e *SM120Engine) runVerifyBatch8OnStream(stream uintptr) error {
@@ -1560,14 +1603,23 @@ func (e *SM120Engine) runVerifyBatch8OnStream(stream uintptr) error {
 			unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
 			return err
 		}
-		if err := e.launchOn(stream, e.ops.kGQAPrefillBatchDev, uint32(e.nQ), uint32(B), 32,
-			unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
-			unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dBAttn),
+		vSplits32 := int32(glimmerVerifySplits)
+		if err := e.launchOn3D(stream, e.ops.kGQAVerifySplitDev, uint32(glimmerVerifySplits), uint32((e.nQ+3)/4), uint32(B), 128,
+			unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache),
+			unsafe.Pointer(&e.dVerifySplitM), unsafe.Pointer(&e.dVerifySplitL), unsafe.Pointer(&e.dVerifySplitO),
 			unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-			unsafe.Pointer(&e.dVerifyState), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+			unsafe.Pointer(&e.dVerifyState), unsafe.Pointer(&vSplits32),
+			unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
 			unsafe.Pointer(&attnScale)); err != nil {
 			return err
 		}
+		if err := e.launchOn(stream, e.ops.kGQAVerifyMergeDev, uint32(e.nQ), uint32(B), uint32(e.headDim),
+			unsafe.Pointer(&e.dVerifySplitM), unsafe.Pointer(&e.dVerifySplitL), unsafe.Pointer(&e.dVerifySplitO),
+			unsafe.Pointer(&e.dBOutGate), unsafe.Pointer(&e.dBAttn),
+			unsafe.Pointer(&e.dVerifyState), unsafe.Pointer(&nQ32), unsafe.Pointer(&hd32), unsafe.Pointer(&vSplits32)); err != nil {
+			return err
+		}
+		runtime.KeepAlive(vSplits32)
 		if err := e.launchOn(stream, e.kQuant, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBAttn), unsafe.Pointer(&e.dBQC), unsafe.Pointer(&e.dBQS), unsafe.Pointer(&e.dBQG), unsafe.Pointer(&q32)); err != nil {
 			return err
@@ -1642,10 +1694,16 @@ func (e *SM120Engine) runVerifyBatch8OnStream(stream uintptr) error {
 		unsafe.Pointer(&e.dBLMOut), unsafe.Pointer(&v32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
 		return err
 	}
-	if err := e.launchOn(stream, e.ops.kArgmaxBatch, 1, uint32(B), 256,
-		unsafe.Pointer(&e.dBLMOut), unsafe.Pointer(&v32), unsafe.Pointer(&e.dBestIDs)); err != nil {
+	argGrid32 := int32(glimmerVerifyArgGrid)
+	if err := e.launchOn(stream, e.ops.kArgmaxBatchS1, uint32(glimmerVerifyArgGrid), uint32(B), 256,
+		unsafe.Pointer(&e.dBLMOut), unsafe.Pointer(&v32), unsafe.Pointer(&e.dArgmaxBS1Vals), unsafe.Pointer(&e.dArgmaxBS1Idx)); err != nil {
 		return err
 	}
+	if err := e.launchOn(stream, e.ops.kArgmaxBatchS2, 1, uint32(B), 64,
+		unsafe.Pointer(&e.dArgmaxBS1Vals), unsafe.Pointer(&e.dArgmaxBS1Idx), unsafe.Pointer(&argGrid32), unsafe.Pointer(&e.dBestIDs)); err != nil {
+		return err
+	}
+	runtime.KeepAlive(argGrid32)
 	runtime.KeepAlive(h32)
 	runtime.KeepAlive(q32)
 	runtime.KeepAlive(kv32)
@@ -1670,7 +1728,7 @@ func (e *SM120Engine) runVerifyBatch8OnStream(stream uintptr) error {
 }
 
 func (e *SM120Engine) ensureVerifyGraph8() uintptr {
-	if !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU || e.dBLMOut == 0 {
+	if !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU || e.dBLMOut == 0 || e.dVerifySplitO == 0 || e.dArgmaxBS1Vals == 0 {
 		return 0
 	}
 	if e.graphVerify8 != 0 {
@@ -1711,13 +1769,8 @@ func (e *SM120Engine) ensureVerifyGraph8() uintptr {
 // verifier (using fixed B=8 CUDA Graph when available) and returns B greedy predictions.
 func (e *SM120Engine) runVerifyBatchGPU(tokens []int) ([]int, error) {
 	B := len(tokens)
-	if e.dBLMOut == 0 {
-		nBytes := glimmerMaxBatch * e.vocab * 4
-		if err := cudaErr("lazy alloc dBLMOut", e.d.alloc(&e.dBLMOut, uintptr(nBytes))); err != nil {
-			return nil, err
-		}
-		e.gpuUsedB += int64(nBytes)
-		e.stats.GPUUsedMiB = float64(e.gpuUsedB) / (1024 * 1024)
+	if err := e.ensureVerifyBuffers(); err != nil {
+		return nil, err
 	}
 	if g := e.ensureVerifyGraph8(); g != 0 {
 		for b, tok := range tokens {
@@ -2115,6 +2168,12 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 
 	var specRounds, specProposed, specAccepted, specCommitted int
 	canSpec := opts.SpeculateLookup && greedy && e.cpuLayers == 0 && e.lmOnGPU
+	// Pre-warm lazy verify8 scratch and CUDA Graph BEFORE tDecode starts!
+	if canSpec {
+		if verr := e.ensureVerifyBuffers(); verr == nil {
+			_ = e.ensureVerifyGraph8()
+		}
+	}
 
 	tDecode := time.Now()
 	emit := func(tok int) bool {
@@ -2298,6 +2357,7 @@ func (e *SM120Engine) Close() error {
 	}
 	for _, ptr := range []uint64{
 		e.dFinalNorm, e.dStageC, e.dStageS, e.dLMOut, e.dBLMOut,
+		e.dVerifySplitM, e.dVerifySplitL, e.dVerifySplitO, e.dArgmaxBS1Vals, e.dArgmaxBS1Idx,
 		e.dX, e.dNorm, e.dOutH, e.dOutQ, e.dOutK, e.dOutV, e.dOutGate, e.dAttn, e.dAct, e.dCoeff,
 		e.dXC, e.dXS, e.dXG, e.dQC, e.dQS, e.dQG, e.dActC, e.dActS, e.dActG,
 		e.dBestID, e.dBestVal, e.dState, e.dVerifyState, e.dArgmaxVals, e.dArgmaxIdx, e.dBestIDs,

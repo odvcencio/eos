@@ -94,6 +94,26 @@ func TestPlanJSON(t *testing.T) {
 	}
 }
 
+func TestPlanAndNilEngineServeMux(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"plan", "--vram-gb", "13.0", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("plan exit %d: %s", code, errBuf.String())
+	}
+	var parsed planOutput
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal plan: %v", err)
+	}
+	if parsed.Plan.GPULayers+parsed.Plan.CPULayers != 52 {
+		t.Fatalf("unexpected plan: %+v", parsed.Plan)
+	}
+	mux := newServeMux("test-model", nil, nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("nil-engine mux health check: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestChatFormatAndServeEndpoints(t *testing.T) {
 	got := formatChatPrompt("hi")
 	if !strings.Contains(got, "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs") {

@@ -113,6 +113,9 @@ jobs:
         env:
           CGO_ENABLED: "1"
         run: |
+          xcrun -sdk macosx metal -std=metal3.1 -c runtime/backends/metal/muse_glimmer.metal -o "$RUNNER_TEMP/muse_glimmer.air"
+          go build ./runtime/museglimmer ./cmd/eos-glimmer
+          go vet ./runtime/museglimmer ./cmd/eos-glimmer
           go build ./runtime/backends/metal/...
           go vet ./runtime/backends/metal/...
           go test -v ./internal/affine8 ./runtime/backend && go test -v -run 'TestDotProductInt8|TestRecurrentMoEDeltaState' ./runtime

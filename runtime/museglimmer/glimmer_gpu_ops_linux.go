@@ -1300,6 +1300,219 @@ extern "C" __global__ void glimmer_gqa_prefill_gate_batch_dev(
     *reinterpret_cast<float4*>(out + qOff) = res;
 }
 
+// Split-KV batched verify attention for fixed B=8 CUDA Graph (skips b >= dVerifyState[1]).
+// Grid: (numSplits, nQ / 4, 8), Block: 128 (4 warps, 1 warp/Q head, ZERO __syncthreads()!).
+extern "C" __global__ __launch_bounds__(128, 4) void glimmer_gqa_verify_split_dev(
+    const float* __restrict__ q,
+    const unsigned short* __restrict__ kCache,
+    const unsigned short* __restrict__ vCache,
+    float* __restrict__ partialM,
+    float* __restrict__ partialL,
+    float* __restrict__ partialO,
+    int nQ,
+    int nKV,
+    int headDim,
+    const int* __restrict__ dVerifyState,
+    int numSplits,
+    int maxSlots,
+    int isSliding,
+    int slidingWindow,
+    float attnScale
+) {
+    int b = blockIdx.z;
+    if (b >= dVerifyState[1]) return;
+    int split = blockIdx.x;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qh = blockIdx.y * 4 + warp;
+    if (qh >= nQ) return;
+
+    int seqLen = dVerifyState[0] + b + 1;
+    int cap = isSliding ? slidingWindow : maxSlots;
+    int activeLen = seqLen < cap ? seqLen : cap;
+    int startPos = seqLen > cap ? (seqLen - cap) : 0;
+
+    int perSplit = (activeLen + numSplits - 1) / numSplits;
+    int sStart = split * perSplit;
+    int sEnd = sStart + perSplit;
+    if (sEnd > activeLen) sEnd = activeLen;
+
+    int pIdx = (b * nQ + qh) * numSplits + split;
+    if (sStart >= sEnd) {
+        if (lane == 0) {
+            partialM[pIdx] = -1e30f;
+            partialL[pIdx] = 0.0f;
+        }
+        return;
+    }
+
+    int kvh = qh / (nQ / nKV);
+    int dBase = lane << 2;
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    size_t qOff = (size_t)b * qDim + qh * headDim + dBase;
+    int kvOff = kvh * headDim + dBase;
+    float4 qv = *reinterpret_cast<const float4*>(q + qOff);
+    qv.x *= attnScale; qv.y *= attnScale; qv.z *= attnScale; qv.w *= attnScale;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int i = sStart; i < sEnd; ++i) {
+        int pos = startPos + i;
+        int slot = pos % cap;
+        int base = slot * kvDim + kvOff;
+        uint2 kh = *reinterpret_cast<const uint2*>(kCache + base);
+        float4 kf = glimmer_half4_to_f4(kh);
+        float dot = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+        float sc = glimmer_warp_sum_f32(dot);
+        float newM = sc > m ? sc : m;
+        float alpha = __expf(m - newM);
+        float beta = __expf(sc - newM);
+        uint2 vh = *reinterpret_cast<const uint2*>(vCache + base);
+        float4 vf = glimmer_half4_to_f4(vh);
+        l = l * alpha + beta;
+        a0 = a0 * alpha + beta * vf.x;
+        a1 = a1 * alpha + beta * vf.y;
+        a2 = a2 * alpha + beta * vf.z;
+        a3 = a3 * alpha + beta * vf.w;
+        m = newM;
+    }
+
+    if (lane == 0) {
+        partialM[pIdx] = m;
+        partialL[pIdx] = l;
+    }
+    *reinterpret_cast<float4*>(partialO + (size_t)pIdx * headDim + dBase) = make_float4(a0, a1, a2, a3);
+}
+
+// Grid: (nQ, 8), Block: headDim (128).
+extern "C" __global__ void glimmer_gqa_verify_merge_gate_dev(
+    const float* __restrict__ partialM,
+    const float* __restrict__ partialL,
+    const float* __restrict__ partialO,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    const int* __restrict__ dVerifyState,
+    int nQ,
+    int headDim,
+    int numSplits
+) {
+    int b = blockIdx.y;
+    if (b >= dVerifyState[1]) return;
+    int qh = blockIdx.x;
+    int d = threadIdx.x;
+    int baseS = (b * nQ + qh) * numSplits;
+
+    float mMax = -1e30f;
+    for (int s = 0; s < numSplits; ++s) {
+        if (partialL[baseS + s] > 0.0f) {
+            float ms = partialM[baseS + s];
+            if (ms > mMax) mMax = ms;
+        }
+    }
+    float lTot = 0.0f;
+    float acc = 0.0f;
+    for (int s = 0; s < numSplits; ++s) {
+        float ls = partialL[baseS + s];
+        if (ls > 0.0f) {
+            float w = __expf(partialM[baseS + s] - mMax);
+            lTot += ls * w;
+            acc += partialO[(size_t)(baseS + s) * headDim + d] * w;
+        }
+    }
+    float a = (lTot > 0.0f) ? (acc / lTot) : 0.0f;
+    size_t qOff = (size_t)b * (nQ * headDim) + qh * headDim + d;
+    float g = gate[qOff];
+    out[qOff] = a / (1.0f + __expf(-g));
+}
+
+// 2-stage multi-block batch argmax (512 CTAs across 70 SMs!).
+// Stage 1 Grid: (64, B), Block: 256.
+extern "C" __global__ void glimmer_argmax_batch_s1(
+    const float* __restrict__ logits,
+    int vocab,
+    float* __restrict__ blockBestVal,
+    int* __restrict__ blockBestIdx
+) {
+    __shared__ float sVal[256];
+    __shared__ int sIdx[256];
+    int tid = threadIdx.x;
+    int b = blockIdx.y;
+    const float* row = logits + (size_t)b * vocab;
+    float bestV = -1e30f;
+    int bestI = 0x7fffffff;
+    int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + tid; i < vocab; i += stride) {
+        float v = row[i];
+        if (v > bestV || (v == bestV && i < bestI)) {
+            bestV = v;
+            bestI = i;
+        }
+    }
+    sVal[tid] = bestV;
+    sIdx[tid] = bestI;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float rv = sVal[tid + s];
+            int ri = sIdx[tid + s];
+            if (rv > sVal[tid] || (rv == sVal[tid] && ri < sIdx[tid])) {
+                sVal[tid] = rv;
+                sIdx[tid] = ri;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        size_t o = (size_t)b * gridDim.x + blockIdx.x;
+        blockBestVal[o] = sVal[0];
+        blockBestIdx[o] = sIdx[0];
+    }
+}
+
+// Stage 2 Grid: (1, B), Block: 64.
+extern "C" __global__ void glimmer_argmax_batch_s2(
+    const float* __restrict__ blockBestVal,
+    const int* __restrict__ blockBestIdx,
+    int numBlocks,
+    int* __restrict__ outBestIDs
+) {
+    __shared__ float sVal[64];
+    __shared__ int sIdx[64];
+    int tid = threadIdx.x;
+    int b = blockIdx.y;
+    size_t base = (size_t)b * numBlocks;
+    float bestV = -1e30f;
+    int bestI = 0x7fffffff;
+    for (int i = tid; i < numBlocks; i += blockDim.x) {
+        float rv = blockBestVal[base + i];
+        int ri = blockBestIdx[base + i];
+        if (rv > bestV || (rv == bestV && ri < bestI)) {
+            bestV = rv;
+            bestI = ri;
+        }
+    }
+    sVal[tid] = bestV;
+    sIdx[tid] = bestI;
+    __syncthreads();
+    for (int s = 32; s > 0; s >>= 1) {
+        if (tid < s) {
+            float rv = sVal[tid + s];
+            int ri = sIdx[tid + s];
+            if (rv > sVal[tid] || (rv == sVal[tid] && ri < sIdx[tid])) {
+                sVal[tid] = rv;
+                sIdx[tid] = ri;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        outBestIDs[b] = (sIdx[0] == 0x7fffffff) ? 0 : sIdx[0];
+    }
+}
+
 // Grid: (1, B), Block: 256. Argmax per token row over RAW logits.
 extern "C" __global__ void glimmer_argmax_batch(
     const float* __restrict__ logits,
@@ -1407,7 +1620,11 @@ type glimmerOps struct {
 	kQKNormRoPEBatch    uintptr
 	kGQAPrefillBatch    uintptr
 	kGQAPrefillBatchDev uintptr
+	kGQAVerifySplitDev  uintptr
+	kGQAVerifyMergeDev  uintptr
 	kArgmaxBatch        uintptr
+	kArgmaxBatchS1      uintptr
+	kArgmaxBatchS2      uintptr
 }
 
 type nvrtcOpsAPI struct {
@@ -1546,7 +1763,11 @@ func compileGlimmerOps(d nvfp4Driver, smMajor, smMinor int) (*glimmerOps, error)
 		{"glimmer_qk_norm_rope_kv_append_batch", &ops.kQKNormRoPEBatch},
 		{"glimmer_gqa_prefill_gate_batch", &ops.kGQAPrefillBatch},
 		{"glimmer_gqa_prefill_gate_batch_dev", &ops.kGQAPrefillBatchDev},
+		{"glimmer_gqa_verify_split_dev", &ops.kGQAVerifySplitDev},
+		{"glimmer_gqa_verify_merge_gate_dev", &ops.kGQAVerifyMergeDev},
 		{"glimmer_argmax_batch", &ops.kArgmaxBatch},
+		{"glimmer_argmax_batch_s1", &ops.kArgmaxBatchS1},
+		{"glimmer_argmax_batch_s2", &ops.kArgmaxBatchS2},
 	} {
 		cn := append([]byte(s.n), 0)
 		e := cudaErr("cuModuleGetFunction("+s.n+")", d.fn(s.dst, ops.module, &cn[0]))
