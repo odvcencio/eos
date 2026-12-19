@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	eosruntime "m31labs.dev/eos/runtime"
 	"m31labs.dev/eos/runtime/museglimmer"
 )
 
@@ -37,6 +38,13 @@ type planOutput struct {
 	Plan     museglimmer.SplitPlan        `json:"plan"`
 }
 
+type generateOutput struct {
+	Prompt   string                    `json:"prompt"`
+	Response string                    `json:"response"`
+	TokenIDs []int                     `json:"token_ids"`
+	Stats    museglimmer.GenerateStats `json:"stats"`
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -55,6 +63,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdPlan(args[1:], stdout, stderr)
 	case "bench-sm120":
 		return cmdBenchSM120(args[1:], stdout, stderr)
+	case "generate":
+		return cmdGenerate(args[1:], stdout, stderr)
 	case "demo":
 		return cmdDemo(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
@@ -73,7 +83,93 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  eos-glimmer inspect <dir> [--ctx 131072] [--kv-bits 4] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer plan [--vram-gb 0] [--ctx 131072] [--kv-bits 4] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer bench-sm120 [--hidden 6656] [--inter 19968] [--tokens 1] [--iters 20] [--json]")
+	fmt.Fprintln(w, "  eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 64] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer demo [--json]")
+}
+
+func cmdGenerate(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	modelDir := fs.String("model", "", "path to Muse-Glimmer-1.5-30B-NVFP4 directory")
+	prompt := fs.String("prompt", "", "input prompt text")
+	maxTokens := fs.Int("max-tokens", 48, "maximum generated tokens")
+	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB (0 uses live free VRAM)")
+	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits (4 or 16)")
+	temp := fs.Float64("temp", 0, "sampling temperature (0 = greedy)")
+	topP := fs.Float64("top-p", 0.95, "top-p nucleus cutoff")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(reorderArgs(args, map[string]bool{
+		"model": true, "prompt": true, "max-tokens": true, "vram-gb": true, "kv-bits": true, "temp": true, "top-p": true,
+	})); err != nil {
+		return 2
+	}
+	if *modelDir == "" || *prompt == "" {
+		fmt.Fprintln(stderr, "usage: eos-glimmer generate --model <dir> --prompt <text> [--max-tokens 48] [--vram-gb 0] [--kv-bits 4] [--temp 0] [--json]")
+		return 2
+	}
+	tok, err := eosruntime.LoadHFBPETokenizerFromDir(*modelDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-glimmer: load tokenizer: %v\n", err)
+		return 1
+	}
+	enc := tok.Encode(*prompt)
+	promptIDs := make([]int, len(enc))
+	for i, id := range enc {
+		promptIDs[i] = int(id)
+	}
+	// Prepend BOS if tokenizer didn't.
+	cfg, _ := museglimmer.LoadConfigFile(*modelDir + "/config.json")
+	if cfg.TextConfig.BOSTokenID > 0 && (len(promptIDs) == 0 || promptIDs[0] != cfg.TextConfig.BOSTokenID) {
+		promptIDs = append([]int{cfg.TextConfig.BOSTokenID}, promptIDs...)
+	}
+
+	eng, err := museglimmer.OpenSM120Engine(*modelDir, *vramGB, *kvBits)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-glimmer: open engine: %v\n", err)
+		return 1
+	}
+	defer eng.Close()
+
+	st0 := eng.Stats()
+	if !*asJSON {
+		fmt.Fprintf(stderr, "loaded %s: gpu_layers=%d cpu_layers=%d lm_head_gpu=%v gpu_used=%.1fMiB load=%.1fms\n",
+			st0.DeviceName, st0.GPULayers, st0.CPULayers, st0.LMHeadOnGPU, st0.GPUUsedMiB, st0.LoadMS)
+	}
+	opts := museglimmer.GenerateOptions{
+		MaxTokens:   *maxTokens,
+		Temperature: *temp,
+		TopP:        *topP,
+		VRAMCapGiB:  *vramGB,
+		FullKVBits:  *kvBits,
+	}
+	if !*asJSON {
+		opts.OnToken = func(id int) {
+			fmt.Fprint(stdout, tok.Decode([]int32{int32(id)}))
+		}
+	}
+	genIDs, stats, err := eng.Generate(promptIDs, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "\neos-glimmer: generate: %v\n", err)
+		return 1
+	}
+	gen32 := make([]int32, len(genIDs))
+	for i, id := range genIDs {
+		gen32[i] = int32(id)
+	}
+	resp := tok.Decode(gen32)
+	if *asJSON {
+		return writeJSON(stdout, stderr, generateOutput{
+			Prompt:   *prompt,
+			Response: resp,
+			TokenIDs: genIDs,
+			Stats:    stats,
+		})
+	}
+	fmt.Fprintf(stdout, "\n\n[prefill: %d tok in %.1fms (%.1f tok/s) | decode: %d tok in %.1fms (%.2f tok/s) | attn=%.1fms ffn=%.1fms lm=%.1fms]\n",
+		stats.PromptTokens, stats.PrefillMS, stats.PrefillTokPerSec,
+		stats.GeneratedTokens, stats.DecodeMS, stats.DecodeTokPerSec,
+		stats.AttnMSPerTok, stats.FFNMSPerTok, stats.LMHeadMSPerTok)
+	return 0
 }
 
 func cmdPlan(args []string, stdout, stderr io.Writer) int {

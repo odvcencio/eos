@@ -1,0 +1,47 @@
+//go:build !(linux && (amd64 || arm64))
+
+package museglimmer
+
+// GenerateOptions configures real SM 12.0 NVFP4 token generation.
+type GenerateOptions struct {
+	MaxTokens   int
+	Temperature float64
+	TopP        float64
+	VRAMCapGiB  float64
+	FullKVBits  int
+	OnToken     func(tokenID int)
+}
+
+// GenerateStats summarizes VRAM placement and throughput for a generation run.
+type GenerateStats struct {
+	DeviceName       string  `json:"device_name"`
+	GPULayers        int     `json:"gpu_layers"`
+	CPULayers        int     `json:"cpu_layers"`
+	LoadMS           float64 `json:"load_ms"`
+	PrefillMS        float64 `json:"prefill_ms"`
+	DecodeMS         float64 `json:"decode_ms"`
+	PromptTokens     int     `json:"prompt_tokens"`
+	GeneratedTokens  int     `json:"generated_tokens"`
+	PrefillTokPerSec float64 `json:"prefill_tok_per_sec"`
+	DecodeTokPerSec  float64 `json:"decode_tok_per_sec"`
+	GPUUsedMiB       float64 `json:"gpu_used_mib"`
+	LMHeadOnGPU      bool    `json:"lm_head_on_gpu"`
+	AttnMSPerTok     float64 `json:"attn_ms_per_tok,omitempty"`
+	FFNMSPerTok      float64 `json:"ffn_ms_per_tok,omitempty"`
+	LMHeadMSPerTok   float64 `json:"lm_head_ms_per_tok,omitempty"`
+}
+
+// SM120Engine runs real 52-layer Muse Glimmer 1.5 NVFP4 weights on Blackwell SM 12.0 GPUs.
+type SM120Engine struct{}
+
+func OpenSM120Engine(modelDir string, vramCapGiB float64, fullKVBits int) (*SM120Engine, error) {
+	return nil, ErrCUDAUnavailable
+}
+func (e *SM120Engine) Config() Config                      { return Config{} }
+func (e *SM120Engine) Stats() GenerateStats                { return GenerateStats{} }
+func (e *SM120Engine) Reset()                              {}
+func (e *SM120Engine) ForwardToken(int) ([]float32, error) { return nil, ErrCUDAUnavailable }
+func (e *SM120Engine) Generate([]int, GenerateOptions) ([]int, GenerateStats, error) {
+	return nil, GenerateStats{}, ErrCUDAUnavailable
+}
+func (e *SM120Engine) Close() error { return nil }

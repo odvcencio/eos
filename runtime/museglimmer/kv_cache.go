@@ -138,6 +138,25 @@ func (c *HybridKVCache) Get(layer int) ([][]float32, [][]float32, error) {
 	}
 	return k, v, nil
 }
+
+// GetReadOnly returns cached KV slices without cloning unquantized sliding/FP32 rows.
+// Callers must treat the returned slices as read-only until the next Append/Truncate/Restore.
+func (c *HybridKVCache) GetReadOnly(layer int) ([][]float32, [][]float32, error) {
+	if layer < 0 || layer >= len(c.layers) {
+		return nil, nil, fmt.Errorf("layer out of range")
+	}
+	e := &c.layers[layer]
+	if len(e.qk) == 0 {
+		return e.fullK, e.fullV, nil
+	}
+	n := c.cfg.NumKeyValueHeads * c.cfg.HeadDim
+	k, v := make([][]float32, len(e.qk)), make([][]float32, len(e.qv))
+	for i := range k {
+		k[i] = dequantRow(e.qk[i], e.sk[i], e.mk[i], n)
+		v[i] = dequantRow(e.qv[i], e.sv[i], e.mv[i], n)
+	}
+	return k, v, nil
+}
 func cloneRows(x [][]float32) [][]float32 {
 	r := make([][]float32, len(x))
 	for i := range x {
