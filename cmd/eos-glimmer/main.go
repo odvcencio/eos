@@ -32,6 +32,11 @@ type inspectOutput struct {
 	Budget  museglimmer.MemoryBudget       `json:"budget"`
 }
 
+type planOutput struct {
+	Hardware museglimmer.CUDAHardwareInfo `json:"hardware"`
+	Plan     museglimmer.SplitPlan        `json:"plan"`
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -46,6 +51,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdBudget(args[1:], stdout, stderr)
 	case "inspect":
 		return cmdInspect(args[1:], stdout, stderr)
+	case "plan":
+		return cmdPlan(args[1:], stdout, stderr)
+	case "bench-sm120":
+		return cmdBenchSM120(args[1:], stdout, stderr)
 	case "demo":
 		return cmdDemo(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
@@ -62,7 +71,85 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
 	fmt.Fprintln(w, "  eos-glimmer budget [--ctx 131072] [--kv-bits 4] [--vision-gpu] [--offload-embeds] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer inspect <dir> [--ctx 131072] [--kv-bits 4] [--json]")
+	fmt.Fprintln(w, "  eos-glimmer plan [--vram-gb 0] [--ctx 131072] [--kv-bits 4] [--json]")
+	fmt.Fprintln(w, "  eos-glimmer bench-sm120 [--hidden 6656] [--inter 19968] [--tokens 1] [--iters 20] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer demo [--json]")
+}
+
+func cmdPlan(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	vramGB := fs.Float64("vram-gb", 0, "available VRAM in GiB (0 queries CUDA device 0)")
+	ctxLen := fs.Int("ctx", 131072, "context length")
+	kvBits := fs.Int("kv-bits", 4, "full-attention KV quantization bits")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(reorderArgs(args, map[string]bool{"vram-gb": true, "ctx": true, "kv-bits": true})); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		printUsage(stderr)
+		return 2
+	}
+	hw, _ := museglimmer.QueryCUDAHardware(0)
+	avail := *vramGB
+	if avail <= 0 {
+		if hw.Available && hw.FreeVRAMBytes > 0 {
+			avail = float64(hw.FreeVRAMBytes) / (1 << 30)
+		} else {
+			avail = 13.0
+		}
+	}
+	plan := museglimmer.PlanVRAMSplit(museglimmer.DefaultGlimmer15Config(), avail, *ctxLen, *kvBits)
+	out := planOutput{Hardware: hw, Plan: plan}
+	if *asJSON {
+		return writeJSON(stdout, stderr, out)
+	}
+	fmt.Fprintf(stdout, "Muse Glimmer 1.5 Split Plan (avail=%.2fGiB ctx=%d full_kv=%dbit)\n", avail, *ctxLen, *kvBits)
+	if hw.Available {
+		fmt.Fprintf(stdout, "  gpu=%s (sm_%d%d) free=%.2fGiB / total=%.2fGiB\n",
+			hw.DeviceName, hw.SMMajor, hw.SMMinor, float64(hw.FreeVRAMBytes)/(1<<30), float64(hw.TotalVRAMBytes)/(1<<30))
+	}
+	fmt.Fprintf(stdout, "  gpu_layers=%d cpu_layers=%d offload_embeds=%v vision_cpu=%v\n",
+		plan.GPULayers, plan.CPULayers, plan.OffloadEmbeds, plan.VisionOnCPU)
+	fmt.Fprintf(stdout, "  gpu_used=%.2fGiB cpu_used=%.2fGiB est_solo=%.1ftok/s est_dflash=%.1ftok/s\n",
+		plan.GPUUsedGiB, plan.CPUUsedGiB, plan.EstSoloTokPerSec5070Ti, plan.EstDFlashTokPerSec5070Ti)
+	return 0
+}
+
+func cmdBenchSM120(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("bench-sm120", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	hidden := fs.Int("hidden", 6656, "hidden size")
+	inter := fs.Int("inter", 19968, "intermediate size")
+	tokens := fs.Int("tokens", 1, "tokens per verify/decode step")
+	iters := fs.Int("iters", 20, "benchmark iterations")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(reorderArgs(args, map[string]bool{"hidden": true, "inter": true, "tokens": true, "iters": true})); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		printUsage(stderr)
+		return 2
+	}
+	runner, err := museglimmer.NewCUDANVFP4Runner(0)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-glimmer: %v\n", err)
+		return 1
+	}
+	defer runner.Close()
+	res, err := runner.BenchmarkGlimmerLayer(*hidden, *inter, *tokens, *iters)
+	if err != nil {
+		fmt.Fprintf(stderr, "eos-glimmer: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		return writeJSON(stdout, stderr, res)
+	}
+	fmt.Fprintf(stdout, "SM120 NVFP4 Layer Bench: %s (sm_%d%d) hidden=%d inter=%d tokens=%d iters=%d\n",
+		res.DeviceName, res.SMMajor, res.SMMinor, res.Hidden, res.Inter, res.Tokens, res.Iters)
+	fmt.Fprintf(stdout, "  layer_weights=%.1fMiB ms_per_layer=%.3f projected_52L=%.1ftok/s eff_bw=%.1fGB/s\n",
+		res.LayerWeightMiB, res.MSPerLayer, res.Projected52LayerTokPerS, res.EffectiveGBPerSec)
+	return 0
 }
 
 func cmdBudget(args []string, stdout, stderr io.Writer) int {

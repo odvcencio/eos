@@ -75,3 +75,18 @@ func TestDemoJSONAndInvalidSubcommand(t *testing.T) {
 		t.Fatalf("expected exit 2 for bogus subcommand, got %d", code)
 	}
 }
+
+func TestPlanJSON(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := run([]string{"plan", "--vram-gb", "13.0", "--ctx", "131072", "--kv-bits", "4", "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("plan exit %d: %s", code, errBuf.String())
+	}
+	var parsed planOutput
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if parsed.Plan.GPULayers+parsed.Plan.CPULayers != 52 || parsed.Plan.GPUUsedGiB > 13.0 {
+		t.Fatalf("unexpected plan: %+v", parsed.Plan)
+	}
+}
