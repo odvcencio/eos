@@ -12,8 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	eosruntime "m31labs.dev/eos/runtime"
 )
 
 // mockTokenizer mimics Qwen3's added-token chat template:
@@ -679,5 +684,552 @@ func TestScriptRenderAndHTTPEndpoints(t *testing.T) {
 	}
 	if resp.Trailer.Get("X-Eos-TTFA-Ms") == "" || resp.Trailer.Get("X-Eos-RTF") == "" || resp.Trailer.Get("X-Eos-Cached-Prefix-Tokens") == "" {
 		t.Fatalf("missing expected streaming trailers: %v", resp.Trailer)
+	}
+}
+
+func TestQuantQ4AndGroupedQ8ParityAndRawLoader(t *testing.T) {
+	// ParseQuantMode checks.
+	if m, err := ParseQuantMode("q4"); err != nil || m != QuantQ4 {
+		t.Fatalf("ParseQuantMode(q4) = (%q, %v), want (%q, nil)", m, err, QuantQ4)
+	}
+	if m, err := ParseQuantMode("int4"); err != nil || m != QuantQ4 {
+		t.Fatalf("ParseQuantMode(int4) = (%q, %v), want (%q, nil)", m, err, QuantQ4)
+	}
+	if _, err := ParseQuantMode("badmode"); err == nil || !strings.Contains(err.Error(), "q4, q8, bf16, or f32") {
+		t.Fatalf("unexpected ParseQuantMode error: %v", err)
+	}
+
+	rng := rand.New(rand.NewPCG(101, 202))
+	// Test both multi-group with odd tail (135) and cols < 64 with odd tail (31).
+	for _, tc := range []struct {
+		rows, cols int
+		wantGS     int
+		wantGPR    int
+	}{
+		{rows: 8, cols: 135, wantGS: DefaultQuantGroupSize, wantGPR: 3},
+		{rows: 6, cols: 31, wantGS: 31, wantGPR: 1},
+		{rows: 4, cols: 64, wantGS: 64, wantGPR: 1},
+	} {
+		w := make([]float32, tc.rows*tc.cols)
+		b := make([]float32, tc.rows)
+		seqLen := 3
+		x := make([]float32, seqLen*tc.cols)
+		for i := range w {
+			w[i] = float32(rng.Float64()*2 - 1)
+		}
+		// Force an all-zero group in row 0 when cols >= 64.
+		if tc.cols >= 64 {
+			clear(w[0:64])
+		}
+		for i := range b {
+			b[i] = float32(rng.Float64()*0.2 - 0.1)
+		}
+		for i := range x {
+			x[i] = float32(rng.Float64()*2 - 1)
+		}
+
+		ref := NewLinearWeightF32(tc.rows, tc.cols, w, b)
+		q8 := QuantizeLinearF32(tc.rows, tc.cols, w, b, QuantQ8)
+		q4 := QuantizeLinearF32(tc.rows, tc.cols, w, b, QuantQ4)
+
+		if q8.GroupSize != tc.wantGS || len(q8.Q8Scale) != tc.rows*tc.wantGPR {
+			t.Fatalf("cols=%d Q8 groupSize=%d scales=%d, want %d / %d", tc.cols, q8.GroupSize, len(q8.Q8Scale), tc.wantGS, tc.rows*tc.wantGPR)
+		}
+		wantBPR := (tc.cols + 1) >> 1
+		if q4.GroupSize != tc.wantGS || len(q4.Q4Scale) != tc.rows*tc.wantGPR || len(q4.Q4) != tc.rows*wantBPR {
+			t.Fatalf("cols=%d Q4 groupSize=%d scales=%d bytes=%d, want %d / %d / %d",
+				tc.cols, q4.GroupSize, len(q4.Q4Scale), len(q4.Q4), tc.wantGS, tc.rows*tc.wantGPR, tc.rows*wantBPR)
+		}
+
+		// MatVec vs MatMul vs ToFloat32 parity for Q8 and Q4.
+		refMM := make([]float32, seqLen*tc.rows)
+		q8MM := make([]float32, seqLen*tc.rows)
+		q4MM := make([]float32, seqLen*tc.rows)
+		q8F32MM := make([]float32, seqLen*tc.rows)
+		q4F32MM := make([]float32, seqLen*tc.rows)
+		ref.MatMul(refMM, x, seqLen)
+		q8.MatMul(q8MM, x, seqLen)
+		q4.MatMul(q4MM, x, seqLen)
+		q8Dec := NewLinearWeightF32(tc.rows, tc.cols, q8.ToFloat32(), b)
+		q4Dec := NewLinearWeightF32(tc.rows, tc.cols, q4.ToFloat32(), b)
+		q8Dec.MatMul(q8F32MM, x, seqLen)
+		q4Dec.MatMul(q4F32MM, x, seqLen)
+
+		// All-zero group decodes to exact 0.
+		if tc.cols >= 64 {
+			q8f := q8.ToFloat32()
+			q4f := q4.ToFloat32()
+			for c := 0; c < 64; c++ {
+				if q8f[c] != 0 || q4f[c] != 0 {
+					t.Fatalf("zero group decoded non-zero at c=%d: q8=%v q4=%v", c, q8f[c], q4f[c])
+				}
+			}
+		}
+
+		q8MV := make([]float32, tc.rows)
+		q4MV := make([]float32, tc.rows)
+		q8.MatVec(q8MV, x[:tc.cols])
+		q4.MatVec(q4MV, x[:tc.cols])
+		for r := 0; r < tc.rows; r++ {
+			if d := math.Abs(float64(q8MV[r] - q8MM[r])); d > 1e-4 {
+				t.Fatalf("Q8 MatVec/MatMul mismatch cols=%d r=%d: %v vs %v", tc.cols, r, q8MV[r], q8MM[r])
+			}
+			if d := math.Abs(float64(q4MV[r] - q4MM[r])); d > 1e-4 {
+				t.Fatalf("Q4 MatVec/MatMul mismatch cols=%d r=%d: %v vs %v", tc.cols, r, q4MV[r], q4MM[r])
+			}
+		}
+		for i := range refMM {
+			if d := math.Abs(float64(q8MM[i] - q8F32MM[i])); d > 1e-3 {
+				t.Fatalf("Q8 MatMul vs ToFloat32 mismatch at %d: %v vs %v", i, q8MM[i], q8F32MM[i])
+			}
+			if d := math.Abs(float64(q4MM[i] - q4F32MM[i])); d > 1e-3 {
+				t.Fatalf("Q4 MatMul vs ToFloat32 mismatch at %d: %v vs %v", i, q4MM[i], q4F32MM[i])
+			}
+			if d := math.Abs(float64(refMM[i] - q8MM[i])); d > 0.15 {
+				t.Fatalf("Q8 error too high cols=%d idx=%d: %.5f", tc.cols, i, d)
+			}
+			if d := math.Abs(float64(refMM[i] - q4MM[i])); d > 1.8 {
+				t.Fatalf("Q4 error too high cols=%d idx=%d: %.5f", tc.cols, i, d)
+			}
+		}
+
+		// Legacy per-row Q8 (GroupSize == 0, len(Q8Scale) == rows) compatibility.
+		legQ := make([]int8, tc.rows*tc.cols)
+		legS := make([]float32, tc.rows)
+		for r := 0; r < tc.rows; r++ {
+			legS[r] = quantizeGroupQ8(w[r*tc.cols:(r+1)*tc.cols], legQ[r*tc.cols:(r+1)*tc.cols])
+		}
+		legW := LinearWeight{Rows: tc.rows, Cols: tc.cols, Quant: QuantQ8, Q8: legQ, Q8Scale: legS, Bias: b}
+		legMV := make([]float32, tc.rows)
+		legMM := make([]float32, seqLen*tc.rows)
+		legF32 := NewLinearWeightF32(tc.rows, tc.cols, legW.ToFloat32(), b)
+		legF32MM := make([]float32, seqLen*tc.rows)
+		legW.MatVec(legMV, x[:tc.cols])
+		legW.MatMul(legMM, x, seqLen)
+		legF32.MatMul(legF32MM, x, seqLen)
+		for r := 0; r < tc.rows; r++ {
+			if d := math.Abs(float64(legMV[r] - legMM[r])); d > 1e-4 {
+				t.Fatalf("legacy Q8 MatVec/MatMul mismatch r=%d: %v vs %v", r, legMV[r], legMM[r])
+			}
+		}
+		for i := range legMM {
+			if d := math.Abs(float64(legMM[i] - legF32MM[i])); d > 1e-3 {
+				t.Fatalf("legacy Q8 MatMul/ToFloat32 mismatch idx=%d: %v vs %v", i, legMM[i], legF32MM[i])
+			}
+		}
+
+		// Direct BF16 -> Q8/Q4 loader parity vs decodeTensorToF32 + QuantizeLinearF32.
+		bfRaw := make([]byte, tc.rows*tc.cols*2)
+		for i, v := range w {
+			binary.LittleEndian.PutUint16(bfRaw[i*2:], float32ToBF16(v))
+		}
+		td := eosruntime.SafeTensorData{
+			Name:  "test.weight",
+			DType: "BF16",
+			Shape: []int64{int64(tc.rows), int64(tc.cols)},
+			Bytes: bfRaw,
+		}
+		f32Ref, err := decodeTensorToF32(td)
+		if err != nil {
+			t.Fatalf("decodeTensorToF32: %v", err)
+		}
+		for _, mode := range []QuantMode{QuantQ8, QuantQ4} {
+			expected := QuantizeLinearF32(tc.rows, tc.cols, f32Ref, b, mode)
+			got, err := quantizeRawTensor(tc.rows, tc.cols, td, b, mode)
+			if err != nil {
+				t.Fatalf("quantizeRawTensor(%s): %v", mode, err)
+			}
+			if got.GroupSize != expected.GroupSize ||
+				!slices.Equal(got.Q8, expected.Q8) ||
+				!slices.Equal(got.Q8Scale, expected.Q8Scale) ||
+				!slices.Equal(got.Q4, expected.Q4) ||
+				!slices.Equal(got.Q4Scale, expected.Q4Scale) {
+				t.Fatalf("direct BF16->%s mismatch vs decode+quantize for cols=%d", mode, tc.cols)
+			}
+		}
+	}
+}
+
+func referenceSampleLogits(logits []float32, doSample bool, temperature float64, topK int, topP float64, rng *rand.Rand) int32 {
+	if !doSample || temperature <= 0 {
+		bestID := 0
+		bestVal := logits[0]
+		for i := 1; i < len(logits); i++ {
+			if logits[i] > bestVal {
+				bestVal = logits[i]
+				bestID = i
+			}
+		}
+		return int32(bestID)
+	}
+	invT := float32(1.0 / temperature)
+	cands := make([]logitCand, 0, len(logits))
+	for i, v := range logits {
+		if math.IsInf(float64(v), -1) || math.IsNaN(float64(v)) {
+			continue
+		}
+		cands = append(cands, logitCand{id: int32(i), logit: v * invT})
+	}
+	if len(cands) == 0 {
+		return 0
+	}
+	if len(cands) == 1 {
+		return cands[0].id
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].logit != cands[j].logit {
+			return cands[i].logit > cands[j].logit
+		}
+		return cands[i].id < cands[j].id
+	})
+	if topK > 0 && topK < len(cands) {
+		cands = cands[:topK]
+	}
+	maxL := float64(cands[0].logit)
+	probs := make([]float64, len(cands))
+	var sum float64
+	for i, c := range cands {
+		p := math.Exp(float64(c.logit) - maxL)
+		probs[i] = p
+		sum += p
+	}
+	invSum := 1.0 / sum
+	for i := range probs {
+		probs[i] *= invSum
+	}
+	if topP > 0 && topP < 1.0 {
+		var cum float64
+		cutoff := len(probs)
+		for i, p := range probs {
+			cum += p
+			if cum >= topP {
+				cutoff = i + 1
+				break
+			}
+		}
+		if cutoff < 1 {
+			cutoff = 1
+		}
+		cands = cands[:cutoff]
+		probs = probs[:cutoff]
+		var kept float64
+		for _, p := range probs {
+			kept += p
+		}
+		invKept := 1.0 / kept
+		for i := range probs {
+			probs[i] *= invKept
+		}
+	}
+	u := rng.Float64()
+	var cum float64
+	for i, p := range probs {
+		cum += p
+		if u <= cum {
+			return cands[i].id
+		}
+	}
+	return cands[len(cands)-1].id
+}
+
+func TestSampleLogitsPartialTopKParityAndZeroAlloc(t *testing.T) {
+	rngData := rand.New(rand.NewPCG(55, 66))
+	logits := make([]float32, 2048)
+	for i := range logits {
+		logits[i] = float32(rngData.Float64()*8 - 4)
+	}
+	// Add exact ties, -Inf, and NaN.
+	logits[10] = 3.5
+	logits[200] = 3.5
+	logits[1999] = 3.5
+	logits[5] = float32(math.Inf(-1))
+	logits[42] = float32(math.NaN())
+
+	var candBuf []logitCand
+	var probBuf []float64
+	cases := []struct {
+		name     string
+		doSample bool
+		temp     float64
+		topK     int
+		topP     float64
+	}{
+		{"greedy", false, 0.9, 50, 0.95},
+		{"temp0", true, 0.0, 50, 0.95},
+		{"topK50_topP09", true, 0.9, 50, 0.9},
+		{"topK1", true, 0.9, 1, 1.0},
+		{"topK5_ties", true, 0.8, 5, 0.95},
+		{"full_sort_topP085", true, 1.1, 0, 0.85},
+		{"topK_gt_V", true, 0.7, 5000, 1.0},
+	}
+	for _, tc := range cases {
+		for seed := uint64(1); seed <= 10; seed++ {
+			rngRef := rand.New(rand.NewPCG(seed, 0x1234))
+			rngGot := rand.New(rand.NewPCG(seed, 0x1234))
+			want := referenceSampleLogits(logits, tc.doSample, tc.temp, tc.topK, tc.topP, rngRef)
+			var got int32
+			got, candBuf, probBuf = sampleLogitsInto(logits, tc.doSample, tc.temp, tc.topK, tc.topP, rngGot, candBuf, probBuf)
+			if got != want {
+				t.Fatalf("%s seed=%d: got=%d want=%d", tc.name, seed, got, want)
+			}
+		}
+	}
+
+	// Warm buffers for topK=50 and verify zero allocations per call.
+	rng := rand.New(rand.NewPCG(99, 100))
+	_, candBuf, probBuf = sampleLogitsInto(logits, true, 0.9, 50, 0.9, rng, candBuf, probBuf)
+	allocs := testing.AllocsPerRun(50, func() {
+		_, candBuf, probBuf = sampleLogitsInto(logits, true, 0.9, 50, 0.9, rng, candBuf, probBuf)
+	})
+	if allocs != 0 {
+		t.Fatalf("sampleLogitsInto topK=50 allocated %.2f times per call, want 0", allocs)
+	}
+}
+
+type mockCPFastPath struct {
+	calls      int
+	sumNonNil  int
+	sumNil     int
+	closed     bool
+	fillOffset int32
+	embedVal   float32
+	useCustom  bool
+	weights    *TalkerWeights
+}
+
+func (m *mockCPFastPath) PredictFrame(
+	pastHidden []float32,
+	code0 int32,
+	outSub []int32,
+	sumEmbed []float32,
+	doSample bool,
+	temperature float64,
+	topK int,
+	topP float64,
+	seed uint64,
+) error {
+	m.calls++
+	for g := range outSub {
+		outSub[g] = int32((g + 1 + int(m.fillOffset)) % 16)
+	}
+	if sumEmbed != nil {
+		m.sumNonNil++
+		if m.useCustom {
+			for i := range sumEmbed {
+				sumEmbed[i] = m.embedVal
+			}
+		} else {
+			clear(sumEmbed)
+			if err := m.weights.CodecEmbedding.AddInto(sumEmbed, code0); err != nil {
+				return err
+			}
+			for g := range outSub {
+				if err := m.weights.CodePredictor.CodecEmbedding[g].AddInto(sumEmbed, outSub[g]); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		m.sumNil++
+	}
+	return nil
+}
+
+func (m *mockCPFastPath) Close() error {
+	m.closed = true
+	return nil
+}
+
+func TestCodePredictorFastPathHookAndSumEmbed(t *testing.T) {
+	cfg, weights := makeSyntheticFixture(t, 16, 16, 4, 16, "custom_voice", "0b6")
+	engine, err := NewEngineFromParts(cfg, weights, mockTokenizer{})
+	if err != nil {
+		t.Fatalf("NewEngineFromParts: %v", err)
+	}
+
+	// Poison cp.CodecEmbedding so if Engine erroneously runs CPU AddInto instead of
+	// trusting sumEmbed returned by PredictFrame, it will produce NaN/divergent codes!
+	origCP0 := make([]float32, len(weights.Talker.CodePredictor.CodecEmbedding[0].F32))
+	copy(origCP0, weights.Talker.CodePredictor.CodecEmbedding[0].F32)
+	for i := range weights.Talker.CodePredictor.CodecEmbedding[0].F32 {
+		weights.Talker.CodePredictor.CodecEmbedding[0].F32[i] = float32(math.NaN())
+	}
+
+	fp := &mockCPFastPath{
+		useCustom: true,
+		embedVal:  0.123,
+		weights:   &weights.Talker,
+	}
+	engine.SetCodePredictorFastPath(fp)
+
+	req := SynthesisRequest{
+		Text:             "Hola",
+		Language:         "spanish",
+		Speaker:          "serena",
+		Seed:             42,
+		MaxNewTokens:     5,
+		FirstChunkFrames: 2,
+		ChunkFrames:      2,
+	}
+	_, codes, stats, err := engine.Synthesize(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Synthesize with fast path: %v", err)
+	}
+	if fp.calls != stats.Frames {
+		t.Fatalf("fast path calls = %d, want %d", fp.calls, stats.Frames)
+	}
+	if fp.sumNonNil == 0 {
+		t.Fatalf("expected sumEmbed to be requested on non-final frames")
+	}
+	if !stats.ReachedEOS && fp.sumNil != 1 {
+		t.Fatalf("expected sumEmbed=nil on final maxNew frame, got sumNil=%d", fp.sumNil)
+	}
+	numQ := cfg.Talker.NumCodeGroups
+	for f := 0; f < stats.Frames; f++ {
+		for g := 1; g < numQ; g++ {
+			if codes[f*numQ+g] != int32(g) {
+				t.Fatalf("frame %d group %d = %d, want %d", f, g, codes[f*numQ+g], g)
+			}
+		}
+	}
+
+	if err := engine.Close(); err != nil {
+		t.Fatalf("engine.Close: %v", err)
+	}
+	if !fp.closed {
+		t.Fatalf("expected CodePredictorFastPath.Close to be called")
+	}
+	// Restore (hygiene).
+	copy(weights.Talker.CodePredictor.CodecEmbedding[0].F32, origCP0)
+}
+
+type mockAsyncCodec struct {
+	base       Codec12HzDecoder
+	calls      atomic.Int32
+	inFlight   atomic.Int32
+	maxConc    atomic.Int32
+	delay      time.Duration
+	failOnCall int32
+	failErr    error
+	lastFrames atomic.Int32
+}
+
+func (c *mockAsyncCodec) Decode(codes []int32, frames int) ([]float32, error) {
+	n := c.calls.Add(1)
+	c.lastFrames.Store(int32(frames))
+	cur := c.inFlight.Add(1)
+	for {
+		prev := c.maxConc.Load()
+		if cur <= prev || c.maxConc.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer c.inFlight.Add(-1)
+	if c.delay > 0 {
+		time.Sleep(c.delay)
+	}
+	if c.failOnCall > 0 && n == c.failOnCall {
+		return nil, c.failErr
+	}
+	return c.base.Decode(codes, frames)
+}
+
+func (c *mockAsyncCodec) Close() error { return c.base.Close() }
+
+func TestAsyncCodecOrderingErrorsTTFAAndBatchDefault(t *testing.T) {
+	cfg, weights := makeSyntheticFixture(t, 16, 16, 4, 16, "custom_voice", "0b6")
+	tok := mockTokenizer{}
+
+	// Reference synchronous PCM from base codec.
+	baseEngine, err := NewEngineFromParts(cfg, weights, tok)
+	if err != nil {
+		t.Fatalf("NewEngineFromParts base: %v", err)
+	}
+	defer baseEngine.Close()
+
+	req := SynthesisRequest{
+		Text:             "Hola mundo",
+		Language:         "spanish",
+		Speaker:          "serena",
+		Seed:             17,
+		MaxNewTokens:     8,
+		FirstChunkFrames: 2,
+		ChunkFrames:      2,
+		LeftContextFrames: 1,
+	}
+	refPCM, refCodes, refStats, err := baseEngine.Synthesize(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ref Synthesize: %v", err)
+	}
+
+	// Verify TTFA reflects delayed first codec decode and never runs Decode concurrently.
+	delay := 25 * time.Millisecond
+	baseCodec, err := NewCPUCodec12HzDecoder(&weights.Codec)
+	if err != nil {
+		t.Fatalf("NewCPUCodec12HzDecoder: %v", err)
+	}
+	asyncCodec := &mockAsyncCodec{base: baseCodec, delay: delay}
+	engine, err := NewEngineFromParts(cfg, weights, tok)
+	if err != nil {
+		t.Fatalf("NewEngineFromParts: %v", err)
+	}
+	defer engine.Close()
+	engine.SetCodecBackend(asyncCodec)
+
+	var gotPCM []int16
+	stats, err := engine.SynthesizeStream(context.Background(), req, func(chunk []int16) error {
+		gotPCM = append(gotPCM, chunk...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("SynthesizeStream: %v", err)
+	}
+	if !slices.Equal(gotPCM, refPCM) {
+		t.Fatalf("async PCM diverged from reference (got %d samples, want %d)", len(gotPCM), len(refPCM))
+	}
+	if stats.Frames != refStats.Frames || len(refCodes) == 0 {
+		t.Fatalf("frame count mismatch: %d vs %d", stats.Frames, refStats.Frames)
+	}
+	if asyncCodec.maxConc.Load() > 1 {
+		t.Fatalf("codec.Decode ran concurrently: maxConc=%d", asyncCodec.maxConc.Load())
+	}
+	if stats.TTFA < delay {
+		t.Fatalf("TTFA=%v shorter than first codec decode delay=%v", stats.TTFA, delay)
+	}
+
+	// Verify codec.Decode error propagation.
+	wantCodecErr := context.DeadlineExceeded
+	asyncCodec.calls.Store(0)
+	asyncCodec.delay = 0
+	asyncCodec.failOnCall = 1
+	asyncCodec.failErr = wantCodecErr
+	if _, err := engine.SynthesizeStream(context.Background(), req, nil); err == nil || !strings.Contains(err.Error(), wantCodecErr.Error()) {
+		t.Fatalf("expected codec error containing %v, got %v", wantCodecErr, err)
+	}
+
+	// Verify onPCM callback error propagation.
+	asyncCodec.calls.Store(0)
+	asyncCodec.failOnCall = 0
+	cbErr := http.ErrAbortHandler
+	if _, err := engine.SynthesizeStream(context.Background(), req, func(chunk []int16) error {
+		return cbErr
+	}); err != cbErr {
+		t.Fatalf("expected callback error %v, got %v", cbErr, err)
+	}
+
+	// Verify RenderScript default ChunkFrames == 0 uses single-pass decode (1 codec call).
+	asyncCodec.calls.Store(0)
+	script, err := ReadScript(strings.NewReader(`{"cast":{"hero":{"speaker":"serena","language":"spanish"}},"lines":[{"id":"l1","character":"hero","text":"Hola"}]}`))
+	if err != nil {
+		t.Fatalf("ReadScript: %v", err)
+	}
+	if _, err := RenderScript(context.Background(), engine, script, t.TempDir(), RenderOptions{
+		BaseSeed:     17,
+		MaxNewTokens: 8,
+	}); err != nil {
+		t.Fatalf("RenderScript default chunk: %v", err)
+	}
+	if gotCalls := asyncCodec.calls.Load(); gotCalls != 1 {
+		t.Fatalf("RenderScript with ChunkFrames=0 made %d codec Decode calls, want 1 (single-pass)", gotCalls)
 	}
 }

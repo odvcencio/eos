@@ -758,3 +758,761 @@ func TestQwen3TTSCodec12HzParity(t *testing.T) {
 		}
 	}
 }
+
+func q3tQuantizeQ8(src []float32, rows, cols, groupSize int) ([]int8, []float32) {
+	groupsPerRow := (cols + groupSize - 1) / groupSize
+	q := make([]int8, rows*cols)
+	scales := make([]float32, rows*groupsPerRow)
+	for r := 0; r < rows; r++ {
+		for g := 0; g < groupsPerRow; g++ {
+			c0 := g * groupSize
+			c1 := c0 + groupSize
+			if c1 > cols {
+				c1 = cols
+			}
+			var maxAbs float32
+			for c := c0; c < c1; c++ {
+				v := float32(math.Abs(float64(src[r*cols+c])))
+				if v > maxAbs {
+					maxAbs = v
+				}
+			}
+			s := maxAbs / 127.0
+			if s == 0 {
+				s = 1.0
+			}
+			scales[r*groupsPerRow+g] = s
+			invS := 1.0 / s
+			for c := c0; c < c1; c++ {
+				qi := int(math.Round(float64(src[r*cols+c] * invS)))
+				if qi > 127 {
+					qi = 127
+				} else if qi < -127 {
+					qi = -127
+				}
+				q[r*cols+c] = int8(qi)
+			}
+		}
+	}
+	return q, scales
+}
+
+func q3tQuantizeQ4(src []float32, rows, cols, groupSize int) ([]byte, []float32) {
+	bytesPerRow := (cols + 1) >> 1
+	groupsPerRow := (cols + groupSize - 1) / groupSize
+	q := make([]byte, rows*bytesPerRow)
+	scales := make([]float32, rows*groupsPerRow)
+	for r := 0; r < rows; r++ {
+		for g := 0; g < groupsPerRow; g++ {
+			c0 := g * groupSize
+			c1 := c0 + groupSize
+			if c1 > cols {
+				c1 = cols
+			}
+			var maxAbs float32
+			for c := c0; c < c1; c++ {
+				v := float32(math.Abs(float64(src[r*cols+c])))
+				if v > maxAbs {
+					maxAbs = v
+				}
+			}
+			s := maxAbs / 7.0
+			if s == 0 {
+				s = 1.0
+			}
+			scales[r*groupsPerRow+g] = s
+			invS := 1.0 / s
+			for c := c0; c < c1; c++ {
+				nib := int(math.Round(float64(src[r*cols+c]*invS))) + 8
+				if nib < 0 {
+					nib = 0
+				} else if nib > 15 {
+					nib = 15
+				}
+				bi := r*bytesPerRow + (c >> 1)
+				if (c & 1) == 0 {
+					q[bi] = (q[bi] & 0xF0) | byte(nib)
+				} else {
+					q[bi] = (q[bi] & 0x0F) | byte(nib<<4)
+				}
+			}
+		}
+	}
+	return q, scales
+}
+
+func q3tDequantQ8(q []int8, scales []float32, rows, cols, groupSize int) []float32 {
+	groupsPerRow := (cols + groupSize - 1) / groupSize
+	out := make([]float32, rows*cols)
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			out[r*cols+c] = float32(q[r*cols+c]) * scales[r*groupsPerRow+c/groupSize]
+		}
+	}
+	return out
+}
+
+func q3tDequantQ4(q []byte, scales []float32, rows, cols, groupSize int) []float32 {
+	bytesPerRow := (cols + 1) >> 1
+	groupsPerRow := (cols + groupSize - 1) / groupSize
+	out := make([]float32, rows*cols)
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			b := q[r*bytesPerRow+(c>>1)]
+			var nib int
+			if (c & 1) == 0 {
+				nib = int(b & 0x0F)
+			} else {
+				nib = int(b >> 4)
+			}
+			out[r*cols+c] = float32(nib-8) * scales[r*groupsPerRow+c/groupSize]
+		}
+	}
+	return out
+}
+
+func q3tMakeCPLinear(rng *rand.Rand, rows, cols int, format string, groupSize int, withBias bool, scale float32) Qwen3TTSCodePredictorLinear {
+	f32 := q3tRandSlice(rng, rows*cols, scale)
+	var bias []float32
+	if withBias {
+		bias = q3tRandSlice(rng, rows, scale*0.5)
+	}
+	switch format {
+	case "q8":
+		q, sc := q3tQuantizeQ8(f32, rows, cols, groupSize)
+		return Qwen3TTSCodePredictorLinear{Rows: rows, Cols: cols, Format: "q8", GroupSize: groupSize, Q8: q, Scales: sc, Bias: bias}
+	case "q4":
+		q, sc := q3tQuantizeQ4(f32, rows, cols, groupSize)
+		return Qwen3TTSCodePredictorLinear{Rows: rows, Cols: cols, Format: "q4", GroupSize: groupSize, Q4: q, Scales: sc, Bias: bias}
+	default:
+		return Qwen3TTSCodePredictorLinear{Rows: rows, Cols: cols, Format: "f32", F32: f32, Bias: bias}
+	}
+}
+
+func q3tCPLinearF32(l Qwen3TTSCodePredictorLinear) []float32 {
+	switch l.Format {
+	case "q8":
+		return q3tDequantQ8(l.Q8, l.Scales, l.Rows, l.Cols, l.GroupSize)
+	case "q4":
+		return q3tDequantQ4(l.Q4, l.Scales, l.Rows, l.Cols, l.GroupSize)
+	default:
+		return l.F32
+	}
+}
+
+func q3tSplitMix64Unit(x uint64) float64 {
+	x += 0x9E3779B97F4A7C15
+	x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+	x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+	x = x ^ (x >> 31)
+	return float64(x>>11) * (1.0 / 9007199254740992.0)
+}
+
+func q3tCPSampleRef(logits []float32, doSample bool, temperature float64, topK int, topP float64, seed uint64, step int) int32 {
+	if !doSample || temperature <= 0 {
+		bestI := 0
+		bestV := logits[0]
+		for i := 1; i < len(logits); i++ {
+			if logits[i] > bestV {
+				bestV = logits[i]
+				bestI = i
+			}
+		}
+		return int32(bestI)
+	}
+	invT := float32(1.0 / temperature)
+	type cand struct {
+		id  int
+		val float32
+	}
+	var cands []cand
+	for i, v := range logits {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), -1) {
+			continue
+		}
+		cands = append(cands, cand{id: i, val: v * invT})
+	}
+	if len(cands) == 0 {
+		return 0
+	}
+	// Selection sort descending with lowest-id tie break (matches CUDA kernel).
+	limit := len(cands)
+	if topK > 0 && topK < limit {
+		limit = topK
+	}
+	for i := 0; i < limit; i++ {
+		best := i
+		for j := i + 1; j < len(cands); j++ {
+			if cands[j].val > cands[best].val || (cands[j].val == cands[best].val && cands[j].id < cands[best].id) {
+				best = j
+			}
+		}
+		cands[i], cands[best] = cands[best], cands[i]
+	}
+	cands = cands[:limit]
+	if len(cands) == 1 {
+		return int32(cands[0].id)
+	}
+	maxL := float64(cands[0].val)
+	probs := make([]float64, len(cands))
+	var sum float64
+	for i, c := range cands {
+		p := math.Exp(float64(c.val) - maxL)
+		probs[i] = p
+		sum += p
+	}
+	invSum := 1.0 / sum
+	keep := len(cands)
+	if topP > 0 && topP < 1.0 {
+		var cum float64
+		for i := range probs {
+			cum += probs[i] * invSum
+			if cum >= topP {
+				keep = i + 1
+				break
+			}
+		}
+	}
+	var keptSum float64
+	for i := 0; i < keep; i++ {
+		keptSum += probs[i]
+	}
+	s := seed ^ (uint64(step+1) * 0xD1B54A32D192ED03)
+	target := q3tSplitMix64Unit(s) * keptSum
+	var cum float64
+	chosen := cands[keep-1].id
+	for i := 0; i < keep; i++ {
+		cum += probs[i]
+		if cum >= target {
+			chosen = cands[i].id
+			break
+		}
+	}
+	return int32(chosen)
+}
+
+func q3tCPURefPredictFrame(
+	cfg Qwen3TTSCodePredictorConfig,
+	w Qwen3TTSCodePredictorWeights,
+	pastHidden []float32,
+	code0 int32,
+	doSample bool,
+	temperature float64,
+	topK int,
+	topP float64,
+	seed uint64,
+) ([]int32, []float32) {
+	matvec := func(l Qwen3TTSCodePredictorLinear, x []float32) []float32 {
+		wf := q3tCPLinearF32(l)
+		out := make([]float32, l.Rows)
+		for r := 0; r < l.Rows; r++ {
+			var acc float32
+			if len(l.Bias) > 0 {
+				acc = l.Bias[r]
+			}
+			for c := 0; c < l.Cols; c++ {
+				acc += wf[r*l.Cols+c] * x[c]
+			}
+			out[r] = acc
+		}
+		return out
+	}
+	proj := func(x []float32) []float32 {
+		if w.SmallToMTPProj == nil {
+			out := make([]float32, len(x))
+			copy(out, x)
+			return out
+		}
+		return matvec(*w.SmallToMTPProj, x)
+	}
+	rmsNorm := func(x, nw []float32) []float32 {
+		var s float64
+		for _, v := range x {
+			s += float64(v) * float64(v)
+		}
+		inv := float32(1.0 / math.Sqrt(s/float64(len(x))+float64(cfg.RMSNormEps)))
+		out := make([]float32, len(x))
+		for i := range x {
+			out[i] = x[i] * inv * nw[i]
+		}
+		return out
+	}
+	rope := func(x []float32, pos, heads, hd int) {
+		half := hd / 2
+		for h := 0; h < heads; h++ {
+			base := h * hd
+			for i := 0; i < half; i++ {
+				invFreq := 1.0 / math.Pow(cfg.RopeTheta, float64(2*i)/float64(hd))
+				ang := float64(pos) * invFreq
+				cs, sn := float32(math.Cos(ang)), float32(math.Sin(ang))
+				x0, x1 := x[base+i], x[base+i+half]
+				x[base+i] = x0*cs - x1*sn
+				x[base+i+half] = x0*sn + x1*cs
+			}
+		}
+	}
+
+	qDim := cfg.NumAttentionHeads * cfg.HeadDim
+	kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+	hPerKV := cfg.NumAttentionHeads / cfg.NumKeyValueHeads
+	scale := 1.0 / math.Sqrt(float64(cfg.HeadDim))
+	maxSeq := cfg.NumSubCodes + 1
+	kCache := make([][]float32, cfg.NumHiddenLayers)
+	vCache := make([][]float32, cfg.NumHiddenLayers)
+	for l := range kCache {
+		kCache[l] = make([]float32, maxSeq*kvDim)
+		vCache[l] = make([]float32, maxSeq*kvDim)
+	}
+
+	runTok := func(x []float32, pos int) []float32 {
+		h := make([]float32, cfg.HiddenSize)
+		copy(h, x)
+		for lIdx, lw := range w.Layers {
+			xn := rmsNorm(h, lw.InputLayernorm)
+			q := matvec(lw.QProj, xn)
+			k := matvec(lw.KProj, xn)
+			v := matvec(lw.VProj, xn)
+			for qh := 0; qh < cfg.NumAttentionHeads; qh++ {
+				seg := q[qh*cfg.HeadDim : (qh+1)*cfg.HeadDim]
+				copy(seg, rmsNorm(seg, lw.QNorm))
+			}
+			for kh := 0; kh < cfg.NumKeyValueHeads; kh++ {
+				seg := k[kh*cfg.HeadDim : (kh+1)*cfg.HeadDim]
+				copy(seg, rmsNorm(seg, lw.KNorm))
+			}
+			rope(q, pos, cfg.NumAttentionHeads, cfg.HeadDim)
+			rope(k, pos, cfg.NumKeyValueHeads, cfg.HeadDim)
+			copy(kCache[lIdx][pos*kvDim:], k)
+			copy(vCache[lIdx][pos*kvDim:], v)
+			attnOut := make([]float32, qDim)
+			for qh := 0; qh < cfg.NumAttentionHeads; qh++ {
+				kvh := qh / hPerKV
+				scores := make([]float64, pos+1)
+				maxS := math.Inf(-1)
+				for s := 0; s <= pos; s++ {
+					var dot float64
+					for d := 0; d < cfg.HeadDim; d++ {
+						dot += float64(q[qh*cfg.HeadDim+d]) * float64(kCache[lIdx][s*kvDim+kvh*cfg.HeadDim+d])
+					}
+					sc := dot * scale
+					scores[s] = sc
+					if sc > maxS {
+						maxS = sc
+					}
+				}
+				var sumE float64
+				for s := range scores {
+					scores[s] = math.Exp(scores[s] - maxS)
+					sumE += scores[s]
+				}
+				for d := 0; d < cfg.HeadDim; d++ {
+					var acc float64
+					for s := 0; s <= pos; s++ {
+						acc += (scores[s] / sumE) * float64(vCache[lIdx][s*kvDim+kvh*cfg.HeadDim+d])
+					}
+					attnOut[qh*cfg.HeadDim+d] = float32(acc)
+				}
+			}
+			o := matvec(lw.OProj, attnOut)
+			for i := range h {
+				h[i] += o[i]
+			}
+			xn2 := rmsNorm(h, lw.PostAttentionLayernorm)
+			g := matvec(lw.GateProj, xn2)
+			u := matvec(lw.UpProj, xn2)
+			for i := range g {
+				silu := float64(g[i]) / (1.0 + math.Exp(-float64(g[i])))
+				g[i] = float32(silu * float64(u[i]))
+			}
+			dn := matvec(lw.DownProj, g)
+			for i := range h {
+				h[i] += dn[i]
+			}
+		}
+		return h
+	}
+
+	talkerVocab := len(w.TalkerCodecEmbed) / cfg.TalkerHiddenSize
+	clamp := func(id int32, v int) int {
+		if id < 0 {
+			return 0
+		}
+		if int(id) >= v {
+			return v - 1
+		}
+		return int(id)
+	}
+	c0 := clamp(code0, talkerVocab)
+	sumEmbed := make([]float32, cfg.TalkerHiddenSize)
+	copy(sumEmbed, w.TalkerCodecEmbed[c0*cfg.TalkerHiddenSize:(c0+1)*cfg.TalkerHiddenSize])
+
+	_ = runTok(proj(pastHidden), 0)
+	h := runTok(proj(sumEmbed), 1)
+	outSub := make([]int32, cfg.NumSubCodes)
+	logits := matvec(w.LMHeads[0], rmsNorm(h, w.FinalNorm))
+	outSub[0] = q3tCPSampleRef(logits, doSample, temperature, topK, topP, seed, 0)
+
+	for g := 1; g < cfg.NumSubCodes; g++ {
+		emb := w.CPCodecEmbeds[g-1]
+		ev := len(emb) / cfg.TalkerHiddenSize
+		tok := clamp(outSub[g-1], ev)
+		raw := emb[tok*cfg.TalkerHiddenSize : (tok+1)*cfg.TalkerHiddenSize]
+		for i := range sumEmbed {
+			sumEmbed[i] += raw[i]
+		}
+		h = runTok(proj(raw), g+1)
+		logits = matvec(w.LMHeads[g], rmsNorm(h, w.FinalNorm))
+		outSub[g] = q3tCPSampleRef(logits, doSample, temperature, topK, topP, seed, g)
+	}
+	if lastG := cfg.NumSubCodes - 1; lastG < len(w.CPCodecEmbeds) {
+		emb := w.CPCodecEmbeds[lastG]
+		ev := len(emb) / cfg.TalkerHiddenSize
+		tok := clamp(outSub[lastG], ev)
+		raw := emb[tok*cfg.TalkerHiddenSize : (tok+1)*cfg.TalkerHiddenSize]
+		for i := range sumEmbed {
+			sumEmbed[i] += raw[i]
+		}
+	}
+	return outSub, sumEmbed
+}
+
+func q3tMakeCPWeights(rng *rand.Rand, cfg Qwen3TTSCodePredictorConfig, talkerVocab int, numCPEmbeds int, format string, groupSize int, withSmallProj bool) Qwen3TTSCodePredictorWeights {
+	qDim := cfg.NumAttentionHeads * cfg.HeadDim
+	kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+	cpEmbeds := make([][]float32, numCPEmbeds)
+	for i := range cpEmbeds {
+		cpEmbeds[i] = q3tRandSlice(rng, cfg.VocabSize*cfg.TalkerHiddenSize, 0.25)
+	}
+	var sp *Qwen3TTSCodePredictorLinear
+	if withSmallProj {
+		l := q3tMakeCPLinear(rng, cfg.HiddenSize, cfg.TalkerHiddenSize, format, groupSize, true, 0.1)
+		sp = &l
+	}
+	layers := make([]Qwen3TTSCodePredictorLayerWeights, cfg.NumHiddenLayers)
+	for i := range layers {
+		n1 := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+		n2 := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+		qn := q3tRandSlice(rng, cfg.HeadDim, 0.1)
+		kn := q3tRandSlice(rng, cfg.HeadDim, 0.1)
+		for j := range n1 {
+			n1[j] += 1.0
+			n2[j] += 1.0
+		}
+		for j := range qn {
+			qn[j] += 1.0
+			kn[j] += 1.0
+		}
+		layers[i] = Qwen3TTSCodePredictorLayerWeights{
+			InputLayernorm:         n1,
+			QProj:                  q3tMakeCPLinear(rng, qDim, cfg.HiddenSize, format, groupSize, false, 0.1),
+			KProj:                  q3tMakeCPLinear(rng, kvDim, cfg.HiddenSize, format, groupSize, false, 0.1),
+			VProj:                  q3tMakeCPLinear(rng, kvDim, cfg.HiddenSize, format, groupSize, false, 0.1),
+			OProj:                  q3tMakeCPLinear(rng, cfg.HiddenSize, qDim, format, groupSize, false, 0.1),
+			QNorm:                  qn,
+			KNorm:                  kn,
+			PostAttentionLayernorm: n2,
+			GateProj:               q3tMakeCPLinear(rng, cfg.IntermediateSize, cfg.HiddenSize, format, groupSize, false, 0.08),
+			UpProj:                 q3tMakeCPLinear(rng, cfg.IntermediateSize, cfg.HiddenSize, format, groupSize, false, 0.08),
+			DownProj:               q3tMakeCPLinear(rng, cfg.HiddenSize, cfg.IntermediateSize, format, groupSize, false, 0.08),
+		}
+	}
+	fn := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+	for j := range fn {
+		fn[j] += 1.0
+	}
+	lmHeads := make([]Qwen3TTSCodePredictorLinear, cfg.NumSubCodes)
+	for g := range lmHeads {
+		lmHeads[g] = q3tMakeCPLinear(rng, cfg.VocabSize, cfg.HiddenSize, format, groupSize, false, 0.15)
+	}
+	return Qwen3TTSCodePredictorWeights{
+		TalkerCodecEmbed: q3tRandSlice(rng, talkerVocab*cfg.TalkerHiddenSize, 0.25),
+		CPCodecEmbeds:    cpEmbeds,
+		SmallToMTPProj:   sp,
+		Layers:           layers,
+		FinalNorm:        fn,
+		LMHeads:          lmHeads,
+	}
+}
+
+func TestQwen3TTSFastDecoderQ4TwoRowParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(777))
+	// outDim >= 1024 on q/k/v/o/gate/up/down/lm_head; odd VocabSize=1029 tests non-divisible outDim!
+	cfg := FastDecoderConfig{
+		VocabSize:             1029,
+		HiddenSize:            1024,
+		IntermediateSize:      2048,
+		NumHiddenLayers:       2,
+		NumAttentionHeads:     8,
+		NumKeyValueHeads:      8,
+		HeadDim:               128,
+		MaxPositionEmbeddings: 32,
+		RMSNormEps:            1e-6,
+		RopeTheta:             10000.0,
+	}
+	mkQ4 := func(rows, cols, gs int, scale float32) FastDecoderLinearWeight {
+		f := q3tRandSlice(rng, rows*cols, scale)
+		q, sc := q3tQuantizeQ4(f, rows, cols, gs)
+		return FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "q4", GroupSize: gs, Q4: q, Scales: sc}
+	}
+	embedF := q3tRandSlice(rng, cfg.VocabSize*cfg.HiddenSize, 0.1)
+	embedW := FastDecoderLinearWeight{Rows: cfg.VocabSize, Cols: cfg.HiddenSize, Format: "f32", F32: embedF}
+	lmHeadW := mkQ4(cfg.VocabSize, cfg.HiddenSize, 32, 0.08)
+	finalNorm := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+	for i := range finalNorm {
+		finalNorm[i] += 1.0
+	}
+	qDim := cfg.NumAttentionHeads * cfg.HeadDim
+	kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+	layers := make([]FastDecoderLayerWeights, cfg.NumHiddenLayers)
+	for i := range layers {
+		gs := 32 // exercises uint4 path
+		if i == 1 {
+			gs = 16 // exercises uint2/uint32 path
+		}
+		n1 := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+		n2 := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+		qn := q3tRandSlice(rng, cfg.HeadDim, 0.1)
+		kn := q3tRandSlice(rng, cfg.HeadDim, 0.1)
+		for j := range n1 {
+			n1[j] += 1.0
+			n2[j] += 1.0
+		}
+		for j := range qn {
+			qn[j] += 1.0
+			kn[j] += 1.0
+		}
+		layers[i] = FastDecoderLayerWeights{
+			InputLayernorm:         n1,
+			QProj:                  mkQ4(qDim, cfg.HiddenSize, gs, 0.04),
+			KProj:                  mkQ4(kvDim, cfg.HiddenSize, gs, 0.04),
+			VProj:                  mkQ4(kvDim, cfg.HiddenSize, gs, 0.04),
+			OProj:                  mkQ4(cfg.HiddenSize, qDim, gs, 0.04),
+			QNorm:                  qn,
+			KNorm:                  kn,
+			PostAttentionLayernorm: n2,
+			GateProj:               mkQ4(cfg.IntermediateSize, cfg.HiddenSize, gs, 0.04),
+			UpProj:                 mkQ4(cfg.IntermediateSize, cfg.HiddenSize, gs, 0.04),
+			DownProj:               mkQ4(cfg.HiddenSize, cfg.IntermediateSize, gs, 0.04),
+		}
+	}
+
+	dec, err := NewFastDecoderCUDA(cfg, embedW, layers, finalNorm, lmHeadW)
+	if err != nil {
+		if strings.Contains(err.Error(), "requires linux && cgo") {
+			t.Skipf("FastDecoderCUDA requires CGO: %v", err)
+		}
+		t.Fatalf("NewFastDecoderCUDA (q4 2row): %v", err)
+	}
+	defer dec.Close()
+
+	// Reference using dequantized f32 weights via a second FastDecoderCUDA (tests exact eos_dec_gemv_q4_2row math!).
+	deq := func(w FastDecoderLinearWeight) FastDecoderLinearWeight {
+		return FastDecoderLinearWeight{Rows: w.Rows, Cols: w.Cols, Format: "f32", F32: q3tDequantQ4(w.Q4, w.Scales, w.Rows, w.Cols, w.GroupSize)}
+	}
+	refLayers := make([]FastDecoderLayerWeights, cfg.NumHiddenLayers)
+	for i, l := range layers {
+		refLayers[i] = FastDecoderLayerWeights{
+			InputLayernorm:         l.InputLayernorm,
+			QProj:                  deq(l.QProj),
+			KProj:                  deq(l.KProj),
+			VProj:                  deq(l.VProj),
+			OProj:                  deq(l.OProj),
+			QNorm:                  l.QNorm,
+			KNorm:                  l.KNorm,
+			PostAttentionLayernorm: l.PostAttentionLayernorm,
+			GateProj:               deq(l.GateProj),
+			UpProj:                 deq(l.UpProj),
+			DownProj:               deq(l.DownProj),
+		}
+	}
+	ref, err := NewFastDecoderCUDA(cfg, embedW, refLayers, finalNorm, deq(lmHeadW))
+	if err != nil {
+		t.Fatalf("NewFastDecoderCUDA (ref f32): %v", err)
+	}
+	defer ref.Close()
+
+	kvQ4, err := dec.NewKVCache(32)
+	if err != nil {
+		t.Fatalf("NewKVCache q4: %v", err)
+	}
+	defer kvQ4.Close()
+	kvRef, err := ref.NewKVCache(32)
+	if err != nil {
+		t.Fatalf("NewKVCache ref: %v", err)
+	}
+	defer kvRef.Close()
+
+	// Prefill 3 tokens, then decode T=1 (hits eos_dec_gemv_q4_2row with gs=32, gs=16, and non-divisible VocabSize=1029).
+	prefix := []int32{5, 100, 1028}
+	if _, err := dec.Forward(prefix, kvQ4); err != nil {
+		t.Fatalf("q4 prefill: %v", err)
+	}
+	if _, err := ref.Forward(prefix, kvRef); err != nil {
+		t.Fatalf("ref prefill: %v", err)
+	}
+	got, err := dec.Forward([]int32{42}, kvQ4)
+	if err != nil {
+		t.Fatalf("q4 decode T=1: %v", err)
+	}
+	want, err := ref.Forward([]int32{42}, kvRef)
+	if err != nil {
+		t.Fatalf("ref decode T=1: %v", err)
+	}
+	diff := q3tMaxAbsDiff(got, want)
+	t.Logf("FastDecoderCUDA eos_dec_gemv_q4_2row (gs=32/16, vocab=1029) maxAbsErr=%e", diff)
+	if diff > 1e-4 {
+		t.Fatalf("q4_2row parity failed: maxAbsErr=%g > 1e-4", diff)
+	}
+}
+
+func TestQwen3TTSCodePredictorCUDAParityAndBench(t *testing.T) {
+	cases := []struct {
+		name          string
+		format        string
+		groupSize     int
+		talkerH       int
+		cpH           int
+		inter         int
+		layers        int
+		qHeads        int
+		kvHeads       int
+		headDim       int
+		vocab         int
+		talkerVocab   int
+		numSubCodes   int
+		numCPEmbeds   int
+		withSmallProj bool
+	}{
+		{"f32_smallproj", "f32", 0, 96, 64, 128, 2, 4, 2, 16, 128, 192, 6, 6, true},
+		{"q8_smallproj_gs32", "q8", 32, 96, 64, 128, 2, 4, 2, 16, 128, 192, 6, 6, true},
+		{"q4_smallproj_gs32", "q4", 32, 96, 64, 128, 2, 4, 2, 16, 128, 192, 6, 6, true},
+		{"q4_noproj_gs16_nminus1", "q4", 16, 64, 64, 128, 2, 4, 2, 16, 64, 80, 5, 4, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(2026))
+			cfg := Qwen3TTSCodePredictorConfig{
+				TalkerHiddenSize:  tc.talkerH,
+				HiddenSize:        tc.cpH,
+				IntermediateSize:  tc.inter,
+				NumHiddenLayers:   tc.layers,
+				NumAttentionHeads: tc.qHeads,
+				NumKeyValueHeads:  tc.kvHeads,
+				HeadDim:           tc.headDim,
+				VocabSize:         tc.vocab,
+				NumSubCodes:       tc.numSubCodes,
+				RMSNormEps:        1e-6,
+				RopeTheta:         10000.0,
+			}
+			w := q3tMakeCPWeights(rng, cfg, tc.talkerVocab, tc.numCPEmbeds, tc.format, tc.groupSize, tc.withSmallProj)
+			cp, err := NewQwen3TTSCodePredictorCUDA(0, cfg, w)
+			if err != nil {
+				t.Fatalf("NewQwen3TTSCodePredictorCUDA: %v", err)
+			}
+			defer cp.Close()
+
+			pastHidden := q3tRandSlice(rng, cfg.TalkerHiddenSize, 0.3)
+			code0 := int32(tc.talkerVocab - 5) // > VocabSize for cases where talkerVocab > vocab!
+
+			// 1. Greedy parity + sumEmbed parity.
+			gotSub := make([]int32, cfg.NumSubCodes)
+			gotSum := make([]float32, cfg.TalkerHiddenSize)
+			if err := cp.PredictFrame(pastHidden, code0, gotSub, gotSum, false, 0, 0, 1.0, 12345); err != nil {
+				t.Fatalf("PredictFrame greedy: %v", err)
+			}
+			wantSub, wantSum := q3tCPURefPredictFrame(cfg, w, pastHidden, code0, false, 0, 0, 1.0, 12345)
+			sumDiff := q3tMaxAbsDiff(gotSum, wantSum)
+			for i := range gotSub {
+				if gotSub[i] != wantSub[i] {
+					t.Fatalf("greedy sub[%d]=%d, want %d (got=%v want=%v)", i, gotSub[i], wantSub[i], gotSub, wantSub)
+				}
+			}
+			if sumDiff > 1e-4 {
+				t.Fatalf("greedy sumEmbed maxAbsErr=%g > 1e-4", sumDiff)
+			}
+
+			// 2. Seeded Top-K + Top-P sampling parity (also confirms deterministic re-run).
+			gotS1 := make([]int32, cfg.NumSubCodes)
+			gotS2 := make([]int32, cfg.NumSubCodes)
+			gotSumS := make([]float32, cfg.TalkerHiddenSize)
+			if err := cp.PredictFrame(pastHidden, code0, gotS1, gotSumS, true, 0.9, 16, 0.95, 987654321); err != nil {
+				t.Fatalf("PredictFrame sampled 1: %v", err)
+			}
+			if err := cp.PredictFrame(pastHidden, code0, gotS2, nil, true, 0.9, 16, 0.95, 987654321); err != nil {
+				t.Fatalf("PredictFrame sampled 2: %v", err)
+			}
+			wantS, wantSumS := q3tCPURefPredictFrame(cfg, w, pastHidden, code0, true, 0.9, 16, 0.95, 987654321)
+			for i := range gotS1 {
+				if gotS1[i] != gotS2[i] {
+					t.Fatalf("non-deterministic sample at %d: %d vs %d", i, gotS1[i], gotS2[i])
+				}
+				if gotS1[i] != wantS[i] {
+					t.Fatalf("sampled sub[%d]=%d, want %d (got=%v want=%v)", i, gotS1[i], wantS[i], gotS1, wantS)
+				}
+			}
+			if d := q3tMaxAbsDiff(gotSumS, wantSumS); d > 1e-4 {
+				t.Fatalf("sampled sumEmbed maxAbsErr=%g > 1e-4", d)
+			}
+			t.Logf("%s parity OK (greedy=%v, sampled=%v, sumErr=%e, vram=%d B)", tc.name, gotSub, gotS1, sumDiff, cp.VRAMBytes())
+		})
+	}
+
+	// Real-scale Qwen3-TTS-12Hz CodePredictor 1-graph benchmark on GPU (also exercises 2-row q8/q4 kernels!).
+	benchCases := []struct {
+		name      string
+		format    string
+		groupSize int
+	}{
+		{"q4_gs64", "q4", 64},
+		{"q8_gs64", "q8", 64},
+		{"f32", "f32", 0},
+	}
+	for _, bc := range benchCases {
+		t.Run("bench_"+bc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(99))
+			cfg := Qwen3TTSCodePredictorConfig{
+				TalkerHiddenSize:  2048,
+				HiddenSize:        1024,
+				IntermediateSize:  3072,
+				NumHiddenLayers:   5,
+				NumAttentionHeads: 16,
+				NumKeyValueHeads:  8,
+				HeadDim:           128,
+				VocabSize:         2048,
+				NumSubCodes:       15,
+				RMSNormEps:        1e-6,
+				RopeTheta:         1000000.0,
+			}
+			w := q3tMakeCPWeights(rng, cfg, 3072, 15, bc.format, bc.groupSize, true)
+			tInit := time.Now()
+			cp, err := NewQwen3TTSCodePredictorCUDA(0, cfg, w)
+			if err != nil {
+				t.Fatalf("NewQwen3TTSCodePredictorCUDA bench %s: %v", bc.name, err)
+			}
+			defer cp.Close()
+			initDur := time.Since(tInit)
+
+			pastHidden := q3tRandSlice(rng, cfg.TalkerHiddenSize, 0.2)
+			outSub := make([]int32, cfg.NumSubCodes)
+			sumEmbed := make([]float32, cfg.TalkerHiddenSize)
+			// Warmup
+			for i := 0; i < 5; i++ {
+				if err := cp.PredictFrame(pastHidden, int32(10+i), outSub, sumEmbed, true, 0.9, 50, 1.0, uint64(i+1)); err != nil {
+					t.Fatalf("warmup %d: %v", i, err)
+				}
+			}
+			const iters = 50
+			t0 := time.Now()
+			for i := 0; i < iters; i++ {
+				if err := cp.PredictFrame(pastHidden, int32(100+i), outSub, sumEmbed, true, 0.9, 50, 1.0, uint64(i+100)); err != nil {
+					t.Fatalf("iter %d: %v", i, err)
+				}
+			}
+			dur := time.Since(t0)
+			msPerFrame := float64(dur.Microseconds()) / 1000.0 / float64(iters)
+			t.Logf("BENCH CodePredictor 1-Graph [%s]: %.3f ms/frame (%d iters, init=%v, vram=%.1f MiB, lastSub=%v)",
+				bc.name, msPerFrame, iters, initDur, float64(cp.VRAMBytes())/(1024*1024), outSub[:4])
+		})
+	}
+}

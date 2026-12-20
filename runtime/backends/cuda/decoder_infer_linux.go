@@ -867,6 +867,147 @@ extern "C" __global__ void eos_dec_gemv_q4(
     }
 }
 
+// 2-rows-per-warp Q4 GEMV reusing x in registers for large output projections
+// (e.g. k/v/q/gate/up/LM head). Caller guarantees cols%16==0, power-of-2
+// groupSize>=16, 4-byte alignment of W, and 16-byte alignment of x.
+// Uses uint4 (32 cols/iter) when cols%32==0, groupSize>=32, and W is 16-byte aligned;
+// otherwise uses uint2 (16 cols/iter) when 8-byte aligned or 2x uint32 loads.
+static __device__ __forceinline__ float eos_dec_q4_dot8(unsigned int packed, float4 xa, float4 xb) {
+    float acc = (float)((int)(packed & 0x0Fu) - 8) * xa.x;
+    acc = fmaf((float)((int)((packed >> 4) & 0x0Fu) - 8), xa.y, acc);
+    acc = fmaf((float)((int)((packed >> 8) & 0x0Fu) - 8), xa.z, acc);
+    acc = fmaf((float)((int)((packed >> 12) & 0x0Fu) - 8), xa.w, acc);
+    acc = fmaf((float)((int)((packed >> 16) & 0x0Fu) - 8), xb.x, acc);
+    acc = fmaf((float)((int)((packed >> 20) & 0x0Fu) - 8), xb.y, acc);
+    acc = fmaf((float)((int)((packed >> 24) & 0x0Fu) - 8), xb.z, acc);
+    acc = fmaf((float)((int)((packed >> 28) & 0x0Fu) - 8), xb.w, acc);
+    return acc;
+}
+
+extern "C" __global__ void eos_dec_gemv_q4_2row(
+    const unsigned char* __restrict__ W,
+    const float* __restrict__ scales,
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int rows,
+    int cols,
+    int groupSize
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r0 = (int)blockIdx.x * 8 + warpId * 2;
+    if (r0 >= rows) return;
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+
+    int bytesPerRow = (cols + 1) >> 1;
+    int groupsPerRow = (cols + groupSize - 1) / groupSize;
+    const unsigned char* rptr0 = W + (size_t)r0 * (size_t)bytesPerRow;
+    const unsigned char* rptr1 = has1 ? (W + (size_t)r1 * (size_t)bytesPerRow) : rptr0;
+    const float* sc0 = scales + (size_t)r0 * (size_t)groupsPerRow;
+    const float* sc1 = has1 ? (scales + (size_t)r1 * (size_t)groupsPerRow) : sc0;
+    const float4* x4 = (const float4*)x;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    if ((cols & 31) == 0 && groupSize >= 32 && ((((unsigned long long)W) & 15ULL) == 0ULL)) {
+        const uint4* row0 = (const uint4*)rptr0;
+        const uint4* row1 = (const uint4*)rptr1;
+        int cols32 = cols >> 5;
+        int gShift = __ffs(groupSize) - 6;
+        for (int i = lane; i < cols32; i += 32) {
+            int xb = i << 3;
+            float4 b0 = __ldg(x4 + xb + 0);
+            float4 b1 = __ldg(x4 + xb + 1);
+            float4 b2 = __ldg(x4 + xb + 2);
+            float4 b3 = __ldg(x4 + xb + 3);
+            float4 b4 = __ldg(x4 + xb + 4);
+            float4 b5 = __ldg(x4 + xb + 5);
+            float4 b6 = __ldg(x4 + xb + 6);
+            float4 b7 = __ldg(x4 + xb + 7);
+            int g = i >> gShift;
+
+            uint4 p0 = __ldg(row0 + i);
+            float s0 = __ldg(sc0 + g);
+            float acc0 = eos_dec_q4_dot8(p0.x, b0, b1) +
+                         eos_dec_q4_dot8(p0.y, b2, b3) +
+                         eos_dec_q4_dot8(p0.z, b4, b5) +
+                         eos_dec_q4_dot8(p0.w, b6, b7);
+            sum0 = fmaf(acc0, s0, sum0);
+
+            if (has1) {
+                uint4 p1 = __ldg(row1 + i);
+                float s1 = __ldg(sc1 + g);
+                float acc1 = eos_dec_q4_dot8(p1.x, b0, b1) +
+                             eos_dec_q4_dot8(p1.y, b2, b3) +
+                             eos_dec_q4_dot8(p1.z, b4, b5) +
+                             eos_dec_q4_dot8(p1.w, b6, b7);
+                sum1 = fmaf(acc1, s1, sum1);
+            }
+        }
+    } else {
+        int cols16 = cols >> 4;
+        int gShift = __ffs(groupSize) - 5;
+        bool align8 = ((((unsigned long long)W) & 7ULL) == 0ULL);
+        const uint2* row0u2 = (const uint2*)rptr0;
+        const uint2* row1u2 = (const uint2*)rptr1;
+        const unsigned int* row0u32 = (const unsigned int*)rptr0;
+        const unsigned int* row1u32 = (const unsigned int*)rptr1;
+        for (int i = lane; i < cols16; i += 32) {
+            int xb = i << 2;
+            float4 b0 = __ldg(x4 + xb + 0);
+            float4 b1 = __ldg(x4 + xb + 1);
+            float4 b2 = __ldg(x4 + xb + 2);
+            float4 b3 = __ldg(x4 + xb + 3);
+            int g = i >> gShift;
+
+            unsigned int p0x, p0y;
+            if (align8) {
+                uint2 p0 = __ldg(row0u2 + i);
+                p0x = p0.x;
+                p0y = p0.y;
+            } else {
+                p0x = __ldg(row0u32 + (i << 1));
+                p0y = __ldg(row0u32 + (i << 1) + 1);
+            }
+            float s0 = __ldg(sc0 + g);
+            float acc0 = eos_dec_q4_dot8(p0x, b0, b1) + eos_dec_q4_dot8(p0y, b2, b3);
+            sum0 = fmaf(acc0, s0, sum0);
+
+            if (has1) {
+                unsigned int p1x, p1y;
+                if (align8) {
+                    uint2 p1 = __ldg(row1u2 + i);
+                    p1x = p1.x;
+                    p1y = p1.y;
+                } else {
+                    p1x = __ldg(row1u32 + (i << 1));
+                    p1y = __ldg(row1u32 + (i << 1) + 1);
+                }
+                float s1 = __ldg(sc1 + g);
+                float acc1 = eos_dec_q4_dot8(p1x, b0, b1) + eos_dec_q4_dot8(p1y, b2, b3);
+                sum1 = fmaf(acc1, s1, sum1);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, off);
+        sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, off);
+    }
+    if (lane == 0) {
+        if (bias != NULL) {
+            sum0 += __ldg(bias + r0);
+            if (has1) sum1 += __ldg(bias + r1);
+        }
+        out[r0] = sum0;
+        if (has1) out[r1] = sum1;
+    }
+}
+
 extern "C" __global__ void eos_dec_dequant_q8_f32(
     const signed char* W,
     const float* scales,
@@ -1884,6 +2025,7 @@ const (
 	dikGemvQ8
 	dikGemvQ8TwoRow
 	dikGemvQ4
+	dikGemvQ4TwoRow
 	dikDequantQ8F32
 	dikDequantQ4F32
 	dikEmbedGatherQ8
@@ -1912,6 +2054,7 @@ var decInferKernelNames = []string{
 	dikGemvQ8:           "eos_dec_gemv_q8",
 	dikGemvQ8TwoRow:     "eos_dec_gemv_q8_2row",
 	dikGemvQ4:           "eos_dec_gemv_q4",
+	dikGemvQ4TwoRow:     "eos_dec_gemv_q4_2row",
 	dikDequantQ8F32:     "eos_dec_dequant_q8_f32",
 	dikDequantQ4F32:     "eos_dec_dequant_q4_f32",
 	dikEmbedGatherQ8:    "eos_dec_embed_gather_q8",
@@ -3454,7 +3597,7 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 				fastIntArg(inDim),
 			})
 		case "q8":
-			if outDim >= 2048 && (inDim&15) == 0 && w.groupSize >= 16 && (w.groupSize&(w.groupSize-1)) == 0 &&
+			if outDim >= 1024 && (inDim&15) == 0 && w.groupSize >= 16 && (w.groupSize&(w.groupSize-1)) == 0 &&
 				(w.dataPtr&15) == 0 && (x&15) == 0 {
 				gx2 := uint32((outDim + 7) / 8)
 				return d.mod.LaunchTyped1D(stream, int(dikGemvQ8TwoRow), gx2, 128, []fastTypedArg{
@@ -3479,6 +3622,20 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 				fastIntArg(w.groupSize),
 			})
 		case "q4":
+			if outDim >= 1024 && (inDim&15) == 0 && w.groupSize >= 16 && (w.groupSize&(w.groupSize-1)) == 0 &&
+				(w.dataPtr&3) == 0 && (x&15) == 0 {
+				gx2 := uint32((outDim + 7) / 8)
+				return d.mod.LaunchTyped1D(stream, int(dikGemvQ4TwoRow), gx2, 128, []fastTypedArg{
+					fastPtrArg(w.dataPtr),
+					fastPtrArg(w.scalesPtr),
+					fastPtrArg(x),
+					fastPtrArg(bias),
+					fastPtrArg(out),
+					fastIntArg(outDim),
+					fastIntArg(inDim),
+					fastIntArg(w.groupSize),
+				})
+			}
 			return d.mod.LaunchTyped1D(stream, int(dikGemvQ4), gx, 128, []fastTypedArg{
 				fastPtrArg(w.dataPtr),
 				fastPtrArg(w.scalesPtr),

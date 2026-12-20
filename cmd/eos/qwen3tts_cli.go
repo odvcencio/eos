@@ -14,13 +14,13 @@ import (
 	"m31labs.dev/eos/runtime/qwen3tts"
 )
 
-const qwen3TTSUsage = "eos qwen3tts --model <hf-dir> [--quant q8|bf16|f32] [--device cpu|cuda|metal|auto] [--text \"...\" --out out.wav [--speaker name] [--language spanish] [--instruct \"...\"] [--seed 42]] [--script script.json --out-dir dir] [--listen 127.0.0.1:8080] [--first-chunk-frames 4] [--chunk-frames 16] [--max-tokens 2048]"
+const qwen3TTSUsage = "eos qwen3tts --model <hf-dir> [--quant q4|q8|bf16|f32] [--device cpu|cuda|metal|auto] [--text \"...\" --out out.wav [--speaker name] [--language spanish] [--instruct \"...\"] [--seed 42]] [--script script.json --out-dir dir] [--listen 127.0.0.1:8080] [--first-chunk-frames 0] [--chunk-frames 0] [--max-tokens 2048]"
 
 func runQwen3TTS(args []string) error {
 	fs := flag.NewFlagSet("qwen3tts", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	modelDir := fs.String("model", "", "Qwen3-TTS 12Hz Hugging Face snapshot directory")
-	quantFlag := fs.String("quant", "q8", "linear weight storage mode: q8, bf16, or f32")
+	quantFlag := fs.String("quant", "q8", "linear weight storage mode: q4, q8, bf16, or f32")
 	device := fs.String("device", "auto", "execution device: cpu, cuda, metal, or auto")
 	text := fs.String("text", "", "single utterance text to synthesize")
 	outWAV := fs.String("out", "", "output WAV path for --text mode")
@@ -31,8 +31,8 @@ func runQwen3TTS(args []string) error {
 	scriptPath := fs.String("script", "", "batch localization script JSON path")
 	outDir := fs.String("out-dir", "", "output directory for --script WAVs and manifest.json")
 	listenAddr := fs.String("listen", "", "HTTP listen address for /v1/audio/speech and /healthz")
-	firstChunk := fs.Int("first-chunk-frames", qwen3tts.DefaultFirstChunkFrames, "12Hz frames in first streaming audio chunk")
-	chunkFrames := fs.Int("chunk-frames", qwen3tts.DefaultChunkFrames, "12Hz frames in subsequent streaming audio chunks")
+	firstChunk := fs.Int("first-chunk-frames", 0, "12Hz frames in first streaming audio chunk (0 = auto)")
+	chunkFrames := fs.Int("chunk-frames", 0, "12Hz frames in subsequent audio chunks (0 = auto: 300 for --script, 16 for streaming)")
 	leftContext := fs.Int("left-context-frames", qwen3tts.DefaultLeftContext, "left context frames for chunked codec decoding")
 	maxTokens := fs.Int("max-tokens", qwen3tts.DefaultMaxNewTokens, "maximum generated 12Hz codec frames")
 

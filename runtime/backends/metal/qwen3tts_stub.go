@@ -33,3 +33,16 @@ func (c *Qwen3TTSCodec12HzMetal) Decode(codes []int32, frames int) ([]float32, e
 }
 
 func (c *Qwen3TTSCodec12HzMetal) Close() error { return nil }
+
+// Qwen3TTSCodePredictorMetal stub for non-darwin/non-cgo builds.
+type Qwen3TTSCodePredictorMetal struct{}
+
+func NewQwen3TTSCodePredictorMetal(cfg Qwen3TTSCodePredictorConfig, w Qwen3TTSCodePredictorWeights) (*Qwen3TTSCodePredictorMetal, error) {
+	return nil, fmt.Errorf("Qwen3TTSCodePredictorMetal requires darwin && cgo with Metal")
+}
+
+func (cp *Qwen3TTSCodePredictorMetal) PredictFrame(pastHidden []float32, code0 int32, outSub []int32, sumEmbed []float32, doSample bool, temperature float64, topK int, topP float64, seed uint64) error {
+	return fmt.Errorf("Qwen3TTSCodePredictorMetal requires darwin && cgo with Metal")
+}
+
+func (cp *Qwen3TTSCodePredictorMetal) Close() error { return nil }

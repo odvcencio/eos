@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	eosruntime "m31labs.dev/eos/runtime"
@@ -19,6 +19,7 @@ import (
 const (
 	DefaultFirstChunkFrames = 4
 	DefaultChunkFrames      = 16
+	DefaultBatchChunkFrames = 300
 	DefaultLeftContext      = 25
 	DefaultMaxNewTokens     = 2048
 	DefaultMinNewTokens     = 2
@@ -91,12 +92,22 @@ type Engine struct {
 	tokenizer     Tokenizer
 	talker        DecoderStepper
 	codePredictor DecoderStepper
+	cpFast        CodePredictorFastPath
 	codec         Codec12HzDecoder
 	backendName   string
 
 	prefixCache     map[prefixCacheKey]cachedPrefixEntry
 	prefixOrder     []prefixCacheKey
 	maxPrefixCached int
+
+	// Reusable scratch buffers (guarded by mu) to avoid per-frame allocations.
+	cpLastIDHidden []float32
+	cpPrefill      []float32
+	cpLogits       []float32
+	cpStepRaw      []float32
+	cpStepProj     []float32
+	sampleCands    []logitCand
+	sampleProbs    []float64
 }
 
 // LoadEngine loads config, tokenizer (tokenizer.json or vocab.json+merges.txt fallback),
@@ -227,6 +238,17 @@ func (e *Engine) SetCodePredictorBackend(b DecoderStepper) {
 	e.codePredictor = b
 }
 
+// SetCodePredictorFastPath registers an optional fused CodePredictor fast path.
+// Passing nil clears it and falls back to codePredictor.
+func (e *Engine) SetCodePredictorFastPath(fp CodePredictorFastPath) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cpFast != nil && e.cpFast != fp {
+		_ = e.cpFast.Close()
+	}
+	e.cpFast = fp
+}
+
 // SetCodecBackend replaces the Codec12HzDecoder.
 func (e *Engine) SetCodecBackend(c Codec12HzDecoder) {
 	e.mu.Lock()
@@ -246,6 +268,12 @@ func (e *Engine) Close() error {
 		func() error {
 			if e.talker != nil {
 				return e.talker.Close()
+			}
+			return nil
+		},
+		func() error {
+			if e.cpFast != nil {
+				return e.cpFast.Close()
 			}
 			return nil
 		},
@@ -421,64 +449,138 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 	seenCode0 := make(map[int32]struct{}, 128)
 	frameCodes := make([]int32, numGroups)
 	nextEmbed := make([]float32, H)
-	emittedFrames := 0
-	totalSamples := 0
+	submittedFrames := 0
+	firstChunkSubmitted := false
 	reachedEOS := false
-	var ttfa time.Duration
-	firstChunkSent := false
 
 	sampleRate := cfg.SpeechTok.OutputSampleRate
 	if sampleRate <= 0 {
 		sampleRate = DefaultSampleRate
 	}
 
-	emitChunk := func(force bool) error {
+	// 1-deep ordered async codec worker: overlaps Codec12Hz.Decode with Talker
+	// generation while running e.codec.Decode strictly sequentially on one goroutine.
+	type codecJob struct {
+		codes     []int32
+		frames    int
+		ctxFrames int
+	}
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	jobs := make(chan codecJob, 1)
+	done := make(chan struct{})
+	var workerFailed atomic.Bool
+	var workerErr error
+	var ttfa time.Duration
+	var totalSamples int
+	firstChunkSent := false
+
+	go func() {
+		defer close(done)
+		for job := range jobs {
+			if err := workerCtx.Err(); err != nil {
+				workerErr = err
+				workerFailed.Store(true)
+				return
+			}
+			wav, err := e.codec.Decode(job.codes, job.frames)
+			if err != nil {
+				workerErr = fmt.Errorf("codec decode: %w", err)
+				workerFailed.Store(true)
+				return
+			}
+			trimSamples := job.ctxFrames * totalUpsample
+			if trimSamples > len(wav) {
+				trimSamples = len(wav)
+			}
+			newWav := wav[trimSamples:]
+			if len(newWav) > 0 {
+				pcm := float32ToPCM16(newWav)
+				if !firstChunkSent {
+					ttfa = time.Since(startTime)
+					firstChunkSent = true
+				}
+				totalSamples += len(pcm)
+				if onPCM != nil {
+					if err := onPCM(pcm); err != nil {
+						workerErr = err
+						workerFailed.Store(true)
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	workerClosed := false
+	finishWorker := func(cancel bool) error {
+		if cancel {
+			cancelWorker()
+		}
+		if !workerClosed {
+			workerClosed = true
+			close(jobs)
+		}
+		<-done
+		cancelWorker()
+		return workerErr
+	}
+	defer func() {
+		_ = finishWorker(true)
+	}()
+
+	submitChunk := func(force bool) error {
+		if workerFailed.Load() {
+			<-done
+			return workerErr
+		}
 		totalFrames := len(allCodes) / numGroups
-		pending := totalFrames - emittedFrames
+		pending := totalFrames - submittedFrames
 		if pending <= 0 {
 			return nil
 		}
 		target := chunkFrames
-		if !firstChunkSent {
+		if !firstChunkSubmitted {
 			target = firstChunk
 		}
 		if !force && pending < target {
 			return nil
 		}
 		ctxFrames := leftCtx
-		if emittedFrames < ctxFrames {
-			ctxFrames = emittedFrames
+		if submittedFrames < ctxFrames {
+			ctxFrames = submittedFrames
 		}
-		sliceStart := emittedFrames - ctxFrames
+		sliceStart := submittedFrames - ctxFrames
 		sliceFrames := totalFrames - sliceStart
-		wav, err := e.codec.Decode(allCodes[sliceStart*numGroups:totalFrames*numGroups], sliceFrames)
-		if err != nil {
-			return fmt.Errorf("codec decode: %w", err)
+		src := allCodes[sliceStart*numGroups : totalFrames*numGroups]
+		buf := make([]int32, len(src))
+		copy(buf, src)
+		job := codecJob{
+			codes:     buf,
+			frames:    sliceFrames,
+			ctxFrames: ctxFrames,
 		}
-		trimSamples := ctxFrames * totalUpsample
-		if trimSamples > len(wav) {
-			trimSamples = len(wav)
-		}
-		newWav := wav[trimSamples:]
-		if len(newWav) > 0 {
-			pcm := float32ToPCM16(newWav)
-			if !firstChunkSent {
-				ttfa = time.Since(startTime)
-				firstChunkSent = true
+		select {
+		case jobs <- job:
+			submittedFrames = totalFrames
+			firstChunkSubmitted = true
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+			if workerErr != nil {
+				return workerErr
 			}
-			totalSamples += len(pcm)
-			if onPCM != nil {
-				if err := onPCM(pcm); err != nil {
-					return err
-				}
-			}
+			return ctx.Err()
 		}
-		emittedFrames = totalFrames
-		return nil
 	}
 
 	for step := 0; step < maxNew; step++ {
 		if err := ctx.Err(); err != nil {
+			_ = finishWorker(true)
+			return allCodes, SynthesisStats{}, err
+		}
+		if workerFailed.Load() {
+			err := finishWorker(false)
 			return allCodes, SynthesisStats{}, err
 		}
 
@@ -505,7 +607,8 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 			logits[tc.CodecEOSTokenID] = negInf
 		}
 
-		code0 := sampleLogits(logits, doSample, temperature, topK, topP, rng)
+		var code0 int32
+		code0, e.sampleCands, e.sampleProbs = sampleLogitsInto(logits, doSample, temperature, topK, topP, rng, e.sampleCands, e.sampleProbs)
 		if code0 == tc.CodecEOSTokenID {
 			reachedEOS = true
 			break
@@ -513,13 +616,32 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		seenCode0[code0] = struct{}{}
 		frameCodes[0] = code0
 
-		// Run 5L CodePredictor to produce code_1..code_{G-1}.
-		if err := e.predictSubCodes(pastHidden, code0, frameCodes[1:], subDoSample, subTemperature, subTopK, subTopP, rng); err != nil {
-			return allCodes, SynthesisStats{}, err
+		// Run 5L CodePredictor (fused fast path or CPU fallback) to produce code_1..code_{G-1}.
+		usedFastSum := false
+		if e.cpFast != nil {
+			var subSeed uint64
+			if subDoSample {
+				subSeed = rng.Uint64()
+			}
+			var sumDst []float32
+			if step+1 < maxNew {
+				sumDst = nextEmbed
+				usedFastSum = true
+			}
+			if err := e.cpFast.PredictFrame(pastHidden, code0, frameCodes[1:], sumDst, subDoSample, subTemperature, subTopK, subTopP, subSeed); err != nil {
+				_ = finishWorker(true)
+				return allCodes, SynthesisStats{}, err
+			}
+		} else {
+			if err := e.predictSubCodes(pastHidden, code0, frameCodes[1:], subDoSample, subTemperature, subTopK, subTopP, rng); err != nil {
+				_ = finishWorker(true)
+				return allCodes, SynthesisStats{}, err
+			}
 		}
 
 		allCodes = append(allCodes, frameCodes...)
-		if err := emitChunk(false); err != nil {
+		if err := submitChunk(false); err != nil {
+			_ = finishWorker(true)
 			return allCodes, SynthesisStats{}, err
 		}
 
@@ -529,13 +651,17 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 
 		// Build next Talker input embedding:
 		// talker_codec_embed(code_0) + sum_{g=1..G-1} cp_codec_embed[g-1](code_g) + next_text_or_pad_embed
-		clear(nextEmbed)
-		if err := e.weights.Talker.CodecEmbedding.AddInto(nextEmbed, code0); err != nil {
-			return allCodes, SynthesisStats{}, err
-		}
-		for g := 1; g < numGroups; g++ {
-			if err := e.weights.Talker.CodePredictor.CodecEmbedding[g-1].AddInto(nextEmbed, frameCodes[g]); err != nil {
+		if !usedFastSum {
+			clear(nextEmbed)
+			if err := e.weights.Talker.CodecEmbedding.AddInto(nextEmbed, code0); err != nil {
+				_ = finishWorker(true)
 				return allCodes, SynthesisStats{}, err
+			}
+			for g := 1; g < numGroups; g++ {
+				if err := e.weights.Talker.CodePredictor.CodecEmbedding[g-1].AddInto(nextEmbed, frameCodes[g]); err != nil {
+					_ = finishWorker(true)
+					return allCodes, SynthesisStats{}, err
+				}
 			}
 		}
 		if step < prompt.TrailingLen {
@@ -551,11 +677,16 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 
 		logits, pastHidden, err = e.talker.ForwardEmbeddings(nextEmbed, true)
 		if err != nil {
+			_ = finishWorker(true)
 			return allCodes, SynthesisStats{}, fmt.Errorf("talker step %d: %w", step, err)
 		}
 	}
 
-	if err := emitChunk(true); err != nil {
+	if err := submitChunk(true); err != nil {
+		_ = finishWorker(true)
+		return allCodes, SynthesisStats{}, err
+	}
+	if err := finishWorker(false); err != nil {
 		return allCodes, SynthesisStats{}, err
 	}
 
@@ -603,13 +734,15 @@ func (e *Engine) predictSubCodes(
 
 	e.codePredictor.Reset()
 
-	lastIDHidden := make([]float32, talkerH)
+	e.cpLastIDHidden = growF32(e.cpLastIDHidden, talkerH)
+	lastIDHidden := e.cpLastIDHidden
 	if err := tw.CodecEmbedding.LookupInto(lastIDHidden, code0); err != nil {
 		return err
 	}
 
 	// Prefill 2 tokens: [past_hidden, last_id_hidden] (projected if talkerH != cpH).
-	prefill := make([]float32, 2*cpH)
+	e.cpPrefill = growF32(e.cpPrefill, 2*cpH)
+	prefill := e.cpPrefill
 	projectMTP(cp.SmallToMTPProj, prefill[:cpH], pastHidden)
 	projectMTP(cp.SmallToMTPProj, prefill[cpH:], lastIDHidden)
 
@@ -618,12 +751,14 @@ func (e *Engine) predictSubCodes(
 		return fmt.Errorf("code_predictor prefill: %w", err)
 	}
 
-	logits := make([]float32, cp.LMHead[0].Rows)
-	cp.LMHead[0].MatVec(logits, hidden)
-	outSub[0] = sampleLogits(logits, doSample, temperature, topK, topP, rng)
+	e.cpLogits = growF32(e.cpLogits, cp.LMHead[0].Rows)
+	cp.LMHead[0].MatVec(e.cpLogits, hidden)
+	outSub[0], e.sampleCands, e.sampleProbs = sampleLogitsInto(e.cpLogits, doSample, temperature, topK, topP, rng, e.sampleCands, e.sampleProbs)
 
-	stepRaw := make([]float32, talkerH)
-	stepProj := make([]float32, cpH)
+	e.cpStepRaw = growF32(e.cpStepRaw, talkerH)
+	e.cpStepProj = growF32(e.cpStepProj, cpH)
+	stepRaw := e.cpStepRaw
+	stepProj := e.cpStepProj
 	for g := 1; g < nSub; g++ {
 		if err := cp.CodecEmbedding[g-1].LookupInto(stepRaw, outSub[g-1]); err != nil {
 			return err
@@ -633,13 +768,9 @@ func (e *Engine) predictSubCodes(
 		if err != nil {
 			return fmt.Errorf("code_predictor step %d: %w", g, err)
 		}
-		if cap(logits) < cp.LMHead[g].Rows {
-			logits = make([]float32, cp.LMHead[g].Rows)
-		} else {
-			logits = logits[:cp.LMHead[g].Rows]
-		}
-		cp.LMHead[g].MatVec(logits, hidden)
-		outSub[g] = sampleLogits(logits, doSample, temperature, topK, topP, rng)
+		e.cpLogits = growF32(e.cpLogits, cp.LMHead[g].Rows)
+		cp.LMHead[g].MatVec(e.cpLogits, hidden)
+		outSub[g], e.sampleCands, e.sampleProbs = sampleLogitsInto(e.cpLogits, doSample, temperature, topK, topP, rng, e.sampleCands, e.sampleProbs)
 	}
 	return nil
 }
@@ -672,7 +803,71 @@ type logitCand struct {
 	logit float32
 }
 
+// candBetter orders candidates descending by logit, breaking ties by smaller id.
+func candBetter(a, b logitCand) bool {
+	if a.logit != b.logit {
+		return a.logit > b.logit
+	}
+	return a.id < b.id
+}
+
+// siftUpMin maintains a min-heap where index 0 is the worst candidate.
+func siftUpMin(h []logitCand, i int) {
+	for i > 0 {
+		p := (i - 1) >> 1
+		if candBetter(h[p], h[i]) {
+			h[p], h[i] = h[i], h[p]
+			i = p
+		} else {
+			break
+		}
+	}
+}
+
+// siftDownMin maintains a min-heap where index 0 is the worst candidate.
+func siftDownMin(h []logitCand, i int) {
+	n := len(h)
+	for {
+		worst := i
+		l := i*2 + 1
+		if l < n && candBetter(h[worst], h[l]) {
+			worst = l
+		}
+		r := l + 1
+		if r < n && candBetter(h[worst], h[r]) {
+			worst = r
+		}
+		if worst == i {
+			break
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
+}
+
+// sortMinHeapDesc converts a min-heap (worst at 0) into descending order (best at 0) in place.
+func sortMinHeapDesc(h []logitCand) {
+	for end := len(h) - 1; end > 0; end-- {
+		h[0], h[end] = h[end], h[0]
+		siftDownMin(h[:end], 0)
+	}
+}
+
 func sampleLogits(logits []float32, doSample bool, temperature float64, topK int, topP float64, rng *rand.Rand) int32 {
+	id, _, _ := sampleLogitsInto(logits, doSample, temperature, topK, topP, rng, nil, nil)
+	return id
+}
+
+func sampleLogitsInto(
+	logits []float32,
+	doSample bool,
+	temperature float64,
+	topK int,
+	topP float64,
+	rng *rand.Rand,
+	candBuf []logitCand,
+	probBuf []float64,
+) (int32, []logitCand, []float64) {
 	if !doSample || temperature <= 0 {
 		bestID := 0
 		bestVal := logits[0]
@@ -682,36 +877,62 @@ func sampleLogits(logits []float32, doSample bool, temperature float64, topK int
 				bestID = i
 			}
 		}
-		return int32(bestID)
+		return int32(bestID), candBuf, probBuf
 	}
 
 	invT := float32(1.0 / temperature)
-	cands := make([]logitCand, 0, len(logits))
-	for i, v := range logits {
-		if math.IsInf(float64(v), -1) || math.IsNaN(float64(v)) {
-			continue
+	cands := candBuf[:0]
+	usePartialTopK := topK > 0 && topK < len(logits)
+	if usePartialTopK {
+		if cap(cands) < topK {
+			cands = make([]logitCand, 0, topK)
 		}
-		cands = append(cands, logitCand{id: int32(i), logit: v * invT})
+		for i, v := range logits {
+			if math.IsInf(float64(v), -1) || math.IsNaN(float64(v)) {
+				continue
+			}
+			cand := logitCand{id: int32(i), logit: v * invT}
+			if len(cands) < topK {
+				cands = append(cands, cand)
+				siftUpMin(cands, len(cands)-1)
+			} else if candBetter(cand, cands[0]) {
+				cands[0] = cand
+				siftDownMin(cands, 0)
+			}
+		}
+	} else {
+		if cap(cands) < len(logits) {
+			cands = make([]logitCand, 0, len(logits))
+		}
+		for i, v := range logits {
+			if math.IsInf(float64(v), -1) || math.IsNaN(float64(v)) {
+				continue
+			}
+			cands = append(cands, logitCand{id: int32(i), logit: v * invT})
+		}
 	}
 	if len(cands) == 0 {
-		return 0
+		return 0, cands, probBuf
 	}
 	if len(cands) == 1 {
-		return cands[0].id
+		return cands[0].id, cands, probBuf
 	}
 
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].logit != cands[j].logit {
-			return cands[i].logit > cands[j].logit
+	if !usePartialTopK {
+		// Build min-heap in O(N) then sort descending in-place with zero allocations.
+		for i := len(cands)/2 - 1; i >= 0; i-- {
+			siftDownMin(cands, i)
 		}
-		return cands[i].id < cands[j].id
-	})
-	if topK > 0 && topK < len(cands) {
-		cands = cands[:topK]
 	}
+	sortMinHeapDesc(cands)
 
 	maxL := float64(cands[0].logit)
-	probs := make([]float64, len(cands))
+	if cap(probBuf) < len(cands) {
+		probBuf = make([]float64, len(cands))
+	} else {
+		probBuf = probBuf[:len(cands)]
+	}
+	probs := probBuf
 	var sum float64
 	for i, c := range cands {
 		p := math.Exp(float64(c.logit) - maxL)
@@ -753,10 +974,10 @@ func sampleLogits(logits []float32, doSample bool, temperature float64, topK int
 	for i, p := range probs {
 		cum += p
 		if u <= cum {
-			return cands[i].id
+			return cands[i].id, cands, probBuf
 		}
 	}
-	return cands[len(cands)-1].id
+	return cands[len(cands)-1].id, cands, probBuf
 }
 
 func float32ToPCM16(samples []float32) []int16 {

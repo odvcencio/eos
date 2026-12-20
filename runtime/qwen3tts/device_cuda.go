@@ -83,15 +83,53 @@ func (c *cudaCodec12Hz) Close() error {
 	return nil
 }
 
+func embedToF32(e EmbeddingWeight) []float32 {
+	n := e.Vocab * e.Dim
+	if len(e.F32) == n {
+		return e.F32
+	}
+	out := make([]float32, n)
+	for i := 0; i < n && i < len(e.BF16); i++ {
+		out[i] = bf16ToFloat32(e.BF16[i])
+	}
+	return out
+}
+
+func resolveLinearGroupSize(w LinearWeight) int {
+	if w.GroupSize > 0 {
+		return w.GroupSize
+	}
+	return w.Cols
+}
+
 func toCUDALinear(w LinearWeight) cuda.FastDecoderLinearWeight {
-	if w.Quant == QuantQ8 && len(w.Q8) == w.Rows*w.Cols && len(w.Q8Scale) == w.Rows {
-		return cuda.FastDecoderLinearWeight{
-			Rows:      w.Rows,
-			Cols:      w.Cols,
-			Format:    "q8",
-			GroupSize: w.Cols,
-			Q8:        w.Q8,
-			Scales:    w.Q8Scale,
+	gs := resolveLinearGroupSize(w)
+	if w.Cols > 0 && gs > 0 {
+		groupsPerRow := (w.Cols + gs - 1) / gs
+		if w.Quant == QuantQ4 {
+			bytesPerRow := (w.Cols + 1) >> 1
+			if len(w.Q4) == w.Rows*bytesPerRow && len(w.Q4Scale) == w.Rows*groupsPerRow {
+				return cuda.FastDecoderLinearWeight{
+					Rows:      w.Rows,
+					Cols:      w.Cols,
+					Format:    "q4",
+					GroupSize: gs,
+					Q4:        w.Q4,
+					Scales:    w.Q4Scale,
+				}
+			}
+		}
+		if w.Quant == QuantQ8 {
+			if len(w.Q8) == w.Rows*w.Cols && len(w.Q8Scale) == w.Rows*groupsPerRow {
+				return cuda.FastDecoderLinearWeight{
+					Rows:      w.Rows,
+					Cols:      w.Cols,
+					Format:    "q8",
+					GroupSize: gs,
+					Q8:        w.Q8,
+					Scales:    w.Q8Scale,
+				}
+			}
 		}
 	}
 	return cuda.FastDecoderLinearWeight{
@@ -100,6 +138,67 @@ func toCUDALinear(w LinearWeight) cuda.FastDecoderLinearWeight {
 		Format: "f32",
 		F32:    w.ToFloat32(),
 	}
+}
+
+func toCUDACPLinear(w LinearWeight) cuda.Qwen3TTSCodePredictorLinear {
+	gs := resolveLinearGroupSize(w)
+	if w.Cols > 0 && gs > 0 {
+		groupsPerRow := (w.Cols + gs - 1) / gs
+		if w.Quant == QuantQ4 {
+			bytesPerRow := (w.Cols + 1) >> 1
+			if len(w.Q4) == w.Rows*bytesPerRow && len(w.Q4Scale) == w.Rows*groupsPerRow {
+				return cuda.Qwen3TTSCodePredictorLinear{
+					Rows:      w.Rows,
+					Cols:      w.Cols,
+					Format:    "q4",
+					GroupSize: gs,
+					Q4:        w.Q4,
+					Scales:    w.Q4Scale,
+					Bias:      w.Bias,
+				}
+			}
+		}
+		if w.Quant == QuantQ8 {
+			if len(w.Q8) == w.Rows*w.Cols && len(w.Q8Scale) == w.Rows*groupsPerRow {
+				return cuda.Qwen3TTSCodePredictorLinear{
+					Rows:      w.Rows,
+					Cols:      w.Cols,
+					Format:    "q8",
+					GroupSize: gs,
+					Q8:        w.Q8,
+					Scales:    w.Q8Scale,
+					Bias:      w.Bias,
+				}
+			}
+		}
+	}
+	return cuda.Qwen3TTSCodePredictorLinear{
+		Rows:   w.Rows,
+		Cols:   w.Cols,
+		Format: "f32",
+		F32:    w.ToFloat32(),
+		Bias:   w.Bias,
+	}
+}
+
+func toCUDACPLayers(layers []DecoderLayerWeights) []cuda.Qwen3TTSCodePredictorLayerWeights {
+	out := make([]cuda.Qwen3TTSCodePredictorLayerWeights, len(layers))
+	for i, l := range layers {
+		out[i] = cuda.Qwen3TTSCodePredictorLayerWeights{
+			InputLayernorm:         l.InputNorm,
+			QProj:                  toCUDACPLinear(l.QProj),
+			KProj:                  toCUDACPLinear(l.KProj),
+			VProj:                  toCUDACPLinear(l.VProj),
+			OProj:                  toCUDACPLinear(l.OProj),
+			QNorm:                  l.QNorm,
+			KNorm:                  l.KNorm,
+			PostAttentionLayernorm: l.PostNorm,
+			GateProj:               toCUDACPLinear(l.GateProj),
+			UpProj:                 toCUDACPLinear(l.UpProj),
+			DownProj:               toCUDACPLinear(l.DownProj),
+		}
+	}
+	return out
 }
 
 func toCUDALayers(layers []DecoderLayerWeights) []cuda.FastDecoderLayerWeights {
@@ -296,50 +395,60 @@ func (e *Engine) EnableCUDA(deviceID int) error {
 		return fmt.Errorf("init CUDA Talker KV cache: %w", err)
 	}
 
-	cpMaxSeq := max(cpc.NumCodeGroups+8, 32)
-	cpCfg := cuda.FastDecoderConfig{
-		VocabSize:             0,
-		HiddenSize:            cpc.HiddenSize,
-		IntermediateSize:      cpc.IntermediateSize,
-		NumHiddenLayers:       cpc.NumHiddenLayers,
-		NumAttentionHeads:     cpc.NumAttentionHeads,
-		NumKeyValueHeads:      cpc.NumKeyValueHeads,
-		HeadDim:               cpc.HeadDim,
-		MaxPositionEmbeddings: cpMaxSeq,
-		RMSNormEps:            float32(cpc.RMSNormEps),
-		RopeTheta:             cpc.RopeTheta,
+	nSub := cpc.NumCodeGroups - 1
+	cpEmbeds := make([][]float32, len(cpw.CodecEmbedding))
+	for i, emb := range cpw.CodecEmbedding {
+		cpEmbeds[i] = embedToF32(emb)
 	}
-	cpDec, err := cuda.NewFastDecoderCUDA(
-		cpCfg,
-		cuda.FastDecoderLinearWeight{},
-		toCUDALayers(cpw.Layers),
-		cpw.FinalNorm,
-		cuda.FastDecoderLinearWeight{},
+	lmHeads := make([]cuda.Qwen3TTSCodePredictorLinear, len(cpw.LMHead))
+	for i, head := range cpw.LMHead {
+		lmHeads[i] = toCUDACPLinear(head)
+	}
+	var smallProj *cuda.Qwen3TTSCodePredictorLinear
+	if cpw.SmallToMTPProj != nil {
+		p := toCUDACPLinear(*cpw.SmallToMTPProj)
+		smallProj = &p
+	}
+	cpFast, err := cuda.NewQwen3TTSCodePredictorCUDA(
+		deviceID,
+		cuda.Qwen3TTSCodePredictorConfig{
+			TalkerHiddenSize:  tw.TalkerHiddenDim,
+			HiddenSize:        cpc.HiddenSize,
+			IntermediateSize:  cpc.IntermediateSize,
+			NumHiddenLayers:   cpc.NumHiddenLayers,
+			NumAttentionHeads: cpc.NumAttentionHeads,
+			NumKeyValueHeads:  cpc.NumKeyValueHeads,
+			HeadDim:           cpc.HeadDim,
+			VocabSize:         cpc.VocabSize,
+			NumSubCodes:       nSub,
+			RMSNormEps:        float32(cpc.RMSNormEps),
+			RopeTheta:         cpc.RopeTheta,
+		},
+		cuda.Qwen3TTSCodePredictorWeights{
+			TalkerCodecEmbed: embedToF32(tw.CodecEmbedding),
+			CPCodecEmbeds:    cpEmbeds,
+			SmallToMTPProj:   smallProj,
+			Layers:           toCUDACPLayers(cpw.Layers),
+			FinalNorm:        cpw.FinalNorm,
+			LMHeads:          lmHeads,
+		},
 	)
 	if err != nil {
 		talkerCache.Close()
 		talkerDec.Close()
-		return fmt.Errorf("init CUDA CodePredictor: %w", err)
-	}
-	cpCache, err := cpDec.NewKVCache(cpMaxSeq)
-	if err != nil {
-		cpDec.Close()
-		talkerCache.Close()
-		talkerDec.Close()
-		return fmt.Errorf("init CUDA CodePredictor KV cache: %w", err)
+		return fmt.Errorf("init CUDA 1-graph CodePredictor: %w", err)
 	}
 
 	codecCUDA, err := cuda.NewQwen3TTSCodec12HzCUDA(deviceID, toCUDACodecWeights(&e.weights.Codec))
 	if err != nil {
-		cpCache.Close()
-		cpDec.Close()
+		_ = cpFast.Close()
 		talkerCache.Close()
 		talkerDec.Close()
 		return fmt.Errorf("init CUDA Codec12Hz: %w", err)
 	}
 
 	e.SetTalkerBackend(&cudaDecoderStepper{dec: talkerDec, cache: talkerCache}, "cuda")
-	e.SetCodePredictorBackend(&cudaDecoderStepper{dec: cpDec, cache: cpCache})
+	e.SetCodePredictorFastPath(cpFast)
 	e.SetCodecBackend(&cudaCodec12Hz{codec: codecCUDA})
 	return nil
 }

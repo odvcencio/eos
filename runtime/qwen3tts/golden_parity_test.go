@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"testing"
+	"time"
 )
 
 type goldenVoiceDesign struct {
@@ -136,11 +137,14 @@ func TestQwen3TTSGoldenParityCUDA(t *testing.T) {
 		quantMode = qm
 	}
 
+	tLoad := time.Now()
 	eng, err := LoadEngine(modelDir, quantMode)
 	if err != nil {
 		t.Fatalf("LoadEngine(%s): %v", quantMode, err)
 	}
+	loadDur := time.Since(tLoad)
 	defer eng.Close()
+	t.Logf("LOAD[%s] %.3fs", quantMode, loadDur.Seconds())
 
 	// 1. Tokenizer exact match.
 	gotAssist := eng.tokenizer.Encode(BuildAssistantText(gv.Text))
@@ -156,10 +160,12 @@ func TestQwen3TTSGoldenParityCUDA(t *testing.T) {
 		t.Logf("TOKENIZER instruct_ids: EXACT MATCH (%d tokens)", len(gotInstruct))
 	}
 
-	// 2. Enable CUDA (Talker + CodePredictor + Codec12Hz).
+	// 2. Enable CUDA (Talker + 1-Graph CodePredictor + Codec12Hz).
+	tInit := time.Now()
 	if err := eng.EnableCUDA(0); err != nil {
 		t.Fatalf("EnableCUDA: %v", err)
 	}
+	t.Logf("ENABLE_CUDA[%s] %.3fs", quantMode, time.Since(tInit).Seconds())
 
 	// 3. Standalone 12-frame Codec12Hz parity on CUDA.
 	flat12 := make([]int32, 0, len(gc.Codes)*16)

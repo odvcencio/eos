@@ -67,11 +67,22 @@ typedef struct {
 } Q3TTransposeParams;
 
 typedef struct {
+    int prevIdx, projVocab, projDim, rawVocab, rawDim, doProj, doSum;
+} Q3TCPEmbedStepParams;
+
+typedef struct {
+    int vocab, outIdx, doSample, topK;
+    float invTemp, topP;
+    unsigned int seedLo, seedHi;
+} Q3TSampleParams;
+
+typedef struct {
     void *device;
     void *queue;
     void *library;
     void *dummy;
     void *psoLinearF32;
+    void *psoGemvF32;
     void *psoLinearQ8;
     void *psoLinearQ4;
     void *psoRMSNorm;
@@ -90,6 +101,8 @@ typedef struct {
     void *psoSnakeBeta;
     void *psoTranspose;
     void *psoGELU;
+    void *psoCPEmbedStep;
+    void *psoSample;
 } q3t_metal_ctx;
 
 static char *q3t_ns_err(NSError *err, const char *fallback) {
@@ -118,6 +131,7 @@ static void *q3t_load_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char *nam
 static void q3t_ctx_close(q3t_metal_ctx *ctx) {
     if (!ctx) return;
     q3t_rel(ctx->psoLinearF32);
+    q3t_rel(ctx->psoGemvF32);
     q3t_rel(ctx->psoLinearQ8);
     q3t_rel(ctx->psoLinearQ4);
     q3t_rel(ctx->psoRMSNorm);
@@ -136,6 +150,8 @@ static void q3t_ctx_close(q3t_metal_ctx *ctx) {
     q3t_rel(ctx->psoSnakeBeta);
     q3t_rel(ctx->psoTranspose);
     q3t_rel(ctx->psoGELU);
+    q3t_rel(ctx->psoCPEmbedStep);
+    q3t_rel(ctx->psoSample);
     q3t_rel(ctx->dummy);
     q3t_rel(ctx->library);
     q3t_rel(ctx->queue);
@@ -162,25 +178,28 @@ static q3t_metal_ctx *q3t_ctx_create(const char *src, char **err) {
         ctx->dummy = (__bridge_retained void *)dummy;
 
         #define LOAD(field, fnname) ctx->field = q3t_load_pso(dev, lib, fnname, err); if (!ctx->field) { q3t_ctx_close(ctx); return NULL; }
-        LOAD(psoLinearF32, "q3t_m_linear_f32")
-        LOAD(psoLinearQ8,  "q3t_m_linear_q8")
-        LOAD(psoLinearQ4,  "q3t_m_linear_q4")
-        LOAD(psoRMSNorm,   "q3t_m_rmsnorm_f32")
-        LOAD(psoLayerNorm, "q3t_m_layernorm_f32")
-        LOAD(psoRoPE,      "q3t_m_rope_f32")
-        LOAD(psoKVAppend,  "q3t_m_kv_append_f32")
-        LOAD(psoAttn,      "q3t_m_attn_f32")
-        LOAD(psoSwiGLU,    "q3t_m_swiglu_f32")
-        LOAD(psoAdd,       "q3t_m_add_f32")
-        LOAD(psoScaledRes, "q3t_m_scaled_res_f32")
-        LOAD(psoRVQGather, "q3t_m_rvq_gather_sum_f32")
-        LOAD(psoConvK1,    "q3t_m_conv1d_k1_f32")
-        LOAD(psoConv1d,    "q3t_m_causal_conv1d_f32")
-        LOAD(psoDWConv1d,  "q3t_m_causal_dwconv1d_f32")
-        LOAD(psoConvTrans, "q3t_m_causal_conv_transpose1d_f32")
-        LOAD(psoSnakeBeta, "q3t_m_snake_beta_f32")
-        LOAD(psoTranspose, "q3t_m_transpose_f32")
-        LOAD(psoGELU,      "q3t_m_gelu_f32")
+        LOAD(psoLinearF32,   "q3t_m_linear_f32")
+        LOAD(psoGemvF32,     "q3t_m_gemv_f32")
+        LOAD(psoLinearQ8,    "q3t_m_linear_q8")
+        LOAD(psoLinearQ4,    "q3t_m_linear_q4")
+        LOAD(psoRMSNorm,     "q3t_m_rmsnorm_f32")
+        LOAD(psoLayerNorm,   "q3t_m_layernorm_f32")
+        LOAD(psoRoPE,        "q3t_m_rope_f32")
+        LOAD(psoKVAppend,    "q3t_m_kv_append_f32")
+        LOAD(psoAttn,        "q3t_m_attn_f32")
+        LOAD(psoSwiGLU,      "q3t_m_swiglu_f32")
+        LOAD(psoAdd,         "q3t_m_add_f32")
+        LOAD(psoScaledRes,   "q3t_m_scaled_res_f32")
+        LOAD(psoRVQGather,   "q3t_m_rvq_gather_sum_f32")
+        LOAD(psoConvK1,      "q3t_m_conv1d_k1_f32")
+        LOAD(psoConv1d,      "q3t_m_causal_conv1d_f32")
+        LOAD(psoDWConv1d,    "q3t_m_causal_dwconv1d_f32")
+        LOAD(psoConvTrans,   "q3t_m_causal_conv_transpose1d_f32")
+        LOAD(psoSnakeBeta,   "q3t_m_snake_beta_f32")
+        LOAD(psoTranspose,   "q3t_m_transpose_f32")
+        LOAD(psoGELU,        "q3t_m_gelu_f32")
+        LOAD(psoCPEmbedStep, "q3t_m_cp_embed_step_f32")
+        LOAD(psoSample,      "q3t_m_sample_topk_topp")
         #undef LOAD
         return ctx;
     }
@@ -236,21 +255,35 @@ static void q3t_enc_barrier(void *encPtr) {
     [(__bridge id<MTLComputeCommandEncoder>)encPtr memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
-static void q3t_enc_linear_f32(q3t_metal_ctx *ctx, void *encPtr, void *x, size_t xOff, void *w, void *b, void *out, size_t oOff, int T, int inD, int outD, int hasBias) {
+static void q3t_enc_linear_f32_ex(q3t_metal_ctx *ctx, void *encPtr, void *x, size_t xOff, void *w, void *b, void *out, size_t oOff, int T, int inD, int outD, int hasBias, int bar) {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
     Q3TLinearParams p = {T, inD, outD, hasBias, 0};
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoLinearF32];
-    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
-    [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
-    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:3];
-    [enc setBytes:&p length:sizeof(p) atIndex:4];
-    MTLSize tg = MTLSizeMake((outD + 31) / 32, (T + 31) / 32, 1);
-    [enc dispatchThreadgroups:tg threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (T == 1) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoGemvF32];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+        [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((outD + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoLinearF32];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+        [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        MTLSize tg = MTLSizeMake((outD + 31) / 32, (T + 31) / 32, 1);
+        [enc dispatchThreadgroups:tg threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    }
+    if (bar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
-static void q3t_enc_linear_q(q3t_metal_ctx *ctx, void *encPtr, int isQ4, void *x, size_t xOff, void *w, void *sc, void *b, void *out, size_t oOff, int T, int inD, int outD, int hasBias, int gs) {
+static void q3t_enc_linear_f32(q3t_metal_ctx *ctx, void *encPtr, void *x, size_t xOff, void *w, void *b, void *out, size_t oOff, int T, int inD, int outD, int hasBias) {
+    q3t_enc_linear_f32_ex(ctx, encPtr, x, xOff, w, b, out, oOff, T, inD, outD, hasBias, 1);
+}
+
+static void q3t_enc_linear_q_ex(q3t_metal_ctx *ctx, void *encPtr, int isQ4, void *x, size_t xOff, void *w, void *sc, void *b, void *out, size_t oOff, int T, int inD, int outD, int hasBias, int gs, int bar) {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
     Q3TLinearParams p = {T, inD, outD, hasBias, gs};
     void *pso = isQ4 ? ctx->psoLinearQ4 : ctx->psoLinearQ8;
@@ -261,13 +294,12 @@ static void q3t_enc_linear_q(q3t_metal_ctx *ctx, void *encPtr, int isQ4, void *x
     [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:3];
     [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:4];
     [enc setBytes:&p length:sizeof(p) atIndex:5];
-    MTLSize grid = MTLSizeMake(outD, T, 1);
-    MTLSize tgs = MTLSizeMake(outD < 64 ? outD : 64, 1, 1);
-    [enc dispatchThreads:grid threadsPerThreadgroup:tgs];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    MTLSize tg = MTLSizeMake((outD + 7) / 8, (T + 3) / 4, 1);
+    [enc dispatchThreadgroups:tg threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (bar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
-static void q3t_enc_rmsnorm(q3t_metal_ctx *ctx, void *encPtr, void *x, size_t xOff, void *w, void *out, size_t oOff, int T, int C, float eps, int hasW) {
+static void q3t_enc_rmsnorm_ex(q3t_metal_ctx *ctx, void *encPtr, void *x, size_t xOff, void *w, void *out, size_t oOff, int T, int C, float eps, int hasW, int bar) {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
     Q3TNormParams p = {T, C, eps, hasW, 0};
     [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoRMSNorm];
@@ -275,8 +307,13 @@ static void q3t_enc_rmsnorm(q3t_metal_ctx *ctx, void *encPtr, void *x, size_t xO
     [enc setBuffer:q3t_or_dummy(ctx, w) offset:0 atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:2];
     [enc setBytes:&p length:sizeof(p) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    int tsz = (C <= 128) ? 64 : ((C <= 512) ? 128 : 256);
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(tsz, 1, 1)];
+    if (bar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_rmsnorm(q3t_metal_ctx *ctx, void *encPtr, void *x, size_t xOff, void *w, void *out, size_t oOff, int T, int C, float eps, int hasW) {
+    q3t_enc_rmsnorm_ex(ctx, encPtr, x, xOff, w, out, oOff, T, C, eps, hasW, 1);
 }
 
 static void q3t_enc_layernorm(q3t_metal_ctx *ctx, void *encPtr, void *x, void *w, void *b, void *out, int T, int C, float eps) {
@@ -292,7 +329,7 @@ static void q3t_enc_layernorm(q3t_metal_ctx *ctx, void *encPtr, void *x, void *w
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
-static void q3t_enc_rope(q3t_metal_ctx *ctx, void *encPtr, void *x, int T, int heads, int hd, int startPos, float invThetaLog) {
+static void q3t_enc_rope_ex(q3t_metal_ctx *ctx, void *encPtr, void *x, int T, int heads, int hd, int startPos, float invThetaLog, int bar) {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
     Q3TRoPEParams p = {T, heads, hd, startPos, invThetaLog};
     int total = T * heads * (hd / 2);
@@ -300,7 +337,11 @@ static void q3t_enc_rope(q3t_metal_ctx *ctx, void *encPtr, void *x, int T, int h
     [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
     [enc setBytes:&p length:sizeof(p) atIndex:1];
     [enc dispatchThreads:MTLSizeMake(total, 1, 1) threadsPerThreadgroup:MTLSizeMake(total < 256 ? total : 256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (bar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_rope(q3t_metal_ctx *ctx, void *encPtr, void *x, int T, int heads, int hd, int startPos, float invThetaLog) {
+    q3t_enc_rope_ex(ctx, encPtr, x, T, heads, hd, startPos, invThetaLog, 1);
 }
 
 static void q3t_enc_kv_append(q3t_metal_ctx *ctx, void *encPtr, void *kCache, void *vCache, size_t layerOff, void *kIn, void *vIn, int startPos, int T, int kvDim) {
@@ -462,6 +503,44 @@ static void q3t_enc_gelu(q3t_metal_ctx *ctx, void *encPtr, void *x, int n) {
     [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(n < 256 ? n : 256, 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
+
+static void q3t_enc_cp_embed_step(
+    q3t_metal_ctx *ctx, void *encPtr,
+    void *outCodes, int prevIdx,
+    void *projTable, void *dstProj, int projVocab, int projDim, int doProj,
+    void *rawTable, void *dstSum, int rawVocab, int rawDim, int doSum
+) {
+    int maxN = (doProj ? projDim : 0);
+    if (doSum && rawDim > maxN) maxN = rawDim;
+    if (maxN <= 0) return;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TCPEmbedStepParams p = {prevIdx, projVocab, projDim, rawVocab, rawDim, doProj, doSum};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoCPEmbedStep];
+    [enc setBuffer:(__bridge id<MTLBuffer>)outCodes offset:0 atIndex:0];
+    [enc setBuffer:q3t_or_dummy(ctx, projTable) offset:0 atIndex:1];
+    [enc setBuffer:q3t_or_dummy(ctx, dstProj) offset:0 atIndex:2];
+    [enc setBuffer:q3t_or_dummy(ctx, rawTable) offset:0 atIndex:3];
+    [enc setBuffer:q3t_or_dummy(ctx, dstSum) offset:0 atIndex:4];
+    [enc setBytes:&p length:sizeof(p) atIndex:5];
+    [enc dispatchThreads:MTLSizeMake(maxN, 1, 1) threadsPerThreadgroup:MTLSizeMake(maxN < 256 ? maxN : 256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_sample(
+    q3t_metal_ctx *ctx, void *encPtr,
+    void *logits, void *outCodes, int vocab, int outIdx,
+    int doSample, float invTemp, int topK, float topP,
+    unsigned int seedLo, unsigned int seedHi
+) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TSampleParams p = {vocab, outIdx, doSample, topK, invTemp, topP, seedLo, seedHi};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoSample];
+    [enc setBuffer:(__bridge id<MTLBuffer>)logits offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)outCodes offset:0 atIndex:1];
+    [enc setBytes:&p length:sizeof(p) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
 */
 import "C"
 
@@ -521,22 +600,26 @@ func (l *q3tMetalLinear) release() {
 	*l = q3tMetalLinear{}
 }
 
-func (l *q3tMetalLinear) encode(ctx *C.q3t_metal_ctx, enc unsafe.Pointer, x unsafe.Pointer, xOff int, out unsafe.Pointer, oOff int, T int) {
+func (l *q3tMetalLinear) encodeEx(ctx *C.q3t_metal_ctx, enc unsafe.Pointer, x unsafe.Pointer, xOff int, out unsafe.Pointer, oOff int, T int, bar int) {
 	hasBias := 0
 	if l.bias != nil {
 		hasBias = 1
 	}
 	switch l.format {
 	case "q8":
-		C.q3t_enc_linear_q(ctx, enc, 0, x, C.size_t(xOff), l.weight, l.scales, l.bias, out, C.size_t(oOff),
-			C.int(T), C.int(l.inDim), C.int(l.outDim), C.int(hasBias), C.int(l.groupSize))
+		C.q3t_enc_linear_q_ex(ctx, enc, 0, x, C.size_t(xOff), l.weight, l.scales, l.bias, out, C.size_t(oOff),
+			C.int(T), C.int(l.inDim), C.int(l.outDim), C.int(hasBias), C.int(l.groupSize), C.int(bar))
 	case "q4":
-		C.q3t_enc_linear_q(ctx, enc, 1, x, C.size_t(xOff), l.weight, l.scales, l.bias, out, C.size_t(oOff),
-			C.int(T), C.int(l.inDim), C.int(l.outDim), C.int(hasBias), C.int(l.groupSize))
+		C.q3t_enc_linear_q_ex(ctx, enc, 1, x, C.size_t(xOff), l.weight, l.scales, l.bias, out, C.size_t(oOff),
+			C.int(T), C.int(l.inDim), C.int(l.outDim), C.int(hasBias), C.int(l.groupSize), C.int(bar))
 	default:
-		C.q3t_enc_linear_f32(ctx, enc, x, C.size_t(xOff), l.weight, l.bias, out, C.size_t(oOff),
-			C.int(T), C.int(l.inDim), C.int(l.outDim), C.int(hasBias))
+		C.q3t_enc_linear_f32_ex(ctx, enc, x, C.size_t(xOff), l.weight, l.bias, out, C.size_t(oOff),
+			C.int(T), C.int(l.inDim), C.int(l.outDim), C.int(hasBias), C.int(bar))
 	}
+}
+
+func (l *q3tMetalLinear) encode(ctx *C.q3t_metal_ctx, enc unsafe.Pointer, x unsafe.Pointer, xOff int, out unsafe.Pointer, oOff int, T int) {
+	l.encodeEx(ctx, enc, x, xOff, out, oOff, T, 1)
 }
 
 func uploadQ3TMetalLinear(ctx *C.q3t_metal_ctx, src Qwen3TTSDecoderLinear, wantOut, wantIn int) (q3tMetalLinear, error) {
@@ -761,17 +844,20 @@ func (d *Qwen3TTSDecoderMetal) ForwardEmbeddings(embeds []float32, computeLogits
 			hasN1 = 1
 		}
 		C.q3t_enc_rmsnorm(d.ctx, enc, d.bX, 0, dl.norm1, d.bXNorm, 0, C.int(T), C.int(hidden), C.float(d.cfg.RMSNormEps), C.int(hasN1))
-		dl.wq.encode(d.ctx, enc, d.bXNorm, 0, d.bQ, 0, T)
-		dl.wk.encode(d.ctx, enc, d.bXNorm, 0, d.bK, 0, T)
-		dl.wv.encode(d.ctx, enc, d.bXNorm, 0, d.bV, 0, T)
-		if dl.qNorm != nil {
-			C.q3t_enc_rmsnorm(d.ctx, enc, d.bQ, 0, dl.qNorm, d.bQ, 0, C.int(T*d.cfg.NumAttentionHeads), C.int(d.cfg.HeadDim), C.float(d.cfg.RMSNormEps), 1)
+		dl.wq.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bQ, 0, T, 0)
+		dl.wk.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bK, 0, T, 0)
+		dl.wv.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bV, 0, T, 1)
+		if dl.qNorm != nil || dl.kNorm != nil {
+			if dl.qNorm != nil {
+				C.q3t_enc_rmsnorm_ex(d.ctx, enc, d.bQ, 0, dl.qNorm, d.bQ, 0, C.int(T*d.cfg.NumAttentionHeads), C.int(d.cfg.HeadDim), C.float(d.cfg.RMSNormEps), 1, 0)
+			}
+			if dl.kNorm != nil {
+				C.q3t_enc_rmsnorm_ex(d.ctx, enc, d.bK, 0, dl.kNorm, d.bK, 0, C.int(T*d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), C.float(d.cfg.RMSNormEps), 1, 0)
+			}
+			C.q3t_enc_barrier(enc)
 		}
-		if dl.kNorm != nil {
-			C.q3t_enc_rmsnorm(d.ctx, enc, d.bK, 0, dl.kNorm, d.bK, 0, C.int(T*d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), C.float(d.cfg.RMSNormEps), 1)
-		}
-		C.q3t_enc_rope(d.ctx, enc, d.bQ, C.int(T), C.int(d.cfg.NumAttentionHeads), C.int(d.cfg.HeadDim), C.int(startPos), invThetaLog)
-		C.q3t_enc_rope(d.ctx, enc, d.bK, C.int(T), C.int(d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), C.int(startPos), invThetaLog)
+		C.q3t_enc_rope_ex(d.ctx, enc, d.bQ, C.int(T), C.int(d.cfg.NumAttentionHeads), C.int(d.cfg.HeadDim), C.int(startPos), invThetaLog, 0)
+		C.q3t_enc_rope_ex(d.ctx, enc, d.bK, C.int(T), C.int(d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), C.int(startPos), invThetaLog, 1)
 		lOff := C.size_t(l * layerBytes)
 		C.q3t_enc_kv_append(d.ctx, enc, d.kCache, d.vCache, lOff, d.bK, d.bV, C.int(startPos), C.int(T), C.int(d.kvDim))
 		C.q3t_enc_attn(d.ctx, enc, d.bQ, d.kCache, lOff, d.vCache, lOff, d.bAttn, C.int(startPos), C.int(T),
@@ -784,8 +870,8 @@ func (d *Qwen3TTSDecoderMetal) ForwardEmbeddings(embeds []float32, computeLogits
 			hasN2 = 1
 		}
 		C.q3t_enc_rmsnorm(d.ctx, enc, d.bX, 0, dl.norm2, d.bXNorm, 0, C.int(T), C.int(hidden), C.float(d.cfg.RMSNormEps), C.int(hasN2))
-		dl.wGate.encode(d.ctx, enc, d.bXNorm, 0, d.bGate, 0, T)
-		dl.wUp.encode(d.ctx, enc, d.bXNorm, 0, d.bUp, 0, T)
+		dl.wGate.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bGate, 0, T, 0)
+		dl.wUp.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bUp, 0, T, 1)
 		C.q3t_enc_swiglu(d.ctx, enc, d.bGate, d.bUp, C.int(T*d.cfg.IntermediateSize))
 		dl.wDown.encode(d.ctx, enc, d.bGate, 0, d.bDown, 0, T)
 		C.q3t_enc_add(d.ctx, enc, d.bX, d.bDown, C.int(T*hidden))
@@ -1028,7 +1114,15 @@ func NewQwen3TTSCodec12HzMetal(w Qwen3TTSCodec12HzWeights) (*Qwen3TTSCodec12HzMe
 		return q3tMConvTrans{w: upF(s.Weight), b: upF(s.Bias), inCh: inC, outCh: outC, kernelSize: k, st: st}
 	}
 	upSnake := func(s Qwen3TTSSnakeBetaWeights) q3tMSnake {
-		return q3tMSnake{alpha: upF(s.Alpha), beta: upF(s.Beta)}
+		expA := make([]float32, len(s.Alpha))
+		for i, v := range s.Alpha {
+			expA[i] = float32(math.Exp(float64(v)))
+		}
+		invExpB := make([]float32, len(s.Beta))
+		for i, v := range s.Beta {
+			invExpB[i] = float32(1.0 / (math.Exp(float64(v)) + 1e-9))
+		}
+		return q3tMSnake{alpha: upF(expA), beta: upF(invExpB)}
 	}
 
 	vqDim := cfg.CodebookDim / 2
@@ -1292,5 +1386,492 @@ func (c *Qwen3TTSCodec12HzMetal) Close() error {
 	c.bufs = nil
 	C.q3t_ctx_close(c.ctx)
 	c.ctx = nil
+	return nil
+}
+
+// ---------- 1-Command-Buffer CodePredictor ----------
+
+func dequantQ3TLinearF32(src Qwen3TTSDecoderLinear, wantOut, wantIn int) ([]float32, []float32, error) {
+	fmtStr := strings.ToLower(strings.TrimSpace(src.Format))
+	if fmtStr == "" {
+		if len(src.Q8) > 0 {
+			fmtStr = "q8"
+		} else if len(src.Q4) > 0 {
+			fmtStr = "q4"
+		} else {
+			fmtStr = "f32"
+		}
+	}
+	var bias []float32
+	if len(src.Bias) > 0 {
+		if len(src.Bias) != wantOut {
+			return nil, nil, fmt.Errorf("proj bias len=%d, want %d", len(src.Bias), wantOut)
+		}
+		bias = src.Bias
+	}
+	out := make([]float32, wantOut*wantIn)
+	switch fmtStr {
+	case "f32":
+		if len(src.F32) != wantOut*wantIn {
+			return nil, nil, fmt.Errorf("proj f32 len=%d, want %d", len(src.F32), wantOut*wantIn)
+		}
+		copy(out, src.F32)
+	case "q8":
+		if len(src.Q8) != wantOut*wantIn || src.GroupSize <= 0 {
+			return nil, nil, fmt.Errorf("invalid proj q8 weight")
+		}
+		gpr := (wantIn + src.GroupSize - 1) / src.GroupSize
+		for r := 0; r < wantOut; r++ {
+			for c := 0; c < wantIn; c++ {
+				out[r*wantIn+c] = float32(src.Q8[r*wantIn+c]) * src.Scales[r*gpr+c/src.GroupSize]
+			}
+		}
+	case "q4":
+		bpr := (wantIn + 1) >> 1
+		if len(src.Q4) != wantOut*bpr || src.GroupSize <= 0 {
+			return nil, nil, fmt.Errorf("invalid proj q4 weight")
+		}
+		gpr := (wantIn + src.GroupSize - 1) / src.GroupSize
+		for r := 0; r < wantOut; r++ {
+			for c := 0; c < wantIn; c++ {
+				b := src.Q4[r*bpr+(c>>1)]
+				nib := int(b & 0x0F)
+				if (c & 1) != 0 {
+					nib = int(b >> 4)
+				}
+				out[r*wantIn+c] = float32(nib-8) * src.Scales[r*gpr+c/src.GroupSize]
+			}
+		}
+	default:
+		return nil, nil, fmt.Errorf("unsupported proj format %q", fmtStr)
+	}
+	return out, bias, nil
+}
+
+func projectTableRows(table []float32, rows, inD, outD int, projW, projBias []float32) []float32 {
+	out := make([]float32, rows*outD)
+	for r := 0; r < rows; r++ {
+		src := table[r*inD : (r+1)*inD]
+		dst := out[r*outD : (r+1)*outD]
+		for o := 0; o < outD; o++ {
+			var acc float32
+			if len(projBias) > 0 {
+				acc = projBias[o]
+			}
+			wRow := projW[o*inD : (o+1)*inD]
+			for i := 0; i < inD; i++ {
+				acc += src[i] * wRow[i]
+			}
+			dst[o] = acc
+		}
+	}
+	return out
+}
+
+// Qwen3TTSCodePredictorMetal executes all NumSubCodes autoregressive steps,
+// LM heads, GPU Top-K/Top-P/greedy SplitMix64 sampling, and raw sumEmbed accumulation
+// inside a single Metal command buffer (zero intermediate CPU syncs).
+type Qwen3TTSCodePredictorMetal struct {
+	mu          sync.Mutex
+	ctx         *C.q3t_metal_ctx
+	cfg         Qwen3TTSCodePredictorConfig
+	qDim        int
+	kvDim       int
+	maxSeq      int
+	talkerVocab int
+	cpVocabs    []int
+	sumCPCount  int
+	hasProj     bool
+
+	talkerRaw  []float32
+	talkerProj []float32
+	proj       q3tMetalLinear
+
+	cpRawBufs  []unsafe.Pointer
+	cpProjBufs []unsafe.Pointer
+
+	layers    []q3tMetalDecLayer
+	finalNorm unsafe.Pointer
+	lmHeads   []q3tMetalLinear
+	lmVocabs  []int
+
+	kCache      unsafe.Pointer
+	vCache      unsafe.Pointer
+	bPastHidden unsafe.Pointer
+	bX          unsafe.Pointer
+	bXNorm      unsafe.Pointer
+	bQ          unsafe.Pointer
+	bK          unsafe.Pointer
+	bV          unsafe.Pointer
+	bAttn       unsafe.Pointer
+	bO          unsafe.Pointer
+	bGate       unsafe.Pointer
+	bUp         unsafe.Pointer
+	bDown       unsafe.Pointer
+	bLastNorm   unsafe.Pointer
+	bLogits     unsafe.Pointer
+	bOutSub     unsafe.Pointer
+	bSumEmbed   unsafe.Pointer
+}
+
+func NewQwen3TTSCodePredictorMetal(cfg Qwen3TTSCodePredictorConfig, w Qwen3TTSCodePredictorWeights) (*Qwen3TTSCodePredictorMetal, error) {
+	cfg = cfg.withDefaults()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	if len(w.Layers) != cfg.NumHiddenLayers {
+		return nil, fmt.Errorf("qwen3tts metal code_predictor: layers len=%d, want %d", len(w.Layers), cfg.NumHiddenLayers)
+	}
+	if len(w.LMHeads) < cfg.NumSubCodes {
+		return nil, fmt.Errorf("qwen3tts metal code_predictor: lmHeads len=%d < numSubCodes=%d", len(w.LMHeads), cfg.NumSubCodes)
+	}
+	if len(w.TalkerCodecEmbed) == 0 || len(w.TalkerCodecEmbed)%cfg.TalkerHiddenSize != 0 {
+		return nil, fmt.Errorf("qwen3tts metal code_predictor: invalid TalkerCodecEmbed len=%d for TalkerHiddenSize=%d", len(w.TalkerCodecEmbed), cfg.TalkerHiddenSize)
+	}
+	needCPEmbeds := cfg.NumSubCodes - 1
+	if len(w.CPCodecEmbeds) < needCPEmbeds {
+		return nil, fmt.Errorf("qwen3tts metal code_predictor: CPCodecEmbeds len=%d < %d", len(w.CPCodecEmbeds), needCPEmbeds)
+	}
+	hasProj := w.SmallToMTPProj != nil && !w.SmallToMTPProj.isEmpty()
+	if !hasProj && cfg.TalkerHiddenSize != cfg.HiddenSize {
+		return nil, fmt.Errorf("qwen3tts metal code_predictor: missing SmallToMTPProj for %d -> %d", cfg.TalkerHiddenSize, cfg.HiddenSize)
+	}
+	talkerVocab := len(w.TalkerCodecEmbed) / cfg.TalkerHiddenSize
+	sumCPCount := cfg.NumSubCodes
+	if len(w.CPCodecEmbeds) < sumCPCount {
+		sumCPCount = len(w.CPCodecEmbeds)
+	}
+	cpVocabs := make([]int, sumCPCount)
+	for g := 0; g < sumCPCount; g++ {
+		if len(w.CPCodecEmbeds[g]) == 0 || len(w.CPCodecEmbeds[g])%cfg.TalkerHiddenSize != 0 {
+			return nil, fmt.Errorf("qwen3tts metal code_predictor: invalid CPCodecEmbeds[%d] len=%d", g, len(w.CPCodecEmbeds[g]))
+		}
+		cpVocabs[g] = len(w.CPCodecEmbeds[g]) / cfg.TalkerHiddenSize
+	}
+
+	ctx, err := q3tNewCtx()
+	if err != nil {
+		return nil, err
+	}
+	cp := &Qwen3TTSCodePredictorMetal{
+		ctx:         ctx,
+		cfg:         cfg,
+		qDim:        cfg.NumAttentionHeads * cfg.HeadDim,
+		kvDim:       cfg.NumKeyValueHeads * cfg.HeadDim,
+		maxSeq:      cfg.NumSubCodes + 2,
+		talkerVocab: talkerVocab,
+		cpVocabs:    cpVocabs,
+		sumCPCount:  sumCPCount,
+		hasProj:     hasProj,
+		talkerRaw:   append([]float32(nil), w.TalkerCodecEmbed...),
+		cpRawBufs:   make([]unsafe.Pointer, sumCPCount),
+		cpProjBufs:  make([]unsafe.Pointer, max(needCPEmbeds, 0)),
+		layers:      make([]q3tMetalDecLayer, cfg.NumHiddenLayers),
+		lmHeads:     make([]q3tMetalLinear, cfg.NumSubCodes),
+		lmVocabs:    make([]int, cfg.NumSubCodes),
+	}
+	cleanup := func(err error) (*Qwen3TTSCodePredictorMetal, error) {
+		_ = cp.Close()
+		return nil, err
+	}
+
+	var projWF32, projBF32 []float32
+	if hasProj {
+		if cp.proj, err = uploadQ3TMetalLinear(ctx, *w.SmallToMTPProj, cfg.HiddenSize, cfg.TalkerHiddenSize); err != nil {
+			return cleanup(err)
+		}
+		if projWF32, projBF32, err = dequantQ3TLinearF32(*w.SmallToMTPProj, cfg.HiddenSize, cfg.TalkerHiddenSize); err != nil {
+			return cleanup(err)
+		}
+		cp.talkerProj = projectTableRows(w.TalkerCodecEmbed, talkerVocab, cfg.TalkerHiddenSize, cfg.HiddenSize, projWF32, projBF32)
+	} else {
+		cp.talkerProj = cp.talkerRaw
+	}
+
+	for g := 0; g < sumCPCount; g++ {
+		cp.cpRawBufs[g] = q3tAllocF32(ctx, w.CPCodecEmbeds[g])
+		if g < needCPEmbeds {
+			if hasProj {
+				projected := projectTableRows(w.CPCodecEmbeds[g], cpVocabs[g], cfg.TalkerHiddenSize, cfg.HiddenSize, projWF32, projBF32)
+				cp.cpProjBufs[g] = q3tAllocF32(ctx, projected)
+			} else {
+				cp.cpProjBufs[g] = cp.cpRawBufs[g]
+			}
+		}
+	}
+
+	cp.finalNorm = q3tAllocF32(ctx, w.FinalNorm)
+	for i, lw := range w.Layers {
+		dl := &cp.layers[i]
+		dl.norm1 = q3tAllocF32(ctx, lw.InputLayernorm)
+		dl.qNorm = q3tAllocF32(ctx, lw.QNorm)
+		dl.kNorm = q3tAllocF32(ctx, lw.KNorm)
+		dl.norm2 = q3tAllocF32(ctx, lw.PostAttentionLayernorm)
+		if dl.wq, err = uploadQ3TMetalLinear(ctx, lw.QProj, cp.qDim, cfg.HiddenSize); err != nil {
+			return cleanup(err)
+		}
+		if dl.wk, err = uploadQ3TMetalLinear(ctx, lw.KProj, cp.kvDim, cfg.HiddenSize); err != nil {
+			return cleanup(err)
+		}
+		if dl.wv, err = uploadQ3TMetalLinear(ctx, lw.VProj, cp.kvDim, cfg.HiddenSize); err != nil {
+			return cleanup(err)
+		}
+		if dl.wo, err = uploadQ3TMetalLinear(ctx, lw.OProj, cfg.HiddenSize, cp.qDim); err != nil {
+			return cleanup(err)
+		}
+		if dl.wGate, err = uploadQ3TMetalLinear(ctx, lw.GateProj, cfg.IntermediateSize, cfg.HiddenSize); err != nil {
+			return cleanup(err)
+		}
+		if dl.wUp, err = uploadQ3TMetalLinear(ctx, lw.UpProj, cfg.IntermediateSize, cfg.HiddenSize); err != nil {
+			return cleanup(err)
+		}
+		if dl.wDown, err = uploadQ3TMetalLinear(ctx, lw.DownProj, cfg.HiddenSize, cfg.IntermediateSize); err != nil {
+			return cleanup(err)
+		}
+	}
+
+	maxVocab := cfg.VocabSize
+	for g := 0; g < cfg.NumSubCodes; g++ {
+		v := w.LMHeads[g].Rows
+		if v <= 0 {
+			v = cfg.VocabSize
+		}
+		cp.lmVocabs[g] = v
+		if v > maxVocab {
+			maxVocab = v
+		}
+		if cp.lmHeads[g], err = uploadQ3TMetalLinear(ctx, w.LMHeads[g], v, cfg.HiddenSize); err != nil {
+			return cleanup(err)
+		}
+	}
+
+	// Scratch buffers sized for prefill T=2 (and reused for decode T=1).
+	kvBytes := cfg.NumHiddenLayers * cp.maxSeq * cp.kvDim * 4
+	cp.kCache = q3tAllocEmpty(ctx, kvBytes)
+	cp.vCache = q3tAllocEmpty(ctx, kvBytes)
+	cp.bPastHidden = q3tAllocEmpty(ctx, cfg.TalkerHiddenSize*4)
+	cp.bX = q3tAllocEmpty(ctx, 2*cfg.HiddenSize*4)
+	cp.bXNorm = q3tAllocEmpty(ctx, 2*cfg.HiddenSize*4)
+	cp.bQ = q3tAllocEmpty(ctx, 2*cp.qDim*4)
+	cp.bK = q3tAllocEmpty(ctx, 2*cp.kvDim*4)
+	cp.bV = q3tAllocEmpty(ctx, 2*cp.kvDim*4)
+	cp.bAttn = q3tAllocEmpty(ctx, 2*cp.qDim*4)
+	cp.bO = q3tAllocEmpty(ctx, 2*cfg.HiddenSize*4)
+	cp.bGate = q3tAllocEmpty(ctx, 2*cfg.IntermediateSize*4)
+	cp.bUp = q3tAllocEmpty(ctx, 2*cfg.IntermediateSize*4)
+	cp.bDown = q3tAllocEmpty(ctx, 2*cfg.HiddenSize*4)
+	cp.bLastNorm = q3tAllocEmpty(ctx, cfg.HiddenSize*4)
+	cp.bLogits = q3tAllocEmpty(ctx, maxVocab*4)
+	cp.bOutSub = q3tAllocEmpty(ctx, cfg.NumSubCodes*4)
+	cp.bSumEmbed = q3tAllocEmpty(ctx, cfg.TalkerHiddenSize*4)
+	return cp, nil
+}
+
+func (cp *Qwen3TTSCodePredictorMetal) encodeStep(enc unsafe.Pointer, T, startPos int, invThetaLog, attnScale C.float, layerBytes int) {
+	hidden := cp.cfg.HiddenSize
+	for l := range cp.layers {
+		dl := &cp.layers[l]
+		hasN1 := 0
+		if dl.norm1 != nil {
+			hasN1 = 1
+		}
+		C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, 0, dl.norm1, cp.bXNorm, 0, C.int(T), C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasN1))
+		dl.wq.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bQ, 0, T, 0)
+		dl.wk.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bK, 0, T, 0)
+		dl.wv.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bV, 0, T, 1)
+		if dl.qNorm != nil || dl.kNorm != nil {
+			if dl.qNorm != nil {
+				C.q3t_enc_rmsnorm_ex(cp.ctx, enc, cp.bQ, 0, dl.qNorm, cp.bQ, 0, C.int(T*cp.cfg.NumAttentionHeads), C.int(cp.cfg.HeadDim), C.float(cp.cfg.RMSNormEps), 1, 0)
+			}
+			if dl.kNorm != nil {
+				C.q3t_enc_rmsnorm_ex(cp.ctx, enc, cp.bK, 0, dl.kNorm, cp.bK, 0, C.int(T*cp.cfg.NumKeyValueHeads), C.int(cp.cfg.HeadDim), C.float(cp.cfg.RMSNormEps), 1, 0)
+			}
+			C.q3t_enc_barrier(enc)
+		}
+		C.q3t_enc_rope_ex(cp.ctx, enc, cp.bQ, C.int(T), C.int(cp.cfg.NumAttentionHeads), C.int(cp.cfg.HeadDim), C.int(startPos), invThetaLog, 0)
+		C.q3t_enc_rope_ex(cp.ctx, enc, cp.bK, C.int(T), C.int(cp.cfg.NumKeyValueHeads), C.int(cp.cfg.HeadDim), C.int(startPos), invThetaLog, 1)
+		lOff := C.size_t(l * layerBytes)
+		C.q3t_enc_kv_append(cp.ctx, enc, cp.kCache, cp.vCache, lOff, cp.bK, cp.bV, C.int(startPos), C.int(T), C.int(cp.kvDim))
+		C.q3t_enc_attn(cp.ctx, enc, cp.bQ, cp.kCache, lOff, cp.vCache, lOff, cp.bAttn, C.int(startPos), C.int(T),
+			C.int(cp.cfg.NumAttentionHeads), C.int(cp.cfg.NumKeyValueHeads), C.int(cp.cfg.HeadDim), attnScale, 0)
+		dl.wo.encode(cp.ctx, enc, cp.bAttn, 0, cp.bO, 0, T)
+		C.q3t_enc_add(cp.ctx, enc, cp.bX, cp.bO, C.int(T*hidden))
+
+		hasN2 := 0
+		if dl.norm2 != nil {
+			hasN2 = 1
+		}
+		C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, 0, dl.norm2, cp.bXNorm, 0, C.int(T), C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasN2))
+		dl.wGate.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bGate, 0, T, 0)
+		dl.wUp.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bUp, 0, T, 1)
+		C.q3t_enc_swiglu(cp.ctx, enc, cp.bGate, cp.bUp, C.int(T*cp.cfg.IntermediateSize))
+		dl.wDown.encode(cp.ctx, enc, cp.bGate, 0, cp.bDown, 0, T)
+		C.q3t_enc_add(cp.ctx, enc, cp.bX, cp.bDown, C.int(T*hidden))
+	}
+}
+
+func (cp *Qwen3TTSCodePredictorMetal) PredictFrame(
+	pastHidden []float32,
+	code0 int32,
+	outSub []int32,
+	sumEmbed []float32,
+	doSample bool,
+	temperature float64,
+	topK int,
+	topP float64,
+	seed uint64,
+) error {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if cp.ctx == nil {
+		return fmt.Errorf("Qwen3TTSCodePredictorMetal is closed")
+	}
+	talkerH := cp.cfg.TalkerHiddenSize
+	hidden := cp.cfg.HiddenSize
+	if len(pastHidden) != talkerH {
+		return fmt.Errorf("PredictFrame pastHidden len=%d, want %d", len(pastHidden), talkerH)
+	}
+	if len(outSub) != cp.cfg.NumSubCodes {
+		return fmt.Errorf("PredictFrame outSub len=%d, want %d", len(outSub), cp.cfg.NumSubCodes)
+	}
+	if code0 < 0 || int(code0) >= cp.talkerVocab {
+		return fmt.Errorf("PredictFrame code0=%d out of range [0,%d)", code0, cp.talkerVocab)
+	}
+	wantSum := len(sumEmbed) > 0
+	if wantSum && len(sumEmbed) != talkerH {
+		return fmt.Errorf("PredictFrame sumEmbed len=%d, want %d", len(sumEmbed), talkerH)
+	}
+
+	// Stage initial unified-memory inputs before committing the single command buffer.
+	xSlice := unsafe.Slice((*float32)(C.q3t_buf_contents(cp.bX)), 2*hidden)
+	if cp.hasProj {
+		copy(unsafe.Slice((*float32)(C.q3t_buf_contents(cp.bPastHidden)), talkerH), pastHidden)
+	} else {
+		copy(xSlice[:hidden], pastHidden)
+	}
+	c0 := int(code0)
+	copy(xSlice[hidden:2*hidden], cp.talkerProj[c0*hidden:(c0+1)*hidden])
+	if wantSum {
+		copy(unsafe.Slice((*float32)(C.q3t_buf_contents(cp.bSumEmbed)), talkerH), cp.talkerRaw[c0*talkerH:(c0+1)*talkerH])
+	}
+
+	doS := 0
+	invTemp := C.float(0)
+	if doSample && temperature > 0 {
+		doS = 1
+		invTemp = C.float(1.0 / temperature)
+	}
+	topPF := C.float(topP)
+	seedLo := C.uint(seed & 0xffffffff)
+	seedHi := C.uint(seed >> 32)
+	invThetaLog := C.float(math.Log(cp.cfg.RopeTheta))
+	attnScale := C.float(1.0 / math.Sqrt(float64(cp.cfg.HeadDim)))
+	layerBytes := cp.maxSeq * cp.kvDim * 4
+	hasFN := 0
+	if cp.finalNorm != nil {
+		hasFN = 1
+	}
+
+	cb := C.q3t_cmd_begin(cp.ctx)
+	enc := C.q3t_enc_begin(cb)
+
+	// Project pastHidden on GPU if SmallToMTPProj is present (writes token 0 of bX).
+	if cp.hasProj {
+		cp.proj.encode(cp.ctx, enc, cp.bPastHidden, 0, cp.bX, 0, 1)
+	}
+
+	// Step 0: prefill T=2 -> finalNorm(tok 1) -> LMHead[0] -> sample outSub[0].
+	cp.encodeStep(enc, 2, 0, invThetaLog, attnScale, layerBytes)
+	C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, C.size_t(hidden*4), cp.finalNorm, cp.bLastNorm, 0, 1, C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasFN))
+	cp.lmHeads[0].encode(cp.ctx, enc, cp.bLastNorm, 0, cp.bLogits, 0, 1)
+	C.q3t_enc_sample(cp.ctx, enc, cp.bLogits, cp.bOutSub, C.int(cp.lmVocabs[0]), 0, C.int(doS), invTemp, C.int(topK), topPF, seedLo, seedHi)
+
+	// Steps 1..NumSubCodes-1: fused embed lookup (+ raw sumEmbed accum) -> decode T=1 -> LMHead[g] -> sample outSub[g].
+	for g := 1; g < cp.cfg.NumSubCodes; g++ {
+		prev := g - 1
+		var rawBuf unsafe.Pointer
+		rawVocab := 0
+		doSum := 0
+		if wantSum && prev < cp.sumCPCount {
+			rawBuf = cp.cpRawBufs[prev]
+			rawVocab = cp.cpVocabs[prev]
+			doSum = 1
+		}
+		C.q3t_enc_cp_embed_step(
+			cp.ctx, enc,
+			cp.bOutSub, C.int(prev),
+			cp.cpProjBufs[prev], cp.bX, C.int(cp.cpVocabs[prev]), C.int(hidden), 1,
+			rawBuf, cp.bSumEmbed, C.int(rawVocab), C.int(talkerH), C.int(doSum),
+		)
+		cp.encodeStep(enc, 1, g+1, invThetaLog, attnScale, layerBytes)
+		C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, 0, cp.finalNorm, cp.bLastNorm, 0, 1, C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasFN))
+		cp.lmHeads[g].encode(cp.ctx, enc, cp.bLastNorm, 0, cp.bLogits, 0, 1)
+		C.q3t_enc_sample(cp.ctx, enc, cp.bLogits, cp.bOutSub, C.int(cp.lmVocabs[g]), C.int(g), C.int(doS), invTemp, C.int(topK), topPF, seedLo, seedHi)
+	}
+
+	// Accumulate final raw CP embedding into sumEmbed if present.
+	lastIdx := cp.cfg.NumSubCodes - 1
+	if wantSum && lastIdx < cp.sumCPCount {
+		C.q3t_enc_cp_embed_step(
+			cp.ctx, enc,
+			cp.bOutSub, C.int(lastIdx),
+			nil, nil, 0, 0, 0,
+			cp.cpRawBufs[lastIdx], cp.bSumEmbed, C.int(cp.cpVocabs[lastIdx]), C.int(talkerH), 1,
+		)
+	}
+
+	var failure *C.char
+	if C.q3t_cmd_commit_wait(enc, cb, &failure) != 0 {
+		return q3tMetalErr(failure)
+	}
+	copy(outSub, unsafe.Slice((*int32)(C.q3t_buf_contents(cp.bOutSub)), cp.cfg.NumSubCodes))
+	if wantSum {
+		copy(sumEmbed, unsafe.Slice((*float32)(C.q3t_buf_contents(cp.bSumEmbed)), talkerH))
+	}
+	return nil
+}
+
+func (cp *Qwen3TTSCodePredictorMetal) Close() error {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if cp.ctx == nil {
+		return nil
+	}
+	for _, p := range []unsafe.Pointer{
+		cp.kCache, cp.vCache, cp.bPastHidden, cp.bX, cp.bXNorm,
+		cp.bQ, cp.bK, cp.bV, cp.bAttn, cp.bO,
+		cp.bGate, cp.bUp, cp.bDown, cp.bLastNorm,
+		cp.bLogits, cp.bOutSub, cp.bSumEmbed, cp.finalNorm,
+	} {
+		C.q3t_rel(p)
+	}
+	cp.proj.release()
+	if cp.hasProj {
+		for _, p := range cp.cpProjBufs {
+			C.q3t_rel(p)
+		}
+	}
+	for _, p := range cp.cpRawBufs {
+		C.q3t_rel(p)
+	}
+	for i := range cp.lmHeads {
+		cp.lmHeads[i].release()
+	}
+	for i := range cp.layers {
+		dl := &cp.layers[i]
+		C.q3t_rel(dl.norm1)
+		C.q3t_rel(dl.qNorm)
+		C.q3t_rel(dl.kNorm)
+		C.q3t_rel(dl.norm2)
+		dl.wq.release()
+		dl.wk.release()
+		dl.wv.release()
+		dl.wo.release()
+		dl.wGate.release()
+		dl.wUp.release()
+		dl.wDown.release()
+	}
+	C.q3t_ctx_close(cp.ctx)
+	cp.ctx = nil
 	return nil
 }

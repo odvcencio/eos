@@ -70,16 +70,55 @@ func (c *metalCodec12Hz) Close() error {
 	return nil
 }
 
+func embedToF32(e EmbeddingWeight) []float32 {
+	n := e.Vocab * e.Dim
+	if len(e.F32) == n {
+		return e.F32
+	}
+	out := make([]float32, n)
+	for i := 0; i < n && i < len(e.BF16); i++ {
+		out[i] = bf16ToFloat32(e.BF16[i])
+	}
+	return out
+}
+
+func resolveLinearGroupSize(w LinearWeight) int {
+	if w.GroupSize > 0 {
+		return w.GroupSize
+	}
+	return w.Cols
+}
+
 func toMetalLinear(w LinearWeight) metal.Qwen3TTSDecoderLinear {
-	if w.Quant == QuantQ8 && len(w.Q8) == w.Rows*w.Cols && len(w.Q8Scale) == w.Rows {
-		return metal.Qwen3TTSDecoderLinear{
-			Rows:      w.Rows,
-			Cols:      w.Cols,
-			Format:    "q8",
-			GroupSize: w.Cols,
-			Q8:        w.Q8,
-			Scales:    w.Q8Scale,
-			Bias:      w.Bias,
+	gs := resolveLinearGroupSize(w)
+	if w.Cols > 0 && gs > 0 {
+		groupsPerRow := (w.Cols + gs - 1) / gs
+		if w.Quant == QuantQ4 {
+			bytesPerRow := (w.Cols + 1) >> 1
+			if len(w.Q4) == w.Rows*bytesPerRow && len(w.Q4Scale) == w.Rows*groupsPerRow {
+				return metal.Qwen3TTSDecoderLinear{
+					Rows:      w.Rows,
+					Cols:      w.Cols,
+					Format:    "q4",
+					GroupSize: gs,
+					Q4:        w.Q4,
+					Scales:    w.Q4Scale,
+					Bias:      w.Bias,
+				}
+			}
+		}
+		if w.Quant == QuantQ8 {
+			if len(w.Q8) == w.Rows*w.Cols && len(w.Q8Scale) == w.Rows*groupsPerRow {
+				return metal.Qwen3TTSDecoderLinear{
+					Rows:      w.Rows,
+					Cols:      w.Cols,
+					Format:    "q8",
+					GroupSize: gs,
+					Q8:        w.Q8,
+					Scales:    w.Q8Scale,
+					Bias:      w.Bias,
+				}
+			}
 		}
 	}
 	return metal.Qwen3TTSDecoderLinear{
@@ -260,39 +299,57 @@ func (e *Engine) EnableMetal() error {
 		return fmt.Errorf("init Metal Talker: %w", err)
 	}
 
-	cpMaxSeq := max(cpc.NumCodeGroups+8, 32)
-	cpDec, err := metal.NewQwen3TTSDecoderMetal(
-		metal.Qwen3TTSDecoderConfig{
-			VocabSize:             0,
-			HiddenSize:            cpc.HiddenSize,
-			IntermediateSize:      cpc.IntermediateSize,
-			NumHiddenLayers:       cpc.NumHiddenLayers,
-			NumAttentionHeads:     cpc.NumAttentionHeads,
-			NumKeyValueHeads:      cpc.NumKeyValueHeads,
-			HeadDim:               cpc.HeadDim,
-			MaxPositionEmbeddings: cpMaxSeq,
-			RMSNormEps:            float32(cpc.RMSNormEps),
-			RopeTheta:             cpc.RopeTheta,
+	nSub := cpc.NumCodeGroups - 1
+	cpEmbeds := make([][]float32, len(cpw.CodecEmbedding))
+	for i, emb := range cpw.CodecEmbedding {
+		cpEmbeds[i] = embedToF32(emb)
+	}
+	lmHeads := make([]metal.Qwen3TTSDecoderLinear, len(cpw.LMHead))
+	for i, head := range cpw.LMHead {
+		lmHeads[i] = toMetalLinear(head)
+	}
+	var smallProj *metal.Qwen3TTSDecoderLinear
+	if cpw.SmallToMTPProj != nil {
+		p := toMetalLinear(*cpw.SmallToMTPProj)
+		smallProj = &p
+	}
+	cpFast, err := metal.NewQwen3TTSCodePredictorMetal(
+		metal.Qwen3TTSCodePredictorConfig{
+			TalkerHiddenSize:  tw.TalkerHiddenDim,
+			HiddenSize:        cpc.HiddenSize,
+			IntermediateSize:  cpc.IntermediateSize,
+			NumHiddenLayers:   cpc.NumHiddenLayers,
+			NumAttentionHeads: cpc.NumAttentionHeads,
+			NumKeyValueHeads:  cpc.NumKeyValueHeads,
+			HeadDim:           cpc.HeadDim,
+			VocabSize:         cpc.VocabSize,
+			NumSubCodes:       nSub,
+			RMSNormEps:        float32(cpc.RMSNormEps),
+			RopeTheta:         cpc.RopeTheta,
 		},
-		metal.Qwen3TTSDecoderWeights{
-			Layers:    toMetalLayers(cpw.Layers),
-			FinalNorm: cpw.FinalNorm,
+		metal.Qwen3TTSCodePredictorWeights{
+			TalkerCodecEmbed: embedToF32(tw.CodecEmbedding),
+			CPCodecEmbeds:    cpEmbeds,
+			SmallToMTPProj:   smallProj,
+			Layers:           toMetalLayers(cpw.Layers),
+			FinalNorm:        cpw.FinalNorm,
+			LMHeads:          lmHeads,
 		},
 	)
 	if err != nil {
 		_ = talkerDec.Close()
-		return fmt.Errorf("init Metal CodePredictor: %w", err)
+		return fmt.Errorf("init Metal 1-CB CodePredictor: %w", err)
 	}
 
 	codecMtl, err := metal.NewQwen3TTSCodec12HzMetal(toMetalCodecWeights(&e.weights.Codec))
 	if err != nil {
-		_ = cpDec.Close()
+		_ = cpFast.Close()
 		_ = talkerDec.Close()
 		return fmt.Errorf("init Metal Codec12Hz: %w", err)
 	}
 
 	e.SetTalkerBackend(&metalDecoderStepper{dec: talkerDec}, "metal")
-	e.SetCodePredictorBackend(&metalDecoderStepper{dec: cpDec})
+	e.SetCodePredictorFastPath(cpFast)
 	e.SetCodecBackend(&metalCodec12Hz{codec: codecMtl})
 	return nil
 }

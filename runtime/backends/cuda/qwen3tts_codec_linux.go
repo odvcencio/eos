@@ -338,8 +338,14 @@ func NewQwen3TTSCodec12HzCUDA(deviceID int, w Qwen3TTSCodec12HzWeights) (_ *Qwen
 		if len(src.Alpha) != ch || len(src.Beta) != ch {
 			return fmt.Errorf("qwen3tts codec: snakebeta len=(%d,%d), want %d", len(src.Alpha), len(src.Beta), ch)
 		}
-		addSlice(&dst.alpha, src.Alpha)
-		addSlice(&dst.beta, src.Beta)
+		expAlpha := make([]float32, ch)
+		invExpBeta := make([]float32, ch)
+		for i := 0; i < ch; i++ {
+			expAlpha[i] = float32(math.Exp(float64(src.Alpha[i])))
+			invExpBeta[i] = float32(1.0 / (math.Exp(float64(src.Beta[i])) + 1e-9))
+		}
+		addSlice(&dst.alpha, expAlpha)
+		addSlice(&dst.beta, invExpBeta)
 		return nil
 	}
 
@@ -647,6 +653,9 @@ func (c *Qwen3TTSCodec12HzCUDA) launchConvTrans(d q3tConvTransDev, x, out uint64
 
 func (c *Qwen3TTSCodec12HzCUDA) launchSnake(s q3tSnakeDev, x, out uint64, ch, T int) error {
 	total := ch * T
+	if (T&3) == 0 && (x&15) == 0 && (out&15) == 0 {
+		total = ch * (T >> 2)
+	}
 	c32, t32 := int32(ch), int32(T)
 	return c.launch3D(c.snakeBetaFn, (total+255)/256, 1, 1, 256, 1,
 		unsafe.Pointer(&x), unsafe.Pointer(&s.alpha), unsafe.Pointer(&s.beta), unsafe.Pointer(&out),

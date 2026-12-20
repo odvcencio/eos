@@ -76,10 +76,17 @@
     "headers": {}
   },
   "qwen3tts_codec.ptx.gz": {
-    "ptx_gz_sha256": "639a30e91b7b959fa7ec28cf38f59e2b4c75f7da89d92299223b8bcaeaad9622",
-    "ptx_sha256": "b4a1ebaa8f6bed31e5df748c45bc1daf17c0f8b99849e89c52bbb6d476a0cd03",
+    "ptx_gz_sha256": "250346ba7fa151b46948fc40fafbb3d4dc6d5398cef33b58169946f2928ae8ee",
+    "ptx_sha256": "9efec7bfb28146ab40d26dc7ad217d4760dd37845c2f5818822f2b8c57596861",
     "source": "qwen3tts_codec.cu",
-    "source_sha256": "82275fbfef7901df3074c69971bdaaa10c37ca7662b85d15792b68c8add66c0b",
+    "source_sha256": "3c56cf9ce105ffb56d57097220d96bd4c9510981fe1d479281c0078cedd4d0e0",
+    "headers": {}
+  },
+  "qwen3tts_codepred.ptx.gz": {
+    "ptx_gz_sha256": "0b0886d406ce44c769d8918e9112c7c0fa1b51350923aa79fdf057cdb06d5338",
+    "ptx_sha256": "885a4c56d1092ccc002f8e94029cb73c71c744d8125ef5176171c8de3e979495",
+    "source": "qwen3tts_codepred.cu",
+    "source_sha256": "d559bb55a2be8ff43ccf03ee9b8156d71192fbe1d896acde1f8546aaef8a76a4",
     "headers": {}
   },
   "recurrent_moe_dflash.ptx.gz": {

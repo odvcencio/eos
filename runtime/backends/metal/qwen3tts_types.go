@@ -96,6 +96,69 @@ type Qwen3TTSKVSnapshot struct {
 	V      []float32
 }
 
+// Qwen3TTSCodePredictorConfig configures the 1-command-buffer Metal Qwen3-TTS CodePredictor.
+type Qwen3TTSCodePredictorConfig struct {
+	TalkerHiddenSize  int
+	HiddenSize        int
+	IntermediateSize  int
+	NumHiddenLayers   int
+	NumAttentionHeads int
+	NumKeyValueHeads  int
+	HeadDim           int
+	VocabSize         int
+	NumSubCodes       int
+	RMSNormEps        float32
+	RopeTheta         float64
+}
+
+func (c Qwen3TTSCodePredictorConfig) withDefaults() Qwen3TTSCodePredictorConfig {
+	if c.TalkerHiddenSize <= 0 {
+		c.TalkerHiddenSize = c.HiddenSize
+	}
+	if c.NumKeyValueHeads <= 0 {
+		c.NumKeyValueHeads = c.NumAttentionHeads
+	}
+	if c.HeadDim <= 0 && c.NumAttentionHeads > 0 {
+		c.HeadDim = c.HiddenSize / c.NumAttentionHeads
+	}
+	if c.RMSNormEps <= 0 {
+		c.RMSNormEps = 1e-6
+	}
+	if c.RopeTheta <= 0 {
+		c.RopeTheta = 10000.0
+	}
+	return c
+}
+
+func (c Qwen3TTSCodePredictorConfig) validate() error {
+	if c.TalkerHiddenSize <= 0 || c.HiddenSize <= 0 || c.IntermediateSize <= 0 || c.NumHiddenLayers <= 0 || c.NumAttentionHeads <= 0 {
+		return fmt.Errorf("qwen3tts metal code_predictor: invalid config dims")
+	}
+	if c.NumKeyValueHeads <= 0 || c.NumAttentionHeads%c.NumKeyValueHeads != 0 {
+		return fmt.Errorf("qwen3tts metal code_predictor: invalid heads q=%d kv=%d", c.NumAttentionHeads, c.NumKeyValueHeads)
+	}
+	if c.HeadDim <= 0 || c.HeadDim%2 != 0 || c.HeadDim > 256 {
+		return fmt.Errorf("qwen3tts metal code_predictor: HeadDim=%d must be even and <= 256", c.HeadDim)
+	}
+	if c.VocabSize <= 0 || c.NumSubCodes <= 0 {
+		return fmt.Errorf("qwen3tts metal code_predictor: invalid vocab=%d numSubCodes=%d", c.VocabSize, c.NumSubCodes)
+	}
+	return nil
+}
+
+// Qwen3TTSCodePredictorLayerWeights aliases Qwen3TTSDecoderLayerWeights.
+type Qwen3TTSCodePredictorLayerWeights = Qwen3TTSDecoderLayerWeights
+
+// Qwen3TTSCodePredictorWeights holds all weights for Qwen3TTSCodePredictorMetal.
+type Qwen3TTSCodePredictorWeights struct {
+	TalkerCodecEmbed []float32
+	CPCodecEmbeds    [][]float32 // len == NumSubCodes (or NumSubCodes-1); add all available to sumEmbed
+	SmallToMTPProj   *Qwen3TTSDecoderLinear
+	Layers           []Qwen3TTSDecoderLayerWeights
+	FinalNorm        []float32
+	LMHeads          []Qwen3TTSDecoderLinear
+}
+
 // Qwen3TTSCodec12HzConfig describes the Qwen3-TTS 12Hz (TokenizerV2) waveform decoder geometry.
 type Qwen3TTSCodec12HzConfig struct {
 	NumQuantizers     int

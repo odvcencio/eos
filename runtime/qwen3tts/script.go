@@ -172,6 +172,16 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 			takes = 1
 		}
 
+		firstChunk := opts.FirstChunkFrames
+		chunkFrames := opts.ChunkFrames
+		if chunkFrames <= 0 {
+			// Offline batch rendering defaults to single-pass decode to avoid overlap work.
+			chunkFrames = DefaultBatchChunkFrames
+			if firstChunk <= 0 {
+				firstChunk = chunkFrames
+			}
+		}
+
 		for take := 0; take < takes; take++ {
 			seed := seedBase + uint64(take)
 			req := SynthesisRequest{
@@ -185,8 +195,8 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 				TopP:              topP,
 				Seed:              seed,
 				MaxNewTokens:      opts.MaxNewTokens,
-				FirstChunkFrames:  opts.FirstChunkFrames,
-				ChunkFrames:       opts.ChunkFrames,
+				FirstChunkFrames:  firstChunk,
+				ChunkFrames:       chunkFrames,
 				LeftContextFrames: opts.LeftContextFrames,
 			}
 			pcm, _, stats, err := engine.Synthesize(ctx, req)

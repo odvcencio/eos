@@ -17,6 +17,10 @@ const (
 	QuantF32  QuantMode = "f32"
 	QuantBF16 QuantMode = "bf16"
 	QuantQ8   QuantMode = "q8"
+	QuantQ4   QuantMode = "q4"
+
+	// DefaultQuantGroupSize is the symmetric quantization group size for Q8 and Q4 weights.
+	DefaultQuantGroupSize = 64
 )
 
 // ParseQuantMode parses a CLI/API quantization flag value.
@@ -28,21 +32,26 @@ func ParseQuantMode(s string) (QuantMode, error) {
 		return QuantBF16, nil
 	case "q8", "int8":
 		return QuantQ8, nil
+	case "q4", "int4":
+		return QuantQ4, nil
 	default:
-		return "", fmt.Errorf("unsupported quant mode %q (want q8, bf16, or f32)", s)
+		return "", fmt.Errorf("unsupported quant mode %q (want q4, q8, bf16, or f32)", s)
 	}
 }
 
 // LinearWeight stores a 2D weight matrix [Rows, Cols] (row-major) with optional Bias [Rows].
 type LinearWeight struct {
-	Rows    int
-	Cols    int
-	Quant   QuantMode
-	F32     []float32
-	BF16    []uint16
-	Q8      []int8
-	Q8Scale []float32 // per-row symmetric scale: real ≈ float32(q) * Q8Scale[row]
-	Bias    []float32
+	Rows      int
+	Cols      int
+	Quant     QuantMode
+	GroupSize int       // group size for Q8/Q4 (defaults to DefaultQuantGroupSize, or Cols if Cols < 64)
+	F32       []float32 // FP32 weights [Rows * Cols]
+	BF16      []uint16  // BF16 weights [Rows * Cols]
+	Q8        []int8    // symmetric int8 weights [Rows * Cols]
+	Q8Scale   []float32 // [Rows * groupsPerRow] (or legacy [Rows] when GroupSize == 0)
+	Q4        []byte    // packed 4-bit weights [Rows * ((Cols + 1) >> 1)]; low=even, high=odd, nibble=q+8
+	Q4Scale   []float32 // [Rows * groupsPerRow]
+	Bias      []float32
 }
 
 // NewLinearWeightF32 wraps an FP32 row-major matrix [rows, cols] and optional bias.
@@ -56,49 +65,205 @@ func NewLinearWeightF32(rows, cols int, weight, bias []float32) LinearWeight {
 	}
 }
 
+func effectiveGroupSize(cols, gs int) int {
+	if cols <= 0 {
+		return 0
+	}
+	if gs <= 0 {
+		gs = DefaultQuantGroupSize
+	}
+	if cols < gs {
+		return cols
+	}
+	return gs
+}
+
+func q8Layout(w *LinearWeight) (gs, gpr int) {
+	if w.Cols <= 0 {
+		return 0, 0
+	}
+	if w.GroupSize > 0 {
+		gs = w.GroupSize
+		gpr = (w.Cols + gs - 1) / gs
+		if len(w.Q8Scale) == w.Rows*gpr {
+			return gs, gpr
+		}
+	}
+	return w.Cols, 1
+}
+
+func q4Layout(w *LinearWeight) (gs, gpr, bpr int) {
+	if w.Cols <= 0 {
+		return 0, 0, 0
+	}
+	gs = effectiveGroupSize(w.Cols, w.GroupSize)
+	gpr = (w.Cols + gs - 1) / gs
+	bpr = (w.Cols + 1) >> 1
+	return gs, gpr, bpr
+}
+
+func fastRoundClamp(x float32, hi int32) int32 {
+	fhi := float32(hi)
+	if x >= fhi {
+		return hi
+	}
+	if x <= -fhi {
+		return -hi
+	}
+	if x >= 0 {
+		return int32(x + 0.5)
+	}
+	return int32(x - 0.5)
+}
+
+func quantizeGroupQ8(src []float32, dst []int8) float32 {
+	var maxAbs float32
+	for _, v := range src {
+		av := v
+		if av < 0 {
+			av = -av
+		}
+		if av > maxAbs {
+			maxAbs = av
+		}
+	}
+	if maxAbs == 0 {
+		clear(dst)
+		return 0
+	}
+	scale := maxAbs / 127.0
+	inv := 127.0 / maxAbs
+	for c, v := range src {
+		dst[c] = int8(fastRoundClamp(v*inv, 127))
+	}
+	return scale
+}
+
+func quantizeGroupQ4(src []float32, dstRow []byte, c0 int) float32 {
+	var maxAbs float32
+	for _, v := range src {
+		av := v
+		if av < 0 {
+			av = -av
+		}
+		if av > maxAbs {
+			maxAbs = av
+		}
+	}
+	n := len(src)
+	if maxAbs == 0 {
+		c := 0
+		if c < n && (c0+c)&1 == 1 {
+			idx := (c0 + c) >> 1
+			dstRow[idx] = (dstRow[idx] & 0x0F) | (8 << 4)
+			c++
+		}
+		for ; c+1 < n; c += 2 {
+			dstRow[(c0+c)>>1] = 0x88
+		}
+		if c < n {
+			dstRow[(c0+c)>>1] = 8
+		}
+		return 0
+	}
+	scale := maxAbs / 7.0
+	inv := 7.0 / maxAbs
+	c := 0
+	if c < n && (c0+c)&1 == 1 {
+		idx := (c0 + c) >> 1
+		q := byte(fastRoundClamp(src[c]*inv, 7) + 8)
+		dstRow[idx] = (dstRow[idx] & 0x0F) | (q << 4)
+		c++
+	}
+	for ; c+1 < n; c += 2 {
+		q0 := byte(fastRoundClamp(src[c]*inv, 7) + 8)
+		q1 := byte(fastRoundClamp(src[c+1]*inv, 7) + 8)
+		dstRow[(c0+c)>>1] = q0 | (q1 << 4)
+	}
+	if c < n {
+		q0 := byte(fastRoundClamp(src[c]*inv, 7) + 8)
+		dstRow[(c0+c)>>1] = q0
+	}
+	return scale
+}
+
 // QuantizeLinearF32 converts an FP32 row-major weight matrix into the requested QuantMode.
 func QuantizeLinearF32(rows, cols int, weight, bias []float32, mode QuantMode) LinearWeight {
 	switch mode {
 	case QuantQ8:
+		gs := effectiveGroupSize(cols, DefaultQuantGroupSize)
+		gpr := 0
+		if gs > 0 {
+			gpr = (cols + gs - 1) / gs
+		}
 		q := make([]int8, rows*cols)
-		scales := make([]float32, rows)
+		scales := make([]float32, rows*gpr)
 		parallelRows(rows, cols, func(start, end int) {
 			for r := start; r < end; r++ {
 				row := weight[r*cols : (r+1)*cols]
-				var maxAbs float32
-				for _, v := range row {
-					av := v
-					if av < 0 {
-						av = -av
-					}
-					if av > maxAbs {
-						maxAbs = av
-					}
-				}
-				var scale, inv float32
-				if maxAbs > 0 {
-					scale = maxAbs / 127.0
-					inv = 127.0 / maxAbs
-				}
-				scales[r] = scale
 				dst := q[r*cols : (r+1)*cols]
-				for c, v := range row {
-					scaled := math.Round(float64(v * inv))
-					if scaled > 127 {
-						scaled = 127
-					} else if scaled < -127 {
-						scaled = -127
+				sRow := scales[r*gpr : (r+1)*gpr]
+				for g := 0; g < gpr; g++ {
+					c0 := g * gs
+					c1 := c0 + gs
+					if c1 > cols {
+						c1 = cols
 					}
-					dst[c] = int8(scaled)
+					sRow[g] = quantizeGroupQ8(row[c0:c1], dst[c0:c1])
 				}
 			}
 		})
-		return LinearWeight{Rows: rows, Cols: cols, Quant: QuantQ8, Q8: q, Q8Scale: scales, Bias: bias}
+		return LinearWeight{
+			Rows:      rows,
+			Cols:      cols,
+			Quant:     QuantQ8,
+			GroupSize: gs,
+			Q8:        q,
+			Q8Scale:   scales,
+			Bias:      bias,
+		}
+	case QuantQ4:
+		gs := effectiveGroupSize(cols, DefaultQuantGroupSize)
+		gpr := 0
+		if gs > 0 {
+			gpr = (cols + gs - 1) / gs
+		}
+		bpr := (cols + 1) >> 1
+		q := make([]byte, rows*bpr)
+		scales := make([]float32, rows*gpr)
+		parallelRows(rows, cols, func(start, end int) {
+			for r := start; r < end; r++ {
+				row := weight[r*cols : (r+1)*cols]
+				dstRow := q[r*bpr : (r+1)*bpr]
+				sRow := scales[r*gpr : (r+1)*gpr]
+				for g := 0; g < gpr; g++ {
+					c0 := g * gs
+					c1 := c0 + gs
+					if c1 > cols {
+						c1 = cols
+					}
+					sRow[g] = quantizeGroupQ4(row[c0:c1], dstRow, c0)
+				}
+			}
+		})
+		return LinearWeight{
+			Rows:      rows,
+			Cols:      cols,
+			Quant:     QuantQ4,
+			GroupSize: gs,
+			Q4:        q,
+			Q4Scale:   scales,
+			Bias:      bias,
+		}
 	case QuantBF16:
 		b := make([]uint16, len(weight))
-		for i, v := range weight {
-			b[i] = float32ToBF16(v)
-		}
+		parallelRows(rows, cols, func(start, end int) {
+			off0 := start * cols
+			off1 := end * cols
+			for i := off0; i < off1; i++ {
+				b[i] = float32ToBF16(weight[i])
+			}
+		})
 		return LinearWeight{Rows: rows, Cols: cols, Quant: QuantBF16, BF16: b, Bias: bias}
 	default:
 		return NewLinearWeightF32(rows, cols, weight, bias)
@@ -112,24 +277,98 @@ func (w *LinearWeight) MatVec(dst, x []float32) {
 	parallelRows(rows, cols, func(start, end int) {
 		switch w.Quant {
 		case QuantQ8:
+			gs, gpr := q8Layout(w)
+			if gpr == 1 {
+				for r := start; r < end; r++ {
+					row := w.Q8[r*cols : (r+1)*cols]
+					var sum float32
+					c := 0
+					for ; c+3 < cols; c += 4 {
+						sum += float32(row[c])*x[c] +
+							float32(row[c+1])*x[c+1] +
+							float32(row[c+2])*x[c+2] +
+							float32(row[c+3])*x[c+3]
+					}
+					for ; c < cols; c++ {
+						sum += float32(row[c]) * x[c]
+					}
+					val := sum * w.Q8Scale[r]
+					if hasBias {
+						val += w.Bias[r]
+					}
+					dst[r] = val
+				}
+				return
+			}
 			for r := start; r < end; r++ {
 				row := w.Q8[r*cols : (r+1)*cols]
+				sRow := w.Q8Scale[r*gpr : (r+1)*gpr]
 				var sum float32
-				c := 0
-				for ; c+3 < cols; c += 4 {
-					sum += float32(row[c])*x[c] +
-						float32(row[c+1])*x[c+1] +
-						float32(row[c+2])*x[c+2] +
-						float32(row[c+3])*x[c+3]
+				for g := 0; g < gpr; g++ {
+					c0 := g * gs
+					c1 := c0 + gs
+					if c1 > cols {
+						c1 = cols
+					}
+					var gSum float32
+					c := c0
+					for ; c+3 < c1; c += 4 {
+						gSum += float32(row[c])*x[c] +
+							float32(row[c+1])*x[c+1] +
+							float32(row[c+2])*x[c+2] +
+							float32(row[c+3])*x[c+3]
+					}
+					for ; c < c1; c++ {
+						gSum += float32(row[c]) * x[c]
+					}
+					sum += gSum * sRow[g]
 				}
-				for ; c < cols; c++ {
-					sum += float32(row[c]) * x[c]
-				}
-				val := sum * w.Q8Scale[r]
 				if hasBias {
-					val += w.Bias[r]
+					sum += w.Bias[r]
 				}
-				dst[r] = val
+				dst[r] = sum
+			}
+		case QuantQ4:
+			gs, gpr, bpr := q4Layout(w)
+			for r := start; r < end; r++ {
+				rowBytes := w.Q4[r*bpr : (r+1)*bpr]
+				sRow := w.Q4Scale[r*gpr : (r+1)*gpr]
+				var sum float32
+				for g := 0; g < gpr; g++ {
+					c0 := g * gs
+					c1 := c0 + gs
+					if c1 > cols {
+						c1 = cols
+					}
+					var gSum float32
+					c := c0
+					if c < c1 && c&1 == 1 {
+						gSum += float32(int32(rowBytes[c>>1]>>4)-8) * x[c]
+						c++
+					}
+					for ; c+3 < c1; c += 4 {
+						bi := c >> 1
+						b0 := rowBytes[bi]
+						b1 := rowBytes[bi+1]
+						gSum += float32(int32(b0&0x0F)-8)*x[c] +
+							float32(int32(b0>>4)-8)*x[c+1] +
+							float32(int32(b1&0x0F)-8)*x[c+2] +
+							float32(int32(b1>>4)-8)*x[c+3]
+					}
+					for ; c+1 < c1; c += 2 {
+						b := rowBytes[c>>1]
+						gSum += float32(int32(b&0x0F)-8)*x[c] +
+							float32(int32(b>>4)-8)*x[c+1]
+					}
+					if c < c1 {
+						gSum += float32(int32(rowBytes[c>>1]&0x0F)-8) * x[c]
+					}
+					sum += gSum * sRow[g]
+				}
+				if hasBias {
+					sum += w.Bias[r]
+				}
+				dst[r] = sum
 			}
 		case QuantBF16:
 			for r := start; r < end; r++ {
@@ -171,28 +410,124 @@ func (w *LinearWeight) MatMul(dst, x []float32, seqLen int) {
 	}
 	hasBias := len(w.Bias) == rows
 	parallelRows(rows, cols*seqLen, func(start, end int) {
-		for t := 0; t < seqLen; t++ {
-			xt := x[t*cols : (t+1)*cols]
-			dt := dst[t*rows : (t+1)*rows]
-			switch w.Quant {
-			case QuantQ8:
+		switch w.Quant {
+		case QuantQ8:
+			gs, gpr := q8Layout(w)
+			for t := 0; t < seqLen; t++ {
+				xt := x[t*cols : (t+1)*cols]
+				dt := dst[t*rows : (t+1)*rows]
+				if gpr == 1 {
+					for r := start; r < end; r++ {
+						row := w.Q8[r*cols : (r+1)*cols]
+						var sum float32
+						c := 0
+						for ; c+3 < cols; c += 4 {
+							sum += float32(row[c])*xt[c] +
+								float32(row[c+1])*xt[c+1] +
+								float32(row[c+2])*xt[c+2] +
+								float32(row[c+3])*xt[c+3]
+						}
+						for ; c < cols; c++ {
+							sum += float32(row[c]) * xt[c]
+						}
+						val := sum * w.Q8Scale[r]
+						if hasBias {
+							val += w.Bias[r]
+						}
+						dt[r] = val
+					}
+					continue
+				}
 				for r := start; r < end; r++ {
 					row := w.Q8[r*cols : (r+1)*cols]
+					sRow := w.Q8Scale[r*gpr : (r+1)*gpr]
 					var sum float32
-					for c := 0; c < cols; c++ {
-						sum += float32(row[c]) * xt[c]
+					for g := 0; g < gpr; g++ {
+						c0 := g * gs
+						c1 := c0 + gs
+						if c1 > cols {
+							c1 = cols
+						}
+						var gSum float32
+						c := c0
+						for ; c+3 < c1; c += 4 {
+							gSum += float32(row[c])*xt[c] +
+								float32(row[c+1])*xt[c+1] +
+								float32(row[c+2])*xt[c+2] +
+								float32(row[c+3])*xt[c+3]
+						}
+						for ; c < c1; c++ {
+							gSum += float32(row[c]) * xt[c]
+						}
+						sum += gSum * sRow[g]
 					}
-					val := sum * w.Q8Scale[r]
 					if hasBias {
-						val += w.Bias[r]
+						sum += w.Bias[r]
 					}
-					dt[r] = val
+					dt[r] = sum
 				}
-			case QuantBF16:
+			}
+		case QuantQ4:
+			gs, gpr, bpr := q4Layout(w)
+			for t := 0; t < seqLen; t++ {
+				xt := x[t*cols : (t+1)*cols]
+				dt := dst[t*rows : (t+1)*rows]
+				for r := start; r < end; r++ {
+					rowBytes := w.Q4[r*bpr : (r+1)*bpr]
+					sRow := w.Q4Scale[r*gpr : (r+1)*gpr]
+					var sum float32
+					for g := 0; g < gpr; g++ {
+						c0 := g * gs
+						c1 := c0 + gs
+						if c1 > cols {
+							c1 = cols
+						}
+						var gSum float32
+						c := c0
+						if c < c1 && c&1 == 1 {
+							gSum += float32(int32(rowBytes[c>>1]>>4)-8) * xt[c]
+							c++
+						}
+						for ; c+3 < c1; c += 4 {
+							bi := c >> 1
+							b0 := rowBytes[bi]
+							b1 := rowBytes[bi+1]
+							gSum += float32(int32(b0&0x0F)-8)*xt[c] +
+								float32(int32(b0>>4)-8)*xt[c+1] +
+								float32(int32(b1&0x0F)-8)*xt[c+2] +
+								float32(int32(b1>>4)-8)*xt[c+3]
+						}
+						for ; c+1 < c1; c += 2 {
+							b := rowBytes[c>>1]
+							gSum += float32(int32(b&0x0F)-8)*xt[c] +
+								float32(int32(b>>4)-8)*xt[c+1]
+						}
+						if c < c1 {
+							gSum += float32(int32(rowBytes[c>>1]&0x0F)-8) * xt[c]
+						}
+						sum += gSum * sRow[g]
+					}
+					if hasBias {
+						sum += w.Bias[r]
+					}
+					dt[r] = sum
+				}
+			}
+		case QuantBF16:
+			for t := 0; t < seqLen; t++ {
+				xt := x[t*cols : (t+1)*cols]
+				dt := dst[t*rows : (t+1)*rows]
 				for r := start; r < end; r++ {
 					row := w.BF16[r*cols : (r+1)*cols]
 					var sum float32
-					for c := 0; c < cols; c++ {
+					c := 0
+					for ; c+3 < cols; c += 4 {
+						sum += bf16ToFloat32(row[c])*xt[c] +
+							bf16ToFloat32(row[c+1])*xt[c+1] +
+							bf16ToFloat32(row[c+2])*xt[c+2] +
+							bf16ToFloat32(row[c+3])*xt[c+3]
+					}
+					for ; c < cols; c++ {
 						sum += bf16ToFloat32(row[c]) * xt[c]
 					}
 					if hasBias {
@@ -200,7 +535,11 @@ func (w *LinearWeight) MatMul(dst, x []float32, seqLen int) {
 					}
 					dt[r] = sum
 				}
-			default:
+			}
+		default:
+			for t := 0; t < seqLen; t++ {
+				xt := x[t*cols : (t+1)*cols]
+				dt := dst[t*rows : (t+1)*rows]
 				for r := start; r < end; r++ {
 					val := dotF32(w.F32[r*cols:(r+1)*cols], xt)
 					if hasBias {
@@ -223,18 +562,63 @@ func (w *LinearWeight) ToFloat32() []float32 {
 	out := make([]float32, w.Rows*w.Cols)
 	switch w.Quant {
 	case QuantQ8:
-		for r := 0; r < w.Rows; r++ {
-			scale := w.Q8Scale[r]
-			src := w.Q8[r*w.Cols : (r+1)*w.Cols]
-			dst := out[r*w.Cols : (r+1)*w.Cols]
-			for c := 0; c < w.Cols; c++ {
-				dst[c] = float32(src[c]) * scale
+		gs, gpr := q8Layout(w)
+		parallelRows(w.Rows, w.Cols, func(start, end int) {
+			for r := start; r < end; r++ {
+				src := w.Q8[r*w.Cols : (r+1)*w.Cols]
+				dst := out[r*w.Cols : (r+1)*w.Cols]
+				sRow := w.Q8Scale[r*gpr : (r+1)*gpr]
+				for g := 0; g < gpr; g++ {
+					c0 := g * gs
+					c1 := c0 + gs
+					if c1 > w.Cols {
+						c1 = w.Cols
+					}
+					scale := sRow[g]
+					for c := c0; c < c1; c++ {
+						dst[c] = float32(src[c]) * scale
+					}
+				}
 			}
-		}
+		})
+	case QuantQ4:
+		gs, gpr, bpr := q4Layout(w)
+		parallelRows(w.Rows, w.Cols, func(start, end int) {
+			for r := start; r < end; r++ {
+				rowBytes := w.Q4[r*bpr : (r+1)*bpr]
+				dst := out[r*w.Cols : (r+1)*w.Cols]
+				sRow := w.Q4Scale[r*gpr : (r+1)*gpr]
+				for g := 0; g < gpr; g++ {
+					c0 := g * gs
+					c1 := c0 + gs
+					if c1 > w.Cols {
+						c1 = w.Cols
+					}
+					scale := sRow[g]
+					c := c0
+					if c < c1 && c&1 == 1 {
+						dst[c] = float32(int32(rowBytes[c>>1]>>4)-8) * scale
+						c++
+					}
+					for ; c+1 < c1; c += 2 {
+						b := rowBytes[c>>1]
+						dst[c] = float32(int32(b&0x0F)-8) * scale
+						dst[c+1] = float32(int32(b>>4)-8) * scale
+					}
+					if c < c1 {
+						dst[c] = float32(int32(rowBytes[c>>1]&0x0F)-8) * scale
+					}
+				}
+			}
+		})
 	case QuantBF16:
-		for i, v := range w.BF16 {
-			out[i] = bf16ToFloat32(v)
-		}
+		parallelRows(w.Rows, w.Cols, func(start, end int) {
+			off0 := start * w.Cols
+			off1 := end * w.Cols
+			for i := off0; i < off1; i++ {
+				out[i] = bf16ToFloat32(w.BF16[i])
+			}
+		})
 	}
 	return out
 }
@@ -511,9 +895,14 @@ func loadEmbedding(dir string, col eosruntime.SafeTensorsCollection, name string
 	if quant != QuantF32 && (t.DType == "BF16" || t.DType == "F16" || t.DType == "F32") {
 		if t.DType == "BF16" {
 			bf16 := make([]uint16, vocab*dim)
-			for i := range bf16 {
-				bf16[i] = binary.LittleEndian.Uint16(t.Bytes[i*2:])
-			}
+			raw := t.Bytes
+			parallelRows(vocab, dim, func(start, end int) {
+				off0 := start * dim
+				off1 := end * dim
+				for i := off0; i < off1; i++ {
+					bf16[i] = binary.LittleEndian.Uint16(raw[i*2:])
+				}
+			})
 			return EmbeddingWeight{Vocab: vocab, Dim: dim, Quant: QuantBF16, BF16: bf16}, nil
 		}
 		if quant == QuantBF16 {
@@ -555,17 +944,138 @@ func loadLinear(dir string, col eosruntime.SafeTensorsCollection, prefix string,
 	}
 
 	if quant == QuantBF16 && t.DType == "BF16" {
-		bf16 := make([]uint16, rows*cols)
-		for i := range bf16 {
-			bf16[i] = binary.LittleEndian.Uint16(t.Bytes[i*2:])
+		raw := t.Bytes
+		if len(raw) != rows*cols*2 {
+			return LinearWeight{}, fmt.Errorf("tensor %q BF16 byte length %d != %d", t.Name, len(raw), rows*cols*2)
 		}
+		bf16 := make([]uint16, rows*cols)
+		parallelRows(rows, cols, func(start, end int) {
+			off0 := start * cols
+			off1 := end * cols
+			for i := off0; i < off1; i++ {
+				bf16[i] = binary.LittleEndian.Uint16(raw[i*2:])
+			}
+		})
 		return LinearWeight{Rows: rows, Cols: cols, Quant: QuantBF16, BF16: bf16, Bias: bias}, nil
+	}
+	if (quant == QuantQ8 || quant == QuantQ4) && (t.DType == "BF16" || t.DType == "F16" || t.DType == "F32") {
+		return quantizeRawTensor(rows, cols, t, bias, quant)
 	}
 	f32, err := decodeTensorToF32(t)
 	if err != nil {
 		return LinearWeight{}, err
 	}
 	return QuantizeLinearF32(rows, cols, f32, bias, quant), nil
+}
+
+// quantizeRawTensor quantizes BF16, F16, or F32 safetensors bytes directly into
+// grouped Q8 or Q4 without allocating an intermediate full-matrix FP32 buffer.
+func quantizeRawTensor(rows, cols int, t eosruntime.SafeTensorData, bias []float32, mode QuantMode) (LinearWeight, error) {
+	total := rows * cols
+	raw := t.Bytes
+	var elemBytes int
+	switch t.DType {
+	case "BF16", "F16":
+		elemBytes = 2
+	case "F32":
+		elemBytes = 4
+	default:
+		return LinearWeight{}, fmt.Errorf("tensor %q unsupported dtype %q", t.Name, t.DType)
+	}
+	if len(raw) != total*elemBytes {
+		return LinearWeight{}, fmt.Errorf("tensor %q %s byte length %d != %d", t.Name, t.DType, len(raw), total*elemBytes)
+	}
+	gs := effectiveGroupSize(cols, DefaultQuantGroupSize)
+	gpr := 0
+	if gs > 0 {
+		gpr = (cols + gs - 1) / gs
+	}
+
+	decodeGroup := func(dst []float32, baseElem int) {
+		switch t.DType {
+		case "BF16":
+			b := raw[baseElem*2:]
+			for i := range dst {
+				dst[i] = bf16ToFloat32(binary.LittleEndian.Uint16(b[i*2:]))
+			}
+		case "F16":
+			b := raw[baseElem*2:]
+			for i := range dst {
+				dst[i] = fp16ToFloat32(binary.LittleEndian.Uint16(b[i*2:]))
+			}
+		case "F32":
+			b := raw[baseElem*4:]
+			for i := range dst {
+				dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+			}
+		}
+	}
+
+	switch mode {
+	case QuantQ8:
+		q := make([]int8, total)
+		scales := make([]float32, rows*gpr)
+		parallelRows(rows, cols, func(start, end int) {
+			buf := make([]float32, gs)
+			for r := start; r < end; r++ {
+				rowOff := r * cols
+				dst := q[rowOff : rowOff+cols]
+				sRow := scales[r*gpr : (r+1)*gpr]
+				for g := 0; g < gpr; g++ {
+					c0 := g * gs
+					c1 := c0 + gs
+					if c1 > cols {
+						c1 = cols
+					}
+					gb := buf[:c1-c0]
+					decodeGroup(gb, rowOff+c0)
+					sRow[g] = quantizeGroupQ8(gb, dst[c0:c1])
+				}
+			}
+		})
+		return LinearWeight{
+			Rows:      rows,
+			Cols:      cols,
+			Quant:     QuantQ8,
+			GroupSize: gs,
+			Q8:        q,
+			Q8Scale:   scales,
+			Bias:      bias,
+		}, nil
+	case QuantQ4:
+		bpr := (cols + 1) >> 1
+		q := make([]byte, rows*bpr)
+		scales := make([]float32, rows*gpr)
+		parallelRows(rows, cols, func(start, end int) {
+			buf := make([]float32, gs)
+			for r := start; r < end; r++ {
+				rowOff := r * cols
+				dstRow := q[r*bpr : (r+1)*bpr]
+				sRow := scales[r*gpr : (r+1)*gpr]
+				for g := 0; g < gpr; g++ {
+					c0 := g * gs
+					c1 := c0 + gs
+					if c1 > cols {
+						c1 = cols
+					}
+					gb := buf[:c1-c0]
+					decodeGroup(gb, rowOff+c0)
+					sRow[g] = quantizeGroupQ4(gb, dstRow, c0)
+				}
+			}
+		})
+		return LinearWeight{
+			Rows:      rows,
+			Cols:      cols,
+			Quant:     QuantQ4,
+			GroupSize: gs,
+			Q4:        q,
+			Q4Scale:   scales,
+			Bias:      bias,
+		}, nil
+	default:
+		return LinearWeight{}, fmt.Errorf("quantizeRawTensor called with unsupported mode %q", mode)
+	}
 }
 
 func loadDecoderLayer(dir string, col eosruntime.SafeTensorsCollection, prefix string, quant QuantMode, withQKNorm, withLayerScale bool) (DecoderLayerWeights, error) {

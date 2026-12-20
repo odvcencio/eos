@@ -29,6 +29,28 @@ type Codec12HzDecoder interface {
 	Close() error
 }
 
+// CodePredictorFastPath executes all nSub sub-codebook autoregressive steps
+// (prefill [pastHidden, talker_codec_embed(code0)] + nSub-1 decode steps),
+// samples outSub[0..nSub-1], and optionally accumulates sumEmbed[talkerH] =
+// talker_codec_embed(code0) + sum_{g=1..nSub} cp_codec_embed[g-1](outSub[g-1]).
+// If sumEmbed is non-nil (len == talkerH), implementations must write the full
+// sum into sumEmbed; returning a nil error guarantees outSub (and sumEmbed if
+// non-nil) are populated.
+type CodePredictorFastPath interface {
+	PredictFrame(
+		pastHidden []float32,
+		code0 int32,
+		outSub []int32,
+		sumEmbed []float32,
+		doSample bool,
+		temperature float64,
+		topK int,
+		topP float64,
+		seed uint64,
+	) error
+	Close() error
+}
+
 // Qwen3StepperSpec configures a CPU Qwen3-family Transformer decoder.
 type Qwen3StepperSpec struct {
 	HiddenSize        int

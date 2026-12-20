@@ -48,8 +48,8 @@ extern "C" __global__ void q3t_conv1d_k1_f32(
     int T,
     int accumulate
 ) {
-    __shared__ float As[32][16];
-    __shared__ float Bs[16][32];
+    __shared__ float As[32][17];
+    __shared__ float Bs[16][33];
 
     int tx = (int)threadIdx.x; // 0..15
     int ty = (int)threadIdx.y; // 0..15
@@ -134,8 +134,8 @@ extern "C" __global__ void q3t_causal_conv1d_f32(
     int addResidual,
     int clampOut
 ) {
-    __shared__ float As[32][16];
-    __shared__ float Bs[16][32];
+    __shared__ float As[32][17];
+    __shared__ float Bs[16][33];
 
     int tx = (int)threadIdx.x;
     int ty = (int)threadIdx.y;
@@ -266,8 +266,8 @@ extern "C" __global__ void q3t_causal_conv_transpose1d_f32(
     int kernelSize,
     int stride
 ) {
-    __shared__ float As[32][16];
-    __shared__ float Bs[16][32];
+    __shared__ float As[32][17];
+    __shared__ float Bs[16][33];
 
     int tx = (int)threadIdx.x;
     int ty = (int)threadIdx.y;
@@ -339,25 +339,49 @@ extern "C" __global__ void q3t_causal_conv_transpose1d_f32(
     if (oc1 < outCh && ot1 < outT) out[(size_t)oc1 * (size_t)outT + (size_t)ot1] = c11 + b1;
 }
 
-// SnakeBeta activation: out[c, t] = x + (1 / (exp(beta[c]) + 1e-9)) * sin(x * exp(alpha[c]))^2
+// SnakeBeta activation using precomputed expAlpha = exp(alpha) and
+// invExpBeta = 1 / (exp(beta) + 1e-9).
 // Safe for both in-place (out == x) and out-of-place (out != x).
+// Uses float4 fast path when T is divisible by 4 and x/out are 16-byte aligned.
 extern "C" __global__ void q3t_snake_beta_f32(
     const float* __restrict__ x,
-    const float* __restrict__ alpha,
-    const float* __restrict__ beta,
+    const float* __restrict__ expAlpha,
+    const float* __restrict__ invExpBeta,
     float* __restrict__ out,
     int C,
     int T
 ) {
     int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if ((T & 3) == 0 &&
+        ((((unsigned long long)x) & 15ULL) == 0ULL) &&
+        ((((unsigned long long)out) & 15ULL) == 0ULL)) {
+        int T4 = T >> 2;
+        int total4 = C * T4;
+        if (idx >= total4) return;
+        int c = idx / T4;
+        float a = __ldg(expAlpha + c);
+        float invB = __ldg(invExpBeta + c);
+        float4 v = ((const float4*)x)[idx];
+        float s0 = sinf(v.x * a);
+        float s1 = sinf(v.y * a);
+        float s2 = sinf(v.z * a);
+        float s3 = sinf(v.w * a);
+        float4 r;
+        r.x = fmaf(invB, s0 * s0, v.x);
+        r.y = fmaf(invB, s1 * s1, v.y);
+        r.z = fmaf(invB, s2 * s2, v.z);
+        r.w = fmaf(invB, s3 * s3, v.w);
+        ((float4*)out)[idx] = r;
+        return;
+    }
     int total = C * T;
     if (idx >= total) return;
     int c = idx / T;
-    float a = expf(alpha[c]);
-    float b = expf(beta[c]);
+    float a = __ldg(expAlpha + c);
+    float invB = __ldg(invExpBeta + c);
     float v = x[idx];
     float s = sinf(v * a);
-    out[idx] = v + (1.0f / (b + 1e-9f)) * (s * s);
+    out[idx] = fmaf(invB, s * s, v);
 }
 
 // Transpose [C, T] -> [T, C] or [T, C] -> [C, T]: pass srcRows=C, srcCols=T.
@@ -472,8 +496,8 @@ extern "C" __global__ void q3t_linear_f32(
     int inDim,
     int outDim
 ) {
-    __shared__ float As[32][16]; // x tile [t, ic]
-    __shared__ float Bs[16][32]; // w^T tile [ic, oc]
+    __shared__ float As[32][17]; // x tile [t, ic]
+    __shared__ float Bs[16][33]; // w^T tile [ic, oc]
 
     int tx = (int)threadIdx.x;
     int ty = (int)threadIdx.y;
