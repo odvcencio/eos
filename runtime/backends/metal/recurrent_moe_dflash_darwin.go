@@ -302,8 +302,8 @@ func (m *RecurrentMoEResident) LoadRecurrentMoEDFlash(w backend.RecurrentMoEDFla
 	for _, fn := range []func() error{
 		func() error { return allocP(&d.tapBuf, maxP*numTaps*cfg.HiddenSize) },
 		func() error { return allocP(&d.ctxBuf, maxP*cfg.HiddenSize) },
-		func() error { return allocP(&d.ctxKBuf, maxP*kvDim) },
-		func() error { return allocP(&d.ctxVBuf, maxP*kvDim) },
+		func() error { return allocP(&d.ctxKBuf, cfg.NumLayers*maxP*kvDim) },
+		func() error { return allocP(&d.ctxVBuf, cfg.NumLayers*maxP*kvDim) },
 		func() error { return allocS(&d.maskBuf, cfg.HiddenSize) },
 		func() error { return allocS(&d.blkInStage, cfg.HiddenSize) },
 		func() error { return allocS(&d.predOutStage, maxBlk*cfg.HiddenSize) },
@@ -408,7 +408,7 @@ func (m *RecurrentMoEResident) LoadRecurrentMoEDFlashSelectorCodebooks(vocabSize
 	return nil
 }
 
-func (m *RecurrentMoEResident) allocDFlashSessionLocked(pos int) (*mtlDFlashSession, error) {
+func (m *RecurrentMoEResident) allocDFlashSessionLocked(pos int, zeroInit bool) (*mtlDFlashSession, error) {
 	d := m.dflash
 	if d == nil {
 		return nil, nil
@@ -417,7 +417,7 @@ func (m *RecurrentMoEResident) allocDFlashSessionLocked(pos int) (*mtlDFlashSess
 	ringCap := d.cfg.SlidingWindow + 8
 	layerKVBytes := 2 * ringCap * kvDim * 2 // FP16 K+V planes
 	totalBytes := d.cfg.NumLayers * layerKVBytes
-	kvBuf, err := m.allocPrivateLocked(totalBytes, nil, true)
+	kvBuf, err := m.allocPrivateLocked(totalBytes, nil, zeroInit)
 	if err != nil {
 		return nil, err
 	}
@@ -448,7 +448,7 @@ func (s *metalRecurrentMoESession) StartResidentDFlash() (bool, error) {
 	if s.kvPos > 0 {
 		return false, nil
 	}
-	df, err := m.allocDFlashSessionLocked(s.kvPos)
+	df, err := m.allocDFlashSessionLocked(s.kvPos, true)
 	if err != nil {
 		return false, err
 	}
@@ -469,17 +469,21 @@ func (s *metalRecurrentMoESession) closeDFlashLocked() {
 }
 
 func (m *RecurrentMoEResident) appendDFlashMatMulLocked(mat mtlDFlashMat, inBuf, outBuf *mtlBuf, tokens int) {
-	m.appendDFlashMatMulOffLocked(mat, inBuf, 0, outBuf, tokens)
+	m.appendDFlashMatMulIOOffLocked(mat, inBuf, 0, outBuf, 0, tokens)
 }
 
 func (m *RecurrentMoEResident) appendDFlashMatMulOffLocked(mat mtlDFlashMat, inBuf *mtlBuf, inOffBytes int, outBuf *mtlBuf, tokens int) {
+	m.appendDFlashMatMulIOOffLocked(mat, inBuf, inOffBytes, outBuf, 0, tokens)
+}
+
+func (m *RecurrentMoEResident) appendDFlashMatMulIOOffLocked(mat mtlDFlashMat, inBuf *mtlBuf, inOffBytes int, outBuf *mtlBuf, outOffBytes int, tokens int) {
 	if mat.isQ4 {
-		m.appendQ4MatVecLocked(mat.buf, inBuf, outBuf, mat.rows, mat.cols, tokens, inOffBytes/4, 0, 0)
+		m.appendQ4MatVecLocked(mat.buf, inBuf, outBuf, mat.rows, mat.cols, tokens, inOffBytes/4, outOffBytes/4, 0)
 		return
 	}
 	var offs []int
-	if inOffBytes != 0 {
-		offs = []int{0, inOffBytes, 0}
+	if inOffBytes != 0 || outOffBytes != 0 {
+		offs = []int{0, inOffBytes, outOffBytes}
 	}
 	rp := mtlRouterParams{
 		hidden:     uint32(mat.cols),
@@ -490,7 +494,7 @@ func (m *RecurrentMoEResident) appendDFlashMatMulOffLocked(mat mtlDFlashMat, inB
 	case tokens == 1:
 		m.appendOpLocked(mtlPipeRouterB1, (mat.rows+7)/8, 1, 128,
 			[]*mtlBuf{mat.buf, inBuf, outBuf}, offs, unsafe.Pointer(&rp), unsafe.Sizeof(rp))
-	case tokens <= 2 || mat.cols < 128:
+	case tokens <= 2 || mat.cols < 64:
 		for off := 0; off < tokens; off += 4 {
 			chunk := min(4, tokens-off)
 			rpChunk := rp
@@ -503,11 +507,19 @@ func (m *RecurrentMoEResident) appendDFlashMatMulOffLocked(mat mtlDFlashMat, inB
 			}
 			m.appendOpLocked(pipe, gx, 1, 128,
 				[]*mtlBuf{mat.buf, inBuf, outBuf},
-				[]int{0, inOffBytes + 4*off*mat.cols, 4 * off * mat.rows},
+				[]int{0, inOffBytes + 4*off*mat.cols, outOffBytes + 4*off*mat.rows},
 				unsafe.Pointer(&rpChunk), unsafe.Sizeof(rpChunk))
 		}
+	case mat.rows >= 512 && (mat.cols&63) == 0:
+		// 32-row/TG, K_TILE=64, no-split-K simdgroup_half8x8 BF16 GEMM (4x fewer input reads!).
+		if tokens <= 8 {
+			m.appendOpLocked(mtlPipeBF16MMB8, (mat.rows+31)/32, 1, 128,
+				[]*mtlBuf{mat.buf, inBuf, outBuf}, offs, unsafe.Pointer(&rp), unsafe.Sizeof(rp))
+		} else {
+			m.appendOpLocked(mtlPipeBF16MMB16, (mat.rows+31)/32, (tokens+15)/16, 128,
+				[]*mtlBuf{mat.buf, inBuf, outBuf}, offs, unsafe.Pointer(&rp), unsafe.Sizeof(rp))
+		}
 	case tokens <= 8:
-		// Hardware simdgroup_half8x8 -> float8x8 Split-K BF16 GEMM (512 FMAs/cycle, zero cross-warp loop barriers!).
 		m.appendOpLocked(mtlPipeRouterB4, (mat.rows+7)/8, 1, 128,
 			[]*mtlBuf{mat.buf, inBuf, outBuf}, offs, unsafe.Pointer(&rp), unsafe.Sizeof(rp))
 	default:
@@ -541,7 +553,8 @@ func (m *RecurrentMoEResident) appendDFlashCommitContextOffLocked(s *metalRecurr
 		[]*mtlBuf{d.ctxBuf, d.ctxBuf, d.hiddenNorm, d.ctxBuf}, nil, unsafe.Pointer(&np), unsafe.Sizeof(np))
 	m.appendBarrierLocked()
 
-	// 2. For each draft layer, project K & V concurrently, then k_norm + on-GPU NeoX RoPE -> FP16 ring KV.
+	// 2. Dispatch ALL layers' K & V projections concurrently into disjoint slices (1 barrier instead of N),
+	//    then ALL layers' k_norm + on-GPU NeoX RoPE -> FP16 ring KV concurrently (1 barrier instead of N).
 	ringCap := uint32(df.ringCap)
 	if ringCap == 0 {
 		ringCap = uint32(d.cfg.SlidingWindow)
@@ -554,17 +567,23 @@ func (m *RecurrentMoEResident) appendDFlashCommitContextOffLocked(s *metalRecurr
 		tokens:   uint32(tokens),
 		eps:      d.cfg.RMSNormEps,
 	}
+	layerKVProjBytes := 4 * tokens * d.cfg.NumKVHeads * d.cfg.HeadDim
 	for l := range d.cfg.NumLayers {
 		lw := &d.layers[l]
-		m.appendDFlashMatMulLocked(lw.kProj, d.ctxBuf, d.ctxKBuf, tokens)
-		m.appendDFlashMatMulLocked(lw.vProj, d.ctxBuf, d.ctxVBuf, tokens)
-		m.appendBarrierLocked()
+		offBytes := l * layerKVProjBytes
+		m.appendDFlashMatMulIOOffLocked(lw.kProj, d.ctxBuf, 0, d.ctxKBuf, offBytes, tokens)
+		m.appendDFlashMatMulIOOffLocked(lw.vProj, d.ctxBuf, 0, d.ctxVBuf, offBytes, tokens)
+	}
+	m.appendBarrierLocked()
+	for l := range d.cfg.NumLayers {
+		lw := &d.layers[l]
+		offBytes := l * layerKVProjBytes
 		m.appendOpLocked(mtlPipeDFlashKVWriteCtx, d.cfg.NumKVHeads, tokens, 128,
 			[]*mtlBuf{d.ctxKBuf, d.ctxVBuf, lw.kNorm, d.invFreqBuf, df.kvBuf},
-			[]int{0, 0, 0, 0, l * df.layerKVBytes},
+			[]int{offBytes, offBytes, 0, 0, l * df.layerKVBytes},
 			unsafe.Pointer(&kwp), unsafe.Sizeof(kwp))
-		m.appendBarrierLocked()
 	}
+	m.appendBarrierLocked()
 	df.pos = startPos + tokens
 }
 
@@ -725,12 +744,12 @@ func (m *RecurrentMoEResident) appendDFlashForwardBlockLocked(s *metalRecurrentM
 			mlpIn = d.convInBuf
 		}
 
-		// 9. SwiGLU MLP (fused hardware simdgroup_half8x8 Gate+Up+SwiGLU for BF16 B=3..8!)
-		if !lw.gateProj.isQ4 && !lw.upProj.isQ4 && blockSize >= 3 && blockSize <= 8 && (h&127) == 0 {
-			// The draft MLP uses uncapped SwiGLU, like the unfused path below.
+		// 9. SwiGLU MLP: fused 32-row/TG K_TILE=64 simdgroup_half8x8 Gate+Up+SwiGLU for BF16 B=3..8.
+		// Q4 keeps concurrent gateProj + upProj (2x threadgroup occupancy, half accumulator regs) which measured faster on M4 Pro.
+		if !lw.gateProj.isQ4 && !lw.upProj.isQ4 && blockSize >= 3 && blockSize <= 8 && (h&63) == 0 {
 			shp := mtlSharedParams{hidden: uint32(h), width: uint32(cfg.IntermediateSize), tokens: uint32(blockSize)}
-			m.appendOpLocked(mtlPipeSharedGUB4, (cfg.IntermediateSize+7)/8, 1, 128,
-				[]*mtlBuf{lw.gateProj.buf, lw.upProj.buf, lw.gateProj.buf, mlpIn, d.gateBuf, d.upBuf},
+			m.appendOpLocked(mtlPipeDFlashGUBF16B8, (cfg.IntermediateSize+31)/32, 1, 128,
+				[]*mtlBuf{lw.gateProj.buf, lw.upProj.buf, mlpIn, d.gateBuf},
 				nil, unsafe.Pointer(&shp), unsafe.Sizeof(shp))
 			m.appendBarrierLocked()
 		} else {

@@ -152,3 +152,171 @@ func TestMetalGlimmerPrefillAndDraft(t *testing.T) {
 		})
 	}
 }
+
+func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	// Real Muse Glimmer 1.5 30B single-layer shape:
+	// H=4096, Q=4096 (32x128), KV=512 (4x128), I=16384, V_slice=65536 (scaled x4 for V=262144).
+	const (
+		H       = 4096
+		nQ      = 32
+		nKV     = 4
+		headDim = 128
+		I       = 16384
+		VSlice  = 65536
+		vScale  = 4.0
+		nLayers = 52
+	)
+	e, err := newSyntheticMetalEngine(1, H, I, nQ, nKV, headDim, VSlice, 1337)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	t.Logf("Device=%s GPUUsedMiB=%.1f", e.info.DeviceName, e.stats.GPUUsedMiB)
+
+	// 1) Parity: B=1 tuned vs scalar FP32 reference (decode step + greedy argmax).
+	e.setUseTuned(false)
+	_, _, bestRef, logitsRef, err := e.benchDecodeTimed(16, 42, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, bestGreedyRef, _, err := e.benchDecodeTimed(16, 42, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.setUseTuned(true)
+	_, _, bestTuned, logitsTuned, err := e.benchDecodeTimed(16, 42, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, bestGreedyTuned, _, err := e.benchDecodeTimed(16, 42, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bestRef
+	_ = bestTuned
+	var maxLogitErr float32
+	argRef, argTuned := 0, 0
+	for i := range logitsRef {
+		d := float32(math.Abs(float64(logitsRef[i] - logitsTuned[i])))
+		if d > maxLogitErr {
+			maxLogitErr = d
+		}
+		if logitsRef[i] > logitsRef[argRef] {
+			argRef = i
+		}
+		if logitsTuned[i] > logitsTuned[argTuned] {
+			argTuned = i
+		}
+	}
+	t.Logf("PARITY B=1: maxLogitErr=%.5f argRef=%d argTuned=%d greedyRef=%d greedyTuned=%d",
+		maxLogitErr, argRef, argTuned, bestGreedyRef, bestGreedyTuned)
+	if bestGreedyRef != bestGreedyTuned || bestGreedyRef != argRef {
+		t.Errorf("B=1 greedy argmax mismatch: ref=%d tuned=%d fullArg=%d", bestGreedyRef, bestGreedyTuned, argRef)
+	}
+	if maxLogitErr > 0.15 {
+		t.Errorf("B=1 maxLogitErr=%.5f too large", maxLogitErr)
+	}
+
+	// 2) Parity: B=8, 19, 37, 64 GEMM/QKVGate/GateUpSwiGLU MMA vs scalar b8 reference.
+	names := []string{"Q", "K", "V", "Gate", "O", "GateUpSwiGLU", "MLPDown"}
+	for _, B := range []int{8, 19, 37, 64} {
+		errs, err := e.checkBatchParity(B, int64(2000+B))
+		if err != nil {
+			t.Fatalf("parity B=%d: %v", B, err)
+		}
+		var worst float32
+		for i, v := range errs {
+			if v > worst {
+				worst = v
+			}
+			if v > 0.25 {
+				t.Errorf("PARITY B=%d %s maxAbsErr=%.5f > 0.25", B, names[i], v)
+			}
+		}
+		t.Logf("PARITY B=%d: Q=%.4f K=%.4f V=%.4f Gate=%.4f O=%.4f GU=%.4f Down=%.4f (worst=%.4f)",
+			B, errs[0], errs[1], errs[2], errs[3], errs[4], errs[5], errs[6], worst)
+	}
+
+	// 3) Full-shape benchmarks (B=1 decode 4-warp vs 8-warp A/B, B=8 verify, B=64 prefill).
+	e.setUseTuned(true)
+	const warmup, iters = 5, 20
+	for _, w := range []int{4, 8} {
+		e.setGemvWarps(w)
+		kb, err := e.benchKernels(1, warmup, iters)
+		if err != nil {
+			t.Fatalf("benchKernels B=1 warps=%d: %v", w, err)
+		}
+		layerSum := kb.qkvMs + kb.oMs + kb.mlpGateUpMs + kb.mlpDownMs + 2*kb.normMs
+		proj52 := float64(nLayers)*layerSum + kb.lmHeadMs*vScale
+		t.Logf("AB_GEMV warps=%d (%2d rows/TG): qkv=%.4f o=%.4f gu=%.4f down=%.4f norm=%.4f lmHead(65k)=%.4f | layer=%.4f proj52+lm(262k)=%.2f ms (%.1f tok/s)",
+			w, w*2, kb.qkvMs, kb.oMs, kb.mlpGateUpMs, kb.mlpDownMs, kb.normMs, kb.lmHeadMs,
+			layerSum, proj52, 1000.0/proj52)
+	}
+	e.setGemvWarps(8)
+	for _, B := range []int{1, 8, 64} {
+		kb, err := e.benchKernels(B, warmup, iters)
+		if err != nil {
+			t.Fatalf("benchKernels B=%d: %v", B, err)
+		}
+		layerSum := kb.qkvMs + kb.oMs + kb.mlpGateUpMs + kb.mlpDownMs + 2*kb.normMs
+		proj52 := float64(nLayers)*layerSum + kb.lmHeadMs*vScale
+		t.Logf("KERNELS B=%2d (ms): qkv=%.4f o=%.4f gu=%.4f down=%.4f f16=%.4f norm=%.4f lmHead(65k)=%.4f | layer=%.4f proj52+lm(262k)=%.2f ms (%.1f tok/s)",
+			B, kb.qkvMs, kb.oMs, kb.mlpGateUpMs, kb.mlpDownMs, kb.f16Ms, kb.normMs, kb.lmHeadMs,
+			layerSum, proj52, float64(B)*1000.0/proj52)
+	}
+
+	// End-to-end 1-layer timed command buffer (includes barriers + attention + embed + norm + lmHead).
+	var b1GpuNoLM, b1WallNoLM, b1GpuLM, b1WallLM float64
+	for i := 0; i < warmup+iters; i++ {
+		g, w, _, _, err := e.benchDecodeTimed(128, 7, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i >= warmup {
+			b1GpuNoLM += g
+			b1WallNoLM += w
+		}
+		g2, w2, _, _, err := e.benchDecodeTimed(128, 7, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i >= warmup {
+			b1GpuLM += g2
+			b1WallLM += w2
+		}
+	}
+	b1GpuNoLM /= iters
+	b1WallNoLM /= iters
+	b1GpuLM /= iters
+	b1WallLM /= iters
+	b1LMOnly := b1GpuLM - b1GpuNoLM
+	b1Proj52 := float64(nLayers)*b1GpuNoLM + b1LMOnly*vScale
+	t.Logf("E2E B=1 1L: noLM gpu=%.4f wall=%.4f | withLM65k gpu=%.4f wall=%.4f | lm65k=%.4f | proj52+lm262k=%.2f ms (%.1f tok/s)",
+		b1GpuNoLM, b1WallNoLM, b1GpuLM, b1WallLM, b1LMOnly, b1Proj52, 1000.0/b1Proj52)
+
+	for _, B := range []int{8, 64} {
+		toks := make([]int, B)
+		for i := range toks {
+			toks[i] = i + 1
+		}
+		var gpuNoLM, wallNoLM float64
+		for i := 0; i < warmup+iters; i++ {
+			g, w, _, err := e.benchVerifyTimed(128, toks, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i >= warmup {
+				gpuNoLM += g
+				wallNoLM += w
+			}
+		}
+		gpuNoLM /= iters
+		wallNoLM /= iters
+		proj52 := float64(nLayers) * gpuNoLM
+		t.Logf("E2E B=%2d 1L (noLM): gpu=%.4f wall=%.4f | proj52=%.2f ms (%.1f tok/s)",
+			B, gpuNoLM, wallNoLM, proj52, float64(B)*1000.0/proj52)
+	}
+}

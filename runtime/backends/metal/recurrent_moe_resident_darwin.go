@@ -81,10 +81,12 @@ enum {
     Q4_PIPE_TQ3_SINGLE,
     Q4_PIPE_TQ3_PAIR,
     Q4_PIPE_TQ3_MULTI,
+    Q4_PIPE_TQ3_MULTI16,
     Q4_PIPE_TQ3_GATE_UP_MATVEC,
     Q4_PIPE_TQ3_GATE_UP_SINGLE,
     Q4_PIPE_TQ3_GATE_UP_PAIR,
     Q4_PIPE_TQ3_GATE_UP_MULTI,
+    Q4_PIPE_TQ3_GATE_UP_MULTI16,
     Q4_PIPE_EXPERT_REDUCE,
     Q4_PIPE_VOCAB_TOPK_PARTIAL,
     Q4_PIPE_VOCAB_TOPK_FINAL,
@@ -110,6 +112,9 @@ enum {
     Q4_PIPE_VOCAB_TOPK16_FINAL,
     Q4_PIPE_VOCAB_PACK_SUBSET,
     Q4_PIPE_DFLASH_SELECT_GREEDY,
+    Q4_PIPE_BF16_MM_B8,
+    Q4_PIPE_BF16_MM_B16,
+    Q4_PIPE_DFLASH_GU_BF16_B8,
     Q4_PIPE_LOOPED_RMSNORM,
     Q4_PIPE_LOOPED_FIRST = Q4_PIPE_LOOPED_RMSNORM,
     Q4_PIPE_LOOPED_BLOCK_ATTNRES,
@@ -207,10 +212,12 @@ static const char *q4_pipe_names[Q4_PIPE_COUNT] = {
     "eos_rmoe_tq3_expert_single",
     "eos_rmoe_tq3_expert_pair",
     "eos_rmoe_tq3_expert_multi",
+    "eos_rmoe_tq3_expert_multi16",
     "eos_rmoe_tq3_gate_up_matvec",
     "eos_rmoe_tq3_gate_up_single",
     "eos_rmoe_tq3_gate_up_pair",
     "eos_rmoe_tq3_gate_up_multi",
+    "eos_rmoe_tq3_gate_up_multi16",
     "eos_rmoe_expert_reduce",
     "eos_rmoe_vocab_topk_partial",
     "eos_rmoe_vocab_topk_final",
@@ -236,6 +243,9 @@ static const char *q4_pipe_names[Q4_PIPE_COUNT] = {
     "eos_rmoe_vocab_topk16_final",
     "eos_rmoe_vocab_pack_subset",
     "eos_rmoe_dflash_select_greedy",
+    "eos_rmoe_bf16_mm_b8",
+    "eos_rmoe_bf16_mm_b16",
+    "eos_rmoe_dflash_gate_up_swiglu_bf16_b8",
     "eos_mtl_looped_rmsnorm",
     "eos_mtl_looped_block_attnres",
     "eos_mtl_looped_q4_matvec_add",
@@ -768,6 +778,16 @@ const (
 	mtlPipeRouteSelect          = int(C.Q4_PIPE_ROUTE_SELECT)
 	mtlPipeTQ3Rotate            = int(C.Q4_PIPE_TQ3_ROTATE)
 	mtlPipeTQ3MatVec            = int(C.Q4_PIPE_TQ3_MATVEC)
+	mtlPipeTQ3GroupRoutes       = int(C.Q4_PIPE_TQ3_GROUP_ROUTES)
+	mtlPipeTQ3Single            = int(C.Q4_PIPE_TQ3_SINGLE)
+	mtlPipeTQ3Pair              = int(C.Q4_PIPE_TQ3_PAIR)
+	mtlPipeTQ3Multi             = int(C.Q4_PIPE_TQ3_MULTI)
+	mtlPipeTQ3Multi16           = int(C.Q4_PIPE_TQ3_MULTI16)
+	mtlPipeTQ3GateUpMatVec      = int(C.Q4_PIPE_TQ3_GATE_UP_MATVEC)
+	mtlPipeTQ3GateUpSingle      = int(C.Q4_PIPE_TQ3_GATE_UP_SINGLE)
+	mtlPipeTQ3GateUpPair        = int(C.Q4_PIPE_TQ3_GATE_UP_PAIR)
+	mtlPipeTQ3GateUpMulti       = int(C.Q4_PIPE_TQ3_GATE_UP_MULTI)
+	mtlPipeTQ3GateUpMulti16     = int(C.Q4_PIPE_TQ3_GATE_UP_MULTI16)
 	mtlPipeSwiGLURotate         = int(C.Q4_PIPE_SWIGLU_ROTATE)
 	mtlPipeExpertReduce         = int(C.Q4_PIPE_EXPERT_REDUCE)
 	mtlPipeVocabArgmaxPart      = int(C.Q4_PIPE_VOCAB_ARGMAX_PARTIAL)
@@ -799,6 +819,9 @@ const (
 	mtlPipeDFlashSwiGLU         = int(C.Q4_PIPE_DFLASH_SWIGLU)
 	mtlPipeVocabPackSubset      = int(C.Q4_PIPE_VOCAB_PACK_SUBSET)
 	mtlPipeDFlashSelectGreedy   = int(C.Q4_PIPE_DFLASH_SELECT_GREEDY)
+	mtlPipeBF16MMB8             = int(C.Q4_PIPE_BF16_MM_B8)
+	mtlPipeBF16MMB16            = int(C.Q4_PIPE_BF16_MM_B16)
+	mtlPipeDFlashGUBF16B8       = int(C.Q4_PIPE_DFLASH_GU_BF16_B8)
 	mtlPipeLoopedRMSNorm        = int(C.Q4_PIPE_LOOPED_RMSNORM)
 	mtlPipeLoopedBlockAttnRes   = int(C.Q4_PIPE_LOOPED_BLOCK_ATTNRES)
 	mtlPipeLoopedQ4MatVecAdd    = int(C.Q4_PIPE_LOOPED_Q4_MATVEC_ADD)
@@ -1005,8 +1028,9 @@ type RecurrentMoEResident struct {
 	expOutBuf        *mtlBuf // [maxBatch, hidden]
 	tq3TilesBuf      *mtlBuf // [maxBatch * topK] TQ3SingleTile (8 bytes each)
 	tq3PairTilesBuf  *mtlBuf // [maxBatch * topK] TQ3PairTile (12 bytes each)
-	tq3MultiTilesBuf *mtlBuf // [maxBatch * topK] TQ3MultiTile (40 bytes each)
-	tq3IndirectBuf   *mtlBuf // 6 x MTLDispatchThreadgroupsIndirectArguments (72 bytes)
+	tq3MultiTilesBuf   *mtlBuf // [maxBatch * topK] TQ3MultiTile (40 bytes each, 3..8 slots)
+	tq3Multi16TilesBuf *mtlBuf // [ceil(maxBatch * topK / 9)] TQ3Multi16Tile (72 bytes each, 9..16 slots)
+	tq3IndirectBuf     *mtlBuf // 8 x MTLDispatchThreadgroupsIndirectArguments (96 bytes)
 	packB2Buf        *mtlBuf // [maxCols/8, 4] half4 pre-packed B=2 activations
 	logitsBuf        *mtlBuf // [logitCap, vocabRows]
 	argmaxPart       *mtlBuf // [logitCap * 1280 * 3]
@@ -2046,6 +2070,7 @@ func (m *RecurrentMoEResident) ensureScratchLocked() error {
 		func() error { return allocP(&m.tq3TilesBuf, maxP*m.topK*2) },
 		func() error { return allocP(&m.tq3PairTilesBuf, maxP*m.topK*3) },
 		func() error { return allocP(&m.tq3MultiTilesBuf, maxP*m.topK*10) },
+		func() error { return allocP(&m.tq3Multi16TilesBuf, max(16, (maxP*m.topK+8)/9)*18) },
 		func() error { return allocP(&m.tq3IndirectBuf, 24) },
 		func() error { return allocP(&m.packB2Buf, 4*max(width, max(valDim, attnOut))) },
 		func() error { return allocS(&m.logitsBuf, 4*m.logitCap*max(1, m.vocabRows)) },
@@ -2835,7 +2860,7 @@ func (s *metalRecurrentMoESession) Clone() (backend.DeltaNetDecodeSession, error
 		}
 	}
 	if s.dflash != nil {
-		if dst.dflash, err = m.allocDFlashSessionLocked(s.dflash.pos); err != nil {
+		if dst.dflash, err = m.allocDFlashSessionLocked(s.dflash.pos, false); err != nil {
 			cleanup()
 			return nil, err
 		}
@@ -2871,7 +2896,7 @@ func (s *metalRecurrentMoESession) CopyFrom(raw backend.DeltaNetDecodeSession) e
 		return err
 	}
 	if src.dflash != nil && s.dflash == nil {
-		df, err := m.allocDFlashSessionLocked(src.dflash.pos)
+		df, err := m.allocDFlashSessionLocked(src.dflash.pos, false)
 		if err != nil {
 			return err
 		}
@@ -2912,7 +2937,11 @@ func (s *metalRecurrentMoESession) CopyFrom(raw backend.DeltaNetDecodeSession) e
 }
 
 func copyMetalSessionD2DLocked(m *RecurrentMoEResident, dst, src *metalRecurrentMoESession) error {
-	capOps := 4 + 3*len(src.idxLayersList)
+	dfLayers := 0
+	if src.dflash != nil && dst.dflash != nil && m.dflash != nil {
+		dfLayers = m.dflash.cfg.NumLayers
+	}
+	capOps := 4 + 3*len(src.idxLayersList) + 2*dfLayers
 	srcs := make([]unsafe.Pointer, 0, capOps)
 	dsts := make([]unsafe.Pointer, 0, capOps)
 	srcOffs := make([]C.size_t, 0, capOps)
@@ -2931,7 +2960,21 @@ func copyMetalSessionD2DLocked(m *RecurrentMoEResident, dst, src *metalRecurrent
 	addCopy(src.pleBuf, dst.pleBuf, 0, 0, src.pleBytes)
 	addCopy(src.idxSumBuf, dst.idxSumBuf, 0, 0, src.idxSumBytes)
 	if src.dflash != nil && dst.dflash != nil {
-		addCopy(src.dflash.kvBuf, dst.dflash.kvBuf, 0, 0, src.dflash.totalBytes)
+		if src.dflash.pos <= 0 {
+			// Empty ring KV: nothing valid to copy.
+		} else if m.dflash != nil && src.dflash.pos < src.dflash.ringCap && src.dflash.ringCap > 0 {
+			// Ring has not wrapped yet: copy only active [0..pos-1] K and V slices per layer.
+			planeBytes := src.dflash.layerKVBytes / 2
+			rowBytes := planeBytes / src.dflash.ringCap
+			activeDF := src.dflash.pos * rowBytes
+			for l := range dfLayers {
+				base := l * src.dflash.layerKVBytes
+				addCopy(src.dflash.kvBuf, dst.dflash.kvBuf, base, base, activeDF)
+				addCopy(src.dflash.kvBuf, dst.dflash.kvBuf, base+planeBytes, base+planeBytes, activeDF)
+			}
+		} else {
+			addCopy(src.dflash.kvBuf, dst.dflash.kvBuf, 0, 0, src.dflash.totalBytes)
+		}
 	}
 
 	activeKV := src.kvPos * src.kvRowBytes
@@ -4149,7 +4192,7 @@ func (m *RecurrentMoEResident) stepResidentBatchWithGroupsLocked(items []backend
 			m.appendOpLocked(sharedDownPipe, sharedDownX, bf16Y, 128,
 				[]*mtlBuf{sh.down, m.sharedActBuf, m.sharedWBuf, m.sharedOutBuf}, nil, unsafe.Pointer(&shp), unsafe.Sizeof(shp))
 			m.appendOpLocked(C.Q4_PIPE_TQ3_GROUP_ROUTES, 1, 1, 256,
-				[]*mtlBuf{m.routeIDsBuf, m.tq3TilesBuf, m.tq3PairTilesBuf, m.tq3MultiTilesBuf, m.tq3IndirectBuf}, nil, unsafe.Pointer(&grpP), unsafe.Sizeof(grpP))
+				[]*mtlBuf{m.routeIDsBuf, m.tq3TilesBuf, m.tq3PairTilesBuf, m.tq3MultiTilesBuf, m.tq3Multi16TilesBuf, m.tq3IndirectBuf}, nil, unsafe.Pointer(&grpP), unsafe.Sizeof(grpP))
 			if loraActive {
 				lp := mtlLoRAParams{uint32(l*backend.RecurrentMoELoRATargetCount + backend.RecurrentMoELoRATargetSharedDown), uint32(m.sharedWidth), uint32(m.hidden), 1}
 				m.appendOpLocked(C.Q4_PIPE_LORA_DOWN_F32, backend.RecurrentMoELoRAMaxRank, batch, 256,
@@ -4157,7 +4200,7 @@ func (m *RecurrentMoEResident) stepResidentBatchWithGroupsLocked(items []backend
 			}
 			m.appendBarrierLocked()
 
-			// Wave C: Indirect single (cnt==1) + pair (cnt==2) + multi (cnt>=3) fused TQ3 gate_up+SwiGLU CONCURRENTLY!
+			// Wave C: Indirect single (rem==1) + pair (rem==2) + multi (3..8) + multi16 (9..16) fused TQ3 gate_up+SwiGLU CONCURRENTLY!
 			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_SINGLE, m.tq3IndirectBuf, 0, 128,
 				[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_PAIR, m.tq3IndirectBuf, 12, 128,
@@ -4165,6 +4208,10 @@ func (m *RecurrentMoEResident) stepResidentBatchWithGroupsLocked(items []backend
 			if batch >= 3 {
 				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_MULTI, m.tq3IndirectBuf, 24, 128,
 					[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+			}
+			if batch >= 9 {
+				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_MULTI16, m.tq3IndirectBuf, 36, 128,
+					[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3Multi16TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 			}
 			if loraActive {
 				lp := mtlLoRAParams{uint32(l*backend.RecurrentMoELoRATargetCount + backend.RecurrentMoELoRATargetSharedDown), uint32(m.sharedWidth), uint32(m.hidden), 1}
@@ -4179,14 +4226,18 @@ func (m *RecurrentMoEResident) stepResidentBatchWithGroupsLocked(items []backend
 				[]*mtlBuf{m.expGateUpBuf, m.expActRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotActP), unsafe.Sizeof(rotActP))
 			m.appendBarrierLocked()
 
-			// Wave E: Indirect single + pair + multi TQ3 down CONCURRENTLY!
-			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_SINGLE, m.tq3IndirectBuf, 36, 128,
+			// Wave E: Indirect single + pair + multi + multi16 TQ3 down CONCURRENTLY!
+			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_SINGLE, m.tq3IndirectBuf, 48, 128,
 				[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
-			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_PAIR, m.tq3IndirectBuf, 48, 128,
+			m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_PAIR, m.tq3IndirectBuf, 60, 128,
 				[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3PairTilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
 			if batch >= 3 {
-				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_MULTI, m.tq3IndirectBuf, 60, 128,
+				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_MULTI, m.tq3IndirectBuf, 72, 128,
 					[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+			}
+			if batch >= 9 {
+				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_MULTI16, m.tq3IndirectBuf, 84, 128,
+					[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3Multi16TilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
 			}
 			m.appendBarrierLocked()
 		}
@@ -4755,7 +4806,7 @@ func (m *RecurrentMoEResident) profileStageGPU(sessions []*metalRecurrentMoESess
 					downMultiGX:  uint32((m.hidden + 31) / 32),
 				}
 				m.appendOpLocked(C.Q4_PIPE_TQ3_GROUP_ROUTES, 1, 1, 256,
-					[]*mtlBuf{m.routeIDsBuf, m.tq3TilesBuf, m.tq3PairTilesBuf, m.tq3MultiTilesBuf, m.tq3IndirectBuf}, nil, unsafe.Pointer(&grpP), unsafe.Sizeof(grpP))
+					[]*mtlBuf{m.routeIDsBuf, m.tq3TilesBuf, m.tq3PairTilesBuf, m.tq3MultiTilesBuf, m.tq3Multi16TilesBuf, m.tq3IndirectBuf}, nil, unsafe.Pointer(&grpP), unsafe.Sizeof(grpP))
 				m.appendBarrierLocked()
 				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_SINGLE, m.tq3IndirectBuf, 0, 128,
 					[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
@@ -4765,18 +4816,26 @@ func (m *RecurrentMoEResident) profileStageGPU(sessions []*metalRecurrentMoESess
 					m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_MULTI, m.tq3IndirectBuf, 24, 128,
 						[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
 				}
+				if batch >= 9 {
+					m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_GATE_UP_MULTI16, m.tq3IndirectBuf, 36, 128,
+						[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3Multi16TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+				}
 				m.appendBarrierLocked()
 				rotActP := mtlRotateParams{uint32(m.expertWidth), m.rotRounds, m.gateSoftcap, m.upSoftcap}
 				m.appendOpLocked(C.Q4_PIPE_TQ3_ROTATE, m.expertWidth/128, routes, 128,
 					[]*mtlBuf{m.expGateUpBuf, m.expActRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotActP), unsafe.Sizeof(rotActP))
 				m.appendBarrierLocked()
-				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_SINGLE, m.tq3IndirectBuf, 36, 128,
+				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_SINGLE, m.tq3IndirectBuf, 48, 128,
 					[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
-				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_PAIR, m.tq3IndirectBuf, 48, 128,
+				m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_PAIR, m.tq3IndirectBuf, 60, 128,
 					[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3PairTilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
 				if batch >= 3 {
-					m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_MULTI, m.tq3IndirectBuf, 60, 128,
+					m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_MULTI, m.tq3IndirectBuf, 72, 128,
 						[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+				}
+				if batch >= 9 {
+					m.appendIndirectOpLocked(C.Q4_PIPE_TQ3_MULTI16, m.tq3IndirectBuf, 84, 128,
+						[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3Multi16TilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
 				}
 			}
 			m.appendBarrierLocked()

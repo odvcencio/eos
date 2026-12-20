@@ -1015,97 +1015,122 @@ struct TQ3MultiTile {
     uint slots[8]; // indices in [0..routes-1]
 };
 
-// GPU-side zero-atomic 3-bucket deterministic expert route grouper for B > 1!
-// Splits routes into:
-//   - singleTiles (cnt == 1): ultra-lean 0-TG coalesced single-expert kernel
-//   - pairTiles   (cnt == 2): ultra-lean 0-TG zero-barrier pair-expert kernel (eliminates 75% empty MMA tiles at B=64!)
-//   - multiTiles  (cnt >= 3): hardware simdgroup_half8x8 tensor-core kernel (3..8 routes/tile)
-// Writes 6 indirect dispatch grids (72 bytes): [gateSingle, gatePair, gateMulti, downSingle, downPair, downMulti].
+struct TQ3Multi16Tile {
+    uint expertId;
+    uint count;     // 9..16
+    uint slots[16]; // indices in [0..routes-1]
+};
+
+// GPU-side zero-atomic 4-bucket deterministic expert route grouper for B > 1!
+// Splits routes with ZERO wasted padding into:
+//   - singleTiles  (rem == 1): ultra-lean 0-TG coalesced single-expert kernel
+//   - pairTiles    (rem == 2): ultra-lean 0-TG zero-barrier pair-expert kernel
+//   - multiTiles   (rem 3..8): lean 10 KiB TG simdgroup_half8x8 kernel (0% occupancy regression!)
+//   - multi16Tiles (9..16):    12 KiB TG 2x-weight-reuse simdgroup_half8x8 kernel (cnt >= 9 only!)
+// Writes 8 indirect dispatch grids (96 bytes):
+//   [gateSingle, gatePair, gateMulti, gateMulti16, downSingle, downPair, downMulti, downMulti16].
 // Grid: (1, 1, 1), Threadgroup: (256, 1, 1)
 kernel void eos_rmoe_tq3_group_routes(
         device const int *routeIDs [[buffer(0)]],
         device TQ3SingleTile *singleTiles [[buffer(1)]],
         device TQ3PairTile *pairTiles [[buffer(2)]],
         device TQ3MultiTile *multiTiles [[buffer(3)]],
-        device uint *indirectArgs [[buffer(4)]], // 6 x {gx, gy, gz} (72 bytes)
-        constant TQ3GroupParams &p [[buffer(5)]],
+        device TQ3Multi16Tile *multi16Tiles [[buffer(4)]],
+        device uint *indirectArgs [[buffer(5)]], // 8 x {gx, gy, gz} (96 bytes)
+        constant TQ3GroupParams &p [[buffer(6)]],
         uint tid [[thread_index_in_threadgroup]]) {
     threadgroup int shIDs[1024];
     for (uint s = tid; s < p.routes; s += 256u) shIDs[s] = routeIDs[s];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint cnt = 0u;
-    uint firstSlot = 0u;
-    uint secondSlot = 0u;
     if (tid < p.numExperts) {
         for (uint s = 0u; s < p.routes; ++s) {
-            if (uint(shIDs[s]) == tid) {
-                if (cnt == 0u) firstSlot = s;
-                else if (cnt == 1u) secondSlot = s;
-                cnt++;
-            }
+            if (uint(shIDs[s]) == tid) cnt++;
         }
     }
-    uint mySingle = (cnt == 1u) ? 1u : 0u;
-    uint myPair   = (cnt == 2u) ? 1u : 0u;
-    uint myMulti  = (cnt >= 3u) ? ((cnt + 7u) >> 3) : 0u;
+    uint full16 = cnt >> 4;
+    uint rem = cnt & 15u;
+    uint myM16 = full16 + ((rem >= 9u) ? 1u : 0u);
+    uint myM8  = (rem >= 3u && rem <= 8u) ? 1u : 0u;
+    uint myPair = (rem == 2u) ? 1u : 0u;
+    uint mySingle = (rem == 1u) ? 1u : 0u;
 
     uint warp = tid >> 5;
     uint lane = tid & 31;
-    uint sExcl = simd_prefix_exclusive_sum(mySingle);
-    uint sTot  = simd_sum(mySingle);
-    uint pExcl = simd_prefix_exclusive_sum(myPair);
-    uint pTot  = simd_sum(myPair);
-    uint mExcl = simd_prefix_exclusive_sum(myMulti);
-    uint mTot  = simd_sum(myMulti);
+    uint sExcl   = simd_prefix_exclusive_sum(mySingle); uint sTot   = simd_sum(mySingle);
+    uint pExcl   = simd_prefix_exclusive_sum(myPair);   uint pTot   = simd_sum(myPair);
+    uint mExcl   = simd_prefix_exclusive_sum(myM8);     uint mTot   = simd_sum(myM8);
+    uint m16Excl = simd_prefix_exclusive_sum(myM16);    uint m16Tot = simd_sum(myM16);
 
     threadgroup uint shSTot[8], shSOff[8];
     threadgroup uint shPTot[8], shPOff[8];
     threadgroup uint shMTot[8], shMOff[8];
+    threadgroup uint shM16Tot[8], shM16Off[8];
     if (lane == 0u) {
         shSTot[warp] = sTot;
         shPTot[warp] = pTot;
         shMTot[warp] = mTot;
+        shM16Tot[warp] = m16Tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
-        uint runS = 0u, runP = 0u, runM = 0u;
+        uint runS = 0u, runP = 0u, runM = 0u, runM16 = 0u;
         for (uint w = 0u; w < 8u; ++w) {
-            shSOff[w] = runS; runS += shSTot[w];
-            shPOff[w] = runP; runP += shPTot[w];
-            shMOff[w] = runM; runM += shMTot[w];
+            shSOff[w] = runS;     runS += shSTot[w];
+            shPOff[w] = runP;     runP += shPTot[w];
+            shMOff[w] = runM;     runM += shMTot[w];
+            shM16Off[w] = runM16; runM16 += shM16Tot[w];
         }
-        indirectArgs[0]  = p.gateSingleGX; indirectArgs[1]  = runS; indirectArgs[2]  = 1u;
-        indirectArgs[3]  = p.gatePairGX;   indirectArgs[4]  = runP; indirectArgs[5]  = 1u;
-        indirectArgs[6]  = p.gateMultiGX;  indirectArgs[7]  = runM; indirectArgs[8]  = 1u;
-        indirectArgs[9]  = p.downSingleGX; indirectArgs[10] = runS; indirectArgs[11] = 1u;
-        indirectArgs[12] = p.downPairGX;   indirectArgs[13] = runP; indirectArgs[14] = 1u;
-        indirectArgs[15] = p.downMultiGX;  indirectArgs[16] = runM; indirectArgs[17] = 1u;
+        indirectArgs[0]  = p.gateSingleGX; indirectArgs[1]  = runS;   indirectArgs[2]  = 1u;
+        indirectArgs[3]  = p.gatePairGX;   indirectArgs[4]  = runP;   indirectArgs[5]  = 1u;
+        indirectArgs[6]  = p.gateMultiGX;  indirectArgs[7]  = runM;   indirectArgs[8]  = 1u;
+        indirectArgs[9]  = p.gateMultiGX;  indirectArgs[10] = runM16; indirectArgs[11] = 1u;
+        indirectArgs[12] = p.downSingleGX; indirectArgs[13] = runS;   indirectArgs[14] = 1u;
+        indirectArgs[15] = p.downPairGX;   indirectArgs[16] = runP;   indirectArgs[17] = 1u;
+        indirectArgs[18] = p.downMultiGX;  indirectArgs[19] = runM;   indirectArgs[20] = 1u;
+        indirectArgs[21] = p.downMultiGX;  indirectArgs[22] = runM16; indirectArgs[23] = 1u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (cnt == 1u) {
-        uint idx = shSOff[warp] + sExcl;
-        singleTiles[idx].expertId = tid;
-        singleTiles[idx].slot = firstSlot;
-    } else if (cnt == 2u) {
-        uint idx = shPOff[warp] + pExcl;
-        pairTiles[idx].expertId = tid;
-        pairTiles[idx].slotA = firstSlot;
-        pairTiles[idx].slotB = secondSlot;
-    } else if (cnt >= 3u) {
-        uint tileBase = shMOff[warp] + mExcl;
-        for (uint t = 0u; t < myMulti; ++t) {
-            uint subCnt = min(8u, cnt - t * 8u);
-            multiTiles[tileBase + t].expertId = tid;
-            multiTiles[tileBase + t].count = subCnt;
-        }
-        uint seen = 0u;
-        for (uint s = 0u; s < p.routes; ++s) {
-            if (uint(shIDs[s]) == tid) {
-                multiTiles[tileBase + (seen >> 3)].slots[seen & 7u] = s;
-                seen++;
+    if (cnt == 0u) return;
+    uint m16Base = shM16Off[warp] + m16Excl;
+    for (uint t = 0u; t < myM16; ++t) {
+        uint subCnt = min(16u, cnt - t * 16u);
+        multi16Tiles[m16Base + t].expertId = tid;
+        multi16Tiles[m16Base + t].count = subCnt;
+    }
+    uint m16Cap = myM16 * 16u;
+    uint m8Idx = shMOff[warp] + mExcl;
+    if (myM8 != 0u) {
+        multiTiles[m8Idx].expertId = tid;
+        multiTiles[m8Idx].count = rem;
+    }
+    uint pIdx = shPOff[warp] + pExcl;
+    if (myPair != 0u) {
+        pairTiles[pIdx].expertId = tid;
+    }
+    uint sIdx = shSOff[warp] + sExcl;
+    if (mySingle != 0u) {
+        singleTiles[sIdx].expertId = tid;
+    }
+    uint seen = 0u;
+    for (uint s = 0u; s < p.routes; ++s) {
+        if (uint(shIDs[s]) == tid) {
+            if (seen < m16Cap) {
+                multi16Tiles[m16Base + (seen >> 4)].slots[seen & 15u] = s;
+            } else {
+                uint r = seen - m16Cap;
+                if (myM8 != 0u) {
+                    multiTiles[m8Idx].slots[r] = s;
+                } else if (myPair != 0u) {
+                    if (r == 0u) pairTiles[pIdx].slotA = s;
+                    else pairTiles[pIdx].slotB = s;
+                } else if (mySingle != 0u) {
+                    singleTiles[sIdx].slot = s;
+                }
             }
+            seen++;
         }
     }
 }
@@ -1278,7 +1303,7 @@ kernel void eos_rmoe_tq3_expert_single(
     tq3_single_expert_impl(bank, x, out, tile.expertId, tile.slot, centroids, p, tid, tgid.x);
 }
 
-// Indirect B > 1 multi-token colliding experts (cnt = 3..8): Hardware Apple GPU Tensor-Core
+// Indirect B > 1 multi-token colliding experts (cnt = 3..8): lean 10 KiB TG Apple GPU Tensor-Core
 // simdgroup_half8x8 x simdgroup_half8x8 -> simdgroup_float8x8 TQ3 GEMM!
 // Grid (indirect): ((rows+31)/32, nMulti, 1), Threads: (128, 1, 1)
 kernel void eos_rmoe_tq3_expert_multi(
@@ -1378,6 +1403,117 @@ kernel void eos_rmoe_tq3_expert_multi(
         uint outRow = rowBase + r;
         if (outRow < p.rows && t < cnt) {
             out[size_t(tile.slots[t]) * p.rows + outRow] = warpOut[r * 8u + t];
+        }
+    }
+}
+
+// Separate 16-slot TQ3 multi-tile kernel (cnt = 9..16 only): keeps multi8 at peak occupancy
+// while reusing dequantized TQ3 weights 2x across 9..16 colliding tokens!
+kernel void eos_rmoe_tq3_expert_multi16(
+        device const uchar *bank [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device float *out [[buffer(2)]],
+        device const TQ3Multi16Tile *tiles [[buffer(3)]],
+        constant float *centroids [[buffer(4)]],
+        constant TQ3MatVecParams &p [[buffer(5)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup half shX[16 * 128];
+    threadgroup half shW[4 * 8 * 128];
+
+    TQ3Multi16Tile tile = tiles[tgid.y];
+    uint cnt = tile.count;
+    if (cnt == 0u) return;
+
+    uint warp = tid >> 5;
+    uint lane = tid & 31;
+    uint rowBase = tgid.x * 32u + warp * 8u;
+    uint rLocal = lane >> 2;
+    uint sub = lane & 3;
+    uint row = rowBase + rLocal;
+    bool validRow = row < p.rows;
+
+    uint groups = p.cols >> 7;
+    uint subGroups = p.cols >> 5;
+    uint rowBytes = (p.cols * 3) >> 3;
+    uint rowUints = rowBytes >> 2;
+    device const uchar *weight = bank + size_t(tile.expertId) * p.weightStride;
+    device const uint *wRow = reinterpret_cast<device const uint *>(weight) + size_t(validRow ? row : 0u) * rowUints;
+    device const uchar *norms = weight + size_t(p.rows) * rowBytes;
+    device const float *fNorms = reinterpret_cast<device const float *>(norms);
+    constant float *log8LUT = centroids + 8;
+    constant half2 *lut64 = reinterpret_cast<constant half2 *>(centroids + 272);
+    bool log8 = (p.isTQ3 == 2u);
+
+    uint tA = warp, tB = warp + 4u, tC = warp + 8u, tD = warp + 12u;
+    bool validC = tC < cnt, validD = tD < cnt;
+    uint slA = tile.slots[tA], slB = tile.slots[tB];
+    uint slC = validC ? tile.slots[tC] : 0u, slD = validD ? tile.slots[tD] : 0u;
+    uint xiA = p.sharedInputPerToken ? (slA / p.topK) : slA;
+    uint xiB = p.sharedInputPerToken ? (slB / p.topK) : slB;
+    uint xiC = p.sharedInputPerToken ? (slC / p.topK) : slC;
+    uint xiD = p.sharedInputPerToken ? (slD / p.topK) : slD;
+
+    device const float4 *xBase4 = reinterpret_cast<device const float4 *>(x);
+    uint xStride4 = p.inputStride >> 2;
+    device const float4 *xpA = xBase4 + size_t(xiA) * xStride4;
+    device const float4 *xpB = xBase4 + size_t(xiB) * xStride4;
+    device const float4 *xpC = xBase4 + size_t(xiC) * xStride4;
+    device const float4 *xpD = xBase4 + size_t(xiD) * xStride4;
+
+    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
+    threadgroup half *warpW = shW + warp * (8u * 128u);
+    threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 128u + sub * 32u);
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint g = 0u; g < groups; ++g) {
+        uint xOff = g * 32u + lane;
+        shX4[tA * 32u + lane] = half4(xpA[xOff]);
+        shX4[tB * 32u + lane] = half4(xpB[xOff]);
+        shX4[tC * 32u + lane] = validC ? half4(xpC[xOff]) : half4(0.0h);
+        shX4[tD * 32u + lane] = validD ? half4(xpD[xOff]) : half4(0.0h);
+
+        uint sIdx = g * 4u + sub;
+        uint u0 = validRow ? wRow[sIdx] : 0u;
+        uint u1 = validRow ? wRow[subGroups + sIdx] : 0u;
+        uint u2 = validRow ? wRow[2u * subGroups + sIdx] : 0u;
+        half norm = validRow ? half(log8 ? log8LUT[norms[row * groups + g]] : fNorms[row * groups + g]) : 0.0h;
+        dstW4[0] = tq3_pair_lut4(u0 & 63u, extract_bits(u0, 6u, 6u), lut64) * norm;
+        dstW4[1] = tq3_pair_lut4(extract_bits(u0, 12u, 6u), extract_bits(u0, 18u, 6u), lut64) * norm;
+        dstW4[2] = tq3_pair_lut4(extract_bits(u0, 24u, 6u), (u0 >> 30) | ((u1 & 15u) << 2), lut64) * norm;
+        dstW4[3] = tq3_pair_lut4(extract_bits(u1, 4u, 6u), extract_bits(u1, 10u, 6u), lut64) * norm;
+        dstW4[4] = tq3_pair_lut4(extract_bits(u1, 16u, 6u), extract_bits(u1, 22u, 6u), lut64) * norm;
+        dstW4[5] = tq3_pair_lut4((u1 >> 28) | ((u2 & 3u) << 4), extract_bits(u2, 2u, 6u), lut64) * norm;
+        dstW4[6] = tq3_pair_lut4(extract_bits(u2, 8u, 6u), extract_bits(u2, 14u, 6u), lut64) * norm;
+        dstW4[7] = tq3_pair_lut4(extract_bits(u2, 20u, 6u), u2 >> 26, lut64) * norm;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 128u; kk += 8u) {
+            simdgroup_half8x8 mW, mX0, mX1;
+            simdgroup_load(mW, warpW + kk, 128);
+            simdgroup_load(mX0, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, mW, mX0, acc0);
+            simdgroup_load(mX1, shX + 8u * 128u + kk, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc1, mW, mX1, acc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *warpOut = reinterpret_cast<threadgroup float *>(warpW);
+    simdgroup_store(acc0, warpOut, 16u);
+    simdgroup_store(acc1, warpOut + 8u, 16u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = lane; idx < 128u; idx += 32u) {
+        uint r = idx & 7u;
+        uint t = idx >> 3;
+        uint outRow = rowBase + r;
+        if (outRow < p.rows && t < cnt) {
+            out[size_t(tile.slots[t]) * p.rows + outRow] = warpOut[r * 16u + t];
         }
     }
 }
@@ -1804,26 +1940,162 @@ kernel void eos_rmoe_tq3_gate_up_multi(
     }
 
     threadgroup float *warpOut = reinterpret_cast<threadgroup float *>(warpW);
-    simdgroup_store(gAcc, warpOut, 8);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    uint r0 = lane & 7u;
-    uint t0 = lane >> 3;
-    uint t1 = t0 + 4u;
-    float g0 = warpOut[r0 * 8u + t0];
-    float g1 = warpOut[r0 * 8u + t1];
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_store(uAcc, warpOut, 8);
+    simdgroup_store(gAcc, warpOut, 8u);
+    simdgroup_store(uAcc, warpOut + 64u, 8u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint outRow = rowBase + r0;
-    if (outRow < p.rows) {
-        if (t0 < cnt) {
-            float u0 = warpOut[r0 * 8u + t0];
-            out[size_t(tile.slots[t0]) * p.rows + outRow] = (g0 * q4_sigmoid(g0)) * u0;
+    for (uint idx = lane; idx < 64u; idx += 32u) {
+        uint r = idx & 7u;
+        uint t = idx >> 3;
+        uint outRow = rowBase + r;
+        if (outRow < p.rows && t < cnt) {
+            float g = warpOut[r * 8u + t];
+            float u = warpOut[64u + r * 8u + t];
+            out[size_t(tile.slots[t]) * p.rows + outRow] = (g * q4_sigmoid(g)) * u;
         }
-        if (t1 < cnt) {
-            float u1 = warpOut[r0 * 8u + t1];
-            out[size_t(tile.slots[t1]) * p.rows + outRow] = (g1 * q4_sigmoid(g1)) * u1;
+    }
+}
+
+kernel void eos_rmoe_tq3_gate_up_multi16(
+        device const uchar *bank [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device float *out [[buffer(2)]],
+        device const TQ3Multi16Tile *tiles [[buffer(3)]],
+        constant float *centroids [[buffer(4)]],
+        constant TQ3MatVecParams &p [[buffer(5)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup half shX[16 * 128];
+    threadgroup half shW[4 * 8 * 128];
+
+    TQ3Multi16Tile tile = tiles[tgid.y];
+    uint cnt = tile.count;
+    if (cnt == 0u) return;
+
+    uint warp = tid >> 5;
+    uint lane = tid & 31;
+    uint rowBase = tgid.x * 32u + warp * 8u;
+    uint rLocal = lane >> 2;
+    uint sub = lane & 3;
+    uint row = rowBase + rLocal;
+    bool validRow = row < p.rows;
+
+    uint groups = p.cols >> 7;
+    uint subGroups = p.cols >> 5;
+    uint rowBytes = (p.cols * 3) >> 3;
+    uint rowUints = rowBytes >> 2;
+    uint totalRows = 2u * p.rows;
+    device const uchar *weight = bank + size_t(tile.expertId) * p.weightStride;
+    device const uint *wBase = reinterpret_cast<device const uint *>(weight);
+    uint rowG = validRow ? row : 0u;
+    uint rowU = validRow ? (p.rows + row) : 0u;
+    device const uint *wGRow = wBase + size_t(rowG) * rowUints;
+    device const uint *wURow = wBase + size_t(rowU) * rowUints;
+    device const uchar *norms = weight + size_t(totalRows) * rowBytes;
+    device const float *fNorms = reinterpret_cast<device const float *>(norms);
+    constant float *log8LUT = centroids + 8;
+    constant half2 *lut64 = reinterpret_cast<constant half2 *>(centroids + 272);
+    bool log8 = (p.isTQ3 == 2u);
+
+    uint tA = warp, tB = warp + 4u, tC = warp + 8u, tD = warp + 12u;
+    bool validC = tC < cnt, validD = tD < cnt;
+    uint slA = tile.slots[tA], slB = tile.slots[tB];
+    uint slC = validC ? tile.slots[tC] : 0u, slD = validD ? tile.slots[tD] : 0u;
+    uint xiA = p.sharedInputPerToken ? (slA / p.topK) : slA;
+    uint xiB = p.sharedInputPerToken ? (slB / p.topK) : slB;
+    uint xiC = p.sharedInputPerToken ? (slC / p.topK) : slC;
+    uint xiD = p.sharedInputPerToken ? (slD / p.topK) : slD;
+
+    device const float4 *xBase4 = reinterpret_cast<device const float4 *>(x);
+    uint xStride4 = p.inputStride >> 2;
+    device const float4 *xpA = xBase4 + size_t(xiA) * xStride4;
+    device const float4 *xpB = xBase4 + size_t(xiB) * xStride4;
+    device const float4 *xpC = xBase4 + size_t(xiC) * xStride4;
+    device const float4 *xpD = xBase4 + size_t(xiD) * xStride4;
+
+    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
+    threadgroup half *warpW = shW + warp * (8u * 128u);
+    threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 128u + sub * 32u);
+
+    simdgroup_float8x8 gAcc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 gAcc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 uAcc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 uAcc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint g = 0u; g < groups; ++g) {
+        uint xOff = g * 32u + lane;
+        shX4[tA * 32u + lane] = half4(xpA[xOff]);
+        shX4[tB * 32u + lane] = half4(xpB[xOff]);
+        shX4[tC * 32u + lane] = validC ? half4(xpC[xOff]) : half4(0.0h);
+        shX4[tD * 32u + lane] = validD ? half4(xpD[xOff]) : half4(0.0h);
+
+        uint sIdx = g * 4u + sub;
+        uint u0 = validRow ? wGRow[sIdx] : 0u;
+        uint u1 = validRow ? wGRow[subGroups + sIdx] : 0u;
+        uint u2 = validRow ? wGRow[2u * subGroups + sIdx] : 0u;
+        half normG = validRow ? half(log8 ? log8LUT[norms[size_t(rowG) * groups + g]] : fNorms[size_t(rowG) * groups + g]) : 0.0h;
+        dstW4[0] = tq3_pair_lut4(u0 & 63u, extract_bits(u0, 6u, 6u), lut64) * normG;
+        dstW4[1] = tq3_pair_lut4(extract_bits(u0, 12u, 6u), extract_bits(u0, 18u, 6u), lut64) * normG;
+        dstW4[2] = tq3_pair_lut4(extract_bits(u0, 24u, 6u), (u0 >> 30) | ((u1 & 15u) << 2), lut64) * normG;
+        dstW4[3] = tq3_pair_lut4(extract_bits(u1, 4u, 6u), extract_bits(u1, 10u, 6u), lut64) * normG;
+        dstW4[4] = tq3_pair_lut4(extract_bits(u1, 16u, 6u), extract_bits(u1, 22u, 6u), lut64) * normG;
+        dstW4[5] = tq3_pair_lut4((u1 >> 28) | ((u2 & 3u) << 4), extract_bits(u2, 2u, 6u), lut64) * normG;
+        dstW4[6] = tq3_pair_lut4(extract_bits(u2, 8u, 6u), extract_bits(u2, 14u, 6u), lut64) * normG;
+        dstW4[7] = tq3_pair_lut4(extract_bits(u2, 20u, 6u), u2 >> 26, lut64) * normG;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 128u; kk += 8u) {
+            simdgroup_half8x8 mW, mX0, mX1;
+            simdgroup_load(mW, warpW + kk, 128);
+            simdgroup_load(mX0, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(gAcc0, mW, mX0, gAcc0);
+            simdgroup_load(mX1, shX + 8u * 128u + kk, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(gAcc1, mW, mX1, gAcc1);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        u0 = validRow ? wURow[sIdx] : 0u;
+        u1 = validRow ? wURow[subGroups + sIdx] : 0u;
+        u2 = validRow ? wURow[2u * subGroups + sIdx] : 0u;
+        half normU = validRow ? half(log8 ? log8LUT[norms[size_t(rowU) * groups + g]] : fNorms[size_t(rowU) * groups + g]) : 0.0h;
+        dstW4[0] = tq3_pair_lut4(u0 & 63u, extract_bits(u0, 6u, 6u), lut64) * normU;
+        dstW4[1] = tq3_pair_lut4(extract_bits(u0, 12u, 6u), extract_bits(u0, 18u, 6u), lut64) * normU;
+        dstW4[2] = tq3_pair_lut4(extract_bits(u0, 24u, 6u), (u0 >> 30) | ((u1 & 15u) << 2), lut64) * normU;
+        dstW4[3] = tq3_pair_lut4(extract_bits(u1, 4u, 6u), extract_bits(u1, 10u, 6u), lut64) * normU;
+        dstW4[4] = tq3_pair_lut4(extract_bits(u1, 16u, 6u), extract_bits(u1, 22u, 6u), lut64) * normU;
+        dstW4[5] = tq3_pair_lut4((u1 >> 28) | ((u2 & 3u) << 4), extract_bits(u2, 2u, 6u), lut64) * normU;
+        dstW4[6] = tq3_pair_lut4(extract_bits(u2, 8u, 6u), extract_bits(u2, 14u, 6u), lut64) * normU;
+        dstW4[7] = tq3_pair_lut4(extract_bits(u2, 20u, 6u), u2 >> 26, lut64) * normU;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 128u; kk += 8u) {
+            simdgroup_half8x8 mW, mX0, mX1;
+            simdgroup_load(mW, warpW + kk, 128);
+            simdgroup_load(mX0, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(uAcc0, mW, mX0, uAcc0);
+            simdgroup_load(mX1, shX + 8u * 128u + kk, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(uAcc1, mW, mX1, uAcc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *warpOut = reinterpret_cast<threadgroup float *>(warpW);
+    simdgroup_store(gAcc0, warpOut, 16u);
+    simdgroup_store(gAcc1, warpOut + 8u, 16u);
+    simdgroup_store(uAcc0, warpOut + 128u, 16u);
+    simdgroup_store(uAcc1, warpOut + 136u, 16u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = lane; idx < 128u; idx += 32u) {
+        uint r = idx & 7u;
+        uint t = idx >> 3;
+        uint outRow = rowBase + r;
+        if (outRow < p.rows && t < cnt) {
+            float g = warpOut[r * 16u + t];
+            float u = warpOut[128u + r * 16u + t];
+            out[size_t(tile.slots[t]) * p.rows + outRow] = (g * q4_sigmoid(g)) * u;
         }
     }
 }
@@ -3001,6 +3273,187 @@ kernel void eos_rmoe_dflash_swiglu(
     if (gid >= p.count) return;
     float g = gate[gid];
     dst[gid] = (g * q4_sigmoid(g)) * up[gid];
+}
+
+// 32-row/TG, K_TILE=64, no-split-K mixed-precision simdgroup_half8x8->float8x8 BF16 GEMM
+// for DFlash2 projections (rows >= 512, cols % 64 == 0). Shares shX across all 4 warps (32 rows),
+// cutting input reads 4x and loop barriers 2x vs the 8-row/TG split-K router kernel.
+// Grid: ((rows+31)/32, (tokens+BN-1)/BN, 1), Threadgroup: (128, 1, 1)
+template <uint BN>
+inline void bf16_mm_32r_impl(
+        device const ushort *weight,
+        device const float *input,
+        device float *out,
+        constant RouterParams &p,
+        threadgroup half *shX,
+        threadgroup half *shW,
+        uint tid,
+        uint2 tgid) {
+    uint warp = tid >> 5, lane = tid & 31;
+    uint tokBase = tgid.y * BN;
+    uint rowBase = tgid.x * 32u + warp * 8u;
+    uint rLocal = lane >> 2, cPair = lane & 3;
+    uint row = rowBase + rLocal;
+    bool validRow = row < p.numExperts;
+    device const uint4 *wRow = reinterpret_cast<device const uint4 *>(weight + size_t(validRow ? row : 0u) * p.hidden);
+    device const float4 *xBase4 = reinterpret_cast<device const float4 *>(input);
+    uint stride4 = p.hidden >> 2;
+    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
+    threadgroup half *warpW = shW + warp * 512u;
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint t0 = tid >> 4, v4 = tid & 15;
+    for (uint k = 0u; k < p.hidden; k += 64u) {
+        uint k4 = k >> 2;
+        uint g0 = tokBase + t0;
+        shX4[tid] = (g0 < p.tokens) ? half4(xBase4[size_t(g0) * stride4 + k4 + v4]) : half4(0.0h);
+        if (BN == 16u) {
+            uint g1 = tokBase + t0 + 8u;
+            shX4[tid + 128u] = (g1 < p.tokens) ? half4(xBase4[size_t(g1) * stride4 + k4 + v4]) : half4(0.0h);
+        }
+        half4 a0 = half4(0.0h), a1 = half4(0.0h), b0 = half4(0.0h), b1 = half4(0.0h);
+        if (validRow) {
+            uint wBase = (k >> 3) + cPair * 2u;
+            bf16_unpack8_h(wRow[wBase], a0, a1);
+            bf16_unpack8_h(wRow[wBase + 1u], b0, b1);
+        }
+        threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 64u + cPair * 16u);
+        dstW4[0] = a0; dstW4[1] = a1; dstW4[2] = b0; dstW4[3] = b1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mW, mX0;
+            simdgroup_load(mW, warpW + kk, 64);
+            simdgroup_load(mX0, shX + kk, 64, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, mW, mX0, acc0);
+            if (BN == 16u) {
+                simdgroup_half8x8 mX1;
+                simdgroup_load(mX1, shX + 8u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc1, mW, mX1, acc1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float *warpOut = reinterpret_cast<threadgroup float *>(warpW);
+    simdgroup_store(acc0, warpOut, BN);
+    if (BN == 16u) simdgroup_store(acc1, warpOut + 8u, BN);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = lane; idx < 8u * BN; idx += 32u) {
+        uint r = idx & 7u, t = idx >> 3;
+        uint outRow = rowBase + r;
+        uint gt = tokBase + t;
+        if (outRow < p.numExperts && gt < p.tokens) {
+            out[size_t(gt) * p.numExperts + outRow] = warpOut[r * BN + t];
+        }
+    }
+}
+
+kernel void eos_rmoe_bf16_mm_b8(
+        device const ushort *weight [[buffer(0)]],
+        device const float *input [[buffer(1)]],
+        device float *out [[buffer(2)]],
+        constant RouterParams &p [[buffer(3)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup half shX[8 * 64];
+    threadgroup half shW[4 * 512];
+    bf16_mm_32r_impl<8u>(weight, input, out, p, shX, shW, tid, tgid);
+}
+
+kernel void eos_rmoe_bf16_mm_b16(
+        device const ushort *weight [[buffer(0)]],
+        device const float *input [[buffer(1)]],
+        device float *out [[buffer(2)]],
+        constant RouterParams &p [[buffer(3)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup half shX[16 * 64];
+    threadgroup half shW[4 * 512];
+    bf16_mm_32r_impl<16u>(weight, input, out, p, shX, shW, tid, tgid);
+}
+
+// Fused 32-row/TG, K_TILE=64 DFlash2 BF16 Gate+Up+SwiGLU (uncapped, B=3..8).
+// Reads normBuf ONCE for both Gate & Up, shares shX across 4 warps (32 rows),
+// eliminates 4-warp split-K reduction and intermediate upBuf traffic.
+// Grid: ((width+31)/32, 1, 1), Threadgroup: (128, 1, 1)
+kernel void eos_rmoe_dflash_gate_up_swiglu_bf16_b8(
+        device const ushort *gateW [[buffer(0)]],
+        device const ushort *upW [[buffer(1)]],
+        device const float *input [[buffer(2)]],
+        device float *actOut [[buffer(3)]],
+        constant SharedExpertParams &p [[buffer(4)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup half shX[8 * 64];
+    threadgroup half shW[4 * 512];
+    uint warp = tid >> 5, lane = tid & 31;
+    uint rowBase = tgid.x * 32u + warp * 8u;
+    uint rLocal = lane >> 2, cPair = lane & 3;
+    uint row = rowBase + rLocal;
+    bool validRow = row < p.width;
+
+    device const uint4 *gRow = reinterpret_cast<device const uint4 *>(gateW + size_t(validRow ? row : 0u) * p.hidden);
+    device const uint4 *uRow = reinterpret_cast<device const uint4 *>(upW + size_t(validRow ? row : 0u) * p.hidden);
+    device const float4 *xBase4 = reinterpret_cast<device const float4 *>(input);
+    uint stride4 = p.hidden >> 2;
+    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
+    threadgroup half *warpW = shW + warp * 512u;
+    threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 64u + cPair * 16u);
+
+    simdgroup_float8x8 gAcc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 uAcc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint t0 = tid >> 4, v4 = tid & 15;
+    for (uint k = 0u; k < p.hidden; k += 64u) {
+        uint k4 = k >> 2;
+        shX4[tid] = (t0 < p.tokens) ? half4(xBase4[size_t(t0) * stride4 + k4 + v4]) : half4(0.0h);
+        half4 a0 = half4(0.0h), a1 = half4(0.0h), b0 = half4(0.0h), b1 = half4(0.0h);
+        uint wBase = (k >> 3) + cPair * 2u;
+        if (validRow) {
+            bf16_unpack8_h(gRow[wBase], a0, a1);
+            bf16_unpack8_h(gRow[wBase + 1u], b0, b1);
+        }
+        dstW4[0] = a0; dstW4[1] = a1; dstW4[2] = b0; dstW4[3] = b1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mW, mX;
+            simdgroup_load(mW, warpW + kk, 64);
+            simdgroup_load(mX, shX + kk, 64, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(gAcc, mW, mX, gAcc);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (validRow) {
+            bf16_unpack8_h(uRow[wBase], a0, a1);
+            bf16_unpack8_h(uRow[wBase + 1u], b0, b1);
+        }
+        dstW4[0] = a0; dstW4[1] = a1; dstW4[2] = b0; dstW4[3] = b1;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mW, mX;
+            simdgroup_load(mW, warpW + kk, 64);
+            simdgroup_load(mX, shX + kk, 64, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(uAcc, mW, mX, uAcc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *warpOut = reinterpret_cast<threadgroup float *>(warpW);
+    simdgroup_store(gAcc, warpOut, 8u);
+    simdgroup_store(uAcc, warpOut + 64u, 8u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = lane; idx < 64u; idx += 32u) {
+        uint r = idx & 7u, t = idx >> 3;
+        uint outRow = rowBase + r;
+        if (outRow < p.width && t < p.tokens) {
+            float g = warpOut[r * 8u + t];
+            float u = warpOut[64u + r * 8u + t];
+            actOut[size_t(t) * p.width + outRow] = (g * q4_sigmoid(g)) * u;
+        }
+    }
 }
 
 struct VocabPackSubsetParams {

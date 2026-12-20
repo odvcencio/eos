@@ -3505,3 +3505,751 @@ func TestRecurrentMoEMetalDFlashBatchVerifyParity(t *testing.T) {
 	}
 	t.Logf("Metal 4 batched multi-seq DFlash2 verify parity PASS (3 seqs, B=12, 2 rounds + rollback + DFlash commit)")
 }
+
+func TestRecurrentMoEMetalQwen4PerfBench(t *testing.T) {
+	const (
+		hidden      = 2048
+		expertWidth = 512
+		numExperts  = 256
+		topK        = 8
+		vocabSize   = 4096
+	)
+	m, vec, _ := buildTestRecurrentMoEMetalModel(t, vocabSize, 1)
+	m.SetFP16State(true, true)
+	if err := m.SetKVFormat(backend.RecurrentMoEKVQ8); err != nil {
+		t.Fatalf("SetKVFormat(q8): %v", err)
+	}
+	rng := rand.New(rand.NewSource(777))
+	normVec := func(n int) []float32 {
+		out := vec(n, 0.2)
+		for i := range out {
+			out[i] += 1.0
+		}
+		return out
+	}
+	bf16Bytes := func(n int, scale float32) []byte {
+		out := make([]byte, 2*n)
+		for i := range n {
+			bits := math.Float32bits((rng.Float32()*2 - 1) * scale)
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(bits>>16))
+		}
+		return out
+	}
+	q4 := func(rows, cols int) backend.Q4Projection {
+		codes := make([]byte, rows*cols/2)
+		_, _ = rng.Read(codes)
+		scales := make([]float32, rows*(cols/64))
+		for i := range scales {
+			scales[i] = 0.005 + 0.005*rng.Float32()
+		}
+		return backend.Q4Projection{Rows: rows, Cols: cols, Codes: codes, Scales: scales}
+	}
+
+	// 1. TQ3 experts benchmark: B=1, B=8 (DFlash verify), B=32, B=64 (prefill/batched verify)
+	// Measure both uniform random routing and hot-cluster routing (which triggers cnt=9..16+ per expert).
+	m.mu.Lock()
+	if err := m.ensureScratchLocked(); err != nil {
+		m.mu.Unlock()
+		t.Fatalf("ensureScratchLocked: %v", err)
+	}
+	m.mu.Unlock()
+
+	t.Logf("=== QWEN4-35B-A3B TQ3 BENCH (%s, H=%d, E=%d, topK=%d, W=%d) ===",
+		m.Stats().Device, hidden, numExperts, topK, expertWidth)
+	benchTQ3 := func(label string, batch int, clustered bool) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		routes := batch * topK
+		ids := m.routeIDsBuf.u32Slice(routes)
+		ws := m.routeWBuf.f32Slice(routes)
+		seen := make(map[int]int)
+		for b := range batch {
+			for k := range topK {
+				var e int
+				if clustered {
+					// 75% of routes hit 24 hot experts -> cnt ~ 12..24 at B=32/64!
+					if (b*topK+k)%4 != 0 {
+						e = (k*3 + (b % 3)) % 24
+					} else {
+						e = 24 + rng.Intn(numExperts-24)
+					}
+				} else {
+					e = (b*37 + k*19 + rng.Intn(7)) % numExperts
+				}
+				ids[b*topK+k] = uint32(e)
+				ws[b*topK+k] = 1.0 / float32(topK)
+				seen[e]++
+			}
+		}
+		maxCnt := 0
+		for _, c := range seen {
+			if c > maxCnt {
+				maxCnt = c
+			}
+		}
+		m.useRes = m.useRes[:0]
+		m.useWritable = m.useWritable[:0]
+		build := func() {
+			m.ops = m.ops[:0]
+			for l := range 4 {
+				rotInP := mtlRotateParams{uint32(m.hidden), m.rotRounds, m.gateSoftcap, m.upSoftcap}
+				m.appendOpLocked(mtlPipeTQ3Rotate, m.hidden/128, batch, 128,
+					[]*mtlBuf{m.mixedBuf, m.expInRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotInP), unsafe.Sizeof(rotInP))
+				m.appendBarrierLocked()
+				gateP := mtlTQ3Params{uint32(m.expertWidth), uint32(m.hidden), uint32(m.gateBytes), uint32(m.hidden), uint32(m.topK), m.tq3Mode, 1}
+				downP := mtlTQ3Params{uint32(m.hidden), uint32(m.expertWidth), uint32(m.downBytes), uint32(m.expertWidth), uint32(m.topK), m.tq3Mode, 0}
+				if batch == 1 {
+					m.appendOpLocked(mtlPipeTQ3GateUpMatVec, (m.expertWidth+3)/4, routes, 128,
+						[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.routeIDsBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+					m.appendBarrierLocked()
+					rotActP := mtlRotateParams{uint32(m.expertWidth), m.rotRounds, m.gateSoftcap, m.upSoftcap}
+					m.appendOpLocked(mtlPipeTQ3Rotate, m.expertWidth/128, routes, 128,
+						[]*mtlBuf{m.expGateUpBuf, m.expActRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotActP), unsafe.Sizeof(rotActP))
+					m.appendBarrierLocked()
+					downGX := (m.hidden + 15) / 16
+					m.appendOpLocked(mtlPipeTQ3MatVec, downGX, routes, 128,
+						[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.routeIDsBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+				} else {
+					grpP := mtlTQ3GroupParams{
+						routes: uint32(routes), numExperts: uint32(m.numExperts),
+						gateSingleGX: uint32((m.expertWidth + 3) / 4),
+						gatePairGX:   uint32((m.expertWidth + 7) / 8),
+						gateMultiGX:  uint32((m.expertWidth + 31) / 32),
+						downSingleGX: uint32((m.hidden + 15) / 16),
+						downPairGX:   uint32((m.hidden + 7) / 8),
+						downMultiGX:  uint32((m.hidden + 31) / 32),
+					}
+					m.appendOpLocked(mtlPipeTQ3GroupRoutes, 1, 1, 256,
+						[]*mtlBuf{m.routeIDsBuf, m.tq3TilesBuf, m.tq3PairTilesBuf, m.tq3MultiTilesBuf, m.tq3Multi16TilesBuf, m.tq3IndirectBuf}, nil, unsafe.Pointer(&grpP), unsafe.Sizeof(grpP))
+					m.appendBarrierLocked()
+					m.appendIndirectOpLocked(mtlPipeTQ3GateUpSingle, m.tq3IndirectBuf, 0, 128,
+						[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+					m.appendIndirectOpLocked(mtlPipeTQ3GateUpPair, m.tq3IndirectBuf, 12, 128,
+						[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3PairTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+					if batch >= 3 {
+						m.appendIndirectOpLocked(mtlPipeTQ3GateUpMulti, m.tq3IndirectBuf, 24, 128,
+							[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+					}
+					if batch >= 9 {
+						m.appendIndirectOpLocked(mtlPipeTQ3GateUpMulti16, m.tq3IndirectBuf, 36, 128,
+							[]*mtlBuf{m.banks[l][0], m.expInRotBuf, m.expGateUpBuf, m.tq3Multi16TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+					}
+					m.appendBarrierLocked()
+					rotActP := mtlRotateParams{uint32(m.expertWidth), m.rotRounds, m.gateSoftcap, m.upSoftcap}
+					m.appendOpLocked(mtlPipeTQ3Rotate, m.expertWidth/128, routes, 128,
+						[]*mtlBuf{m.expGateUpBuf, m.expActRotBuf, m.permBuf, m.sign1Buf, m.sign2Buf}, nil, unsafe.Pointer(&rotActP), unsafe.Sizeof(rotActP))
+					m.appendBarrierLocked()
+					m.appendIndirectOpLocked(mtlPipeTQ3Single, m.tq3IndirectBuf, 48, 128,
+						[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+					m.appendIndirectOpLocked(mtlPipeTQ3Pair, m.tq3IndirectBuf, 60, 128,
+						[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3PairTilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+					if batch >= 3 {
+						m.appendIndirectOpLocked(mtlPipeTQ3Multi, m.tq3IndirectBuf, 72, 128,
+							[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+					}
+					if batch >= 9 {
+						m.appendIndirectOpLocked(mtlPipeTQ3Multi16, m.tq3IndirectBuf, 84, 128,
+							[]*mtlBuf{m.banks[l][1], m.expActRotBuf, m.expPartBuf, m.tq3Multi16TilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+					}
+				}
+				m.appendBarrierLocked()
+				redP := mtlReduceParams{uint32(m.hidden), uint32(m.topK), 1}
+				m.appendOpLocked(mtlPipeExpertReduce, (m.hidden/4+255)/256, batch, 256,
+					[]*mtlBuf{m.expPartBuf, m.routeWBuf, m.sharedOutBuf, m.expOutBuf}, nil, unsafe.Pointer(&redP), unsafe.Sizeof(redP))
+				m.appendBarrierLocked()
+			}
+		}
+		for range 4 {
+			build()
+			if _, err := m.execOpsLocked(); err != nil {
+				t.Fatalf("TQ3 %s warmup: %v", label, err)
+			}
+		}
+		const iters = 10
+		var sum float64
+		for range iters {
+			build()
+			g, err := m.execOpsLocked()
+			if err != nil {
+				t.Fatalf("TQ3 %s iter: %v", label, err)
+			}
+			sum += g
+		}
+		ms4L := sum / iters
+		ms40L := ms4L * 10.0
+		uniqueBytes4L := float64(4*len(seen)*(m.gateBytes+m.downBytes))
+		effGBs := uniqueBytes4L / (ms4L * 1e6)
+		t.Logf("TQ3 %-16s B=%2d uniq=%3d maxCnt=%2d | 4L=%.3f ms | 40L=%.2f ms | eff=%.1f GB/s",
+			label, batch, len(seen), maxCnt, ms4L, ms40L, effGBs)
+	}
+	benchTQ3("uniform", 1, false)
+	benchTQ3("uniform", 8, false)
+	benchTQ3("clustered", 8, true)
+	benchTQ3("uniform", 32, false)
+	benchTQ3("clustered", 32, true)
+	benchTQ3("uniform", 64, false)
+	benchTQ3("clustered", 64, true)
+
+	// 2. DFlash2 5L draft block (H=2048, I=6144, B=8, BF16 vs Q4) + appendDFlashCommitContext
+	const (
+		dfLayers  = 5
+		dfInter   = 6144
+		dfHeads   = 16
+		dfKVHeads = 4
+		dfHeadDim = 128
+		dfWindow  = 2048
+		dfTaps    = 4
+		dfBlock   = 8
+	)
+	benchDFlash := func(label string, useQ4 bool) {
+		mkMat := func(rows, cols int) backend.RecurrentMoEDFlashMatrix {
+			if useQ4 {
+				return backend.RecurrentMoEDFlashMatrix{Rows: rows, Cols: cols, Q4: q4(rows, cols)}
+			}
+			return backend.RecurrentMoEDFlashMatrix{Rows: rows, Cols: cols, BF16: bf16Bytes(rows*cols, 0.02)}
+		}
+		layers := make([]backend.RecurrentMoEDFlashLayerWeights, dfLayers)
+		var totalWBytes int64
+		for l := range dfLayers {
+			layers[l] = backend.RecurrentMoEDFlashLayerWeights{
+				InputNorm: normVec(hidden), PostAttnNorm: normVec(hidden),
+				QNorm: normVec(dfHeadDim), KNorm: normVec(dfHeadDim),
+				QProj: mkMat(dfHeads*dfHeadDim, hidden), KProj: mkMat(dfKVHeads*dfHeadDim, hidden),
+				VProj: mkMat(dfKVHeads*dfHeadDim, hidden), OProj: mkMat(hidden, dfHeads*dfHeadDim),
+				GateProj: mkMat(dfInter, hidden), UpProj: mkMat(dfInter, hidden), DownProj: mkMat(hidden, dfInter),
+			}
+			if useQ4 {
+				totalWBytes += int64(2*(dfHeads+dfKVHeads)*dfHeadDim*hidden/2 + 3*dfInter*hidden/2)
+			} else {
+				totalWBytes += int64(2 * (2*(dfHeads+dfKVHeads)*dfHeadDim*hidden + 3*dfInter*hidden))
+			}
+		}
+		if err := m.LoadRecurrentMoEDFlash(backend.RecurrentMoEDFlashWeights{
+			Config: backend.RecurrentMoEDFlashConfig{
+				NumLayers: dfLayers, HiddenSize: hidden, IntermediateSize: dfInter,
+				NumHeads: dfHeads, NumKVHeads: dfKVHeads, HeadDim: dfHeadDim,
+				RMSNormEps: 1e-6, RoPETheta: 10000000.0, SlidingWindow: dfWindow,
+				BlockSize: dfBlock, TargetLayerIDs: []int{0, 1, 2, 2}, IsCausal: true,
+			},
+			FC: mkMat(hidden, dfTaps*hidden), HiddenNorm: normVec(hidden), FinalNorm: normVec(hidden), Layers: layers,
+		}); err != nil {
+			t.Fatalf("LoadRecurrentMoEDFlash(%s): %v", label, err)
+		}
+		sess := openTestMetalSession(t, m)
+		defer sess.Close()
+		if ok, err := sess.StartResidentDFlash(); err != nil || !ok {
+			t.Fatalf("StartResidentDFlash(%s): ok=%v err=%v", label, ok, err)
+		}
+		// Seed 256 context tokens into ring KV
+		m.mu.Lock()
+		m.ops = m.ops[:0]
+		m.useRes = m.useRes[:0]
+		m.useWritable = m.useWritable[:0]
+		m.appendDFlashCommitContextOffLocked(sess, 0, 0, 64)
+		if _, err := m.execOpsLocked(); err != nil {
+			m.mu.Unlock()
+			t.Fatalf("seed df ctx: %v", err)
+		}
+		sess.kvPos = 64
+		sess.dflash.pos = 64
+		// Measure 5L forward block (B=8)
+		runOps := func(fn func()) float64 {
+			for range 4 {
+				m.ops = m.ops[:0]
+				m.useRes = m.useRes[:0]
+				m.useWritable = m.useWritable[:0]
+				fn()
+				if _, err := m.execOpsLocked(); err != nil {
+					m.mu.Unlock()
+					t.Fatalf("dflash %s warmup: %v", label, err)
+				}
+			}
+			const iters = 10
+			var sum float64
+			for range iters {
+				m.ops = m.ops[:0]
+				m.useRes = m.useRes[:0]
+				m.useWritable = m.useWritable[:0]
+				fn()
+				g, err := m.execOpsLocked()
+				if err != nil {
+					m.mu.Unlock()
+					t.Fatalf("dflash %s iter: %v", label, err)
+				}
+				sum += g
+			}
+			return sum / iters
+		}
+		fwdMs := runOps(func() { m.appendDFlashForwardBlockLocked(sess, 64, dfBlock) })
+		commit8Ms := runOps(func() { m.appendDFlashCommitContextOffLocked(sess, 0, 64, 8) })
+		commit28Ms := runOps(func() { m.appendDFlashCommitContextOffLocked(sess, 0, 64, 28) })
+		// Per-stage 5L breakdown at B=8
+		d := m.dflash
+		qkvMs := runOps(func() {
+			for l := range dfLayers {
+				lw := &d.layers[l]
+				m.appendDFlashMatMulLocked(lw.qProj, d.normBuf, d.qBuf, dfBlock)
+				m.appendDFlashMatMulLocked(lw.kProj, d.normBuf, d.kBuf, dfBlock)
+				m.appendDFlashMatMulLocked(lw.vProj, d.normBuf, d.vBuf, dfBlock)
+				m.appendBarrierLocked()
+			}
+		})
+		oMs := runOps(func() {
+			for l := range dfLayers {
+				m.appendDFlashMatMulLocked(d.layers[l].oProj, d.attnOutBuf, d.subOutBuf, dfBlock)
+				m.appendBarrierLocked()
+			}
+		})
+		mlpMs := runOps(func() {
+			for l := range dfLayers {
+				lw := &d.layers[l]
+				if !useQ4 {
+					shp := mtlSharedParams{hidden: uint32(hidden), width: uint32(dfInter), tokens: uint32(dfBlock)}
+					m.appendOpLocked(mtlPipeDFlashGUBF16B8, (dfInter+31)/32, 1, 128,
+						[]*mtlBuf{lw.gateProj.buf, lw.upProj.buf, d.normBuf, d.gateBuf}, nil, unsafe.Pointer(&shp), unsafe.Sizeof(shp))
+					m.appendBarrierLocked()
+				} else {
+					m.appendDFlashMatMulLocked(lw.gateProj, d.normBuf, d.gateBuf, dfBlock)
+					m.appendDFlashMatMulLocked(lw.upProj, d.normBuf, d.upBuf, dfBlock)
+					m.appendBarrierLocked()
+					swp := mtlDFlashSwiGLUParams{count: uint32(dfBlock * dfInter)}
+					m.appendOpLocked(mtlPipeDFlashSwiGLU, (dfBlock*dfInter+255)/256, 1, 256,
+						[]*mtlBuf{d.gateBuf, d.upBuf, d.gateBuf}, nil, unsafe.Pointer(&swp), unsafe.Sizeof(swp))
+					m.appendBarrierLocked()
+				}
+			}
+		})
+		downMs := runOps(func() {
+			for l := range dfLayers {
+				m.appendDFlashMatMulLocked(d.layers[l].downProj, d.gateBuf, d.subOutBuf, dfBlock)
+				m.appendBarrierLocked()
+			}
+		})
+		m.mu.Unlock()
+		effGBs := float64(totalWBytes) / (fwdMs * 1e6)
+		t.Logf("DFlash2 5L %-5s B=%d (H=%d I=%d) | fwd=%.3f ms (%.1f GB/s) | commit8=%.3f ms | commit28=%.3f ms | [QKV=%.3f O=%.3f MLP=%.3f Down=%.3f ms]",
+			label, dfBlock, hidden, dfInter, fwdMs, effGBs, commit8Ms, commit28Ms, qkvMs, oMs, mlpMs, downMs)
+	}
+	benchDFlash("BF16", false)
+	benchDFlash("Q4", true)
+
+	// 3. Prefix-cache Clone() and CopyFrom() benchmark at kvPos=28 and kvPos=8192 with kvCap=16384
+	const kvCap = 16384
+	raw, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
+	if err != nil {
+		t.Fatalf("StartZeroDeltaNetDecode: %v", err)
+	}
+	src := raw.(*metalRecurrentMoESession)
+	defer src.Close()
+	if ok, err := src.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, kvCap); err != nil || !ok {
+		t.Fatalf("LoadIndexedAttentionContext(%d): ok=%v err=%v", kvCap, ok, err)
+	}
+	if ok, err := src.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: make([]float32, 4*2048*3*3)}}, true); err != nil || !ok {
+		t.Fatalf("StartRoutedDecode: ok=%v err=%v", ok, err)
+	}
+	if ok, err := src.StartResidentDFlash(); err != nil || !ok {
+		t.Fatalf("StartResidentDFlash: ok=%v err=%v", ok, err)
+	}
+	dstRaw, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
+	if err != nil {
+		t.Fatalf("StartZeroDeltaNetDecode dst: %v", err)
+	}
+	dst := dstRaw.(*metalRecurrentMoESession)
+	defer dst.Close()
+	if ok, err := dst.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, kvCap); err != nil || !ok {
+		t.Fatalf("LoadIndexedAttentionContext dst: ok=%v err=%v", ok, err)
+	}
+	if ok, err := dst.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: make([]float32, 4*2048*3*3)}}, true); err != nil || !ok {
+		t.Fatalf("StartRoutedDecode dst: ok=%v err=%v", ok, err)
+	}
+	if ok, err := dst.StartResidentDFlash(); err != nil || !ok {
+		t.Fatalf("StartResidentDFlash dst: ok=%v err=%v", ok, err)
+	}
+
+	t.Logf("=== PREFIX-CACHE CLONE / COPYFROM BENCH (kvCap=%d, delta=%.2f MiB, dflashRing=%.2f MiB, kvPlane=%.2f MiB) ===",
+		kvCap, float64(src.deltaBytes)/(1024*1024), float64(src.dflash.totalBytes)/(1024*1024), float64(src.kvPlaneBytes)/(1024*1024))
+	for _, pos := range []int{28, 8192} {
+		src.kvPos = pos
+		src.dflash.pos = pos
+		// Warmup
+		c0, err := src.Clone()
+		if err != nil {
+			t.Fatalf("Clone warmup pos=%d: %v", pos, err)
+		}
+		_ = c0.Close()
+		_ = dst.CopyFrom(src)
+
+		const iters = 10
+		t0 := time.Now()
+		for range iters {
+			c, err := src.Clone()
+			if err != nil {
+				t.Fatalf("Clone pos=%d: %v", pos, err)
+			}
+			_ = c.Close()
+		}
+		cloneMs := float64(time.Since(t0).Microseconds()) / (1000.0 * iters)
+
+		t0 = time.Now()
+		for range iters {
+			if err := dst.CopyFrom(src); err != nil {
+				t.Fatalf("CopyFrom pos=%d: %v", pos, err)
+			}
+		}
+		copyMs := float64(time.Since(t0).Microseconds()) / (1000.0 * iters)
+		t.Logf("kvPos=%5d | Clone+Close=%.3f ms | CopyFrom=%.3f ms", pos, cloneMs, copyMs)
+	}
+}
+
+func TestRecurrentMoEMetalQwen4OptParity(t *testing.T) {
+	const (
+		hidden      = 2048
+		expertWidth = 512
+		numExperts  = 256
+		topK        = 8
+		vocabSize   = 4096
+	)
+	m, vec, _ := buildTestRecurrentMoEMetalModel(t, vocabSize, 1)
+	m.SetFP16State(true, true)
+	rng := rand.New(rand.NewSource(9911))
+	normVec := func(n int) []float32 {
+		out := vec(n, 0.2)
+		for i := range out {
+			out[i] += 1.0
+		}
+		return out
+	}
+	bf16Bytes := func(n int, scale float32) []byte {
+		out := make([]byte, 2*n)
+		for i := range n {
+			bits := math.Float32bits((rng.Float32()*2 - 1) * scale)
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(bits>>16))
+		}
+		return out
+	}
+	bf16ToF32 := func(b []byte) []float32 {
+		out := make([]float32, len(b)/2)
+		for i := range out {
+			out[i] = math.Float32frombits(uint32(binary.LittleEndian.Uint16(b[2*i:])) << 16)
+		}
+		return out
+	}
+
+	// 1. TQ3MultiTile 4-bucket (8 + 16-slot) parity across cnt = 1, 2, 3, 7, 8, 9, 12, 16, 22 (total = 80 routes -> B=10).
+	m.mu.Lock()
+	if err := m.ensureScratchLocked(); err != nil {
+		m.mu.Unlock()
+		t.Fatalf("ensureScratchLocked: %v", err)
+	}
+	const batch = 10
+	routes := batch * topK
+	counts := []struct{ exp, cnt int }{
+		{0, 3}, {1, 7}, {2, 8}, {3, 9}, {4, 12}, {5, 16}, {6, 22}, {7, 2}, {8, 1},
+	}
+	idsHost := make([]uint32, routes)
+	slot := 0
+	for _, c := range counts {
+		for range c.cnt {
+			idsHost[slot] = uint32(c.exp)
+			slot++
+		}
+	}
+	inXHost := make([]float32, batch*hidden)
+	for i := range inXHost {
+		inXHost[i] = (rng.Float32()*2 - 1) * 0.25
+	}
+	idsBuf, err := m.allocSharedLocked(4*routes, unsafe.Pointer(&idsHost[0]))
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	inXBuf, err := m.allocSharedLocked(4*batch*hidden, unsafe.Pointer(&inXHost[0]))
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	guRefBuf, err := m.allocSharedLocked(4*routes*expertWidth, nil)
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	dnRefBuf, err := m.allocSharedLocked(4*routes*hidden, nil)
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	guGotBuf, err := m.allocSharedLocked(4*routes*expertWidth, nil)
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	dnGotBuf, err := m.allocSharedLocked(4*routes*hidden, nil)
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	gateP := mtlTQ3Params{uint32(m.expertWidth), uint32(m.hidden), uint32(m.gateBytes), uint32(m.hidden), uint32(m.topK), m.tq3Mode, 1}
+	downP := mtlTQ3Params{uint32(m.hidden), uint32(m.expertWidth), uint32(m.downBytes), uint32(m.expertWidth), uint32(m.topK), m.tq3Mode, 0}
+
+	// Reference: direct matvec
+	m.useRes = m.useRes[:0]
+	m.useWritable = m.useWritable[:0]
+	m.ops = m.ops[:0]
+	m.appendOpLocked(mtlPipeTQ3GateUpMatVec, (m.expertWidth+3)/4, routes, 128,
+		[]*mtlBuf{m.banks[0][0], inXBuf, guRefBuf, idsBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+	m.appendBarrierLocked()
+	m.appendOpLocked(mtlPipeTQ3MatVec, (m.hidden+15)/16, routes, 128,
+		[]*mtlBuf{m.banks[0][1], guRefBuf, dnRefBuf, idsBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+	if _, err := m.execOpsLocked(); err != nil {
+		m.mu.Unlock()
+		t.Fatalf("TQ3 ref: %v", err)
+	}
+	refGU := append([]float32(nil), guRefBuf.f32Slice(routes*expertWidth)...)
+	refDown := append([]float32(nil), dnRefBuf.f32Slice(routes*hidden)...)
+
+	// Clear outputs and run grouped 4-bucket (8 + 16-slot) path
+	clear(guGotBuf.f32Slice(routes * expertWidth))
+	clear(dnGotBuf.f32Slice(routes * hidden))
+	grpP := mtlTQ3GroupParams{
+		routes: uint32(routes), numExperts: uint32(m.numExperts),
+		gateSingleGX: uint32((m.expertWidth + 3) / 4),
+		gatePairGX:   uint32((m.expertWidth + 7) / 8),
+		gateMultiGX:  uint32((m.expertWidth + 31) / 32),
+		downSingleGX: uint32((m.hidden + 15) / 16),
+		downPairGX:   uint32((m.hidden + 7) / 8),
+		downMultiGX:  uint32((m.hidden + 31) / 32),
+	}
+	m.ops = m.ops[:0]
+	m.appendOpLocked(mtlPipeTQ3GroupRoutes, 1, 1, 256,
+		[]*mtlBuf{idsBuf, m.tq3TilesBuf, m.tq3PairTilesBuf, m.tq3MultiTilesBuf, m.tq3Multi16TilesBuf, m.tq3IndirectBuf}, nil, unsafe.Pointer(&grpP), unsafe.Sizeof(grpP))
+	m.appendBarrierLocked()
+	m.appendIndirectOpLocked(mtlPipeTQ3GateUpSingle, m.tq3IndirectBuf, 0, 128,
+		[]*mtlBuf{m.banks[0][0], inXBuf, guGotBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+	m.appendIndirectOpLocked(mtlPipeTQ3GateUpPair, m.tq3IndirectBuf, 12, 128,
+		[]*mtlBuf{m.banks[0][0], inXBuf, guGotBuf, m.tq3PairTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+	m.appendIndirectOpLocked(mtlPipeTQ3GateUpMulti, m.tq3IndirectBuf, 24, 128,
+		[]*mtlBuf{m.banks[0][0], inXBuf, guGotBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+	m.appendIndirectOpLocked(mtlPipeTQ3GateUpMulti16, m.tq3IndirectBuf, 36, 128,
+		[]*mtlBuf{m.banks[0][0], inXBuf, guGotBuf, m.tq3Multi16TilesBuf, m.centroids}, nil, unsafe.Pointer(&gateP), unsafe.Sizeof(gateP))
+	m.appendBarrierLocked()
+	m.appendIndirectOpLocked(mtlPipeTQ3Single, m.tq3IndirectBuf, 48, 128,
+		[]*mtlBuf{m.banks[0][1], guGotBuf, dnGotBuf, m.tq3TilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+	m.appendIndirectOpLocked(mtlPipeTQ3Pair, m.tq3IndirectBuf, 60, 128,
+		[]*mtlBuf{m.banks[0][1], guGotBuf, dnGotBuf, m.tq3PairTilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+	m.appendIndirectOpLocked(mtlPipeTQ3Multi, m.tq3IndirectBuf, 72, 128,
+		[]*mtlBuf{m.banks[0][1], guGotBuf, dnGotBuf, m.tq3MultiTilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+	m.appendIndirectOpLocked(mtlPipeTQ3Multi16, m.tq3IndirectBuf, 84, 128,
+		[]*mtlBuf{m.banks[0][1], guGotBuf, dnGotBuf, m.tq3Multi16TilesBuf, m.centroids}, nil, unsafe.Pointer(&downP), unsafe.Sizeof(downP))
+	if _, err := m.execOpsLocked(); err != nil {
+		m.mu.Unlock()
+		t.Fatalf("TQ3 4-bucket multi: %v", err)
+	}
+	gotGU := guGotBuf.f32Slice(routes * expertWidth)
+	gotDown := dnGotBuf.f32Slice(routes * hidden)
+	maxGUErr, maxDownErr := float64(0), float64(0)
+	for i := range refGU {
+		if d := math.Abs(float64(gotGU[i] - refGU[i])); d > maxGUErr {
+			maxGUErr = d
+		}
+	}
+	for i := range refDown {
+		if d := math.Abs(float64(gotDown[i] - refDown[i])); d > maxDownErr {
+			maxDownErr = d
+		}
+	}
+	for _, b := range []*mtlBuf{idsBuf, inXBuf, guRefBuf, dnRefBuf, guGotBuf, dnGotBuf} {
+		m.freeBufLocked(b)
+	}
+	m.mu.Unlock()
+	if maxGUErr > 5e-2 || maxDownErr > 5e-2 {
+		t.Fatalf("TQ3 4-bucket parity FAIL: maxGUErr=%.4e maxDownErr=%.4e", maxGUErr, maxDownErr)
+	}
+	t.Logf("TQ3 4-bucket (8+16-slot) parity PASS (cnt=1,2,3,7,8,9,12,16,22): maxGUErr=%.3e maxDownErr=%.3e", maxGUErr, maxDownErr)
+
+	// 2. BF16 32-row MM (b8/b16) and fused DFlash2 Gate+Up+SwiGLU (BF16) parity vs CPU FP32 reference.
+	const (
+		cols  = 512
+		rows  = 512
+		toks8 = 7
+		tok16 = 13
+	)
+	checkErr := func(name string, got, want []float32, tol float64) {
+		var maxAbs, diffSq, refSq float64
+		for i := range want {
+			d := float64(got[i] - want[i])
+			if a := math.Abs(d); a > maxAbs {
+				maxAbs = a
+			}
+			diffSq += d * d
+			refSq += float64(want[i]) * float64(want[i])
+		}
+		rel := math.Sqrt(diffSq / max(1e-12, refSq))
+		if rel > tol {
+			t.Fatalf("%s parity FAIL: maxAbsErr=%.4e relL2=%.4e (tol=%.1e)", name, maxAbs, rel, tol)
+		}
+		t.Logf("%s parity PASS: maxAbsErr=%.3e relL2=%.3e", name, maxAbs, rel)
+	}
+	cpuMM := func(w, x []float32, r, c, toks int) []float32 {
+		out := make([]float32, toks*r)
+		for tIdx := range toks {
+			for ri := range r {
+				var s float32
+				for ci := range c {
+					s += w[ri*c+ci] * x[tIdx*c+ci]
+				}
+				out[tIdx*r+ri] = s
+			}
+		}
+		return out
+	}
+	cpuSwiGLU := func(g, u []float32) []float32 {
+		out := make([]float32, len(g))
+		for i := range g {
+			sig := float32(1.0 / (1.0 + math.Exp(float64(-g[i]))))
+			out[i] = g[i] * sig * u[i]
+		}
+		return out
+	}
+
+	m.mu.Lock()
+	gBF16Raw := bf16Bytes(rows*cols, 0.05)
+	uBF16Raw := bf16Bytes(rows*cols, 0.05)
+	xHost := vec(tok16*cols, 0.3)
+
+	gBF16Buf, err := m.uploadBytesLocked(gBF16Raw)
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	uBF16Buf, err := m.uploadBytesLocked(uBF16Raw)
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	xBuf, err := m.allocSharedLocked(4*tok16*cols, unsafe.Pointer(&xHost[0]))
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	oBuf, err := m.allocSharedLocked(4*tok16*rows, nil)
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	defer func() {
+		m.freeBufLocked(gBF16Buf)
+		m.freeBufLocked(uBF16Buf)
+		m.freeBufLocked(xBuf)
+		m.freeBufLocked(oBuf)
+	}()
+
+	runCheck := func(name string, pipe, gx, gy int, bufs []*mtlBuf, params unsafe.Pointer, pSize uintptr, want []float32, tol float64) {
+		m.useRes = m.useRes[:0]
+		m.useWritable = m.useWritable[:0]
+		m.ops = m.ops[:0]
+		m.appendOpLocked(pipe, gx, gy, 128, bufs, nil, params, pSize)
+		if _, err := m.execOpsLocked(); err != nil {
+			m.mu.Unlock()
+			t.Fatalf("%s exec: %v", name, err)
+		}
+		checkErr(name, oBuf.f32Slice(len(want)), want, tol)
+	}
+	gBF32 := bf16ToF32(gBF16Raw)
+	uBF32 := bf16ToF32(uBF16Raw)
+
+	rp8 := mtlRouterParams{hidden: cols, numExperts: rows, tokens: toks8}
+	runCheck("bf16_mm_b8", mtlPipeBF16MMB8, (rows+31)/32, 1,
+		[]*mtlBuf{gBF16Buf, xBuf, oBuf}, unsafe.Pointer(&rp8), unsafe.Sizeof(rp8),
+		cpuMM(gBF32, xHost[:toks8*cols], rows, cols, toks8), 5e-3)
+	rp16 := mtlRouterParams{hidden: cols, numExperts: rows, tokens: tok16}
+	runCheck("bf16_mm_b16", mtlPipeBF16MMB16, (rows+31)/32, (tok16+15)/16,
+		[]*mtlBuf{gBF16Buf, xBuf, oBuf}, unsafe.Pointer(&rp16), unsafe.Sizeof(rp16),
+		cpuMM(gBF32, xHost[:tok16*cols], rows, cols, tok16), 5e-3)
+	shp := mtlSharedParams{hidden: cols, width: rows, tokens: toks8}
+	wantBFGU := cpuSwiGLU(cpuMM(gBF32, xHost[:toks8*cols], rows, cols, toks8), cpuMM(uBF32, xHost[:toks8*cols], rows, cols, toks8))
+	runCheck("dflash_gu_swiglu_bf16_b8", mtlPipeDFlashGUBF16B8, (rows+31)/32, 1,
+		[]*mtlBuf{gBF16Buf, uBF16Buf, xBuf, oBuf}, unsafe.Pointer(&shp), unsafe.Sizeof(shp), wantBFGU, 5e-3)
+	m.mu.Unlock()
+
+	// 3. Clone / CopyFrom active-ring DFlash2 parity (both pos < ringCap and pos > ringCap wrapped!)
+	const (
+		dfHeadDim = 64
+		dfHeads   = 8
+		dfKVHeads = 2
+		dfInter   = 512
+		dfWindow  = 32
+	)
+	dfBF16 := func(r, c int) backend.RecurrentMoEDFlashMatrix {
+		return backend.RecurrentMoEDFlashMatrix{Rows: r, Cols: c, BF16: bf16Bytes(r*c, 0.02)}
+	}
+	if err := m.LoadRecurrentMoEDFlash(backend.RecurrentMoEDFlashWeights{
+		Config: backend.RecurrentMoEDFlashConfig{
+			NumLayers: 2, HiddenSize: hidden, IntermediateSize: dfInter,
+			NumHeads: dfHeads, NumKVHeads: dfKVHeads, HeadDim: dfHeadDim,
+			RMSNormEps: 1e-6, RoPETheta: 10000000.0, SlidingWindow: dfWindow,
+			BlockSize: 8, TargetLayerIDs: []int{0, 2}, IsCausal: true,
+		},
+		FC: dfBF16(hidden, 2*hidden), HiddenNorm: normVec(hidden), FinalNorm: normVec(hidden),
+		Layers: []backend.RecurrentMoEDFlashLayerWeights{
+			{InputNorm: normVec(hidden), PostAttnNorm: normVec(hidden), QNorm: normVec(dfHeadDim), KNorm: normVec(dfHeadDim),
+				QProj: dfBF16(dfHeads*dfHeadDim, hidden), KProj: dfBF16(dfKVHeads*dfHeadDim, hidden), VProj: dfBF16(dfKVHeads*dfHeadDim, hidden),
+				OProj: dfBF16(hidden, dfHeads*dfHeadDim), GateProj: dfBF16(dfInter, hidden), UpProj: dfBF16(dfInter, hidden), DownProj: dfBF16(hidden, dfInter)},
+			{InputNorm: normVec(hidden), PostAttnNorm: normVec(hidden), QNorm: normVec(dfHeadDim), KNorm: normVec(dfHeadDim),
+				QProj: dfBF16(dfHeads*dfHeadDim, hidden), KProj: dfBF16(dfKVHeads*dfHeadDim, hidden), VProj: dfBF16(dfKVHeads*dfHeadDim, hidden),
+				OProj: dfBF16(hidden, dfHeads*dfHeadDim), GateProj: dfBF16(dfInter, hidden), UpProj: dfBF16(dfInter, hidden), DownProj: dfBF16(hidden, dfInter)},
+		},
+	}); err != nil {
+		t.Fatalf("LoadRecurrentMoEDFlash: %v", err)
+	}
+	sess := openTestMetalSession(t, m)
+	defer sess.Close()
+	if ok, err := sess.StartResidentDFlash(); err != nil || !ok {
+		t.Fatalf("StartResidentDFlash: ok=%v err=%v", ok, err)
+	}
+	anchor := vec(hidden, 0.2)
+	mask := vec(hidden, 0.1)
+	for _, commitPos := range []struct {
+		name string
+		n    int
+	}{{"unwrapped", 12}, {"wrapped", 48}} {
+		m.mu.Lock()
+		m.useRes = m.useRes[:0]
+		m.useWritable = m.useWritable[:0]
+		m.ops = m.ops[:0]
+		m.appendDFlashCommitContextOffLocked(sess, 0, sess.kvPos, commitPos.n)
+		if _, err := m.execOpsLocked(); err != nil {
+			m.mu.Unlock()
+			t.Fatalf("commit %s: %v", commitPos.name, err)
+		}
+		sess.kvPos += commitPos.n
+		sess.dflash.pos = sess.kvPos
+		m.mu.Unlock()
+
+		clRaw, err := sess.Clone()
+		if err != nil {
+			t.Fatalf("Clone %s: %v", commitPos.name, err)
+		}
+		cl := clRaw.(*metalRecurrentMoESession)
+		// Run forward block on both and compare predOutStage!
+		m.mu.Lock()
+		runDF := func(s *metalRecurrentMoESession) []float32 {
+			copy(m.dflash.blkInStage.f32Slice(hidden), anchor)
+			copy(m.dflash.maskBuf.f32Slice(hidden), mask)
+			m.dflash.maskUploaded = true
+			m.useRes = m.useRes[:0]
+			m.useWritable = m.useWritable[:0]
+			m.ops = m.ops[:0]
+			m.appendDFlashForwardBlockLocked(s, s.kvPos, 8)
+			if _, err := m.execOpsLocked(); err != nil {
+				m.mu.Unlock()
+				t.Fatalf("df fwd %s: %v", commitPos.name, err)
+			}
+			return append([]float32(nil), m.dflash.predOutStage.f32Slice(8*hidden)...)
+		}
+		want := runDF(sess)
+		got := runDF(cl)
+		m.mu.Unlock()
+		_ = cl.Close()
+		checkErr("dflash_clone_"+commitPos.name, got, want, 1e-6)
+	}
+}

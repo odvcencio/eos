@@ -56,9 +56,9 @@ func TestMuseGlimmerMetalBatchBindings(t *testing.T) {
 	for name, args := range map[string]string{
 		"nvfp4_gemm_b64_mma":                  "wCodes wScales wGlobalScale x out rows cols B lut256",
 		"nvfp4_qkv_gate_b64_mma":              "qC qS qScale kC kS kScale vC vS vScale gC gS gScale x outQ outK outV outGate qDim kvDim cols B lut256",
-		"nvfp4_gate_up_swiglu_b64_mma":        "gC gS gScale uC uS uScale x out inter cols B lut256",
+		"nvfp4_gate_up_swiglu_b64_mma":        "gC gS gScale uC uS uScale x out inter cols B lut256 outH writeH",
 		"qk_norm_rope_kv_append_q4_batch_dev": "q k v kCodes kScales vCodes vScales ropeTable maxRoPEPos nQ nKV headDim dVerifyState maxSlots ropeTheta qkScale eps",
-		"gqa_prefill_gate_q4_batch_dev":       "q gate kCodes kScales vCodes vScales out nQ nKV headDim dVerifyState maxSlots attnScale",
+		"gqa_prefill_gate_q4_batch_dev":       "q gate kCodes kScales vCodes vScales out nQ nKV headDim dVerifyState maxSlots attnScale outH writeH",
 	} {
 		t.Run(name, func(t *testing.T) {
 			spec, ok := LookupMuseGlimmerMetalKernel("glimmer_metal_" + name)
