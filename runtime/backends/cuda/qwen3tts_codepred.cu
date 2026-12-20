@@ -23,6 +23,14 @@ static __device__ __forceinline__ float q3cp_q4_dot8(unsigned int packed, float4
     return acc;
 }
 
+static __device__ __forceinline__ float q3cp_q8_dot4(unsigned int p, float4 b) {
+    float acc = (float)(signed char)(p & 0xFFu) * b.x;
+    acc = fmaf((float)(signed char)((p >> 8) & 0xFFu), b.y, acc);
+    acc = fmaf((float)(signed char)((p >> 16) & 0xFFu), b.z, acc);
+    acc = fmaf((float)(signed char)((p >> 24) & 0xFFu), b.w, acc);
+    return acc;
+}
+
 static __device__ __forceinline__ float q3cp_q8_dot16(uint4 p, float4 b0, float4 b1, float4 b2, float4 b3) {
     float acc = (float)(signed char)(p.x & 0xFFu) * b0.x;
     acc = fmaf((float)(signed char)((p.x >> 8) & 0xFFu), b0.y, acc);
@@ -400,6 +408,311 @@ extern "C" __global__ void q3cp_add_rmsnorm_f32(
 }
 
 // =========================================================================
+// Warp-level Q4 activation quantizer + DP4A GEMV kernels (gs == 64, cols % 64 == 0)
+// =========================================================================
+
+static __device__ __forceinline__ void q3cp_quant_group64_q4(
+    const float* __restrict__ src,
+    signed char* __restrict__ xe,
+    signed char* __restrict__ xo,
+    float* __restrict__ xs,
+    float* __restrict__ xsum32,
+    int g,
+    int lane
+) {
+    int base = (g << 6) + (lane << 1);
+    float2 v = __ldg((const float2*)(src + base));
+    float av = fmaxf(fabsf(v.x), fabsf(v.y));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+    }
+    float s = av * (1.0f / 127.0f);
+    float invS = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    float sv = v.x + v.y;
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        sv += __shfl_xor_sync(0xFFFFFFFFu, sv, off);
+    }
+    if ((lane & 15) == 0) {
+        xsum32[(g << 1) + (lane >> 4)] = 8.0f * sv;
+    }
+    if (lane == 0) {
+        xs[g] = s;
+    }
+    int qe = __float2int_rn(v.x * invS);
+    int qo = __float2int_rn(v.y * invS);
+    if (qe > 127) qe = 127; else if (qe < -127) qe = -127;
+    if (qo > 127) qo = 127; else if (qo < -127) qo = -127;
+    xe[(g << 5) + lane] = (signed char)qe;
+    xo[(g << 5) + lane] = (signed char)qo;
+}
+
+extern "C" __global__ void q3cp_quant_x_q4_64(
+    const float* __restrict__ x,
+    signed char* __restrict__ xe,
+    signed char* __restrict__ xo,
+    float* __restrict__ xs,
+    float* __restrict__ xsum32,
+    int cols
+) {
+    int g = (int)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
+    if ((g << 6) >= cols) return;
+    q3cp_quant_group64_q4(x, xe, xo, xs, xsum32, g, (int)(threadIdx.x & 31));
+}
+
+extern "C" __global__ void q3cp_add_rmsnorm_q4_f32(
+    float* __restrict__ x,
+    const float* __restrict__ delta,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    signed char* __restrict__ xe,
+    signed char* __restrict__ xo,
+    float* __restrict__ xs,
+    float* __restrict__ xsum32,
+    int C,
+    float eps
+) {
+    int tid = (int)threadIdx.x;
+    int warpId = tid >> 5;
+    int lane = tid & 31;
+
+    float vsum = 0.0f;
+    float4* x4 = (float4*)x;
+    const float4* d4 = (const float4*)delta;
+    int C4 = C >> 2;
+    for (int i = tid; i < C4; i += 256) {
+        float4 xv = x4[i];
+        float4 dv = __ldg(d4 + i);
+        float4 s;
+        s.x = xv.x + dv.x;
+        s.y = xv.y + dv.y;
+        s.z = xv.z + dv.z;
+        s.w = xv.w + dv.w;
+        x4[i] = s;
+        vsum = fmaf(s.x, s.x, vsum);
+        vsum = fmaf(s.y, s.y, vsum);
+        vsum = fmaf(s.z, s.z, vsum);
+        vsum = fmaf(s.w, s.w, vsum);
+    }
+    vsum = q3cp_warp_sum(vsum);
+    __shared__ float sWarp[8];
+    if (lane == 0) sWarp[warpId] = vsum;
+    __syncthreads();
+    if (warpId == 0) {
+        float val = (lane < 8) ? sWarp[lane] : 0.0f;
+        val = q3cp_warp_sum(val);
+        if (lane == 0) sWarp[0] = rsqrtf(val / (float)C + eps);
+    }
+    __syncthreads();
+    float invRms = sWarp[0];
+    const float4* w4 = (const float4*)w;
+    float4* o4 = (float4*)out;
+    for (int i = tid; i < C4; i += 256) {
+        float4 v = x4[i];
+        float4 g = __ldg(w4 + i);
+        float4 r;
+        r.x = v.x * invRms * g.x;
+        r.y = v.y * invRms * g.y;
+        r.z = v.z * invRms * g.z;
+        r.w = v.w * invRms * g.w;
+        o4[i] = r;
+    }
+    __syncthreads();
+    int nGroups = C >> 6;
+    for (int g = warpId; g < nGroups; g += 8) {
+        q3cp_quant_group64_q4(out, xe, xo, xs, xsum32, g, lane);
+    }
+}
+
+static __device__ __forceinline__ int q3cp_q4_dp4a_32(uint4 p, int4 ev, int4 ov) {
+    int acc = __dp4a((int)(p.x & 0x0F0F0F0Fu), ev.x, 0);
+    acc = __dp4a((int)((p.x >> 4) & 0x0F0F0F0Fu), ov.x, acc);
+    acc = __dp4a((int)(p.y & 0x0F0F0F0Fu), ev.y, acc);
+    acc = __dp4a((int)((p.y >> 4) & 0x0F0F0F0Fu), ov.y, acc);
+    acc = __dp4a((int)(p.z & 0x0F0F0F0Fu), ev.z, acc);
+    acc = __dp4a((int)((p.z >> 4) & 0x0F0F0F0Fu), ov.z, acc);
+    acc = __dp4a((int)(p.w & 0x0F0F0F0Fu), ev.w, acc);
+    acc = __dp4a((int)((p.w >> 4) & 0x0F0F0F0Fu), ov.w, acc);
+    return acc;
+}
+
+extern "C" __global__ void q3cp_gemv_q4_dp4a(
+    const unsigned char* __restrict__ W,
+    const float* __restrict__ scales,
+    const int* __restrict__ xe,
+    const int* __restrict__ xo,
+    const float* __restrict__ xs,
+    const float* __restrict__ xsum32,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r = (int)blockIdx.x * 4 + warpId;
+    if (r >= rows) return;
+
+    int bpr = cols >> 1;
+    int gpr = cols >> 6;
+    const uint4* row = (const uint4*)(W + (size_t)r * (size_t)bpr);
+    const float* sc = scales + (size_t)r * (size_t)gpr;
+    const int4* xe4 = (const int4*)xe;
+    const int4* xo4 = (const int4*)xo;
+    int cols32 = cols >> 5;
+
+    float sum = 0.0f;
+    for (int i = lane; i < cols32; i += 32) {
+        int4 ev = __ldg(xe4 + i);
+        int4 ov = __ldg(xo4 + i);
+        int g = i >> 1;
+        sum = fmaf(fmaf((float)q3cp_q4_dp4a_32(__ldg(row + i), ev, ov), __ldg(xs + g), -__ldg(xsum32 + i)), __ldg(sc + g), sum);
+    }
+    sum = q3cp_warp_sum(sum);
+    if (lane == 0) {
+        if (bias != nullptr) sum += __ldg(bias + r);
+        out[r] = sum;
+    }
+}
+
+extern "C" __global__ void q3cp_gemv_gate_up_swiglu_q4_dp4a(
+    const unsigned char* __restrict__ wGate,
+    const float* __restrict__ sGate,
+    const unsigned char* __restrict__ wUp,
+    const float* __restrict__ sUp,
+    const int* __restrict__ xe,
+    const int* __restrict__ xo,
+    const float* __restrict__ xs,
+    const float* __restrict__ xsum32,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r0 = (int)blockIdx.x * 8 + warpId * 2;
+    if (r0 >= rows) return;
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+    int bpr = cols >> 1;
+    int gpr = cols >> 6;
+    size_t rowOff0 = (size_t)r0 * (size_t)bpr;
+    size_t rowOff1 = has1 ? ((size_t)r1 * (size_t)bpr) : rowOff0;
+    size_t scOff0 = (size_t)r0 * (size_t)gpr;
+    size_t scOff1 = has1 ? ((size_t)r1 * (size_t)gpr) : scOff0;
+    const uint4* gRow0 = (const uint4*)(wGate + rowOff0);
+    const uint4* gRow1 = (const uint4*)(wGate + rowOff1);
+    const uint4* uRow0 = (const uint4*)(wUp + rowOff0);
+    const uint4* uRow1 = (const uint4*)(wUp + rowOff1);
+    const float* gSc0 = sGate + scOff0;
+    const float* gSc1 = sGate + scOff1;
+    const float* uSc0 = sUp + scOff0;
+    const float* uSc1 = sUp + scOff1;
+    const int4* xe4 = (const int4*)xe;
+    const int4* xo4 = (const int4*)xo;
+    int cols32 = cols >> 5;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (int i = lane; i < cols32; i += 32) {
+        int4 ev = __ldg(xe4 + i);
+        int4 ov = __ldg(xo4 + i);
+        int g = i >> 1;
+        float xsc = __ldg(xs + g);
+        float xb = __ldg(xsum32 + i);
+        g0 = fmaf(fmaf((float)q3cp_q4_dp4a_32(__ldg(gRow0 + i), ev, ov), xsc, -xb), __ldg(gSc0 + g), g0);
+        u0 = fmaf(fmaf((float)q3cp_q4_dp4a_32(__ldg(uRow0 + i), ev, ov), xsc, -xb), __ldg(uSc0 + g), u0);
+        if (has1) {
+            g1 = fmaf(fmaf((float)q3cp_q4_dp4a_32(__ldg(gRow1 + i), ev, ov), xsc, -xb), __ldg(gSc1 + g), g1);
+            u1 = fmaf(fmaf((float)q3cp_q4_dp4a_32(__ldg(uRow1 + i), ev, ov), xsc, -xb), __ldg(uSc1 + g), u1);
+        }
+    }
+    g0 = q3cp_warp_sum(g0);
+    u0 = q3cp_warp_sum(u0);
+    g1 = q3cp_warp_sum(g1);
+    u1 = q3cp_warp_sum(u1);
+    if (lane == 0) {
+        out[r0] = (g0 / (1.0f + expf(-g0))) * u0;
+        if (has1) out[r1] = (g1 / (1.0f + expf(-g1))) * u1;
+    }
+}
+
+extern "C" __global__ void q3cp_gemv_qkv_q4_dp4a(
+    const unsigned char* __restrict__ wQ,
+    const float* __restrict__ sQ,
+    const float* __restrict__ bQ,
+    const unsigned char* __restrict__ wK,
+    const float* __restrict__ sK,
+    const float* __restrict__ bK,
+    const unsigned char* __restrict__ wV,
+    const float* __restrict__ sV,
+    const float* __restrict__ bV,
+    const int* __restrict__ xe,
+    const int* __restrict__ xo,
+    const float* __restrict__ xs,
+    const float* __restrict__ xsum32,
+    float* __restrict__ outQ,
+    float* __restrict__ outK,
+    float* __restrict__ outV,
+    int qDim,
+    int kvDim,
+    int cols
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int gr0 = (int)blockIdx.x * 8 + warpId * 2;
+    int totalRows = qDim + 2 * kvDim;
+    if (gr0 >= totalRows) return;
+
+    const unsigned char* W;
+    const float* scales;
+    const float* bias;
+    float* out;
+    int r0, rows;
+    if (gr0 < qDim) {
+        W = wQ; scales = sQ; bias = bQ; out = outQ; r0 = gr0; rows = qDim;
+    } else if (gr0 < qDim + kvDim) {
+        W = wK; scales = sK; bias = bK; out = outK; r0 = gr0 - qDim; rows = kvDim;
+    } else {
+        W = wV; scales = sV; bias = bV; out = outV; r0 = gr0 - qDim - kvDim; rows = kvDim;
+    }
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+    int bpr = cols >> 1;
+    int gpr = cols >> 6;
+    const uint4* row0 = (const uint4*)(W + (size_t)r0 * (size_t)bpr);
+    const uint4* row1 = has1 ? (const uint4*)(W + (size_t)r1 * (size_t)bpr) : row0;
+    const float* sc0 = scales + (size_t)r0 * (size_t)gpr;
+    const float* sc1 = has1 ? (scales + (size_t)r1 * (size_t)gpr) : sc0;
+    const int4* xe4 = (const int4*)xe;
+    const int4* xo4 = (const int4*)xo;
+    int cols32 = cols >> 5;
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int i = lane; i < cols32; i += 32) {
+        int4 ev = __ldg(xe4 + i);
+        int4 ov = __ldg(xo4 + i);
+        int g = i >> 1;
+        float xsc = __ldg(xs + g);
+        float xb = __ldg(xsum32 + i);
+        sum0 = fmaf(fmaf((float)q3cp_q4_dp4a_32(__ldg(row0 + i), ev, ov), xsc, -xb), __ldg(sc0 + g), sum0);
+        if (has1) {
+            sum1 = fmaf(fmaf((float)q3cp_q4_dp4a_32(__ldg(row1 + i), ev, ov), xsc, -xb), __ldg(sc1 + g), sum1);
+        }
+    }
+    sum0 = q3cp_warp_sum(sum0);
+    sum1 = q3cp_warp_sum(sum1);
+    if (lane == 0) {
+        if (bias != nullptr) {
+            sum0 += __ldg(bias + r0);
+            if (has1) sum1 += __ldg(bias + r1);
+        }
+        out[r0] = sum0;
+        if (has1) out[r1] = sum1;
+    }
+}
+
+// =========================================================================
 // Fused Gate+Up+SwiGLU 2-row GEMV kernels for T=1 (no bias)
 // =========================================================================
 
@@ -721,14 +1034,20 @@ extern "C" __global__ void q3cp_gemv_q8_2row(
     float sum1 = 0.0f;
     for (int i = lane; i < cols16; i += 32) {
         int xb = i << 2;
-        float4 b0 = __ldg(x4 + xb + 0);
-        float4 b1 = __ldg(x4 + xb + 1);
-        float4 b2 = __ldg(x4 + xb + 2);
-        float4 b3 = __ldg(x4 + xb + 3);
         int g = i >> gShift;
-        sum0 = fmaf(q3cp_q8_dot16(__ldg(row0 + i), b0, b1, b2, b3), __ldg(sc0 + g), sum0);
+        uint4 p0 = __ldg(row0 + i);
+        float acc0 = q3cp_q8_dot4(p0.x, __ldg(x4 + xb + 0))
+                   + q3cp_q8_dot4(p0.y, __ldg(x4 + xb + 1))
+                   + q3cp_q8_dot4(p0.z, __ldg(x4 + xb + 2))
+                   + q3cp_q8_dot4(p0.w, __ldg(x4 + xb + 3));
+        sum0 = fmaf(acc0, __ldg(sc0 + g), sum0);
         if (has1) {
-            sum1 = fmaf(q3cp_q8_dot16(__ldg(row1 + i), b0, b1, b2, b3), __ldg(sc1 + g), sum1);
+            uint4 p1 = __ldg(row1 + i);
+            float acc1 = q3cp_q8_dot4(p1.x, __ldg(x4 + xb + 0))
+                       + q3cp_q8_dot4(p1.y, __ldg(x4 + xb + 1))
+                       + q3cp_q8_dot4(p1.z, __ldg(x4 + xb + 2))
+                       + q3cp_q8_dot4(p1.w, __ldg(x4 + xb + 3));
+            sum1 = fmaf(acc1, __ldg(sc1 + g), sum1);
         }
     }
     sum0 = q3cp_warp_sum(sum0);
@@ -829,25 +1148,21 @@ extern "C" __global__ void q3cp_gemv_q4_2row(
         int gShift = __ffs(groupSize) - 6;
         for (int i = lane; i < cols32; i += 32) {
             int xb = i << 3;
-            float4 b0 = __ldg(x4 + xb + 0);
-            float4 b1 = __ldg(x4 + xb + 1);
-            float4 b2 = __ldg(x4 + xb + 2);
-            float4 b3 = __ldg(x4 + xb + 3);
-            float4 b4 = __ldg(x4 + xb + 4);
-            float4 b5 = __ldg(x4 + xb + 5);
-            float4 b6 = __ldg(x4 + xb + 6);
-            float4 b7 = __ldg(x4 + xb + 7);
             int g = i >> gShift;
 
             uint4 p0 = __ldg(row0 + i);
-            float acc0 = q3cp_q4_dot8(p0.x, b0, b1) + q3cp_q4_dot8(p0.y, b2, b3) +
-                         q3cp_q4_dot8(p0.z, b4, b5) + q3cp_q4_dot8(p0.w, b6, b7);
+            float acc0 = q3cp_q4_dot8(p0.x, __ldg(x4 + xb + 0), __ldg(x4 + xb + 1)) +
+                         q3cp_q4_dot8(p0.y, __ldg(x4 + xb + 2), __ldg(x4 + xb + 3)) +
+                         q3cp_q4_dot8(p0.z, __ldg(x4 + xb + 4), __ldg(x4 + xb + 5)) +
+                         q3cp_q4_dot8(p0.w, __ldg(x4 + xb + 6), __ldg(x4 + xb + 7));
             sum0 = fmaf(acc0, __ldg(sc0 + g), sum0);
 
             if (has1) {
                 uint4 p1 = __ldg(row1 + i);
-                float acc1 = q3cp_q4_dot8(p1.x, b0, b1) + q3cp_q4_dot8(p1.y, b2, b3) +
-                             q3cp_q4_dot8(p1.z, b4, b5) + q3cp_q4_dot8(p1.w, b6, b7);
+                float acc1 = q3cp_q4_dot8(p1.x, __ldg(x4 + xb + 0), __ldg(x4 + xb + 1)) +
+                             q3cp_q4_dot8(p1.y, __ldg(x4 + xb + 2), __ldg(x4 + xb + 3)) +
+                             q3cp_q4_dot8(p1.z, __ldg(x4 + xb + 4), __ldg(x4 + xb + 5)) +
+                             q3cp_q4_dot8(p1.w, __ldg(x4 + xb + 6), __ldg(x4 + xb + 7));
                 sum1 = fmaf(acc1, __ldg(sc1 + g), sum1);
             }
         }

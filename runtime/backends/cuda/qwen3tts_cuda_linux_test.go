@@ -1691,3 +1691,115 @@ func TestQwen3TTSFastDecoderFusedKernelsParity(t *testing.T) {
 		})
 	}
 }
+
+func TestQwen3TTSTalkerCUDABench(t *testing.T) {
+	// Real 28L Qwen3-TTS-12Hz 1.7B Talker shapes: H=2048, I=6144, Q=16, KV=8, HD=128, V=3072.
+	for _, tc := range []struct {
+		name      string
+		format    string
+		groupSize int
+	}{
+		{"q8_gs64", "q8", 64},
+		{"q4_gs64", "q4", 64},
+		{"f32", "f32", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(42))
+			cfg := FastDecoderConfig{
+				VocabSize:             3072,
+				HiddenSize:            2048,
+				IntermediateSize:      6144,
+				NumHiddenLayers:       28,
+				NumAttentionHeads:     16,
+				NumKeyValueHeads:      8,
+				HeadDim:               128,
+				MaxPositionEmbeddings: 256,
+				RMSNormEps:            1e-6,
+				RopeTheta:             1000000.0,
+			}
+			qDim := cfg.NumAttentionHeads * cfg.HeadDim
+			kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+			mkLin := func(rows, cols int, scale float32) FastDecoderLinearWeight {
+				f := q3tRandSlice(rng, rows*cols, scale)
+				switch tc.format {
+				case "q8":
+					q, sc := q3tQuantizeQ8(f, rows, cols, tc.groupSize)
+					return FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "q8", GroupSize: tc.groupSize, Q8: q, Scales: sc}
+				case "q4":
+					q, sc := q3tQuantizeQ4(f, rows, cols, tc.groupSize)
+					return FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "q4", GroupSize: tc.groupSize, Q4: q, Scales: sc}
+				default:
+					return FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "f32", F32: f}
+				}
+			}
+			// Reuse a single template layer slice to keep test init fast & realistic VRAM footprint.
+			// (Wait: different layer weights defeat L2 caching across 28 layers, so allocate distinct layers.)
+			layers := make([]FastDecoderLayerWeights, cfg.NumHiddenLayers)
+			onesH := make([]float32, cfg.HiddenSize)
+			onesD := make([]float32, cfg.HeadDim)
+			for i := range onesH {
+				onesH[i] = 1.0
+			}
+			for i := range onesD {
+				onesD[i] = 1.0
+			}
+			// Quantize once per projection shape and copy into distinct buffers so weights don't share device pointers.
+			wQ := mkLin(qDim, cfg.HiddenSize, 0.04)
+			wK := mkLin(kvDim, cfg.HiddenSize, 0.04)
+			wV := mkLin(kvDim, cfg.HiddenSize, 0.04)
+			wO := mkLin(cfg.HiddenSize, qDim, 0.04)
+			wG := mkLin(cfg.IntermediateSize, cfg.HiddenSize, 0.04)
+			wU := mkLin(cfg.IntermediateSize, cfg.HiddenSize, 0.04)
+			wD := mkLin(cfg.HiddenSize, cfg.IntermediateSize, 0.04)
+			for i := range layers {
+				layers[i] = FastDecoderLayerWeights{
+					InputLayernorm: onesH, QProj: wQ, KProj: wK, VProj: wV, OProj: wO,
+					QNorm: onesD, KNorm: onesD, PostAttentionLayernorm: onesH,
+					GateProj: wG, UpProj: wU, DownProj: wD,
+				}
+			}
+			lmHead := mkLin(cfg.VocabSize, cfg.HiddenSize, 0.04)
+
+			dec, err := NewFastDecoderCUDA(cfg, FastDecoderLinearWeight{}, layers, onesH, lmHead)
+			if err != nil {
+				if strings.Contains(err.Error(), "requires linux && cgo") {
+					t.Skipf("FastDecoderCUDA requires CGO: %v", err)
+				}
+				t.Fatalf("NewFastDecoderCUDA: %v", err)
+			}
+			defer dec.Close()
+
+			kv, err := dec.NewKVCache(256)
+			if err != nil {
+				t.Fatalf("NewKVCache: %v", err)
+			}
+			defer kv.Close()
+
+			// Prefill 16 tokens to put cache in realistic decode position.
+			prefill := q3tRandSlice(rng, 16*cfg.HiddenSize, 0.2)
+			if _, _, err := dec.ForwardEmbeddings(prefill, kv, true); err != nil {
+				t.Fatalf("prefill: %v", err)
+			}
+			embed := q3tRandSlice(rng, cfg.HiddenSize, 0.2)
+			// Warmup + graph capture.
+			for i := 0; i < 5; i++ {
+				if _, _, err := dec.ForwardEmbeddings(embed, kv, true); err != nil {
+					t.Fatalf("warmup %d: %v", i, err)
+				}
+			}
+			const iters = 40
+			t0 := time.Now()
+			for i := 0; i < iters; i++ {
+				if _, _, err := dec.ForwardEmbeddings(embed, kv, true); err != nil {
+					t.Fatalf("step %d: %v", i, err)
+				}
+			}
+			dur := time.Since(t0)
+			ms := float64(dur.Microseconds()) / 1000.0 / float64(iters)
+			totalBytes := float64(dec.WeightVRAMBytes())
+			gbs := (totalBytes / (1024 * 1024 * 1024)) / (ms / 1000.0)
+			t.Logf("BENCH Talker 28L (H=2048,I=6144,V=3072) [%s]: %.3f ms/step | weights=%.1f MiB | achieved=%.1f GB/s",
+				tc.name, ms, totalBytes/(1024*1024), gbs)
+		})
+	}
+}

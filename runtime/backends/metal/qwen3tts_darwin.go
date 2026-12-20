@@ -77,6 +77,26 @@ typedef struct {
 } Q3TSampleParams;
 
 typedef struct {
+    int C;
+    float eps;
+    int hasWeight;
+} Q3TAddNormParams;
+
+typedef struct {
+    int startPos, numQHeads, numKVHeads, headDim;
+    float eps, invThetaLog;
+    int hasQNorm, hasKNorm;
+} Q3TQKNormRoPEKVParams;
+
+typedef struct {
+    int rows, cols, groupSize;
+} Q3TFusedMLPParams;
+
+typedef struct {
+    int qDim, kvDim, cols, groupSize, hasBQ, hasBK, hasBV;
+} Q3TFusedQKVParams;
+
+typedef struct {
     void *device;
     void *queue;
     void *library;
@@ -103,6 +123,12 @@ typedef struct {
     void *psoGELU;
     void *psoCPEmbedStep;
     void *psoSample;
+    void *psoAddRMSNorm;
+    void *psoQKNormRoPEKV;
+    void *psoGemvGateUpQ8;
+    void *psoGemvGateUpQ4;
+    void *psoGemvQKVQ8;
+    void *psoGemvQKVQ4;
 } q3t_metal_ctx;
 
 static char *q3t_ns_err(NSError *err, const char *fallback) {
@@ -152,6 +178,12 @@ static void q3t_ctx_close(q3t_metal_ctx *ctx) {
     q3t_rel(ctx->psoGELU);
     q3t_rel(ctx->psoCPEmbedStep);
     q3t_rel(ctx->psoSample);
+    q3t_rel(ctx->psoAddRMSNorm);
+    q3t_rel(ctx->psoQKNormRoPEKV);
+    q3t_rel(ctx->psoGemvGateUpQ8);
+    q3t_rel(ctx->psoGemvGateUpQ4);
+    q3t_rel(ctx->psoGemvQKVQ8);
+    q3t_rel(ctx->psoGemvQKVQ4);
     q3t_rel(ctx->dummy);
     q3t_rel(ctx->library);
     q3t_rel(ctx->queue);
@@ -198,8 +230,14 @@ static q3t_metal_ctx *q3t_ctx_create(const char *src, char **err) {
         LOAD(psoSnakeBeta,   "q3t_m_snake_beta_f32")
         LOAD(psoTranspose,   "q3t_m_transpose_f32")
         LOAD(psoGELU,        "q3t_m_gelu_f32")
-        LOAD(psoCPEmbedStep, "q3t_m_cp_embed_step_f32")
-        LOAD(psoSample,      "q3t_m_sample_topk_topp")
+        LOAD(psoCPEmbedStep,  "q3t_m_cp_embed_step_f32")
+        LOAD(psoSample,       "q3t_m_sample_topk_topp")
+        LOAD(psoAddRMSNorm,   "q3t_m_add_rmsnorm_f32")
+        LOAD(psoQKNormRoPEKV, "q3t_m_qknorm_rope_kv_f32")
+        LOAD(psoGemvGateUpQ8, "q3t_m_gemv_gate_up_swiglu_q8")
+        LOAD(psoGemvGateUpQ4, "q3t_m_gemv_gate_up_swiglu_q4")
+        LOAD(psoGemvQKVQ8,    "q3t_m_gemv_qkv_q8")
+        LOAD(psoGemvQKVQ4,    "q3t_m_gemv_qkv_q4")
         #undef LOAD
         return ctx;
     }
@@ -541,6 +579,93 @@ static void q3t_enc_sample(
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
+
+static void q3t_enc_add_rmsnorm(q3t_metal_ctx *ctx, void *encPtr, void *x, void *delta, void *w, void *out, int C, float eps, int hasW) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TAddNormParams p = {C, eps, hasW};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoAddRMSNorm];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)delta offset:0 atIndex:1];
+    [enc setBuffer:q3t_or_dummy(ctx, w) offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [enc setBytes:&p length:sizeof(p) atIndex:4];
+    int tsz = (C <= 128) ? 64 : ((C <= 512) ? 128 : 256);
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tsz, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_qknorm_rope_kv(
+    q3t_metal_ctx *ctx, void *encPtr,
+    void *Q, void *K, void *V, void *kCache, void *vCache, size_t layerOff,
+    void *qNorm, void *kNorm, int startPos, int numQHeads, int numKVHeads, int headDim,
+    float eps, float invThetaLog
+) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TQKNormRoPEKVParams p = {startPos, numQHeads, numKVHeads, headDim, eps, invThetaLog, qNorm != NULL, kNorm != NULL};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoQKNormRoPEKV];
+    [enc setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)kCache offset:layerOff atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)vCache offset:layerOff atIndex:4];
+    [enc setBuffer:q3t_or_dummy(ctx, qNorm) offset:0 atIndex:5];
+    [enc setBuffer:q3t_or_dummy(ctx, kNorm) offset:0 atIndex:6];
+    [enc setBytes:&p length:sizeof(p) atIndex:7];
+    int gx = (numQHeads + numKVHeads + 3) / 4;
+    [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_gemv_gate_up_swiglu_q(
+    q3t_metal_ctx *ctx, void *encPtr, int isQ4,
+    void *wGate, void *sGate, void *wUp, void *sUp,
+    void *x, void *out, int rows, int cols, int gs
+) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TFusedMLPParams p = {rows, cols, gs};
+    void *pso = isQ4 ? ctx->psoGemvGateUpQ4 : ctx->psoGemvGateUpQ8;
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)wGate offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sGate offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)wUp offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sUp offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:5];
+    [enc setBytes:&p length:sizeof(p) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake((rows + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_gemv_qkv_q(
+    q3t_metal_ctx *ctx, void *encPtr, int isQ4,
+    void *wQ, void *sQ, void *bQ,
+    void *wK, void *sK, void *bK,
+    void *wV, void *sV, void *bV,
+    void *x, void *outQ, void *outK, void *outV,
+    int qDim, int kvDim, int cols, int gs
+) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TFusedQKVParams p = {qDim, kvDim, cols, gs, bQ != NULL, bK != NULL, bV != NULL};
+    void *pso = isQ4 ? ctx->psoGemvQKVQ4 : ctx->psoGemvQKVQ8;
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)wQ offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sQ offset:0 atIndex:1];
+    [enc setBuffer:q3t_or_dummy(ctx, bQ) offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)wK offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sK offset:0 atIndex:4];
+    [enc setBuffer:q3t_or_dummy(ctx, bK) offset:0 atIndex:5];
+    [enc setBuffer:(__bridge id<MTLBuffer>)wV offset:0 atIndex:6];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sV offset:0 atIndex:7];
+    [enc setBuffer:q3t_or_dummy(ctx, bV) offset:0 atIndex:8];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:9];
+    [enc setBuffer:(__bridge id<MTLBuffer>)outQ offset:0 atIndex:10];
+    [enc setBuffer:(__bridge id<MTLBuffer>)outK offset:0 atIndex:11];
+    [enc setBuffer:(__bridge id<MTLBuffer>)outV offset:0 atIndex:12];
+    [enc setBytes:&p length:sizeof(p) atIndex:13];
+    int gx = (qDim + 2 * kvDim + 7) / 8;
+    [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
 */
 import "C"
 
@@ -837,51 +962,121 @@ func (d *Qwen3TTSDecoderMetal) ForwardEmbeddings(embeds []float32, computeLogits
 	layerBytes := d.cfg.MaxPositionEmbeddings * d.kvDim * 4
 	startPos := d.seqLen
 
+	fusedPrevAddNorm := false
+	canFuseQK := T == 1 && (d.cfg.HeadDim&1) == 0 && d.cfg.HeadDim <= 256
 	for l := range d.layers {
 		dl := &d.layers[l]
 		hasN1 := 0
 		if dl.norm1 != nil {
 			hasN1 = 1
 		}
-		C.q3t_enc_rmsnorm(d.ctx, enc, d.bX, 0, dl.norm1, d.bXNorm, 0, C.int(T), C.int(hidden), C.float(d.cfg.RMSNormEps), C.int(hasN1))
-		dl.wq.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bQ, 0, T, 0)
-		dl.wk.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bK, 0, T, 0)
-		dl.wv.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bV, 0, T, 1)
-		if dl.qNorm != nil || dl.kNorm != nil {
-			if dl.qNorm != nil {
-				C.q3t_enc_rmsnorm_ex(d.ctx, enc, d.bQ, 0, dl.qNorm, d.bQ, 0, C.int(T*d.cfg.NumAttentionHeads), C.int(d.cfg.HeadDim), C.float(d.cfg.RMSNormEps), 1, 0)
-			}
-			if dl.kNorm != nil {
-				C.q3t_enc_rmsnorm_ex(d.ctx, enc, d.bK, 0, dl.kNorm, d.bK, 0, C.int(T*d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), C.float(d.cfg.RMSNormEps), 1, 0)
-			}
-			C.q3t_enc_barrier(enc)
+		if !fusedPrevAddNorm {
+			C.q3t_enc_rmsnorm(d.ctx, enc, d.bX, 0, dl.norm1, d.bXNorm, 0, C.int(T), C.int(hidden), C.float(d.cfg.RMSNormEps), C.int(hasN1))
 		}
-		C.q3t_enc_rope_ex(d.ctx, enc, d.bQ, C.int(T), C.int(d.cfg.NumAttentionHeads), C.int(d.cfg.HeadDim), C.int(startPos), invThetaLog, 0)
-		C.q3t_enc_rope_ex(d.ctx, enc, d.bK, C.int(T), C.int(d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), C.int(startPos), invThetaLog, 1)
+		fusedQKV := false
+		if T == 1 && (d.qDim&1) == 0 && (d.kvDim&1) == 0 &&
+			(dl.wq.format == "q8" || dl.wq.format == "q4") &&
+			dl.wq.format == dl.wk.format && dl.wq.format == dl.wv.format &&
+			dl.wq.groupSize == dl.wk.groupSize && dl.wq.groupSize == dl.wv.groupSize {
+			isQ4 := C.int(0)
+			if dl.wq.format == "q4" {
+				isQ4 = 1
+			}
+			C.q3t_enc_gemv_qkv_q(d.ctx, enc, isQ4,
+				dl.wq.weight, dl.wq.scales, dl.wq.bias,
+				dl.wk.weight, dl.wk.scales, dl.wk.bias,
+				dl.wv.weight, dl.wv.scales, dl.wv.bias,
+				d.bXNorm, d.bQ, d.bK, d.bV,
+				C.int(d.qDim), C.int(d.kvDim), C.int(hidden), C.int(dl.wq.groupSize))
+			fusedQKV = true
+		}
+		if !fusedQKV {
+			dl.wq.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bQ, 0, T, 0)
+			dl.wk.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bK, 0, T, 0)
+			dl.wv.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bV, 0, T, 1)
+		}
 		lOff := C.size_t(l * layerBytes)
-		C.q3t_enc_kv_append(d.ctx, enc, d.kCache, d.vCache, lOff, d.bK, d.bV, C.int(startPos), C.int(T), C.int(d.kvDim))
+		if canFuseQK {
+			C.q3t_enc_qknorm_rope_kv(d.ctx, enc, d.bQ, d.bK, d.bV, d.kCache, d.vCache, lOff,
+				dl.qNorm, dl.kNorm, C.int(startPos), C.int(d.cfg.NumAttentionHeads),
+				C.int(d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), C.float(d.cfg.RMSNormEps), invThetaLog)
+		} else {
+			if dl.qNorm != nil || dl.kNorm != nil {
+				if dl.qNorm != nil {
+					C.q3t_enc_rmsnorm_ex(d.ctx, enc, d.bQ, 0, dl.qNorm, d.bQ, 0, C.int(T*d.cfg.NumAttentionHeads), C.int(d.cfg.HeadDim), C.float(d.cfg.RMSNormEps), 1, 0)
+				}
+				if dl.kNorm != nil {
+					C.q3t_enc_rmsnorm_ex(d.ctx, enc, d.bK, 0, dl.kNorm, d.bK, 0, C.int(T*d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), C.float(d.cfg.RMSNormEps), 1, 0)
+				}
+				C.q3t_enc_barrier(enc)
+			}
+			C.q3t_enc_rope_ex(d.ctx, enc, d.bQ, C.int(T), C.int(d.cfg.NumAttentionHeads), C.int(d.cfg.HeadDim), C.int(startPos), invThetaLog, 0)
+			C.q3t_enc_rope_ex(d.ctx, enc, d.bK, C.int(T), C.int(d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), C.int(startPos), invThetaLog, 1)
+			C.q3t_enc_kv_append(d.ctx, enc, d.kCache, d.vCache, lOff, d.bK, d.bV, C.int(startPos), C.int(T), C.int(d.kvDim))
+		}
 		C.q3t_enc_attn(d.ctx, enc, d.bQ, d.kCache, lOff, d.vCache, lOff, d.bAttn, C.int(startPos), C.int(T),
 			C.int(d.cfg.NumAttentionHeads), C.int(d.cfg.NumKeyValueHeads), C.int(d.cfg.HeadDim), attnScale, C.int(d.cfg.SlidingWindow))
 		dl.wo.encode(d.ctx, enc, d.bAttn, 0, d.bO, 0, T)
-		C.q3t_enc_add(d.ctx, enc, d.bX, d.bO, C.int(T*hidden))
 
 		hasN2 := 0
 		if dl.norm2 != nil {
 			hasN2 = 1
 		}
-		C.q3t_enc_rmsnorm(d.ctx, enc, d.bX, 0, dl.norm2, d.bXNorm, 0, C.int(T), C.int(hidden), C.float(d.cfg.RMSNormEps), C.int(hasN2))
-		dl.wGate.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bGate, 0, T, 0)
-		dl.wUp.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bUp, 0, T, 1)
-		C.q3t_enc_swiglu(d.ctx, enc, d.bGate, d.bUp, C.int(T*d.cfg.IntermediateSize))
+		if T == 1 {
+			C.q3t_enc_add_rmsnorm(d.ctx, enc, d.bX, d.bO, dl.norm2, d.bXNorm, C.int(hidden), C.float(d.cfg.RMSNormEps), C.int(hasN2))
+		} else {
+			C.q3t_enc_add(d.ctx, enc, d.bX, d.bO, C.int(T*hidden))
+			C.q3t_enc_rmsnorm(d.ctx, enc, d.bX, 0, dl.norm2, d.bXNorm, 0, C.int(T), C.int(hidden), C.float(d.cfg.RMSNormEps), C.int(hasN2))
+		}
+
+		fusedMLP := false
+		if T == 1 && dl.wGate.bias == nil && dl.wUp.bias == nil &&
+			(dl.wGate.format == "q8" || dl.wGate.format == "q4") &&
+			dl.wGate.format == dl.wUp.format && dl.wGate.groupSize == dl.wUp.groupSize {
+			isQ4 := C.int(0)
+			if dl.wGate.format == "q4" {
+				isQ4 = 1
+			}
+			C.q3t_enc_gemv_gate_up_swiglu_q(d.ctx, enc, isQ4,
+				dl.wGate.weight, dl.wGate.scales, dl.wUp.weight, dl.wUp.scales,
+				d.bXNorm, d.bGate, C.int(d.cfg.IntermediateSize), C.int(hidden), C.int(dl.wGate.groupSize))
+			fusedMLP = true
+		}
+		if !fusedMLP {
+			dl.wGate.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bGate, 0, T, 0)
+			dl.wUp.encodeEx(d.ctx, enc, d.bXNorm, 0, d.bUp, 0, T, 1)
+			C.q3t_enc_swiglu(d.ctx, enc, d.bGate, d.bUp, C.int(T*d.cfg.IntermediateSize))
+		}
 		dl.wDown.encode(d.ctx, enc, d.bGate, 0, d.bDown, 0, T)
-		C.q3t_enc_add(d.ctx, enc, d.bX, d.bDown, C.int(T*hidden))
+		if T == 1 {
+			if l+1 < len(d.layers) {
+				nextW := d.layers[l+1].norm1
+				hasNext := C.int(0)
+				if nextW != nil {
+					hasNext = 1
+				}
+				C.q3t_enc_add_rmsnorm(d.ctx, enc, d.bX, d.bDown, nextW, d.bXNorm, C.int(hidden), C.float(d.cfg.RMSNormEps), hasNext)
+			} else {
+				hasFN := C.int(0)
+				if d.finalNorm != nil {
+					hasFN = 1
+				}
+				C.q3t_enc_add_rmsnorm(d.ctx, enc, d.bX, d.bDown, d.finalNorm, d.bLastNorm, C.int(hidden), C.float(d.cfg.RMSNormEps), hasFN)
+			}
+			fusedPrevAddNorm = true
+		} else {
+			C.q3t_enc_add(d.ctx, enc, d.bX, d.bDown, C.int(T*hidden))
+			fusedPrevAddNorm = false
+		}
 	}
 
-	hasFN := 0
-	if d.finalNorm != nil {
-		hasFN = 1
+	if !fusedPrevAddNorm {
+		hasFN := 0
+		if d.finalNorm != nil {
+			hasFN = 1
+		}
+		C.q3t_enc_rmsnorm(d.ctx, enc, d.bX, C.size_t((T-1)*hidden*4), d.finalNorm, d.bLastNorm, 0, 1, C.int(hidden), C.float(d.cfg.RMSNormEps), C.int(hasFN))
 	}
-	C.q3t_enc_rmsnorm(d.ctx, enc, d.bX, C.size_t((T-1)*hidden*4), d.finalNorm, d.bLastNorm, 0, 1, C.int(hidden), C.float(d.cfg.RMSNormEps), C.int(hasFN))
 	if computeLogits {
 		d.lmHead.encode(d.ctx, enc, d.bLastNorm, 0, d.bLogits, 0, 1)
 	}
@@ -1667,46 +1862,111 @@ func NewQwen3TTSCodePredictorMetal(cfg Qwen3TTSCodePredictorConfig, w Qwen3TTSCo
 	return cp, nil
 }
 
-func (cp *Qwen3TTSCodePredictorMetal) encodeStep(enc unsafe.Pointer, T, startPos int, invThetaLog, attnScale C.float, layerBytes int) {
+func (cp *Qwen3TTSCodePredictorMetal) encodeStep(enc unsafe.Pointer, T, startPos int, invThetaLog, attnScale C.float, layerBytes int, fuseFinalNorm bool) {
 	hidden := cp.cfg.HiddenSize
+	fusedPrevAddNorm := false
+	canFuseQK := T == 1 && (cp.cfg.HeadDim&1) == 0 && cp.cfg.HeadDim <= 256
 	for l := range cp.layers {
 		dl := &cp.layers[l]
 		hasN1 := 0
 		if dl.norm1 != nil {
 			hasN1 = 1
 		}
-		C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, 0, dl.norm1, cp.bXNorm, 0, C.int(T), C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasN1))
-		dl.wq.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bQ, 0, T, 0)
-		dl.wk.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bK, 0, T, 0)
-		dl.wv.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bV, 0, T, 1)
-		if dl.qNorm != nil || dl.kNorm != nil {
-			if dl.qNorm != nil {
-				C.q3t_enc_rmsnorm_ex(cp.ctx, enc, cp.bQ, 0, dl.qNorm, cp.bQ, 0, C.int(T*cp.cfg.NumAttentionHeads), C.int(cp.cfg.HeadDim), C.float(cp.cfg.RMSNormEps), 1, 0)
-			}
-			if dl.kNorm != nil {
-				C.q3t_enc_rmsnorm_ex(cp.ctx, enc, cp.bK, 0, dl.kNorm, cp.bK, 0, C.int(T*cp.cfg.NumKeyValueHeads), C.int(cp.cfg.HeadDim), C.float(cp.cfg.RMSNormEps), 1, 0)
-			}
-			C.q3t_enc_barrier(enc)
+		if !fusedPrevAddNorm {
+			C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, 0, dl.norm1, cp.bXNorm, 0, C.int(T), C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasN1))
 		}
-		C.q3t_enc_rope_ex(cp.ctx, enc, cp.bQ, C.int(T), C.int(cp.cfg.NumAttentionHeads), C.int(cp.cfg.HeadDim), C.int(startPos), invThetaLog, 0)
-		C.q3t_enc_rope_ex(cp.ctx, enc, cp.bK, C.int(T), C.int(cp.cfg.NumKeyValueHeads), C.int(cp.cfg.HeadDim), C.int(startPos), invThetaLog, 1)
+		fusedQKV := false
+		if T == 1 && (cp.qDim&1) == 0 && (cp.kvDim&1) == 0 &&
+			(dl.wq.format == "q8" || dl.wq.format == "q4") &&
+			dl.wq.format == dl.wk.format && dl.wq.format == dl.wv.format &&
+			dl.wq.groupSize == dl.wk.groupSize && dl.wq.groupSize == dl.wv.groupSize {
+			isQ4 := C.int(0)
+			if dl.wq.format == "q4" {
+				isQ4 = 1
+			}
+			C.q3t_enc_gemv_qkv_q(cp.ctx, enc, isQ4,
+				dl.wq.weight, dl.wq.scales, dl.wq.bias,
+				dl.wk.weight, dl.wk.scales, dl.wk.bias,
+				dl.wv.weight, dl.wv.scales, dl.wv.bias,
+				cp.bXNorm, cp.bQ, cp.bK, cp.bV,
+				C.int(cp.qDim), C.int(cp.kvDim), C.int(hidden), C.int(dl.wq.groupSize))
+			fusedQKV = true
+		}
+		if !fusedQKV {
+			dl.wq.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bQ, 0, T, 0)
+			dl.wk.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bK, 0, T, 0)
+			dl.wv.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bV, 0, T, 1)
+		}
 		lOff := C.size_t(l * layerBytes)
-		C.q3t_enc_kv_append(cp.ctx, enc, cp.kCache, cp.vCache, lOff, cp.bK, cp.bV, C.int(startPos), C.int(T), C.int(cp.kvDim))
+		if canFuseQK {
+			C.q3t_enc_qknorm_rope_kv(cp.ctx, enc, cp.bQ, cp.bK, cp.bV, cp.kCache, cp.vCache, lOff,
+				dl.qNorm, dl.kNorm, C.int(startPos), C.int(cp.cfg.NumAttentionHeads),
+				C.int(cp.cfg.NumKeyValueHeads), C.int(cp.cfg.HeadDim), C.float(cp.cfg.RMSNormEps), invThetaLog)
+		} else {
+			if dl.qNorm != nil || dl.kNorm != nil {
+				if dl.qNorm != nil {
+					C.q3t_enc_rmsnorm_ex(cp.ctx, enc, cp.bQ, 0, dl.qNorm, cp.bQ, 0, C.int(T*cp.cfg.NumAttentionHeads), C.int(cp.cfg.HeadDim), C.float(cp.cfg.RMSNormEps), 1, 0)
+				}
+				if dl.kNorm != nil {
+					C.q3t_enc_rmsnorm_ex(cp.ctx, enc, cp.bK, 0, dl.kNorm, cp.bK, 0, C.int(T*cp.cfg.NumKeyValueHeads), C.int(cp.cfg.HeadDim), C.float(cp.cfg.RMSNormEps), 1, 0)
+				}
+				C.q3t_enc_barrier(enc)
+			}
+			C.q3t_enc_rope_ex(cp.ctx, enc, cp.bQ, C.int(T), C.int(cp.cfg.NumAttentionHeads), C.int(cp.cfg.HeadDim), C.int(startPos), invThetaLog, 0)
+			C.q3t_enc_rope_ex(cp.ctx, enc, cp.bK, C.int(T), C.int(cp.cfg.NumKeyValueHeads), C.int(cp.cfg.HeadDim), C.int(startPos), invThetaLog, 1)
+			C.q3t_enc_kv_append(cp.ctx, enc, cp.kCache, cp.vCache, lOff, cp.bK, cp.bV, C.int(startPos), C.int(T), C.int(cp.kvDim))
+		}
 		C.q3t_enc_attn(cp.ctx, enc, cp.bQ, cp.kCache, lOff, cp.vCache, lOff, cp.bAttn, C.int(startPos), C.int(T),
 			C.int(cp.cfg.NumAttentionHeads), C.int(cp.cfg.NumKeyValueHeads), C.int(cp.cfg.HeadDim), attnScale, 0)
 		dl.wo.encode(cp.ctx, enc, cp.bAttn, 0, cp.bO, 0, T)
-		C.q3t_enc_add(cp.ctx, enc, cp.bX, cp.bO, C.int(T*hidden))
 
 		hasN2 := 0
 		if dl.norm2 != nil {
 			hasN2 = 1
 		}
-		C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, 0, dl.norm2, cp.bXNorm, 0, C.int(T), C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasN2))
-		dl.wGate.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bGate, 0, T, 0)
-		dl.wUp.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bUp, 0, T, 1)
-		C.q3t_enc_swiglu(cp.ctx, enc, cp.bGate, cp.bUp, C.int(T*cp.cfg.IntermediateSize))
+		if T == 1 {
+			C.q3t_enc_add_rmsnorm(cp.ctx, enc, cp.bX, cp.bO, dl.norm2, cp.bXNorm, C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasN2))
+		} else {
+			C.q3t_enc_add(cp.ctx, enc, cp.bX, cp.bO, C.int(T*hidden))
+			C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, 0, dl.norm2, cp.bXNorm, 0, C.int(T), C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasN2))
+		}
+
+		fusedMLP := false
+		if T == 1 && dl.wGate.bias == nil && dl.wUp.bias == nil &&
+			(dl.wGate.format == "q8" || dl.wGate.format == "q4") &&
+			dl.wGate.format == dl.wUp.format && dl.wGate.groupSize == dl.wUp.groupSize {
+			isQ4 := C.int(0)
+			if dl.wGate.format == "q4" {
+				isQ4 = 1
+			}
+			C.q3t_enc_gemv_gate_up_swiglu_q(cp.ctx, enc, isQ4,
+				dl.wGate.weight, dl.wGate.scales, dl.wUp.weight, dl.wUp.scales,
+				cp.bXNorm, cp.bGate, C.int(cp.cfg.IntermediateSize), C.int(hidden), C.int(dl.wGate.groupSize))
+			fusedMLP = true
+		}
+		if !fusedMLP {
+			dl.wGate.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bGate, 0, T, 0)
+			dl.wUp.encodeEx(cp.ctx, enc, cp.bXNorm, 0, cp.bUp, 0, T, 1)
+			C.q3t_enc_swiglu(cp.ctx, enc, cp.bGate, cp.bUp, C.int(T*cp.cfg.IntermediateSize))
+		}
 		dl.wDown.encode(cp.ctx, enc, cp.bGate, 0, cp.bDown, 0, T)
-		C.q3t_enc_add(cp.ctx, enc, cp.bX, cp.bDown, C.int(T*hidden))
+		if T == 1 && (l+1 < len(cp.layers) || fuseFinalNorm) {
+			nextW := cp.finalNorm
+			dst := cp.bLastNorm
+			if l+1 < len(cp.layers) {
+				nextW = cp.layers[l+1].norm1
+				dst = cp.bXNorm
+			}
+			hasNext := C.int(0)
+			if nextW != nil {
+				hasNext = 1
+			}
+			C.q3t_enc_add_rmsnorm(cp.ctx, enc, cp.bX, cp.bDown, nextW, dst, C.int(hidden), C.float(cp.cfg.RMSNormEps), hasNext)
+			fusedPrevAddNorm = true
+		} else {
+			C.q3t_enc_add(cp.ctx, enc, cp.bX, cp.bDown, C.int(T*hidden))
+			fusedPrevAddNorm = false
+		}
 	}
 }
 
@@ -1781,12 +2041,12 @@ func (cp *Qwen3TTSCodePredictorMetal) PredictFrame(
 	}
 
 	// Step 0: prefill T=2 -> finalNorm(tok 1) -> LMHead[0] -> sample outSub[0].
-	cp.encodeStep(enc, 2, 0, invThetaLog, attnScale, layerBytes)
+	cp.encodeStep(enc, 2, 0, invThetaLog, attnScale, layerBytes, false)
 	C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, C.size_t(hidden*4), cp.finalNorm, cp.bLastNorm, 0, 1, C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasFN))
 	cp.lmHeads[0].encode(cp.ctx, enc, cp.bLastNorm, 0, cp.bLogits, 0, 1)
 	C.q3t_enc_sample(cp.ctx, enc, cp.bLogits, cp.bOutSub, C.int(cp.lmVocabs[0]), 0, C.int(doS), invTemp, C.int(topK), topPF, seedLo, seedHi)
 
-	// Steps 1..NumSubCodes-1: fused embed lookup (+ raw sumEmbed accum) -> decode T=1 -> LMHead[g] -> sample outSub[g].
+	// Steps 1..NumSubCodes-1: fused embed lookup (+ raw sumEmbed accum) -> decode T=1 (fuses finalNorm) -> LMHead[g] -> sample outSub[g].
 	for g := 1; g < cp.cfg.NumSubCodes; g++ {
 		prev := g - 1
 		var rawBuf unsafe.Pointer
@@ -1803,8 +2063,7 @@ func (cp *Qwen3TTSCodePredictorMetal) PredictFrame(
 			cp.cpProjBufs[prev], cp.bX, C.int(cp.cpVocabs[prev]), C.int(hidden), 1,
 			rawBuf, cp.bSumEmbed, C.int(rawVocab), C.int(talkerH), C.int(doSum),
 		)
-		cp.encodeStep(enc, 1, g+1, invThetaLog, attnScale, layerBytes)
-		C.q3t_enc_rmsnorm(cp.ctx, enc, cp.bX, 0, cp.finalNorm, cp.bLastNorm, 0, 1, C.int(hidden), C.float(cp.cfg.RMSNormEps), C.int(hasFN))
+		cp.encodeStep(enc, 1, g+1, invThetaLog, attnScale, layerBytes, true)
 		cp.lmHeads[g].encode(cp.ctx, enc, cp.bLastNorm, 0, cp.bLogits, 0, 1)
 		C.q3t_enc_sample(cp.ctx, enc, cp.bLogits, cp.bOutSub, C.int(cp.lmVocabs[g]), C.int(g), C.int(doS), invTemp, C.int(topK), topPF, seedLo, seedHi)
 	}
