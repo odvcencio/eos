@@ -153,6 +153,100 @@ func TestMetalGlimmerPrefillAndDraft(t *testing.T) {
 	}
 }
 
+func TestMetalGlimmerPrefixReuse(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	dir := metalTestCheckpoint(t)
+	for _, bits := range []int{4, 16} {
+		t.Run(fmt.Sprintf("KV%d", bits), func(t *testing.T) {
+			e, err := OpenMetalEngineWithOptions(dir, SM120Options{FullKVBits: bits, MaxFullSlots: 96})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+
+			// 1) Partial prefix <= sliding window (sw=3): cold vs warm bit-identical.
+			e.Reset()
+			p1 := []int{10, 11, 12}
+			if _, st, err := e.Generate(p1, GenerateOptions{MaxTokens: 1}); err != nil {
+				t.Fatal(err)
+			} else if st.PrefixCachedTokens != 0 {
+				t.Fatalf("cold p1 cached=%d, want 0", st.PrefixCachedTokens)
+			}
+			p2 := []int{10, 11, 30}
+			warm2, st2, err := e.Generate(p2, GenerateOptions{MaxTokens: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st2.PrefixCachedTokens != 2 {
+				t.Fatalf("warm p2 cached=%d, want 2", st2.PrefixCachedTokens)
+			}
+			e.Reset()
+			cold2, stc2, err := e.Generate(p2, GenerateOptions{MaxTokens: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stc2.PrefixCachedTokens != 0 || !slices.Equal(warm2, cold2) {
+				t.Fatalf("<=sw partial mismatch: warm=%v cold=%v cached=%d/%d", warm2, cold2, st2.PrefixCachedTokens, stc2.PrefixCachedTokens)
+			}
+
+			// 2) Exact append-only continuation > sliding window (sw=3).
+			pLong := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
+			e.Reset()
+			gLong, _, err := e.Generate(pLong, GenerateOptions{MaxTokens: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// lastKVTokens holds pLong + gLong[:3] (seqLen == 12).
+			pAppend := append(append([]int(nil), pLong...), gLong[:3]...)
+			pAppend = append(pAppend, gLong[3], 25)
+			warmApp, stApp, err := e.Generate(pAppend, GenerateOptions{MaxTokens: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stApp.PrefixCachedTokens != 12 {
+				t.Fatalf(">sw exact append cached=%d, want 12", stApp.PrefixCachedTokens)
+			}
+			e.Reset()
+			coldApp, _, err := e.Generate(pAppend, GenerateOptions{MaxTokens: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(warmApp, coldApp) {
+				t.Fatalf(">sw append mismatch: warm=%v cold=%v", warmApp, coldApp)
+			}
+
+			// 3) Partial mismatch > sliding window MUST NOT reuse (cold fallback).
+			pDiverge := append([]int(nil), pLong...)
+			pDiverge[4] = 44
+			warmDiv, stDiv, err := e.Generate(pDiverge, GenerateOptions{MaxTokens: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stDiv.PrefixCachedTokens != 0 {
+				t.Fatalf(">sw partial prefix must not reuse KV: cached=%d", stDiv.PrefixCachedTokens)
+			}
+			e.Reset()
+			coldDiv, _, err := e.Generate(pDiverge, GenerateOptions{MaxTokens: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(warmDiv, coldDiv) {
+				t.Fatalf(">sw diverge mismatch: warm=%v cold=%v", warmDiv, coldDiv)
+			}
+
+			// 4) Reset clears prefix cache.
+			e.Reset()
+			if _, stR, err := e.Generate(pLong, GenerateOptions{MaxTokens: 2}); err != nil {
+				t.Fatal(err)
+			} else if stR.PrefixCachedTokens != 0 {
+				t.Fatalf("after Reset cached=%d, want 0", stR.PrefixCachedTokens)
+			}
+		})
+	}
+}
+
 func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 	if _, err := QueryMetalHardware(); err != nil {
 		t.Skip(err)
@@ -220,9 +314,9 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 		t.Errorf("B=1 maxLogitErr=%.5f too large", maxLogitErr)
 	}
 
-	// 2) Parity: B=8, 19, 37, 64 GEMM/QKVGate/GateUpSwiGLU MMA vs scalar b8 reference.
+	// 2) Parity: B=8, 16, 19, 37, 64 GEMM/QKVGate/GateUpSwiGLU MMA vs scalar b8 reference.
 	names := []string{"Q", "K", "V", "Gate", "O", "GateUpSwiGLU", "MLPDown"}
-	for _, B := range []int{8, 19, 37, 64} {
+	for _, B := range []int{8, 16, 19, 37, 64} {
 		errs, err := e.checkBatchParity(B, int64(2000+B))
 		if err != nil {
 			t.Fatalf("parity B=%d: %v", B, err)
@@ -240,7 +334,35 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 			B, errs[0], errs[1], errs[2], errs[3], errs[4], errs[5], errs[6], worst)
 	}
 
-	// 3) Full-shape benchmarks (B=1 decode 4-warp vs 8-warp A/B, B=8 verify, B=64 prefill).
+	// 2b) Parity: B=16 verify greedy argmax vs sequential B=1.
+	{
+		toks16 := make([]int, 16)
+		want16 := make([]int, 16)
+		for i := range toks16 {
+			toks16[i] = 10 + i
+			_, _, bID, _, err := e.benchDecodeTimed(16+i, toks16[i], 1)
+			if err != nil {
+				t.Fatalf("B=1 seq step %d: %v", i, err)
+			}
+			want16[i] = bID
+		}
+		_, _, got16, err := e.benchVerifyTimed(16, toks16, true)
+		if err != nil {
+			t.Fatalf("B=16 verify: %v", err)
+		}
+		matches := 0
+		for i := range want16 {
+			if got16[i] == want16[i] {
+				matches++
+			}
+		}
+		t.Logf("PARITY B=16 vs B=1 greedy: %d/16 matches want=%v got=%v", matches, want16, got16)
+		if matches != 16 {
+			t.Errorf("B=16 vs B=1 greedy mismatch: %d/16", matches)
+		}
+	}
+
+	// 3) Full-shape benchmarks (B=1 decode 4-warp vs 8-warp A/B, B=8/16 verify, B=64 prefill).
 	e.setUseTuned(true)
 	const warmup, iters = 5, 20
 	for _, w := range []int{4, 8} {
@@ -256,7 +378,7 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 			layerSum, proj52, 1000.0/proj52)
 	}
 	e.setGemvWarps(8)
-	for _, B := range []int{1, 8, 64} {
+	for _, B := range []int{1, 8, 16, 64} {
 		kb, err := e.benchKernels(B, warmup, iters)
 		if err != nil {
 			t.Fatalf("benchKernels B=%d: %v", B, err)
@@ -297,7 +419,7 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 	t.Logf("E2E B=1 1L: noLM gpu=%.4f wall=%.4f | withLM65k gpu=%.4f wall=%.4f | lm65k=%.4f | proj52+lm262k=%.2f ms (%.1f tok/s)",
 		b1GpuNoLM, b1WallNoLM, b1GpuLM, b1WallLM, b1LMOnly, b1Proj52, 1000.0/b1Proj52)
 
-	for _, B := range []int{8, 64} {
+	for _, B := range []int{8, 16, 64} {
 		toks := make([]int, B)
 		for i := range toks {
 			toks[i] = i + 1

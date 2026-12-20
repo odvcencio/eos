@@ -917,7 +917,7 @@ static int gmd_run_draft_ctx_impl(gmd_engine* e, const float* concat, void* dTap
         }
 
         uint32_t lmBlocks = e->lmBlocks;
-        if ((e->hidden & 63u) == 0u && count >= 2u && count <= 8u && e->pTopK1MMAFast) {
+        if ((e->hidden & 63u) == 0u && count >= 2u && count <= 16u && e->pTopK1MMAFast) {
             uint32_t maxB = (e->vocab + 63u) / 64u;
             if (maxB < lmBlocks) lmBlocks = maxB;
             if (lmBlocks == 0u) lmBlocks = 1u;
@@ -1313,6 +1313,32 @@ func (m *dflash2MetalEngine) ResetContext() {
 		return
 	}
 	m.ctxLen = 0
+}
+
+func (m *dflash2MetalEngine) TruncateContext(n int) {
+	if m == nil {
+		return
+	}
+	if n < 0 {
+		n = 0
+	}
+	if n < m.ctxLen {
+		m.ctxLen = n
+	}
+}
+
+func (m *dflash2MetalEngine) ContextLen() int {
+	if m == nil {
+		return 0
+	}
+	return m.ctxLen
+}
+
+func (m *dflash2MetalEngine) ContextWindow() int {
+	if m == nil {
+		return 0
+	}
+	return m.ctxWindow
 }
 
 func (m *dflash2MetalEngine) packContextRows(tapsByRow [][][]float32) (int, error) {
