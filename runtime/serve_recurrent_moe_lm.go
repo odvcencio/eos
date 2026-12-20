@@ -107,25 +107,30 @@ func (s *recurrentMoELMSlot) close() error {
 	return nil
 }
 
+type recurrentMoEStreamOptions struct {
+	IncludeUsage bool `json:"include_usage,omitempty"`
+}
+
 type recurrentMoECompletionRequest struct {
 	grammar                  *recurrentMoEGrammar
 	forcedTool               bool
 	ResponseFormat           json.RawMessage `json:"response_format,omitempty"`
 	disableToolCalls         bool
-	Prompt                   string             `json:"prompt"`
-	Suffix                   string             `json:"suffix,omitempty"`
-	Messages                 []recurrentMoEChatMessage `json:"messages"`
-	MaxTokens                int                `json:"max_tokens,omitempty"`
-	MaxCompletionTokens      int                `json:"max_completion_tokens,omitempty"`
-	Temperature              float64            `json:"temperature,omitempty"`
-	TopK                     int                `json:"top_k,omitempty"`
-	TopP                     float64            `json:"top_p,omitempty"`
-	PresencePenalty          float64            `json:"presence_penalty,omitempty"`
-	FrequencyPenalty         float64            `json:"frequency_penalty,omitempty"`
-	RepetitionPenalty        float64            `json:"repetition_penalty,omitempty"`
-	Seed                     int64              `json:"seed,omitempty"`
-	Stop                     json.RawMessage    `json:"stop,omitempty"`
-	Stream                   bool               `json:"stream,omitempty"`
+	Prompt                   string                       `json:"prompt"`
+	Suffix                   string                       `json:"suffix,omitempty"`
+	Messages                 []recurrentMoEChatMessage    `json:"messages"`
+	MaxTokens                int                          `json:"max_tokens,omitempty"`
+	MaxCompletionTokens      int                          `json:"max_completion_tokens,omitempty"`
+	Temperature              float64                      `json:"temperature,omitempty"`
+	TopK                     int                          `json:"top_k,omitempty"`
+	TopP                     float64                      `json:"top_p,omitempty"`
+	PresencePenalty          float64                      `json:"presence_penalty,omitempty"`
+	FrequencyPenalty         float64                      `json:"frequency_penalty,omitempty"`
+	RepetitionPenalty        float64                      `json:"repetition_penalty,omitempty"`
+	Seed                     int64                        `json:"seed,omitempty"`
+	Stop                     json.RawMessage              `json:"stop,omitempty"`
+	Stream                   bool                         `json:"stream,omitempty"`
+	StreamOptions            *recurrentMoEStreamOptions   `json:"stream_options,omitempty"`
 	Tools                    []json.RawMessage  `json:"tools,omitempty"`
 	ToolChoice               json.RawMessage    `json:"tool_choice,omitempty"`
 	ReasoningEffort          string             `json:"reasoning_effort,omitempty"`
@@ -443,8 +448,15 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 			finish = "tool_calls"
 		}
 	}
-	response["usage"] = map[string]int{"prompt_tokens": len(input), "completion_tokens": len(res.GeneratedTokens),
-		"total_tokens": len(input) + len(res.GeneratedTokens)}
+	cachedTokens := 0
+	if slot.batch != nil {
+		cachedTokens = batchCached
+	} else if cache != nil && cache.moveOnly {
+		cachedTokens = cache.resumed
+	} else if snapshot != nil {
+		cachedTokens = len(snapshot.tokens)
+	}
+	usage := buildRecurrentMoEUsage(len(input), len(res.GeneratedTokens), cachedTokens)
 	if req.Stream {
 		if streamParser != nil {
 			if err := streamParser.Flush(); err != nil {
@@ -475,11 +487,25 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 			response["choices"] = []any{recurrentMoECompletionChoice(chat, true, "", finish)}
 		}
 		if writeRecurrentMoEEvent(w, response) == nil {
+			if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
+				usageEvent := map[string]any{
+					"id":      id,
+					"model":   alias,
+					"created": start.Unix(),
+					"object":  response["object"],
+					"choices": []any{},
+					"usage":   usage,
+				}
+				if writeRecurrentMoEEvent(w, usageEvent) != nil {
+					return
+				}
+			}
 			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 			_ = http.NewResponseController(w).Flush()
 		}
 		return
 	}
+	response["usage"] = usage
 	setContinuationHeader()
 	setLMResponseHeaders(w, model.ActiveBackend, time.Since(start), len(res.GeneratedTokens))
 	if forced != nil {
@@ -499,6 +525,21 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 		response["choices"] = []any{recurrentMoECompletionChoice(chat, false, res.GeneratedText, finish)}
 	}
 	writeJSONResponse(w, http.StatusOK, response)
+}
+
+func buildRecurrentMoEUsage(promptTokens, completionTokens, cachedTokens int) map[string]any {
+	usage := map[string]any{
+		"prompt_tokens":     promptTokens,
+		"completion_tokens": completionTokens,
+		"total_tokens":      promptTokens + completionTokens,
+	}
+	if cachedTokens > 0 {
+		if cachedTokens > promptTokens {
+			cachedTokens = promptTokens
+		}
+		usage["prompt_tokens_details"] = map[string]int{"cached_tokens": cachedTokens}
+	}
+	return usage
 }
 
 func recurrentMoECompletionChoice(chat, stream bool, content string, finish any) map[string]any {

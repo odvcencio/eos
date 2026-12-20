@@ -1162,3 +1162,176 @@ func (s *metalRecurrentMoESession) VerifyResidentDraft(input, rotary []float32, 
 	m.stats.DraftAcceptedTokens += uint64(committed - 1)
 	return accepted, nil
 }
+
+// MaxDraftBatchTokens returns the maximum total tokens supported by VerifyResidentDraftBatch.
+func (m *RecurrentMoEResident) MaxDraftBatchTokens() int {
+	return metalRecurrentMoEMaxBatch
+}
+
+// VerifyResidentDraftBatch verifies multiple independent sessions' draft sequences
+// concurrently in a single Metal command buffer, with per-session O(1) checkpoint rollback
+// on partial rejection and batched DFlash2 context tap commits.
+func (m *RecurrentMoEResident) VerifyResidentDraftBatch(reqItems []backend.RecurrentMoEDraftBatchItem) ([][]int32, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, fmt.Errorf("Metal RecurrentMoE resident workspace closed")
+	}
+	if len(reqItems) == 0 {
+		return nil, nil
+	}
+	if err := m.flushPendingMTPAnchorLocked(); err != nil {
+		return nil, err
+	}
+	if err := m.flushPendingDFlashLocked(); err != nil {
+		return nil, err
+	}
+
+	rotWords := 2 * m.idxShape.rotaryHalf
+	seen := make(map[*metalRecurrentMoESession]bool, len(reqItems))
+	groups := make([]mtlDraftSeqGroup, len(reqItems))
+	pasts := make([]int, len(reqItems))
+	total := 0
+	for gi, req := range reqItems {
+		s, ok := req.Session.(*metalRecurrentMoESession)
+		if !ok || s == nil || s.model != m || s.closed {
+			return nil, fmt.Errorf("invalid Metal RecurrentMoE draft batch session at %d", gi)
+		}
+		if seen[s] {
+			return nil, fmt.Errorf("duplicate Metal RecurrentMoE session in draft batch at %d", gi)
+		}
+		seen[s] = true
+		if len(req.Draft) < 1 || len(req.Draft) > backend.RecurrentMoEMaxDraftTokens {
+			return nil, fmt.Errorf("invalid Metal RecurrentMoE draft size %d at %d", len(req.Draft), gi)
+		}
+		n := len(req.Draft) + 1
+		if len(req.Input) != n*m.hidden {
+			return nil, fmt.Errorf("Metal RecurrentMoE draft input length %d != %d at %d", len(req.Input), n*m.hidden, gi)
+		}
+		if rotWords > 0 && len(req.Rotary) != n*rotWords {
+			return nil, fmt.Errorf("Metal RecurrentMoE draft rotary length %d != %d at %d", len(req.Rotary), n*rotWords, gi)
+		}
+		if len(req.Embeddings) != len(m.pleOrder) {
+			return nil, fmt.Errorf("Metal RecurrentMoE draft PLE count %d != %d at %d", len(req.Embeddings), len(m.pleOrder), gi)
+		}
+		if total+n > metalRecurrentMoEMaxBatch {
+			return nil, fmt.Errorf("Metal RecurrentMoE draft batch tokens %d exceed max %d", total+n, metalRecurrentMoEMaxBatch)
+		}
+		past := s.kvPos
+		if s.mtp != nil && s.mtp.position != past {
+			return nil, fmt.Errorf("Metal MTP target boundary is %d, want %d at %d", s.mtp.position, past, gi)
+		}
+		if err := s.ensureCkptLocked(n - 1); err != nil {
+			return nil, err
+		}
+		groups[gi] = mtlDraftSeqGroup{session: s, offset: total, count: n}
+		pasts[gi] = past
+		total += n
+	}
+
+	stepItems := make([]backend.RecurrentMoEBatchStepItem, 0, total)
+	for gi, req := range reqItems {
+		s := groups[gi].session
+		n := groups[gi].count
+		for t := range n {
+			pleIn := make([][]float32, len(req.Embeddings))
+			for i, emb := range req.Embeddings {
+				w := len(emb) / n
+				pleIn[i] = emb[t*w : (t+1)*w]
+			}
+			var rot []float32
+			if rotWords > 0 {
+				rot = req.Rotary[t*rotWords : (t+1)*rotWords]
+			}
+			stepItems = append(stepItems, backend.RecurrentMoEBatchStepItem{
+				Session:     s,
+				Input:       req.Input[t*m.hidden : (t+1)*m.hidden],
+				Rotary:      rot,
+				Embeddings:  pleIn,
+				SkipReadout: false,
+			})
+		}
+	}
+
+	results, err := m.stepResidentBatchWithGroupsLocked(stepItems, true, false, true, groups)
+	if err != nil {
+		return nil, err
+	}
+
+	allAccepted := make([][]int32, len(reqItems))
+	committedList := make([]int, len(reqItems))
+	dflashCount := 0
+	singleDFlashIdx := -1
+	for gi, req := range reqItems {
+		g := groups[gi]
+		s := g.session
+		n := g.count
+		past := pasts[gi]
+		accepted := make([]int32, 0, n)
+		for i := range n {
+			tok := results[g.offset+i].GreedyToken
+			accepted = append(accepted, tok)
+			if i == len(req.Draft) || tok != req.Draft[i] {
+				break
+			}
+		}
+		committed := len(accepted)
+		allAccepted[gi] = accepted
+		committedList[gi] = committed
+		s.kvPos = past + committed
+
+		if committed < n {
+			ck := committed - 1
+			if s.deltaBuf != nil && s.ckptDelta[ck] != nil {
+				s.deltaBuf, s.ckptDelta[ck] = s.ckptDelta[ck], s.deltaBuf
+			}
+			if s.pleBuf != nil && s.ckptPLE[ck] != nil {
+				s.pleBuf, s.ckptPLE[ck] = s.ckptPLE[ck], s.pleBuf
+			}
+			if s.idxSumBuf != nil && s.ckptIdxSum[ck] != nil {
+				s.idxSumBuf, s.ckptIdxSum[ck] = s.ckptIdxSum[ck], s.idxSumBuf
+			}
+			m.stats.DraftRollbacks++
+		}
+
+		if s.mtp != nil {
+			// Cannot defer multiple MTP anchors cleanly when more than 1 group uses MTP.
+			s.mtp.anchored = false
+		}
+		if s.dflash != nil {
+			dflashCount++
+			singleDFlashIdx = gi
+		}
+		m.stats.DraftVerifyRounds++
+		m.stats.DraftEvaluatedTokens += uint64(n)
+		m.stats.DraftAcceptedTokens += uint64(committed - 1)
+	}
+
+	if dflashCount == 1 && groups[singleDFlashIdx].offset == 0 {
+		gi := singleDFlashIdx
+		s := groups[gi].session
+		s.dflash.pendingStart = pasts[gi]
+		s.dflash.pendingCount = committedList[gi]
+		m.pendingDFlash = s
+	} else if dflashCount > 0 {
+		m.ops = m.ops[:0]
+		m.useRes = m.useRes[:0]
+		m.useWritable = m.useWritable[:0]
+		emitted := 0
+		for gi, g := range groups {
+			if g.session.dflash == nil {
+				continue
+			}
+			if emitted > 0 {
+				m.appendBarrierLocked()
+			}
+			m.appendDFlashCommitContextOffLocked(g.session, g.offset, pasts[gi], committedList[gi])
+			emitted++
+		}
+		if _, err := m.execOpsLocked(); err != nil {
+			return nil, err
+		}
+	}
+
+	return allAccepted, nil
+}

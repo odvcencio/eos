@@ -72,3 +72,20 @@ type RecurrentMoEDraftTree struct {
 type RecurrentMoEDraftTreeSession interface {
 	VerifyResidentDraftTree(input, rotary []float32, embeddings [][]float32, tree RecurrentMoEDraftTree) (tokens []int32, err error)
 }
+
+// RecurrentMoEDraftBatchItem describes one session's draft verification request
+// inside a multi-sequence batched target verification pass.
+type RecurrentMoEDraftBatchItem struct {
+	Session    DeltaNetDecodeSession
+	Input      []float32
+	Rotary     []float32
+	Embeddings [][]float32
+	Draft      []int32
+}
+
+// RecurrentMoEDraftBatchExecutor verifies multiple independent sessions' draft
+// sequences concurrently in a single resident forward pass.
+type RecurrentMoEDraftBatchExecutor interface {
+	MaxDraftBatchTokens() int
+	VerifyResidentDraftBatch(items []RecurrentMoEDraftBatchItem) ([][]int32, error)
+}

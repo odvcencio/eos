@@ -2309,7 +2309,7 @@ kernel void eos_rmoe_delta_conv_causal(
     uint block = tgid.x;
     uint kw = p.keyWidth; // 128
     uint histW = p.convWidth - 1u; // 3
-    device float *seqHist = convPtrs->ptr[0];
+    device float *seqHist = convPtrs->ptr[p.seqOffset];
 
     if (block < p.keyHeads) {
         uint qCh = block * kw + tid;
@@ -2333,7 +2333,8 @@ kernel void eos_rmoe_delta_conv_causal(
         threadgroup float qInv, kInv;
         uint warp = tid >> 5, lane = tid & 31;
 
-        for (uint seq = 0u; seq < p.batch; ++seq) {
+        for (uint k = 0u; k < p.batch; ++k) {
+            uint seq = p.seqOffset + k;
             device const float *seqQKV = qkv + size_t(seq) * p.qkvRows;
             device float *seqOut = convOut + size_t(seq) * p.qkvRows;
             float qRaw = seqQKV[qCh];
@@ -2378,7 +2379,7 @@ kernel void eos_rmoe_delta_conv_causal(
             if (tid == 0u) {
                 dotOut[size_t(seq) * p.keyHeads + block] = shDot[0] + shDot[1] + shDot[2] + shDot[3];
             }
-            if (p.saveCkpt != 0u && seq + 1u < p.batch) {
+            if (p.saveCkpt != 0u && k + 1u < p.batch) {
                 device float *ckHist = convPtrs->ptr[seq + 1u];
                 device float *ckQ = ckHist + size_t(qCh) * histW;
                 device float *ckK = ckHist + size_t(kCh) * histW;
@@ -2409,7 +2410,8 @@ kernel void eos_rmoe_delta_conv_causal(
     float expALog = (tid == 0u) ? exp(aLog[vh]) : 0.0f;
     float dtB = (tid == 0u) ? dtBias[vh] : 0.0f;
 
-    for (uint seq = 0u; seq < p.batch; ++seq) {
+    for (uint k = 0u; k < p.batch; ++k) {
+        uint seq = p.seqOffset + k;
         float vRaw = qkv[size_t(seq) * p.qkvRows + vCh];
         float vSum;
         if (histW == 3u) {
@@ -2428,7 +2430,7 @@ kernel void eos_rmoe_delta_conv_causal(
             decayOut[size_t(seq) * p.valueHeads + vh] = exp(-expALog * q4_softplus(a + dtB));
             betaOut[size_t(seq) * p.valueHeads + vh] = q4_sigmoid(b);
         }
-        if (p.saveCkpt != 0u && seq + 1u < p.batch) {
+        if (p.saveCkpt != 0u && k + 1u < p.batch) {
             device float *ckV = convPtrs->ptr[seq + 1u] + size_t(vCh) * histW;
             if (histW == 3u) {
                 ckV[0] = vh0; ckV[1] = vh1; ckV[2] = vh2;
@@ -2579,7 +2581,7 @@ kernel void eos_rmoe_delta_recurrent_causal(
     float4 s0x, s1x, s2x, s3x;
     float4 s0y, s1y, s2y, s3y;
     if (p.fp16State != 0u) {
-        device half2 *S = reinterpret_cast<device half2 *>(statePtrsF16->ptr[0]) + headBase2 + r0 * 64u + j2;
+        device half2 *S = reinterpret_cast<device half2 *>(statePtrsF16->ptr[p.seqOffset]) + headBase2 + r0 * 64u + j2;
         float2 a0 = float2(S[0*64]),  a1 = float2(S[1*64]),  a2 = float2(S[2*64]),  a3 = float2(S[3*64]);
         float2 b0 = float2(S[4*64]),  b1 = float2(S[5*64]),  b2 = float2(S[6*64]),  b3 = float2(S[7*64]);
         float2 c0 = float2(S[8*64]),  c1 = float2(S[9*64]),  c2 = float2(S[10*64]), c3 = float2(S[11*64]);
@@ -2589,7 +2591,7 @@ kernel void eos_rmoe_delta_recurrent_causal(
         s2x = float4(c0.x, c1.x, c2.x, c3.x); s2y = float4(c0.y, c1.y, c2.y, c3.y);
         s3x = float4(d0.x, d1.x, d2.x, d3.x); s3y = float4(d0.y, d1.y, d2.y, d3.y);
     } else {
-        device float2 *S = reinterpret_cast<device float2 *>(statePtrsF32->ptr[0]) + headBase2 + r0 * 64u + j2;
+        device float2 *S = reinterpret_cast<device float2 *>(statePtrsF32->ptr[p.seqOffset]) + headBase2 + r0 * 64u + j2;
         float2 a0 = S[0*64],  a1 = S[1*64],  a2 = S[2*64],  a3 = S[3*64];
         float2 b0 = S[4*64],  b1 = S[5*64],  b2 = S[6*64],  b3 = S[7*64];
         float2 c0 = S[8*64],  c1 = S[9*64],  c2 = S[10*64], c3 = S[11*64];
@@ -2603,7 +2605,8 @@ kernel void eos_rmoe_delta_recurrent_causal(
     threadgroup float shQ[128], shK[128];
     threadgroup float2 shPred[8][32], shRes[8][32];
 
-    for (uint seq = 0u; seq < p.batch; ++seq) {
+    for (uint k = 0u; k < p.batch; ++k) {
+        uint seq = p.seqOffset + k;
         device const float *seqConv = convOut + size_t(seq) * p.qkvRows;
         device const float *qPtr = seqConv + size_t(qh) * 128u;
         device const float *kPtr = seqConv + size_t(p.keyHeads + qh) * 128u;
@@ -2650,7 +2653,7 @@ kernel void eos_rmoe_delta_recurrent_causal(
         }
         s0x = fma(k0, delta.x, s0x); s1x = fma(k1, delta.x, s1x); s2x = fma(k2, delta.x, s2x); s3x = fma(k3, delta.x, s3x);
         s0y = fma(k0, delta.y, s0y); s1y = fma(k1, delta.y, s1y); s2y = fma(k2, delta.y, s2y); s3y = fma(k3, delta.y, s3y);
-        if (p.saveCkpt != 0u && seq + 1u < p.batch) {
+        if (p.saveCkpt != 0u && k + 1u < p.batch) {
             if (p.fp16State != 0u) {
                 device half2 *Ck = reinterpret_cast<device half2 *>(statePtrsF16->ptr[seq + 1u]) + headBase2 + r0 * 64u + j2;
                 Ck[0*64]  = half2(s0x.x, s0y.x); Ck[1*64]  = half2(s0x.y, s0y.y); Ck[2*64]  = half2(s0x.z, s0y.z); Ck[3*64]  = half2(s0x.w, s0y.w);
@@ -2669,13 +2672,13 @@ kernel void eos_rmoe_delta_recurrent_causal(
     }
 
     if (p.fp16State != 0u) {
-        device half2 *S = reinterpret_cast<device half2 *>(statePtrsF16->ptr[0]) + headBase2 + r0 * 64u + j2;
+        device half2 *S = reinterpret_cast<device half2 *>(statePtrsF16->ptr[p.seqOffset]) + headBase2 + r0 * 64u + j2;
         S[0*64]  = half2(s0x.x, s0y.x); S[1*64]  = half2(s0x.y, s0y.y); S[2*64]  = half2(s0x.z, s0y.z); S[3*64]  = half2(s0x.w, s0y.w);
         S[4*64]  = half2(s1x.x, s1y.x); S[5*64]  = half2(s1x.y, s1y.y); S[6*64]  = half2(s1x.z, s1y.z); S[7*64]  = half2(s1x.w, s1y.w);
         S[8*64]  = half2(s2x.x, s2y.x); S[9*64]  = half2(s2x.y, s2y.y); S[10*64] = half2(s2x.z, s2y.z); S[11*64] = half2(s2x.w, s2y.w);
         S[12*64] = half2(s3x.x, s3y.x); S[13*64] = half2(s3x.y, s3y.y); S[14*64] = half2(s3x.z, s3y.z); S[15*64] = half2(s3x.w, s3y.w);
     } else {
-        device float2 *S = reinterpret_cast<device float2 *>(statePtrsF32->ptr[0]) + headBase2 + r0 * 64u + j2;
+        device float2 *S = reinterpret_cast<device float2 *>(statePtrsF32->ptr[p.seqOffset]) + headBase2 + r0 * 64u + j2;
         S[0*64]  = float2(s0x.x, s0y.x); S[1*64]  = float2(s0x.y, s0y.y); S[2*64]  = float2(s0x.z, s0y.z); S[3*64]  = float2(s0x.w, s0y.w);
         S[4*64]  = float2(s1x.x, s1y.x); S[5*64]  = float2(s1x.y, s1y.y); S[6*64]  = float2(s1x.z, s1y.z); S[7*64]  = float2(s1x.w, s1y.w);
         S[8*64]  = float2(s2x.x, s2y.x); S[9*64]  = float2(s2x.y, s2y.y); S[10*64] = float2(s2x.z, s2y.z); S[11*64] = float2(s2x.w, s2y.w);
@@ -3311,12 +3314,13 @@ struct IndexerParams {
     uint idxBudgetBlocks; // 512
     float eps;
     uint batch;
-    uint prefillCausal;   // 1 => sequential tokens of session 0
+    uint prefillCausal;   // 1 => sequential tokens of session at seqOffset
     uint scoreStride;     // allocated blocks per batch slot in scores buffer
     uint keyOnly;         // 1 => project only the 128 key rows (when maxBlocks <= idxBudgetBlocks)
     uint numTG;           // multi-TG count for large-context (>8192 blocks) Top-K
     uint candCap;         // candidate buffer capacity per batch slot
     uint saveCkpt;        // 1 => save post-seq idxSum to idxSumPtrs[seq+1]
+    uint seqOffset;       // token & PtrTable base offset for grouped causal updates
 };
 
 // Grid: (ceil(projRows/4), batch, 1), Threadgroup: (128, 1, 1) (4 warps = 4 rows/TG)
@@ -3366,15 +3370,15 @@ kernel void eos_rmoe_indexer_update(
     if (tid >= w) return;
     uint numWarps = (w + 31u) >> 5;
     uint qkStride = (p.idxHeads + 1) * w;
-    uint seqStart = (p.prefillCausal != 0) ? 0u : tgid.y;
-    uint seqEnd = (p.prefillCausal != 0) ? p.batch : (tgid.y + 1u);
+    uint seqStart = (p.prefillCausal != 0) ? p.seqOffset : tgid.y;
+    uint seqEnd = (p.prefillCausal != 0) ? (p.seqOffset + p.batch) : (tgid.y + 1u);
 
     threadgroup float buf[128];
     threadgroup float warpSq[4];
     threadgroup float inv;
 
     for (uint seq = seqStart; seq < seqEnd; ++seq) {
-        uint ptrSlot = (p.prefillCausal != 0u) ? 0u : seq;
+        uint ptrSlot = (p.prefillCausal != 0u) ? p.seqOffset : seq;
         device float *sumPtr = idxSumPtrs->ptr[ptrSlot];
         device half *keysPtr = idxKeysPtrs->ptr[ptrSlot];
         uint pos = positions[seq];
@@ -4037,6 +4041,7 @@ struct PLEParams {
     float eps;
     uint seqOffset;
     uint saveCkpt;
+    uint count; // when != 0, causal update processes [seqOffset .. seqOffset+count-1]
 };
 
 // Grid: (2 * streams, batch, 1), Threadgroup: (256, 1, 1)
@@ -4160,19 +4165,21 @@ kernel void eos_rmoe_ple_update_causal(
         device const float *convNorm [[buffer(5)]],
         device const float *convW [[buffer(6)]],
         device const PtrTable *histPtrs [[buffer(7)]],
-        constant PLEParams &p [[buffer(8)]], // seqOffset carries batch count here
+        constant PLEParams &p [[buffer(8)]], // count != 0 => grouped causal [seqOffset .. seqOffset+count-1]
         uint tid [[thread_index_in_threadgroup]],
         uint2 tgid [[threadgroup_position_in_grid]]) {
     uint s = tgid.x;
-    uint batch = p.seqOffset;
+    uint startSeq = (p.count != 0u) ? p.seqOffset : 0u;
+    uint batch = (p.count != 0u) ? p.count : p.seqOffset;
     uint width = p.streams * p.hidden;
     size_t start = size_t(s) * p.hidden;
-    device float *hist = histPtrs->ptr[0];
+    device float *hist = histPtrs->ptr[startSeq];
     uint histW = (p.kernelSize - 1u) * p.ngram;
     threadgroup float warpBuf[8];
     threadgroup float coeff, inv;
 
-    for (uint seq = 0u; seq < batch; ++seq) {
+    for (uint k = 0u; k < batch; ++k) {
+        uint seq = startSeq + k;
         size_t seqBase = size_t(seq) * width;
         device float *seqStreams = streams + seqBase;
         device const float *seqKeys = keys + seqBase;
@@ -4222,7 +4229,7 @@ kernel void eos_rmoe_ple_update_causal(
             seqStreams[row] += sum * q4_sigmoid(sum);
             for (uint j = 1u; j < histW; ++j) tail[j - 1u] = tail[j];
             if (histW > 0u) tail[histW - 1u] = cur;
-            if (p.saveCkpt != 0u && seq + 1u < batch && histW > 0u) {
+            if (p.saveCkpt != 0u && k + 1u < batch && histW > 0u) {
                 device float *ckTail = histPtrs->ptr[seq + 1u] + size_t(row) * histW;
                 for (uint j = 0u; j < histW; ++j) ckTail[j] = tail[j];
             }

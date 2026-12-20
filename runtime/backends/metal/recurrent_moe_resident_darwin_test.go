@@ -3186,3 +3186,322 @@ func TestRecurrentMoEMetalDraftVerifyAndMTPParity(t *testing.T) {
 	}
 	t.Logf("Metal 4 DFlash2 + B=8 Fused Greedy VocabHead + Clone + Rollback PASS: finalGreedy=%d (exact), dfRelDiff=%.2e", dfFinal[0].GreedyToken, dfRelDiff)
 }
+
+func TestRecurrentMoEMetalDFlashBatchVerifyParity(t *testing.T) {
+	if got := unsafe.Sizeof(mtlIndexerParams{}); got != 64 {
+		t.Fatalf("sizeof(mtlIndexerParams) = %d, want 64", got)
+	}
+	const (
+		vocabSize  = 4096
+		hidden     = 2048
+		attnHeads  = 16
+		kvHeads    = 2
+		attnW      = 256
+		rotaryHalf = 32
+		idxHeads   = 4
+		idxWidth   = 128
+		idxBlock   = 4
+		idxBudget  = 16
+		maxVisible = 128
+	)
+
+	m, _, _ := buildTestRecurrentMoEMetalModel(t, vocabSize, 1)
+	m.SetFP16State(false, false)
+	if err := m.SetKVFormat(backend.RecurrentMoEKVQ8); err != nil {
+		t.Fatalf("SetKVFormat(q8): %v", err)
+	}
+
+	rng := rand.New(rand.NewSource(4242))
+	vec := func(n int, scale float32) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = (rng.Float32()*2 - 1) * scale
+		}
+		return out
+	}
+	normVec := func(n int) []float32 {
+		out := vec(n, 0.2)
+		for i := range out {
+			out[i] += 1.0
+		}
+		return out
+	}
+	q4 := func(rows, cols int) backend.Q4Projection {
+		codes := make([]byte, rows*cols/2)
+		_, _ = rng.Read(codes)
+		scales := make([]float32, rows*(cols/64))
+		for i := range scales {
+			scales[i] = 0.005 + 0.005*rng.Float32()
+		}
+		return backend.Q4Projection{Rows: rows, Cols: cols, Codes: codes, Scales: scales}
+	}
+	bf16Bytes := func(n int, scale float32) []byte {
+		out := make([]byte, 2*n)
+		for i := range n {
+			bits := math.Float32bits((rng.Float32()*2 - 1) * scale)
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(bits>>16))
+		}
+		return out
+	}
+	invFreq := make([]float64, rotaryHalf)
+	for i := range rotaryHalf {
+		invFreq[i] = 1.0 / math.Pow(10000000.0, float64(2*i)/float64(2*rotaryHalf))
+	}
+	if err := m.LoadIndexedAttention(3, backend.IndexedAttentionWeights{
+		Q: q4(2*attnHeads*attnW, hidden), K: q4(kvHeads*attnW, hidden), V: q4(kvHeads*attnW, hidden),
+		Output: q4(hidden, attnHeads*attnW), QueryNorm: normVec(attnW), KeyNorm: normVec(attnW),
+		Heads: attnHeads, KVHeads: kvHeads, Width: attnW, RotaryHalf: rotaryHalf, MaxVisible: maxVisible, Epsilon: 1e-6,
+		IndexQK: vec((idxHeads+1)*idxWidth*hidden, 0.03), IndexQueryNorm: normVec(idxWidth), IndexKeyNorm: normVec(idxWidth),
+		IndexHeads: idxHeads, IndexWidth: idxWidth, IndexBlock: idxBlock, IndexBudget: idxBudget, RotaryInvFreq: invFreq,
+	}); err != nil {
+		t.Fatalf("LoadIndexedAttention sparse: %v", err)
+	}
+
+	// Minimal DFlash2 drafter so all 3 sessions exercise batched tap capture & ring KV commit.
+	const (
+		dfHeadDim = 64
+		dfHeads   = 8
+		dfKVHeads = 2
+		dfInter   = 512
+		dfTaps    = 2
+	)
+	dfBF16 := func(rows, cols int) backend.RecurrentMoEDFlashMatrix {
+		return backend.RecurrentMoEDFlashMatrix{Rows: rows, Cols: cols, BF16: bf16Bytes(rows*cols, 0.02)}
+	}
+	dfCfg := backend.RecurrentMoEDFlashConfig{
+		NumLayers: 1, HiddenSize: hidden, IntermediateSize: dfInter,
+		NumHeads: dfHeads, NumKVHeads: dfKVHeads, HeadDim: dfHeadDim,
+		RMSNormEps: 1e-6, RoPETheta: 10000000.0, SlidingWindow: 64,
+		BlockSize: 8, TargetLayerIDs: []int{0, 2}, IsCausal: true,
+	}
+	if err := m.LoadRecurrentMoEDFlash(backend.RecurrentMoEDFlashWeights{
+		Config:     dfCfg,
+		FC:         dfBF16(hidden, dfTaps*hidden),
+		HiddenNorm: normVec(hidden),
+		FinalNorm:  normVec(hidden),
+		Layers: []backend.RecurrentMoEDFlashLayerWeights{{
+			InputNorm: normVec(hidden), PostAttnNorm: normVec(hidden),
+			QNorm: normVec(dfHeadDim), KNorm: normVec(dfHeadDim),
+			QProj: dfBF16(dfHeads*dfHeadDim, hidden), KProj: dfBF16(dfKVHeads*dfHeadDim, hidden),
+			VProj: dfBF16(dfKVHeads*dfHeadDim, hidden), OProj: dfBF16(hidden, dfHeads*dfHeadDim),
+			GateProj: dfBF16(dfInter, hidden), UpProj: dfBF16(dfInter, hidden), DownProj: dfBF16(hidden, dfInter),
+		}},
+	}); err != nil {
+		t.Fatalf("LoadRecurrentMoEDFlash: %v", err)
+	}
+
+	tokEmbed := func(id int32) []float32 {
+		out := make([]float32, hidden)
+		r := rand.New(rand.NewSource(int64(id)*1000003 + 11))
+		for i := range out {
+			out[i] = (r.Float32()*2 - 1) * 0.25
+		}
+		return out
+	}
+	tokPLE := func(id int32) []float32 {
+		out := make([]float32, hidden)
+		r := rand.New(rand.NewSource(int64(id)*2000003 + 17))
+		for i := range out {
+			out[i] = (r.Float32()*2 - 1) * 0.25
+		}
+		return out
+	}
+	rotAt := func(pos int) []float32 {
+		out := make([]float32, 2*rotaryHalf)
+		for i := range rotaryHalf {
+			sv, cv := math.Sincos(float64(pos) * invFreq[i])
+			out[i] = float32(sv)
+			out[rotaryHalf+i] = float32(cv)
+		}
+		return out
+	}
+	buildDraftInputs := func(past int, anchor int32, draft []int32) ([]float32, []float32, [][]float32) {
+		n := len(draft) + 1
+		inV := make([]float32, 0, n*hidden)
+		rotV := make([]float32, 0, n*2*rotaryHalf)
+		pleV := make([]float32, 0, n*hidden)
+		inV = append(inV, tokEmbed(anchor)...)
+		rotV = append(rotV, rotAt(past)...)
+		pleV = append(pleV, tokPLE(anchor)...)
+		for i, dt := range draft {
+			inV = append(inV, tokEmbed(dt)...)
+			rotV = append(rotV, rotAt(past+1+i)...)
+			pleV = append(pleV, tokPLE(dt)...)
+		}
+		return inV, rotV, [][]float32{pleV}
+	}
+	openSeeded := func(prompt []int32) *metalRecurrentMoESession {
+		sIface, err := m.StartZeroDeltaNetDecode([]int{0, 1, 2})
+		if err != nil {
+			t.Fatalf("StartZeroDeltaNetDecode: %v", err)
+		}
+		s := sIface.(*metalRecurrentMoESession)
+		if ok, err := s.LoadIndexedAttentionContext([]backend.IndexedAttentionBoundary{{Layer: 3}}, maxVisible); err != nil || !ok {
+			t.Fatalf("LoadIndexedAttentionContext: ok=%v err=%v", ok, err)
+		}
+		if ok, err := s.StartRoutedDecode([]backend.RecurrentMoEDecodePLEBoundary{{Layer: 0, History: make([]float32, 4*hidden*3*3)}}, true); err != nil || !ok {
+			t.Fatalf("StartRoutedDecode: ok=%v err=%v", ok, err)
+		}
+		if ok, err := s.StartResidentPrefill(); err != nil || !ok {
+			t.Fatalf("StartResidentPrefill: ok=%v err=%v", ok, err)
+		}
+		if ok, err := s.StartResidentDFlash(); err != nil || !ok {
+			t.Fatalf("StartResidentDFlash: ok=%v err=%v", ok, err)
+		}
+		for pos, tok := range prompt {
+			if _, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
+				Session: s, Input: tokEmbed(tok), Rotary: rotAt(pos), Embeddings: [][]float32{tokPLE(tok)}, SkipReadout: true,
+			}}); err != nil {
+				t.Fatalf("seed pos %d: %v", pos, err)
+			}
+		}
+		return s
+	}
+
+	// Three sessions at distinct kvPos exercising sparse-indexer boundaries and total tokens > 8 (B=12 -> 2 B=8 greedy chunks!).
+	prompts := [][]int32{
+		{3, 7, 11, 13, 17},
+		{2, 5, 9, 14, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73},
+		{4, 8, 12, 16, 20, 24, 28, 32, 36},
+	}
+	anchors := []int32{101, 202, 303}
+	refSess := make([]*metalRecurrentMoESession, len(prompts))
+	batSess := make([]*metalRecurrentMoESession, len(prompts))
+	for i, p := range prompts {
+		refSess[i] = openSeeded(p)
+		defer refSess[i].Close()
+		batSess[i] = openSeeded(p)
+		defer batSess[i].Close()
+	}
+
+	// Round 1: drafts that force partial rollback (total tokens = 4 + 5 + 3 = 12 -> exceeds B=8!).
+	draftsR1 := [][]int32{
+		{1, 2, 3},
+		{4, 5, 6, 7},
+		{8, 9},
+	}
+	refR1 := make([][]int32, len(prompts))
+	batItems := make([]backend.RecurrentMoEDraftBatchItem, len(prompts))
+	for i := range prompts {
+		inV, rotV, pleV := buildDraftInputs(len(prompts[i]), anchors[i], draftsR1[i])
+		var err error
+		refR1[i], err = refSess[i].VerifyResidentDraft(inV, rotV, pleV, draftsR1[i])
+		if err != nil {
+			t.Fatalf("ref round 1 seq %d: %v", i, err)
+		}
+		batItems[i] = backend.RecurrentMoEDraftBatchItem{Session: batSess[i], Input: inV, Rotary: rotV, Embeddings: pleV, Draft: draftsR1[i]}
+	}
+	batR1, err := m.VerifyResidentDraftBatch(batItems)
+	if err != nil {
+		t.Fatalf("VerifyResidentDraftBatch round 1: %v", err)
+	}
+	for i := range prompts {
+		if len(batR1[i]) != len(refR1[i]) {
+			t.Fatalf("round 1 seq %d len=%d want %d (got=%v want=%v)", i, len(batR1[i]), len(refR1[i]), batR1[i], refR1[i])
+		}
+		for j := range refR1[i] {
+			if batR1[i][j] != refR1[i][j] {
+				t.Fatalf("round 1 seq %d tok[%d]=%d want %d", i, j, batR1[i][j], refR1[i][j])
+			}
+		}
+		if batSess[i].kvPos != refSess[i].kvPos || batSess[i].dflash.pos != refSess[i].kvPos {
+			t.Fatalf("round 1 seq %d pos mismatch: bat=%d df=%d ref=%d", i, batSess[i].kvPos, batSess[i].dflash.pos, refSess[i].kvPos)
+		}
+	}
+
+	// Round 2: mixed full-accept (seq 1 via cloned reference greedy tokens) + partial-rollback (seq 0 & 2) in ONE batch!
+	seq1ProbeIface, err := refSess[1].Clone()
+	if err != nil {
+		t.Fatalf("Clone(refSess[1]): %v", err)
+	}
+	seq1Probe := seq1ProbeIface.(*metalRecurrentMoESession)
+	seq1Draft := make([]int32, 3)
+	probeCur := refR1[1][len(refR1[1])-1]
+	probePos := refSess[1].kvPos
+	for k := range 3 {
+		pr, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
+			Session: seq1Probe, Input: tokEmbed(probeCur), Rotary: rotAt(probePos), Embeddings: [][]float32{tokPLE(probeCur)},
+		}})
+		if err != nil {
+			_ = seq1Probe.Close()
+			t.Fatalf("seq1 probe step %d: %v", k, err)
+		}
+		seq1Draft[k] = pr[0].GreedyToken
+		probeCur = pr[0].GreedyToken
+		probePos++
+	}
+	_ = seq1Probe.Close()
+
+	refR2 := make([][]int32, len(prompts))
+	batItems2 := make([]backend.RecurrentMoEDraftBatchItem, len(prompts))
+	for i := range prompts {
+		cur := refR1[i][len(refR1[i])-1]
+		past := refSess[i].kvPos
+		draft := []int32{int32(10 + i), int32(20 + i), int32(30 + i)}
+		if i == 1 {
+			draft = seq1Draft
+		}
+		inV, rotV, pleV := buildDraftInputs(past, cur, draft)
+		var err error
+		refR2[i], err = refSess[i].VerifyResidentDraft(inV, rotV, pleV, draft)
+		if err != nil {
+			t.Fatalf("ref round 2 seq %d: %v", i, err)
+		}
+		batItems2[i] = backend.RecurrentMoEDraftBatchItem{Session: batSess[i], Input: inV, Rotary: rotV, Embeddings: pleV, Draft: draft}
+	}
+	batR2, err := m.VerifyResidentDraftBatch(batItems2)
+	if err != nil {
+		t.Fatalf("VerifyResidentDraftBatch round 2: %v", err)
+	}
+	if len(batR2[1]) != 4 {
+		t.Fatalf("expected full accept (len=4) on seq 1 in round 2, got len=%d (%v)", len(batR2[1]), batR2[1])
+	}
+	for i := range prompts {
+		if len(batR2[i]) != len(refR2[i]) {
+			t.Fatalf("round 2 seq %d len=%d want %d", i, len(batR2[i]), len(refR2[i]))
+		}
+		for j := range refR2[i] {
+			if batR2[i][j] != refR2[i][j] {
+				t.Fatalf("round 2 seq %d tok[%d]=%d want %d", i, j, batR2[i][j], refR2[i][j])
+			}
+		}
+	}
+
+	// Verify DraftResidentDFlash works cleanly on all 3 batched sessions after Round 2.
+	maskEmb := vec(hidden, 0.1)
+	for i := range prompts {
+		cur := batR2[i][len(batR2[i])-1]
+		if _, _, _, err := batSess[i].DraftResidentDFlash(tokEmbed(cur), maskEmb, 3); err != nil {
+			t.Fatalf("DraftResidentDFlash on batSess[%d] after round 2: %v", i, err)
+		}
+	}
+
+	// Final single-token parity check after 2 rounds of batched draft + rollback + DFlash2 commit.
+	for i := range prompts {
+		cur := refR2[i][len(refR2[i])-1]
+		past := refSess[i].kvPos
+		refRes, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
+			Session: refSess[i], Input: tokEmbed(cur), Rotary: rotAt(past), Embeddings: [][]float32{tokPLE(cur)}, NeedLogits: true,
+		}})
+		if err != nil {
+			t.Fatalf("ref final seq %d: %v", i, err)
+		}
+		batRes, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
+			Session: batSess[i], Input: tokEmbed(cur), Rotary: rotAt(past), Embeddings: [][]float32{tokPLE(cur)}, NeedLogits: true,
+		}})
+		if err != nil {
+			t.Fatalf("bat final seq %d: %v", i, err)
+		}
+		var diffSq, refSq float64
+		for j := range vocabSize {
+			d := float64(batRes[0].Logits[j] - refRes[0].Logits[j])
+			diffSq += d * d
+			refSq += float64(refRes[0].Logits[j]) * float64(refRes[0].Logits[j])
+		}
+		rel := math.Sqrt(diffSq / max(1e-12, refSq))
+		if batRes[0].GreedyToken != refRes[0].GreedyToken || rel > 2e-2 {
+			t.Fatalf("final seq %d mismatch: greedy=%d want %d relDiff=%.4e", i, batRes[0].GreedyToken, refRes[0].GreedyToken, rel)
+		}
+	}
+	t.Logf("Metal 4 batched multi-seq DFlash2 verify parity PASS (3 seqs, B=12, 2 rounds + rollback + DFlash commit)")
+}

@@ -519,6 +519,12 @@ func (m *RecurrentMoEResident) appendDFlashMatMulOffLocked(mat mtlDFlashMat, inB
 // appendDFlashCommitContextLocked appends ops to project m.dflash.tapBuf[0:tokens]
 // through FC + hidden_norm and write per-layer K/V into s.dflash.kvBuf at [startPos..startPos+tokens-1].
 func (m *RecurrentMoEResident) appendDFlashCommitContextLocked(s *metalRecurrentMoESession, startPos, tokens int) {
+	m.appendDFlashCommitContextOffLocked(s, 0, startPos, tokens)
+}
+
+// appendDFlashCommitContextOffLocked appends ops to project m.dflash.tapBuf[tapTokOff:tapTokOff+tokens]
+// through FC + hidden_norm and write per-layer K/V into s.dflash.kvBuf at [startPos..startPos+tokens-1].
+func (m *RecurrentMoEResident) appendDFlashCommitContextOffLocked(s *metalRecurrentMoESession, tapTokOff, startPos, tokens int) {
 	d := m.dflash
 	df := s.dflash
 	if d == nil || df == nil || tokens <= 0 {
@@ -526,8 +532,9 @@ func (m *RecurrentMoEResident) appendDFlashCommitContextLocked(s *metalRecurrent
 	}
 	m.addUseResLocked(df.kvBuf, true)
 
-	// 1. ctx = hidden_norm(tapBuf @ fc^T)
-	m.appendDFlashMatMulLocked(d.fc, d.tapBuf, d.ctxBuf, tokens)
+	// 1. ctx = hidden_norm(tapBuf[tapTokOff:] @ fc^T)
+	tapOffBytes := 4 * tapTokOff * len(d.cfg.TargetLayerIDs) * d.cfg.HiddenSize
+	m.appendDFlashMatMulOffLocked(d.fc, d.tapBuf, tapOffBytes, d.ctxBuf, tokens)
 	m.appendBarrierLocked()
 	np := mtlDFlashNormParams{cols: uint32(d.cfg.HiddenSize), hasAdd: 0, eps: d.cfg.RMSNormEps}
 	m.appendOpLocked(mtlPipeDFlashRMSNorm, 1, tokens, 256,

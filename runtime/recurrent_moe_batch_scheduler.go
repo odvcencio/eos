@@ -510,36 +510,192 @@ func (s *recurrentMoEBatchScheduler) run() {
 			}
 		}
 
-		// 5b. Continuous batching x DFlash2: step greedy DFlash2 requests round-robin when enabled.
+		// 5b. Continuous batching x DFlash2: batch-verify multiple greedy DFlash2 requests in ONE
+		// resident forward pass when supported, otherwise fall back to round-robin.
 		if len(active) > 1 && s.model.batchDFlash {
 			var nextActive []*recurrentMoEBatchReq
 			var batchReqs []*recurrentMoEBatchReq
-			ranDFlash := false
+			var specReqs []*recurrentMoEBatchReq
 			for _, req := range active {
 				if req.verifier != nil && req.device != nil && req.device.dflash != nil {
-					handled, done := s.stepSoloDraft(req, finishReq)
-					if done {
-						oomBackoff = false
-						ranDFlash = true
-						continue
-					}
-					if handled {
-						ranDFlash = true
-						nextActive = append(nextActive, req)
-						continue
-					}
+					specReqs = append(specReqs, req)
+				} else {
+					batchReqs = append(batchReqs, req)
 				}
-				batchReqs = append(batchReqs, req)
 			}
-			if ranDFlash {
-				if len(batchReqs) > 0 {
-					if s.stepBatch(&batchReqs, finishReq) {
-						oomBackoff = false
+			if len(specReqs) > 0 {
+				ranDFlash := false
+				if batchDraftExec, ok := s.exec.(backend.RecurrentMoEDraftBatchExecutor); ok && len(specReqs) >= 2 && batchDraftExec.MaxDraftBatchTokens() >= 4 {
+					maxTok := batchDraftExec.MaxDraftBatchTokens()
+					perReqCap := max(1, maxTok/len(specReqs)-1)
+					type preparedSpec struct {
+						req    *recurrentMoEBatchReq
+						tokens []int32
+						draft  []int32
+						item   backend.RecurrentMoEDraftBatchItem
 					}
-					nextActive = append(nextActive, batchReqs...)
+					var prepared []preparedSpec
+					for _, req := range specReqs {
+						m := s.model
+						draftLimit := min(backend.RecurrentMoEMaxDraftTokens, m.prefillBlockSize-1, req.limit-req.stepCount-1, perReqCap)
+						if draftLimit <= 0 {
+							batchReqs = append(batchReqs, req)
+							continue
+						}
+						var draft []int32
+						var err error
+						if m.dflashPromptLookup && req.history != nil {
+							if pl := recurrentMoEPromptDraft(req.history, draftLimit); len(pl) >= 4 {
+								draft = pl
+							}
+						}
+						if len(draft) == 0 {
+							draft, err = m.proposeDFlash(req.nextToken, draftLimit, req.state, req.device, req.opts.StopTokenIDs)
+							if err != nil {
+								finishReq(req, fmt.Errorf("propose DFlash2 draft after token %d: %w", req.stepCount, err))
+								oomBackoff = false
+								ranDFlash = true
+								continue
+							}
+						}
+						if len(draft) == 0 {
+							req.verifier = nil
+							batchReqs = append(batchReqs, req)
+							continue
+						}
+						tokens, input, rotary, embeddings, err := m.preparePromptDraftInputs(req.nextToken, draft, req.state, req.device)
+						if err != nil {
+							finishReq(req, fmt.Errorf("prepare DFlash2 draft after token %d: %w", req.stepCount, err))
+							oomBackoff = false
+							ranDFlash = true
+							continue
+						}
+						if len(tokens) == 0 {
+							req.verifier = nil
+							batchReqs = append(batchReqs, req)
+							continue
+						}
+						prepared = append(prepared, preparedSpec{
+							req:    req,
+							tokens: tokens,
+							draft:  draft,
+							item: backend.RecurrentMoEDraftBatchItem{
+								Session:    req.device.delta,
+								Input:      input,
+								Rotary:     rotary,
+								Embeddings: embeddings,
+								Draft:      draft,
+							},
+						})
+					}
+					if len(prepared) == 1 {
+						p := prepared[0]
+						reply, err := p.req.verifier.VerifyResidentDraft(p.item.Input, p.item.Rotary, p.item.Embeddings, p.draft)
+						ranDFlash = true
+						if err != nil {
+							finishReq(p.req, fmt.Errorf("verify draft after token %d: %w", p.req.stepCount, err))
+							oomBackoff = false
+						} else if len(reply) > 0 {
+							s.model.advanceRoutedTextState(p.req.state, p.req.device, p.tokens[:len(reply)])
+							p.req.state.position += len(reply)
+							finished := false
+							for _, tok := range reply {
+								final := p.req.acceptToken(s.model, tok)
+								if final || p.req.canceled() {
+									var runErr error
+									if !final && p.req.canceled() {
+										runErr = p.req.ctx.Err()
+										if runErr == nil {
+											runErr = context.Canceled
+										}
+									}
+									finishReq(p.req, runErr)
+									oomBackoff = false
+									finished = true
+									break
+								}
+							}
+							if !finished {
+								nextActive = append(nextActive, p.req)
+							}
+						} else {
+							p.req.verifier = nil
+							batchReqs = append(batchReqs, p.req)
+						}
+					} else if len(prepared) >= 2 {
+						draftItems := make([]backend.RecurrentMoEDraftBatchItem, len(prepared))
+						for i, p := range prepared {
+							draftItems[i] = p.item
+						}
+						replies, err := batchDraftExec.VerifyResidentDraftBatch(draftItems)
+						ranDFlash = true
+						if err != nil {
+							for _, p := range prepared {
+								finishReq(p.req, fmt.Errorf("batch verify draft after token %d: %w", p.req.stepCount, err))
+							}
+							oomBackoff = false
+						} else {
+							for i, p := range prepared {
+								var reply []int32
+								if i < len(replies) {
+									reply = replies[i]
+								}
+								if len(reply) == 0 {
+									p.req.verifier = nil
+									batchReqs = append(batchReqs, p.req)
+									continue
+								}
+								s.model.advanceRoutedTextState(p.req.state, p.req.device, p.tokens[:len(reply)])
+								p.req.state.position += len(reply)
+								finished := false
+								for _, tok := range reply {
+									final := p.req.acceptToken(s.model, tok)
+									if final || p.req.canceled() {
+										var runErr error
+										if !final && p.req.canceled() {
+											runErr = p.req.ctx.Err()
+											if runErr == nil {
+												runErr = context.Canceled
+											}
+										}
+										finishReq(p.req, runErr)
+										oomBackoff = false
+										finished = true
+										break
+									}
+								}
+								if !finished {
+									nextActive = append(nextActive, p.req)
+								}
+							}
+						}
+					}
+				} else {
+					for _, req := range specReqs {
+						handled, done := s.stepSoloDraft(req, finishReq)
+						if done {
+							oomBackoff = false
+							ranDFlash = true
+							continue
+						}
+						if handled {
+							ranDFlash = true
+							nextActive = append(nextActive, req)
+							continue
+						}
+						batchReqs = append(batchReqs, req)
+					}
 				}
-				active = nextActive
-				continue
+				if ranDFlash {
+					if len(batchReqs) > 0 {
+						if s.stepBatch(&batchReqs, finishReq) {
+							oomBackoff = false
+						}
+						nextActive = append(nextActive, batchReqs...)
+					}
+					active = nextActive
+					continue
+				}
 			}
 		}
 

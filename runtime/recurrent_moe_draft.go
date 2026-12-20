@@ -124,14 +124,17 @@ func (m *RecurrentMoETextModel) startDraftPrefetchNext(pre *recurrentMoEDraftPre
 	}
 }
 
-func (m *RecurrentMoETextModel) verifyPromptDraft(current int32, draft []int32, state *RecurrentMoETextState,
-	device *recurrentMoEDeviceDecode, verifier backend.RecurrentMoEDraftSession) ([]int32, error) {
+func (m *RecurrentMoETextModel) preparePromptDraftInputs(current int32, draft []int32, state *RecurrentMoETextState,
+	device *recurrentMoEDeviceDecode) (tokens []int32, input []float32, rotary []float32, embeddings [][]float32, err error) {
 	pre := state.draftPre
 	state.draftPre = nil
-	var block [backend.RecurrentMoEMaxDraftTokens + 1]int32
-	block[0] = current
-	n := 1 + copy(block[1:], draft)
-	tokens := block[:n]
+	n := 1 + len(draft)
+	if n > backend.RecurrentMoEMaxDraftTokens+1 {
+		n = backend.RecurrentMoEMaxDraftTokens + 1
+	}
+	tokens = make([]int32, n)
+	tokens[0] = current
+	copy(tokens[1:], draft)
 	matchedPre := 0
 	if pre != nil && pre.position == state.position {
 		for matchedPre < len(pre.tokens) && matchedPre < n && pre.tokens[matchedPre] == tokens[matchedPre] {
@@ -145,14 +148,12 @@ func (m *RecurrentMoETextModel) verifyPromptDraft(current int32, draft []int32, 
 		pre.wait()
 		pre = nil
 	}
-	var embeddings [][]float32
 	if pleCount := len(device.pleLayers); pleCount != 0 {
 		if cap(device.verifyPLE) < pleCount {
 			device.verifyPLE = make([][]float32, pleCount)
 		}
 		embeddings = device.verifyPLE[:pleCount]
 	}
-	var input []float32
 	var inputErr error
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -262,18 +263,18 @@ func (m *RecurrentMoETextModel) verifyPromptDraft(current int32, draft []int32, 
 			}
 		}
 	}
-	var rotary []float32
+	var rotaryBuf []float32
 	if a := device.rotary; a != nil {
 		rotStep := 2 * len(a.invFrequency)
 		needRot := n * rotStep
 		if cap(device.verifyRotary) < needRot {
 			device.verifyRotary = make([]float32, needRot)
 		}
-		rotary = device.verifyRotary[:0]
+		rotaryBuf = device.verifyRotary[:0]
 		for t := range n {
 			sine, cosine := a.rotary(state.position + t)
-			rotary = append(rotary, sine...)
-			rotary = append(rotary, cosine...)
+			rotaryBuf = append(rotaryBuf, sine...)
+			rotaryBuf = append(rotaryBuf, cosine...)
 		}
 	}
 	wg.Wait()
@@ -286,9 +287,9 @@ func (m *RecurrentMoETextModel) verifyPromptDraft(current int32, draft []int32, 
 			for _, err := range pre.errs[t] {
 				if err != nil {
 					if errors.Is(err, fs.ErrNotExist) {
-						return nil, nil
+						return nil, nil, nil, nil, nil
 					}
-					return nil, err
+					return nil, nil, nil, nil, err
 				}
 			}
 		}
@@ -303,18 +304,27 @@ func (m *RecurrentMoETextModel) verifyPromptDraft(current int32, draft []int32, 
 		}
 	}
 	if errors.Is(inputErr, fs.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	if inputErr != nil {
-		return nil, inputErr
+		return nil, nil, nil, nil, inputErr
 	}
 	for _, err := range pleErrs {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil, nil, nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, nil, err
 		}
+	}
+	return tokens, input, rotaryBuf, embeddings, nil
+}
+
+func (m *RecurrentMoETextModel) verifyPromptDraft(current int32, draft []int32, state *RecurrentMoETextState,
+	device *recurrentMoEDeviceDecode, verifier backend.RecurrentMoEDraftSession) ([]int32, error) {
+	tokens, input, rotary, embeddings, err := m.preparePromptDraftInputs(current, draft, state, device)
+	if err != nil || len(tokens) == 0 {
+		return nil, err
 	}
 	reply, err := verifier.VerifyResidentDraft(input, rotary, embeddings, draft)
 	if err != nil || len(reply) == 0 {

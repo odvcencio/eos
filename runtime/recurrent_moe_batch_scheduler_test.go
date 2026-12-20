@@ -788,7 +788,7 @@ func TestRecurrentMoEBatchSchedulerWithPrefixCache(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	post := func(prompt string, maxTokens int) (int, string, string) {
+	post := func(prompt string, maxTokens int) (int, string, string, int) {
 		body := fmt.Sprintf(`{"model":"qwen","prompt":%q,"max_tokens":%d,"temperature":0}`, prompt, maxTokens)
 		resp, err := http.Post(ts.URL+"/v1/completions", "application/json", strings.NewReader(body))
 		if err != nil {
@@ -799,6 +799,11 @@ func TestRecurrentMoEBatchSchedulerWithPrefixCache(t *testing.T) {
 			Choices []struct {
 				Text string `json:"text"`
 			} `json:"choices"`
+			Usage struct {
+				PromptTokensDetails *struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+			} `json:"usage"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 			t.Fatalf("decode %q: %v", prompt, err)
@@ -807,7 +812,11 @@ func TestRecurrentMoEBatchSchedulerWithPrefixCache(t *testing.T) {
 		if len(out.Choices) > 0 {
 			text = out.Choices[0].Text
 		}
-		return resp.StatusCode, resp.Header.Get("X-Eos-Cached-Prompt-Tokens"), text
+		cachedToks := 0
+		if out.Usage.PromptTokensDetails != nil {
+			cachedToks = out.Usage.PromptTokensDetails.CachedTokens
+		}
+		return resp.StatusCode, resp.Header.Get("X-Eos-Cached-Prompt-Tokens"), text, cachedToks
 	}
 
 	// Fire 2 concurrent requests to prove batching stays active alongside prefix caching.
@@ -818,7 +827,7 @@ func TestRecurrentMoEBatchSchedulerWithPrefixCache(t *testing.T) {
 		wg.Add(1)
 		go func(idx int, prompt string) {
 			defer wg.Done()
-			code, _, _ := post(prompt, 4)
+			code, _, _, _ := post(prompt, 4)
 			if code != http.StatusOK {
 				errs[idx] = fmt.Sprintf("status=%d", code)
 			}
@@ -837,13 +846,68 @@ func TestRecurrentMoEBatchSchedulerWithPrefixCache(t *testing.T) {
 		t.Fatalf("maxObservedBatch = %d, want >= 2", maxObs)
 	}
 
-	// Follow-up extending prompt "ab" must hit cached resident prefix tokens > 0.
-	code, cached, _ := post("aba", 2)
+	// Follow-up extending prompt "ab" must hit cached resident prefix tokens > 0 in header and usage.
+	code, cached, _, cachedUsage := post("aba", 2)
 	if code != http.StatusOK {
 		t.Fatalf("round 2 status = %d, want 200", code)
 	}
 	if cached == "" || cached == "0" {
 		t.Fatalf("expected X-Eos-Cached-Prompt-Tokens > 0 on follow-up turn, got %q", cached)
+	}
+	if cachedUsage <= 0 {
+		t.Fatalf("expected usage.prompt_tokens_details.cached_tokens > 0 on follow-up turn, got %d", cachedUsage)
+	}
+
+	// Streaming follow-up with stream_options.include_usage=true must emit final usage chunk with cached_tokens > 0.
+	sseResp, err := http.Post(ts.URL+"/v1/completions", "application/json",
+		strings.NewReader(`{"model":"qwen","prompt":"aba","max_tokens":2,"temperature":0,"stream":true,"stream_options":{"include_usage":true}}`))
+	if err != nil {
+		t.Fatalf("POST SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", sseResp.StatusCode)
+	}
+	sseCached := 0
+	sawUsageChunk := false
+	sawDone := false
+	sc := bufio.NewScanner(sseResp.Body)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if payload == "[DONE]" {
+			sawDone = true
+			continue
+		}
+		var ev struct {
+			Choices []json.RawMessage `json:"choices"`
+			Usage   *struct {
+				PromptTokens        int `json:"prompt_tokens"`
+				CompletionTokens    int `json:"completion_tokens"`
+				TotalTokens         int `json:"total_tokens"`
+				PromptTokensDetails *struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			t.Fatalf("unmarshal SSE chunk %q: %v", payload, err)
+		}
+		if ev.Usage != nil {
+			if len(ev.Choices) != 0 {
+				t.Fatalf("expected empty choices on final usage SSE chunk, got %d", len(ev.Choices))
+			}
+			sawUsageChunk = true
+			if ev.Usage.PromptTokensDetails != nil {
+				sseCached = ev.Usage.PromptTokensDetails.CachedTokens
+			}
+		}
+	}
+	if !sawDone || !sawUsageChunk || sseCached <= 0 {
+		t.Fatalf("SSE usage check failed: done=%v usageChunk=%v cached=%d", sawDone, sawUsageChunk, sseCached)
 	}
 
 	if err := srv.Close(); err != nil {
@@ -931,5 +995,203 @@ func TestRecurrentMoEBatchSchedulerLogitPenalties(t *testing.T) {
 	}
 	if code, _ := post(`{"model":"qwen","prompt":"b","max_tokens":2,"repetition_penalty":-1}`); code != http.StatusBadRequest {
 		t.Fatalf("invalid repetition_penalty status = %d, want 400", code)
+	}
+}
+
+type fakeRecurrentMoEDFlashMultiSeqBackend struct {
+	*fakeRecurrentMoEBatchBackend
+	draftBatchCalls   int
+	draftBatchMaxSeqs int
+	soloVerifyCalls   int
+}
+
+type fakeRecurrentMoEDFlashMultiSeqSession struct {
+	fakeRecurrentMoEBatchSession
+	b *fakeRecurrentMoEDFlashMultiSeqBackend
+}
+
+func (b *fakeRecurrentMoEDFlashMultiSeqBackend) StartDeltaNetDecode(_ []backend.DeltaNetBoundary) (backend.DeltaNetDecodeSession, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.openSessions++
+	return &fakeRecurrentMoEDFlashMultiSeqSession{fakeRecurrentMoEBatchSession: fakeRecurrentMoEBatchSession{parent: b.fakeRecurrentMoEBatchBackend}, b: b}, nil
+}
+
+func (b *fakeRecurrentMoEDFlashMultiSeqBackend) StartZeroDeltaNetDecode(_ []int) (backend.DeltaNetDecodeSession, error) {
+	return b.StartDeltaNetDecode(nil)
+}
+
+func (b *fakeRecurrentMoEDFlashMultiSeqBackend) StepResidentBatch(items []backend.RecurrentMoEBatchStepItem) ([]backend.RecurrentMoEBatchStepResult, error) {
+	unwrapped := make([]backend.RecurrentMoEBatchStepItem, len(items))
+	for i, it := range items {
+		unwrapped[i] = it
+		if s, ok := it.Session.(*fakeRecurrentMoEDFlashMultiSeqSession); ok {
+			unwrapped[i].Session = &s.fakeRecurrentMoEBatchSession
+		}
+	}
+	return b.fakeRecurrentMoEBatchBackend.StepResidentBatch(unwrapped)
+}
+
+func (b *fakeRecurrentMoEDFlashMultiSeqBackend) MaxDraftBatchTokens() int { return 16 }
+
+func (b *fakeRecurrentMoEDFlashMultiSeqBackend) VerifyResidentDraftBatch(items []backend.RecurrentMoEDraftBatchItem) ([][]int32, error) {
+	if b.stepDelay > 0 {
+		time.Sleep(b.stepDelay)
+	}
+	b.mu.Lock()
+	b.draftBatchCalls++
+	if len(items) > b.draftBatchMaxSeqs {
+		b.draftBatchMaxSeqs = len(items)
+	}
+	b.mu.Unlock()
+	replies := make([][]int32, len(items))
+	for i, it := range items {
+		s := it.Session.(*fakeRecurrentMoEDFlashMultiSeqSession)
+		// Accept the anchor token's next prediction plus matching draft prefix deterministically.
+		acc := s.acc
+		pos := s.pos
+		n := len(it.Draft) + 1
+		out := make([]int32, 0, n)
+		for t := range n {
+			tokVal := int(math.Round(float64(it.Input[t])))
+			acc = (acc*7 + tokVal + 1) % 97
+			pos++
+			tok, _ := b.nextLogits(acc, pos)
+			out = append(out, tok)
+			if t == len(it.Draft) || tok != it.Draft[t] {
+				break
+			}
+		}
+		s.acc = acc
+		s.pos = pos
+		replies[i] = out
+	}
+	return replies, nil
+}
+
+func (s *fakeRecurrentMoEDFlashMultiSeqSession) StartResidentDFlash() (bool, error) { return true, nil }
+
+func (s *fakeRecurrentMoEDFlashMultiSeqSession) DraftResidentDFlash(_, _ []float32, count int) ([]int32, []float32, []float32, error) {
+	draft := make([]int32, count)
+	for i := range draft {
+		draft[i] = int32((s.pos + i + 1) % (s.b.vocabSize - 1))
+	}
+	return draft, nil, nil, nil
+}
+
+func (s *fakeRecurrentMoEDFlashMultiSeqSession) DraftResidentDFlashGreedy(_ int32, _, _ []float32, count int, _ float32) ([]int32, error) {
+	draft := make([]int32, count)
+	for i := range draft {
+		draft[i] = int32((s.pos + i + 1) % (s.b.vocabSize - 1))
+	}
+	return draft, nil
+}
+
+func (s *fakeRecurrentMoEDFlashMultiSeqSession) VerifyResidentDraft(input, _ []float32, _ [][]float32, draft []int32) ([]int32, error) {
+	s.b.mu.Lock()
+	s.b.soloVerifyCalls++
+	s.b.mu.Unlock()
+	replies, err := s.b.VerifyResidentDraftBatch([]backend.RecurrentMoEDraftBatchItem{{Session: s, Input: input, Draft: draft}})
+	if err != nil {
+		return nil, err
+	}
+	return replies[0], nil
+}
+
+func (s *fakeRecurrentMoEDFlashMultiSeqSession) Close() error {
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		s.b.openSessions--
+	}
+	return nil
+}
+
+func TestRecurrentMoEBatchSchedulerDFlashMultiSeqVerify(t *testing.T) {
+	fb := &fakeRecurrentMoEDFlashMultiSeqBackend{
+		fakeRecurrentMoEBatchBackend: &fakeRecurrentMoEBatchBackend{maxBatch: 4, stepDelay: 15 * time.Millisecond},
+	}
+	m, tok := newFakeRecurrentMoEBatchTestModel(t, fb.fakeRecurrentMoEBatchBackend)
+	m.denseDecode = fb
+	m.routedDecode = fb
+	m.draftRead = m.read
+	m.batchDFlash = true
+	m.dflashSelector = &RecurrentMoEDFlashSelector{VocabSize: 6, HiddenSize: 1, Rank: 1, TopK: 1, OutputMult: 1}
+	m.dflashBlockSize = 8
+	m.dflashMaskTokenID = 0
+
+	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{
+		RecurrentMoELMs: map[string]RecurrentMoEServerModel{
+			"qwen": {
+				Decoder:       m,
+				Tokenizer:     tok,
+				ActiveBackend: "fake_dflash_batch",
+				MaxContext:    32,
+				MaxBatch:      4,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEmbedServer: %v", err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	texts := make([]string, 2)
+	for i, prompt := range []string{"ab", "cd"} {
+		wg.Add(1)
+		go func(idx int, p string) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"model":"qwen","prompt":%q,"max_tokens":8,"temperature":0}`, p)
+			resp, err := http.Post(ts.URL+"/v1/completions", "application/json", strings.NewReader(body))
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				var bodyBuf strings.Builder
+				buf := make([]byte, 512)
+				if n, _ := resp.Body.Read(buf); n > 0 {
+					bodyBuf.Write(buf[:n])
+				}
+				errs[idx] = fmt.Errorf("status=%d body=%s", resp.StatusCode, bodyBuf.String())
+				return
+			}
+			var out struct {
+				Choices []struct {
+					Text string `json:"text"`
+				} `json:"choices"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				errs[idx] = err
+				return
+			}
+			if len(out.Choices) > 0 {
+				texts[idx] = out.Choices[0].Text
+			}
+		}(i, prompt)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("req %d failed: %v", i, e)
+		}
+		if len(texts[i]) != 8 {
+			t.Fatalf("req %d text len = %d (%q), want 8", i, len(texts[i]), texts[i])
+		}
+	}
+	fb.mu.Lock()
+	calls, maxSeqs, open := fb.draftBatchCalls, fb.draftBatchMaxSeqs, fb.openSessions
+	fb.mu.Unlock()
+	if calls == 0 || maxSeqs < 2 {
+		t.Fatalf("expected multi-seq VerifyResidentDraftBatch call, got calls=%d maxSeqs=%d", calls, maxSeqs)
+	}
+	if open != 0 {
+		t.Fatalf("leaked %d sessions", open)
 	}
 }

@@ -3023,12 +3023,12 @@ type (
 		idxBlock, idxBudgetBlocks                           uint32
 		eps                                                 float32
 		batch, prefillCausal, scoreStride                   uint32
-		keyOnly, numTG, candCap, saveCkpt                   uint32
+		keyOnly, numTG, candCap, saveCkpt, seqOffset        uint32
 	}
 	mtlPLEParams struct {
 		hidden, streams, ngram, kernelSize uint32
 		invSqrt, eps                       float32
-		seqOffset, saveCkpt                uint32
+		seqOffset, saveCkpt, count         uint32
 	}
 	mtlRouterParams struct{ hidden, numExperts, topK, tokens, normalize, layer uint32 }
 	mtlSharedParams struct {
@@ -3351,10 +3351,21 @@ func (m *RecurrentMoEResident) StepResidentBatch(items []backend.RecurrentMoEBat
 	return m.stepResidentBatchLocked(items, false, false, false)
 }
 
+type mtlDraftSeqGroup struct {
+	session *metalRecurrentMoESession
+	offset  int
+	count   int
+}
+
 func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.RecurrentMoEBatchStepItem, prefillCausal bool, injectFinalStreams bool, saveCkpt bool) ([]backend.RecurrentMoEBatchStepResult, error) {
+	return m.stepResidentBatchWithGroupsLocked(items, prefillCausal, injectFinalStreams, saveCkpt, nil)
+}
+
+func (m *RecurrentMoEResident) stepResidentBatchWithGroupsLocked(items []backend.RecurrentMoEBatchStepItem, prefillCausal bool, injectFinalStreams bool, saveCkpt bool, groups []mtlDraftSeqGroup) ([]backend.RecurrentMoEBatchStepResult, error) {
 	batch := len(items)
+	grouped := len(groups) > 0
 	maxAllowed := metalRecurrentMoEMaxBatch
-	if prefillCausal {
+	if prefillCausal && !grouped {
 		maxAllowed = metalRecurrentMoEMaxPrefill
 	}
 	if batch < 1 || batch > maxAllowed {
@@ -3373,11 +3384,30 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 		return nil, err
 	}
 
+	var grpPosOff []int
+	if grouped {
+		grpPosOff = make([]int, batch)
+		cursor := 0
+		for gi, g := range groups {
+			if g.session == nil || g.session.model != m || g.session.closed || g.count < 1 || g.offset != cursor || g.offset+g.count > batch {
+				return nil, fmt.Errorf("invalid Metal RecurrentMoE draft group %d", gi)
+			}
+			for k := range g.count {
+				grpPosOff[g.offset+k] = k
+			}
+			cursor += g.count
+		}
+		if cursor != batch {
+			return nil, fmt.Errorf("Metal RecurrentMoE draft group coverage mismatch %d != %d", cursor, batch)
+		}
+	}
+
 	allSkip := true
 	wantTopK := false
 	wantSel := false
 	wantFull := false
 	loraActive := false
+	anyDFlash := false
 	sessions := make([]*metalRecurrentMoESession, batch)
 	for b, it := range items {
 		s, ok := it.Session.(*metalRecurrentMoESession)
@@ -3399,14 +3429,42 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 		if s.adapter != nil {
 			loraActive = true
 		}
+		if s.dflash != nil {
+			anyDFlash = true
+		}
 		if b > 0 && len(s.idxLayersList) > 0 && len(sessions[0].idxLayersList) > 0 && s.kvFormat != sessions[0].kvFormat {
 			return nil, fmt.Errorf("Metal RecurrentMoE batch KV format mismatch (%q vs %q)", s.kvFormat, sessions[0].kvFormat)
+		}
+		if grouped && b > 0 {
+			if s.normalize != sessions[0].normalize {
+				return nil, fmt.Errorf("Metal RecurrentMoE draft batch normalize mismatch")
+			}
+			if s.fp16Delta != sessions[0].fp16Delta {
+				return nil, fmt.Errorf("Metal RecurrentMoE draft batch DeltaNet precision mismatch")
+			}
 		}
 		sessions[b] = s
 	}
 
 	// Ensure KV capacities accommodate this step (auto-growing geometrically when needed).
-	if prefillCausal {
+	if grouped {
+		for _, g := range groups {
+			s := g.session
+			if len(s.idxLayersList) > 0 && s.kvPos+g.count > s.kvCap {
+				need := s.kvPos + g.count
+				if m.idxShape.maxVisible > 0 && need > m.idxShape.maxVisible {
+					return nil, fmt.Errorf("Metal RecurrentMoE draft exceeds max context (%d + %d > %d)", s.kvPos, g.count, m.idxShape.maxVisible)
+				}
+				newCap := max(s.kvCap*2, need)
+				if m.idxShape.maxVisible > 0 && newCap > m.idxShape.maxVisible {
+					newCap = m.idxShape.maxVisible
+				}
+				if err := s.growKVLocked(newCap); err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else if prefillCausal {
 		s0 := sessions[0]
 		if len(s0.idxLayersList) > 0 && s0.kvPos+batch > s0.kvCap {
 			need := s0.kvPos + batch
@@ -3477,7 +3535,9 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 			copy(rotDst[b*rotWords:(b+1)*rotWords], items[b].Rotary)
 		}
 		pos := s.kvPos
-		if prefillCausal {
+		if grouped {
+			pos = s.kvPos + grpPosOff[b]
+		} else if prefillCausal {
 			pos = s.kvPos + b
 		}
 		posDst[b] = uint32(pos)
@@ -3498,23 +3558,28 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 				copy(blockRotDst[base:base+rotWords], items[b].Rotary)
 			}
 		}
-		if !prefillCausal || b == 0 {
+		isGroupHead := grouped && grpPosOff[b] == 0
+		if !prefillCausal || grouped || b == 0 {
 			for l := range m.numLayers {
 				if m.isDelta[l] {
-					ptrTables[(6*l+0)*maxB+b] = s.deltaBuf.gpuAddr + uint64(s.deltaConvOff[l])
-					ptrTables[(6*l+1)*maxB+b] = s.deltaBuf.gpuAddr + uint64(s.deltaRecOff[l])
+					if !grouped || isGroupHead {
+						ptrTables[(6*l+0)*maxB+b] = s.deltaBuf.gpuAddr + uint64(s.deltaConvOff[l])
+						ptrTables[(6*l+1)*maxB+b] = s.deltaBuf.gpuAddr + uint64(s.deltaRecOff[l])
+					}
 				} else if s.kvBufs[l] != nil {
 					ptrTables[(6*l+2)*maxB+b] = s.kvBufs[l].gpuAddr
 					ptrTables[(6*l+3)*maxB+b] = s.kvBufs[l].gpuAddr + uint64(s.kvPlaneBytes)
 					if s.idxKeysBufs[l] != nil && s.idxSumBuf != nil && s.idxSumOff[l] >= 0 {
 						ptrTables[(6*l+4)*maxB+b] = s.idxKeysBufs[l].gpuAddr
-						ptrTables[(6*l+5)*maxB+b] = s.idxSumBuf.gpuAddr + uint64(s.idxSumOff[l])
+						if !grouped || isGroupHead {
+							ptrTables[(6*l+5)*maxB+b] = s.idxSumBuf.gpuAddr + uint64(s.idxSumOff[l])
+						}
 					}
 				}
 			}
 		}
 		for pIdx, l := range m.pleOrder {
-			if (!prefillCausal || b == 0) && s.pleBuf != nil && s.pleOff[l] >= 0 {
+			if ((!prefillCausal && !grouped) || isGroupHead || (prefillCausal && !grouped && b == 0)) && s.pleBuf != nil && s.pleOff[l] >= 0 {
 				ptrTables[(6*m.numLayers+pIdx)*maxB+b] = s.pleBuf.gpuAddr + uint64(s.pleOff[l])
 			}
 			if pIdx < len(items[b].Embeddings) {
@@ -3528,7 +3593,33 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 		}
 	}
 	saveFlag := uint32(0)
-	if saveCkpt && prefillCausal && batch > 1 {
+	if saveCkpt && grouped {
+		saveFlag = 1
+		for _, g := range groups {
+			sg := g.session
+			for k := 1; k < g.count; k++ {
+				slot := g.offset + k
+				ckD := sg.ckptDelta[k-1]
+				ckI := sg.ckptIdxSum[k-1]
+				ckP := sg.ckptPLE[k-1]
+				for l := range m.numLayers {
+					if m.isDelta[l] && ckD != nil {
+						ptrTables[(6*l+0)*maxB+slot] = ckD.gpuAddr + uint64(sg.deltaConvOff[l])
+						ptrTables[(6*l+1)*maxB+slot] = ckD.gpuAddr + uint64(sg.deltaRecOff[l])
+					} else if sg.idxSumBuf != nil && sg.idxSumOff[l] >= 0 && ckI != nil {
+						ptrTables[(6*l+5)*maxB+slot] = ckI.gpuAddr + uint64(sg.idxSumOff[l])
+					}
+				}
+				if sg.pleBuf != nil && ckP != nil {
+					for pIdx, l := range m.pleOrder {
+						if sg.pleOff[l] >= 0 {
+							ptrTables[(6*m.numLayers+pIdx)*maxB+slot] = ckP.gpuAddr + uint64(sg.pleOff[l])
+						}
+					}
+				}
+			}
+		}
+	} else if saveCkpt && prefillCausal && batch > 1 {
 		saveFlag = 1
 		s0 := sessions[0]
 		for k := 1; k < batch; k++ {
@@ -3600,7 +3691,18 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 			addRes(s.adapter.buf, 0)
 		}
 	}
-	if prefillCausal {
+	if grouped {
+		for _, g := range groups {
+			addSessionRes(g.session)
+			if saveFlag != 0 {
+				for k := range g.count - 1 {
+					addRes(g.session.ckptDelta[k], 1)
+					addRes(g.session.ckptPLE[k], 1)
+					addRes(g.session.ckptIdxSum[k], 1)
+				}
+			}
+		}
+	} else if prefillCausal {
 		addSessionRes(sessions[0])
 		if saveFlag != 0 {
 			s0 := sessions[0]
@@ -3649,7 +3751,7 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 	}
 
 	// 1. Seed 4 residual streams from token embeddings.
-	captureDFlash := m.dflash != nil && ((prefillCausal && sessions[0].dflash != nil) || (!prefillCausal && batch == 1 && sessions[0].dflash != nil))
+	captureDFlash := m.dflash != nil && ((grouped && anyDFlash) || (prefillCausal && sessions[0].dflash != nil) || (!prefillCausal && batch == 1 && sessions[0].dflash != nil))
 	dflashStartPos := sessions[0].kvPos
 	sp := mtlSeedParams{uint32(m.hidden), uint32(width)}
 	m.appendOpLocked(C.Q4_PIPE_SEED, (width+255)/256, batch, 256,
@@ -3699,7 +3801,17 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 			m.appendOpLocked(C.Q4_PIPE_PLE_NORM, 2*m.streams, batch, 256,
 				[]*mtlBuf{m.pleKeyBuf, m.streamsBuf, m.pleQueryBuf, pl.keyNorm, pl.queryNorm}, nil, unsafe.Pointer(&pp), unsafe.Sizeof(pp))
 			m.appendBarrierLocked()
-			if prefillCausal && batch > 1 {
+			if grouped {
+				for _, g := range groups {
+					ppt := pp
+					ppt.seqOffset = uint32(g.offset)
+					ppt.count = uint32(g.count)
+					m.appendOpLocked(C.Q4_PIPE_PLE_UPDATE_CAUSAL, m.streams, 1, 256,
+						[]*mtlBuf{m.streamsBuf, m.pleKeyBuf, m.pleQueryBuf, m.pleValBuf, m.pleGatedBuf, pl.convNorm, pl.conv, m.ptrTablesStage},
+						[]int{0, 0, 0, 0, 0, 0, 0, pleHistTblOff(pleIdx)}, unsafe.Pointer(&ppt), unsafe.Sizeof(ppt))
+				}
+				m.appendBarrierLocked()
+			} else if prefillCausal && batch > 1 {
 				ppt := pp
 				ppt.seqOffset = uint32(batch)
 				m.appendOpLocked(C.Q4_PIPE_PLE_UPDATE_CAUSAL, m.streams, 1, 256,
@@ -3753,7 +3865,28 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 				eps: dl.epsilon, siluGate: dl.siluGate, fp16State: fp16D, batch: uint32(batch),
 				saveCkpt: saveFlag,
 			}
-			if prefillCausal && batch > 1 {
+			if grouped {
+				for _, g := range groups {
+					gdp := dp
+					gdp.seqOffset = uint32(g.offset)
+					gdp.batch = uint32(g.count)
+					m.appendOpLocked(C.Q4_PIPE_DELTA_CONV_CAUSAL, m.deltaShape.keyHeads+m.deltaShape.valueHeads, 1, 128,
+						[]*mtlBuf{m.deltaQKVBuf, m.ptrTablesStage, dl.conv, m.deltaConvBuf, m.deltaDotBuf,
+							m.deltaABuf, m.deltaBBuf, dl.aLog, dl.dtBias, m.deltaDecBuf, m.deltaBetaBuf},
+						[]int{0, deltaConvTblOff(l), 0, 0, 0, 0, 0, 0, 0, 0, 0}, unsafe.Pointer(&gdp), unsafe.Sizeof(gdp))
+				}
+				m.appendBarrierLocked()
+				for _, g := range groups {
+					gdp := dp
+					gdp.seqOffset = uint32(g.offset)
+					gdp.batch = uint32(g.count)
+					m.appendOpLocked(C.Q4_PIPE_DELTA_RECUR_CAUSAL, m.deltaShape.valueHeads*2, 1, 256,
+						[]*mtlBuf{m.deltaConvBuf, m.deltaDotBuf, m.deltaDecBuf, m.deltaBetaBuf,
+							m.ptrTablesStage, m.ptrTablesStage, m.deltaGateBuf},
+						[]int{0, 0, 0, 0, deltaRecTblOff(l), deltaRecTblOff(l), 0}, unsafe.Pointer(&gdp), unsafe.Sizeof(gdp))
+				}
+				m.appendBarrierLocked()
+			} else if prefillCausal && batch > 1 {
 				m.appendOpLocked(C.Q4_PIPE_DELTA_CONV_CAUSAL, m.deltaShape.keyHeads+m.deltaShape.valueHeads, 1, 128,
 					[]*mtlBuf{m.deltaQKVBuf, m.ptrTablesStage, dl.conv, m.deltaConvBuf, m.deltaDotBuf,
 						m.deltaABuf, m.deltaBBuf, dl.aLog, dl.dtBias, m.deltaDecBuf, m.deltaBetaBuf},
@@ -3798,7 +3931,7 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 			var idxP mtlIndexerParams
 			if hasIndexer {
 				prefillFlag := uint32(0)
-				if prefillCausal {
+				if prefillCausal && !grouped {
 					prefillFlag = 1
 				}
 				keyOnlyFlag := uint32(0)
@@ -3860,7 +3993,7 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 				sparseFlag = 1
 			}
 			prefillFlag := uint32(0)
-			if prefillCausal {
+			if prefillCausal && !grouped {
 				prefillFlag = 1
 			}
 			ip := mtlIdxParams{
@@ -3882,15 +4015,30 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 				[]int{0, 0, 0, 0, 0, 0, kvKeyTblOff(l), kvValTblOff(l), 0},
 				unsafe.Pointer(&ip), unsafe.Sizeof(ip))
 			if hasIndexer {
-				updateGY := batch
-				if prefillCausal {
-					updateGY = 1
+				if grouped {
+					for _, g := range groups {
+						gIdxP := idxP
+						gIdxP.prefillCausal = 1
+						gIdxP.seqOffset = uint32(g.offset)
+						gIdxP.batch = uint32(g.count)
+						gIdxP.saveCkpt = saveFlag
+						m.appendOpLocked(C.Q4_PIPE_IDX_UPDATE, 1, 1, 128,
+							[]*mtlBuf{m.idxQKOutBuf, il.idxQNorm, il.idxKNorm, m.rotaryStage, m.idxBlockRotStage,
+								m.ptrTablesStage, m.ptrTablesStage, m.posStage},
+							[]int{0, 0, 0, 0, 0, idxKeysTblOff(l), idxSumTblOff(l), 0},
+							unsafe.Pointer(&gIdxP), unsafe.Sizeof(gIdxP))
+					}
+				} else {
+					updateGY := batch
+					if prefillCausal {
+						updateGY = 1
+					}
+					m.appendOpLocked(C.Q4_PIPE_IDX_UPDATE, 1, updateGY, 128,
+						[]*mtlBuf{m.idxQKOutBuf, il.idxQNorm, il.idxKNorm, m.rotaryStage, m.idxBlockRotStage,
+							m.ptrTablesStage, m.ptrTablesStage, m.posStage},
+						[]int{0, 0, 0, 0, 0, idxKeysTblOff(l), idxSumTblOff(l), 0},
+						unsafe.Pointer(&idxP), unsafe.Sizeof(idxP))
 				}
-				m.appendOpLocked(C.Q4_PIPE_IDX_UPDATE, 1, updateGY, 128,
-					[]*mtlBuf{m.idxQKOutBuf, il.idxQNorm, il.idxKNorm, m.rotaryStage, m.idxBlockRotStage,
-						m.ptrTablesStage, m.ptrTablesStage, m.posStage},
-					[]int{0, 0, 0, 0, 0, idxKeysTblOff(l), idxSumTblOff(l), 0},
-					unsafe.Pointer(&idxP), unsafe.Sizeof(idxP))
 			}
 			m.appendBarrierLocked()
 			if layerSparse {
@@ -4059,36 +4207,43 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 	}
 	if !allSkip {
 		runResMix(m.readoutMix, pendingUpdate, false)
-		for off := 0; off < batch; off += m.logitCap {
-			chunk := min(m.logitCap, batch-off)
-			if !wantFull && !wantTopK && !wantSel && (chunk == 1 || chunk == 2) {
-				// Persistent Fused Greedy VocabHead: ZERO logitsBuf write + ZERO argmax_partial read!
-				blocks := min(1280, max(1, (m.vocabRows+7)/8))
-				vg := mtlVocabGreedyParams{uint32(m.vocabRows), uint32(m.hidden), uint32(off * m.hidden), uint32(blocks)}
-				if chunk == 1 {
-					m.appendOpLocked(C.Q4_PIPE_VOCAB_GREEDY_B1, blocks, 1, 128,
-						[]*mtlBuf{m.vocabBuf, m.mixedBuf, m.argmaxPart}, nil, unsafe.Pointer(&vg), unsafe.Sizeof(vg))
-				} else {
-					m.appendPackB2Locked(m.mixedBuf, m.hidden, off*m.hidden)
+		if !wantFull && !wantTopK && !wantSel {
+			// Greedy-only readout: chunk by <=8 to stay on zero-logitsBuf persistent fused kernels even at B=16!
+			for off := 0; off < batch; off += 8 {
+				chunk := min(8, batch-off)
+				if chunk == 1 || chunk == 2 {
+					blocks := min(1280, max(1, (m.vocabRows+7)/8))
+					vg := mtlVocabGreedyParams{uint32(m.vocabRows), uint32(m.hidden), uint32(off * m.hidden), uint32(blocks)}
+					if chunk == 1 {
+						m.appendOpLocked(C.Q4_PIPE_VOCAB_GREEDY_B1, blocks, 1, 128,
+							[]*mtlBuf{m.vocabBuf, m.mixedBuf, m.argmaxPart}, nil, unsafe.Pointer(&vg), unsafe.Sizeof(vg))
+					} else {
+						m.appendPackB2Locked(m.mixedBuf, m.hidden, off*m.hidden)
+						m.appendBarrierLocked()
+						m.appendOpLocked(C.Q4_PIPE_VOCAB_GREEDY_B2, blocks, 1, 128,
+							[]*mtlBuf{m.vocabBuf, m.packB2Buf, m.argmaxPart}, nil, unsafe.Pointer(&vg), unsafe.Sizeof(vg))
+					}
 					m.appendBarrierLocked()
-					m.appendOpLocked(C.Q4_PIPE_VOCAB_GREEDY_B2, blocks, 1, 128,
-						[]*mtlBuf{m.vocabBuf, m.packB2Buf, m.argmaxPart}, nil, unsafe.Pointer(&vg), unsafe.Sizeof(vg))
+					vp := mtlVocabParams{uint32(m.vocabRows), uint32(blocks), 0, uint32(off), uint32(off)}
+					m.appendOpLocked(C.Q4_PIPE_VOCAB_ARGMAX_FINAL, 1, chunk, 128,
+						[]*mtlBuf{m.argmaxPart, m.choicesStage}, nil, unsafe.Pointer(&vp), unsafe.Sizeof(vp))
+				} else {
+					blocks := min(1280, max(1, (m.vocabRows+31)/32))
+					vg8 := mtlVocabGreedyB8Params{uint32(m.vocabRows), uint32(m.hidden), uint32(off * m.hidden), uint32(blocks), uint32(chunk)}
+					m.appendOpLocked(C.Q4_PIPE_VOCAB_GREEDY_B8, blocks, 1, 128,
+						[]*mtlBuf{m.vocabBuf, m.mixedBuf, m.argmaxPart}, nil, unsafe.Pointer(&vg8), unsafe.Sizeof(vg8))
+					m.appendBarrierLocked()
+					vp := mtlVocabParams{uint32(m.vocabRows), uint32(blocks), 0, uint32(off), uint32(off)}
+					m.appendOpLocked(C.Q4_PIPE_VOCAB_ARGMAX_FINAL, 1, chunk, 128,
+						[]*mtlBuf{m.argmaxPart, m.choicesStage}, nil, unsafe.Pointer(&vp), unsafe.Sizeof(vp))
 				}
-				m.appendBarrierLocked()
-				vp := mtlVocabParams{uint32(m.vocabRows), uint32(blocks), 0, uint32(off), uint32(off)}
-				m.appendOpLocked(C.Q4_PIPE_VOCAB_ARGMAX_FINAL, 1, chunk, 128,
-					[]*mtlBuf{m.argmaxPart, m.choicesStage}, nil, unsafe.Pointer(&vp), unsafe.Sizeof(vp))
-			} else if !wantFull && !wantTopK && !wantSel && chunk >= 3 && chunk <= 8 {
-				// Persistent Zero-Cross-Warp-Barrier simdgroup_half8x8 B=3..8 Greedy VocabHead (ZERO logitsBuf traffic!).
-				blocks := min(1280, max(1, (m.vocabRows+31)/32))
-				vg8 := mtlVocabGreedyB8Params{uint32(m.vocabRows), uint32(m.hidden), uint32(off * m.hidden), uint32(blocks), uint32(chunk)}
-				m.appendOpLocked(C.Q4_PIPE_VOCAB_GREEDY_B8, blocks, 1, 128,
-					[]*mtlBuf{m.vocabBuf, m.mixedBuf, m.argmaxPart}, nil, unsafe.Pointer(&vg8), unsafe.Sizeof(vg8))
-				m.appendBarrierLocked()
-				vp := mtlVocabParams{uint32(m.vocabRows), uint32(blocks), 0, uint32(off), uint32(off)}
-				m.appendOpLocked(C.Q4_PIPE_VOCAB_ARGMAX_FINAL, 1, chunk, 128,
-					[]*mtlBuf{m.argmaxPart, m.choicesStage}, nil, unsafe.Pointer(&vp), unsafe.Sizeof(vp))
-			} else {
+				if off+8 < batch {
+					m.appendBarrierLocked()
+				}
+			}
+		} else {
+			for off := 0; off < batch; off += m.logitCap {
+				chunk := min(m.logitCap, batch-off)
 				if chunk == 2 {
 					m.appendPackB2Locked(m.mixedBuf, m.hidden, off*m.hidden)
 					m.appendBarrierLocked()
@@ -4119,14 +4274,14 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 					m.appendOpLocked(C.Q4_PIPE_VOCAB_ARGMAX_FINAL, 1, chunk, 128,
 						[]*mtlBuf{m.argmaxPart, m.choicesStage}, nil, unsafe.Pointer(&vp), unsafe.Sizeof(vp))
 				}
-			}
-			if off+m.logitCap < batch {
-				m.appendBarrierLocked()
+				if off+m.logitCap < batch {
+					m.appendBarrierLocked()
+				}
 			}
 		}
 	}
 
-	if captureDFlash && !saveCkpt {
+	if captureDFlash && !saveCkpt && !grouped {
 		m.appendBarrierLocked()
 		m.appendDFlashCommitContextLocked(sessions[0], dflashStartPos, batch)
 	}
@@ -4141,16 +4296,18 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 	}
 
 	results := make([]backend.RecurrentMoEBatchStepResult, batch)
-	if prefillCausal {
-		sessions[0].kvPos += batch
-	} else {
-		for _, s := range sessions {
-			s.kvPos++
-			if batch > 1 && s.dflash != nil {
-				s.closeDFlashLocked()
-			}
-			if s.mtp != nil {
-				s.mtp.anchored = false
+	if !grouped {
+		if prefillCausal {
+			sessions[0].kvPos += batch
+		} else {
+			for _, s := range sessions {
+				s.kvPos++
+				if batch > 1 && s.dflash != nil {
+					s.closeDFlashLocked()
+				}
+				if s.mtp != nil {
+					s.mtp.anchored = false
+				}
 			}
 		}
 	}
