@@ -1233,3 +1233,162 @@ func TestAsyncCodecOrderingErrorsTTFAAndBatchDefault(t *testing.T) {
 		t.Fatalf("RenderScript with ChunkFrames=0 made %d codec Decode calls, want 1 (single-pass)", gotCalls)
 	}
 }
+
+func writeTestSafeTensorsFile(t *testing.T, path string, tensors []struct {
+	name  string
+	dtype string
+	shape []int64
+	raw   []byte
+}) {
+	t.Helper()
+	header := make(map[string]map[string]any, len(tensors))
+	var payload []byte
+	for _, ts := range tensors {
+		start := int64(len(payload))
+		payload = append(payload, ts.raw...)
+		end := int64(len(payload))
+		header[ts.name] = map[string]any{
+			"dtype":        ts.dtype,
+			"shape":        ts.shape,
+			"data_offsets": [2]int64{start, end},
+		}
+	}
+	hdrBytes, err := json.Marshal(header)
+	if err != nil {
+		t.Fatalf("marshal header: %v", err)
+	}
+	var buf bytes.Buffer
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(hdrBytes)))
+	buf.Write(lenBuf[:])
+	buf.Write(hdrBytes)
+	buf.Write(payload)
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestSafetensorsStoreBitIdenticalAndParallelDecode(t *testing.T) {
+	dir := t.TempDir()
+	rng := rand.New(rand.NewPCG(31415, 92653))
+
+	// Make one large tensor (> 65536 elements) to exercise parallel decodeTensorToF32.
+	largeN := 70000
+	largeF32 := make([]float32, largeN)
+	largeF32Raw := make([]byte, largeN*4)
+	for i := range largeF32 {
+		v := float32(rng.Float64()*2 - 1)
+		largeF32[i] = v
+		binary.LittleEndian.PutUint32(largeF32Raw[i*4:], math.Float32bits(v))
+	}
+
+	rows, cols := 32, 128
+	bfRaw := make([]byte, rows*cols*2)
+	for i := 0; i < rows*cols; i++ {
+		v := float32(rng.Float64()*2 - 1)
+		binary.LittleEndian.PutUint16(bfRaw[i*2:], float32ToBF16(v))
+	}
+
+	biasRaw := make([]byte, rows*4)
+	for i := 0; i < rows; i++ {
+		v := float32(rng.Float64()*0.2 - 0.1)
+		binary.LittleEndian.PutUint32(biasRaw[i*4:], math.Float32bits(v))
+	}
+
+	writeTestSafeTensorsFile(t, filepath.Join(dir, "model-00001-of-00002.safetensors"), []struct {
+		name  string
+		dtype string
+		shape []int64
+		raw   []byte
+	}{
+		{name: "large.f32", dtype: "F32", shape: []int64{int64(largeN)}, raw: largeF32Raw},
+	})
+	writeTestSafeTensorsFile(t, filepath.Join(dir, "model-00002-of-00002.safetensors"), []struct {
+		name  string
+		dtype string
+		shape []int64
+		raw   []byte
+	}{
+		{name: "proj.weight", dtype: "BF16", shape: []int64{int64(rows), int64(cols)}, raw: bfRaw},
+		{name: "proj.bias", dtype: "F32", shape: []int64{int64(rows)}, raw: biasRaw},
+	})
+	indexJSON := `{
+		"weight_map": {
+			"large.f32": "model-00001-of-00002.safetensors",
+			"proj.weight": "model-00002-of-00002.safetensors",
+			"proj.bias": "model-00002-of-00002.safetensors"
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "model.safetensors.index.json"), []byte(indexJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	col, err := eosruntime.ReadSafeTensorsCollectionFromDir(dir)
+	if err != nil {
+		t.Fatalf("ReadSafeTensorsCollectionFromDir: %v", err)
+	}
+	store, err := newSafetensorsStore(dir, col)
+	if err != nil {
+		t.Fatalf("newSafetensorsStore: %v", err)
+	}
+	defer store.Close()
+
+	names := []string{"large.f32", "proj.weight", "proj.bias"}
+	refMap, err := eosruntime.LoadSafeTensorData(col, dir, names)
+	if err != nil {
+		t.Fatalf("LoadSafeTensorData: %v", err)
+	}
+	for _, name := range names {
+		got, err := store.tensorRaw(name)
+		if err != nil {
+			t.Fatalf("store.tensorRaw(%s): %v", name, err)
+		}
+		want := refMap[name]
+		if got.DType != want.DType || !slices.Equal(got.Shape, want.Shape) ||
+			got.ByteOffset != want.ByteOffset || got.ByteLength != want.ByteLength ||
+			!bytes.Equal(got.Bytes, want.Bytes) {
+			t.Fatalf("safetensorsStore mismatch on %s", name)
+		}
+	}
+
+	// Verify parallel decodeTensorToF32 is bit-identical to original F32 values.
+	gotLarge, err := loadTensorF32(store, "large.f32")
+	if err != nil {
+		t.Fatalf("loadTensorF32(large.f32): %v", err)
+	}
+	if len(gotLarge) != len(largeF32) {
+		t.Fatalf("large.f32 len=%d want %d", len(gotLarge), len(largeF32))
+	}
+	for i := range largeF32 {
+		if math.Float32bits(gotLarge[i]) != math.Float32bits(largeF32[i]) {
+			t.Fatalf("large.f32[%d] bits differ", i)
+		}
+	}
+
+	// Verify loadLinear via store matches LoadSafeTensorData + QuantizeLinearF32 bit-for-bit.
+	for _, mode := range []QuantMode{QuantF32, QuantBF16, QuantQ8, QuantQ4} {
+		gotW, err := loadLinear(store, "proj", mode, true)
+		if err != nil {
+			t.Fatalf("loadLinear(%s): %v", mode, err)
+		}
+		refWData, err := decodeTensorToF32(refMap["proj.weight"])
+		if err != nil {
+			t.Fatalf("decode ref weight: %v", err)
+		}
+		refBData, err := decodeTensorToF32(refMap["proj.bias"])
+		if err != nil {
+			t.Fatalf("decode ref bias: %v", err)
+		}
+		wantW := QuantizeLinearF32(rows, cols, refWData, refBData, mode)
+		if gotW.Quant != wantW.Quant || gotW.GroupSize != wantW.GroupSize ||
+			!slices.Equal(gotW.F32, wantW.F32) ||
+			!slices.Equal(gotW.BF16, wantW.BF16) ||
+			!slices.Equal(gotW.Q8, wantW.Q8) ||
+			!slices.Equal(gotW.Q8Scale, wantW.Q8Scale) ||
+			!slices.Equal(gotW.Q4, wantW.Q4) ||
+			!slices.Equal(gotW.Q4Scale, wantW.Q4Scale) ||
+			!slices.Equal(gotW.Bias, wantW.Bias) {
+			t.Fatalf("loadLinear(%s) via safetensorsStore diverged from reference", mode)
+		}
+	}
+}

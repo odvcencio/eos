@@ -92,15 +92,18 @@ type Qwen3TTSCodePredictorCUDA struct {
 	projTableF32Fn uintptr
 	projTableQ8Fn  uintptr
 	projTableQ4Fn  uintptr
-	gatherEmbedFn  uintptr
-	accumEmbedFn   uintptr
-	rmsNormFn      uintptr
-	gemvF32Fn      uintptr
-	gemvQ8Fn       uintptr
-	gemvQ8TwoRowFn uintptr
-	gemvQ4Fn       uintptr
-	gemvQ4TwoRowFn uintptr
-	gemmT2F32Fn    uintptr
+	gatherEmbedFn       uintptr
+	accumEmbedFn        uintptr
+	rmsNormFn           uintptr
+	addRMSNormFn        uintptr
+	gemvF32Fn           uintptr
+	gemvQ8Fn            uintptr
+	gemvQ8TwoRowFn      uintptr
+	gemvQ4Fn            uintptr
+	gemvQ4TwoRowFn      uintptr
+	gemvGateUpSwiGLUQ8  uintptr
+	gemvGateUpSwiGLUQ4  uintptr
+	gemmT2F32Fn         uintptr
 	gemmT2Q8Fn     uintptr
 	gemmT2Q4Fn     uintptr
 	qkNormRopeKVFn uintptr
@@ -134,6 +137,7 @@ type Qwen3TTSCodePredictorCUDA struct {
 	dSumEmbed      uint64
 	dHidden        uint64 // [2, HiddenSize]
 	dNorm          uint64 // [2, HiddenSize]
+	dDelta         uint64 // [HiddenSize] scratch for fused Add+RMSNorm
 	dQ             uint64 // [2, qDim]
 	dK             uint64 // [2, kvDim]
 	dV             uint64 // [2, kvDim]
@@ -458,6 +462,7 @@ func NewQwen3TTSCodePredictorCUDA(deviceID int, cfg Qwen3TTSCodePredictorConfig,
 		{&cp.dSumEmbed, q3cpAlign256(cfg.TalkerHiddenSize * 4)},
 		{&cp.dHidden, q3cpAlign256(2 * cfg.HiddenSize * 4)},
 		{&cp.dNorm, q3cpAlign256(2 * cfg.HiddenSize * 4)},
+		{&cp.dDelta, q3cpAlign256(cfg.HiddenSize * 4)},
 		{&cp.dQ, q3cpAlign256(2 * qDim * 4)},
 		{&cp.dK, q3cpAlign256(2 * kvDim * 4)},
 		{&cp.dV, q3cpAlign256(2 * kvDim * 4)},
@@ -501,11 +506,14 @@ func NewQwen3TTSCodePredictorCUDA(deviceID int, cfg Qwen3TTSCodePredictorConfig,
 			{"q3cp_gather_embed_f32", &cp.gatherEmbedFn},
 			{"q3cp_accum_embed_f32", &cp.accumEmbedFn},
 			{"q3cp_rmsnorm_f32", &cp.rmsNormFn},
+			{"q3cp_add_rmsnorm_f32", &cp.addRMSNormFn},
 			{"q3cp_gemv_f32", &cp.gemvF32Fn},
 			{"q3cp_gemv_q8", &cp.gemvQ8Fn},
 			{"q3cp_gemv_q8_2row", &cp.gemvQ8TwoRowFn},
 			{"q3cp_gemv_q4", &cp.gemvQ4Fn},
 			{"q3cp_gemv_q4_2row", &cp.gemvQ4TwoRowFn},
+			{"q3cp_gemv_gate_up_swiglu_q8_2row", &cp.gemvGateUpSwiGLUQ8},
+			{"q3cp_gemv_gate_up_swiglu_q4_2row", &cp.gemvGateUpSwiGLUQ4},
 			{"q3cp_gemm_t2_f32", &cp.gemmT2F32Fn},
 			{"q3cp_gemm_t2_q8", &cp.gemmT2Q8Fn},
 			{"q3cp_gemm_t2_q4", &cp.gemmT2Q4Fn},
@@ -693,7 +701,15 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchRMSNorm(x, w, out uint64, T, C int) e
 		unsafe.Pointer(&t32), unsafe.Pointer(&c32), unsafe.Pointer(&eps))
 }
 
-func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int) error {
+func (cp *Qwen3TTSCodePredictorCUDA) launchAddRMSNorm(x, delta, w, out uint64, C int) error {
+	c32 := int32(C)
+	eps := cp.cfg.RMSNormEps
+	return cp.launchOn(cp.addRMSNormFn, 1, 1, 256,
+		unsafe.Pointer(&x), unsafe.Pointer(&delta), unsafe.Pointer(&w), unsafe.Pointer(&out),
+		unsafe.Pointer(&c32), unsafe.Pointer(&eps))
+}
+
+func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int, fuseFinalNorm bool) error {
 	cfg := cp.cfg
 	sp32, t32 := int32(startPos), int32(T)
 	qh32, kvh32, hd32 := int32(cfg.NumAttentionHeads), int32(cfg.NumKeyValueHeads), int32(cfg.HeadDim)
@@ -703,14 +719,19 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int) error {
 	attnBlocks := (T*cfg.NumAttentionHeads + 3) / 4
 	swiN := int32(T * cfg.IntermediateSize)
 	swiBlocks := (int(swiN) + 255) / 256
+	inter32, hidden32 := int32(cfg.IntermediateSize), int32(cfg.HiddenSize)
+	mlpGrid2 := (cfg.IntermediateSize + 7) / 8
 
 	lin := cp.launchLinearT1
 	if T == 2 {
 		lin = cp.launchLinearT2
 	}
+	fusedPrevAddNorm := false
 	for i, dl := range cp.layers {
-		if err := cp.launchRMSNorm(cp.dHidden, dl.norm1, cp.dNorm, T, cfg.HiddenSize); err != nil {
-			return err
+		if !fusedPrevAddNorm {
+			if err := cp.launchRMSNorm(cp.dHidden, dl.norm1, cp.dNorm, T, cfg.HiddenSize); err != nil {
+				return err
+			}
 		}
 		if err := lin(dl.qProj, cp.dNorm, 0, cp.dQ); err != nil {
 			return err
@@ -736,24 +757,83 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int) error {
 			unsafe.Pointer(&hd32), unsafe.Pointer(&scale)); err != nil {
 			return err
 		}
-		if err := lin(dl.oProj, cp.dAttnOut, cp.dHidden, cp.dHidden); err != nil {
-			return err
+		if T == 1 {
+			if err := lin(dl.oProj, cp.dAttnOut, 0, cp.dDelta); err != nil {
+				return err
+			}
+			if err := cp.launchAddRMSNorm(cp.dHidden, cp.dDelta, dl.norm2, cp.dNorm, cfg.HiddenSize); err != nil {
+				return err
+			}
+		} else {
+			if err := lin(dl.oProj, cp.dAttnOut, cp.dHidden, cp.dHidden); err != nil {
+				return err
+			}
+			if err := cp.launchRMSNorm(cp.dHidden, dl.norm2, cp.dNorm, T, cfg.HiddenSize); err != nil {
+				return err
+			}
 		}
-		if err := cp.launchRMSNorm(cp.dHidden, dl.norm2, cp.dNorm, T, cfg.HiddenSize); err != nil {
-			return err
+
+		fusedMLP := false
+		if T == 1 && dl.gate.bias == 0 && dl.up.bias == 0 &&
+			(cfg.HiddenSize&15) == 0 && (cp.dNorm&15) == 0 &&
+			dl.gate.format == dl.up.format && dl.gate.groupSize == dl.up.groupSize &&
+			dl.gate.groupSize >= 16 && (dl.gate.groupSize&(dl.gate.groupSize-1)) == 0 {
+			gs32 := int32(dl.gate.groupSize)
+			switch dl.gate.format {
+			case q3cpFmtQ8:
+				if ((dl.gate.data | dl.up.data) & 15) == 0 {
+					if err := cp.launchOn(cp.gemvGateUpSwiGLUQ8, mlpGrid2, 1, 128,
+						unsafe.Pointer(&dl.gate.data), unsafe.Pointer(&dl.gate.scales),
+						unsafe.Pointer(&dl.up.data), unsafe.Pointer(&dl.up.scales),
+						unsafe.Pointer(&cp.dNorm), unsafe.Pointer(&cp.dGate),
+						unsafe.Pointer(&inter32), unsafe.Pointer(&hidden32), unsafe.Pointer(&gs32)); err != nil {
+						return err
+					}
+					fusedMLP = true
+				}
+			case q3cpFmtQ4:
+				if ((dl.gate.data | dl.up.data) & 3) == 0 {
+					if err := cp.launchOn(cp.gemvGateUpSwiGLUQ4, mlpGrid2, 1, 128,
+						unsafe.Pointer(&dl.gate.data), unsafe.Pointer(&dl.gate.scales),
+						unsafe.Pointer(&dl.up.data), unsafe.Pointer(&dl.up.scales),
+						unsafe.Pointer(&cp.dNorm), unsafe.Pointer(&cp.dGate),
+						unsafe.Pointer(&inter32), unsafe.Pointer(&hidden32), unsafe.Pointer(&gs32)); err != nil {
+						return err
+					}
+					fusedMLP = true
+				}
+			}
 		}
-		if err := lin(dl.gate, cp.dNorm, 0, cp.dGate); err != nil {
-			return err
+		if !fusedMLP {
+			if err := lin(dl.gate, cp.dNorm, 0, cp.dGate); err != nil {
+				return err
+			}
+			if err := lin(dl.up, cp.dNorm, 0, cp.dUp); err != nil {
+				return err
+			}
+			if err := cp.launchOn(cp.swigluFn, swiBlocks, 1, 256,
+				unsafe.Pointer(&cp.dGate), unsafe.Pointer(&cp.dUp), unsafe.Pointer(&swiN)); err != nil {
+				return err
+			}
 		}
-		if err := lin(dl.up, cp.dNorm, 0, cp.dUp); err != nil {
-			return err
-		}
-		if err := cp.launchOn(cp.swigluFn, swiBlocks, 1, 256,
-			unsafe.Pointer(&cp.dGate), unsafe.Pointer(&cp.dUp), unsafe.Pointer(&swiN)); err != nil {
-			return err
-		}
-		if err := lin(dl.down, cp.dGate, cp.dHidden, cp.dHidden); err != nil {
-			return err
+
+		if T == 1 && (i+1 < len(cp.layers) || fuseFinalNorm) {
+			if err := lin(dl.down, cp.dGate, 0, cp.dDelta); err != nil {
+				return err
+			}
+			nextW := cp.finalNorm
+			if i+1 < len(cp.layers) {
+				nextW = cp.layers[i+1].norm1
+			}
+			if err := cp.launchAddRMSNorm(cp.dHidden, cp.dDelta, nextW, cp.dNorm, cfg.HiddenSize); err != nil {
+				return err
+			}
+			fusedPrevAddNorm = true
+		} else {
+			if err := lin(dl.down, cp.dGate, cp.dHidden, cp.dHidden); err != nil {
+				return err
+			}
+			fusedPrevAddNorm = false
 		}
 	}
 	return nil
@@ -803,7 +883,7 @@ func (cp *Qwen3TTSCodePredictorCUDA) captureGraphLocked() (err error) {
 		}
 
 		// 2. T=2 prefill at pos 0,1.
-		if err := cp.launchLayers(0, 2); err != nil {
+		if err := cp.launchLayers(0, 2, false); err != nil {
 			return err
 		}
 
@@ -825,6 +905,7 @@ func (cp *Qwen3TTSCodePredictorCUDA) captureGraphLocked() (err error) {
 		}
 
 		// 4. Autoregressive sub-code steps g = 1..NumSubCodes-1 at pos = g+1.
+		// launchLayers(..., T=1, fuseFinalNorm=true) fuses the last layer's residual add + finalNorm into cp.dNorm.
 		acc1 := int32(1)
 		for g := 1; g < cfg.NumSubCodes; g++ {
 			prevTokPtr := cp.dOutSub + uint64((g-1)*4)
@@ -836,10 +917,7 @@ func (cp *Qwen3TTSCodePredictorCUDA) captureGraphLocked() (err error) {
 				unsafe.Pointer(&ev32), unsafe.Pointer(&talkerH32), unsafe.Pointer(&cpH32), unsafe.Pointer(&acc1)); err != nil {
 				return err
 			}
-			if err := cp.launchLayers(g+1, 1); err != nil {
-				return err
-			}
-			if err := cp.launchRMSNorm(cp.dHidden, cp.finalNorm, cp.dNorm, 1, cfg.HiddenSize); err != nil {
+			if err := cp.launchLayers(g+1, 1, true); err != nil {
 				return err
 			}
 			if err := cp.launchLinearT1(cp.lmHeads[g], cp.dNorm, 0, cp.dLogits); err != nil {

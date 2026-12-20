@@ -2,10 +2,14 @@ package qwen3tts
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"unsafe"
 
 	eosruntime "m31labs.dev/eos/runtime"
 )
@@ -102,6 +106,41 @@ func q4Layout(w *LinearWeight) (gs, gpr, bpr int) {
 	return gs, gpr, bpr
 }
 
+func isLittleEndianHost() bool {
+	var v uint16 = 1
+	return *(*byte)(unsafe.Pointer(&v)) == 1
+}
+
+func copyBytesToU16LE(dst []uint16, raw []byte) {
+	if len(dst) == 0 {
+		return
+	}
+	if isLittleEndianHost() {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&dst[0])), len(dst)*2), raw)
+		return
+	}
+	for i := range dst {
+		dst[i] = binary.LittleEndian.Uint16(raw[i*2:])
+	}
+}
+
+func copyBytesToF32LE(dst []float32, raw []byte) {
+	if len(dst) == 0 {
+		return
+	}
+	if isLittleEndianHost() {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&dst[0])), len(dst)*4), raw)
+		return
+	}
+	for i := range dst {
+		dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
+	}
+}
+
+func absF32(v float32) float32 {
+	return math.Float32frombits(math.Float32bits(v) & 0x7fffffff)
+}
+
 func fastRoundClamp(x float32, hi int32) int32 {
 	fhi := float32(hi)
 	if x >= fhi {
@@ -110,20 +149,39 @@ func fastRoundClamp(x float32, hi int32) int32 {
 	if x <= -fhi {
 		return -hi
 	}
-	if x >= 0 {
-		return int32(x + 0.5)
-	}
-	return int32(x - 0.5)
+	// Branchless half-away-from-zero: copy sign bit of x onto 0.5.
+	half := math.Float32frombits(0x3f000000 | (math.Float32bits(x) & 0x80000000))
+	return int32(x + half)
 }
 
 func quantizeGroupQ8(src []float32, dst []int8) float32 {
+	n := len(src)
+	if n == 0 {
+		return 0
+	}
+	_ = dst[n-1]
 	var maxAbs float32
-	for _, v := range src {
-		av := v
-		if av < 0 {
-			av = -av
+	i := 0
+	for ; i+3 < n; i += 4 {
+		a0 := absF32(src[i])
+		a1 := absF32(src[i+1])
+		a2 := absF32(src[i+2])
+		a3 := absF32(src[i+3])
+		if a0 > maxAbs {
+			maxAbs = a0
 		}
-		if av > maxAbs {
+		if a1 > maxAbs {
+			maxAbs = a1
+		}
+		if a2 > maxAbs {
+			maxAbs = a2
+		}
+		if a3 > maxAbs {
+			maxAbs = a3
+		}
+	}
+	for ; i < n; i++ {
+		if av := absF32(src[i]); av > maxAbs {
 			maxAbs = av
 		}
 	}
@@ -133,24 +191,49 @@ func quantizeGroupQ8(src []float32, dst []int8) float32 {
 	}
 	scale := maxAbs / 127.0
 	inv := 127.0 / maxAbs
-	for c, v := range src {
-		dst[c] = int8(fastRoundClamp(v*inv, 127))
+	i = 0
+	for ; i+3 < n; i += 4 {
+		dst[i] = int8(fastRoundClamp(src[i]*inv, 127))
+		dst[i+1] = int8(fastRoundClamp(src[i+1]*inv, 127))
+		dst[i+2] = int8(fastRoundClamp(src[i+2]*inv, 127))
+		dst[i+3] = int8(fastRoundClamp(src[i+3]*inv, 127))
+	}
+	for ; i < n; i++ {
+		dst[i] = int8(fastRoundClamp(src[i]*inv, 127))
 	}
 	return scale
 }
 
 func quantizeGroupQ4(src []float32, dstRow []byte, c0 int) float32 {
+	n := len(src)
+	if n == 0 {
+		return 0
+	}
 	var maxAbs float32
-	for _, v := range src {
-		av := v
-		if av < 0 {
-			av = -av
+	i := 0
+	for ; i+3 < n; i += 4 {
+		a0 := absF32(src[i])
+		a1 := absF32(src[i+1])
+		a2 := absF32(src[i+2])
+		a3 := absF32(src[i+3])
+		if a0 > maxAbs {
+			maxAbs = a0
 		}
-		if av > maxAbs {
+		if a1 > maxAbs {
+			maxAbs = a1
+		}
+		if a2 > maxAbs {
+			maxAbs = a2
+		}
+		if a3 > maxAbs {
+			maxAbs = a3
+		}
+	}
+	for ; i < n; i++ {
+		if av := absF32(src[i]); av > maxAbs {
 			maxAbs = av
 		}
 	}
-	n := len(src)
 	if maxAbs == 0 {
 		c := 0
 		if c < n && (c0+c)&1 == 1 {
@@ -821,8 +904,156 @@ type ModelWeights struct {
 	Codec  Codec12HzWeights
 }
 
+// openSafeTensorShard holds an opened/mapped shard and the byte offset of its tensor payload.
+type openSafeTensorShard struct {
+	shard     *mappedShard
+	dataStart int64
+	fileSize  int64
+}
+
+// safetensorsStore keeps each shard file mapped/open once and serves tensor slices concurrently.
+type safetensorsStore struct {
+	dir    string
+	col    eosruntime.SafeTensorsCollection
+	shards map[string]*openSafeTensorShard
+}
+
+func newSafetensorsStore(dir string, col eosruntime.SafeTensorsCollection) (*safetensorsStore, error) {
+	st := &safetensorsStore{
+		dir:    dir,
+		col:    col,
+		shards: make(map[string]*openSafeTensorShard, len(col.Shards)),
+	}
+	for name, meta := range col.Shards {
+		path := filepath.Join(dir, name)
+		ms, err := openMappedShard(path, meta.FileSize)
+		if err != nil {
+			_ = st.Close()
+			return nil, fmt.Errorf("open safetensors shard %s: %w", path, err)
+		}
+		dataStart := int64(8 + meta.HeaderLength)
+		if dataStart < 8 || (meta.FileSize > 0 && dataStart > meta.FileSize) {
+			_ = ms.Close()
+			_ = st.Close()
+			return nil, fmt.Errorf("safetensors shard %s invalid header length %d (file size %d)", path, meta.HeaderLength, meta.FileSize)
+		}
+		st.shards[name] = &openSafeTensorShard{
+			shard:     ms,
+			dataStart: dataStart,
+			fileSize:  meta.FileSize,
+		}
+	}
+	return st, nil
+}
+
+func (s *safetensorsStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	var err error
+	for name, sh := range s.shards {
+		if sh != nil && sh.shard != nil {
+			err = errors.Join(err, sh.shard.Close())
+		}
+		delete(s.shards, name)
+	}
+	return err
+}
+
+func (s *safetensorsStore) hasTensor(name string) bool {
+	_, ok := s.col.Tensors[name]
+	return ok
+}
+
+func (s *safetensorsStore) tensorRaw(name string) (eosruntime.SafeTensorData, error) {
+	info, ok := s.col.Tensors[name]
+	if !ok {
+		return eosruntime.SafeTensorData{}, fmt.Errorf("tensor %q not found", name)
+	}
+	sh, ok := s.shards[info.SourceFile]
+	if !ok {
+		return eosruntime.SafeTensorData{}, fmt.Errorf("tensor %q references unknown source file %q", name, info.SourceFile)
+	}
+	if info.DataOffsets[0] < 0 || info.DataOffsets[1] < info.DataOffsets[0] {
+		return eosruntime.SafeTensorData{}, fmt.Errorf("tensor %q invalid offsets %v", name, info.DataOffsets)
+	}
+	start := sh.dataStart + info.DataOffsets[0]
+	length := info.DataOffsets[1] - info.DataOffsets[0]
+	raw, err := sh.shard.readSlice(start, length)
+	if err != nil {
+		return eosruntime.SafeTensorData{}, fmt.Errorf("%s: slice tensor %q bytes: %w", info.SourceFile, name, err)
+	}
+	shape := make([]int64, len(info.Shape))
+	copy(shape, info.Shape)
+	return eosruntime.SafeTensorData{
+		Name:       name,
+		DType:      info.DType,
+		Shape:      shape,
+		SourceFile: info.SourceFile,
+		ByteOffset: start,
+		ByteLength: length,
+		Bytes:      raw,
+	}, nil
+}
+
+type loaderPool struct {
+	sem chan struct{}
+	wg  sync.WaitGroup
+	mu  sync.Mutex
+	err error
+}
+
+func newLoaderPool() *loaderPool {
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 2 {
+		workers = 2
+	}
+	return &loaderPool{sem: make(chan struct{}, workers)}
+}
+
+func (p *loaderPool) goTask(fn func() error) {
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		p.sem <- struct{}{}
+		defer func() { <-p.sem }()
+		if p.failed() {
+			return
+		}
+		if err := fn(); err != nil {
+			p.recordErr(err)
+		}
+	}()
+}
+
+func (p *loaderPool) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.err == nil {
+		p.err = err
+	}
+	p.mu.Unlock()
+}
+
+func (p *loaderPool) failed() bool {
+	p.mu.Lock()
+	has := p.err != nil
+	p.mu.Unlock()
+	return has
+}
+
+func (p *loaderPool) wait() error {
+	p.wg.Wait()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.err
+}
+
 // LoadModelWeights loads Talker + CodePredictor from model.safetensors (or sharded index)
-// and Codec12Hz decoder weights from speech_tokenizer/model.safetensors.
+// and Codec12Hz decoder weights from speech_tokenizer/model.safetensors using zero-copy
+// mmap (on Unix) and bounded parallel workers.
 func LoadModelWeights(dir string, cfg *Config, quant QuantMode) (*ModelWeights, error) {
 	if quant == "" {
 		quant = QuantF32
@@ -831,19 +1062,50 @@ func LoadModelWeights(dir string, cfg *Config, quant QuantMode) (*ModelWeights, 
 	if err != nil {
 		return nil, fmt.Errorf("read main safetensors metadata in %s: %w", dir, err)
 	}
-	talker, err := loadTalkerWeights(dir, mainCol, cfg, quant)
+	mainStore, err := newSafetensorsStore(dir, mainCol)
 	if err != nil {
 		return nil, err
 	}
+	defer mainStore.Close()
 
 	codecDir := filepath.Join(dir, "speech_tokenizer")
 	codecCol, err := eosruntime.ReadSafeTensorsCollectionFromDir(codecDir)
 	if err != nil {
 		return nil, fmt.Errorf("read speech_tokenizer safetensors metadata in %s: %w", codecDir, err)
 	}
-	codec, err := loadCodec12HzWeights(codecDir, codecCol, cfg.SpeechTok.DecoderConfig)
+	codecStore, err := newSafetensorsStore(codecDir, codecCol)
 	if err != nil {
 		return nil, err
+	}
+	defer codecStore.Close()
+
+	pool := newLoaderPool()
+	var (
+		talker   TalkerWeights
+		codec    Codec12HzWeights
+		talkErr  error
+		codecErr error
+		topWG    sync.WaitGroup
+	)
+	topWG.Add(2)
+	go func() {
+		defer topWG.Done()
+		talkErr = loadTalkerWeightsInto(mainStore, cfg, quant, &talker, pool)
+	}()
+	go func() {
+		defer topWG.Done()
+		codecErr = loadCodec12HzWeightsInto(codecStore, cfg.SpeechTok.DecoderConfig, &codec, pool)
+	}()
+	topWG.Wait()
+	poolErr := pool.wait()
+	if talkErr != nil {
+		return nil, talkErr
+	}
+	if codecErr != nil {
+		return nil, codecErr
+	}
+	if poolErr != nil {
+		return nil, poolErr
 	}
 	return &ModelWeights{
 		Quant:  quant,
@@ -852,39 +1114,27 @@ func LoadModelWeights(dir string, cfg *Config, quant QuantMode) (*ModelWeights, 
 	}, nil
 }
 
-func loadTensorRaw(dir string, col eosruntime.SafeTensorsCollection, name string) (eosruntime.SafeTensorData, error) {
-	m, err := eosruntime.LoadSafeTensorData(col, dir, []string{name})
-	if err != nil {
-		return eosruntime.SafeTensorData{}, err
-	}
-	t, ok := m[name]
-	if !ok {
-		return eosruntime.SafeTensorData{}, fmt.Errorf("tensor %q not found", name)
-	}
-	return t, nil
-}
-
-func loadTensorOptionalF32(dir string, col eosruntime.SafeTensorsCollection, name string) ([]float32, bool, error) {
-	if _, ok := col.Tensors[name]; !ok {
+func loadTensorOptionalF32(store *safetensorsStore, name string) ([]float32, bool, error) {
+	if !store.hasTensor(name) {
 		return nil, false, nil
 	}
-	vals, err := loadTensorF32(dir, col, name)
+	vals, err := loadTensorF32(store, name)
 	if err != nil {
 		return nil, false, err
 	}
 	return vals, true, nil
 }
 
-func loadTensorF32(dir string, col eosruntime.SafeTensorsCollection, name string) ([]float32, error) {
-	t, err := loadTensorRaw(dir, col, name)
+func loadTensorF32(store *safetensorsStore, name string) ([]float32, error) {
+	t, err := store.tensorRaw(name)
 	if err != nil {
 		return nil, err
 	}
-	return decodeTensorToF32(t)
+	return decodeTensorToF32With(t, false)
 }
 
-func loadEmbedding(dir string, col eosruntime.SafeTensorsCollection, name string, quant QuantMode) (EmbeddingWeight, error) {
-	t, err := loadTensorRaw(dir, col, name)
+func loadEmbeddingWith(store *safetensorsStore, name string, quant QuantMode, parallel bool) (EmbeddingWeight, error) {
+	t, err := store.tensorRaw(name)
 	if err != nil {
 		return EmbeddingWeight{}, err
 	}
@@ -896,37 +1146,62 @@ func loadEmbedding(dir string, col eosruntime.SafeTensorsCollection, name string
 		if t.DType == "BF16" {
 			bf16 := make([]uint16, vocab*dim)
 			raw := t.Bytes
-			parallelRows(vocab, dim, func(start, end int) {
-				off0 := start * dim
-				off1 := end * dim
-				for i := off0; i < off1; i++ {
-					bf16[i] = binary.LittleEndian.Uint16(raw[i*2:])
-				}
-			})
+			if len(raw) != vocab*dim*2 {
+				return EmbeddingWeight{}, fmt.Errorf("tensor %q BF16 byte length %d != %d", t.Name, len(raw), vocab*dim*2)
+			}
+			if parallel && isLittleEndianHost() {
+				parallelRows(vocab, dim, func(start, end int) {
+					off0 := start * dim
+					off1 := end * dim
+					copyBytesToU16LE(bf16[off0:off1], raw[off0*2:off1*2])
+				})
+			} else if parallel {
+				parallelRows(vocab, dim, func(start, end int) {
+					off0 := start * dim
+					off1 := end * dim
+					for i := off0; i < off1; i++ {
+						bf16[i] = binary.LittleEndian.Uint16(raw[i*2:])
+					}
+				})
+			} else {
+				copyBytesToU16LE(bf16, raw)
+			}
 			return EmbeddingWeight{Vocab: vocab, Dim: dim, Quant: QuantBF16, BF16: bf16}, nil
 		}
 		if quant == QuantBF16 {
-			f32, err := decodeTensorToF32(t)
+			f32, err := decodeTensorToF32With(t, parallel)
 			if err != nil {
 				return EmbeddingWeight{}, err
 			}
 			bf16 := make([]uint16, len(f32))
-			for i, v := range f32 {
-				bf16[i] = float32ToBF16(v)
+			if parallel {
+				parallelRows(len(f32), 1, func(start, end int) {
+					for i := start; i < end; i++ {
+						bf16[i] = float32ToBF16(f32[i])
+					}
+				})
+			} else {
+				for i, v := range f32 {
+					bf16[i] = float32ToBF16(v)
+				}
 			}
 			return EmbeddingWeight{Vocab: vocab, Dim: dim, Quant: QuantBF16, BF16: bf16}, nil
 		}
 	}
-	f32, err := decodeTensorToF32(t)
+	f32, err := decodeTensorToF32With(t, parallel)
 	if err != nil {
 		return EmbeddingWeight{}, err
 	}
 	return NewEmbeddingWeightF32(vocab, dim, f32), nil
 }
 
-func loadLinear(dir string, col eosruntime.SafeTensorsCollection, prefix string, quant QuantMode, requireBias bool) (LinearWeight, error) {
+func loadEmbedding(store *safetensorsStore, name string, quant QuantMode) (EmbeddingWeight, error) {
+	return loadEmbeddingWith(store, name, quant, true)
+}
+
+func loadLinearWith(store *safetensorsStore, prefix string, quant QuantMode, requireBias bool, parallel bool) (LinearWeight, error) {
 	wName := prefix + ".weight"
-	t, err := loadTensorRaw(dir, col, wName)
+	t, err := store.tensorRaw(wName)
 	if err != nil {
 		return LinearWeight{}, err
 	}
@@ -935,7 +1210,7 @@ func loadLinear(dir string, col eosruntime.SafeTensorsCollection, prefix string,
 	}
 	rows, cols := int(t.Shape[0]), int(t.Shape[1])
 	var bias []float32
-	if b, ok, err := loadTensorOptionalF32(dir, col, prefix+".bias"); err != nil {
+	if b, ok, err := loadTensorOptionalF32(store, prefix+".bias"); err != nil {
 		return LinearWeight{}, err
 	} else if ok {
 		bias = b
@@ -949,28 +1224,36 @@ func loadLinear(dir string, col eosruntime.SafeTensorsCollection, prefix string,
 			return LinearWeight{}, fmt.Errorf("tensor %q BF16 byte length %d != %d", t.Name, len(raw), rows*cols*2)
 		}
 		bf16 := make([]uint16, rows*cols)
-		parallelRows(rows, cols, func(start, end int) {
-			off0 := start * cols
-			off1 := end * cols
-			for i := off0; i < off1; i++ {
+		if parallel {
+			parallelRows(rows, cols, func(start, end int) {
+				off0 := start * cols
+				off1 := end * cols
+				for i := off0; i < off1; i++ {
+					bf16[i] = binary.LittleEndian.Uint16(raw[i*2:])
+				}
+			})
+		} else {
+			for i := range bf16 {
 				bf16[i] = binary.LittleEndian.Uint16(raw[i*2:])
 			}
-		})
+		}
 		return LinearWeight{Rows: rows, Cols: cols, Quant: QuantBF16, BF16: bf16, Bias: bias}, nil
 	}
 	if (quant == QuantQ8 || quant == QuantQ4) && (t.DType == "BF16" || t.DType == "F16" || t.DType == "F32") {
-		return quantizeRawTensor(rows, cols, t, bias, quant)
+		return quantizeRawTensorWith(rows, cols, t, bias, quant, parallel)
 	}
-	f32, err := decodeTensorToF32(t)
+	f32, err := decodeTensorToF32With(t, parallel)
 	if err != nil {
 		return LinearWeight{}, err
 	}
 	return QuantizeLinearF32(rows, cols, f32, bias, quant), nil
 }
 
-// quantizeRawTensor quantizes BF16, F16, or F32 safetensors bytes directly into
-// grouped Q8 or Q4 without allocating an intermediate full-matrix FP32 buffer.
-func quantizeRawTensor(rows, cols int, t eosruntime.SafeTensorData, bias []float32, mode QuantMode) (LinearWeight, error) {
+func loadLinear(store *safetensorsStore, prefix string, quant QuantMode, requireBias bool) (LinearWeight, error) {
+	return loadLinearWith(store, prefix, quant, requireBias, true)
+}
+
+func quantizeRawTensorWith(rows, cols int, t eosruntime.SafeTensorData, bias []float32, mode QuantMode, parallel bool) (LinearWeight, error) {
 	total := rows * cols
 	raw := t.Bytes
 	var elemBytes int
@@ -1011,12 +1294,113 @@ func quantizeRawTensor(rows, cols int, t eosruntime.SafeTensorData, bias []float
 		}
 	}
 
+	runRows := func(fn func(start, end int)) {
+		if parallel {
+			parallelRows(rows, cols, fn)
+		} else {
+			fn(0, rows)
+		}
+	}
+
 	switch mode {
 	case QuantQ8:
 		q := make([]int8, total)
 		scales := make([]float32, rows*gpr)
-		parallelRows(rows, cols, func(start, end int) {
-			buf := make([]float32, gs)
+		if t.DType == "BF16" {
+			runRows(func(start, end int) {
+				for r := start; r < end; r++ {
+					rowOff := r * cols
+					dst := q[rowOff : rowOff+cols]
+					sRow := scales[r*gpr : (r+1)*gpr]
+					for g := 0; g < gpr; g++ {
+						c0 := g * gs
+						c1 := c0 + gs
+						if c1 > cols {
+							c1 = cols
+						}
+						b := raw[(rowOff+c0)*2 : (rowOff+c1)*2]
+						n := c1 - c0
+						_ = b[n*2-1]
+						var maxU uint16
+						i := 0
+						for ; i+3 < n; i += 4 {
+							m0 := binary.LittleEndian.Uint16(b[i*2:]) & 0x7fff
+							m1 := binary.LittleEndian.Uint16(b[i*2+2:]) & 0x7fff
+							m2 := binary.LittleEndian.Uint16(b[i*2+4:]) & 0x7fff
+							m3 := binary.LittleEndian.Uint16(b[i*2+6:]) & 0x7fff
+							if m0 > maxU {
+								maxU = m0
+							}
+							if m1 > maxU {
+								maxU = m1
+							}
+							if m2 > maxU {
+								maxU = m2
+							}
+							if m3 > maxU {
+								maxU = m3
+							}
+						}
+						for ; i < n; i++ {
+							if m := binary.LittleEndian.Uint16(b[i*2:]) & 0x7fff; m > maxU {
+								maxU = m
+							}
+						}
+						d := dst[c0:c1]
+						if maxU == 0 {
+							clear(d)
+							sRow[g] = 0
+							continue
+						}
+						if maxU >= 0x7f80 {
+							var tmp [DefaultQuantGroupSize]float32
+							var gb []float32
+							if n <= len(tmp) {
+								gb = tmp[:n]
+							} else {
+								gb = make([]float32, n)
+							}
+							for k := 0; k < n; k++ {
+								gb[k] = bf16ToFloat32(binary.LittleEndian.Uint16(b[k*2:]))
+							}
+							sRow[g] = quantizeGroupQ8(gb, d)
+							continue
+						}
+						maxAbs := bf16ToFloat32(maxU)
+						sRow[g] = maxAbs / 127.0
+						inv := 127.0 / maxAbs
+						_ = d[n-1]
+						i = 0
+						for ; i+3 < n; i += 4 {
+							d[i] = int8(fastRoundClamp(bf16ToFloat32(binary.LittleEndian.Uint16(b[i*2:]))*inv, 127))
+							d[i+1] = int8(fastRoundClamp(bf16ToFloat32(binary.LittleEndian.Uint16(b[i*2+2:]))*inv, 127))
+							d[i+2] = int8(fastRoundClamp(bf16ToFloat32(binary.LittleEndian.Uint16(b[i*2+4:]))*inv, 127))
+							d[i+3] = int8(fastRoundClamp(bf16ToFloat32(binary.LittleEndian.Uint16(b[i*2+6:]))*inv, 127))
+						}
+						for ; i < n; i++ {
+							d[i] = int8(fastRoundClamp(bf16ToFloat32(binary.LittleEndian.Uint16(b[i*2:]))*inv, 127))
+						}
+					}
+				}
+			})
+			return LinearWeight{
+				Rows:      rows,
+				Cols:      cols,
+				Quant:     QuantQ8,
+				GroupSize: gs,
+				Q8:        q,
+				Q8Scale:   scales,
+				Bias:      bias,
+			}, nil
+		}
+		runRows(func(start, end int) {
+			var stackBuf [DefaultQuantGroupSize]float32
+			var buf []float32
+			if gs <= len(stackBuf) {
+				buf = stackBuf[:gs]
+			} else {
+				buf = make([]float32, gs)
+			}
 			for r := start; r < end; r++ {
 				rowOff := r * cols
 				dst := q[rowOff : rowOff+cols]
@@ -1046,8 +1430,116 @@ func quantizeRawTensor(rows, cols int, t eosruntime.SafeTensorData, bias []float
 		bpr := (cols + 1) >> 1
 		q := make([]byte, rows*bpr)
 		scales := make([]float32, rows*gpr)
-		parallelRows(rows, cols, func(start, end int) {
-			buf := make([]float32, gs)
+		if t.DType == "BF16" {
+			runRows(func(start, end int) {
+				for r := start; r < end; r++ {
+					rowOff := r * cols
+					dstRow := q[r*bpr : (r+1)*bpr]
+					sRow := scales[r*gpr : (r+1)*gpr]
+					for g := 0; g < gpr; g++ {
+						c0 := g * gs
+						c1 := c0 + gs
+						if c1 > cols {
+							c1 = cols
+						}
+						b := raw[(rowOff+c0)*2 : (rowOff+c1)*2]
+						n := c1 - c0
+						_ = b[n*2-1]
+						var maxU uint16
+						i := 0
+						for ; i+3 < n; i += 4 {
+							m0 := binary.LittleEndian.Uint16(b[i*2:]) & 0x7fff
+							m1 := binary.LittleEndian.Uint16(b[i*2+2:]) & 0x7fff
+							m2 := binary.LittleEndian.Uint16(b[i*2+4:]) & 0x7fff
+							m3 := binary.LittleEndian.Uint16(b[i*2+6:]) & 0x7fff
+							if m0 > maxU {
+								maxU = m0
+							}
+							if m1 > maxU {
+								maxU = m1
+							}
+							if m2 > maxU {
+								maxU = m2
+							}
+							if m3 > maxU {
+								maxU = m3
+							}
+						}
+						for ; i < n; i++ {
+							if m := binary.LittleEndian.Uint16(b[i*2:]) & 0x7fff; m > maxU {
+								maxU = m
+							}
+						}
+						if maxU == 0 {
+							c := 0
+							if c < n && (c0+c)&1 == 1 {
+								idx := (c0 + c) >> 1
+								dstRow[idx] = (dstRow[idx] & 0x0F) | (8 << 4)
+								c++
+							}
+							for ; c+1 < n; c += 2 {
+								dstRow[(c0+c)>>1] = 0x88
+							}
+							if c < n {
+								dstRow[(c0+c)>>1] = 8
+							}
+							sRow[g] = 0
+							continue
+						}
+						if maxU >= 0x7f80 {
+							var tmp [DefaultQuantGroupSize]float32
+							var gb []float32
+							if n <= len(tmp) {
+								gb = tmp[:n]
+							} else {
+								gb = make([]float32, n)
+							}
+							for k := 0; k < n; k++ {
+								gb[k] = bf16ToFloat32(binary.LittleEndian.Uint16(b[k*2:]))
+							}
+							sRow[g] = quantizeGroupQ4(gb, dstRow, c0)
+							continue
+						}
+						maxAbs := bf16ToFloat32(maxU)
+						sRow[g] = maxAbs / 7.0
+						inv := 7.0 / maxAbs
+						c := 0
+						if c < n && (c0+c)&1 == 1 {
+							idx := (c0 + c) >> 1
+							qv := byte(fastRoundClamp(bf16ToFloat32(binary.LittleEndian.Uint16(b[c*2:]))*inv, 7) + 8)
+							dstRow[idx] = (dstRow[idx] & 0x0F) | (qv << 4)
+							c++
+						}
+						for ; c+1 < n; c += 2 {
+							q0 := byte(fastRoundClamp(bf16ToFloat32(binary.LittleEndian.Uint16(b[c*2:]))*inv, 7) + 8)
+							q1 := byte(fastRoundClamp(bf16ToFloat32(binary.LittleEndian.Uint16(b[c*2+2:]))*inv, 7) + 8)
+							dstRow[(c0+c)>>1] = q0 | (q1 << 4)
+						}
+						if c < n {
+							q0 := byte(fastRoundClamp(bf16ToFloat32(binary.LittleEndian.Uint16(b[c*2:]))*inv, 7) + 8)
+							dstRow[(c0+c)>>1] = q0
+						}
+					}
+				}
+			})
+			return LinearWeight{
+				Rows:      rows,
+				Cols:      cols,
+				Quant:     QuantQ4,
+				GroupSize: gs,
+				Q4:        q,
+				Q4Scale:   scales,
+				Bias:      bias,
+			}, nil
+		}
+		runRows(func(start, end int) {
+			var stackBuf [DefaultQuantGroupSize]float32
+			var buf []float32
+			if gs <= len(stackBuf) {
+				buf = stackBuf[:gs]
+			} else {
+				buf = make([]float32, gs)
+			}
 			for r := start; r < end; r++ {
 				rowOff := r * cols
 				dstRow := q[r*bpr : (r+1)*bpr]
@@ -1078,125 +1570,208 @@ func quantizeRawTensor(rows, cols int, t eosruntime.SafeTensorData, bias []float
 	}
 }
 
-func loadDecoderLayer(dir string, col eosruntime.SafeTensorsCollection, prefix string, quant QuantMode, withQKNorm, withLayerScale bool) (DecoderLayerWeights, error) {
+// quantizeRawTensor quantizes BF16, F16, or F32 safetensors bytes directly into
+// grouped Q8 or Q4 without allocating an intermediate full-matrix FP32 buffer.
+func quantizeRawTensor(rows, cols int, t eosruntime.SafeTensorData, bias []float32, mode QuantMode) (LinearWeight, error) {
+	return quantizeRawTensorWith(rows, cols, t, bias, mode, true)
+}
+
+func loadDecoderLayer(store *safetensorsStore, prefix string, quant QuantMode, withQKNorm, withLayerScale bool) (DecoderLayerWeights, error) {
 	var lw DecoderLayerWeights
 	var err error
-	if lw.InputNorm, err = loadTensorF32(dir, col, prefix+".input_layernorm.weight"); err != nil {
+	if lw.InputNorm, err = loadTensorF32(store, prefix+".input_layernorm.weight"); err != nil {
 		return lw, err
 	}
-	if lw.PostNorm, err = loadTensorF32(dir, col, prefix+".post_attention_layernorm.weight"); err != nil {
+	if lw.PostNorm, err = loadTensorF32(store, prefix+".post_attention_layernorm.weight"); err != nil {
 		return lw, err
 	}
-	if lw.QProj, err = loadLinear(dir, col, prefix+".self_attn.q_proj", quant, false); err != nil {
+	if lw.QProj, err = loadLinearWith(store, prefix+".self_attn.q_proj", quant, false, false); err != nil {
 		return lw, err
 	}
-	if lw.KProj, err = loadLinear(dir, col, prefix+".self_attn.k_proj", quant, false); err != nil {
+	if lw.KProj, err = loadLinearWith(store, prefix+".self_attn.k_proj", quant, false, false); err != nil {
 		return lw, err
 	}
-	if lw.VProj, err = loadLinear(dir, col, prefix+".self_attn.v_proj", quant, false); err != nil {
+	if lw.VProj, err = loadLinearWith(store, prefix+".self_attn.v_proj", quant, false, false); err != nil {
 		return lw, err
 	}
-	if lw.OProj, err = loadLinear(dir, col, prefix+".self_attn.o_proj", quant, false); err != nil {
+	if lw.OProj, err = loadLinearWith(store, prefix+".self_attn.o_proj", quant, false, false); err != nil {
 		return lw, err
 	}
 	if withQKNorm {
-		if lw.QNorm, err = loadTensorF32(dir, col, prefix+".self_attn.q_norm.weight"); err != nil {
+		if lw.QNorm, err = loadTensorF32(store, prefix+".self_attn.q_norm.weight"); err != nil {
 			return lw, err
 		}
-		if lw.KNorm, err = loadTensorF32(dir, col, prefix+".self_attn.k_norm.weight"); err != nil {
+		if lw.KNorm, err = loadTensorF32(store, prefix+".self_attn.k_norm.weight"); err != nil {
 			return lw, err
 		}
 	}
-	if lw.GateProj, err = loadLinear(dir, col, prefix+".mlp.gate_proj", quant, false); err != nil {
+	if lw.GateProj, err = loadLinearWith(store, prefix+".mlp.gate_proj", quant, false, false); err != nil {
 		return lw, err
 	}
-	if lw.UpProj, err = loadLinear(dir, col, prefix+".mlp.up_proj", quant, false); err != nil {
+	if lw.UpProj, err = loadLinearWith(store, prefix+".mlp.up_proj", quant, false, false); err != nil {
 		return lw, err
 	}
-	if lw.DownProj, err = loadLinear(dir, col, prefix+".mlp.down_proj", quant, false); err != nil {
+	if lw.DownProj, err = loadLinearWith(store, prefix+".mlp.down_proj", quant, false, false); err != nil {
 		return lw, err
 	}
 	if withLayerScale {
-		if lw.AttnLayerScale, err = loadTensorF32(dir, col, prefix+".self_attn_layer_scale.scale"); err != nil {
+		if lw.AttnLayerScale, err = loadTensorF32(store, prefix+".self_attn_layer_scale.scale"); err != nil {
 			return lw, err
 		}
-		if lw.MLPLayerScale, err = loadTensorF32(dir, col, prefix+".mlp_layer_scale.scale"); err != nil {
+		if lw.MLPLayerScale, err = loadTensorF32(store, prefix+".mlp_layer_scale.scale"); err != nil {
 			return lw, err
 		}
 	}
 	return lw, nil
 }
 
-func loadTalkerWeights(dir string, col eosruntime.SafeTensorsCollection, cfg *Config, quant QuantMode) (TalkerWeights, error) {
-	var tw TalkerWeights
-	var err error
+func loadTalkerWeightsInto(store *safetensorsStore, cfg *Config, quant QuantMode, tw *TalkerWeights, pool *loaderPool) error {
 	tw.TextHiddenSize = cfg.Talker.TextHiddenSize
 	tw.TalkerHiddenDim = cfg.Talker.HiddenSize
-
-	if tw.TextEmbedding, err = loadEmbedding(dir, col, "talker.model.text_embedding.weight", quant); err != nil {
-		return tw, err
-	}
-	if tw.CodecEmbedding, err = loadEmbedding(dir, col, "talker.model.codec_embedding.weight", quant); err != nil {
-		return tw, err
-	}
-	if tw.TextProjFC1, err = loadLinear(dir, col, "talker.text_projection.linear_fc1", QuantF32, true); err != nil {
-		return tw, err
-	}
-	if tw.TextProjFC2, err = loadLinear(dir, col, "talker.text_projection.linear_fc2", QuantF32, true); err != nil {
-		return tw, err
-	}
 	tw.Layers = make([]DecoderLayerWeights, cfg.Talker.NumHiddenLayers)
-	for i := 0; i < cfg.Talker.NumHiddenLayers; i++ {
-		prefix := fmt.Sprintf("talker.model.layers.%d", i)
-		if tw.Layers[i], err = loadDecoderLayer(dir, col, prefix, quant, true, false); err != nil {
-			return tw, err
-		}
-	}
-	if tw.FinalNorm, err = loadTensorF32(dir, col, "talker.model.norm.weight"); err != nil {
-		return tw, err
-	}
-	if tw.CodecHead, err = loadLinear(dir, col, "talker.codec_head", quant, false); err != nil {
-		return tw, err
-	}
 
-	// CodePredictor
 	cpCfg := cfg.Talker.CodePredictorConfig
 	cp := &tw.CodePredictor
-	if _, hasProj := col.Tensors["talker.code_predictor.small_to_mtp_projection.weight"]; hasProj {
-		proj, err := loadLinear(dir, col, "talker.code_predictor.small_to_mtp_projection", QuantF32, false)
-		if err != nil {
-			return tw, err
-		}
-		cp.SmallToMTPProj = &proj
-	}
 	nSub := cpCfg.NumCodeGroups - 1
 	cp.CodecEmbedding = make([]EmbeddingWeight, nSub)
 	cp.LMHead = make([]LinearWeight, nSub)
-	for g := 0; g < nSub; g++ {
-		embName := fmt.Sprintf("talker.code_predictor.model.codec_embedding.%d.weight", g)
-		if cp.CodecEmbedding[g], err = loadEmbedding(dir, col, embName, quant); err != nil {
-			return tw, err
-		}
-		headPrefix := fmt.Sprintf("talker.code_predictor.lm_head.%d", g)
-		if cp.LMHead[g], err = loadLinear(dir, col, headPrefix, quant, false); err != nil {
-			return tw, err
-		}
-	}
 	cp.Layers = make([]DecoderLayerWeights, cpCfg.NumHiddenLayers)
-	for i := 0; i < cpCfg.NumHiddenLayers; i++ {
-		prefix := fmt.Sprintf("talker.code_predictor.model.layers.%d", i)
-		if cp.Layers[i], err = loadDecoderLayer(dir, col, prefix, quant, true, false); err != nil {
-			return tw, err
+
+	local := pool
+	if local == nil {
+		local = newLoaderPool()
+	}
+
+	local.goTask(func() error {
+		var err error
+		tw.TextEmbedding, err = loadEmbedding(store, "talker.model.text_embedding.weight", quant)
+		return err
+	})
+	local.goTask(func() error {
+		var err error
+		tw.CodecEmbedding, err = loadEmbedding(store, "talker.model.codec_embedding.weight", quant)
+		return err
+	})
+	local.goTask(func() error {
+		var err error
+		if tw.TextProjFC1, err = loadLinear(store, "talker.text_projection.linear_fc1", QuantF32, true); err != nil {
+			return err
+		}
+		tw.TextProjFC2, err = loadLinear(store, "talker.text_projection.linear_fc2", QuantF32, true)
+		return err
+	})
+	local.goTask(func() error {
+		var err error
+		tw.FinalNorm, err = loadTensorF32(store, "talker.model.norm.weight")
+		return err
+	})
+	local.goTask(func() error {
+		var err error
+		tw.CodecHead, err = loadLinear(store, "talker.codec_head", quant, false)
+		return err
+	})
+
+	for i := 0; i < cfg.Talker.NumHiddenLayers; i++ {
+		i := i
+		prefix := fmt.Sprintf("talker.model.layers.%d", i)
+		lw := &tw.Layers[i]
+		local.goTask(func() error {
+			var err error
+			if lw.InputNorm, err = loadTensorF32(store, prefix+".input_layernorm.weight"); err != nil {
+				return err
+			}
+			if lw.PostNorm, err = loadTensorF32(store, prefix+".post_attention_layernorm.weight"); err != nil {
+				return err
+			}
+			if lw.QNorm, err = loadTensorF32(store, prefix+".self_attn.q_norm.weight"); err != nil {
+				return err
+			}
+			if lw.KNorm, err = loadTensorF32(store, prefix+".self_attn.k_norm.weight"); err != nil {
+				return err
+			}
+			if lw.KProj, err = loadLinearWith(store, prefix+".self_attn.k_proj", quant, false, false); err != nil {
+				return err
+			}
+			lw.VProj, err = loadLinearWith(store, prefix+".self_attn.v_proj", quant, false, false)
+			return err
+		})
+		for _, spec := range []struct {
+			name string
+			dst  *LinearWeight
+		}{
+			{".self_attn.q_proj", &lw.QProj},
+			{".self_attn.o_proj", &lw.OProj},
+			{".mlp.gate_proj", &lw.GateProj},
+			{".mlp.up_proj", &lw.UpProj},
+			{".mlp.down_proj", &lw.DownProj},
+		} {
+			name, dst := spec.name, spec.dst
+			local.goTask(func() error {
+				w, err := loadLinearWith(store, prefix+name, quant, false, false)
+				if err != nil {
+					return err
+				}
+				*dst = w
+				return nil
+			})
 		}
 	}
-	if cp.FinalNorm, err = loadTensorF32(dir, col, "talker.code_predictor.model.norm.weight"); err != nil {
-		return tw, err
+
+	// CodePredictor
+	if store.hasTensor("talker.code_predictor.small_to_mtp_projection.weight") {
+		local.goTask(func() error {
+			proj, err := loadLinear(store, "talker.code_predictor.small_to_mtp_projection", QuantF32, false)
+			if err != nil {
+				return err
+			}
+			cp.SmallToMTPProj = &proj
+			return nil
+		})
 	}
-	return tw, nil
+	for g := 0; g < nSub; g++ {
+		g := g
+		local.goTask(func() error {
+			embName := fmt.Sprintf("talker.code_predictor.model.codec_embedding.%d.weight", g)
+			emb, err := loadEmbedding(store, embName, quant)
+			if err != nil {
+				return err
+			}
+			cp.CodecEmbedding[g] = emb
+			headPrefix := fmt.Sprintf("talker.code_predictor.lm_head.%d", g)
+			hd, err := loadLinear(store, headPrefix, quant, false)
+			if err != nil {
+				return err
+			}
+			cp.LMHead[g] = hd
+			return nil
+		})
+	}
+	for i := 0; i < cpCfg.NumHiddenLayers; i++ {
+		i := i
+		local.goTask(func() error {
+			prefix := fmt.Sprintf("talker.code_predictor.model.layers.%d", i)
+			lw, err := loadDecoderLayer(store, prefix, quant, true, false)
+			if err != nil {
+				return err
+			}
+			cp.Layers[i] = lw
+			return nil
+		})
+	}
+	local.goTask(func() error {
+		var err error
+		cp.FinalNorm, err = loadTensorF32(store, "talker.code_predictor.model.norm.weight")
+		return err
+	})
+
+	if pool == nil {
+		return local.wait()
+	}
+	return nil
 }
 
-func loadConv1d(dir string, col eosruntime.SafeTensorsCollection, prefix string, groups, dilation int) (Conv1dWeight, error) {
-	t, err := loadTensorRaw(dir, col, prefix+".weight")
+func loadConv1d(store *safetensorsStore, prefix string, groups, dilation int) (Conv1dWeight, error) {
+	t, err := store.tensorRaw(prefix + ".weight")
 	if err != nil {
 		return Conv1dWeight{}, err
 	}
@@ -1207,7 +1782,7 @@ func loadConv1d(dir string, col eosruntime.SafeTensorsCollection, prefix string,
 	if err != nil {
 		return Conv1dWeight{}, err
 	}
-	bias, _, err := loadTensorOptionalF32(dir, col, prefix+".bias")
+	bias, _, err := loadTensorOptionalF32(store, prefix+".bias")
 	if err != nil {
 		return Conv1dWeight{}, err
 	}
@@ -1228,8 +1803,8 @@ func loadConv1d(dir string, col eosruntime.SafeTensorsCollection, prefix string,
 	}, nil
 }
 
-func loadConvTranspose1d(dir string, col eosruntime.SafeTensorsCollection, prefix string, stride int) (ConvTranspose1dWeight, error) {
-	t, err := loadTensorRaw(dir, col, prefix+".weight")
+func loadConvTranspose1d(store *safetensorsStore, prefix string, stride int) (ConvTranspose1dWeight, error) {
+	t, err := store.tensorRaw(prefix + ".weight")
 	if err != nil {
 		return ConvTranspose1dWeight{}, err
 	}
@@ -1240,7 +1815,7 @@ func loadConvTranspose1d(dir string, col eosruntime.SafeTensorsCollection, prefi
 	if err != nil {
 		return ConvTranspose1dWeight{}, err
 	}
-	bias, _, err := loadTensorOptionalF32(dir, col, prefix+".bias")
+	bias, _, err := loadTensorOptionalF32(store, prefix+".bias")
 	if err != nil {
 		return ConvTranspose1dWeight{}, err
 	}
@@ -1254,20 +1829,20 @@ func loadConvTranspose1d(dir string, col eosruntime.SafeTensorsCollection, prefi
 	}, nil
 }
 
-func loadSnakeBeta(dir string, col eosruntime.SafeTensorsCollection, prefix string) (SnakeBetaParams, error) {
-	alpha, err := loadTensorF32(dir, col, prefix+".alpha")
+func loadSnakeBeta(store *safetensorsStore, prefix string) (SnakeBetaParams, error) {
+	alpha, err := loadTensorF32(store, prefix+".alpha")
 	if err != nil {
 		return SnakeBetaParams{}, err
 	}
-	beta, err := loadTensorF32(dir, col, prefix+".beta")
+	beta, err := loadTensorF32(store, prefix+".beta")
 	if err != nil {
 		return SnakeBetaParams{}, err
 	}
 	return SnakeBetaParams{Alpha: alpha, Beta: beta}, nil
 }
 
-func loadNormalizedCodebook(dir string, col eosruntime.SafeTensorsCollection, prefix string) ([]float32, int, int, error) {
-	embT, err := loadTensorRaw(dir, col, prefix+".embedding_sum")
+func loadNormalizedCodebook(store *safetensorsStore, prefix string) ([]float32, int, int, error) {
+	embT, err := store.tensorRaw(prefix + ".embedding_sum")
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -1278,7 +1853,7 @@ func loadNormalizedCodebook(dir string, col eosruntime.SafeTensorsCollection, pr
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	usage, err := loadTensorF32(dir, col, prefix+".cluster_usage")
+	usage, err := loadTensorF32(store, prefix+".cluster_usage")
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -1298,168 +1873,206 @@ func loadNormalizedCodebook(dir string, col eosruntime.SafeTensorsCollection, pr
 	return embSum, size, dim, nil
 }
 
-func loadCodec12HzWeights(dir string, col eosruntime.SafeTensorsCollection, dc SpeechTokenizerDecoderConfig) (Codec12HzWeights, error) {
+func loadCodec12HzWeightsInto(store *safetensorsStore, dc SpeechTokenizerDecoderConfig, cw *Codec12HzWeights, pool *loaderPool) error {
 	pfx := "decoder."
-	if _, ok := col.Tensors[pfx+"pre_conv.conv.weight"]; !ok {
-		if _, ok2 := col.Tensors["pre_conv.conv.weight"]; ok2 {
+	if !store.hasTensor(pfx + "pre_conv.conv.weight") {
+		if store.hasTensor("pre_conv.conv.weight") {
 			pfx = ""
 		}
 	}
 
-	var cw Codec12HzWeights
 	cw.Config = dc
 	cw.RVQOutputDim = dc.CodebookDim
 	cw.RVQCodebookDim = dc.CodebookDim / 2
 	cw.RVQCodebookSize = dc.CodebookSize
-
-	var err error
-	// RVQ first (1 semantic codebook)
-	if cw.RVQFirstCodebook, _, _, err = loadNormalizedCodebook(dir, col, pfx+"quantizer.rvq_first.vq.layers.0._codebook"); err != nil {
-		return cw, err
-	}
-	if cw.RVQFirstOutProj, err = loadTensorF32(dir, col, pfx+"quantizer.rvq_first.output_proj.weight"); err != nil {
-		return cw, err
-	}
-
-	// RVQ rest (num_quantizers - 1 acoustic codebooks)
 	nRest := dc.NumQuantizers - 1
 	cw.RVQRestCodebooks = make([][]float32, nRest)
-	for j := 0; j < nRest; j++ {
-		cbPfx := fmt.Sprintf("%squantizer.rvq_rest.vq.layers.%d._codebook", pfx, j)
-		if cw.RVQRestCodebooks[j], _, _, err = loadNormalizedCodebook(dir, col, cbPfx); err != nil {
-			return cw, err
-		}
-	}
-	if cw.RVQRestOutProj, err = loadTensorF32(dir, col, pfx+"quantizer.rvq_rest.output_proj.weight"); err != nil {
-		return cw, err
-	}
-
-	// Pre-conv
-	if cw.PreConv, err = loadConv1d(dir, col, pfx+"pre_conv.conv", 1, 1); err != nil {
-		return cw, err
-	}
-
-	// Pre-transformer
-	if cw.PreTransformerInputProj, err = loadLinear(dir, col, pfx+"pre_transformer.input_proj", QuantF32, false); err != nil {
-		return cw, err
-	}
 	cw.PreTransformerLayers = make([]DecoderLayerWeights, dc.NumHiddenLayers)
-	for i := 0; i < dc.NumHiddenLayers; i++ {
-		lpfx := fmt.Sprintf("%spre_transformer.layers.%d", pfx, i)
-		if cw.PreTransformerLayers[i], err = loadDecoderLayer(dir, col, lpfx, QuantF32, false, true); err != nil {
-			return cw, err
-		}
-	}
-	if cw.PreTransformerNorm, err = loadTensorF32(dir, col, pfx+"pre_transformer.norm.weight"); err != nil {
-		return cw, err
-	}
-	if cw.PreTransformerOutputProj, err = loadLinear(dir, col, pfx+"pre_transformer.output_proj", QuantF32, false); err != nil {
-		return cw, err
-	}
-
-	// Upsample stages (ConvTranspose1d + ConvNeXtBlock)
 	cw.UpsampleStages = make([]CodecUpsampleStageWeights, len(dc.UpsamplingRatios))
-	for s, factor := range dc.UpsamplingRatios {
-		spfx := fmt.Sprintf("%supsample.%d", pfx, s)
-		if cw.UpsampleStages[s].ConvT, err = loadConvTranspose1d(dir, col, spfx+".0.conv", factor); err != nil {
-			return cw, err
-		}
-		cnx := &cw.UpsampleStages[s].ConvNeXt
-		if cnx.DWConv, err = loadConv1d(dir, col, spfx+".1.dwconv.conv", dc.LatentDim, 1); err != nil {
-			return cw, err
-		}
-		if cnx.NormWeight, err = loadTensorF32(dir, col, spfx+".1.norm.weight"); err != nil {
-			return cw, err
-		}
-		if cnx.NormBias, err = loadTensorF32(dir, col, spfx+".1.norm.bias"); err != nil {
-			return cw, err
-		}
-		if cnx.PWConv1, err = loadLinear(dir, col, spfx+".1.pwconv1", QuantF32, false); err != nil {
-			return cw, err
-		}
-		if cnx.PWConv2, err = loadLinear(dir, col, spfx+".1.pwconv2", QuantF32, false); err != nil {
-			return cw, err
-		}
-		if cnx.Gamma, err = loadTensorF32(dir, col, spfx+".1.gamma"); err != nil {
-			return cw, err
-		}
+	cw.DecoderBlocks = make([]CodecDecoderBlockWeights, len(dc.UpsampleRates))
+
+	local := pool
+	if local == nil {
+		local = newLoaderPool()
 	}
 
-	// BigVGAN decoder
-	if cw.DecoderInitConv, err = loadConv1d(dir, col, pfx+"decoder.0.conv", 1, 1); err != nil {
-		return cw, err
+	// RVQ first + projections + pre-conv + pre-transformer projections + init/final convs.
+	local.goTask(func() error {
+		var err error
+		if cw.RVQFirstCodebook, _, _, err = loadNormalizedCodebook(store, pfx+"quantizer.rvq_first.vq.layers.0._codebook"); err != nil {
+			return err
+		}
+		if cw.RVQFirstOutProj, err = loadTensorF32(store, pfx+"quantizer.rvq_first.output_proj.weight"); err != nil {
+			return err
+		}
+		cw.RVQRestOutProj, err = loadTensorF32(store, pfx+"quantizer.rvq_rest.output_proj.weight")
+		return err
+	})
+	for j := 0; j < nRest; j++ {
+		j := j
+		local.goTask(func() error {
+			cbPfx := fmt.Sprintf("%squantizer.rvq_rest.vq.layers.%d._codebook", pfx, j)
+			cb, _, _, err := loadNormalizedCodebook(store, cbPfx)
+			if err != nil {
+				return err
+			}
+			cw.RVQRestCodebooks[j] = cb
+			return nil
+		})
 	}
-	cw.DecoderBlocks = make([]CodecDecoderBlockWeights, len(dc.UpsampleRates))
+	local.goTask(func() error {
+		var err error
+		if cw.PreConv, err = loadConv1d(store, pfx+"pre_conv.conv", 1, 1); err != nil {
+			return err
+		}
+		if cw.PreTransformerInputProj, err = loadLinear(store, pfx+"pre_transformer.input_proj", QuantF32, false); err != nil {
+			return err
+		}
+		if cw.PreTransformerNorm, err = loadTensorF32(store, pfx+"pre_transformer.norm.weight"); err != nil {
+			return err
+		}
+		cw.PreTransformerOutputProj, err = loadLinear(store, pfx+"pre_transformer.output_proj", QuantF32, false)
+		return err
+	})
+	for i := 0; i < dc.NumHiddenLayers; i++ {
+		i := i
+		local.goTask(func() error {
+			lpfx := fmt.Sprintf("%spre_transformer.layers.%d", pfx, i)
+			lw, err := loadDecoderLayer(store, lpfx, QuantF32, false, true)
+			if err != nil {
+				return err
+			}
+			cw.PreTransformerLayers[i] = lw
+			return nil
+		})
+	}
+	for s, factor := range dc.UpsamplingRatios {
+		s, factor := s, factor
+		local.goTask(func() error {
+			spfx := fmt.Sprintf("%supsample.%d", pfx, s)
+			var err error
+			if cw.UpsampleStages[s].ConvT, err = loadConvTranspose1d(store, spfx+".0.conv", factor); err != nil {
+				return err
+			}
+			cnx := &cw.UpsampleStages[s].ConvNeXt
+			if cnx.DWConv, err = loadConv1d(store, spfx+".1.dwconv.conv", dc.LatentDim, 1); err != nil {
+				return err
+			}
+			if cnx.NormWeight, err = loadTensorF32(store, spfx+".1.norm.weight"); err != nil {
+				return err
+			}
+			if cnx.NormBias, err = loadTensorF32(store, spfx+".1.norm.bias"); err != nil {
+				return err
+			}
+			if cnx.PWConv1, err = loadLinear(store, spfx+".1.pwconv1", QuantF32, false); err != nil {
+				return err
+			}
+			if cnx.PWConv2, err = loadLinear(store, spfx+".1.pwconv2", QuantF32, false); err != nil {
+				return err
+			}
+			cnx.Gamma, err = loadTensorF32(store, spfx+".1.gamma")
+			return err
+		})
+	}
+	local.goTask(func() error {
+		var err error
+		if cw.DecoderInitConv, err = loadConv1d(store, pfx+"decoder.0.conv", 1, 1); err != nil {
+			return err
+		}
+		finalIdx := len(dc.UpsampleRates) + 1
+		if cw.DecoderFinalAct, err = loadSnakeBeta(store, fmt.Sprintf("%sdecoder.%d", pfx, finalIdx)); err != nil {
+			return err
+		}
+		cw.DecoderFinalConv, err = loadConv1d(store, fmt.Sprintf("%sdecoder.%d.conv", pfx, finalIdx+1), 1, 1)
+		return err
+	})
 	dilations := [3]int{1, 3, 9}
 	for b, rate := range dc.UpsampleRates {
-		bpfx := fmt.Sprintf("%sdecoder.%d.block", pfx, b+1)
-		blk := &cw.DecoderBlocks[b]
-		if blk.Act, err = loadSnakeBeta(dir, col, bpfx+".0"); err != nil {
-			return cw, err
-		}
-		if blk.ConvT, err = loadConvTranspose1d(dir, col, bpfx+".1.conv", rate); err != nil {
-			return cw, err
-		}
-		for u, dil := range dilations {
-			upfx := fmt.Sprintf("%s.%d", bpfx, u+2)
-			unit := &blk.Units[u]
-			if unit.Act1, err = loadSnakeBeta(dir, col, upfx+".act1"); err != nil {
-				return cw, err
+		b, rate := b, rate
+		local.goTask(func() error {
+			bpfx := fmt.Sprintf("%sdecoder.%d.block", pfx, b+1)
+			blk := &cw.DecoderBlocks[b]
+			var err error
+			if blk.Act, err = loadSnakeBeta(store, bpfx+".0"); err != nil {
+				return err
 			}
-			if unit.Conv1, err = loadConv1d(dir, col, upfx+".conv1.conv", 1, dil); err != nil {
-				return cw, err
+			if blk.ConvT, err = loadConvTranspose1d(store, bpfx+".1.conv", rate); err != nil {
+				return err
 			}
-			if unit.Act2, err = loadSnakeBeta(dir, col, upfx+".act2"); err != nil {
-				return cw, err
+			for u, dil := range dilations {
+				upfx := fmt.Sprintf("%s.%d", bpfx, u+2)
+				unit := &blk.Units[u]
+				if unit.Act1, err = loadSnakeBeta(store, upfx+".act1"); err != nil {
+					return err
+				}
+				if unit.Conv1, err = loadConv1d(store, upfx+".conv1.conv", 1, dil); err != nil {
+					return err
+				}
+				if unit.Act2, err = loadSnakeBeta(store, upfx+".act2"); err != nil {
+					return err
+				}
+				if unit.Conv2, err = loadConv1d(store, upfx+".conv2.conv", 1, 1); err != nil {
+					return err
+				}
 			}
-			if unit.Conv2, err = loadConv1d(dir, col, upfx+".conv2.conv", 1, 1); err != nil {
-				return cw, err
-			}
-		}
+			return nil
+		})
 	}
-	finalIdx := len(dc.UpsampleRates) + 1
-	if cw.DecoderFinalAct, err = loadSnakeBeta(dir, col, fmt.Sprintf("%sdecoder.%d", pfx, finalIdx)); err != nil {
-		return cw, err
+
+	if pool == nil {
+		return local.wait()
 	}
-	if cw.DecoderFinalConv, err = loadConv1d(dir, col, fmt.Sprintf("%sdecoder.%d.conv", pfx, finalIdx+1), 1, 1); err != nil {
-		return cw, err
-	}
-	return cw, nil
+	return nil
 }
 
-func decodeTensorToF32(t eosruntime.SafeTensorData) ([]float32, error) {
+func decodeTensorToF32With(t eosruntime.SafeTensorData, parallel bool) ([]float32, error) {
 	var n int64 = 1
 	for _, d := range t.Shape {
 		n *= d
 	}
 	out := make([]float32, n)
 	raw := t.Bytes
+	run := func(fn func(start, end int)) {
+		if parallel && n >= 65536 {
+			parallelRows(int(n), 1, fn)
+		} else {
+			fn(0, int(n))
+		}
+	}
 	switch t.DType {
 	case "F32":
 		if len(raw) != int(n)*4 {
 			return nil, fmt.Errorf("tensor %q F32 byte length %d != %d", t.Name, len(raw), n*4)
 		}
-		for i := range out {
-			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
-		}
+		run(func(start, end int) {
+			copyBytesToF32LE(out[start:end], raw[start*4:end*4])
+		})
 	case "BF16":
 		if len(raw) != int(n)*2 {
 			return nil, fmt.Errorf("tensor %q BF16 byte length %d != %d", t.Name, len(raw), n*2)
 		}
-		for i := range out {
-			out[i] = bf16ToFloat32(binary.LittleEndian.Uint16(raw[i*2:]))
-		}
+		run(func(start, end int) {
+			for i := start; i < end; i++ {
+				out[i] = bf16ToFloat32(binary.LittleEndian.Uint16(raw[i*2:]))
+			}
+		})
 	case "F16":
 		if len(raw) != int(n)*2 {
 			return nil, fmt.Errorf("tensor %q F16 byte length %d != %d", t.Name, len(raw), n*2)
 		}
-		for i := range out {
-			out[i] = fp16ToFloat32(binary.LittleEndian.Uint16(raw[i*2:]))
-		}
+		run(func(start, end int) {
+			for i := start; i < end; i++ {
+				out[i] = fp16ToFloat32(binary.LittleEndian.Uint16(raw[i*2:]))
+			}
+		})
 	default:
 		return nil, fmt.Errorf("tensor %q unsupported dtype %q", t.Name, t.DType)
 	}
 	return out, nil
+}
+
+func decodeTensorToF32(t eosruntime.SafeTensorData) ([]float32, error) {
+	return decodeTensorToF32With(t, true)
 }
 
 func bf16ToFloat32(bits uint16) float32 {

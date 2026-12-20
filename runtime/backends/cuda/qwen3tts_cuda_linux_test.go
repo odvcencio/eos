@@ -1516,3 +1516,178 @@ func TestQwen3TTSCodePredictorCUDAParityAndBench(t *testing.T) {
 		})
 	}
 }
+
+func TestQwen3TTSFastDecoderFusedKernelsParity(t *testing.T) {
+	// Test fused QKV, fused QKNorm+RoPE+KV (with & without QK norm), fused Add+RMSNorm,
+	// fused Gate+Up+SwiGLU for q8 (gs=64), q4 (gs=64, gs=16), and f32 (Add+RMSNorm & QKNorm+RoPE+KV),
+	// with and without QKV biases, and odd IntermediateSize=1027 to test tail row handling.
+	cases := []struct {
+		name       string
+		format     string
+		groupSize  int
+		withQKNorm bool
+		withBias   bool
+	}{
+		{"q8_gs64_qknorm_bias", "q8", 64, true, true},
+		{"q8_gs64_noqknorm_nobias", "q8", 64, false, false},
+		{"q4_gs64_qknorm_bias", "q4", 64, true, true},
+		{"q4_gs16_noqknorm_nobias", "q4", 16, false, false},
+		{"f32_qknorm_bias", "f32", 0, true, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(2027))
+			cfg := FastDecoderConfig{
+				VocabSize:             128,
+				HiddenSize:            256,
+				IntermediateSize:      1027, // odd to exercise has1=false tail in fused Gate+Up+SwiGLU
+				NumHiddenLayers:       3,
+				NumAttentionHeads:     8,
+				NumKeyValueHeads:      2,
+				HeadDim:               32,
+				MaxPositionEmbeddings: 32,
+				RMSNormEps:            1e-6,
+				RopeTheta:             1000000.0,
+			}
+			qDim := cfg.NumAttentionHeads * cfg.HeadDim
+			kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+
+			mkLin := func(rows, cols int, scale float32) (FastDecoderLinearWeight, FastDecoderLinearWeight) {
+				f := q3tRandSlice(rng, rows*cols, scale)
+				switch tc.format {
+				case "q8":
+					q, sc := q3tQuantizeQ8(f, rows, cols, tc.groupSize)
+					w := FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "q8", GroupSize: tc.groupSize, Q8: q, Scales: sc}
+					ref := FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "f32", F32: q3tDequantQ8(q, sc, rows, cols, tc.groupSize)}
+					return w, ref
+				case "q4":
+					q, sc := q3tQuantizeQ4(f, rows, cols, tc.groupSize)
+					w := FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "q4", GroupSize: tc.groupSize, Q4: q, Scales: sc}
+					ref := FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "f32", F32: q3tDequantQ4(q, sc, rows, cols, tc.groupSize)}
+					return w, ref
+				default:
+					w := FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "f32", F32: f}
+					return w, w
+				}
+			}
+
+			embedF := q3tRandSlice(rng, cfg.VocabSize*cfg.HiddenSize, 0.1)
+			embedW := FastDecoderLinearWeight{Rows: cfg.VocabSize, Cols: cfg.HiddenSize, Format: "f32", F32: embedF}
+			lmHead, lmHeadRef := mkLin(cfg.VocabSize, cfg.HiddenSize, 0.08)
+			finalNorm := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+			for i := range finalNorm {
+				finalNorm[i] += 1.0
+			}
+
+			layers := make([]FastDecoderLayerWeights, cfg.NumHiddenLayers)
+			refLayers := make([]FastDecoderLayerWeights, cfg.NumHiddenLayers)
+			for i := range layers {
+				n1 := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+				n2 := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+				for j := range n1 {
+					n1[j] += 1.0
+					n2[j] += 1.0
+				}
+				var qn, kn []float32
+				if tc.withQKNorm {
+					qn = q3tRandSlice(rng, cfg.HeadDim, 0.1)
+					kn = q3tRandSlice(rng, cfg.HeadDim, 0.1)
+					for j := range qn {
+						qn[j] += 1.0
+						kn[j] += 1.0
+					}
+				}
+				var qb, kb, vb, ob []float32
+				if tc.withBias {
+					qb = q3tRandSlice(rng, qDim, 0.03)
+					kb = q3tRandSlice(rng, kvDim, 0.03)
+					vb = q3tRandSlice(rng, kvDim, 0.03)
+					ob = q3tRandSlice(rng, cfg.HiddenSize, 0.03)
+				}
+				wq, wqRef := mkLin(qDim, cfg.HiddenSize, 0.06)
+				wk, wkRef := mkLin(kvDim, cfg.HiddenSize, 0.06)
+				wv, wvRef := mkLin(kvDim, cfg.HiddenSize, 0.06)
+				wo, woRef := mkLin(cfg.HiddenSize, qDim, 0.06)
+				wg, wgRef := mkLin(cfg.IntermediateSize, cfg.HiddenSize, 0.05)
+				wu, wuRef := mkLin(cfg.IntermediateSize, cfg.HiddenSize, 0.05)
+				wd, wdRef := mkLin(cfg.HiddenSize, cfg.IntermediateSize, 0.05)
+				layers[i] = FastDecoderLayerWeights{
+					InputLayernorm: n1, QProj: wq, QBias: qb, KProj: wk, KBias: kb, VProj: wv, VBias: vb, OProj: wo, OBias: ob,
+					QNorm: qn, KNorm: kn, PostAttentionLayernorm: n2,
+					GateProj: wg, UpProj: wu, DownProj: wd,
+				}
+				refLayers[i] = FastDecoderLayerWeights{
+					InputLayernorm: n1, QProj: wqRef, QBias: qb, KProj: wkRef, KBias: kb, VProj: wvRef, VBias: vb, OProj: woRef, OBias: ob,
+					QNorm: qn, KNorm: kn, PostAttentionLayernorm: n2,
+					GateProj: wgRef, UpProj: wuRef, DownProj: wdRef,
+				}
+			}
+
+			dec, err := NewFastDecoderCUDA(cfg, embedW, layers, finalNorm, lmHead)
+			if err != nil {
+				if strings.Contains(err.Error(), "requires linux && cgo") {
+					t.Skipf("FastDecoderCUDA requires CGO: %v", err)
+				}
+				t.Fatalf("NewFastDecoderCUDA: %v", err)
+			}
+			defer dec.Close()
+
+			// Reference uses dequantized F32 weights (and non-fused QKV/MLP kernels).
+			ref, err := NewFastDecoderCUDA(cfg, embedW, refLayers, finalNorm, lmHeadRef)
+			if err != nil {
+				t.Fatalf("NewFastDecoderCUDA ref: %v", err)
+			}
+			defer ref.Close()
+
+			kvDec, err := dec.NewKVCache(32)
+			if err != nil {
+				t.Fatalf("NewKVCache dec: %v", err)
+			}
+			defer kvDec.Close()
+			kvRef, err := ref.NewKVCache(32)
+			if err != nil {
+				t.Fatalf("NewKVCache ref: %v", err)
+			}
+			defer kvRef.Close()
+
+			prefix := []int32{2, 17, 63, 127}
+			if _, err := dec.Forward(prefix, kvDec); err != nil {
+				t.Fatalf("dec prefill: %v", err)
+			}
+			if _, err := ref.Forward(prefix, kvRef); err != nil {
+				t.Fatalf("ref prefill: %v", err)
+			}
+
+			// Run 4 decode steps (T=1 CUDA Graph with fused kernels + async DtoH single sync).
+			for step, tok := range []int32{11, 29, 55, 99} {
+				gotLog, gotHid, err := dec.ForwardEmbeddings(embedF[int(tok)*cfg.HiddenSize:(int(tok)+1)*cfg.HiddenSize], kvDec, true)
+				if err != nil {
+					t.Fatalf("dec step %d: %v", step, err)
+				}
+				wantLog, wantHid, err := ref.ForwardEmbeddings(embedF[int(tok)*cfg.HiddenSize:(int(tok)+1)*cfg.HiddenSize], kvRef, true)
+				if err != nil {
+					t.Fatalf("ref step %d: %v", step, err)
+				}
+				logDiff := q3tMaxAbsDiff(gotLog, wantLog)
+				hidDiff := q3tMaxAbsDiff(gotHid, wantHid)
+				if logDiff > 1e-4 || hidDiff > 1e-4 {
+					t.Fatalf("step %d parity failed: logitsMaxDiff=%e hiddenMaxDiff=%e", step, logDiff, hidDiff)
+				}
+			}
+			// Also verify token-input decode path (computeLogits=true, wantHidden=false).
+			gotTok, err := dec.Forward([]int32{42}, kvDec)
+			if err != nil {
+				t.Fatalf("dec token step: %v", err)
+			}
+			wantTok, err := ref.Forward([]int32{42}, kvRef)
+			if err != nil {
+				t.Fatalf("ref token step: %v", err)
+			}
+			if d := q3tMaxAbsDiff(gotTok, wantTok); d > 1e-4 {
+				t.Fatalf("token step parity failed: maxDiff=%e", d)
+			}
+			t.Logf("%s fused T=1 CUDA Graph parity OK (5 steps, maxDiff <= 1e-4)", tc.name)
+		})
+	}
+}
