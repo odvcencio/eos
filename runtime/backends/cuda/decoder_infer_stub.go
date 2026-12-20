@@ -126,6 +126,9 @@ func (c *FastDecoderKVCache) Reset()               {}
 func (c *FastDecoderKVCache) Close()               {}
 func (c *FastDecoderKVCache) StorageBytes() uint64 { return 0 }
 func (c *FastDecoderKVCache) SeqLen(layer int) int { return 0 }
+func (c *FastDecoderKVCache) Clone() (*FastDecoderKVCache, error) {
+	return nil, fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
+}
 func (c *FastDecoderKVCache) UploadLayerKV(layer int, keys, values []float32, seqLen int) error {
 	return fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
 }
@@ -183,6 +186,10 @@ func (d *FastDecoderCUDA) SetLogitRowRange(start, count int) error {
 
 func (d *FastDecoderCUDA) ForwardLastHidden(tokens []int32, cache *FastDecoderKVCache) ([]float32, error) {
 	return nil, fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
+}
+
+func (d *FastDecoderCUDA) ForwardEmbeddings(embeds []float32, cache *FastDecoderKVCache, computeLogits bool) ([]float32, []float32, error) {
+	return nil, nil, fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
 }
 
 func (d *FastDecoderCUDA) SetLoRA(adapters []FastDecoderLoRAAdapter) error {

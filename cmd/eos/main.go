@@ -202,6 +202,8 @@ func run(args []string) error {
 		return runServe(args[1:])
 	case "speech":
 		return runSpeech(args[1:])
+	case "qwen3tts":
+		return runQwen3TTS(args[1:])
 	case "find":
 		return eosfind.Run(args[1:], os.Stdout, os.Stderr)
 	case "search-code":
@@ -9411,6 +9413,7 @@ func printUsage() {
 	fmt.Println("  " + rerankUsage)
 	fmt.Println("  eos serve [--model alias|name=path.mll]... [--embedding-cache-mib N] [--lm alias|name=path.mll]... [--models-dir dir] [--default-model alias] [--host-only] [--listen 127.0.0.1:8080] [--unix /tmp/eos.sock]")
 	fmt.Println("  " + speechUsage)
+	fmt.Println("  " + qwen3TTSUsage)
 	fmt.Println("  eos find [--dir .] [--top 5] [--json] <query>  (offline Git search with bundled Omni)")
 	fmt.Println("  eos search-code [--model arctic-xs-q8] [--dir .] [--top-k 10] [--mode hybrid|dense|bm25] [--tq 5|4|8|0] [--json] <query>")
 	fmt.Println("  eos import-static-embedder --source <dir> --out <static.mll> [--model-name name] [--weight-dtype f32|q8|q4] [--output-dim N] [--pooling mean|sum] [--json]")

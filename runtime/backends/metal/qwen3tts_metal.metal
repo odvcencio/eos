@@ -1,0 +1,1928 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Accurate float32 erf approximation (Abramowitz & Stegun 7.1.26, max error < 1.5e-7)
+static inline float q3t_erff(float x) {
+    float sign = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-ax * ax);
+    return sign * y;
+}
+
+struct Q3TLinearParams {
+    int T;
+    int inDim;
+    int outDim;
+    int hasBias;
+    int groupSize;
+};
+
+kernel void q3t_m_linear_f32(
+    device const float* x      [[buffer(0)]],
+    device const float* w      [[buffer(1)]],
+    device const float* bias   [[buffer(2)]],
+    device float* out          [[buffer(3)]],
+    constant Q3TLinearParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    threadgroup float As[32][16];
+    threadgroup float Bs[16][32];
+
+    uint tx = lid.x; // 0..15
+    uint ty = lid.y; // 0..15
+    uint tid = ty * 16 + tx;
+
+    int rowBase = int(tgid.y) * 32;
+    int colBase = int(tgid.x) * 32;
+
+    float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+    for (int k0 = 0; k0 < p.inDim; k0 += 16) {
+        int a0 = int(tid);
+        int a1 = int(tid) + 256;
+        int ar0 = a0 >> 4, ac0 = a0 & 15;
+        int ar1 = a1 >> 4, ac1 = a1 & 15;
+        As[ar0][ac0] = (rowBase + ar0 < p.T && k0 + ac0 < p.inDim)
+            ? x[size_t(rowBase + ar0) * size_t(p.inDim) + size_t(k0 + ac0)] : 0.0f;
+        As[ar1][ac1] = (rowBase + ar1 < p.T && k0 + ac1 < p.inDim)
+            ? x[size_t(rowBase + ar1) * size_t(p.inDim) + size_t(k0 + ac1)] : 0.0f;
+
+        int br0 = a0 >> 5, bc0 = a0 & 31;
+        int br1 = a1 >> 5, bc1 = a1 & 31;
+        Bs[br0][bc0] = (colBase + bc0 < p.outDim && k0 + br0 < p.inDim)
+            ? w[size_t(colBase + bc0) * size_t(p.inDim) + size_t(k0 + br0)] : 0.0f;
+        Bs[br1][bc1] = (colBase + bc1 < p.outDim && k0 + br1 < p.inDim)
+            ? w[size_t(colBase + bc1) * size_t(p.inDim) + size_t(k0 + br1)] : 0.0f;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k = 0; k < 16; ++k) {
+            float av0 = As[ty * 2 + 0][k];
+            float av1 = As[ty * 2 + 1][k];
+            float bv0 = Bs[k][tx * 2 + 0];
+            float bv1 = Bs[k][tx * 2 + 1];
+            c00 = fma(av0, bv0, c00);
+            c01 = fma(av0, bv1, c01);
+            c10 = fma(av1, bv0, c10);
+            c11 = fma(av1, bv1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    int t0 = rowBase + int(ty) * 2;
+    int t1 = t0 + 1;
+    int o0 = colBase + int(tx) * 2;
+    int o1 = o0 + 1;
+    float b0 = (p.hasBias != 0 && o0 < p.outDim) ? bias[o0] : 0.0f;
+    float b1 = (p.hasBias != 0 && o1 < p.outDim) ? bias[o1] : 0.0f;
+
+    if (t0 < p.T && o0 < p.outDim) out[size_t(t0) * size_t(p.outDim) + size_t(o0)] = c00 + b0;
+    if (t0 < p.T && o1 < p.outDim) out[size_t(t0) * size_t(p.outDim) + size_t(o1)] = c01 + b1;
+    if (t1 < p.T && o0 < p.outDim) out[size_t(t1) * size_t(p.outDim) + size_t(o0)] = c10 + b0;
+    if (t1 < p.T && o1 < p.outDim) out[size_t(t1) * size_t(p.outDim) + size_t(o1)] = c11 + b1;
+}
+
+// 32-lane SIMD-group cooperative 2-row vectorized float32 GEMV (4 warps = 128 threads/TG = 8 rows/TG).
+kernel void q3t_m_gemv_f32(
+    device const float* x       [[buffer(0)]],
+    device const float* w       [[buffer(1)]],
+    device const float* bias    [[buffer(2)]],
+    device float* out           [[buffer(3)]],
+    constant Q3TLinearParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int row0 = int(tgid) * 8 + int(sgid) * 2;
+    if (row0 >= p.outDim) return;
+    int row1 = row0 + 1;
+    bool hasR1 = (row1 < p.outDim);
+    device const float* w0 = w + size_t(row0) * size_t(p.inDim);
+    device const float* w1 = hasR1 ? (w + size_t(row1) * size_t(p.inDim)) : w0;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    int vecN = p.inDim >> 2;
+    if (vecN > 0 && ((p.inDim & 3) == 0) && ((reinterpret_cast<ulong>(x) & 15) == 0) && ((reinterpret_cast<ulong>(w0) & 15) == 0)) {
+        device const float4* xv = reinterpret_cast<device const float4*>(x);
+        device const float4* w0v = reinterpret_cast<device const float4*>(w0);
+        device const float4* w1v = reinterpret_cast<device const float4*>(w1);
+        for (int i = int(lane); i < vecN; i += 32) {
+            float4 x4 = xv[i];
+            float4 a4 = w0v[i];
+            acc0 += dot(a4, x4);
+            if (hasR1) {
+                float4 b4 = w1v[i];
+                acc1 += dot(b4, x4);
+            }
+        }
+    } else {
+        for (int i = int(lane); i < p.inDim; i += 32) {
+            float xv = x[i];
+            acc0 = fma(w0[i], xv, acc0);
+            if (hasR1) acc1 = fma(w1[i], xv, acc1);
+        }
+    }
+    acc0 = simd_sum(acc0);
+    if (hasR1) acc1 = simd_sum(acc1);
+    if (lane == 0) {
+        out[row0] = acc0 + ((p.hasBias != 0) ? bias[row0] : 0.0f);
+        if (hasR1) out[row1] = acc1 + ((p.hasBias != 0) ? bias[row1] : 0.0f);
+    }
+}
+
+// 32-lane SIMD-group cooperative 2-row vectorized Q8 GEMV/GEMM (4 warps = 128 threads/TG = 8 rows/TG).
+kernel void q3t_m_linear_q8(
+    device const float* x       [[buffer(0)]],
+    device const char* w        [[buffer(1)]],
+    device const float* scales  [[buffer(2)]],
+    device const float* bias    [[buffer(3)]],
+    device float* out           [[buffer(4)]],
+    constant Q3TLinearParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    int row0 = int(tgid.x) * 8 + int(sgid) * 2;
+    int tBase = int(tgid.y) * 4;
+    if (row0 >= p.outDim || tBase >= p.T) return;
+    int row1 = row0 + 1;
+    bool hasR1 = (row1 < p.outDim);
+    int groupsPerRow = (p.inDim + p.groupSize - 1) / p.groupSize;
+    device const char* w0 = w + size_t(row0) * size_t(p.inDim);
+    device const char* w1 = hasR1 ? (w + size_t(row1) * size_t(p.inDim)) : w0;
+    device const float* sc0 = scales + size_t(row0) * size_t(groupsPerRow);
+    device const float* sc1 = hasR1 ? (scales + size_t(row1) * size_t(groupsPerRow)) : sc0;
+    bool perRowScale = (groupsPerRow == 1);
+    bool aligned4 = ((p.inDim & 3) == 0) && ((p.groupSize & 3) == 0 || perRowScale) &&
+                    ((reinterpret_cast<ulong>(x) & 15) == 0) && ((reinterpret_cast<ulong>(w0) & 3) == 0);
+    int vecN = p.inDim >> 2;
+    int gs4 = p.groupSize >> 2;
+    bool pow2GS = (!perRowScale && gs4 > 0 && ((gs4 & (gs4 - 1)) == 0));
+    uint gShift = pow2GS ? ctz(uint(gs4)) : 0u;
+
+    if (p.T == 1) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        if (aligned4 && vecN > 0) {
+            device const float4* xv = reinterpret_cast<device const float4*>(x);
+            device const char4* w0v = reinterpret_cast<device const char4*>(w0);
+            device const char4* w1v = reinterpret_cast<device const char4*>(w1);
+            if (perRowScale) {
+                for (int i = int(lane); i < vecN; i += 32) {
+                    float4 x4 = xv[i];
+                    char4 q0 = w0v[i];
+                    acc0 += dot(float4(q0), x4);
+                    if (hasR1) {
+                        char4 q1 = w1v[i];
+                        acc1 += dot(float4(q1), x4);
+                    }
+                }
+                acc0 *= sc0[0];
+                if (hasR1) acc1 *= sc1[0];
+            } else {
+                for (int i = int(lane); i < vecN; i += 32) {
+                    int g = pow2GS ? (i >> gShift) : ((i << 2) / p.groupSize);
+                    float4 x4 = xv[i];
+                    char4 q0 = w0v[i];
+                    acc0 = fma(sc0[g], dot(float4(q0), x4), acc0);
+                    if (hasR1) {
+                        char4 q1 = w1v[i];
+                        acc1 = fma(sc1[g], dot(float4(q1), x4), acc1);
+                    }
+                }
+            }
+        } else {
+            for (int i = int(lane); i < p.inDim; i += 32) {
+                int g = perRowScale ? 0 : (i / p.groupSize);
+                float xv = x[i];
+                acc0 = fma(float(w0[i]) * sc0[g], xv, acc0);
+                if (hasR1) acc1 = fma(float(w1[i]) * sc1[g], xv, acc1);
+            }
+        }
+        acc0 = simd_sum(acc0);
+        if (hasR1) acc1 = simd_sum(acc1);
+        if (lane == 0) {
+            out[row0] = acc0 + ((p.hasBias != 0) ? bias[row0] : 0.0f);
+            if (hasR1) out[row1] = acc1 + ((p.hasBias != 0) ? bias[row1] : 0.0f);
+        }
+        return;
+    }
+
+    int tCount = min(4, p.T - tBase);
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (aligned4 && vecN > 0) {
+        device const char4* w0v = reinterpret_cast<device const char4*>(w0);
+        device const char4* w1v = reinterpret_cast<device const char4*>(w1);
+        device const float4* xv0 = reinterpret_cast<device const float4*>(x + size_t(tBase) * size_t(p.inDim));
+        for (int i = int(lane); i < vecN; i += 32) {
+            int g = perRowScale ? 0 : (pow2GS ? (i >> gShift) : ((i << 2) / p.groupSize));
+            float4 wf0 = float4(w0v[i]) * (perRowScale ? 1.0f : sc0[g]);
+            float4 wf1 = hasR1 ? (float4(w1v[i]) * (perRowScale ? 1.0f : sc1[g])) : float4(0.0f);
+            for (int k = 0; k < tCount; ++k) {
+                float4 x4 = xv0[size_t(k) * size_t(vecN) + size_t(i)];
+                acc0[k] += dot(wf0, x4);
+                if (hasR1) acc1[k] += dot(wf1, x4);
+            }
+        }
+        if (perRowScale) {
+            float s0 = sc0[0];
+            float s1 = hasR1 ? sc1[0] : 0.0f;
+            for (int k = 0; k < tCount; ++k) {
+                acc0[k] *= s0;
+                if (hasR1) acc1[k] *= s1;
+            }
+        }
+    } else {
+        for (int i = int(lane); i < p.inDim; i += 32) {
+            int g = perRowScale ? 0 : (i / p.groupSize);
+            float wf0 = float(w0[i]) * sc0[g];
+            float wf1 = hasR1 ? (float(w1[i]) * sc1[g]) : 0.0f;
+            for (int k = 0; k < tCount; ++k) {
+                float xv = x[size_t(tBase + k) * size_t(p.inDim) + size_t(i)];
+                acc0[k] = fma(wf0, xv, acc0[k]);
+                if (hasR1) acc1[k] = fma(wf1, xv, acc1[k]);
+            }
+        }
+    }
+    float b0 = (p.hasBias != 0) ? bias[row0] : 0.0f;
+    float b1 = (p.hasBias != 0 && hasR1) ? bias[row1] : 0.0f;
+    for (int k = 0; k < tCount; ++k) {
+        float r0 = simd_sum(acc0[k]);
+        float r1 = hasR1 ? simd_sum(acc1[k]) : 0.0f;
+        if (lane == 0) {
+            size_t oBase = size_t(tBase + k) * size_t(p.outDim);
+            out[oBase + size_t(row0)] = r0 + b0;
+            if (hasR1) out[oBase + size_t(row1)] = r1 + b1;
+        }
+    }
+}
+
+// 32-lane SIMD-group cooperative 2-row vectorized Q4 GEMV/GEMM (4 warps = 128 threads/TG = 8 rows/TG).
+kernel void q3t_m_linear_q4(
+    device const float* x       [[buffer(0)]],
+    device const uchar* w       [[buffer(1)]],
+    device const float* scales  [[buffer(2)]],
+    device const float* bias    [[buffer(3)]],
+    device float* out           [[buffer(4)]],
+    constant Q3TLinearParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    int row0 = int(tgid.x) * 8 + int(sgid) * 2;
+    int tBase = int(tgid.y) * 4;
+    if (row0 >= p.outDim || tBase >= p.T) return;
+    int row1 = row0 + 1;
+    bool hasR1 = (row1 < p.outDim);
+    int bytesPerRow = (p.inDim + 1) >> 1;
+    int groupsPerRow = (p.inDim + p.groupSize - 1) / p.groupSize;
+    device const uchar* w0 = w + size_t(row0) * size_t(bytesPerRow);
+    device const uchar* w1 = hasR1 ? (w + size_t(row1) * size_t(bytesPerRow)) : w0;
+    device const float* sc0 = scales + size_t(row0) * size_t(groupsPerRow);
+    device const float* sc1 = hasR1 ? (scales + size_t(row1) * size_t(groupsPerRow)) : sc0;
+    bool perRowScale = (groupsPerRow == 1);
+    bool aligned8 = ((p.inDim & 7) == 0) && ((p.groupSize & 7) == 0 || perRowScale) &&
+                    ((reinterpret_cast<ulong>(x) & 15) == 0) && ((reinterpret_cast<ulong>(w0) & 3) == 0);
+    int vec8N = p.inDim >> 3;
+    int gs8 = p.groupSize >> 3;
+    bool pow2GS = (!perRowScale && gs8 > 0 && ((gs8 & (gs8 - 1)) == 0));
+    uint gShift = pow2GS ? ctz(uint(gs8)) : 0u;
+
+    if (p.T == 1) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        if (aligned8 && vec8N > 0) {
+            device const float4* xv = reinterpret_cast<device const float4*>(x);
+            device const uchar4* w0v = reinterpret_cast<device const uchar4*>(w0);
+            device const uchar4* w1v = reinterpret_cast<device const uchar4*>(w1);
+            if (perRowScale) {
+                for (int i = int(lane); i < vec8N; i += 32) {
+                    float4 x0 = xv[i * 2];
+                    float4 x1 = xv[i * 2 + 1];
+                    uchar4 b0 = w0v[i];
+                    float4 lo0 = float4(int(b0.x & 0x0F) - 8, int(b0.x >> 4) - 8, int(b0.y & 0x0F) - 8, int(b0.y >> 4) - 8);
+                    float4 hi0 = float4(int(b0.z & 0x0F) - 8, int(b0.z >> 4) - 8, int(b0.w & 0x0F) - 8, int(b0.w >> 4) - 8);
+                    acc0 += dot(lo0, x0) + dot(hi0, x1);
+                    if (hasR1) {
+                        uchar4 b1 = w1v[i];
+                        float4 lo1 = float4(int(b1.x & 0x0F) - 8, int(b1.x >> 4) - 8, int(b1.y & 0x0F) - 8, int(b1.y >> 4) - 8);
+                        float4 hi1 = float4(int(b1.z & 0x0F) - 8, int(b1.z >> 4) - 8, int(b1.w & 0x0F) - 8, int(b1.w >> 4) - 8);
+                        acc1 += dot(lo1, x0) + dot(hi1, x1);
+                    }
+                }
+                acc0 *= sc0[0];
+                if (hasR1) acc1 *= sc1[0];
+            } else {
+                for (int i = int(lane); i < vec8N; i += 32) {
+                    int g = pow2GS ? (i >> gShift) : ((i << 3) / p.groupSize);
+                    float4 x0 = xv[i * 2];
+                    float4 x1 = xv[i * 2 + 1];
+                    uchar4 b0 = w0v[i];
+                    float4 lo0 = float4(int(b0.x & 0x0F) - 8, int(b0.x >> 4) - 8, int(b0.y & 0x0F) - 8, int(b0.y >> 4) - 8);
+                    float4 hi0 = float4(int(b0.z & 0x0F) - 8, int(b0.z >> 4) - 8, int(b0.w & 0x0F) - 8, int(b0.w >> 4) - 8);
+                    acc0 = fma(sc0[g], dot(lo0, x0) + dot(hi0, x1), acc0);
+                    if (hasR1) {
+                        uchar4 b1 = w1v[i];
+                        float4 lo1 = float4(int(b1.x & 0x0F) - 8, int(b1.x >> 4) - 8, int(b1.y & 0x0F) - 8, int(b1.y >> 4) - 8);
+                        float4 hi1 = float4(int(b1.z & 0x0F) - 8, int(b1.z >> 4) - 8, int(b1.w & 0x0F) - 8, int(b1.w >> 4) - 8);
+                        acc1 = fma(sc1[g], dot(lo1, x0) + dot(hi1, x1), acc1);
+                    }
+                }
+            }
+        } else {
+            for (int i = int(lane); i < p.inDim; i += 32) {
+                int g = perRowScale ? 0 : (i / p.groupSize);
+                float xv = x[i];
+                uchar bw0 = w0[i >> 1];
+                int nib0 = ((i & 1) == 0) ? (bw0 & 0x0F) : (bw0 >> 4);
+                acc0 = fma(float(nib0 - 8) * sc0[g], xv, acc0);
+                if (hasR1) {
+                    uchar bw1 = w1[i >> 1];
+                    int nib1 = ((i & 1) == 0) ? (bw1 & 0x0F) : (bw1 >> 4);
+                    acc1 = fma(float(nib1 - 8) * sc1[g], xv, acc1);
+                }
+            }
+        }
+        acc0 = simd_sum(acc0);
+        if (hasR1) acc1 = simd_sum(acc1);
+        if (lane == 0) {
+            out[row0] = acc0 + ((p.hasBias != 0) ? bias[row0] : 0.0f);
+            if (hasR1) out[row1] = acc1 + ((p.hasBias != 0) ? bias[row1] : 0.0f);
+        }
+        return;
+    }
+
+    int tCount = min(4, p.T - tBase);
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (aligned8 && vec8N > 0) {
+        device const uchar4* w0v = reinterpret_cast<device const uchar4*>(w0);
+        device const uchar4* w1v = reinterpret_cast<device const uchar4*>(w1);
+        device const float4* xv0 = reinterpret_cast<device const float4*>(x + size_t(tBase) * size_t(p.inDim));
+        int vec4Stride = p.inDim >> 2;
+        for (int i = int(lane); i < vec8N; i += 32) {
+            int g = perRowScale ? 0 : (pow2GS ? (i >> gShift) : ((i << 3) / p.groupSize));
+            float s0 = perRowScale ? 1.0f : sc0[g];
+            float s1 = (hasR1 && !perRowScale) ? sc1[g] : 1.0f;
+            uchar4 b0 = w0v[i];
+            float4 lo0 = float4(int(b0.x & 0x0F) - 8, int(b0.x >> 4) - 8, int(b0.y & 0x0F) - 8, int(b0.y >> 4) - 8) * s0;
+            float4 hi0 = float4(int(b0.z & 0x0F) - 8, int(b0.z >> 4) - 8, int(b0.w & 0x0F) - 8, int(b0.w >> 4) - 8) * s0;
+            float4 lo1 = float4(0.0f), hi1 = float4(0.0f);
+            if (hasR1) {
+                uchar4 b1 = w1v[i];
+                lo1 = float4(int(b1.x & 0x0F) - 8, int(b1.x >> 4) - 8, int(b1.y & 0x0F) - 8, int(b1.y >> 4) - 8) * s1;
+                hi1 = float4(int(b1.z & 0x0F) - 8, int(b1.z >> 4) - 8, int(b1.w & 0x0F) - 8, int(b1.w >> 4) - 8) * s1;
+            }
+            for (int k = 0; k < tCount; ++k) {
+                size_t xk = size_t(k) * size_t(vec4Stride) + size_t(i * 2);
+                float4 x0 = xv0[xk];
+                float4 x1 = xv0[xk + 1];
+                acc0[k] += dot(lo0, x0) + dot(hi0, x1);
+                if (hasR1) acc1[k] += dot(lo1, x0) + dot(hi1, x1);
+            }
+        }
+        if (perRowScale) {
+            float s0 = sc0[0];
+            float s1 = hasR1 ? sc1[0] : 0.0f;
+            for (int k = 0; k < tCount; ++k) {
+                acc0[k] *= s0;
+                if (hasR1) acc1[k] *= s1;
+            }
+        }
+    } else {
+        for (int i = int(lane); i < p.inDim; i += 32) {
+            int g = perRowScale ? 0 : (i / p.groupSize);
+            uchar bw0 = w0[i >> 1];
+            int nib0 = ((i & 1) == 0) ? (bw0 & 0x0F) : (bw0 >> 4);
+            float wf0 = float(nib0 - 8) * sc0[g];
+            float wf1 = 0.0f;
+            if (hasR1) {
+                uchar bw1 = w1[i >> 1];
+                int nib1 = ((i & 1) == 0) ? (bw1 & 0x0F) : (bw1 >> 4);
+                wf1 = float(nib1 - 8) * sc1[g];
+            }
+            for (int k = 0; k < tCount; ++k) {
+                float xv = x[size_t(tBase + k) * size_t(p.inDim) + size_t(i)];
+                acc0[k] = fma(wf0, xv, acc0[k]);
+                if (hasR1) acc1[k] = fma(wf1, xv, acc1[k]);
+            }
+        }
+    }
+    float b0 = (p.hasBias != 0) ? bias[row0] : 0.0f;
+    float b1 = (p.hasBias != 0 && hasR1) ? bias[row1] : 0.0f;
+    for (int k = 0; k < tCount; ++k) {
+        float r0 = simd_sum(acc0[k]);
+        float r1 = hasR1 ? simd_sum(acc1[k]) : 0.0f;
+        if (lane == 0) {
+            size_t oBase = size_t(tBase + k) * size_t(p.outDim);
+            out[oBase + size_t(row0)] = r0 + b0;
+            if (hasR1) out[oBase + size_t(row1)] = r1 + b1;
+        }
+    }
+}
+
+struct Q3TNormParams {
+    int T;
+    int C;
+    float eps;
+    int hasWeight;
+    int hasBias;
+};
+
+kernel void q3t_m_rmsnorm_f32(
+    device const float* x      [[buffer(0)]],
+    device const float* w      [[buffer(1)]],
+    device float* out          [[buffer(2)]],
+    constant Q3TNormParams& p  [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tsz  [[threads_per_threadgroup]]
+) {
+    int t = int(tgid);
+    if (t >= p.T) return;
+    device const float* row = x + size_t(t) * size_t(p.C);
+    device float* dst = out + size_t(t) * size_t(p.C);
+    float vsum = 0.0f;
+    for (int c = int(tid); c < p.C; c += int(tsz)) {
+        float v = row[c];
+        vsum = fma(v, v, vsum);
+    }
+    vsum = simd_sum(vsum);
+    threadgroup float smem[8];
+    uint numSG = (tsz + 31u) >> 5;
+    if (lane == 0) smem[sgid] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        float s = (lane < numSG) ? smem[lane] : 0.0f;
+        s = simd_sum(s);
+        if (lane == 0) smem[0] = rsqrt(s / float(p.C) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = smem[0];
+    for (int c = int(tid); c < p.C; c += int(tsz)) {
+        float g = (p.hasWeight != 0) ? w[c] : 1.0f;
+        dst[c] = row[c] * inv * g;
+    }
+}
+
+kernel void q3t_m_layernorm_f32(
+    device const float* x      [[buffer(0)]],
+    device const float* w      [[buffer(1)]],
+    device const float* b      [[buffer(2)]],
+    device float* out          [[buffer(3)]],
+    constant Q3TNormParams& p  [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint tsz  [[threads_per_threadgroup]]
+) {
+    int t = int(tgid);
+    if (t >= p.T) return;
+    device const float* row = x + size_t(t) * size_t(p.C);
+    device float* dst = out + size_t(t) * size_t(p.C);
+    threadgroup float smem[256];
+    float sum = 0.0f;
+    for (int c = int(tid); c < p.C; c += int(tsz)) sum += row[c];
+    smem[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tsz >> 1; s > 0; s >>= 1) {
+        if (tid < s) smem[tid] += smem[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = smem[0] / float(p.C);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float vsum = 0.0f;
+    for (int c = int(tid); c < p.C; c += int(tsz)) {
+        float d = row[c] - mean;
+        vsum = fma(d, d, vsum);
+    }
+    smem[tid] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tsz >> 1; s > 0; s >>= 1) {
+        if (tid < s) smem[tid] += smem[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(smem[0] / float(p.C) + p.eps);
+    for (int c = int(tid); c < p.C; c += int(tsz)) {
+        float g = (p.hasWeight != 0) ? w[c] : 1.0f;
+        float bt = (p.hasBias != 0) ? b[c] : 0.0f;
+        dst[c] = (row[c] - mean) * inv * g + bt;
+    }
+}
+
+struct Q3TRoPEParams {
+    int T;
+    int numHeads;
+    int headDim;
+    int startPos;
+    float invThetaLog;
+};
+
+kernel void q3t_m_rope_f32(
+    device float* x           [[buffer(0)]],
+    constant Q3TRoPEParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int halfDim = p.headDim >> 1;
+    int total = p.T * p.numHeads * halfDim;
+    if (int(gid) >= total) return;
+    int i = int(gid) % halfDim;
+    int tmp = int(gid) / halfDim;
+    int h = tmp % p.numHeads;
+    int t = tmp / p.numHeads;
+    int pos = p.startPos + t;
+    float invFreq = exp(-(float(2 * i) / float(p.headDim)) * p.invThetaLog);
+    float ang = float(pos) * invFreq;
+    float cs = cos(ang);
+    float sn = sin(ang);
+    size_t base = (size_t(t) * size_t(p.numHeads) + size_t(h)) * size_t(p.headDim);
+    float x0 = x[base + i];
+    float x1 = x[base + i + halfDim];
+    x[base + i] = x0 * cs - x1 * sn;
+    x[base + i + halfDim] = x0 * sn + x1 * cs;
+}
+
+struct Q3TKVAppendParams {
+    int startPos;
+    int T;
+    int kvDim;
+};
+
+kernel void q3t_m_kv_append_f32(
+    device float* kCache          [[buffer(0)]],
+    device float* vCache          [[buffer(1)]],
+    device const float* kIn       [[buffer(2)]],
+    device const float* vIn       [[buffer(3)]],
+    constant Q3TKVAppendParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int total = p.T * p.kvDim;
+    if (int(gid) >= total) return;
+    size_t dst = size_t(p.startPos) * size_t(p.kvDim) + size_t(gid);
+    kCache[dst] = kIn[gid];
+    vCache[dst] = vIn[gid];
+}
+
+struct Q3TAttnParams {
+    int startPos;
+    int T;
+    int numQHeads;
+    int numKVHeads;
+    int headDim;
+    float scale;
+    int window;
+};
+
+// 1 threadgroup of 128 threads (4 simdgroups) per (qi, qh) pair; supports headDim <= 256.
+kernel void q3t_m_attn_f32(
+    device const float* Q      [[buffer(0)]],
+    device const float* K      [[buffer(1)]],
+    device const float* V      [[buffer(2)]],
+    device float* Out          [[buffer(3)]],
+    constant Q3TAttnParams& p  [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int qi = int(tgid) / p.numQHeads;
+    int qh = int(tgid) - qi * p.numQHeads;
+    if (qi >= p.T) return;
+
+    int headsPerKV = p.numQHeads / p.numKVHeads;
+    int kvh = qh / headsPerKV;
+    int qPos = p.startPos + qi;
+    int kMin = (p.window > 0 && qPos + 1 > p.window) ? (qPos + 1 - p.window) : 0;
+
+    int dIters = (p.headDim + 31) >> 5;
+    if (dIters > 8) dIters = 8;
+    float qReg[8];
+    float oReg[8];
+    for (int it = 0; it < 8; ++it) { qReg[it] = 0.0f; oReg[it] = 0.0f; }
+
+    size_t qBase = (size_t(qi) * size_t(p.numQHeads) + size_t(qh)) * size_t(p.headDim);
+    for (int it = 0; it < dIters; ++it) {
+        int d = int(lane) + (it << 5);
+        if (d < p.headDim) qReg[it] = Q[qBase + d];
+    }
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+
+    for (int s = kMin + int(sgid); s <= qPos; s += 4) {
+        size_t kvBase = (size_t(s) * size_t(p.numKVHeads) + size_t(kvh)) * size_t(p.headDim);
+        float part = 0.0f;
+        for (int it = 0; it < dIters; ++it) {
+            int d = int(lane) + (it << 5);
+            if (d < p.headDim) part = fma(qReg[it], K[kvBase + d], part);
+        }
+        part = simd_sum(part);
+        float sc = part * p.scale;
+        float m_new = max(m_w, sc);
+        float alpha = (l_w > 0.0f) ? exp(m_w - m_new) : 0.0f;
+        float pv = exp(sc - m_new);
+        for (int it = 0; it < dIters; ++it) {
+            int d = int(lane) + (it << 5);
+            float vVal = (d < p.headDim) ? V[kvBase + d] : 0.0f;
+            oReg[it] = fma(pv, vVal, oReg[it] * alpha);
+        }
+        m_w = m_new;
+        l_w = l_w * alpha + pv;
+    }
+
+    threadgroup float smemM[4];
+    threadgroup float smemL[4];
+    threadgroup float smemO[4 * 256];
+
+    if (lane == 0) {
+        smemM[sgid] = m_w;
+        smemL[sgid] = l_w;
+    }
+    for (int it = 0; it < dIters; ++it) {
+        int d = int(lane) + (it << 5);
+        if (d < p.headDim) smemO[int(sgid) * p.headDim + d] = oReg[it];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_g = -1e30f;
+    for (int w = 0; w < 4; ++w) if (smemL[w] > 0.0f) m_g = max(m_g, smemM[w]);
+    float l_g = 0.0f;
+    float wSc[4];
+    for (int w = 0; w < 4; ++w) {
+        if (smemL[w] > 0.0f) {
+            wSc[w] = exp(smemM[w] - m_g);
+            l_g += smemL[w] * wSc[w];
+        } else {
+            wSc[w] = 0.0f;
+        }
+    }
+    float invL = (l_g > 0.0f) ? (1.0f / l_g) : 0.0f;
+    for (int d = int(tid); d < p.headDim; d += 128) {
+        float acc = 0.0f;
+        for (int w = 0; w < 4; ++w) {
+            if (wSc[w] > 0.0f) acc = fma(wSc[w], smemO[w * p.headDim + d], acc);
+        }
+        Out[qBase + d] = acc * invL;
+    }
+}
+
+kernel void q3t_m_swiglu_f32(
+    device float* gate        [[buffer(0)]],
+    device const float* up    [[buffer(1)]],
+    constant int& n           [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (int(gid) >= n) return;
+    float g = gate[gid];
+    gate[gid] = (g / (1.0f + exp(-g))) * up[gid];
+}
+
+kernel void q3t_m_add_f32(
+    device float* dst         [[buffer(0)]],
+    device const float* src   [[buffer(1)]],
+    constant int& n           [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (int(gid) >= n) return;
+    dst[gid] += src[gid];
+}
+
+struct Q3TScaledResParams {
+    int T;
+    int C;
+    int hasGamma;
+};
+
+kernel void q3t_m_scaled_res_f32(
+    device float* residual         [[buffer(0)]],
+    device const float* x          [[buffer(1)]],
+    device const float* gamma      [[buffer(2)]],
+    constant Q3TScaledResParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int total = p.T * p.C;
+    if (int(gid) >= total) return;
+    int c = int(gid) % p.C;
+    float g = (p.hasGamma != 0) ? gamma[c] : 1.0f;
+    residual[gid] = fma(g, x[gid], residual[gid]);
+}
+
+// ---------- 12Hz Codec kernels ----------
+
+struct Q3TRVQParams {
+    int frames;
+    int numQuantizers;
+    int qStart;
+    int qCount;
+    int codebookSize;
+    int vqDim;
+};
+
+kernel void q3t_m_rvq_gather_sum_f32(
+    device const int* codes      [[buffer(0)]],
+    device const float* cbs      [[buffer(1)]],
+    device float* out            [[buffer(2)]],
+    constant Q3TRVQParams& p     [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int total = p.vqDim * p.frames;
+    if (int(gid) >= total) return;
+    int t = int(gid) % p.frames;
+    int d = int(gid) / p.frames;
+    int base = t * p.numQuantizers;
+    size_t cbStride = size_t(p.codebookSize) * size_t(p.vqDim);
+    float acc = 0.0f;
+    for (int i = 0; i < p.qCount; ++i) {
+        int code = codes[base + p.qStart + i];
+        if (code < 0) code = 0;
+        if (code >= p.codebookSize) code = p.codebookSize - 1;
+        acc += cbs[size_t(i) * cbStride + size_t(code) * size_t(p.vqDim) + size_t(d)];
+    }
+    out[gid] = acc;
+}
+
+struct Q3TConvK1Params {
+    int inCh;
+    int outCh;
+    int T;
+    int hasBias;
+    int accum;
+};
+
+kernel void q3t_m_conv1d_k1_f32(
+    device const float* x       [[buffer(0)]],
+    device const float* w       [[buffer(1)]],
+    device const float* bias    [[buffer(2)]],
+    device float* out           [[buffer(3)]],
+    constant Q3TConvK1Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    threadgroup float As[32][16];
+    threadgroup float Bs[16][32];
+    uint tx = lid.x, ty = lid.y;
+    uint tid = ty * 16 + tx;
+    int rowBase = int(tgid.y) * 32;
+    int colBase = int(tgid.x) * 32;
+    float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+    for (int k0 = 0; k0 < p.inCh; k0 += 16) {
+        int a0 = int(tid), a1 = int(tid) + 256;
+        int ar0 = a0 >> 4, ac0 = a0 & 15;
+        int ar1 = a1 >> 4, ac1 = a1 & 15;
+        As[ar0][ac0] = (rowBase + ar0 < p.outCh && k0 + ac0 < p.inCh)
+            ? w[size_t(rowBase + ar0) * size_t(p.inCh) + size_t(k0 + ac0)] : 0.0f;
+        As[ar1][ac1] = (rowBase + ar1 < p.outCh && k0 + ac1 < p.inCh)
+            ? w[size_t(rowBase + ar1) * size_t(p.inCh) + size_t(k0 + ac1)] : 0.0f;
+        int br0 = a0 >> 5, bc0 = a0 & 31;
+        int br1 = a1 >> 5, bc1 = a1 & 31;
+        Bs[br0][bc0] = (k0 + br0 < p.inCh && colBase + bc0 < p.T)
+            ? x[size_t(k0 + br0) * size_t(p.T) + size_t(colBase + bc0)] : 0.0f;
+        Bs[br1][bc1] = (k0 + br1 < p.inCh && colBase + bc1 < p.T)
+            ? x[size_t(k0 + br1) * size_t(p.T) + size_t(colBase + bc1)] : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k = 0; k < 16; ++k) {
+            float av0 = As[ty * 2 + 0][k], av1 = As[ty * 2 + 1][k];
+            float bv0 = Bs[k][tx * 2 + 0], bv1 = Bs[k][tx * 2 + 1];
+            c00 = fma(av0, bv0, c00);
+            c01 = fma(av0, bv1, c01);
+            c10 = fma(av1, bv0, c10);
+            c11 = fma(av1, bv1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    int r0 = rowBase + int(ty) * 2, r1 = r0 + 1;
+    int t0 = colBase + int(tx) * 2, t1 = t0 + 1;
+    float b0 = (p.hasBias != 0 && r0 < p.outCh) ? bias[r0] : 0.0f;
+    float b1 = (p.hasBias != 0 && r1 < p.outCh) ? bias[r1] : 0.0f;
+    if (r0 < p.outCh && t0 < p.T) { size_t i = size_t(r0) * size_t(p.T) + size_t(t0); out[i] = (p.accum ? out[i] : 0.0f) + c00 + b0; }
+    if (r0 < p.outCh && t1 < p.T) { size_t i = size_t(r0) * size_t(p.T) + size_t(t1); out[i] = (p.accum ? out[i] : 0.0f) + c01 + b0; }
+    if (r1 < p.outCh && t0 < p.T) { size_t i = size_t(r1) * size_t(p.T) + size_t(t0); out[i] = (p.accum ? out[i] : 0.0f) + c10 + b1; }
+    if (r1 < p.outCh && t1 < p.T) { size_t i = size_t(r1) * size_t(p.T) + size_t(t1); out[i] = (p.accum ? out[i] : 0.0f) + c11 + b1; }
+}
+
+struct Q3TConv1dParams {
+    int inCh;
+    int outCh;
+    int T;
+    int kernelSize;
+    int dilation;
+    int hasBias;
+    int addResidual;
+    int clampOut;
+};
+
+kernel void q3t_m_causal_conv1d_f32(
+    device const float* x       [[buffer(0)]],
+    device const float* w       [[buffer(1)]],
+    device const float* bias    [[buffer(2)]],
+    device float* out           [[buffer(3)]],
+    constant Q3TConv1dParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    threadgroup float As[32][16];
+    threadgroup float Bs[16][32];
+    uint tx = lid.x, ty = lid.y;
+    uint tid = ty * 16 + tx;
+    int rowBase = int(tgid.y) * 32;
+    int colBase = int(tgid.x) * 32;
+    int padLeft = (p.kernelSize - 1) * p.dilation;
+    float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+    for (int tap = 0; tap < p.kernelSize; ++tap) {
+        int shift = tap * p.dilation - padLeft;
+        for (int ic0 = 0; ic0 < p.inCh; ic0 += 16) {
+            int a0 = int(tid), a1 = int(tid) + 256;
+            int ar0 = a0 >> 4, ac0 = a0 & 15;
+            int ar1 = a1 >> 4, ac1 = a1 & 15;
+            As[ar0][ac0] = (rowBase + ar0 < p.outCh && ic0 + ac0 < p.inCh)
+                ? w[(size_t(rowBase + ar0) * size_t(p.inCh) + size_t(ic0 + ac0)) * size_t(p.kernelSize) + size_t(tap)] : 0.0f;
+            As[ar1][ac1] = (rowBase + ar1 < p.outCh && ic0 + ac1 < p.inCh)
+                ? w[(size_t(rowBase + ar1) * size_t(p.inCh) + size_t(ic0 + ac1)) * size_t(p.kernelSize) + size_t(tap)] : 0.0f;
+            int br0 = a0 >> 5, bc0 = a0 & 31;
+            int br1 = a1 >> 5, bc1 = a1 & 31;
+            int it0 = colBase + bc0 + shift;
+            int it1 = colBase + bc1 + shift;
+            Bs[br0][bc0] = (ic0 + br0 < p.inCh && it0 >= 0 && it0 < p.T)
+                ? x[size_t(ic0 + br0) * size_t(p.T) + size_t(it0)] : 0.0f;
+            Bs[br1][bc1] = (ic0 + br1 < p.inCh && it1 >= 0 && it1 < p.T)
+                ? x[size_t(ic0 + br1) * size_t(p.T) + size_t(it1)] : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int k = 0; k < 16; ++k) {
+                float av0 = As[ty * 2 + 0][k], av1 = As[ty * 2 + 1][k];
+                float bv0 = Bs[k][tx * 2 + 0], bv1 = Bs[k][tx * 2 + 1];
+                c00 = fma(av0, bv0, c00);
+                c01 = fma(av0, bv1, c01);
+                c10 = fma(av1, bv0, c10);
+                c11 = fma(av1, bv1, c11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    int r0 = rowBase + int(ty) * 2, r1 = r0 + 1;
+    int t0 = colBase + int(tx) * 2, t1 = t0 + 1;
+    float b0 = (p.hasBias != 0 && r0 < p.outCh) ? bias[r0] : 0.0f;
+    float b1 = (p.hasBias != 0 && r1 < p.outCh) ? bias[r1] : 0.0f;
+    if (r0 < p.outCh && t0 < p.T) { size_t i = size_t(r0) * size_t(p.T) + size_t(t0); float v = c00 + b0 + (p.addResidual ? out[i] : 0.0f); out[i] = p.clampOut ? clamp(v, -1.0f, 1.0f) : v; }
+    if (r0 < p.outCh && t1 < p.T) { size_t i = size_t(r0) * size_t(p.T) + size_t(t1); float v = c01 + b0 + (p.addResidual ? out[i] : 0.0f); out[i] = p.clampOut ? clamp(v, -1.0f, 1.0f) : v; }
+    if (r1 < p.outCh && t0 < p.T) { size_t i = size_t(r1) * size_t(p.T) + size_t(t0); float v = c10 + b1 + (p.addResidual ? out[i] : 0.0f); out[i] = p.clampOut ? clamp(v, -1.0f, 1.0f) : v; }
+    if (r1 < p.outCh && t1 < p.T) { size_t i = size_t(r1) * size_t(p.T) + size_t(t1); float v = c11 + b1 + (p.addResidual ? out[i] : 0.0f); out[i] = p.clampOut ? clamp(v, -1.0f, 1.0f) : v; }
+}
+
+struct Q3TDWConvParams {
+    int C;
+    int T;
+    int kernelSize;
+    int hasBias;
+};
+
+kernel void q3t_m_causal_dwconv1d_f32(
+    device const float* x       [[buffer(0)]],
+    device const float* w       [[buffer(1)]],
+    device const float* bias    [[buffer(2)]],
+    device float* out           [[buffer(3)]],
+    constant Q3TDWConvParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int total = p.C * p.T;
+    if (int(gid) >= total) return;
+    int t = int(gid) % p.T;
+    int c = int(gid) / p.T;
+    int padLeft = p.kernelSize - 1;
+    float acc = (p.hasBias != 0) ? bias[c] : 0.0f;
+    for (int k = 0; k < p.kernelSize; ++k) {
+        int it = t - padLeft + k;
+        if (it >= 0 && it < p.T) {
+            acc = fma(w[size_t(c) * size_t(p.kernelSize) + size_t(k)], x[size_t(c) * size_t(p.T) + size_t(it)], acc);
+        }
+    }
+    out[gid] = acc;
+}
+
+struct Q3TConvTransParams {
+    int inCh;
+    int outCh;
+    int inT;
+    int kernelSize;
+    int stride;
+    int hasBias;
+};
+
+kernel void q3t_m_causal_conv_transpose1d_f32(
+    device const float* x          [[buffer(0)]],
+    device const float* w          [[buffer(1)]],
+    device const float* bias       [[buffer(2)]],
+    device float* out              [[buffer(3)]],
+    constant Q3TConvTransParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 lid  [[thread_position_in_threadgroup]]
+) {
+    threadgroup float As[32][16];
+    threadgroup float Bs[16][32];
+    uint tx = lid.x, ty = lid.y;
+    uint tid = ty * 16 + tx;
+    int ocBase = int(tgid.y) * 32;
+    int tinBase = int(tgid.x) * 32;
+    int phase = int(tgid.z);
+    int outT = p.inT * p.stride;
+    float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+    for (int k = phase; k < p.kernelSize; k += p.stride) {
+        int tinOff = -(k / p.stride);
+        for (int ic0 = 0; ic0 < p.inCh; ic0 += 16) {
+            int a0 = int(tid), a1 = int(tid) + 256;
+            int ar0 = a0 >> 4, ac0 = a0 & 15;
+            int ar1 = a1 >> 4, ac1 = a1 & 15;
+            As[ar0][ac0] = (ocBase + ar0 < p.outCh && ic0 + ac0 < p.inCh)
+                ? w[(size_t(ic0 + ac0) * size_t(p.outCh) + size_t(ocBase + ar0)) * size_t(p.kernelSize) + size_t(k)] : 0.0f;
+            As[ar1][ac1] = (ocBase + ar1 < p.outCh && ic0 + ac1 < p.inCh)
+                ? w[(size_t(ic0 + ac1) * size_t(p.outCh) + size_t(ocBase + ar1)) * size_t(p.kernelSize) + size_t(k)] : 0.0f;
+            int br0 = a0 >> 5, bc0 = a0 & 31;
+            int br1 = a1 >> 5, bc1 = a1 & 31;
+            int s0 = tinBase + bc0 + tinOff;
+            int s1 = tinBase + bc1 + tinOff;
+            Bs[br0][bc0] = (ic0 + br0 < p.inCh && s0 >= 0 && s0 < p.inT)
+                ? x[size_t(ic0 + br0) * size_t(p.inT) + size_t(s0)] : 0.0f;
+            Bs[br1][bc1] = (ic0 + br1 < p.inCh && s1 >= 0 && s1 < p.inT)
+                ? x[size_t(ic0 + br1) * size_t(p.inT) + size_t(s1)] : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int kk = 0; kk < 16; ++kk) {
+                float av0 = As[ty * 2 + 0][kk], av1 = As[ty * 2 + 1][kk];
+                float bv0 = Bs[kk][tx * 2 + 0], bv1 = Bs[kk][tx * 2 + 1];
+                c00 = fma(av0, bv0, c00);
+                c01 = fma(av0, bv1, c01);
+                c10 = fma(av1, bv0, c10);
+                c11 = fma(av1, bv1, c11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    int oc0 = ocBase + int(ty) * 2, oc1 = oc0 + 1;
+    int ti0 = tinBase + int(tx) * 2, ti1 = ti0 + 1;
+    int ot0 = ti0 * p.stride + phase, ot1 = ti1 * p.stride + phase;
+    float b0 = (p.hasBias != 0 && oc0 < p.outCh) ? bias[oc0] : 0.0f;
+    float b1 = (p.hasBias != 0 && oc1 < p.outCh) ? bias[oc1] : 0.0f;
+    if (oc0 < p.outCh && ot0 < outT) out[size_t(oc0) * size_t(outT) + size_t(ot0)] = c00 + b0;
+    if (oc0 < p.outCh && ot1 < outT) out[size_t(oc0) * size_t(outT) + size_t(ot1)] = c01 + b0;
+    if (oc1 < p.outCh && ot0 < outT) out[size_t(oc1) * size_t(outT) + size_t(ot0)] = c10 + b1;
+    if (oc1 < p.outCh && ot1 < outT) out[size_t(oc1) * size_t(outT) + size_t(ot1)] = c11 + b1;
+}
+
+struct Q3TSnakeParams {
+    int C;
+    int T;
+};
+
+// Precomputed SnakeBeta: expAlpha = exp(alpha), invExpBeta = 1 / (exp(beta) + 1e-9).
+kernel void q3t_m_snake_beta_f32(
+    device const float* x           [[buffer(0)]],
+    device const float* expAlpha    [[buffer(1)]],
+    device const float* invExpBeta  [[buffer(2)]],
+    device float* out               [[buffer(3)]],
+    constant Q3TSnakeParams& p      [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int total = p.C * p.T;
+    if (int(gid) >= total) return;
+    int c = int(gid) / p.T;
+    float a = expAlpha[c];
+    float invB = invExpBeta[c];
+    float v = x[gid];
+    float s = sin(v * a);
+    out[gid] = fma(invB, s * s, v);
+}
+
+struct Q3TTransposeParams {
+    int srcRows;
+    int srcCols;
+};
+
+kernel void q3t_m_transpose_f32(
+    device const float* src        [[buffer(0)]],
+    device float* dst              [[buffer(1)]],
+    constant Q3TTransposeParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    threadgroup float tile[32][33];
+    int x = int(tgid.x) * 32 + int(lid.x);
+    int y = int(tgid.y) * 32 + int(lid.y);
+    for (int j = 0; j < 32; j += 8) {
+        if (x < p.srcCols && y + j < p.srcRows) {
+            tile[lid.y + j][lid.x] = src[size_t(y + j) * size_t(p.srcCols) + size_t(x)];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int tx = int(tgid.y) * 32 + int(lid.x);
+    int ty = int(tgid.x) * 32 + int(lid.y);
+    for (int j = 0; j < 32; j += 8) {
+        if (tx < p.srcRows && ty + j < p.srcCols) {
+            dst[size_t(ty + j) * size_t(p.srcRows) + size_t(tx)] = tile[lid.x][lid.y + j];
+        }
+    }
+}
+
+kernel void q3t_m_gelu_f32(
+    device float* x  [[buffer(0)]],
+    constant int& n  [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (int(gid) >= n) return;
+    float v = x[gid];
+    x[gid] = 0.5f * v * (1.0f + q3t_erff(v * 0.70710678118654752440f));
+}
+
+// ---------- CodePredictor 1-command-buffer kernels ----------
+
+struct Q3TCPEmbedStepParams {
+    int prevIdx;
+    int projVocab;
+    int projDim;
+    int rawVocab;
+    int rawDim;
+    int doProj;
+    int doSum;
+};
+
+// Reads outCodes[prevIdx], writes projected embed into dstProj, and/or accumulates raw embed into dstSum.
+kernel void q3t_m_cp_embed_step_f32(
+    device const int* outCodes      [[buffer(0)]],
+    device const float* projTable   [[buffer(1)]],
+    device float* dstProj           [[buffer(2)]],
+    device const float* rawTable    [[buffer(3)]],
+    device float* dstSum            [[buffer(4)]],
+    constant Q3TCPEmbedStepParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int maxN = max(p.doProj ? p.projDim : 0, p.doSum ? p.rawDim : 0);
+    if (int(gid) >= maxN) return;
+    int code = outCodes[p.prevIdx];
+    if (p.doProj != 0 && int(gid) < p.projDim) {
+        int id = clamp(code, 0, p.projVocab - 1);
+        dstProj[gid] = projTable[size_t(id) * size_t(p.projDim) + size_t(gid)];
+    }
+    if (p.doSum != 0 && int(gid) < p.rawDim) {
+        int id = clamp(code, 0, p.rawVocab - 1);
+        dstSum[gid] += rawTable[size_t(id) * size_t(p.rawDim) + size_t(gid)];
+    }
+}
+
+struct Q3TSampleParams {
+    int vocab;
+    int outIdx;
+    int doSample;
+    int topK;
+    float invTemp;
+    float topP;
+    uint seedLo;
+    uint seedHi;
+};
+
+static inline ulong q3t_splitmix64(ulong x) {
+    x += 0x9e3779b97f4a7c15UL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9UL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebUL;
+    return x ^ (x >> 31);
+}
+
+static inline float q3t_rand_u01(uint seedLo, uint seedHi, uint step) {
+    ulong seed = (ulong(seedHi) << 32) | ulong(seedLo);
+    ulong r = q3t_splitmix64(seed ^ (ulong(step + 1u) * 0xd1b54a32d192ed03UL));
+    return float(r >> 40) * (1.0f / 16777216.0f);
+}
+
+static inline void q3t_simd_argmax(thread float& val, thread int& idx) {
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        float ov = simd_shuffle_down(val, offset);
+        int oi = simd_shuffle_down(idx, offset);
+        if (ov > val || (ov == val && oi < idx)) {
+            val = ov;
+            idx = oi;
+        }
+    }
+}
+
+static inline void q3t_tg_argmax(
+    float myVal, int myIdx,
+    uint sgid, uint lane,
+    threadgroup float* smVal,
+    threadgroup int* smIdx,
+    thread float& outVal,
+    thread int& outIdx
+) {
+    float v = myVal;
+    int id = myIdx;
+    q3t_simd_argmax(v, id);
+    if (lane == 0) {
+        smVal[sgid] = v;
+        smIdx[sgid] = id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        float wv = (lane < 8u) ? smVal[lane] : -INFINITY;
+        int wid = (lane < 8u) ? smIdx[lane] : 0x7fffffff;
+        q3t_simd_argmax(wv, wid);
+        if (lane == 0) {
+            smVal[0] = wv;
+            smIdx[0] = wid;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    outVal = smVal[0];
+    outIdx = smIdx[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Single-threadgroup (256 threads) exact greedy / Top-K / Top-P SplitMix64 sampler.
+kernel void q3t_m_sample_topk_topp(
+    device const float* logits  [[buffer(0)]],
+    device int* outCodes        [[buffer(1)]],
+    constant Q3TSampleParams& p [[buffer(2)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float smVal[8];
+    threadgroup int smIdx[8];
+    threadgroup float candVal[256];
+    threadgroup int candIdx[256];
+    threadgroup float candProb[256];
+
+    if (p.vocab <= 0) {
+        if (tid == 0) outCodes[p.outIdx] = 0;
+        return;
+    }
+
+    // Greedy path
+    if (p.doSample == 0 || p.invTemp <= 0.0f) {
+        float bestV = -INFINITY;
+        int bestI = 0x7fffffff;
+        for (int i = int(tid); i < p.vocab; i += 256) {
+            float v = logits[i];
+            if (!isnan(v) && (v > bestV || (v == bestV && i < bestI))) {
+                bestV = v;
+                bestI = i;
+            }
+        }
+        float gV = -INFINITY;
+        int gI = 0;
+        q3t_tg_argmax(bestV, bestI, sgid, lane, smVal, smIdx, gV, gI);
+        if (tid == 0) outCodes[p.outIdx] = (gI == 0x7fffffff) ? 0 : gI;
+        return;
+    }
+
+    // Full-vocab sampling when topK <= 0 and topP >= 1.0 (no sort needed).
+    if (p.topK <= 0 && (p.topP <= 0.0f || p.topP >= 1.0f)) {
+        float myMax = -INFINITY;
+        for (int i = int(tid); i < p.vocab; i += 256) {
+            float v = logits[i];
+            if (!isnan(v) && !(isinf(v) && v < 0.0f)) {
+                float sv = v * p.invTemp;
+                if (sv > myMax) myMax = sv;
+            }
+        }
+        myMax = simd_max(myMax);
+        if (lane == 0) smVal[sgid] = myMax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0) {
+            float w = (lane < 8u) ? smVal[lane] : -INFINITY;
+            w = simd_max(w);
+            if (lane == 0) smVal[0] = w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float maxL = smVal[0];
+        if (!isfinite(maxL)) {
+            if (tid == 0) outCodes[p.outIdx] = 0;
+            return;
+        }
+        float mySum = 0.0f;
+        for (int i = int(tid); i < p.vocab; i += 256) {
+            float v = logits[i];
+            if (!isnan(v) && !(isinf(v) && v < 0.0f)) {
+                mySum += exp(v * p.invTemp - maxL);
+            }
+        }
+        mySum = simd_sum(mySum);
+        if (lane == 0) smVal[sgid] = mySum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float total = 0.0f;
+            for (int s = 0; s < 8; ++s) total += smVal[s];
+            float target = q3t_rand_u01(p.seedLo, p.seedHi, uint(p.outIdx)) * total;
+            float cum = 0.0f;
+            int chosen = 0;
+            int lastValid = 0;
+            for (int i = 0; i < p.vocab; ++i) {
+                float v = logits[i];
+                if (!isnan(v) && !(isinf(v) && v < 0.0f)) {
+                    lastValid = i;
+                    cum += exp(v * p.invTemp - maxL);
+                    if (cum > target) {
+                        chosen = i;
+                        lastValid = -1;
+                        break;
+                    }
+                }
+            }
+            outCodes[p.outIdx] = (lastValid >= 0) ? lastValid : chosen;
+        }
+        return;
+    }
+
+    // Exact iterative Top-K (capped to 256) with register caching for vocab <= 2048.
+    int k = (p.topK > 0) ? min(p.topK, min(p.vocab, 256)) : min(p.vocab, 256);
+    int found = 0;
+    if (p.vocab <= 2048) {
+        float regs[8];
+        for (int j = 0; j < 8; ++j) {
+            int idx = int(tid) + j * 256;
+            if (idx < p.vocab) {
+                float v = logits[idx];
+                regs[j] = (!isnan(v) && !(isinf(v) && v < 0.0f)) ? (v * p.invTemp) : -INFINITY;
+            } else {
+                regs[j] = -INFINITY;
+            }
+        }
+        for (int r = 0; r < k; ++r) {
+            float bestV = -INFINITY;
+            int bestI = 0x7fffffff;
+            int bestJ = -1;
+            for (int j = 0; j < 8; ++j) {
+                int idx = int(tid) + j * 256;
+                float v = regs[j];
+                if (v > bestV || (v == bestV && v > -INFINITY && idx < bestI)) {
+                    bestV = v;
+                    bestI = idx;
+                    bestJ = j;
+                }
+            }
+            float gV = -INFINITY;
+            int gI = 0x7fffffff;
+            q3t_tg_argmax(bestV, bestI, sgid, lane, smVal, smIdx, gV, gI);
+            if (!isfinite(gV) || gI == 0x7fffffff) break;
+            if (tid == 0) {
+                candVal[r] = gV;
+                candIdx[r] = gI;
+            }
+            if (bestI == gI && bestJ >= 0) {
+                regs[bestJ] = -INFINITY;
+            }
+            found = r + 1;
+        }
+    } else {
+        for (int r = 0; r < k; ++r) {
+            float bestV = -INFINITY;
+            int bestI = 0x7fffffff;
+            for (int i = int(tid); i < p.vocab; i += 256) {
+                float raw = logits[i];
+                if (isnan(raw) || (isinf(raw) && raw < 0.0f)) continue;
+                bool taken = false;
+                for (int prev = 0; prev < r; ++prev) {
+                    if (candIdx[prev] == i) { taken = true; break; }
+                }
+                if (taken) continue;
+                float sv = raw * p.invTemp;
+                if (sv > bestV || (sv == bestV && i < bestI)) {
+                    bestV = sv;
+                    bestI = i;
+                }
+            }
+            float gV = -INFINITY;
+            int gI = 0x7fffffff;
+            q3t_tg_argmax(bestV, bestI, sgid, lane, smVal, smIdx, gV, gI);
+            if (!isfinite(gV) || gI == 0x7fffffff) break;
+            if (tid == 0) {
+                candVal[r] = gV;
+                candIdx[r] = gI;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            found = r + 1;
+        }
+    }
+
+    if (tid == 0) {
+        if (found == 0) {
+            outCodes[p.outIdx] = 0;
+            return;
+        }
+        if (found == 1) {
+            outCodes[p.outIdx] = candIdx[0];
+            return;
+        }
+        float maxL = candVal[0];
+        float sumP = 0.0f;
+        for (int i = 0; i < found; ++i) {
+            float pr = exp(candVal[i] - maxL);
+            candProb[i] = pr;
+            sumP += pr;
+        }
+        float invSum = 1.0f / sumP;
+        for (int i = 0; i < found; ++i) candProb[i] *= invSum;
+
+        int cutoff = found;
+        if (p.topP > 0.0f && p.topP < 1.0f) {
+            float cum = 0.0f;
+            for (int i = 0; i < found; ++i) {
+                cum += candProb[i];
+                if (cum >= p.topP) {
+                    cutoff = i + 1;
+                    break;
+                }
+            }
+            if (cutoff < 1) cutoff = 1;
+            float kept = 0.0f;
+            for (int i = 0; i < cutoff; ++i) kept += candProb[i];
+            float invKept = 1.0f / kept;
+            for (int i = 0; i < cutoff; ++i) candProb[i] *= invKept;
+        }
+
+        float u = q3t_rand_u01(p.seedLo, p.seedHi, uint(p.outIdx));
+        float cum = 0.0f;
+        int chosen = candIdx[cutoff - 1];
+        for (int i = 0; i < cutoff; ++i) {
+            cum += candProb[i];
+            if (u < cum) {
+                chosen = candIdx[i];
+                break;
+            }
+        }
+        outCodes[p.outIdx] = chosen;
+    }
+}
+
+// ---------- Fused T=1 Decode Kernels (Talker + CodePredictor) ----------
+
+struct Q3TAddNormParams {
+    int C;
+    float eps;
+    int hasWeight;
+};
+
+// x[c] += delta[c]; out[c] = x[c] * rsqrt(mean(x^2) + eps) * (hasWeight ? w[c] : 1.0f).
+kernel void q3t_m_add_rmsnorm_f32(
+    device float* x               [[buffer(0)]],
+    device const float* delta     [[buffer(1)]],
+    device const float* w         [[buffer(2)]],
+    device float* out             [[buffer(3)]],
+    constant Q3TAddNormParams& p  [[buffer(4)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tsz  [[threads_per_threadgroup]]
+) {
+    float vsum = 0.0f;
+    bool aligned4 = ((p.C & 3) == 0) &&
+                    (((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(delta) |
+                       reinterpret_cast<ulong>(w) | reinterpret_cast<ulong>(out)) & 15) == 0);
+    if (aligned4) {
+        device float4* x4 = reinterpret_cast<device float4*>(x);
+        device const float4* d4 = reinterpret_cast<device const float4*>(delta);
+        int C4 = p.C >> 2;
+        for (int i = int(tid); i < C4; i += int(tsz)) {
+            float4 s = x4[i] + d4[i];
+            x4[i] = s;
+            vsum += dot(s, s);
+        }
+    } else {
+        for (int c = int(tid); c < p.C; c += int(tsz)) {
+            float v = x[c] + delta[c];
+            x[c] = v;
+            vsum = fma(v, v, vsum);
+        }
+    }
+    vsum = simd_sum(vsum);
+    threadgroup float smem[8];
+    uint numSG = (tsz + 31u) >> 5;
+    if (lane == 0) smem[sgid] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        float s = (lane < numSG) ? smem[lane] : 0.0f;
+        s = simd_sum(s);
+        if (lane == 0) smem[0] = rsqrt(s / float(p.C) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = smem[0];
+    if (aligned4) {
+        device const float4* x4 = reinterpret_cast<device const float4*>(x);
+        device const float4* w4 = reinterpret_cast<device const float4*>(w);
+        device float4* o4 = reinterpret_cast<device float4*>(out);
+        int C4 = p.C >> 2;
+        for (int i = int(tid); i < C4; i += int(tsz)) {
+            float4 g = (p.hasWeight != 0) ? w4[i] : float4(1.0f);
+            o4[i] = x4[i] * inv * g;
+        }
+    } else {
+        for (int c = int(tid); c < p.C; c += int(tsz)) {
+            float g = (p.hasWeight != 0) ? w[c] : 1.0f;
+            out[c] = x[c] * inv * g;
+        }
+    }
+}
+
+struct Q3TQKNormRoPEKVParams {
+    int startPos;
+    int numQHeads;
+    int numKVHeads;
+    int headDim;
+    float eps;
+    float invThetaLog;
+    int hasQNorm;
+    int hasKNorm;
+};
+
+// 1 simdgroup (32 lanes) per head, 4 simdgroups (128 threads) per TG.
+// Fuses optional Q/K RMSNorm + NeoX RoPE + KV cache append for T=1 decode (even headDim <= 256).
+kernel void q3t_m_qknorm_rope_kv_f32(
+    device float* Q                  [[buffer(0)]],
+    device const float* K            [[buffer(1)]],
+    device const float* V            [[buffer(2)]],
+    device float* kCache             [[buffer(3)]],
+    device float* vCache             [[buffer(4)]],
+    device const float* qNorm        [[buffer(5)]],
+    device const float* kNorm        [[buffer(6)]],
+    constant Q3TQKNormRoPEKVParams& p [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sBuf[4][256];
+    int h = int(tgid) * 4 + int(sgid);
+    if (h >= p.numQHeads + p.numKVHeads) return;
+    int halfDim = p.headDim >> 1;
+
+    if (h < p.numQHeads) {
+        device float* qh = Q + size_t(h) * size_t(p.headDim);
+        if (p.hasQNorm != 0) {
+            float vsum = 0.0f;
+            for (int d = int(lane); d < p.headDim; d += 32) {
+                float v = qh[d];
+                vsum = fma(v, v, vsum);
+                sBuf[sgid][d] = v;
+            }
+            vsum = simd_sum(vsum);
+            float inv = rsqrt(vsum / float(p.headDim) + p.eps);
+            for (int d = int(lane); d < p.headDim; d += 32) {
+                sBuf[sgid][d] *= inv * qNorm[d];
+            }
+        } else {
+            for (int d = int(lane); d < p.headDim; d += 32) {
+                sBuf[sgid][d] = qh[d];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = int(lane); i < halfDim; i += 32) {
+            float invFreq = exp(-(float(2 * i) / float(p.headDim)) * p.invThetaLog);
+            float ang = float(p.startPos) * invFreq;
+            float cs = cos(ang);
+            float sn = sin(ang);
+            float x0 = sBuf[sgid][i];
+            float x1 = sBuf[sgid][i + halfDim];
+            qh[i] = x0 * cs - x1 * sn;
+            qh[i + halfDim] = x0 * sn + x1 * cs;
+        }
+    } else {
+        int kh = h - p.numQHeads;
+        int kvDim = p.numKVHeads * p.headDim;
+        device const float* kIn = K + size_t(kh) * size_t(p.headDim);
+        device const float* vIn = V + size_t(kh) * size_t(p.headDim);
+        device float* kDst = kCache + size_t(p.startPos) * size_t(kvDim) + size_t(kh) * size_t(p.headDim);
+        device float* vDst = vCache + size_t(p.startPos) * size_t(kvDim) + size_t(kh) * size_t(p.headDim);
+        if (p.hasKNorm != 0) {
+            float vsum = 0.0f;
+            for (int d = int(lane); d < p.headDim; d += 32) {
+                float v = kIn[d];
+                vsum = fma(v, v, vsum);
+                sBuf[sgid][d] = v;
+                vDst[d] = vIn[d];
+            }
+            vsum = simd_sum(vsum);
+            float inv = rsqrt(vsum / float(p.headDim) + p.eps);
+            for (int d = int(lane); d < p.headDim; d += 32) {
+                sBuf[sgid][d] *= inv * kNorm[d];
+            }
+        } else {
+            for (int d = int(lane); d < p.headDim; d += 32) {
+                sBuf[sgid][d] = kIn[d];
+                vDst[d] = vIn[d];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = int(lane); i < halfDim; i += 32) {
+            float invFreq = exp(-(float(2 * i) / float(p.headDim)) * p.invThetaLog);
+            float ang = float(p.startPos) * invFreq;
+            float cs = cos(ang);
+            float sn = sin(ang);
+            float x0 = sBuf[sgid][i];
+            float x1 = sBuf[sgid][i + halfDim];
+            kDst[i] = x0 * cs - x1 * sn;
+            kDst[i + halfDim] = x0 * sn + x1 * cs;
+        }
+    }
+}
+
+struct Q3TFusedMLPParams {
+    int rows;
+    int cols;
+    int groupSize;
+};
+
+static inline float q3t_q4_dot8_m(uchar4 b, float4 x0, float4 x1) {
+    float4 lo = float4(int(b.x & 0x0F) - 8, int(b.x >> 4) - 8, int(b.y & 0x0F) - 8, int(b.y >> 4) - 8);
+    float4 hi = float4(int(b.z & 0x0F) - 8, int(b.z >> 4) - 8, int(b.w & 0x0F) - 8, int(b.w >> 4) - 8);
+    return dot(lo, x0) + dot(hi, x1);
+}
+
+// Fused Gate+Up+SwiGLU 2-row Q8 GEMV for T=1 (no bias, 128 threads/TG = 8 rows/TG).
+kernel void q3t_m_gemv_gate_up_swiglu_q8(
+    device const char* wGate     [[buffer(0)]],
+    device const float* sGate    [[buffer(1)]],
+    device const char* wUp       [[buffer(2)]],
+    device const float* sUp      [[buffer(3)]],
+    device const float* x        [[buffer(4)]],
+    device float* out            [[buffer(5)]],
+    constant Q3TFusedMLPParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int r0 = int(tgid) * 8 + int(sgid) * 2;
+    if (r0 >= p.rows) return;
+    int r1 = r0 + 1;
+    bool hasR1 = (r1 < p.rows);
+    int groupsPerRow = (p.cols + p.groupSize - 1) / p.groupSize;
+    size_t rowOff0 = size_t(r0) * size_t(p.cols);
+    size_t rowOff1 = hasR1 ? (size_t(r1) * size_t(p.cols)) : rowOff0;
+    size_t scOff0 = size_t(r0) * size_t(groupsPerRow);
+    size_t scOff1 = hasR1 ? (size_t(r1) * size_t(groupsPerRow)) : scOff0;
+
+    device const char* gw0 = wGate + rowOff0;
+    device const char* gw1 = wGate + rowOff1;
+    device const char* uw0 = wUp + rowOff0;
+    device const char* uw1 = wUp + rowOff1;
+    device const float* gs0 = sGate + scOff0;
+    device const float* gs1 = sGate + scOff1;
+    device const float* us0 = sUp + scOff0;
+    device const float* us1 = sUp + scOff1;
+
+    bool perRowScale = (groupsPerRow == 1);
+    bool aligned4 = ((p.cols & 3) == 0) && ((p.groupSize & 3) == 0 || perRowScale) &&
+                    ((reinterpret_cast<ulong>(x) & 15) == 0) &&
+                    (((reinterpret_cast<ulong>(gw0) | reinterpret_cast<ulong>(uw0)) & 3) == 0);
+    int vecN = p.cols >> 2;
+    int gs4 = p.groupSize >> 2;
+    bool pow2GS = (!perRowScale && gs4 > 0 && ((gs4 & (gs4 - 1)) == 0));
+    uint gShift = pow2GS ? ctz(uint(gs4)) : 0u;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    if (aligned4 && vecN > 0) {
+        device const float4* xv = reinterpret_cast<device const float4*>(x);
+        device const char4* gw0v = reinterpret_cast<device const char4*>(gw0);
+        device const char4* gw1v = reinterpret_cast<device const char4*>(gw1);
+        device const char4* uw0v = reinterpret_cast<device const char4*>(uw0);
+        device const char4* uw1v = reinterpret_cast<device const char4*>(uw1);
+        if (perRowScale) {
+            for (int i = int(lane); i < vecN; i += 32) {
+                float4 x4 = xv[i];
+                g0 += dot(float4(gw0v[i]), x4);
+                u0 += dot(float4(uw0v[i]), x4);
+                if (hasR1) {
+                    g1 += dot(float4(gw1v[i]), x4);
+                    u1 += dot(float4(uw1v[i]), x4);
+                }
+            }
+            g0 *= gs0[0];
+            u0 *= us0[0];
+            if (hasR1) { g1 *= gs1[0]; u1 *= us1[0]; }
+        } else {
+            for (int i = int(lane); i < vecN; i += 32) {
+                int g = pow2GS ? (i >> gShift) : ((i << 2) / p.groupSize);
+                float4 x4 = xv[i];
+                g0 = fma(gs0[g], dot(float4(gw0v[i]), x4), g0);
+                u0 = fma(us0[g], dot(float4(uw0v[i]), x4), u0);
+                if (hasR1) {
+                    g1 = fma(gs1[g], dot(float4(gw1v[i]), x4), g1);
+                    u1 = fma(us1[g], dot(float4(uw1v[i]), x4), u1);
+                }
+            }
+        }
+    } else {
+        for (int i = int(lane); i < p.cols; i += 32) {
+            int g = perRowScale ? 0 : (i / p.groupSize);
+            float xv = x[i];
+            g0 = fma(float(gw0[i]) * gs0[g], xv, g0);
+            u0 = fma(float(uw0[i]) * us0[g], xv, u0);
+            if (hasR1) {
+                g1 = fma(float(gw1[i]) * gs1[g], xv, g1);
+                u1 = fma(float(uw1[i]) * us1[g], xv, u1);
+            }
+        }
+    }
+    g0 = simd_sum(g0);
+    u0 = simd_sum(u0);
+    if (hasR1) { g1 = simd_sum(g1); u1 = simd_sum(u1); }
+    if (lane == 0) {
+        out[r0] = (g0 / (1.0f + exp(-g0))) * u0;
+        if (hasR1) out[r1] = (g1 / (1.0f + exp(-g1))) * u1;
+    }
+}
+
+// Fused Gate+Up+SwiGLU 2-row Q4 GEMV for T=1 (no bias, 128 threads/TG = 8 rows/TG).
+kernel void q3t_m_gemv_gate_up_swiglu_q4(
+    device const uchar* wGate    [[buffer(0)]],
+    device const float* sGate    [[buffer(1)]],
+    device const uchar* wUp      [[buffer(2)]],
+    device const float* sUp      [[buffer(3)]],
+    device const float* x        [[buffer(4)]],
+    device float* out            [[buffer(5)]],
+    constant Q3TFusedMLPParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int r0 = int(tgid) * 8 + int(sgid) * 2;
+    if (r0 >= p.rows) return;
+    int r1 = r0 + 1;
+    bool hasR1 = (r1 < p.rows);
+    int bytesPerRow = (p.cols + 1) >> 1;
+    int groupsPerRow = (p.cols + p.groupSize - 1) / p.groupSize;
+    size_t rowOff0 = size_t(r0) * size_t(bytesPerRow);
+    size_t rowOff1 = hasR1 ? (size_t(r1) * size_t(bytesPerRow)) : rowOff0;
+    size_t scOff0 = size_t(r0) * size_t(groupsPerRow);
+    size_t scOff1 = hasR1 ? (size_t(r1) * size_t(groupsPerRow)) : scOff0;
+
+    device const uchar* gw0 = wGate + rowOff0;
+    device const uchar* gw1 = wGate + rowOff1;
+    device const uchar* uw0 = wUp + rowOff0;
+    device const uchar* uw1 = wUp + rowOff1;
+    device const float* gs0 = sGate + scOff0;
+    device const float* gs1 = sGate + scOff1;
+    device const float* us0 = sUp + scOff0;
+    device const float* us1 = sUp + scOff1;
+
+    bool perRowScale = (groupsPerRow == 1);
+    bool aligned8 = ((p.cols & 7) == 0) && ((p.groupSize & 7) == 0 || perRowScale) &&
+                    ((reinterpret_cast<ulong>(x) & 15) == 0) &&
+                    (((reinterpret_cast<ulong>(gw0) | reinterpret_cast<ulong>(uw0)) & 3) == 0);
+    int vec8N = p.cols >> 3;
+    int gs8 = p.groupSize >> 3;
+    bool pow2GS = (!perRowScale && gs8 > 0 && ((gs8 & (gs8 - 1)) == 0));
+    uint gShift = pow2GS ? ctz(uint(gs8)) : 0u;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    if (aligned8 && vec8N > 0) {
+        device const float4* xv = reinterpret_cast<device const float4*>(x);
+        device const uchar4* gw0v = reinterpret_cast<device const uchar4*>(gw0);
+        device const uchar4* gw1v = reinterpret_cast<device const uchar4*>(gw1);
+        device const uchar4* uw0v = reinterpret_cast<device const uchar4*>(uw0);
+        device const uchar4* uw1v = reinterpret_cast<device const uchar4*>(uw1);
+        if (perRowScale) {
+            for (int i = int(lane); i < vec8N; i += 32) {
+                float4 x0 = xv[i * 2];
+                float4 x1 = xv[i * 2 + 1];
+                g0 += q3t_q4_dot8_m(gw0v[i], x0, x1);
+                u0 += q3t_q4_dot8_m(uw0v[i], x0, x1);
+                if (hasR1) {
+                    g1 += q3t_q4_dot8_m(gw1v[i], x0, x1);
+                    u1 += q3t_q4_dot8_m(uw1v[i], x0, x1);
+                }
+            }
+            g0 *= gs0[0];
+            u0 *= us0[0];
+            if (hasR1) { g1 *= gs1[0]; u1 *= us1[0]; }
+        } else {
+            for (int i = int(lane); i < vec8N; i += 32) {
+                int g = pow2GS ? (i >> gShift) : ((i << 3) / p.groupSize);
+                float4 x0 = xv[i * 2];
+                float4 x1 = xv[i * 2 + 1];
+                g0 = fma(gs0[g], q3t_q4_dot8_m(gw0v[i], x0, x1), g0);
+                u0 = fma(us0[g], q3t_q4_dot8_m(uw0v[i], x0, x1), u0);
+                if (hasR1) {
+                    g1 = fma(gs1[g], q3t_q4_dot8_m(gw1v[i], x0, x1), g1);
+                    u1 = fma(us1[g], q3t_q4_dot8_m(uw1v[i], x0, x1), u1);
+                }
+            }
+        }
+    } else {
+        for (int i = int(lane); i < p.cols; i += 32) {
+            int g = perRowScale ? 0 : (i / p.groupSize);
+            float xv = x[i];
+            uchar gb0 = gw0[i >> 1]; uchar ub0 = uw0[i >> 1];
+            int gn0 = ((i & 1) == 0) ? (gb0 & 0x0F) : (gb0 >> 4);
+            int un0 = ((i & 1) == 0) ? (ub0 & 0x0F) : (ub0 >> 4);
+            g0 = fma(float(gn0 - 8) * gs0[g], xv, g0);
+            u0 = fma(float(un0 - 8) * us0[g], xv, u0);
+            if (hasR1) {
+                uchar gb1 = gw1[i >> 1]; uchar ub1 = uw1[i >> 1];
+                int gn1 = ((i & 1) == 0) ? (gb1 & 0x0F) : (gb1 >> 4);
+                int un1 = ((i & 1) == 0) ? (ub1 & 0x0F) : (ub1 >> 4);
+                g1 = fma(float(gn1 - 8) * gs1[g], xv, g1);
+                u1 = fma(float(un1 - 8) * us1[g], xv, u1);
+            }
+        }
+    }
+    g0 = simd_sum(g0);
+    u0 = simd_sum(u0);
+    if (hasR1) { g1 = simd_sum(g1); u1 = simd_sum(u1); }
+    if (lane == 0) {
+        out[r0] = (g0 / (1.0f + exp(-g0))) * u0;
+        if (hasR1) out[r1] = (g1 / (1.0f + exp(-g1))) * u1;
+    }
+}
+
+struct Q3TFusedQKVParams {
+    int qDim;
+    int kvDim;
+    int cols;
+    int groupSize;
+    int hasBQ;
+    int hasBK;
+    int hasBV;
+};
+
+// Fused QKV 3-matrix 2-row Q8 GEMV spanning qDim + 2*kvDim (even qDim, kvDim).
+kernel void q3t_m_gemv_qkv_q8(
+    device const char* wQ       [[buffer(0)]],
+    device const float* sQ      [[buffer(1)]],
+    device const float* bQ      [[buffer(2)]],
+    device const char* wK       [[buffer(3)]],
+    device const float* sK      [[buffer(4)]],
+    device const float* bK      [[buffer(5)]],
+    device const char* wV       [[buffer(6)]],
+    device const float* sV      [[buffer(7)]],
+    device const float* bV      [[buffer(8)]],
+    device const float* x       [[buffer(9)]],
+    device float* outQ          [[buffer(10)]],
+    device float* outK          [[buffer(11)]],
+    device float* outV          [[buffer(12)]],
+    constant Q3TFusedQKVParams& p [[buffer(13)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int gr0 = int(tgid) * 8 + int(sgid) * 2;
+    int totalRows = p.qDim + 2 * p.kvDim;
+    if (gr0 >= totalRows) return;
+
+    device const char* W;
+    device const float* scales;
+    device const float* bias;
+    device float* out;
+    int r0, rows, hasB;
+    if (gr0 < p.qDim) {
+        W = wQ; scales = sQ; bias = bQ; out = outQ; r0 = gr0; rows = p.qDim; hasB = p.hasBQ;
+    } else if (gr0 < p.qDim + p.kvDim) {
+        W = wK; scales = sK; bias = bK; out = outK; r0 = gr0 - p.qDim; rows = p.kvDim; hasB = p.hasBK;
+    } else {
+        W = wV; scales = sV; bias = bV; out = outV; r0 = gr0 - p.qDim - p.kvDim; rows = p.kvDim; hasB = p.hasBV;
+    }
+    int r1 = r0 + 1;
+    bool hasR1 = (r1 < rows);
+    int groupsPerRow = (p.cols + p.groupSize - 1) / p.groupSize;
+    device const char* w0 = W + size_t(r0) * size_t(p.cols);
+    device const char* w1 = hasR1 ? (W + size_t(r1) * size_t(p.cols)) : w0;
+    device const float* sc0 = scales + size_t(r0) * size_t(groupsPerRow);
+    device const float* sc1 = hasR1 ? (scales + size_t(r1) * size_t(groupsPerRow)) : sc0;
+
+    bool perRowScale = (groupsPerRow == 1);
+    bool aligned4 = ((p.cols & 3) == 0) && ((p.groupSize & 3) == 0 || perRowScale) &&
+                    ((reinterpret_cast<ulong>(x) & 15) == 0) && ((reinterpret_cast<ulong>(w0) & 3) == 0);
+    int vecN = p.cols >> 2;
+    int gs4 = p.groupSize >> 2;
+    bool pow2GS = (!perRowScale && gs4 > 0 && ((gs4 & (gs4 - 1)) == 0));
+    uint gShift = pow2GS ? ctz(uint(gs4)) : 0u;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (aligned4 && vecN > 0) {
+        device const float4* xv = reinterpret_cast<device const float4*>(x);
+        device const char4* w0v = reinterpret_cast<device const char4*>(w0);
+        device const char4* w1v = reinterpret_cast<device const char4*>(w1);
+        if (perRowScale) {
+            for (int i = int(lane); i < vecN; i += 32) {
+                float4 x4 = xv[i];
+                acc0 += dot(float4(w0v[i]), x4);
+                if (hasR1) acc1 += dot(float4(w1v[i]), x4);
+            }
+            acc0 *= sc0[0];
+            if (hasR1) acc1 *= sc1[0];
+        } else {
+            for (int i = int(lane); i < vecN; i += 32) {
+                int g = pow2GS ? (i >> gShift) : ((i << 2) / p.groupSize);
+                float4 x4 = xv[i];
+                acc0 = fma(sc0[g], dot(float4(w0v[i]), x4), acc0);
+                if (hasR1) acc1 = fma(sc1[g], dot(float4(w1v[i]), x4), acc1);
+            }
+        }
+    } else {
+        for (int i = int(lane); i < p.cols; i += 32) {
+            int g = perRowScale ? 0 : (i / p.groupSize);
+            float xv = x[i];
+            acc0 = fma(float(w0[i]) * sc0[g], xv, acc0);
+            if (hasR1) acc1 = fma(float(w1[i]) * sc1[g], xv, acc1);
+        }
+    }
+    acc0 = simd_sum(acc0);
+    if (hasR1) acc1 = simd_sum(acc1);
+    if (lane == 0) {
+        out[r0] = acc0 + (hasB ? bias[r0] : 0.0f);
+        if (hasR1) out[r1] = acc1 + (hasB ? bias[r1] : 0.0f);
+    }
+}
+
+// Fused QKV 3-matrix 2-row Q4 GEMV spanning qDim + 2*kvDim (even qDim, kvDim).
+kernel void q3t_m_gemv_qkv_q4(
+    device const uchar* wQ      [[buffer(0)]],
+    device const float* sQ      [[buffer(1)]],
+    device const float* bQ      [[buffer(2)]],
+    device const uchar* wK      [[buffer(3)]],
+    device const float* sK      [[buffer(4)]],
+    device const float* bK      [[buffer(5)]],
+    device const uchar* wV      [[buffer(6)]],
+    device const float* sV      [[buffer(7)]],
+    device const float* bV      [[buffer(8)]],
+    device const float* x       [[buffer(9)]],
+    device float* outQ          [[buffer(10)]],
+    device float* outK          [[buffer(11)]],
+    device float* outV          [[buffer(12)]],
+    constant Q3TFusedQKVParams& p [[buffer(13)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int gr0 = int(tgid) * 8 + int(sgid) * 2;
+    int totalRows = p.qDim + 2 * p.kvDim;
+    if (gr0 >= totalRows) return;
+
+    device const uchar* W;
+    device const float* scales;
+    device const float* bias;
+    device float* out;
+    int r0, rows, hasB;
+    if (gr0 < p.qDim) {
+        W = wQ; scales = sQ; bias = bQ; out = outQ; r0 = gr0; rows = p.qDim; hasB = p.hasBQ;
+    } else if (gr0 < p.qDim + p.kvDim) {
+        W = wK; scales = sK; bias = bK; out = outK; r0 = gr0 - p.qDim; rows = p.kvDim; hasB = p.hasBK;
+    } else {
+        W = wV; scales = sV; bias = bV; out = outV; r0 = gr0 - p.qDim - p.kvDim; rows = p.kvDim; hasB = p.hasBV;
+    }
+    int r1 = r0 + 1;
+    bool hasR1 = (r1 < rows);
+    int bytesPerRow = (p.cols + 1) >> 1;
+    int groupsPerRow = (p.cols + p.groupSize - 1) / p.groupSize;
+    device const uchar* w0 = W + size_t(r0) * size_t(bytesPerRow);
+    device const uchar* w1 = hasR1 ? (W + size_t(r1) * size_t(bytesPerRow)) : w0;
+    device const float* sc0 = scales + size_t(r0) * size_t(groupsPerRow);
+    device const float* sc1 = hasR1 ? (scales + size_t(r1) * size_t(groupsPerRow)) : sc0;
+
+    bool perRowScale = (groupsPerRow == 1);
+    bool aligned8 = ((p.cols & 7) == 0) && ((p.groupSize & 7) == 0 || perRowScale) &&
+                    ((reinterpret_cast<ulong>(x) & 15) == 0) && ((reinterpret_cast<ulong>(w0) & 3) == 0);
+    int vec8N = p.cols >> 3;
+    int gs8 = p.groupSize >> 3;
+    bool pow2GS = (!perRowScale && gs8 > 0 && ((gs8 & (gs8 - 1)) == 0));
+    uint gShift = pow2GS ? ctz(uint(gs8)) : 0u;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (aligned8 && vec8N > 0) {
+        device const float4* xv = reinterpret_cast<device const float4*>(x);
+        device const uchar4* w0v = reinterpret_cast<device const uchar4*>(w0);
+        device const uchar4* w1v = reinterpret_cast<device const uchar4*>(w1);
+        if (perRowScale) {
+            for (int i = int(lane); i < vec8N; i += 32) {
+                float4 x0 = xv[i * 2];
+                float4 x1 = xv[i * 2 + 1];
+                acc0 += q3t_q4_dot8_m(w0v[i], x0, x1);
+                if (hasR1) acc1 += q3t_q4_dot8_m(w1v[i], x0, x1);
+            }
+            acc0 *= sc0[0];
+            if (hasR1) acc1 *= sc1[0];
+        } else {
+            for (int i = int(lane); i < vec8N; i += 32) {
+                int g = pow2GS ? (i >> gShift) : ((i << 3) / p.groupSize);
+                float4 x0 = xv[i * 2];
+                float4 x1 = xv[i * 2 + 1];
+                acc0 = fma(sc0[g], q3t_q4_dot8_m(w0v[i], x0, x1), acc0);
+                if (hasR1) acc1 = fma(sc1[g], q3t_q4_dot8_m(w1v[i], x0, x1), acc1);
+            }
+        }
+    } else {
+        for (int i = int(lane); i < p.cols; i += 32) {
+            int g = perRowScale ? 0 : (i / p.groupSize);
+            float xv = x[i];
+            uchar bw0 = w0[i >> 1];
+            int nib0 = ((i & 1) == 0) ? (bw0 & 0x0F) : (bw0 >> 4);
+            acc0 = fma(float(nib0 - 8) * sc0[g], xv, acc0);
+            if (hasR1) {
+                uchar bw1 = w1[i >> 1];
+                int nib1 = ((i & 1) == 0) ? (bw1 & 0x0F) : (bw1 >> 4);
+                acc1 = fma(float(nib1 - 8) * sc1[g], xv, acc1);
+            }
+        }
+    }
+    acc0 = simd_sum(acc0);
+    if (hasR1) acc1 = simd_sum(acc1);
+    if (lane == 0) {
+        out[r0] = acc0 + (hasB ? bias[r0] : 0.0f);
+        if (hasR1) out[r1] = acc1 + (hasB ? bias[r1] : 0.0f);
+    }
+}

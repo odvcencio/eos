@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -61,12 +62,113 @@ type hfTokenizerJSON struct {
 	PostProcessor json.RawMessage `json:"post_processor"`
 }
 
-// LoadHFBPETokenizerFromDir loads tokenizer.json from a Hugging Face snapshot directory.
+// LoadHFBPETokenizerFromDir loads tokenizer.json from a Hugging Face snapshot
+// directory, falling back to vocab.json + merges.txt (+ optional
+// tokenizer_config.json) when tokenizer.json does not exist.
 func LoadHFBPETokenizerFromDir(dir string) (*HFBPETokenizer, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("tokenizer directory is required")
 	}
-	return LoadHFBPETokenizerFromFile(filepath.Join(dir, "tokenizer.json"))
+	tokJSONPath := filepath.Join(dir, "tokenizer.json")
+	if _, err := os.Stat(tokJSONPath); err == nil {
+		return LoadHFBPETokenizerFromFile(tokJSONPath)
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+
+	vocabBytes, err := os.ReadFile(filepath.Join(dir, "vocab.json"))
+	if err != nil {
+		return nil, fmt.Errorf("read vocab.json (fallback after missing tokenizer.json): %w", err)
+	}
+	mergesBytes, err := os.ReadFile(filepath.Join(dir, "merges.txt"))
+	if err != nil {
+		return nil, fmt.Errorf("read merges.txt (fallback after missing tokenizer.json): %w", err)
+	}
+	var cfgBytes []byte
+	cfgPath := filepath.Join(dir, "tokenizer_config.json")
+	if data, err := os.ReadFile(cfgPath); err == nil {
+		cfgBytes = data
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read tokenizer_config.json: %w", err)
+	}
+	return LoadHFBPETokenizerFromVocabMerges(vocabBytes, mergesBytes, cfgBytes)
+}
+
+type hfTokenizerConfigJSON struct {
+	AddedTokensDecoder map[string]hfBPEAddedToken `json:"added_tokens_decoder"`
+	EOSToken           json.RawMessage            `json:"eos_token"`
+	BOSToken           json.RawMessage            `json:"bos_token"`
+	UnkToken           json.RawMessage            `json:"unk_token"`
+}
+
+func parseHFTokenizerConfigToken(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return s
+	}
+	var obj struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err == nil {
+		return obj.Content
+	}
+	return ""
+}
+
+// LoadHFBPETokenizerFromVocabMerges parses a byte-level BPE tokenizer from
+// Hugging Face vocab.json, merges.txt, and optional tokenizer_config.json
+// payloads (as shipped by Qwen2/Qwen3 models without tokenizer.json).
+func LoadHFBPETokenizerFromVocabMerges(vocabJSON, mergesTxt, tokenizerConfigJSON []byte) (*HFBPETokenizer, error) {
+	if len(bytes.TrimSpace(vocabJSON)) == 0 {
+		return nil, fmt.Errorf("vocab.json is empty")
+	}
+	var vocab map[string]int32
+	if err := json.Unmarshal(vocabJSON, &vocab); err != nil {
+		return nil, fmt.Errorf("parse vocab.json: %w", err)
+	}
+	if len(vocab) == 0 {
+		return nil, fmt.Errorf("vocab.json is empty")
+	}
+
+	var merges []bpePair
+	for lineNo, rawLine := range strings.Split(string(mergesTxt), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.SplitN(line, " ", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return nil, fmt.Errorf("merges.txt line %d: invalid merge entry %q", lineNo+1, line)
+		}
+		merges = append(merges, bpePair{left: parts[0], right: parts[1]})
+	}
+
+	var added []hfBPEAddedToken
+	var unkToken, bosToken, eosToken string
+	if len(bytes.TrimSpace(tokenizerConfigJSON)) > 0 {
+		var cfg hfTokenizerConfigJSON
+		if err := json.Unmarshal(tokenizerConfigJSON, &cfg); err != nil {
+			return nil, fmt.Errorf("parse tokenizer_config.json: %w", err)
+		}
+		for key, at := range cfg.AddedTokensDecoder {
+			id64, err := strconv.ParseInt(key, 10, 32)
+			if err != nil {
+				return nil, fmt.Errorf("tokenizer_config.json added_tokens_decoder key %q: %w", key, err)
+			}
+			at.ID = int32(id64)
+			added = append(added, at)
+		}
+		sort.Slice(added, func(i, j int) bool { return added[i].ID < added[j].ID })
+		unkToken = parseHFTokenizerConfigToken(cfg.UnkToken)
+		bosToken = parseHFTokenizerConfigToken(cfg.BOSToken)
+		eosToken = parseHFTokenizerConfigToken(cfg.EOSToken)
+	}
+
+	return buildHFBPETokenizer(vocab, merges, added, unkToken, bosToken, eosToken, nil)
 }
 
 // LoadHFBPETokenizerFromFile loads a byte-level BPE tokenizer from a tokenizer.json path.
@@ -94,19 +196,43 @@ func LoadHFBPETokenizerFromBytes(data []byte) (*HFBPETokenizer, error) {
 		return nil, fmt.Errorf("unsupported tokenizer.json model.type %q, want BPE", raw.Model.Type)
 	}
 
+	merges := make([]bpePair, 0, len(raw.Model.Merges))
+	for rank, entry := range raw.Model.Merges {
+		left, right, err := parseHFBPEMergeEntry(entry)
+		if err != nil {
+			return nil, fmt.Errorf("tokenizer.json merge[%d]: %w", rank, err)
+		}
+		merges = append(merges, bpePair{left: left, right: right})
+	}
+	unkToken := ""
+	if raw.Model.UnkToken != nil {
+		unkToken = *raw.Model.UnkToken
+	}
+	return buildHFBPETokenizer(raw.Model.Vocab, merges, raw.AddedTokens, unkToken, "", "", raw.PostProcessor)
+}
+
+func buildHFBPETokenizer(
+	vocab map[string]int32,
+	merges []bpePair,
+	addedTokens []hfBPEAddedToken,
+	unkToken string,
+	bosToken string,
+	eosToken string,
+	postProcessor json.RawMessage,
+) (*HFBPETokenizer, error) {
 	b2u, u2b := buildGPT2ByteToUnicode()
 	tok := &HFBPETokenizer{
-		vocab:         make(map[string]int32, len(raw.Model.Vocab)+len(raw.AddedTokens)),
-		idToToken:     make(map[int32]string, len(raw.Model.Vocab)+len(raw.AddedTokens)),
-		mergeRanks:    make(map[bpePair]int, len(raw.Model.Merges)),
-		addedByID:     make(map[int32]hfBPEAddedToken, len(raw.AddedTokens)),
+		vocab:         make(map[string]int32, len(vocab)+len(addedTokens)),
+		idToToken:     make(map[int32]string, len(vocab)+len(addedTokens)),
+		mergeRanks:    make(map[bpePair]int, len(merges)),
+		addedByID:     make(map[int32]hfBPEAddedToken, len(addedTokens)),
 		byteToUnicode: b2u,
 		unicodeToByte: u2b,
 	}
 
-	for piece, id := range raw.Model.Vocab {
+	for piece, id := range vocab {
 		if id < 0 {
-			return nil, fmt.Errorf("tokenizer.json token %q has negative id %d", piece, id)
+			return nil, fmt.Errorf("tokenizer token %q has negative id %d", piece, id)
 		}
 		tok.vocab[piece] = id
 		tok.idToToken[id] = piece
@@ -115,23 +241,18 @@ func LoadHFBPETokenizerFromBytes(data []byte) (*HFBPETokenizer, error) {
 		}
 	}
 
-	for rank, entry := range raw.Model.Merges {
-		left, right, err := parseHFBPEMergeEntry(entry)
-		if err != nil {
-			return nil, fmt.Errorf("tokenizer.json merge[%d]: %w", rank, err)
-		}
-		pair := bpePair{left: left, right: right}
+	for rank, pair := range merges {
 		if _, exists := tok.mergeRanks[pair]; !exists {
 			tok.mergeRanks[pair] = rank
 		}
 	}
 
-	for _, at := range raw.AddedTokens {
+	for _, at := range addedTokens {
 		if at.Content == "" {
 			continue
 		}
 		if at.ID < 0 {
-			return nil, fmt.Errorf("tokenizer.json added token %q has negative id %d", at.Content, at.ID)
+			return nil, fmt.Errorf("tokenizer added token %q has negative id %d", at.Content, at.ID)
 		}
 		tok.addedTokens = append(tok.addedTokens, at)
 		tok.addedByID[at.ID] = at
@@ -154,26 +275,42 @@ func LoadHFBPETokenizerFromBytes(data []byte) (*HFBPETokenizer, error) {
 		tok.addedByFirst[content[0]] = append(tok.addedByFirst[content[0]], i)
 	}
 
-	if raw.Model.UnkToken != nil && *raw.Model.UnkToken != "" {
-		if id, ok := tok.vocab[*raw.Model.UnkToken]; ok {
+	if unkToken != "" {
+		if id, ok := tok.vocab[unkToken]; ok {
 			tok.unkTokenID = &id
 		}
 	}
-	for _, candidate := range []string{"<|endoftext|>", "<|im_end|>", "</s>", "<eos>"} {
-		if id, ok := tok.vocab[candidate]; ok {
+	if eosToken != "" {
+		if id, ok := tok.vocab[eosToken]; ok {
 			idCopy := id
 			tok.eosTokenID = &idCopy
-			break
 		}
 	}
-	for _, candidate := range []string{"<|begin_of_text|>", "<s>", "<bos>"} {
-		if id, ok := tok.vocab[candidate]; ok {
+	if tok.eosTokenID == nil {
+		for _, candidate := range []string{"<|endoftext|>", "<|im_end|>", "</s>", "<eos>"} {
+			if id, ok := tok.vocab[candidate]; ok {
+				idCopy := id
+				tok.eosTokenID = &idCopy
+				break
+			}
+		}
+	}
+	if bosToken != "" {
+		if id, ok := tok.vocab[bosToken]; ok {
 			idCopy := id
 			tok.bosTokenID = &idCopy
-			break
 		}
 	}
-	tok.trailingSpecialIDs = tok.parsePostProcessorTrailingIDs(raw.PostProcessor)
+	if tok.bosTokenID == nil {
+		for _, candidate := range []string{"<|begin_of_text|>", "<s>", "<bos>"} {
+			if id, ok := tok.vocab[candidate]; ok {
+				idCopy := id
+				tok.bosTokenID = &idCopy
+				break
+			}
+		}
+	}
+	tok.trailingSpecialIDs = tok.parsePostProcessorTrailingIDs(postProcessor)
 	// Only Mini and Max constrained decoding need this index. Build it
 	// once on the first masked readout, never during ordinary generation.
 	if len(tok.idToToken) >= 4096 {

@@ -2,6 +2,8 @@ package eosruntime
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -250,5 +252,175 @@ func TestHFBPE_All256BytesRoundTrip(t *testing.T) {
 	decoded := tok.Decode(ids)
 	if decoded != text {
 		t.Fatalf("all-byte UTF-8 round-trip failed")
+	}
+}
+
+func TestHFBPETokenizer_VocabMergesFallbackSpanishAndSpecialTokens(t *testing.T) {
+	b2u, _ := buildGPT2ByteToUnicode()
+	encodeBytes := func(s string) string {
+		var out strings.Builder
+		for i := 0; i < len(s); i++ {
+			out.WriteRune(b2u[s[i]])
+		}
+		return out.String()
+	}
+
+	vocab := make(map[string]int32, 300)
+	nextID := int32(0)
+	for b := 0; b < 256; b++ {
+		vocab[string(b2u[b])] = nextID
+		nextID++
+	}
+
+	// Build competing merges to verify merges.txt rank order:
+	// ("a", "b") has lower rank than ("b", "c"), so "abc" must merge as ("ab", "c").
+	// Multi-byte UTF-8 characters like "é" (0xC3 0xA9) and "ñ" (0xC3 0xB1) merge
+	// at the byte level first in GPT-2/Qwen2/Qwen3 byte-level BPE.
+	mergePairs := [][2]string{
+		{encodeBytes("a"), encodeBytes("b")},
+		{encodeBytes("b"), encodeBytes("c")},
+		{encodeBytes("l"), encodeBytes("o")},
+		{encodeBytes("lo"), encodeBytes("c")},
+		{encodeBytes("\xc3"), encodeBytes("\xa9")}, // "é"
+		{encodeBytes("\xc3"), encodeBytes("\xb1")}, // "ñ"
+		{encodeBytes("Q"), encodeBytes("u")},
+		{encodeBytes("Qu"), encodeBytes("é")},
+		{encodeBytes(" "), encodeBytes("s")},
+		{encodeBytes(" s"), encodeBytes("e")},
+		{encodeBytes(" se"), encodeBytes("ñ")},
+		{encodeBytes(" señ"), encodeBytes("o")},
+		{encodeBytes(" seño"), encodeBytes("r")},
+	}
+	var mergesLines []string
+	mergesLines = append(mergesLines, "#version: 0.2")
+	for _, pair := range mergePairs {
+		merged := pair[0] + pair[1]
+		if _, ok := vocab[merged]; !ok {
+			vocab[merged] = nextID
+			nextID++
+		}
+		mergesLines = append(mergesLines, pair[0]+" "+pair[1])
+	}
+
+	imStartID := int32(151644)
+	imEndID := int32(151645)
+	eosObjID := int32(151643)
+	tokCfg := map[string]any{
+		"added_tokens_decoder": map[string]any{
+			"151643": map[string]any{
+				"content":     "<|endoftext|>",
+				"single_word": false,
+				"lstrip":      false,
+				"rstrip":      false,
+				"normalized":  false,
+				"special":     true,
+			},
+			"151644": map[string]any{
+				"content":     "<|im_start|>",
+				"single_word": false,
+				"lstrip":      false,
+				"rstrip":      false,
+				"normalized":  false,
+				"special":     true,
+			},
+			"151645": map[string]any{
+				"content":     "<|im_end|>",
+				"single_word": false,
+				"lstrip":      false,
+				"rstrip":      false,
+				"normalized":  false,
+				"special":     true,
+			},
+		},
+		"bos_token": "<|im_start|>",
+		"eos_token": map[string]any{"content": "<|im_end|>"},
+	}
+
+	vocabJSON, err := json.Marshal(vocab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergesTxt := []byte(strings.Join(mergesLines, "\n") + "\n")
+	tokCfgJSON, err := json.Marshal(tokCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Test direct loader
+	tok, err := LoadHFBPETokenizerFromVocabMerges(vocabJSON, mergesTxt, tokCfgJSON)
+	if err != nil {
+		t.Fatalf("LoadHFBPETokenizerFromVocabMerges failed: %v", err)
+	}
+	if got, ok := tok.EOSTokenID(); !ok || got != imEndID {
+		t.Fatalf("EOSTokenID() = (%d, %v), want (%d, true)", got, ok, imEndID)
+	}
+	if got, ok := tok.BOSTokenID(); !ok || got != imStartID {
+		t.Fatalf("BOSTokenID() = (%d, %v), want (%d, true)", got, ok, imStartID)
+	}
+	if got, ok := tok.TokenID("<|endoftext|>"); !ok || got != eosObjID {
+		t.Fatalf("TokenID(<|endoftext|>) = (%d, %v), want (%d, true)", got, ok, eosObjID)
+	}
+
+	// Verify merge ranking: "abc" merges ("a","b") before ("b","c").
+	abID := vocab[encodeBytes("ab")]
+	bcID := vocab[encodeBytes("bc")]
+	abcIDs := tok.Encode("abc")
+	if !slices.Equal(abcIDs, []int32{abID, vocab[encodeBytes("c")]}) || slices.Contains(abcIDs, bcID) {
+		t.Fatalf("merge ranking mismatch for \"abc\": got %v, want [%d %d]", abcIDs, abID, vocab[encodeBytes("c")])
+	}
+
+	// Verify Spanish accented text + chat template special tokens round-trip cleanly.
+	spanish := "<|im_start|>assistant\n¡Qué locura, señor! ¿Estás listo?<|im_end|>\n"
+	ids := tok.Encode(spanish)
+	if len(ids) == 0 || ids[0] != imStartID {
+		t.Fatalf("expected leading <|im_start|> (%d), got %v", imStartID, ids)
+	}
+	if !slices.Contains(ids, imEndID) {
+		t.Fatalf("expected <|im_end|> (%d) in %v", imEndID, ids)
+	}
+	if !slices.Contains(ids, vocab[encodeBytes("Qué")]) {
+		t.Fatalf("expected merged token 'Qué' in %v", ids)
+	}
+	if !slices.Contains(ids, vocab[encodeBytes(" señor")]) {
+		t.Fatalf("expected merged token ' señor' in %v", ids)
+	}
+	if got := tok.Decode(ids); got != spanish {
+		t.Fatalf("Spanish round-trip mismatch:\ngot:  %q\nwant: %q", got, spanish)
+	}
+	wantNoSpecial := "assistant\n¡Qué locura, señor! ¿Estás listo?\n"
+	if got := tok.DecodeWithOptions(ids, true); got != wantNoSpecial {
+		t.Fatalf("DecodeWithOptions(skipSpecial=true) = %q, want %q", got, wantNoSpecial)
+	}
+
+	// Test LoadHFBPETokenizerFromDir fallback when tokenizer.json is absent.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "vocab.json"), vocabJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "merges.txt"), mergesTxt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tokenizer_config.json"), tokCfgJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirTok, err := LoadHFBPETokenizerFromDir(dir)
+	if err != nil {
+		t.Fatalf("LoadHFBPETokenizerFromDir fallback failed: %v", err)
+	}
+	if !slices.Equal(dirTok.Encode(spanish), ids) {
+		t.Fatalf("dir fallback Encode mismatch")
+	}
+
+	// Also verify fallback works without tokenizer_config.json.
+	if err := os.Remove(filepath.Join(dir, "tokenizer_config.json")); err != nil {
+		t.Fatal(err)
+	}
+	dirTokNoCfg, err := LoadHFBPETokenizerFromDir(dir)
+	if err != nil {
+		t.Fatalf("LoadHFBPETokenizerFromDir without tokenizer_config.json failed: %v", err)
+	}
+	plain := "¡Qué locura, señor! ¿Estás listo?"
+	if got := dirTokNoCfg.Decode(dirTokNoCfg.Encode(plain)); got != plain {
+		t.Fatalf("no-config fallback round-trip mismatch: got %q, want %q", got, plain)
 	}
 }

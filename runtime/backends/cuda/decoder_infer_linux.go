@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	mrand "math/rand"
+	"runtime"
 	"strings"
 	"sync"
 	"unsafe"
@@ -130,6 +131,113 @@ import (
 		}
 		if (exec != NULL) cuGraphExecDestroy(exec);
 		if (graph != NULL) cuGraphDestroy(graph);
+	}
+
+	static int eosDecMemcpyDtoD(EosCudaRuntime* rt, CUdeviceptr dst, CUdeviceptr src, size_t bytes, char** err) {
+		if (bytes == 0) return 0;
+		if (rt == NULL || rt->ctx == NULL) {
+			*err = strdup("eosDecMemcpyDtoD: nil runtime");
+			return 1;
+		}
+		CUresult res = cuCtxSetCurrent(rt->ctx);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuCtxSetCurrent", res);
+			return 1;
+		}
+		res = cuMemcpyDtoD(dst, src, bytes);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuMemcpyDtoD", res);
+			return 1;
+		}
+		return 0;
+	}
+
+	static int eosDecHostAlloc(EosCudaRuntime* rt, size_t bytes, void** outPtr, char** err) {
+		if (bytes == 0) {
+			*outPtr = NULL;
+			return 0;
+		}
+		if (rt == NULL || rt->ctx == NULL) {
+			*err = strdup("eosDecHostAlloc: nil runtime");
+			return 1;
+		}
+		CUresult res = cuCtxSetCurrent(rt->ctx);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuCtxSetCurrent", res);
+			return 1;
+		}
+		void* p = NULL;
+		res = cuMemHostAlloc(&p, bytes, 0);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuMemHostAlloc", res);
+			return 1;
+		}
+		*outPtr = p;
+		return 0;
+	}
+
+	static void eosDecHostFree(EosCudaRuntime* rt, void* ptr) {
+		if (ptr == NULL) return;
+		if (rt != NULL && rt->ctx != NULL) {
+			cuCtxSetCurrent(rt->ctx);
+		}
+		cuMemFreeHost(ptr);
+	}
+
+	static int eosDecUploadAsync(EosCudaRuntime* rt, CUdeviceptr dst, const void* src, size_t bytes, uintptr_t streamHandle, char** err) {
+		if (bytes == 0) return 0;
+		if (rt == NULL || rt->ctx == NULL) {
+			*err = strdup("eosDecUploadAsync: nil runtime");
+			return 1;
+		}
+		CUresult res = cuCtxSetCurrent(rt->ctx);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuCtxSetCurrent", res);
+			return 1;
+		}
+		res = cuMemcpyHtoDAsync(dst, src, bytes, (CUstream)streamHandle);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuMemcpyHtoDAsync", res);
+			return 1;
+		}
+		return 0;
+	}
+
+	static int eosDecDownloadAsync(EosCudaRuntime* rt, void* dst, CUdeviceptr src, size_t bytes, uintptr_t streamHandle, char** err) {
+		if (bytes == 0) return 0;
+		if (rt == NULL || rt->ctx == NULL) {
+			*err = strdup("eosDecDownloadAsync: nil runtime");
+			return 1;
+		}
+		CUresult res = cuCtxSetCurrent(rt->ctx);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuCtxSetCurrent", res);
+			return 1;
+		}
+		res = cuMemcpyDtoHAsync(dst, src, bytes, (CUstream)streamHandle);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuMemcpyDtoHAsync", res);
+			return 1;
+		}
+		return 0;
+	}
+
+	static int eosDecStreamSync(EosCudaRuntime* rt, uintptr_t streamHandle, char** err) {
+		if (rt == NULL || rt->ctx == NULL) {
+			*err = strdup("eosDecStreamSync: nil runtime");
+			return 1;
+		}
+		CUresult res = cuCtxSetCurrent(rt->ctx);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuCtxSetCurrent", res);
+			return 1;
+		}
+		res = cuStreamSynchronize((CUstream)streamHandle);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuStreamSynchronize", res);
+			return 1;
+		}
+		return 0;
 	}
 	*/
 	"C"
@@ -695,6 +803,14 @@ extern "C" __global__ void eos_dec_gemv_q8(
 // 2-rows-per-warp Q8 GEMV reusing x in registers for large output projections
 // (e.g. gate/up MLP and LM head). Caller guarantees cols%16==0, power-of-2
 // groupSize>=16, and 16-byte alignment of W and x.
+static __device__ __forceinline__ float eos_dec_q8_dot4(unsigned int p, float4 b) {
+    float acc = (float)(signed char)(p & 0xFFu) * b.x;
+    acc = fmaf((float)(signed char)((p >> 8) & 0xFFu), b.y, acc);
+    acc = fmaf((float)(signed char)((p >> 16) & 0xFFu), b.z, acc);
+    acc = fmaf((float)(signed char)((p >> 24) & 0xFFu), b.w, acc);
+    return acc;
+}
+
 extern "C" __global__ void eos_dec_gemv_q8_2row(
     const signed char* __restrict__ W,
     const float* __restrict__ scales,
@@ -725,51 +841,22 @@ extern "C" __global__ void eos_dec_gemv_q8_2row(
     float sum1 = 0.0f;
     for (int i = lane; i < cols16; i += 32) {
         int xb = i << 2;
-        float4 b0 = __ldg(x4 + xb + 0);
-        float4 b1 = __ldg(x4 + xb + 1);
-        float4 b2 = __ldg(x4 + xb + 2);
-        float4 b3 = __ldg(x4 + xb + 3);
         int g = i >> gShift;
-
         uint4 p0 = __ldg(row0 + i);
         float s0 = __ldg(sc0 + g);
-        float acc0 = (float)(signed char)(p0.x & 0xFFu) * b0.x;
-        acc0 = fmaf((float)(signed char)((p0.x >> 8) & 0xFFu), b0.y, acc0);
-        acc0 = fmaf((float)(signed char)((p0.x >> 16) & 0xFFu), b0.z, acc0);
-        acc0 = fmaf((float)(signed char)((p0.x >> 24) & 0xFFu), b0.w, acc0);
-        acc0 = fmaf((float)(signed char)(p0.y & 0xFFu), b1.x, acc0);
-        acc0 = fmaf((float)(signed char)((p0.y >> 8) & 0xFFu), b1.y, acc0);
-        acc0 = fmaf((float)(signed char)((p0.y >> 16) & 0xFFu), b1.z, acc0);
-        acc0 = fmaf((float)(signed char)((p0.y >> 24) & 0xFFu), b1.w, acc0);
-        acc0 = fmaf((float)(signed char)(p0.z & 0xFFu), b2.x, acc0);
-        acc0 = fmaf((float)(signed char)((p0.z >> 8) & 0xFFu), b2.y, acc0);
-        acc0 = fmaf((float)(signed char)((p0.z >> 16) & 0xFFu), b2.z, acc0);
-        acc0 = fmaf((float)(signed char)((p0.z >> 24) & 0xFFu), b2.w, acc0);
-        acc0 = fmaf((float)(signed char)(p0.w & 0xFFu), b3.x, acc0);
-        acc0 = fmaf((float)(signed char)((p0.w >> 8) & 0xFFu), b3.y, acc0);
-        acc0 = fmaf((float)(signed char)((p0.w >> 16) & 0xFFu), b3.z, acc0);
-        acc0 = fmaf((float)(signed char)((p0.w >> 24) & 0xFFu), b3.w, acc0);
+        float acc0 = eos_dec_q8_dot4(p0.x, __ldg(x4 + xb + 0))
+                   + eos_dec_q8_dot4(p0.y, __ldg(x4 + xb + 1))
+                   + eos_dec_q8_dot4(p0.z, __ldg(x4 + xb + 2))
+                   + eos_dec_q8_dot4(p0.w, __ldg(x4 + xb + 3));
         sum0 = fmaf(acc0, s0, sum0);
 
         if (has1) {
             uint4 p1 = __ldg(row1 + i);
             float s1 = __ldg(sc1 + g);
-            float acc1 = (float)(signed char)(p1.x & 0xFFu) * b0.x;
-            acc1 = fmaf((float)(signed char)((p1.x >> 8) & 0xFFu), b0.y, acc1);
-            acc1 = fmaf((float)(signed char)((p1.x >> 16) & 0xFFu), b0.z, acc1);
-            acc1 = fmaf((float)(signed char)((p1.x >> 24) & 0xFFu), b0.w, acc1);
-            acc1 = fmaf((float)(signed char)(p1.y & 0xFFu), b1.x, acc1);
-            acc1 = fmaf((float)(signed char)((p1.y >> 8) & 0xFFu), b1.y, acc1);
-            acc1 = fmaf((float)(signed char)((p1.y >> 16) & 0xFFu), b1.z, acc1);
-            acc1 = fmaf((float)(signed char)((p1.y >> 24) & 0xFFu), b1.w, acc1);
-            acc1 = fmaf((float)(signed char)(p1.z & 0xFFu), b2.x, acc1);
-            acc1 = fmaf((float)(signed char)((p1.z >> 8) & 0xFFu), b2.y, acc1);
-            acc1 = fmaf((float)(signed char)((p1.z >> 16) & 0xFFu), b2.z, acc1);
-            acc1 = fmaf((float)(signed char)((p1.z >> 24) & 0xFFu), b2.w, acc1);
-            acc1 = fmaf((float)(signed char)(p1.w & 0xFFu), b3.x, acc1);
-            acc1 = fmaf((float)(signed char)((p1.w >> 8) & 0xFFu), b3.y, acc1);
-            acc1 = fmaf((float)(signed char)((p1.w >> 16) & 0xFFu), b3.z, acc1);
-            acc1 = fmaf((float)(signed char)((p1.w >> 24) & 0xFFu), b3.w, acc1);
+            float acc1 = eos_dec_q8_dot4(p1.x, __ldg(x4 + xb + 0))
+                       + eos_dec_q8_dot4(p1.y, __ldg(x4 + xb + 1))
+                       + eos_dec_q8_dot4(p1.z, __ldg(x4 + xb + 2))
+                       + eos_dec_q8_dot4(p1.w, __ldg(x4 + xb + 3));
             sum1 = fmaf(acc1, s1, sum1);
         }
     }
@@ -845,6 +932,1037 @@ extern "C" __global__ void eos_dec_gemv_q4(
             sum += bias[r];
         }
         out[r] = sum;
+    }
+}
+
+// 2-rows-per-warp Q4 GEMV reusing x in registers for large output projections
+// (e.g. k/v/q/gate/up/LM head). Caller guarantees cols%16==0, power-of-2
+// groupSize>=16, 4-byte alignment of W, and 16-byte alignment of x.
+// Uses uint4 (32 cols/iter) when cols%32==0, groupSize>=32, and W is 16-byte aligned;
+// otherwise uses uint2 (16 cols/iter) when 8-byte aligned or 2x uint32 loads.
+static __device__ __forceinline__ float eos_dec_q4_dot8(unsigned int packed, float4 xa, float4 xb) {
+    float acc = (float)((int)(packed & 0x0Fu) - 8) * xa.x;
+    acc = fmaf((float)((int)((packed >> 4) & 0x0Fu) - 8), xa.y, acc);
+    acc = fmaf((float)((int)((packed >> 8) & 0x0Fu) - 8), xa.z, acc);
+    acc = fmaf((float)((int)((packed >> 12) & 0x0Fu) - 8), xa.w, acc);
+    acc = fmaf((float)((int)((packed >> 16) & 0x0Fu) - 8), xb.x, acc);
+    acc = fmaf((float)((int)((packed >> 20) & 0x0Fu) - 8), xb.y, acc);
+    acc = fmaf((float)((int)((packed >> 24) & 0x0Fu) - 8), xb.z, acc);
+    acc = fmaf((float)((int)((packed >> 28) & 0x0Fu) - 8), xb.w, acc);
+    return acc;
+}
+
+extern "C" __global__ void eos_dec_gemv_q4_2row(
+    const unsigned char* __restrict__ W,
+    const float* __restrict__ scales,
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int rows,
+    int cols,
+    int groupSize
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r0 = (int)blockIdx.x * 8 + warpId * 2;
+    if (r0 >= rows) return;
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+
+    int bytesPerRow = (cols + 1) >> 1;
+    int groupsPerRow = (cols + groupSize - 1) / groupSize;
+    const unsigned char* rptr0 = W + (size_t)r0 * (size_t)bytesPerRow;
+    const unsigned char* rptr1 = has1 ? (W + (size_t)r1 * (size_t)bytesPerRow) : rptr0;
+    const float* sc0 = scales + (size_t)r0 * (size_t)groupsPerRow;
+    const float* sc1 = has1 ? (scales + (size_t)r1 * (size_t)groupsPerRow) : sc0;
+    const float4* x4 = (const float4*)x;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    if ((cols & 31) == 0 && groupSize >= 32 && ((((unsigned long long)W) & 15ULL) == 0ULL)) {
+        const uint4* row0 = (const uint4*)rptr0;
+        const uint4* row1 = (const uint4*)rptr1;
+        int cols32 = cols >> 5;
+        int gShift = __ffs(groupSize) - 6;
+        for (int i = lane; i < cols32; i += 32) {
+            int xb = i << 3;
+            int g = i >> gShift;
+
+            uint4 p0 = __ldg(row0 + i);
+            float s0 = __ldg(sc0 + g);
+            float acc0 = eos_dec_q4_dot8(p0.x, __ldg(x4 + xb + 0), __ldg(x4 + xb + 1)) +
+                         eos_dec_q4_dot8(p0.y, __ldg(x4 + xb + 2), __ldg(x4 + xb + 3)) +
+                         eos_dec_q4_dot8(p0.z, __ldg(x4 + xb + 4), __ldg(x4 + xb + 5)) +
+                         eos_dec_q4_dot8(p0.w, __ldg(x4 + xb + 6), __ldg(x4 + xb + 7));
+            sum0 = fmaf(acc0, s0, sum0);
+
+            if (has1) {
+                uint4 p1 = __ldg(row1 + i);
+                float s1 = __ldg(sc1 + g);
+                float acc1 = eos_dec_q4_dot8(p1.x, __ldg(x4 + xb + 0), __ldg(x4 + xb + 1)) +
+                             eos_dec_q4_dot8(p1.y, __ldg(x4 + xb + 2), __ldg(x4 + xb + 3)) +
+                             eos_dec_q4_dot8(p1.z, __ldg(x4 + xb + 4), __ldg(x4 + xb + 5)) +
+                             eos_dec_q4_dot8(p1.w, __ldg(x4 + xb + 6), __ldg(x4 + xb + 7));
+                sum1 = fmaf(acc1, s1, sum1);
+            }
+        }
+    } else {
+        int cols16 = cols >> 4;
+        int gShift = __ffs(groupSize) - 5;
+        bool align8 = ((((unsigned long long)W) & 7ULL) == 0ULL);
+        const uint2* row0u2 = (const uint2*)rptr0;
+        const uint2* row1u2 = (const uint2*)rptr1;
+        const unsigned int* row0u32 = (const unsigned int*)rptr0;
+        const unsigned int* row1u32 = (const unsigned int*)rptr1;
+        for (int i = lane; i < cols16; i += 32) {
+            int xb = i << 2;
+            float4 b0 = __ldg(x4 + xb + 0);
+            float4 b1 = __ldg(x4 + xb + 1);
+            float4 b2 = __ldg(x4 + xb + 2);
+            float4 b3 = __ldg(x4 + xb + 3);
+            int g = i >> gShift;
+
+            unsigned int p0x, p0y;
+            if (align8) {
+                uint2 p0 = __ldg(row0u2 + i);
+                p0x = p0.x;
+                p0y = p0.y;
+            } else {
+                p0x = __ldg(row0u32 + (i << 1));
+                p0y = __ldg(row0u32 + (i << 1) + 1);
+            }
+            float s0 = __ldg(sc0 + g);
+            float acc0 = eos_dec_q4_dot8(p0x, b0, b1) + eos_dec_q4_dot8(p0y, b2, b3);
+            sum0 = fmaf(acc0, s0, sum0);
+
+            if (has1) {
+                unsigned int p1x, p1y;
+                if (align8) {
+                    uint2 p1 = __ldg(row1u2 + i);
+                    p1x = p1.x;
+                    p1y = p1.y;
+                } else {
+                    p1x = __ldg(row1u32 + (i << 1));
+                    p1y = __ldg(row1u32 + (i << 1) + 1);
+                }
+                float s1 = __ldg(sc1 + g);
+                float acc1 = eos_dec_q4_dot8(p1x, b0, b1) + eos_dec_q4_dot8(p1y, b2, b3);
+                sum1 = fmaf(acc1, s1, sum1);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, off);
+        sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, off);
+    }
+    if (lane == 0) {
+        if (bias != NULL) {
+            sum0 += __ldg(bias + r0);
+            if (has1) sum1 += __ldg(bias + r1);
+        }
+        out[r0] = sum0;
+        if (has1) out[r1] = sum1;
+    }
+}
+
+static __device__ __forceinline__ float eos_dec_q8_dot16(uint4 p, float4 b0, float4 b1, float4 b2, float4 b3) {
+    float acc = (float)(signed char)(p.x & 0xFFu) * b0.x;
+    acc = fmaf((float)(signed char)((p.x >> 8) & 0xFFu), b0.y, acc);
+    acc = fmaf((float)(signed char)((p.x >> 16) & 0xFFu), b0.z, acc);
+    acc = fmaf((float)(signed char)((p.x >> 24) & 0xFFu), b0.w, acc);
+    acc = fmaf((float)(signed char)(p.y & 0xFFu), b1.x, acc);
+    acc = fmaf((float)(signed char)((p.y >> 8) & 0xFFu), b1.y, acc);
+    acc = fmaf((float)(signed char)((p.y >> 16) & 0xFFu), b1.z, acc);
+    acc = fmaf((float)(signed char)((p.y >> 24) & 0xFFu), b1.w, acc);
+    acc = fmaf((float)(signed char)(p.z & 0xFFu), b2.x, acc);
+    acc = fmaf((float)(signed char)((p.z >> 8) & 0xFFu), b2.y, acc);
+    acc = fmaf((float)(signed char)((p.z >> 16) & 0xFFu), b2.z, acc);
+    acc = fmaf((float)(signed char)((p.z >> 24) & 0xFFu), b2.w, acc);
+    acc = fmaf((float)(signed char)(p.w & 0xFFu), b3.x, acc);
+    acc = fmaf((float)(signed char)((p.w >> 8) & 0xFFu), b3.y, acc);
+    acc = fmaf((float)(signed char)((p.w >> 16) & 0xFFu), b3.z, acc);
+    acc = fmaf((float)(signed char)((p.w >> 24) & 0xFFu), b3.w, acc);
+    return acc;
+}
+
+static __device__ __forceinline__ float eos_dec_warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+// Fused Gate+Up+SwiGLU 2-row Q8 GEMV: reads x once per group for both Gate and Up,
+// computes silu(gate)*up in registers, and writes directly to out.
+extern "C" __global__ void eos_dec_gemv_gate_up_swiglu_q8_2row(
+    const signed char* __restrict__ wGate,
+    const float* __restrict__ sGate,
+    const signed char* __restrict__ wUp,
+    const float* __restrict__ sUp,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols,
+    int groupSize
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r0 = (int)blockIdx.x * 8 + warpId * 2;
+    if (r0 >= rows) return;
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+
+    int groupsPerRow = (cols + groupSize - 1) / groupSize;
+    size_t rowOff0 = (size_t)r0 * (size_t)cols;
+    size_t rowOff1 = has1 ? ((size_t)r1 * (size_t)cols) : rowOff0;
+    size_t scOff0 = (size_t)r0 * (size_t)groupsPerRow;
+    size_t scOff1 = has1 ? ((size_t)r1 * (size_t)groupsPerRow) : scOff0;
+
+    const uint4* gRow0 = (const uint4*)(wGate + rowOff0);
+    const uint4* gRow1 = (const uint4*)(wGate + rowOff1);
+    const uint4* uRow0 = (const uint4*)(wUp + rowOff0);
+    const uint4* uRow1 = (const uint4*)(wUp + rowOff1);
+    const float* gSc0 = sGate + scOff0;
+    const float* gSc1 = sGate + scOff1;
+    const float* uSc0 = sUp + scOff0;
+    const float* uSc1 = sUp + scOff1;
+    const float4* x4 = (const float4*)x;
+    int cols16 = cols >> 4;
+    int gShift = __ffs(groupSize) - 5;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (int i = lane; i < cols16; i += 32) {
+        int xb = i << 2;
+        float4 b0 = __ldg(x4 + xb + 0);
+        float4 b1 = __ldg(x4 + xb + 1);
+        float4 b2 = __ldg(x4 + xb + 2);
+        float4 b3 = __ldg(x4 + xb + 3);
+        int g = i >> gShift;
+        g0 = fmaf(eos_dec_q8_dot16(__ldg(gRow0 + i), b0, b1, b2, b3), __ldg(gSc0 + g), g0);
+        u0 = fmaf(eos_dec_q8_dot16(__ldg(uRow0 + i), b0, b1, b2, b3), __ldg(uSc0 + g), u0);
+        if (has1) {
+            g1 = fmaf(eos_dec_q8_dot16(__ldg(gRow1 + i), b0, b1, b2, b3), __ldg(gSc1 + g), g1);
+            u1 = fmaf(eos_dec_q8_dot16(__ldg(uRow1 + i), b0, b1, b2, b3), __ldg(uSc1 + g), u1);
+        }
+    }
+    g0 = eos_dec_warp_sum(g0);
+    u0 = eos_dec_warp_sum(u0);
+    g1 = eos_dec_warp_sum(g1);
+    u1 = eos_dec_warp_sum(u1);
+    if (lane == 0) {
+        out[r0] = (g0 / (1.0f + expf(-g0))) * u0;
+        if (has1) out[r1] = (g1 / (1.0f + expf(-g1))) * u1;
+    }
+}
+
+// Fused Gate+Up+SwiGLU 2-row Q4 GEMV.
+extern "C" __global__ void eos_dec_gemv_gate_up_swiglu_q4_2row(
+    const unsigned char* __restrict__ wGate,
+    const float* __restrict__ sGate,
+    const unsigned char* __restrict__ wUp,
+    const float* __restrict__ sUp,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols,
+    int groupSize
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r0 = (int)blockIdx.x * 8 + warpId * 2;
+    if (r0 >= rows) return;
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+
+    int bytesPerRow = (cols + 1) >> 1;
+    int groupsPerRow = (cols + groupSize - 1) / groupSize;
+    size_t rowOff0 = (size_t)r0 * (size_t)bytesPerRow;
+    size_t rowOff1 = has1 ? ((size_t)r1 * (size_t)bytesPerRow) : rowOff0;
+    size_t scOff0 = (size_t)r0 * (size_t)groupsPerRow;
+    size_t scOff1 = has1 ? ((size_t)r1 * (size_t)groupsPerRow) : scOff0;
+
+    const unsigned char* gPtr0 = wGate + rowOff0;
+    const unsigned char* gPtr1 = wGate + rowOff1;
+    const unsigned char* uPtr0 = wUp + rowOff0;
+    const unsigned char* uPtr1 = wUp + rowOff1;
+    const float* gSc0 = sGate + scOff0;
+    const float* gSc1 = sGate + scOff1;
+    const float* uSc0 = sUp + scOff0;
+    const float* uSc1 = sUp + scOff1;
+    const float4* x4 = (const float4*)x;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    if ((cols & 31) == 0 && groupSize >= 32 && ((((unsigned long long)wGate | (unsigned long long)wUp) & 15ULL) == 0ULL)) {
+        const uint4* gRow0 = (const uint4*)gPtr0;
+        const uint4* gRow1 = (const uint4*)gPtr1;
+        const uint4* uRow0 = (const uint4*)uPtr0;
+        const uint4* uRow1 = (const uint4*)uPtr1;
+        int cols32 = cols >> 5;
+        int gShift = __ffs(groupSize) - 6;
+        for (int i = lane; i < cols32; i += 32) {
+            int xb = i << 3;
+            float4 b0 = __ldg(x4 + xb + 0);
+            float4 b1 = __ldg(x4 + xb + 1);
+            float4 b2 = __ldg(x4 + xb + 2);
+            float4 b3 = __ldg(x4 + xb + 3);
+            float4 b4 = __ldg(x4 + xb + 4);
+            float4 b5 = __ldg(x4 + xb + 5);
+            float4 b6 = __ldg(x4 + xb + 6);
+            float4 b7 = __ldg(x4 + xb + 7);
+            int g = i >> gShift;
+            {
+                uint4 p = __ldg(gRow0 + i);
+                float acc = eos_dec_q4_dot8(p.x, b0, b1) + eos_dec_q4_dot8(p.y, b2, b3) +
+                            eos_dec_q4_dot8(p.z, b4, b5) + eos_dec_q4_dot8(p.w, b6, b7);
+                g0 = fmaf(acc, __ldg(gSc0 + g), g0);
+            }
+            {
+                uint4 p = __ldg(uRow0 + i);
+                float acc = eos_dec_q4_dot8(p.x, b0, b1) + eos_dec_q4_dot8(p.y, b2, b3) +
+                            eos_dec_q4_dot8(p.z, b4, b5) + eos_dec_q4_dot8(p.w, b6, b7);
+                u0 = fmaf(acc, __ldg(uSc0 + g), u0);
+            }
+            if (has1) {
+                {
+                    uint4 p = __ldg(gRow1 + i);
+                    float acc = eos_dec_q4_dot8(p.x, b0, b1) + eos_dec_q4_dot8(p.y, b2, b3) +
+                                eos_dec_q4_dot8(p.z, b4, b5) + eos_dec_q4_dot8(p.w, b6, b7);
+                    g1 = fmaf(acc, __ldg(gSc1 + g), g1);
+                }
+                {
+                    uint4 p = __ldg(uRow1 + i);
+                    float acc = eos_dec_q4_dot8(p.x, b0, b1) + eos_dec_q4_dot8(p.y, b2, b3) +
+                                eos_dec_q4_dot8(p.z, b4, b5) + eos_dec_q4_dot8(p.w, b6, b7);
+                    u1 = fmaf(acc, __ldg(uSc1 + g), u1);
+                }
+            }
+        }
+    } else {
+        int cols16 = cols >> 4;
+        int gShift = __ffs(groupSize) - 5;
+        bool align8 = ((((unsigned long long)wGate | (unsigned long long)wUp) & 7ULL) == 0ULL);
+        for (int i = lane; i < cols16; i += 32) {
+            int xb = i << 2;
+            float4 b0 = __ldg(x4 + xb + 0);
+            float4 b1 = __ldg(x4 + xb + 1);
+            float4 b2 = __ldg(x4 + xb + 2);
+            float4 b3 = __ldg(x4 + xb + 3);
+            int g = i >> gShift;
+            unsigned int px, py;
+            if (align8) {
+                uint2 p = __ldg(((const uint2*)gPtr0) + i); px = p.x; py = p.y;
+            } else {
+                const unsigned int* p = (const unsigned int*)gPtr0;
+                px = __ldg(p + (i << 1)); py = __ldg(p + (i << 1) + 1);
+            }
+            g0 = fmaf(eos_dec_q4_dot8(px, b0, b1) + eos_dec_q4_dot8(py, b2, b3), __ldg(gSc0 + g), g0);
+            if (align8) {
+                uint2 p = __ldg(((const uint2*)uPtr0) + i); px = p.x; py = p.y;
+            } else {
+                const unsigned int* p = (const unsigned int*)uPtr0;
+                px = __ldg(p + (i << 1)); py = __ldg(p + (i << 1) + 1);
+            }
+            u0 = fmaf(eos_dec_q4_dot8(px, b0, b1) + eos_dec_q4_dot8(py, b2, b3), __ldg(uSc0 + g), u0);
+            if (has1) {
+                if (align8) {
+                    uint2 p = __ldg(((const uint2*)gPtr1) + i); px = p.x; py = p.y;
+                } else {
+                    const unsigned int* p = (const unsigned int*)gPtr1;
+                    px = __ldg(p + (i << 1)); py = __ldg(p + (i << 1) + 1);
+                }
+                g1 = fmaf(eos_dec_q4_dot8(px, b0, b1) + eos_dec_q4_dot8(py, b2, b3), __ldg(gSc1 + g), g1);
+                if (align8) {
+                    uint2 p = __ldg(((const uint2*)uPtr1) + i); px = p.x; py = p.y;
+                } else {
+                    const unsigned int* p = (const unsigned int*)uPtr1;
+                    px = __ldg(p + (i << 1)); py = __ldg(p + (i << 1) + 1);
+                }
+                u1 = fmaf(eos_dec_q4_dot8(px, b0, b1) + eos_dec_q4_dot8(py, b2, b3), __ldg(uSc1 + g), u1);
+            }
+        }
+    }
+    g0 = eos_dec_warp_sum(g0);
+    u0 = eos_dec_warp_sum(u0);
+    g1 = eos_dec_warp_sum(g1);
+    u1 = eos_dec_warp_sum(u1);
+    if (lane == 0) {
+        out[r0] = (g0 / (1.0f + expf(-g0))) * u0;
+        if (has1) out[r1] = (g1 / (1.0f + expf(-g1))) * u1;
+    }
+}
+
+// Fused QKV 3-matrix 2-row Q8 GEMV spanning qDim + 2*kvDim.
+// Caller guarantees qDim and kvDim are even so no warp pair straddles a matrix boundary.
+extern "C" __global__ void eos_dec_gemv_qkv_q8_2row(
+    const signed char* __restrict__ wQ,
+    const float* __restrict__ sQ,
+    const float* __restrict__ bQ,
+    const signed char* __restrict__ wK,
+    const float* __restrict__ sK,
+    const float* __restrict__ bK,
+    const signed char* __restrict__ wV,
+    const float* __restrict__ sV,
+    const float* __restrict__ bV,
+    const float* __restrict__ x,
+    float* __restrict__ outQ,
+    float* __restrict__ outK,
+    float* __restrict__ outV,
+    int qDim,
+    int kvDim,
+    int cols,
+    int groupSize
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int gr0 = (int)blockIdx.x * 8 + warpId * 2;
+    int totalRows = qDim + 2 * kvDim;
+    if (gr0 >= totalRows) return;
+
+    const signed char* W;
+    const float* scales;
+    const float* bias;
+    float* out;
+    int r0, rows;
+    if (gr0 < qDim) {
+        W = wQ; scales = sQ; bias = bQ; out = outQ; r0 = gr0; rows = qDim;
+    } else if (gr0 < qDim + kvDim) {
+        W = wK; scales = sK; bias = bK; out = outK; r0 = gr0 - qDim; rows = kvDim;
+    } else {
+        W = wV; scales = sV; bias = bV; out = outV; r0 = gr0 - qDim - kvDim; rows = kvDim;
+    }
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+
+    int groupsPerRow = (cols + groupSize - 1) / groupSize;
+    const uint4* row0 = (const uint4*)(W + (size_t)r0 * (size_t)cols);
+    const uint4* row1 = has1 ? (const uint4*)(W + (size_t)r1 * (size_t)cols) : row0;
+    const float* sc0 = scales + (size_t)r0 * (size_t)groupsPerRow;
+    const float* sc1 = has1 ? (scales + (size_t)r1 * (size_t)groupsPerRow) : sc0;
+    const float4* x4 = (const float4*)x;
+    int cols16 = cols >> 4;
+    int gShift = __ffs(groupSize) - 5;
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int i = lane; i < cols16; i += 32) {
+        int xb = i << 2;
+        float4 b0 = __ldg(x4 + xb + 0);
+        float4 b1 = __ldg(x4 + xb + 1);
+        float4 b2 = __ldg(x4 + xb + 2);
+        float4 b3 = __ldg(x4 + xb + 3);
+        int g = i >> gShift;
+        sum0 = fmaf(eos_dec_q8_dot16(__ldg(row0 + i), b0, b1, b2, b3), __ldg(sc0 + g), sum0);
+        if (has1) {
+            sum1 = fmaf(eos_dec_q8_dot16(__ldg(row1 + i), b0, b1, b2, b3), __ldg(sc1 + g), sum1);
+        }
+    }
+    sum0 = eos_dec_warp_sum(sum0);
+    sum1 = eos_dec_warp_sum(sum1);
+    if (lane == 0) {
+        if (bias != NULL) {
+            sum0 += __ldg(bias + r0);
+            if (has1) sum1 += __ldg(bias + r1);
+        }
+        out[r0] = sum0;
+        if (has1) out[r1] = sum1;
+    }
+}
+
+// Fused QKV 3-matrix 2-row Q4 GEMV spanning qDim + 2*kvDim.
+extern "C" __global__ void eos_dec_gemv_qkv_q4_2row(
+    const unsigned char* __restrict__ wQ,
+    const float* __restrict__ sQ,
+    const float* __restrict__ bQ,
+    const unsigned char* __restrict__ wK,
+    const float* __restrict__ sK,
+    const float* __restrict__ bK,
+    const unsigned char* __restrict__ wV,
+    const float* __restrict__ sV,
+    const float* __restrict__ bV,
+    const float* __restrict__ x,
+    float* __restrict__ outQ,
+    float* __restrict__ outK,
+    float* __restrict__ outV,
+    int qDim,
+    int kvDim,
+    int cols,
+    int groupSize
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int gr0 = (int)blockIdx.x * 8 + warpId * 2;
+    int totalRows = qDim + 2 * kvDim;
+    if (gr0 >= totalRows) return;
+
+    const unsigned char* W;
+    const float* scales;
+    const float* bias;
+    float* out;
+    int r0, rows;
+    if (gr0 < qDim) {
+        W = wQ; scales = sQ; bias = bQ; out = outQ; r0 = gr0; rows = qDim;
+    } else if (gr0 < qDim + kvDim) {
+        W = wK; scales = sK; bias = bK; out = outK; r0 = gr0 - qDim; rows = kvDim;
+    } else {
+        W = wV; scales = sV; bias = bV; out = outV; r0 = gr0 - qDim - kvDim; rows = kvDim;
+    }
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+
+    int bytesPerRow = (cols + 1) >> 1;
+    int groupsPerRow = (cols + groupSize - 1) / groupSize;
+    const unsigned char* rptr0 = W + (size_t)r0 * (size_t)bytesPerRow;
+    const unsigned char* rptr1 = has1 ? (W + (size_t)r1 * (size_t)bytesPerRow) : rptr0;
+    const float* sc0 = scales + (size_t)r0 * (size_t)groupsPerRow;
+    const float* sc1 = has1 ? (scales + (size_t)r1 * (size_t)groupsPerRow) : sc0;
+    const float4* x4 = (const float4*)x;
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    if ((cols & 31) == 0 && groupSize >= 32 && ((((unsigned long long)W) & 15ULL) == 0ULL)) {
+        const uint4* row0 = (const uint4*)rptr0;
+        const uint4* row1 = (const uint4*)rptr1;
+        int cols32 = cols >> 5;
+        int gShift = __ffs(groupSize) - 6;
+        for (int i = lane; i < cols32; i += 32) {
+            int xb = i << 3;
+            int g = i >> gShift;
+            uint4 p0 = __ldg(row0 + i);
+            float acc0 = eos_dec_q4_dot8(p0.x, __ldg(x4 + xb + 0), __ldg(x4 + xb + 1)) +
+                         eos_dec_q4_dot8(p0.y, __ldg(x4 + xb + 2), __ldg(x4 + xb + 3)) +
+                         eos_dec_q4_dot8(p0.z, __ldg(x4 + xb + 4), __ldg(x4 + xb + 5)) +
+                         eos_dec_q4_dot8(p0.w, __ldg(x4 + xb + 6), __ldg(x4 + xb + 7));
+            sum0 = fmaf(acc0, __ldg(sc0 + g), sum0);
+            if (has1) {
+                uint4 p1 = __ldg(row1 + i);
+                float acc1 = eos_dec_q4_dot8(p1.x, __ldg(x4 + xb + 0), __ldg(x4 + xb + 1)) +
+                             eos_dec_q4_dot8(p1.y, __ldg(x4 + xb + 2), __ldg(x4 + xb + 3)) +
+                             eos_dec_q4_dot8(p1.z, __ldg(x4 + xb + 4), __ldg(x4 + xb + 5)) +
+                             eos_dec_q4_dot8(p1.w, __ldg(x4 + xb + 6), __ldg(x4 + xb + 7));
+                sum1 = fmaf(acc1, __ldg(sc1 + g), sum1);
+            }
+        }
+    } else {
+        int cols16 = cols >> 4;
+        int gShift = __ffs(groupSize) - 5;
+        bool align8 = ((((unsigned long long)W) & 7ULL) == 0ULL);
+        for (int i = lane; i < cols16; i += 32) {
+            int xb = i << 2;
+            float4 b0 = __ldg(x4 + xb + 0);
+            float4 b1 = __ldg(x4 + xb + 1);
+            float4 b2 = __ldg(x4 + xb + 2);
+            float4 b3 = __ldg(x4 + xb + 3);
+            int g = i >> gShift;
+            unsigned int px, py;
+            if (align8) {
+                uint2 p = __ldg(((const uint2*)rptr0) + i); px = p.x; py = p.y;
+            } else {
+                const unsigned int* p = (const unsigned int*)rptr0;
+                px = __ldg(p + (i << 1)); py = __ldg(p + (i << 1) + 1);
+            }
+            sum0 = fmaf(eos_dec_q4_dot8(px, b0, b1) + eos_dec_q4_dot8(py, b2, b3), __ldg(sc0 + g), sum0);
+            if (has1) {
+                if (align8) {
+                    uint2 p = __ldg(((const uint2*)rptr1) + i); px = p.x; py = p.y;
+                } else {
+                    const unsigned int* p = (const unsigned int*)rptr1;
+                    px = __ldg(p + (i << 1)); py = __ldg(p + (i << 1) + 1);
+                }
+                sum1 = fmaf(eos_dec_q4_dot8(px, b0, b1) + eos_dec_q4_dot8(py, b2, b3), __ldg(sc1 + g), sum1);
+            }
+        }
+    }
+    sum0 = eos_dec_warp_sum(sum0);
+    sum1 = eos_dec_warp_sum(sum1);
+    if (lane == 0) {
+        if (bias != NULL) {
+            sum0 += __ldg(bias + r0);
+            if (has1) sum1 += __ldg(bias + r1);
+        }
+        out[r0] = sum0;
+        if (has1) out[r1] = sum1;
+    }
+}
+
+// Single-block fused residual add + RMSNorm for T=1 decode:
+// x[i] += delta[i]; outNorm[i] = x[i] * rsqrt(mean(x^2) + eps) * normW[i].
+extern "C" __global__ void eos_dec_add_rmsnorm_f32(
+    float* __restrict__ x,
+    const float* __restrict__ delta,
+    const float* __restrict__ normW,
+    float* __restrict__ outNorm,
+    int C,
+    float eps
+) {
+    int tid = (int)threadIdx.x;
+    int warpId = tid >> 5;
+    int lane = tid & 31;
+
+    float vsum = 0.0f;
+    bool vec4 = ((C & 3) == 0) &&
+                ((((unsigned long long)x | (unsigned long long)delta | (unsigned long long)normW | (unsigned long long)outNorm) & 15ULL) == 0ULL);
+    if (vec4) {
+        float4* x4 = (float4*)x;
+        const float4* d4 = (const float4*)delta;
+        int C4 = C >> 2;
+        for (int i = tid; i < C4; i += 256) {
+            float4 xv = x4[i];
+            float4 dv = __ldg(d4 + i);
+            float4 s;
+            s.x = xv.x + dv.x;
+            s.y = xv.y + dv.y;
+            s.z = xv.z + dv.z;
+            s.w = xv.w + dv.w;
+            x4[i] = s;
+            vsum = fmaf(s.x, s.x, vsum);
+            vsum = fmaf(s.y, s.y, vsum);
+            vsum = fmaf(s.z, s.z, vsum);
+            vsum = fmaf(s.w, s.w, vsum);
+        }
+    } else {
+        for (int c = tid; c < C; c += 256) {
+            float v = x[c] + delta[c];
+            x[c] = v;
+            vsum = fmaf(v, v, vsum);
+        }
+    }
+    vsum = eos_dec_warp_sum(vsum);
+    __shared__ float sWarp[8];
+    if (lane == 0) sWarp[warpId] = vsum;
+    __syncthreads();
+    if (warpId == 0) {
+        float val = (lane < 8) ? sWarp[lane] : 0.0f;
+        val = eos_dec_warp_sum(val);
+        if (lane == 0) sWarp[0] = rsqrtf(val / (float)C + eps);
+    }
+    __syncthreads();
+    float invRms = sWarp[0];
+    if (vec4) {
+        const float4* x4 = (const float4*)x;
+        const float4* w4 = (const float4*)normW;
+        float4* o4 = (float4*)outNorm;
+        int C4 = C >> 2;
+        for (int i = tid; i < C4; i += 256) {
+            float4 v = x4[i];
+            float4 g = __ldg(w4 + i);
+            float4 r;
+            r.x = v.x * invRms * g.x;
+            r.y = v.y * invRms * g.y;
+            r.z = v.z * invRms * g.z;
+            r.w = v.w * invRms * g.w;
+            o4[i] = r;
+        }
+    } else {
+        for (int c = tid; c < C; c += 256) {
+            outNorm[c] = x[c] * invRms * __ldg(normW + c);
+        }
+    }
+}
+
+// Warp-level Q4 activation quantizer: 1 warp per group of 64 floats.
+// Splits even/odd indices into signed int8 xe/xo so Q4 nibbles multiply with 2 masks + __dp4a.
+static __device__ __forceinline__ void eos_dec_quant_group64_q4(
+    const float* __restrict__ src,
+    signed char* __restrict__ xe,
+    signed char* __restrict__ xo,
+    float* __restrict__ xs,
+    float* __restrict__ xsum32,
+    int g,
+    int lane
+) {
+    int base = (g << 6) + (lane << 1);
+    float2 v = __ldg((const float2*)(src + base));
+    float av = fmaxf(fabsf(v.x), fabsf(v.y));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+    }
+    float s = av * (1.0f / 127.0f);
+    float invS = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    float sv = v.x + v.y;
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        sv += __shfl_xor_sync(0xFFFFFFFFu, sv, off);
+    }
+    if ((lane & 15) == 0) {
+        xsum32[(g << 1) + (lane >> 4)] = 8.0f * sv;
+    }
+    if (lane == 0) {
+        xs[g] = s;
+    }
+    int qe = __float2int_rn(v.x * invS);
+    int qo = __float2int_rn(v.y * invS);
+    if (qe > 127) qe = 127; else if (qe < -127) qe = -127;
+    if (qo > 127) qo = 127; else if (qo < -127) qo = -127;
+    xe[(g << 5) + lane] = (signed char)qe;
+    xo[(g << 5) + lane] = (signed char)qo;
+}
+
+extern "C" __global__ void eos_dec_quant_x_q4_64(
+    const float* __restrict__ x,
+    signed char* __restrict__ xe,
+    signed char* __restrict__ xo,
+    float* __restrict__ xs,
+    float* __restrict__ xsum32,
+    int cols
+) {
+    int g = (int)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
+    if ((g << 6) >= cols) return;
+    eos_dec_quant_group64_q4(x, xe, xo, xs, xsum32, g, (int)(threadIdx.x & 31));
+}
+
+extern "C" __global__ void eos_dec_add_rmsnorm_q4_f32(
+    float* __restrict__ x,
+    const float* __restrict__ delta,
+    const float* __restrict__ normW,
+    float* __restrict__ outNorm,
+    signed char* __restrict__ xe,
+    signed char* __restrict__ xo,
+    float* __restrict__ xs,
+    float* __restrict__ xsum32,
+    int C,
+    float eps
+) {
+    int tid = (int)threadIdx.x;
+    int warpId = tid >> 5;
+    int lane = tid & 31;
+
+    float vsum = 0.0f;
+    float4* x4 = (float4*)x;
+    const float4* d4 = (const float4*)delta;
+    int C4 = C >> 2;
+    for (int i = tid; i < C4; i += 256) {
+        float4 xv = x4[i];
+        float4 dv = __ldg(d4 + i);
+        float4 s;
+        s.x = xv.x + dv.x;
+        s.y = xv.y + dv.y;
+        s.z = xv.z + dv.z;
+        s.w = xv.w + dv.w;
+        x4[i] = s;
+        vsum = fmaf(s.x, s.x, vsum);
+        vsum = fmaf(s.y, s.y, vsum);
+        vsum = fmaf(s.z, s.z, vsum);
+        vsum = fmaf(s.w, s.w, vsum);
+    }
+    vsum = eos_dec_warp_sum(vsum);
+    __shared__ float sWarp[8];
+    if (lane == 0) sWarp[warpId] = vsum;
+    __syncthreads();
+    if (warpId == 0) {
+        float val = (lane < 8) ? sWarp[lane] : 0.0f;
+        val = eos_dec_warp_sum(val);
+        if (lane == 0) sWarp[0] = rsqrtf(val / (float)C + eps);
+    }
+    __syncthreads();
+    float invRms = sWarp[0];
+    const float4* w4 = (const float4*)normW;
+    float4* o4 = (float4*)outNorm;
+    for (int i = tid; i < C4; i += 256) {
+        float4 v = x4[i];
+        float4 g = __ldg(w4 + i);
+        float4 r;
+        r.x = v.x * invRms * g.x;
+        r.y = v.y * invRms * g.y;
+        r.z = v.z * invRms * g.z;
+        r.w = v.w * invRms * g.w;
+        o4[i] = r;
+    }
+    __syncthreads();
+    int nGroups = C >> 6;
+    for (int g = warpId; g < nGroups; g += 8) {
+        eos_dec_quant_group64_q4(outNorm, xe, xo, xs, xsum32, g, lane);
+    }
+}
+
+static __device__ __forceinline__ int eos_dec_q4_dp4a_32(uint4 p, int4 ev, int4 ov) {
+    int acc = __dp4a((int)(p.x & 0x0F0F0F0Fu), ev.x, 0);
+    acc = __dp4a((int)((p.x >> 4) & 0x0F0F0F0Fu), ov.x, acc);
+    acc = __dp4a((int)(p.y & 0x0F0F0F0Fu), ev.y, acc);
+    acc = __dp4a((int)((p.y >> 4) & 0x0F0F0F0Fu), ov.y, acc);
+    acc = __dp4a((int)(p.z & 0x0F0F0F0Fu), ev.z, acc);
+    acc = __dp4a((int)((p.z >> 4) & 0x0F0F0F0Fu), ov.z, acc);
+    acc = __dp4a((int)(p.w & 0x0F0F0F0Fu), ev.w, acc);
+    acc = __dp4a((int)((p.w >> 4) & 0x0F0F0F0Fu), ov.w, acc);
+    return acc;
+}
+
+// 1-row-per-warp Q4 DP4A GEMV (gs == 64, cols % 64 == 0, 128 threads/block = 4 rows/block).
+extern "C" __global__ void eos_dec_gemv_q4_dp4a(
+    const unsigned char* __restrict__ W,
+    const float* __restrict__ scales,
+    const int* __restrict__ xe,
+    const int* __restrict__ xo,
+    const float* __restrict__ xs,
+    const float* __restrict__ xsum32,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r = (int)blockIdx.x * 4 + warpId;
+    if (r >= rows) return;
+
+    int bpr = cols >> 1;
+    int gpr = cols >> 6;
+    const uint4* row = (const uint4*)(W + (size_t)r * (size_t)bpr);
+    const float* sc = scales + (size_t)r * (size_t)gpr;
+    const int4* xe4 = (const int4*)xe;
+    const int4* xo4 = (const int4*)xo;
+    int cols32 = cols >> 5;
+
+    float sum = 0.0f;
+    for (int i = lane; i < cols32; i += 32) {
+        int4 ev = __ldg(xe4 + i);
+        int4 ov = __ldg(xo4 + i);
+        int g = i >> 1;
+        int acc = eos_dec_q4_dp4a_32(__ldg(row + i), ev, ov);
+        sum = fmaf(fmaf((float)acc, __ldg(xs + g), -__ldg(xsum32 + i)), __ldg(sc + g), sum);
+    }
+    sum = eos_dec_warp_sum(sum);
+    if (lane == 0) {
+        if (bias != NULL) sum += __ldg(bias + r);
+        out[r] = sum;
+    }
+}
+
+// Fused QKV 2-row-per-warp Q4 DP4A GEMV (gs == 64, cols % 64 == 0, even qDim & kvDim).
+extern "C" __global__ void eos_dec_gemv_qkv_q4_dp4a(
+    const unsigned char* __restrict__ wQ,
+    const float* __restrict__ sQ,
+    const float* __restrict__ bQ,
+    const unsigned char* __restrict__ wK,
+    const float* __restrict__ sK,
+    const float* __restrict__ bK,
+    const unsigned char* __restrict__ wV,
+    const float* __restrict__ sV,
+    const float* __restrict__ bV,
+    const int* __restrict__ xe,
+    const int* __restrict__ xo,
+    const float* __restrict__ xs,
+    const float* __restrict__ xsum32,
+    float* __restrict__ outQ,
+    float* __restrict__ outK,
+    float* __restrict__ outV,
+    int qDim,
+    int kvDim,
+    int cols
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int gr0 = (int)blockIdx.x * 8 + warpId * 2;
+    int totalRows = qDim + 2 * kvDim;
+    if (gr0 >= totalRows) return;
+
+    const unsigned char* W;
+    const float* scales;
+    const float* bias;
+    float* out;
+    int r0, rows;
+    if (gr0 < qDim) {
+        W = wQ; scales = sQ; bias = bQ; out = outQ; r0 = gr0; rows = qDim;
+    } else if (gr0 < qDim + kvDim) {
+        W = wK; scales = sK; bias = bK; out = outK; r0 = gr0 - qDim; rows = kvDim;
+    } else {
+        W = wV; scales = sV; bias = bV; out = outV; r0 = gr0 - qDim - kvDim; rows = kvDim;
+    }
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+    int bpr = cols >> 1;
+    int gpr = cols >> 6;
+    const uint4* row0 = (const uint4*)(W + (size_t)r0 * (size_t)bpr);
+    const uint4* row1 = has1 ? (const uint4*)(W + (size_t)r1 * (size_t)bpr) : row0;
+    const float* sc0 = scales + (size_t)r0 * (size_t)gpr;
+    const float* sc1 = has1 ? (scales + (size_t)r1 * (size_t)gpr) : sc0;
+    const int4* xe4 = (const int4*)xe;
+    const int4* xo4 = (const int4*)xo;
+    int cols32 = cols >> 5;
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int i = lane; i < cols32; i += 32) {
+        int4 ev = __ldg(xe4 + i);
+        int4 ov = __ldg(xo4 + i);
+        int g = i >> 1;
+        float xsc = __ldg(xs + g);
+        float xb = __ldg(xsum32 + i);
+        float d0 = fmaf((float)eos_dec_q4_dp4a_32(__ldg(row0 + i), ev, ov), xsc, -xb);
+        sum0 = fmaf(d0, __ldg(sc0 + g), sum0);
+        if (has1) {
+            float d1 = fmaf((float)eos_dec_q4_dp4a_32(__ldg(row1 + i), ev, ov), xsc, -xb);
+            sum1 = fmaf(d1, __ldg(sc1 + g), sum1);
+        }
+    }
+    sum0 = eos_dec_warp_sum(sum0);
+    sum1 = eos_dec_warp_sum(sum1);
+    if (lane == 0) {
+        if (bias != NULL) {
+            sum0 += __ldg(bias + r0);
+            if (has1) sum1 += __ldg(bias + r1);
+        }
+        out[r0] = sum0;
+        if (has1) out[r1] = sum1;
+    }
+}
+
+// Fused Gate+Up+SwiGLU 2-row-per-warp Q4 DP4A GEMV (gs == 64, cols % 64 == 0).
+extern "C" __global__ void eos_dec_gemv_gate_up_swiglu_q4_dp4a(
+    const unsigned char* __restrict__ wGate,
+    const float* __restrict__ sGate,
+    const unsigned char* __restrict__ wUp,
+    const float* __restrict__ sUp,
+    const int* __restrict__ xe,
+    const int* __restrict__ xo,
+    const float* __restrict__ xs,
+    const float* __restrict__ xsum32,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r0 = (int)blockIdx.x * 8 + warpId * 2;
+    if (r0 >= rows) return;
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+    int bpr = cols >> 1;
+    int gpr = cols >> 6;
+    size_t rowOff0 = (size_t)r0 * (size_t)bpr;
+    size_t rowOff1 = has1 ? ((size_t)r1 * (size_t)bpr) : rowOff0;
+    size_t scOff0 = (size_t)r0 * (size_t)gpr;
+    size_t scOff1 = has1 ? ((size_t)r1 * (size_t)gpr) : scOff0;
+    const uint4* gRow0 = (const uint4*)(wGate + rowOff0);
+    const uint4* gRow1 = (const uint4*)(wGate + rowOff1);
+    const uint4* uRow0 = (const uint4*)(wUp + rowOff0);
+    const uint4* uRow1 = (const uint4*)(wUp + rowOff1);
+    const float* gSc0 = sGate + scOff0;
+    const float* gSc1 = sGate + scOff1;
+    const float* uSc0 = sUp + scOff0;
+    const float* uSc1 = sUp + scOff1;
+    const int4* xe4 = (const int4*)xe;
+    const int4* xo4 = (const int4*)xo;
+    int cols32 = cols >> 5;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (int i = lane; i < cols32; i += 32) {
+        int4 ev = __ldg(xe4 + i);
+        int4 ov = __ldg(xo4 + i);
+        int g = i >> 1;
+        float xsc = __ldg(xs + g);
+        float xb = __ldg(xsum32 + i);
+        g0 = fmaf(fmaf((float)eos_dec_q4_dp4a_32(__ldg(gRow0 + i), ev, ov), xsc, -xb), __ldg(gSc0 + g), g0);
+        u0 = fmaf(fmaf((float)eos_dec_q4_dp4a_32(__ldg(uRow0 + i), ev, ov), xsc, -xb), __ldg(uSc0 + g), u0);
+        if (has1) {
+            g1 = fmaf(fmaf((float)eos_dec_q4_dp4a_32(__ldg(gRow1 + i), ev, ov), xsc, -xb), __ldg(gSc1 + g), g1);
+            u1 = fmaf(fmaf((float)eos_dec_q4_dp4a_32(__ldg(uRow1 + i), ev, ov), xsc, -xb), __ldg(uSc1 + g), u1);
+        }
+    }
+    g0 = eos_dec_warp_sum(g0);
+    u0 = eos_dec_warp_sum(u0);
+    g1 = eos_dec_warp_sum(g1);
+    u1 = eos_dec_warp_sum(u1);
+    if (lane == 0) {
+        out[r0] = (g0 / (1.0f + expf(-g0))) * u0;
+        if (has1) out[r1] = (g1 / (1.0f + expf(-g1))) * u1;
+    }
+}
+
+// Fused per-head optional Q/K RMSNorm + NeoX RoPE at *posPtr + KV cache append for T=1 decode.
+// Grid: (numQHeads + numKVHeads + 3)/4, block: 128 (4 warps, 1 head/warp).
+// Supports even headDim <= 512.
+extern "C" __global__ void eos_dec_qknorm_rope_kv_f32(
+    float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ kCache,
+    float* __restrict__ vCache,
+    const float* __restrict__ qNorm,
+    const float* __restrict__ kNorm,
+    const float* __restrict__ cosTable,
+    const float* __restrict__ sinTable,
+    const int* __restrict__ posPtr,
+    int numQHeads,
+    int numKVHeads,
+    int headDim,
+    float eps
+) {
+    __shared__ float sBuf[4][512];
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int h = (int)blockIdx.x * 4 + warpId;
+    if (h >= numQHeads + numKVHeads) return;
+
+    int pos = posPtr[0];
+    int half = headDim >> 1;
+    const float* cs = cosTable + (size_t)pos * (size_t)half;
+    const float* sn = sinTable + (size_t)pos * (size_t)half;
+
+    if (h < numQHeads) {
+        float* qh = Q + (size_t)h * (size_t)headDim;
+        if (qNorm != NULL) {
+            float vsum = 0.0f;
+            for (int d = lane; d < headDim; d += 32) {
+                float v = qh[d];
+                vsum = fmaf(v, v, vsum);
+                sBuf[warpId][d] = v;
+            }
+            vsum = eos_dec_warp_sum(vsum);
+            float invRms = rsqrtf(vsum / (float)headDim + eps);
+            for (int d = lane; d < headDim; d += 32) {
+                sBuf[warpId][d] *= invRms * __ldg(qNorm + d);
+            }
+        } else {
+            for (int d = lane; d < headDim; d += 32) {
+                sBuf[warpId][d] = qh[d];
+            }
+        }
+        __syncwarp();
+        for (int i = lane; i < half; i += 32) {
+            float x0 = sBuf[warpId][i];
+            float x1 = sBuf[warpId][i + half];
+            float c = __ldg(cs + i);
+            float s = __ldg(sn + i);
+            qh[i] = x0 * c - x1 * s;
+            qh[i + half] = x0 * s + x1 * c;
+        }
+    } else {
+        int kh = h - numQHeads;
+        int kvDim = numKVHeads * headDim;
+        const float* kIn = K + (size_t)kh * (size_t)headDim;
+        const float* vIn = V + (size_t)kh * (size_t)headDim;
+        float* kDst = kCache + (size_t)pos * (size_t)kvDim + (size_t)kh * (size_t)headDim;
+        float* vDst = vCache + (size_t)pos * (size_t)kvDim + (size_t)kh * (size_t)headDim;
+        if (kNorm != NULL) {
+            float vsum = 0.0f;
+            for (int d = lane; d < headDim; d += 32) {
+                float v = kIn[d];
+                vsum = fmaf(v, v, vsum);
+                sBuf[warpId][d] = v;
+                vDst[d] = vIn[d];
+            }
+            vsum = eos_dec_warp_sum(vsum);
+            float invRms = rsqrtf(vsum / (float)headDim + eps);
+            for (int d = lane; d < headDim; d += 32) {
+                sBuf[warpId][d] *= invRms * __ldg(kNorm + d);
+            }
+        } else {
+            for (int d = lane; d < headDim; d += 32) {
+                sBuf[warpId][d] = kIn[d];
+                vDst[d] = vIn[d];
+            }
+        }
+        __syncwarp();
+        for (int i = lane; i < half; i += 32) {
+            float x0 = sBuf[warpId][i];
+            float x1 = sBuf[warpId][i + half];
+            float c = __ldg(cs + i);
+            float s = __ldg(sn + i);
+            kDst[i] = x0 * c - x1 * s;
+            kDst[i + half] = x0 * s + x1 * c;
+        }
     }
 }
 
@@ -1865,6 +2983,7 @@ const (
 	dikGemvQ8
 	dikGemvQ8TwoRow
 	dikGemvQ4
+	dikGemvQ4TwoRow
 	dikDequantQ8F32
 	dikDequantQ4F32
 	dikEmbedGatherQ8
@@ -1880,34 +2999,57 @@ const (
 	dikRoPEPosF32
 	dikKVAppendPosF32
 	dikAttnDecodePosF32
+	dikGemvGateUpSwiGLUQ8TwoRow
+	dikGemvGateUpSwiGLUQ4TwoRow
+	dikGemvQKVQ8TwoRow
+	dikGemvQKVQ4TwoRow
+	dikAddRMSNormF32
+	dikQKNormRoPEKVF32
+	dikQuantXQ464
+	dikAddRMSNormQ4F32
+	dikGemvQ4DP4A
+	dikGemvQKVQ4DP4A
+	dikGemvGateUpSwiGLUQ4DP4A
 	dikCount
 )
 
 var decInferKernelNames = []string{
-	dikAddBiasF32:       "eos_dec_add_bias_f32",
-	dikGemvF32:          "eos_dec_gemv_f32",
-	dikKVAppendF32:      "eos_dec_kv_append_f32",
-	dikAttnPrefillF32:   "eos_dec_attn_prefill_f32",
-	dikAttnDecodeF32:    "eos_dec_attn_decode_f32",
-	dikSoftcapF32:       "eos_dec_softcap_f32",
-	dikGemvQ8:           "eos_dec_gemv_q8",
-	dikGemvQ8TwoRow:     "eos_dec_gemv_q8_2row",
-	dikGemvQ4:           "eos_dec_gemv_q4",
-	dikDequantQ8F32:     "eos_dec_dequant_q8_f32",
-	dikDequantQ4F32:     "eos_dec_dequant_q4_f32",
-	dikEmbedGatherQ8:    "eos_dec_embed_gather_q8",
-	dikEmbedGatherQ4:    "eos_dec_embed_gather_q4",
-	dikLoRAGemvAF32:     "eos_dec_lora_gemv_a_f32",
-	dikLoRAGemvBAddF32:  "eos_dec_lora_gemv_b_add_f32",
-	dikLoRAGemvAQ4:      "eos_dec_lora_gemv_a_q4",
-	dikLoRAGemvBAddQ4:   "eos_dec_lora_gemv_b_add_q4",
-	dikTQKVAppend:       "eos_dec_tq_kv_append",
-	dikTQPrepareQ:       "eos_dec_tq_prepare_q",
-	dikAttnPrefillTQ:    "eos_dec_attn_prefill_tq",
-	dikAttnDecodeTQ:     "eos_dec_attn_decode_tq",
-	dikRoPEPosF32:       "eos_dec_rope_pos_f32",
-	dikKVAppendPosF32:   "eos_dec_kv_append_pos_f32",
-	dikAttnDecodePosF32: "eos_dec_attn_decode_pos_f32",
+	dikAddBiasF32:                "eos_dec_add_bias_f32",
+	dikGemvF32:                   "eos_dec_gemv_f32",
+	dikKVAppendF32:               "eos_dec_kv_append_f32",
+	dikAttnPrefillF32:            "eos_dec_attn_prefill_f32",
+	dikAttnDecodeF32:             "eos_dec_attn_decode_f32",
+	dikSoftcapF32:                "eos_dec_softcap_f32",
+	dikGemvQ8:                    "eos_dec_gemv_q8",
+	dikGemvQ8TwoRow:              "eos_dec_gemv_q8_2row",
+	dikGemvQ4:                    "eos_dec_gemv_q4",
+	dikGemvQ4TwoRow:              "eos_dec_gemv_q4_2row",
+	dikDequantQ8F32:              "eos_dec_dequant_q8_f32",
+	dikDequantQ4F32:              "eos_dec_dequant_q4_f32",
+	dikEmbedGatherQ8:             "eos_dec_embed_gather_q8",
+	dikEmbedGatherQ4:             "eos_dec_embed_gather_q4",
+	dikLoRAGemvAF32:              "eos_dec_lora_gemv_a_f32",
+	dikLoRAGemvBAddF32:           "eos_dec_lora_gemv_b_add_f32",
+	dikLoRAGemvAQ4:               "eos_dec_lora_gemv_a_q4",
+	dikLoRAGemvBAddQ4:            "eos_dec_lora_gemv_b_add_q4",
+	dikTQKVAppend:                "eos_dec_tq_kv_append",
+	dikTQPrepareQ:                "eos_dec_tq_prepare_q",
+	dikAttnPrefillTQ:             "eos_dec_attn_prefill_tq",
+	dikAttnDecodeTQ:              "eos_dec_attn_decode_tq",
+	dikRoPEPosF32:                "eos_dec_rope_pos_f32",
+	dikKVAppendPosF32:            "eos_dec_kv_append_pos_f32",
+	dikAttnDecodePosF32:          "eos_dec_attn_decode_pos_f32",
+	dikGemvGateUpSwiGLUQ8TwoRow:  "eos_dec_gemv_gate_up_swiglu_q8_2row",
+	dikGemvGateUpSwiGLUQ4TwoRow:  "eos_dec_gemv_gate_up_swiglu_q4_2row",
+	dikGemvQKVQ8TwoRow:           "eos_dec_gemv_qkv_q8_2row",
+	dikGemvQKVQ4TwoRow:           "eos_dec_gemv_qkv_q4_2row",
+	dikAddRMSNormF32:             "eos_dec_add_rmsnorm_f32",
+	dikQKNormRoPEKVF32:           "eos_dec_qknorm_rope_kv_f32",
+	dikQuantXQ464:                "eos_dec_quant_x_q4_64",
+	dikAddRMSNormQ4F32:           "eos_dec_add_rmsnorm_q4_f32",
+	dikGemvQ4DP4A:                "eos_dec_gemv_q4_dp4a",
+	dikGemvQKVQ4DP4A:             "eos_dec_gemv_qkv_q4_dp4a",
+	dikGemvGateUpSwiGLUQ4DP4A:    "eos_dec_gemv_gate_up_swiglu_q4_dp4a",
 }
 
 // FastDecoderConfig configures GPU inference for Llama / Qwen2 / Qwen3 / Looped-SWA decoders.
@@ -2119,6 +3261,7 @@ type FastDecoderKVCache struct {
 	decodeGraphScratchCap    int
 	decodeGraphRoPEMax       int
 	decodeGraphLogits        bool
+	decodeGraphEmbedInput    bool
 }
 
 // Reset clears sequence lengths while keeping GPU buffers allocated.
@@ -2203,6 +3346,70 @@ func (c *FastDecoderKVCache) SeqLen(layer int) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.seqLens[layer]
+}
+
+// Clone allocates a new dense KV cache with the same geometry and copies the
+// active KV slots [0..seqLen) per layer using device-to-device memcpy.
+func (c *FastDecoderKVCache) Clone() (*FastDecoderKVCache, error) {
+	if c == nil {
+		return nil, fmt.Errorf("nil FastDecoderKVCache")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tqEnabled {
+		return nil, fmt.Errorf("FastDecoderKVCache.Clone does not support TurboQuant caches")
+	}
+	if c.kCache == 0 || c.vCache == 0 || c.kernels == nil || c.parent == nil || c.parent.rt == nil || c.parent.rt.ptr == nil {
+		return nil, fmt.Errorf("FastDecoderKVCache is closed")
+	}
+	totalElems := c.logicalLayers * c.maxSeqLen * c.kvDim
+	kPtr, err := c.kernels.AllocF32(totalElems)
+	if err != nil {
+		return nil, fmt.Errorf("alloc cloned GPU kCache (%d floats): %w", totalElems, err)
+	}
+	vPtr, err := c.kernels.AllocF32(totalElems)
+	if err != nil {
+		c.kernels.Free(kPtr)
+		return nil, fmt.Errorf("alloc cloned GPU vCache (%d floats): %w", totalElems, err)
+	}
+	layerKVBytes := uint64(c.maxSeqLen) * uint64(c.kvDim) * 4
+	seqLensCopy := make([]int, len(c.seqLens))
+	copy(seqLensCopy, c.seqLens)
+	for l := 0; l < c.logicalLayers; l++ {
+		active := seqLensCopy[l]
+		if active <= 0 {
+			continue
+		}
+		activeBytes := C.size_t(uint64(active) * uint64(c.kvDim) * 4)
+		off := uint64(l) * layerKVBytes
+		var cErr *C.char
+		if C.eosDecMemcpyDtoD(c.parent.rt.ptr, C.CUdeviceptr(kPtr+off), C.CUdeviceptr(c.kCache+off), activeBytes, &cErr) != 0 {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			c.kernels.Free(kPtr)
+			c.kernels.Free(vPtr)
+			return nil, fmt.Errorf("clone kCache layer %d: %s", l, msg)
+		}
+		if C.eosDecMemcpyDtoD(c.parent.rt.ptr, C.CUdeviceptr(vPtr+off), C.CUdeviceptr(c.vCache+off), activeBytes, &cErr) != 0 {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			c.kernels.Free(kPtr)
+			c.kernels.Free(vPtr)
+			return nil, fmt.Errorf("clone vCache layer %d: %s", l, msg)
+		}
+	}
+	return &FastDecoderKVCache{
+		parent:        c.parent,
+		kernels:       c.kernels,
+		logicalLayers: c.logicalLayers,
+		numKVHeads:    c.numKVHeads,
+		headDim:       c.headDim,
+		maxSeqLen:     c.maxSeqLen,
+		kvDim:         c.kvDim,
+		seqLens:       seqLensCopy,
+		kCache:        kPtr,
+		vCache:        vPtr,
+	}, nil
 }
 
 type tqHostRound struct {
@@ -2764,6 +3971,22 @@ type FastDecoderCUDA struct {
 	dWScratchElems int
 	tokI32Buf      []int32
 
+	// Scratch buffers for Q4 DP4A quantized activations (gs == 64).
+	dQXE   uint64
+	dQXO   uint64
+	dQXS   uint64
+	dQXSum uint64
+	dQXCap int
+
+	// Pinned host staging buffers for genuinely async HtoD/DtoH DMA.
+	hEmbeds      unsafe.Pointer
+	hEmbedsBytes int
+	hPos         unsafe.Pointer
+	hLogits      unsafe.Pointer
+	hLogitsBytes int
+	hHidden      unsafe.Pointer
+	hHiddenBytes int
+
 	activeLoRAs   []fastDecoderLoRAAdapterGPU
 	loraGen       uint64
 	loraSlabPtr   uint64
@@ -2878,7 +4101,13 @@ func uploadLinearWeightCUDA(rt *deviceRuntime, kernels *FastKernels, w FastDecod
 	}
 }
 
+func isEmptyLinearWeight(w FastDecoderLinearWeight) bool {
+	return w.Rows == 0 && w.Cols == 0 && len(w.F32) == 0 && len(w.Q8) == 0 && len(w.Q4) == 0
+}
+
 // NewFastDecoderCUDA uploads decoder weights to GPU and compiles inference kernels.
+// embedTokens and/or lmHead may be empty when running in embedding-input mode via
+// ForwardEmbeddings.
 func NewFastDecoderCUDA(
 	cfg FastDecoderConfig,
 	embedTokens FastDecoderLinearWeight,
@@ -2886,8 +4115,16 @@ func NewFastDecoderCUDA(
 	finalNorm []float32,
 	lmHead FastDecoderLinearWeight,
 ) (*FastDecoderCUDA, error) {
-	if cfg.VocabSize <= 0 || cfg.HiddenSize <= 0 || cfg.IntermediateSize <= 0 || cfg.NumHiddenLayers <= 0 || cfg.NumAttentionHeads <= 0 {
+	hasEmbed := !isEmptyLinearWeight(embedTokens)
+	hasLMHead := !isEmptyLinearWeight(lmHead)
+	if cfg.HiddenSize <= 0 || cfg.IntermediateSize <= 0 || cfg.NumHiddenLayers <= 0 || cfg.NumAttentionHeads <= 0 {
 		return nil, fmt.Errorf("invalid FastDecoderConfig dimensions")
+	}
+	if (hasEmbed || hasLMHead) && cfg.VocabSize <= 0 {
+		return nil, fmt.Errorf("invalid FastDecoderConfig VocabSize=%d", cfg.VocabSize)
+	}
+	if cfg.TieWordEmbeddings && !hasEmbed {
+		return nil, fmt.Errorf("TieWordEmbeddings requires non-empty embedTokens")
 	}
 	if cfg.NumKeyValueHeads <= 0 {
 		cfg.NumKeyValueHeads = cfg.NumAttentionHeads
@@ -2954,16 +4191,18 @@ func NewFastDecoderCUDA(
 		return nil, err
 	}
 
-	d.embedTokens, err = uploadLinearWeightCUDA(rt, kernels, embedTokens, cfg.VocabSize, cfg.HiddenSize)
-	if err != nil {
-		return cleanupOnErr(err)
+	if hasEmbed {
+		d.embedTokens, err = uploadLinearWeightCUDA(rt, kernels, embedTokens, cfg.VocabSize, cfg.HiddenSize)
+		if err != nil {
+			return cleanupOnErr(err)
+		}
+		d.weightVRAMBytes += d.embedTokens.vramBytes
 	}
-	d.weightVRAMBytes += d.embedTokens.vramBytes
 
-	if cfg.TieWordEmbeddings || (lmHead.Rows == 0 && lmHead.Cols == 0 && len(lmHead.F32) == 0 && len(lmHead.Q8) == 0 && len(lmHead.Q4) == 0) {
+	if cfg.TieWordEmbeddings || (!hasLMHead && hasEmbed) {
 		d.lmHead = d.embedTokens
 		d.tiedHead = true
-	} else {
+	} else if hasLMHead {
 		d.lmHead, err = uploadLinearWeightCUDA(rt, kernels, lmHead, cfg.VocabSize, cfg.HiddenSize)
 		if err != nil {
 			return cleanupOnErr(err)
@@ -3066,6 +4305,21 @@ func NewFastDecoderCUDA(
 	if d.dLastNorm, err = kernels.AllocF32(cfg.HiddenSize); err != nil {
 		return cleanupOnErr(err)
 	}
+	qxCap := max(cfg.HiddenSize, max(d.qDim, cfg.IntermediateSize))
+	qxCap = (qxCap + 63) &^ 63
+	if d.dQXE, err = kernels.AllocF32((qxCap/2 + 3) / 4); err != nil {
+		return cleanupOnErr(err)
+	}
+	if d.dQXO, err = kernels.AllocF32((qxCap/2 + 3) / 4); err != nil {
+		return cleanupOnErr(err)
+	}
+	if d.dQXS, err = kernels.AllocF32(qxCap / 64); err != nil {
+		return cleanupOnErr(err)
+	}
+	if d.dQXSum, err = kernels.AllocF32(qxCap / 32); err != nil {
+		return cleanupOnErr(err)
+	}
+	d.dQXCap = qxCap
 	return d, nil
 }
 
@@ -3140,6 +4394,22 @@ func (d *FastDecoderCUDA) Close() {
 	free(&d.dLastNorm)
 	free(&d.dLogits)
 	free(&d.dPos)
+	free(&d.dQXE)
+	free(&d.dQXO)
+	free(&d.dQXS)
+	free(&d.dQXSum)
+	d.dQXCap = 0
+
+	if d.rt != nil {
+		C.eosDecHostFree(d.rt.ptr, d.hEmbeds)
+		C.eosDecHostFree(d.rt.ptr, d.hPos)
+		C.eosDecHostFree(d.rt.ptr, d.hLogits)
+		C.eosDecHostFree(d.rt.ptr, d.hHidden)
+	}
+	d.hEmbeds, d.hEmbedsBytes = nil, 0
+	d.hPos = nil
+	d.hLogits, d.hLogitsBytes = nil, 0
+	d.hHidden, d.hHiddenBytes = nil, 0
 
 	if d.mod != nil {
 		d.mod.Close()
@@ -3354,7 +4624,7 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 				fastIntArg(inDim),
 			})
 		case "q8":
-			if outDim >= 2048 && (inDim&15) == 0 && w.groupSize >= 16 && (w.groupSize&(w.groupSize-1)) == 0 &&
+			if outDim >= 1024 && (inDim&15) == 0 && w.groupSize >= 16 && (w.groupSize&(w.groupSize-1)) == 0 &&
 				(w.dataPtr&15) == 0 && (x&15) == 0 {
 				gx2 := uint32((outDim + 7) / 8)
 				return d.mod.LaunchTyped1D(stream, int(dikGemvQ8TwoRow), gx2, 128, []fastTypedArg{
@@ -3379,6 +4649,20 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 				fastIntArg(w.groupSize),
 			})
 		case "q4":
+			if outDim >= 1024 && (inDim&15) == 0 && w.groupSize >= 16 && (w.groupSize&(w.groupSize-1)) == 0 &&
+				(w.dataPtr&3) == 0 && (x&15) == 0 {
+				gx2 := uint32((outDim + 7) / 8)
+				return d.mod.LaunchTyped1D(stream, int(dikGemvQ4TwoRow), gx2, 128, []fastTypedArg{
+					fastPtrArg(w.dataPtr),
+					fastPtrArg(w.scalesPtr),
+					fastPtrArg(x),
+					fastPtrArg(bias),
+					fastPtrArg(out),
+					fastIntArg(outDim),
+					fastIntArg(inDim),
+					fastIntArg(w.groupSize),
+				})
+			}
 			return d.mod.LaunchTyped1D(stream, int(dikGemvQ4), gx, 128, []fastTypedArg{
 				fastPtrArg(w.dataPtr),
 				fastPtrArg(w.scalesPtr),
@@ -3515,6 +4799,13 @@ func (d *FastDecoderCUDA) ForwardLastHidden(tokens []int32, cache *FastDecoderKV
 	return d.forward(tokens, cache, false, nil)
 }
 
+// ForwardEmbeddings runs batched prefill or single-step decode directly from
+// input embeddings [T * HiddenSize], returning the post-final-RMSNorm hidden
+// state [HiddenSize] and, when computeLogits is true, the LM head logits.
+func (d *FastDecoderCUDA) ForwardEmbeddings(embeds []float32, cache *FastDecoderKVCache, computeLogits bool) (logits []float32, lastHidden []float32, err error) {
+	return d.forwardCore(nil, embeds, cache, computeLogits, true, nil)
+}
+
 func (a *fastDecoderCUDAAdapter) ForwardLastHidden(tokens []int32, cache backend.FastDecoderKVCache) ([]float32, error) {
 	c, ok := cache.(*FastDecoderKVCache)
 	if !ok || c == nil {
@@ -3524,50 +4815,82 @@ func (a *fastDecoderCUDAAdapter) ForwardLastHidden(tokens []int32, cache backend
 }
 
 func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, computeLogits bool, dst []float32) ([]float32, error) {
-	if d == nil {
-		return nil, fmt.Errorf("nil FastDecoderCUDA")
+	logits, lastHidden, err := d.forwardCore(tokens, nil, cache, computeLogits, false, dst)
+	if err != nil {
+		return nil, err
 	}
-	if len(tokens) == 0 {
-		return nil, fmt.Errorf("Forward requires at least one token")
+	if computeLogits {
+		return logits, nil
+	}
+	return lastHidden, nil
+}
+
+func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *FastDecoderKVCache, computeLogits bool, wantHidden bool, dst []float32) ([]float32, []float32, error) {
+	if d == nil {
+		return nil, nil, fmt.Errorf("nil FastDecoderCUDA")
+	}
+	useEmbedInput := embeds != nil
+	if !useEmbedInput && len(tokens) == 0 {
+		return nil, nil, fmt.Errorf("Forward requires at least one token")
+	}
+	if useEmbedInput && len(embeds) == 0 {
+		return nil, nil, fmt.Errorf("ForwardEmbeddings requires non-empty embeddings")
 	}
 	if cache == nil {
-		return nil, fmt.Errorf("Forward requires non-nil FastDecoderKVCache")
+		return nil, nil, fmt.Errorf("Forward requires non-nil FastDecoderKVCache")
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return nil, fmt.Errorf("FastDecoderCUDA is closed")
+		return nil, nil, fmt.Errorf("FastDecoderCUDA is closed")
+	}
+	if !useEmbedInput && d.embedTokens.dataPtr == 0 {
+		return nil, nil, fmt.Errorf("FastDecoderCUDA has no embed_tokens weights; use ForwardEmbeddings")
+	}
+	if computeLogits && d.lmHead.dataPtr == 0 {
+		return nil, nil, fmt.Errorf("FastDecoderCUDA has no lm_head weights")
 	}
 
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if (!cache.tqEnabled && (cache.kCache == 0 || cache.vCache == 0)) || (cache.tqEnabled && cache.tqKMSE == 0) {
-		return nil, fmt.Errorf("FastDecoderKVCache is closed")
+		return nil, nil, fmt.Errorf("FastDecoderKVCache is closed")
 	}
 	logical := d.cfg.LogicalLayers()
 	if cache.logicalLayers != logical || cache.numKVHeads != d.cfg.NumKeyValueHeads || cache.headDim != d.cfg.HeadDim {
-		return nil, fmt.Errorf("FastDecoderKVCache geometry mismatch")
+		return nil, nil, fmt.Errorf("FastDecoderKVCache geometry mismatch")
 	}
 
-	T := len(tokens)
+	hidden := d.cfg.HiddenSize
+	var T int
+	if useEmbedInput {
+		if len(embeds)%hidden != 0 {
+			return nil, nil, fmt.Errorf("ForwardEmbeddings len=%d not divisible by HiddenSize=%d", len(embeds), hidden)
+		}
+		T = len(embeds) / hidden
+	} else {
+		T = len(tokens)
+	}
 	startPos := cache.seqLens[0]
 	for l := 1; l < logical; l++ {
 		if cache.seqLens[l] != startPos {
-			return nil, fmt.Errorf("FastDecoderKVCache layer %d seqLen=%d != layer 0 seqLen=%d", l, cache.seqLens[l], startPos)
+			return nil, nil, fmt.Errorf("FastDecoderKVCache layer %d seqLen=%d != layer 0 seqLen=%d", l, cache.seqLens[l], startPos)
 		}
 	}
 	if cache.maxSeqLen > 0 && startPos+T > cache.maxSeqLen {
-		return nil, fmt.Errorf("FastDecoderKVCache exceeded max_seq_len %d (pos=%d + %d)", cache.maxSeqLen, startPos, T)
+		return nil, nil, fmt.Errorf("FastDecoderKVCache exceeded max_seq_len %d (pos=%d + %d)", cache.maxSeqLen, startPos, T)
 	}
-	for i, tok := range tokens {
-		if tok < 0 || int(tok) >= d.cfg.VocabSize {
-			return nil, fmt.Errorf("token[%d]=%d out of vocab range [0, %d)", i, tok, d.cfg.VocabSize)
+	if !useEmbedInput {
+		for i, tok := range tokens {
+			if tok < 0 || int(tok) >= d.cfg.VocabSize {
+				return nil, nil, fmt.Errorf("token[%d]=%d out of vocab range [0, %d)", i, tok, d.cfg.VocabSize)
+			}
 		}
 	}
 
 	if err := d.ensureScratch(T); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ropeNeed := startPos + T
 	useDecodeGraph := T == 1 && !cache.tqEnabled && d.rt != nil && d.rt.ptr != nil && d.kernels.Stream() != 0
@@ -3575,28 +4898,53 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 		ropeNeed = cache.maxSeqLen
 	}
 	if err := d.ensureRoPETables(ropeNeed); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if computeLogits && d.dLogits == 0 {
 		var err error
 		if d.dLogits, err = d.kernels.AllocF32(d.cfg.VocabSize); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	if d.maxActiveRank > 0 {
 		if err := d.ensureLoRATmp(T * d.maxActiveRank); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	if err := d.rt.copyInt32ToBuffer(C.CUdeviceptr(d.dTokens), tokens); err != nil {
-		return nil, err
+	stream := d.kernels.Stream()
+	cuStream := C.uintptr_t(stream)
+	if useEmbedInput {
+		needBytes := len(embeds) * 4
+		if needBytes > d.hEmbedsBytes {
+			if d.hEmbeds != nil {
+				C.eosDecHostFree(d.rt.ptr, d.hEmbeds)
+				d.hEmbeds = nil
+				d.hEmbedsBytes = 0
+			}
+			allocBytes := needBytes
+			if allocBytes < 64*hidden*4 {
+				allocBytes = 64 * hidden * 4
+			}
+			var cErr *C.char
+			if C.eosDecHostAlloc(d.rt.ptr, C.size_t(allocBytes), &d.hEmbeds, &cErr) != 0 {
+				return nil, nil, cStringError(cErr)
+			}
+			d.hEmbedsBytes = allocBytes
+		}
+		copy(unsafe.Slice((*float32)(d.hEmbeds), len(embeds)), embeds)
+		var cErr *C.char
+		if C.eosDecUploadAsync(d.rt.ptr, C.CUdeviceptr(d.dX), d.hEmbeds, C.size_t(needBytes), cuStream, &cErr) != 0 {
+			return nil, nil, cStringError(cErr)
+		}
+	} else {
+		if err := d.rt.copyInt32ToBuffer(C.CUdeviceptr(d.dTokens), tokens); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	stream := d.kernels.Stream()
-	hidden := d.cfg.HiddenSize
 	inter := d.cfg.IntermediateSize
 	eps := d.cfg.RMSNormEps
 	attnScale := float32(1.0 / math.Sqrt(float64(d.cfg.HeadDim)))
@@ -3605,46 +4953,59 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 		if d.dPos == 0 {
 			var err error
 			if d.dPos, err = d.kernels.AllocI32(1); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
-		d.tokI32Buf[0] = int32(startPos)
-		if err := d.rt.copyInt32ToBuffer(C.CUdeviceptr(d.dPos), d.tokI32Buf[:1]); err != nil {
-			return nil, err
+		if d.hPos == nil {
+			var cErr *C.char
+			if C.eosDecHostAlloc(d.rt.ptr, 4, &d.hPos, &cErr) != 0 {
+				return nil, nil, cStringError(cErr)
+			}
+		}
+		*(*int32)(d.hPos) = int32(startPos)
+		{
+			var cErr *C.char
+			if C.eosDecUploadAsync(d.rt.ptr, C.CUdeviceptr(d.dPos), d.hPos, 4, cuStream, &cErr) != 0 {
+				return nil, nil, cStringError(cErr)
+			}
 		}
 		if cache.decodeGraphExec == nil || cache.decodeGraphLoRAGen != d.loraGen ||
 			cache.decodeGraphLogitRangeGen != d.logitRangeGen ||
 			cache.decodeGraphScratchCap != d.scratchCap || cache.decodeGraphRoPEMax != d.ropeMax ||
-			cache.decodeGraphLogits != computeLogits {
+			cache.decodeGraphLogits != computeLogits || cache.decodeGraphEmbedInput != useEmbedInput {
 			if cache.decodeGraph != nil || cache.decodeGraphExec != nil {
 				C.eosDecDestroyGraph(d.rt.ptr, cache.decodeGraph, cache.decodeGraphExec)
 				cache.decodeGraph = nil
 				cache.decodeGraphExec = nil
 			}
 			var cErr *C.char
-			cuStream := C.uintptr_t(stream)
-			if C.eosDecBeginCapture(d.rt.ptr, cuStream, &cErr) != 0 {
-				msg := C.GoString(cErr)
-				C.free(unsafe.Pointer(cErr))
-				return nil, fmt.Errorf("begin decoder CUDA graph capture: %s", msg)
-			}
-			enqErr := d.enqueueDenseDecodeGraphStep(stream, cache, computeLogits)
 			var g C.CUgraph
 			var exec C.CUgraphExec
-			var endErr error
-			if C.eosDecEndCapture(d.rt.ptr, cuStream, &g, &exec, &cErr) != 0 {
-				msg := C.GoString(cErr)
-				C.free(unsafe.Pointer(cErr))
-				endErr = fmt.Errorf("end decoder CUDA graph capture: %s", msg)
-			}
+			enqErr, endErr := func() (error, error) {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+				if C.eosDecBeginCapture(d.rt.ptr, cuStream, &cErr) != 0 {
+					msg := C.GoString(cErr)
+					C.free(unsafe.Pointer(cErr))
+					return fmt.Errorf("begin decoder CUDA graph capture: %s", msg), nil
+				}
+				eErr := d.enqueueDenseDecodeGraphStep(stream, cache, computeLogits, useEmbedInput)
+				var fErr error
+				if C.eosDecEndCapture(d.rt.ptr, cuStream, &g, &exec, &cErr) != 0 {
+					msg := C.GoString(cErr)
+					C.free(unsafe.Pointer(cErr))
+					fErr = fmt.Errorf("end decoder CUDA graph capture: %s", msg)
+				}
+				return eErr, fErr
+			}()
 			if enqErr != nil {
 				if g != nil || exec != nil {
 					C.eosDecDestroyGraph(d.rt.ptr, g, exec)
 				}
-				return nil, enqErr
+				return nil, nil, enqErr
 			}
 			if endErr != nil {
-				return nil, endErr
+				return nil, nil, endErr
 			}
 			cache.decodeGraph = g
 			cache.decodeGraphExec = exec
@@ -3653,70 +5014,124 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 			cache.decodeGraphScratchCap = d.scratchCap
 			cache.decodeGraphRoPEMax = d.ropeMax
 			cache.decodeGraphLogits = computeLogits
+			cache.decodeGraphEmbedInput = useEmbedInput
 		}
 		var cErr *C.char
-		cuStream := C.uintptr_t(stream)
 		if C.eosDecLaunchGraph(d.rt.ptr, cache.decodeGraphExec, cuStream, &cErr) != 0 {
 			msg := C.GoString(cErr)
 			C.free(unsafe.Pointer(cErr))
-			return nil, fmt.Errorf("launch decoder CUDA graph: %s", msg)
+			return nil, nil, fmt.Errorf("launch decoder CUDA graph: %s", msg)
 		}
-		outPtr, outWidth := d.dLastNorm, hidden
+		var outLogits, outHidden []float32
+		var outWidth int
+		wantOutHidden := wantHidden || !computeLogits
 		if computeLogits {
 			_, outWidth = d.activeLMHeadLocked()
-			outPtr = d.dLogits
+			if outWidth > 0 {
+				needBytes := outWidth * 4
+				if needBytes > d.hLogitsBytes {
+					if d.hLogits != nil {
+						C.eosDecHostFree(d.rt.ptr, d.hLogits)
+						d.hLogits = nil
+						d.hLogitsBytes = 0
+					}
+					if C.eosDecHostAlloc(d.rt.ptr, C.size_t(needBytes), &d.hLogits, &cErr) != 0 {
+						return nil, nil, cStringError(cErr)
+					}
+					d.hLogitsBytes = needBytes
+				}
+				if C.eosDecDownloadAsync(d.rt.ptr, d.hLogits, C.CUdeviceptr(d.dLogits), C.size_t(needBytes), cuStream, &cErr) != 0 {
+					msg := C.GoString(cErr)
+					C.free(unsafe.Pointer(cErr))
+					return nil, nil, fmt.Errorf("async download decoder logits: %s", msg)
+				}
+			}
 		}
-		if err := d.kernels.Sync(); err != nil {
-			return nil, err
+		if wantOutHidden && hidden > 0 {
+			needBytes := hidden * 4
+			if needBytes > d.hHiddenBytes {
+				if d.hHidden != nil {
+					C.eosDecHostFree(d.rt.ptr, d.hHidden)
+					d.hHidden = nil
+					d.hHiddenBytes = 0
+				}
+				if C.eosDecHostAlloc(d.rt.ptr, C.size_t(needBytes), &d.hHidden, &cErr) != 0 {
+					return nil, nil, cStringError(cErr)
+				}
+				d.hHiddenBytes = needBytes
+			}
+			if C.eosDecDownloadAsync(d.rt.ptr, d.hHidden, C.CUdeviceptr(d.dLastNorm), C.size_t(needBytes), cuStream, &cErr) != 0 {
+				msg := C.GoString(cErr)
+				C.free(unsafe.Pointer(cErr))
+				return nil, nil, fmt.Errorf("async download decoder hidden: %s", msg)
+			}
 		}
-		var out []float32
-		if cap(dst) >= outWidth {
-			out = dst[:outWidth]
-		} else {
-			out = make([]float32, outWidth)
+		if C.eosDecStreamSync(d.rt.ptr, cuStream, &cErr) != 0 {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			return nil, nil, fmt.Errorf("sync decoder stream: %s", msg)
 		}
-		if err := d.kernels.DownloadF32(out, outPtr); err != nil {
-			return nil, err
+		if computeLogits {
+			if cap(dst) >= outWidth {
+				outLogits = dst[:outWidth]
+			} else {
+				outLogits = make([]float32, outWidth)
+			}
+			if outWidth > 0 {
+				copy(outLogits, unsafe.Slice((*float32)(d.hLogits), outWidth))
+			}
+		}
+		if wantOutHidden {
+			if !computeLogits && cap(dst) >= hidden {
+				outHidden = dst[:hidden]
+			} else {
+				outHidden = make([]float32, hidden)
+			}
+			if hidden > 0 {
+				copy(outHidden, unsafe.Slice((*float32)(d.hHidden), hidden))
+			}
 		}
 		for l := 0; l < logical; l++ {
 			cache.seqLens[l]++
 		}
-		return out, nil
+		return outLogits, outHidden, nil
 	}
 
-	switch d.embedTokens.format {
-	case "f32":
-		if err := d.kernels.EmbedGatherFwd(stream, d.dTokens, d.embedTokens.dataPtr, d.dX, T, hidden, d.cfg.VocabSize, false); err != nil {
-			return nil, err
+	if !useEmbedInput {
+		switch d.embedTokens.format {
+		case "f32":
+			if err := d.kernels.EmbedGatherFwd(stream, d.dTokens, d.embedTokens.dataPtr, d.dX, T, hidden, d.cfg.VocabSize, false); err != nil {
+				return nil, nil, err
+			}
+		case "q8":
+			if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ8), uint32(T), 256, []fastTypedArg{
+				fastPtrArg(d.dTokens),
+				fastPtrArg(d.embedTokens.dataPtr),
+				fastPtrArg(d.embedTokens.scalesPtr),
+				fastPtrArg(d.dX),
+				fastIntArg(T),
+				fastIntArg(hidden),
+				fastIntArg(d.cfg.VocabSize),
+				fastIntArg(d.embedTokens.groupSize),
+			}); err != nil {
+				return nil, nil, err
+			}
+		case "q4":
+			if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ4), uint32(T), 256, []fastTypedArg{
+				fastPtrArg(d.dTokens),
+				fastPtrArg(d.embedTokens.dataPtr),
+				fastPtrArg(d.embedTokens.scalesPtr),
+				fastPtrArg(d.dX),
+				fastIntArg(T),
+				fastIntArg(hidden),
+				fastIntArg(d.cfg.VocabSize),
+				fastIntArg(d.embedTokens.groupSize),
+			}); err != nil {
+				return nil, nil, err
+			}
+		default:
+			return nil, nil, fmt.Errorf("unsupported embed_tokens format %q", d.embedTokens.format)
 		}
-	case "q8":
-		if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ8), uint32(T), 256, []fastTypedArg{
-			fastPtrArg(d.dTokens),
-			fastPtrArg(d.embedTokens.dataPtr),
-			fastPtrArg(d.embedTokens.scalesPtr),
-			fastPtrArg(d.dX),
-			fastIntArg(T),
-			fastIntArg(hidden),
-			fastIntArg(d.cfg.VocabSize),
-			fastIntArg(d.embedTokens.groupSize),
-		}); err != nil {
-			return nil, err
-		}
-	case "q4":
-		if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ4), uint32(T), 256, []fastTypedArg{
-			fastPtrArg(d.dTokens),
-			fastPtrArg(d.embedTokens.dataPtr),
-			fastPtrArg(d.embedTokens.scalesPtr),
-			fastPtrArg(d.dX),
-			fastIntArg(T),
-			fastIntArg(hidden),
-			fastIntArg(d.cfg.VocabSize),
-			fastIntArg(d.embedTokens.groupSize),
-		}); err != nil {
-			return nil, err
-		}
-	default:
-		return nil, fmt.Errorf("unsupported embed_tokens format %q", d.embedTokens.format)
 	}
 
 	layerKVBytes := uint64(cache.maxSeqLen) * uint64(d.kvDim) * 4
@@ -3730,52 +5145,52 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 		window := d.cfg.WindowForLayer(l)
 
 		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm1W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wq, layer.bq, d.dQ, T, d.qDim, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dQ, ad.layers[physIdx].qProj, ad.scale, T, d.qDim, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wk, layer.bk, d.dK, T, d.kvDim, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dK, ad.layers[physIdx].kProj, ad.scale, T, d.kvDim, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wv, layer.bv, d.dV, T, d.kvDim, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dV, ad.layers[physIdx].vProj, ad.scale, T, d.kvDim, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 
 		if layer.qNorm != 0 {
 			if err := d.kernels.RMSNormFwd(stream, d.dQ, layer.qNorm, d.dQ, 0, T*d.cfg.NumAttentionHeads, d.cfg.HeadDim, eps, false); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if layer.kNorm != 0 {
 			if err := d.kernels.RMSNormFwd(stream, d.dK, layer.kNorm, d.dK, 0, T*d.cfg.NumKeyValueHeads, d.cfg.HeadDim, eps, false); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 
 		if err := d.kernels.RoPEFwd(stream, d.dQ, d.dQ, d.cosTable, d.sinTable, 1, T, d.cfg.NumAttentionHeads, d.cfg.HeadDim, startPos, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := d.kernels.RoPEFwd(stream, d.dK, d.dK, d.cosTable, d.sinTable, 1, T, d.cfg.NumKeyValueHeads, d.cfg.HeadDim, startPos, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		if cache.tqEnabled {
@@ -3820,7 +5235,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 				fastIntArg(cache.kSignStride),
 				fastIntArg(cache.vPackedStride),
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			if err := d.mod.LaunchTyped1D(stream, int(dikTQPrepareQ), uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
@@ -3837,7 +5252,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 				fastIntArg(d.cfg.HeadDim),
 				fastFloatArg(attnScale),
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			if T == 1 {
@@ -3866,7 +5281,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 					fastIntArg(cache.vPackedStride),
 					fastIntArg(window),
 				}); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			} else {
 				if err := d.mod.LaunchTyped1D(stream, int(dikAttnPrefillTQ), uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
@@ -3895,7 +5310,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 					fastIntArg(cache.vPackedStride),
 					fastIntArg(window),
 				}); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		} else {
@@ -3912,7 +5327,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 				fastIntArg(T),
 				fastIntArg(d.kvDim),
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			if T == 1 {
@@ -3928,7 +5343,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 					fastFloatArg(attnScale),
 					fastIntArg(window),
 				}); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			} else {
 				gx := uint32(T * d.cfg.NumAttentionHeads)
@@ -3945,105 +5360,116 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 					fastFloatArg(attnScale),
 					fastIntArg(window),
 				}); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		}
 
 		if err := d.linearProject(stream, d.dAttnOut, layer.wo, layer.bo, d.dOOut, T, hidden, d.qDim); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dAttnOut, d.dOOut, ad.layers[physIdx].oProj, ad.scale, T, hidden, d.qDim); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.kernels.AddInplace(stream, d.dX, d.dOOut, T*hidden, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		// SwiGLU MLP
 		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm2W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wGate, 0, d.dGate, T, inter, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dGate, ad.layers[physIdx].gateProj, ad.scale, T, inter, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wUp, 0, d.dUp, T, inter, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dUp, ad.layers[physIdx].upProj, ad.scale, T, inter, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.kernels.SwiGLUFwd(stream, d.dGate, d.dUp, d.dGate, T, inter, inter, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := d.linearProject(stream, d.dGate, layer.wDown, 0, d.dDown, T, hidden, inter); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dGate, d.dDown, ad.layers[physIdx].downProj, ad.scale, T, hidden, inter); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.kernels.AddInplace(stream, d.dX, d.dDown, T*hidden, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	lastRowX := d.dX + uint64((T-1)*hidden*4)
 	if err := d.kernels.RMSNormFwd(stream, lastRowX, d.finalNormW, d.dLastNorm, 0, 1, hidden, eps, false); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	outPtr, outWidth := d.dLastNorm, hidden
 	if computeLogits {
 		lmHead, wOut := d.activeLMHeadLocked()
-		outPtr, outWidth = d.dLogits, wOut
-		if err := d.linearProject(stream, d.dLastNorm, lmHead, 0, outPtr, 1, outWidth, hidden); err != nil {
-			return nil, err
+		if err := d.linearProject(stream, d.dLastNorm, lmHead, 0, d.dLogits, 1, wOut, hidden); err != nil {
+			return nil, nil, err
 		}
 		if d.cfg.FinalLogitSoftcap > 0 {
-			gx := uint32((outWidth + 255) / 256)
+			gx := uint32((wOut + 255) / 256)
 			if err := d.mod.LaunchTyped1D(stream, int(dikSoftcapF32), gx, 256, []fastTypedArg{
-				fastPtrArg(outPtr),
-				fastIntArg(outWidth),
+				fastPtrArg(d.dLogits),
+				fastIntArg(wOut),
 				fastFloatArg(float32(d.cfg.FinalLogitSoftcap)),
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
 
 	if err := d.kernels.Sync(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []float32
-	if cap(dst) >= outWidth {
-		out = dst[:outWidth]
-	} else {
-		out = make([]float32, outWidth)
+	var outLogits, outHidden []float32
+	if computeLogits {
+		_, wOut := d.activeLMHeadLocked()
+		if cap(dst) >= wOut {
+			outLogits = dst[:wOut]
+		} else {
+			outLogits = make([]float32, wOut)
+		}
+		if err := d.kernels.DownloadF32(outLogits, d.dLogits); err != nil {
+			return nil, nil, err
+		}
 	}
-	if err := d.kernels.DownloadF32(out, outPtr); err != nil {
-		return nil, err
+	if wantHidden || !computeLogits {
+		if !computeLogits && cap(dst) >= hidden {
+			outHidden = dst[:hidden]
+		} else {
+			outHidden = make([]float32, hidden)
+		}
+		if err := d.kernels.DownloadF32(outHidden, d.dLastNorm); err != nil {
+			return nil, nil, err
+		}
 	}
 	for l := 0; l < logical; l++ {
 		cache.seqLens[l] += T
 	}
-	return out, nil
+	return outLogits, outHidden, nil
 }
 
-func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *FastDecoderKVCache, computeLogits bool) error {
+func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *FastDecoderKVCache, computeLogits bool, useEmbedInput bool) error {
 	logical := d.cfg.LogicalLayers()
 	hidden := d.cfg.HiddenSize
 	inter := d.cfg.IntermediateSize
@@ -4051,112 +5477,216 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 	attnScale := float32(1.0 / math.Sqrt(float64(d.cfg.HeadDim)))
 	const T = 1
 
-	switch d.embedTokens.format {
-	case "f32":
-		if err := d.kernels.EmbedGatherFwd(stream, d.dTokens, d.embedTokens.dataPtr, d.dX, T, hidden, d.cfg.VocabSize, false); err != nil {
-			return err
+	if !useEmbedInput {
+		switch d.embedTokens.format {
+		case "f32":
+			if err := d.kernels.EmbedGatherFwd(stream, d.dTokens, d.embedTokens.dataPtr, d.dX, T, hidden, d.cfg.VocabSize, false); err != nil {
+				return err
+			}
+		case "q8":
+			if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ8), 1, 256, []fastTypedArg{
+				fastPtrArg(d.dTokens),
+				fastPtrArg(d.embedTokens.dataPtr),
+				fastPtrArg(d.embedTokens.scalesPtr),
+				fastPtrArg(d.dX),
+				fastIntArg(T),
+				fastIntArg(hidden),
+				fastIntArg(d.cfg.VocabSize),
+				fastIntArg(d.embedTokens.groupSize),
+			}); err != nil {
+				return err
+			}
+		case "q4":
+			if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ4), 1, 256, []fastTypedArg{
+				fastPtrArg(d.dTokens),
+				fastPtrArg(d.embedTokens.dataPtr),
+				fastPtrArg(d.embedTokens.scalesPtr),
+				fastPtrArg(d.dX),
+				fastIntArg(T),
+				fastIntArg(hidden),
+				fastIntArg(d.cfg.VocabSize),
+				fastIntArg(d.embedTokens.groupSize),
+			}); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported embed_tokens format %q", d.embedTokens.format)
 		}
-	case "q8":
-		if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ8), 1, 256, []fastTypedArg{
-			fastPtrArg(d.dTokens),
-			fastPtrArg(d.embedTokens.dataPtr),
-			fastPtrArg(d.embedTokens.scalesPtr),
-			fastPtrArg(d.dX),
-			fastIntArg(T),
-			fastIntArg(hidden),
-			fastIntArg(d.cfg.VocabSize),
-			fastIntArg(d.embedTokens.groupSize),
-		}); err != nil {
-			return err
-		}
-	case "q4":
-		if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ4), 1, 256, []fastTypedArg{
-			fastPtrArg(d.dTokens),
-			fastPtrArg(d.embedTokens.dataPtr),
-			fastPtrArg(d.embedTokens.scalesPtr),
-			fastPtrArg(d.dX),
-			fastIntArg(T),
-			fastIntArg(hidden),
-			fastIntArg(d.cfg.VocabSize),
-			fastIntArg(d.embedTokens.groupSize),
-		}); err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("unsupported embed_tokens format %q", d.embedTokens.format)
 	}
 
 	layerKVBytes := uint64(cache.maxSeqLen) * uint64(d.kvDim) * 4
 	qRopeGrid := uint32((d.cfg.NumAttentionHeads*(d.cfg.HeadDim>>1) + 255) / 256)
 	kRopeGrid := uint32((d.cfg.NumKeyValueHeads*(d.cfg.HeadDim>>1) + 255) / 256)
 	kvAppendGrid := uint32((d.kvDim + 255) / 256)
+	qkFusedGrid := uint32((d.cfg.NumAttentionHeads + d.cfg.NumKeyValueHeads + 3) / 4)
+	canFuseQKRoPEKV := (d.cfg.HeadDim&1) == 0 && d.cfg.HeadDim <= 512
+	noLoRA := len(d.activeLoRAs) == 0
+	qkvGrid2 := uint32((d.qDim + 2*d.kvDim + 7) / 8)
+	mlpGrid2 := uint32((inter + 7) / 8)
+	useQ4DP4A := noLoRA && d.dQXCap > 0 && hidden >= 1024 && (hidden&63) == 0 && (d.qDim&63) == 0 && (inter&63) == 0 &&
+		d.qDim >= 1024 && d.kvDim >= 1024 && inter >= 1024 &&
+		d.layers[0].wq.format == "q4" && d.layers[0].wq.groupSize == 64 &&
+		((d.layers[0].wq.dataPtr | d.layers[0].wk.dataPtr | d.layers[0].wv.dataPtr) & 15) == 0
+	if useQ4DP4A {
+		for l := 0; l < logical; l++ {
+			gl := &d.layers[d.cfg.LogicalPhysicalLayer(l)]
+			if gl.wq.format != "q4" || gl.wk.format != "q4" || gl.wv.format != "q4" ||
+				gl.wo.format != "q4" || gl.wGate.format != "q4" || gl.wUp.format != "q4" || gl.wDown.format != "q4" ||
+				gl.wq.groupSize != 64 || gl.wk.groupSize != 64 || gl.wv.groupSize != 64 ||
+				gl.wo.groupSize != 64 || gl.wGate.groupSize != 64 || gl.wUp.groupSize != 64 || gl.wDown.groupSize != 64 ||
+				((gl.wq.dataPtr|gl.wk.dataPtr|gl.wv.dataPtr|gl.wo.dataPtr|gl.wGate.dataPtr|gl.wUp.dataPtr|gl.wDown.dataPtr)&15) != 0 {
+				useQ4DP4A = false
+				break
+			}
+		}
+	}
+	quantQ4X := func(src uint64, cols int) error {
+		gx := uint32(((cols >> 6) + 3) / 4)
+		return d.mod.LaunchTyped1D(stream, int(dikQuantXQ464), gx, 128, []fastTypedArg{
+			fastPtrArg(src), fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+			fastIntArg(cols),
+		})
+	}
 
+	// Input norm for layer 0 is standalone; subsequent layers fuse prev down AddInplace + next norm1.
+	fusedPrevAddNorm := false
 	for l := 0; l < logical; l++ {
 		physIdx := d.cfg.LogicalPhysicalLayer(l)
 		layer := &d.layers[physIdx]
 		window := d.cfg.WindowForLayer(l)
 
-		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm1W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
-			return err
-		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wq, layer.bq, d.dQ, T, d.qDim, hidden); err != nil {
-			return err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dQ, ad.layers[physIdx].qProj, ad.scale, T, d.qDim, hidden); err != nil {
+		if !fusedPrevAddNorm {
+			if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm1W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
 				return err
 			}
-		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wk, layer.bk, d.dK, T, d.kvDim, hidden); err != nil {
-			return err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dK, ad.layers[physIdx].kProj, ad.scale, T, d.kvDim, hidden); err != nil {
-				return err
+			if useQ4DP4A {
+				if err := quantQ4X(d.dXNorm, hidden); err != nil {
+					return err
+				}
 			}
 		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wv, layer.bv, d.dV, T, d.kvDim, hidden); err != nil {
-			return err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dV, ad.layers[physIdx].vProj, ad.scale, T, d.kvDim, hidden); err != nil {
+		fusedQKV := false
+		if useQ4DP4A {
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQKVQ4DP4A), qkvGrid2, 128, []fastTypedArg{
+				fastPtrArg(layer.wq.dataPtr), fastPtrArg(layer.wq.scalesPtr), fastPtrArg(layer.bq),
+				fastPtrArg(layer.wk.dataPtr), fastPtrArg(layer.wk.scalesPtr), fastPtrArg(layer.bk),
+				fastPtrArg(layer.wv.dataPtr), fastPtrArg(layer.wv.scalesPtr), fastPtrArg(layer.bv),
+				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastPtrArg(d.dQ), fastPtrArg(d.dK), fastPtrArg(d.dV),
+				fastIntArg(d.qDim), fastIntArg(d.kvDim), fastIntArg(hidden),
+			}); err != nil {
 				return err
 			}
-		}
-		if layer.qNorm != 0 {
-			if err := d.kernels.RMSNormFwd(stream, d.dQ, layer.qNorm, d.dQ, 0, d.cfg.NumAttentionHeads, d.cfg.HeadDim, eps, false); err != nil {
-				return err
+			fusedQKV = true
+		} else if noLoRA && (d.qDim&1) == 0 && (d.kvDim&1) == 0 && (hidden&15) == 0 && (d.dXNorm&15) == 0 &&
+			layer.wq.rows == d.qDim && layer.wk.rows == d.kvDim && layer.wv.rows == d.kvDim &&
+			layer.wq.cols == hidden && layer.wk.cols == hidden && layer.wv.cols == hidden &&
+			layer.wq.format == layer.wk.format && layer.wq.format == layer.wv.format &&
+			layer.wq.groupSize == layer.wk.groupSize && layer.wq.groupSize == layer.wv.groupSize &&
+			layer.wq.groupSize >= 16 && (layer.wq.groupSize&(layer.wq.groupSize-1)) == 0 {
+			switch layer.wq.format {
+			case "q8":
+				if ((layer.wq.dataPtr | layer.wk.dataPtr | layer.wv.dataPtr) & 15) == 0 {
+					if err := d.mod.LaunchTyped1D(stream, int(dikGemvQKVQ8TwoRow), qkvGrid2, 128, []fastTypedArg{
+						fastPtrArg(layer.wq.dataPtr), fastPtrArg(layer.wq.scalesPtr), fastPtrArg(layer.bq),
+						fastPtrArg(layer.wk.dataPtr), fastPtrArg(layer.wk.scalesPtr), fastPtrArg(layer.bk),
+						fastPtrArg(layer.wv.dataPtr), fastPtrArg(layer.wv.scalesPtr), fastPtrArg(layer.bv),
+						fastPtrArg(d.dXNorm), fastPtrArg(d.dQ), fastPtrArg(d.dK), fastPtrArg(d.dV),
+						fastIntArg(d.qDim), fastIntArg(d.kvDim), fastIntArg(hidden), fastIntArg(layer.wq.groupSize),
+					}); err != nil {
+						return err
+					}
+					fusedQKV = true
+				}
+			case "q4":
+				if ((layer.wq.dataPtr | layer.wk.dataPtr | layer.wv.dataPtr) & 3) == 0 {
+					if err := d.mod.LaunchTyped1D(stream, int(dikGemvQKVQ4TwoRow), qkvGrid2, 128, []fastTypedArg{
+						fastPtrArg(layer.wq.dataPtr), fastPtrArg(layer.wq.scalesPtr), fastPtrArg(layer.bq),
+						fastPtrArg(layer.wk.dataPtr), fastPtrArg(layer.wk.scalesPtr), fastPtrArg(layer.bk),
+						fastPtrArg(layer.wv.dataPtr), fastPtrArg(layer.wv.scalesPtr), fastPtrArg(layer.bv),
+						fastPtrArg(d.dXNorm), fastPtrArg(d.dQ), fastPtrArg(d.dK), fastPtrArg(d.dV),
+						fastIntArg(d.qDim), fastIntArg(d.kvDim), fastIntArg(hidden), fastIntArg(layer.wq.groupSize),
+					}); err != nil {
+						return err
+					}
+					fusedQKV = true
+				}
 			}
 		}
-		if layer.kNorm != 0 {
-			if err := d.kernels.RMSNormFwd(stream, d.dK, layer.kNorm, d.dK, 0, d.cfg.NumKeyValueHeads, d.cfg.HeadDim, eps, false); err != nil {
+		if !fusedQKV {
+			if err := d.linearProject(stream, d.dXNorm, layer.wq, layer.bq, d.dQ, T, d.qDim, hidden); err != nil {
 				return err
 			}
-		}
-		if err := d.mod.LaunchTyped1D(stream, int(dikRoPEPosF32), qRopeGrid, 256, []fastTypedArg{
-			fastPtrArg(d.dQ), fastPtrArg(d.dQ), fastPtrArg(d.cosTable), fastPtrArg(d.sinTable),
-			fastPtrArg(d.dPos), fastIntArg(d.cfg.NumAttentionHeads), fastIntArg(d.cfg.HeadDim),
-		}); err != nil {
-			return err
-		}
-		if err := d.mod.LaunchTyped1D(stream, int(dikRoPEPosF32), kRopeGrid, 256, []fastTypedArg{
-			fastPtrArg(d.dK), fastPtrArg(d.dK), fastPtrArg(d.cosTable), fastPtrArg(d.sinTable),
-			fastPtrArg(d.dPos), fastIntArg(d.cfg.NumKeyValueHeads), fastIntArg(d.cfg.HeadDim),
-		}); err != nil {
-			return err
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dQ, ad.layers[physIdx].qProj, ad.scale, T, d.qDim, hidden); err != nil {
+					return err
+				}
+			}
+			if err := d.linearProject(stream, d.dXNorm, layer.wk, layer.bk, d.dK, T, d.kvDim, hidden); err != nil {
+				return err
+			}
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dK, ad.layers[physIdx].kProj, ad.scale, T, d.kvDim, hidden); err != nil {
+					return err
+				}
+			}
+			if err := d.linearProject(stream, d.dXNorm, layer.wv, layer.bv, d.dV, T, d.kvDim, hidden); err != nil {
+				return err
+			}
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dV, ad.layers[physIdx].vProj, ad.scale, T, d.kvDim, hidden); err != nil {
+					return err
+				}
+			}
 		}
 
 		kLayerPtr := cache.kCache + uint64(l)*layerKVBytes
 		vLayerPtr := cache.vCache + uint64(l)*layerKVBytes
-		if err := d.mod.LaunchTyped1D(stream, int(dikKVAppendPosF32), kvAppendGrid, 256, []fastTypedArg{
-			fastPtrArg(kLayerPtr), fastPtrArg(vLayerPtr), fastPtrArg(d.dK), fastPtrArg(d.dV),
-			fastPtrArg(d.dPos), fastIntArg(d.kvDim),
-		}); err != nil {
-			return err
+		if canFuseQKRoPEKV && noLoRA {
+			if err := d.mod.LaunchTyped1D(stream, int(dikQKNormRoPEKVF32), qkFusedGrid, 128, []fastTypedArg{
+				fastPtrArg(d.dQ), fastPtrArg(d.dK), fastPtrArg(d.dV),
+				fastPtrArg(kLayerPtr), fastPtrArg(vLayerPtr),
+				fastPtrArg(layer.qNorm), fastPtrArg(layer.kNorm),
+				fastPtrArg(d.cosTable), fastPtrArg(d.sinTable), fastPtrArg(d.dPos),
+				fastIntArg(d.cfg.NumAttentionHeads), fastIntArg(d.cfg.NumKeyValueHeads),
+				fastIntArg(d.cfg.HeadDim), fastFloatArg(eps),
+			}); err != nil {
+				return err
+			}
+		} else {
+			if layer.qNorm != 0 {
+				if err := d.kernels.RMSNormFwd(stream, d.dQ, layer.qNorm, d.dQ, 0, d.cfg.NumAttentionHeads, d.cfg.HeadDim, eps, false); err != nil {
+					return err
+				}
+			}
+			if layer.kNorm != 0 {
+				if err := d.kernels.RMSNormFwd(stream, d.dK, layer.kNorm, d.dK, 0, d.cfg.NumKeyValueHeads, d.cfg.HeadDim, eps, false); err != nil {
+					return err
+				}
+			}
+			if err := d.mod.LaunchTyped1D(stream, int(dikRoPEPosF32), qRopeGrid, 256, []fastTypedArg{
+				fastPtrArg(d.dQ), fastPtrArg(d.dQ), fastPtrArg(d.cosTable), fastPtrArg(d.sinTable),
+				fastPtrArg(d.dPos), fastIntArg(d.cfg.NumAttentionHeads), fastIntArg(d.cfg.HeadDim),
+			}); err != nil {
+				return err
+			}
+			if err := d.mod.LaunchTyped1D(stream, int(dikRoPEPosF32), kRopeGrid, 256, []fastTypedArg{
+				fastPtrArg(d.dK), fastPtrArg(d.dK), fastPtrArg(d.cosTable), fastPtrArg(d.sinTable),
+				fastPtrArg(d.dPos), fastIntArg(d.cfg.NumKeyValueHeads), fastIntArg(d.cfg.HeadDim),
+			}); err != nil {
+				return err
+			}
+			if err := d.mod.LaunchTyped1D(stream, int(dikKVAppendPosF32), kvAppendGrid, 256, []fastTypedArg{
+				fastPtrArg(kLayerPtr), fastPtrArg(vLayerPtr), fastPtrArg(d.dK), fastPtrArg(d.dV),
+				fastPtrArg(d.dPos), fastIntArg(d.kvDim),
+			}); err != nil {
+				return err
+			}
 		}
+
 		if err := d.mod.LaunchTyped1D(stream, int(dikAttnDecodePosF32), uint32(d.cfg.NumAttentionHeads), 256, []fastTypedArg{
 			fastPtrArg(d.dQ), fastPtrArg(kLayerPtr), fastPtrArg(vLayerPtr), fastPtrArg(d.dAttnOut),
 			fastPtrArg(d.dPos), fastIntArg(d.cfg.NumAttentionHeads), fastIntArg(d.cfg.NumKeyValueHeads),
@@ -4164,63 +5694,214 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 		}); err != nil {
 			return err
 		}
-		if err := d.linearProject(stream, d.dAttnOut, layer.wo, layer.bo, d.dOOut, T, hidden, d.qDim); err != nil {
-			return err
+		if useQ4DP4A {
+			if err := quantQ4X(d.dAttnOut, d.qDim); err != nil {
+				return err
+			}
+			gxO := uint32((hidden + 3) / 4)
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ4DP4A), gxO, 128, []fastTypedArg{
+				fastPtrArg(layer.wo.dataPtr), fastPtrArg(layer.wo.scalesPtr),
+				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastPtrArg(layer.bo), fastPtrArg(d.dOOut),
+				fastIntArg(hidden), fastIntArg(d.qDim),
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := d.linearProject(stream, d.dAttnOut, layer.wo, layer.bo, d.dOOut, T, hidden, d.qDim); err != nil {
+				return err
+			}
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dAttnOut, d.dOOut, ad.layers[physIdx].oProj, ad.scale, T, hidden, d.qDim); err != nil {
+					return err
+				}
+			}
 		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dAttnOut, d.dOOut, ad.layers[physIdx].oProj, ad.scale, T, hidden, d.qDim); err != nil {
+		if useQ4DP4A {
+			if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ4F32), 1, 256, []fastTypedArg{
+				fastPtrArg(d.dX), fastPtrArg(d.dOOut), fastPtrArg(layer.norm2W), fastPtrArg(d.dXNorm),
+				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastIntArg(hidden), fastFloatArg(eps),
+			}); err != nil {
+				return err
+			}
+		} else if noLoRA {
+			if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormF32), 1, 256, []fastTypedArg{
+				fastPtrArg(d.dX), fastPtrArg(d.dOOut), fastPtrArg(layer.norm2W), fastPtrArg(d.dXNorm),
+				fastIntArg(hidden), fastFloatArg(eps),
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := d.kernels.AddInplace(stream, d.dX, d.dOOut, hidden, false); err != nil {
+				return err
+			}
+			if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm2W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
 				return err
 			}
 		}
-		if err := d.kernels.AddInplace(stream, d.dX, d.dOOut, hidden, false); err != nil {
-			return err
+
+		fusedMLP := false
+		if useQ4DP4A {
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvGateUpSwiGLUQ4DP4A), mlpGrid2, 128, []fastTypedArg{
+				fastPtrArg(layer.wGate.dataPtr), fastPtrArg(layer.wGate.scalesPtr),
+				fastPtrArg(layer.wUp.dataPtr), fastPtrArg(layer.wUp.scalesPtr),
+				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastPtrArg(d.dGate), fastIntArg(inter), fastIntArg(hidden),
+			}); err != nil {
+				return err
+			}
+			fusedMLP = true
+		} else if noLoRA && (hidden&15) == 0 && (d.dXNorm&15) == 0 &&
+			layer.wGate.rows == inter && layer.wUp.rows == inter &&
+			layer.wGate.cols == hidden && layer.wUp.cols == hidden &&
+			layer.wGate.format == layer.wUp.format && layer.wGate.groupSize == layer.wUp.groupSize &&
+			layer.wGate.groupSize >= 16 && (layer.wGate.groupSize&(layer.wGate.groupSize-1)) == 0 {
+			switch layer.wGate.format {
+			case "q8":
+				if ((layer.wGate.dataPtr | layer.wUp.dataPtr) & 15) == 0 {
+					if err := d.mod.LaunchTyped1D(stream, int(dikGemvGateUpSwiGLUQ8TwoRow), mlpGrid2, 128, []fastTypedArg{
+						fastPtrArg(layer.wGate.dataPtr), fastPtrArg(layer.wGate.scalesPtr),
+						fastPtrArg(layer.wUp.dataPtr), fastPtrArg(layer.wUp.scalesPtr),
+						fastPtrArg(d.dXNorm), fastPtrArg(d.dGate),
+						fastIntArg(inter), fastIntArg(hidden), fastIntArg(layer.wGate.groupSize),
+					}); err != nil {
+						return err
+					}
+					fusedMLP = true
+				}
+			case "q4":
+				if ((layer.wGate.dataPtr | layer.wUp.dataPtr) & 3) == 0 {
+					if err := d.mod.LaunchTyped1D(stream, int(dikGemvGateUpSwiGLUQ4TwoRow), mlpGrid2, 128, []fastTypedArg{
+						fastPtrArg(layer.wGate.dataPtr), fastPtrArg(layer.wGate.scalesPtr),
+						fastPtrArg(layer.wUp.dataPtr), fastPtrArg(layer.wUp.scalesPtr),
+						fastPtrArg(d.dXNorm), fastPtrArg(d.dGate),
+						fastIntArg(inter), fastIntArg(hidden), fastIntArg(layer.wGate.groupSize),
+					}); err != nil {
+						return err
+					}
+					fusedMLP = true
+				}
+			}
 		}
-		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm2W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
-			return err
-		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wGate, 0, d.dGate, T, inter, hidden); err != nil {
-			return err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dGate, ad.layers[physIdx].gateProj, ad.scale, T, inter, hidden); err != nil {
+		if !fusedMLP {
+			if err := d.linearProject(stream, d.dXNorm, layer.wGate, 0, d.dGate, T, inter, hidden); err != nil {
+				return err
+			}
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dGate, ad.layers[physIdx].gateProj, ad.scale, T, inter, hidden); err != nil {
+					return err
+				}
+			}
+			if err := d.linearProject(stream, d.dXNorm, layer.wUp, 0, d.dUp, T, inter, hidden); err != nil {
+				return err
+			}
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dUp, ad.layers[physIdx].upProj, ad.scale, T, inter, hidden); err != nil {
+					return err
+				}
+			}
+			if err := d.kernels.SwiGLUFwd(stream, d.dGate, d.dUp, d.dGate, T, inter, inter, false); err != nil {
 				return err
 			}
 		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wUp, 0, d.dUp, T, inter, hidden); err != nil {
-			return err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dUp, ad.layers[physIdx].upProj, ad.scale, T, inter, hidden); err != nil {
+
+		if useQ4DP4A {
+			if err := quantQ4X(d.dGate, inter); err != nil {
 				return err
 			}
-		}
-		if err := d.kernels.SwiGLUFwd(stream, d.dGate, d.dUp, d.dGate, T, inter, inter, false); err != nil {
-			return err
-		}
-		if err := d.linearProject(stream, d.dGate, layer.wDown, 0, d.dDown, T, hidden, inter); err != nil {
-			return err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dGate, d.dDown, ad.layers[physIdx].downProj, ad.scale, T, hidden, inter); err != nil {
+			gxD := uint32((hidden + 3) / 4)
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ4DP4A), gxD, 128, []fastTypedArg{
+				fastPtrArg(layer.wDown.dataPtr), fastPtrArg(layer.wDown.scalesPtr),
+				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastPtrArg(0), fastPtrArg(d.dDown),
+				fastIntArg(hidden), fastIntArg(inter),
+			}); err != nil {
 				return err
 			}
+		} else {
+			if err := d.linearProject(stream, d.dGate, layer.wDown, 0, d.dDown, T, hidden, inter); err != nil {
+				return err
+			}
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dGate, d.dDown, ad.layers[physIdx].downProj, ad.scale, T, hidden, inter); err != nil {
+					return err
+				}
+			}
 		}
-		if err := d.kernels.AddInplace(stream, d.dX, d.dDown, hidden, false); err != nil {
-			return err
+		if useQ4DP4A {
+			if l+1 < logical {
+				nextLayer := &d.layers[d.cfg.LogicalPhysicalLayer(l+1)]
+				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ4F32), 1, 256, []fastTypedArg{
+					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(nextLayer.norm1W), fastPtrArg(d.dXNorm),
+					fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+					fastIntArg(hidden), fastFloatArg(eps),
+				}); err != nil {
+					return err
+				}
+				fusedPrevAddNorm = true
+			} else {
+				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ4F32), 1, 256, []fastTypedArg{
+					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(d.finalNormW), fastPtrArg(d.dLastNorm),
+					fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+					fastIntArg(hidden), fastFloatArg(eps),
+				}); err != nil {
+					return err
+				}
+				fusedPrevAddNorm = true
+			}
+		} else if noLoRA {
+			if l+1 < logical {
+				nextLayer := &d.layers[d.cfg.LogicalPhysicalLayer(l+1)]
+				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormF32), 1, 256, []fastTypedArg{
+					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(nextLayer.norm1W), fastPtrArg(d.dXNorm),
+					fastIntArg(hidden), fastFloatArg(eps),
+				}); err != nil {
+					return err
+				}
+				fusedPrevAddNorm = true
+			} else {
+				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormF32), 1, 256, []fastTypedArg{
+					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(d.finalNormW), fastPtrArg(d.dLastNorm),
+					fastIntArg(hidden), fastFloatArg(eps),
+				}); err != nil {
+					return err
+				}
+				fusedPrevAddNorm = true
+			}
+		} else {
+			if err := d.kernels.AddInplace(stream, d.dX, d.dDown, hidden, false); err != nil {
+				return err
+			}
+			fusedPrevAddNorm = false
 		}
 	}
 
-	if err := d.kernels.RMSNormFwd(stream, d.dX, d.finalNormW, d.dLastNorm, 0, 1, hidden, eps, false); err != nil {
-		return err
+	if !fusedPrevAddNorm {
+		if err := d.kernels.RMSNormFwd(stream, d.dX, d.finalNormW, d.dLastNorm, 0, 1, hidden, eps, false); err != nil {
+			return err
+		}
 	}
 	if computeLogits {
 		lmHead, outWidth := d.activeLMHeadLocked()
-		if err := d.linearProject(stream, d.dLastNorm, lmHead, 0, d.dLogits, 1, outWidth, hidden); err != nil {
-			return err
+		if useQ4DP4A && lmHead.format == "q4" && lmHead.groupSize == 64 && (lmHead.dataPtr&15) == 0 && (lmHead.cols&63) == 0 {
+			gxL := uint32((outWidth + 3) / 4)
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ4DP4A), gxL, 128, []fastTypedArg{
+				fastPtrArg(lmHead.dataPtr), fastPtrArg(lmHead.scalesPtr),
+				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastPtrArg(0), fastPtrArg(d.dLogits),
+				fastIntArg(outWidth), fastIntArg(hidden),
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := d.linearProject(stream, d.dLastNorm, lmHead, 0, d.dLogits, 1, outWidth, hidden); err != nil {
+				return err
+			}
 		}
 		if d.cfg.FinalLogitSoftcap > 0 {
 			gx := uint32((outWidth + 255) / 256)
