@@ -19,6 +19,7 @@ import (
 
 const (
 	glimmerMaxBatch         = 8
+	glimmerMaxStagedVerify  = 16
 	glimmerLMHeadArgmaxGrid = 560 // 8 * 70 SMs on RTX 5070 Ti
 	glimmerGQASplits        = 32  // 256 CTAs for nQ=32, QGROUP=4
 	glimmerVerifySplits     = 16  // 16 * 8 * 8 = 1024 CTAs max for B=8 verify
@@ -226,6 +227,7 @@ type SM120Engine struct {
 	tapsHost    [][]float32
 	captureTaps bool
 	tapRow      int
+	tapCapRows  int
 	dSlotMeta   uint64
 	slotMetaH   []int32
 	// Dedicated multi-slot sliding KV pool (allocated lazily on first PrefillSlot if VRAM permits).
@@ -553,24 +555,24 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 		{&e.dSplitM, e.nQ * glimmerGQASplits * 4},
 		{&e.dSplitL, e.nQ * glimmerGQASplits * 4},
 		{&e.dSplitO, e.nQ * glimmerGQASplits * e.headDim * 4},
-		// Batched prefill / speculative verify scratch (B <= 8).
-		{&e.dBX, glimmerMaxBatch * e.hidden * 4},
-		{&e.dBNorm, glimmerMaxBatch * e.hidden * 4},
-		{&e.dBOutH, glimmerMaxBatch * e.hidden * 4},
-		{&e.dBOutQ, glimmerMaxBatch * e.qDim * 4},
-		{&e.dBOutK, glimmerMaxBatch * e.kvDim * 4},
-		{&e.dBOutV, glimmerMaxBatch * e.kvDim * 4},
-		{&e.dBOutGate, glimmerMaxBatch * e.qDim * 4},
-		{&e.dBAttn, glimmerMaxBatch * e.qDim * 4},
-		{&e.dBAct, glimmerMaxBatch * e.inter * 4},
-		{&e.dBCoeff, glimmerMaxBatch * 4},
+		// Batched prefill / speculative verify scratch (B <= 16 for staged DFlash-2 verify).
+		{&e.dBX, glimmerMaxStagedVerify * e.hidden * 4},
+		{&e.dBNorm, glimmerMaxStagedVerify * e.hidden * 4},
+		{&e.dBOutH, glimmerMaxStagedVerify * e.hidden * 4},
+		{&e.dBOutQ, glimmerMaxStagedVerify * e.qDim * 4},
+		{&e.dBOutK, glimmerMaxStagedVerify * e.kvDim * 4},
+		{&e.dBOutV, glimmerMaxStagedVerify * e.kvDim * 4},
+		{&e.dBOutGate, glimmerMaxStagedVerify * e.qDim * 4},
+		{&e.dBAttn, glimmerMaxStagedVerify * e.qDim * 4},
+		{&e.dBAct, glimmerMaxStagedVerify * e.inter * 4},
+		{&e.dBCoeff, glimmerMaxStagedVerify * 4},
 	} {
 		if err := alloc(ab.p, ab.n); err != nil {
 			_ = e.Close()
 			return nil, err
 		}
 	}
-	ones := make([]float32, glimmerMaxBatch)
+	ones := make([]float32, glimmerMaxStagedVerify)
 	for i := range ones {
 		ones[i] = 1.0
 	}
@@ -578,7 +580,7 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 		_ = e.Close()
 		return nil, err
 	}
-	if err := cudaErr("upload bcoeff", e.d.htoD(e.dBCoeff, unsafe.Pointer(&ones[0]), uintptr(glimmerMaxBatch*4))); err != nil {
+	if err := cudaErr("upload bcoeff", e.d.htoD(e.dBCoeff, unsafe.Pointer(&ones[0]), uintptr(glimmerMaxStagedVerify*4))); err != nil {
 		_ = e.Close()
 		return nil, err
 	}
@@ -592,9 +594,9 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 		{&e.dXC, &e.dXS, &e.dXG, e.hidden, 1},
 
 		{&e.dActC, &e.dActS, &e.dActG, e.inter, 1},
-		{&e.dBXC, &e.dBXS, &e.dBXG, e.hidden, glimmerMaxBatch},
+		{&e.dBXC, &e.dBXS, &e.dBXG, e.hidden, glimmerMaxStagedVerify},
 
-		{&e.dBActC, &e.dBActS, &e.dBActG, e.inter, glimmerMaxBatch},
+		{&e.dBActC, &e.dBActS, &e.dBActG, e.inter, glimmerMaxStagedVerify},
 	} {
 		if err := alloc(qab.c, qab.batch*(qab.dim/2)); err != nil {
 			_ = e.Close()
@@ -906,7 +908,7 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 	}
 
 	e.xBuf, e.xBufPin = allocPinnedF32(e.d, e.hidden)
-	e.bxBuf, e.bxBufPin = allocPinnedF32(e.d, glimmerMaxBatch*e.hidden)
+	e.bxBuf, e.bxBufPin = allocPinnedF32(e.d, glimmerMaxStagedVerify*e.hidden)
 	e.stateBuf, e.stateBufPin = allocPinnedI32(e.d, 2)
 	e.verifyStateBuf, e.verifyStateBufPin = allocPinnedI32(e.d, 2)
 	e.bestIDBuf, e.bestIDBufPin = allocPinnedI32(e.d, glimmerMaxBatch)
@@ -1408,16 +1410,36 @@ func (e *SM120Engine) runStagedRows(base uint64, count int) error {
 	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
 	var nullPtr uint64
 
-	for row := range count {
-		x := base + uint64(row*e.hidden*4)
-		if err := e.launchOn(activeStream, e.ops.kRMSNorm, 1, 1, 256,
-			unsafe.Pointer(&x), unsafe.Pointer(&nullPtr), unsafe.Pointer(&x),
+	hBlocks := uint32((e.hidden + 15) / 16)
+	iBlocks := uint32((e.inter + 15) / 16)
+	batchGEMV := count >= 2 && e.ops.kGEMVBatch != 0
+	b32 := int32(count)
+	gy8 := uint32((count + 7) / 8)
+	gemvBatch := func(w devNVFP4, in, out uint64, rows, cols int32) error {
+		ws := w.scale2
+		err := e.launchOn(activeStream, e.ops.kGEMVBatch, uint32((rows+3)/4), gy8, 128,
+			unsafe.Pointer(&w.codes), unsafe.Pointer(&w.scales), unsafe.Pointer(&ws),
+			unsafe.Pointer(&in), unsafe.Pointer(&out),
+			unsafe.Pointer(&rows), unsafe.Pointer(&cols), unsafe.Pointer(&b32))
+		runtime.KeepAlive(ws)
+		return err
+	}
+	if batchGEMV {
+		if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(count), 256,
+			unsafe.Pointer(&base), unsafe.Pointer(&nullPtr), unsafe.Pointer(&base),
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
 			return err
 		}
+	} else {
+		for row := range count {
+			x := base + uint64(row*e.hidden*4)
+			if err := e.launchOn(activeStream, e.ops.kRMSNorm, 1, 1, 256,
+				unsafe.Pointer(&x), unsafe.Pointer(&nullPtr), unsafe.Pointer(&x),
+				unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
+				return err
+			}
+		}
 	}
-	hBlocks := uint32((e.hidden + 15) / 16)
-	iBlocks := uint32((e.inter + 15) / 16)
 	step := func(dl *devLayer, x uint64, pos int) error {
 		pos32, seq32 := int32(pos), int32(pos+1)
 		isSlid32 := int32(0)
@@ -1528,9 +1550,127 @@ func (e *SM120Engine) runStagedRows(base uint64, count int) error {
 				return serr
 			}
 		}
-		for row := range count {
-			if err := step(dl, base+uint64(row*e.hidden*4), e.seqLen+row); err != nil {
+		if batchGEMV {
+			isSlid32 := int32(0)
+			if dl.isSliding {
+				isSlid32 = 1
+			}
+			ropeT := dl.ropeTheta
+			mgs, mus, mds := dl.mlpGate.scale2, dl.mlpUp.scale2, dl.mlpDown.scale2
+			if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(count), 256,
+				unsafe.Pointer(&base), unsafe.Pointer(&dl.inputNorm), unsafe.Pointer(&e.dBNorm),
+				unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
 				return err
+			}
+			if err := gemvBatch(dl.q, e.dBNorm, e.dBOutQ, q32, h32); err != nil {
+				return err
+			}
+			if err := gemvBatch(dl.k, e.dBNorm, e.dBOutK, kv32, h32); err != nil {
+				return err
+			}
+			if err := gemvBatch(dl.v, e.dBNorm, e.dBOutV, kv32, h32); err != nil {
+				return err
+			}
+			if err := gemvBatch(dl.gate, e.dBNorm, e.dBOutGate, q32, h32); err != nil {
+				return err
+			}
+			for row := range count {
+				pos := e.seqLen + row
+				pos32, seq32 := int32(pos), int32(pos+1)
+				rq := e.dBOutQ + uint64(row*e.qDim*4)
+				rk := e.dBOutK + uint64(row*e.kvDim*4)
+				rv := e.dBOutV + uint64(row*e.kvDim*4)
+				rg := e.dBOutGate + uint64(row*e.qDim*4)
+				ra := e.dBAttn + uint64(row*e.qDim*4)
+				if dl.isQ4KV {
+					maxRoPE32 := int32(e.maxRoPEPos)
+					if err := e.launchOn(activeStream, e.ops.kQKNormRoPEQ4Batch, uint32(e.nQ+e.nKV), 1, 32,
+						unsafe.Pointer(&rq), unsafe.Pointer(&rk), unsafe.Pointer(&rv),
+						unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+						unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
+						unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+						unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32),
+						unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+						return err
+					}
+					if err := e.launchOn(activeStream, e.ops.kGQAPrefillBatchQ4, uint32(e.nQ), 1, 32,
+						unsafe.Pointer(&rq), unsafe.Pointer(&rg),
+						unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+						unsafe.Pointer(&ra),
+						unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+						unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32),
+						unsafe.Pointer(&attnScale)); err != nil {
+						return err
+					}
+				} else {
+					if err := e.launchOn(activeStream, e.ops.kQKNormRoPE, uint32(e.nQ+e.nKV), 1, uint32(e.headDim),
+						unsafe.Pointer(&rq), unsafe.Pointer(&rk), unsafe.Pointer(&rv),
+						unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache),
+						unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+						unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+						unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+						return err
+					}
+					if err := e.launchOn(activeStream, e.ops.kGQAGate, uint32(e.nQ), 1, uint32(e.headDim),
+						unsafe.Pointer(&rq), unsafe.Pointer(&rg),
+						unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&ra),
+						unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+						unsafe.Pointer(&seq32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+						unsafe.Pointer(&attnScale)); err != nil {
+						return err
+					}
+				}
+			}
+			if err := gemvBatch(dl.o, e.dBAttn, e.dBOutH, h32, q32); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.ops.kPostAddBatch, 1, uint32(count), 256,
+				unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&dl.postAttnNorm), unsafe.Pointer(&base),
+				unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(count), 256,
+				unsafe.Pointer(&base), unsafe.Pointer(&dl.preFFNNorm), unsafe.Pointer(&e.dBNorm),
+				unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.kQuant, 1, uint32(count), 256,
+				unsafe.Pointer(&e.dBNorm), unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG), unsafe.Pointer(&h32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.kGateUp, iBlocks, gy8, 128,
+				unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
+				unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
+				unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG),
+				unsafe.Pointer(&e.dBAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.kQuant, 1, uint32(count), 256,
+				unsafe.Pointer(&e.dBAct), unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG), unsafe.Pointer(&i32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.kDown, hBlocks, gy8, 128,
+				unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
+				unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG),
+				unsafe.Pointer(&e.dBCoeff), unsafe.Pointer(&e.dBOutH),
+				unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.ops.kPostAddBatch, 1, uint32(count), 256,
+				unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&dl.postFFNNorm), unsafe.Pointer(&base),
+				unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
+				return err
+			}
+			runtime.KeepAlive(mgs)
+			runtime.KeepAlive(mus)
+			runtime.KeepAlive(mds)
+			runtime.KeepAlive(ropeT)
+			runtime.KeepAlive(isSlid32)
+		} else {
+			for row := range count {
+				if err := step(dl, base+uint64(row*e.hidden*4), e.seqLen+row); err != nil {
+					return err
+				}
 			}
 		}
 		if slot >= 0 {
@@ -2057,7 +2197,7 @@ func (e *SM120Engine) ensureVerifyGraph8() uintptr {
 // verifyStaged returns the accepted prefix and the next greedy token.
 // The input starts with the committed anchor followed by up to seven guesses.
 func (e *SM120Engine) verifyStaged(tokens []int) ([]int, error) {
-	if len(tokens) < 1 || len(tokens) > glimmerMaxBatch {
+	if len(tokens) < 1 || len(tokens) > glimmerMaxStagedVerify {
 		return nil, fmt.Errorf("invalid staged verification batch size %d", len(tokens))
 	}
 	for i, tok := range tokens {
@@ -2400,7 +2540,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	greedy := opts.Temperature <= 0
 	rng := rand.New(rand.NewSource(42))
 	var prefixCached int
-	if opts.ReusePrefix && len(opts.EmbeddingOverrides) == 0 && len(e.lastSeqTokens) > 0 && len(e.lastSeqTokens) <= e.slidingWindow {
+	if opts.ReusePrefix && opts.Drafter == nil && len(opts.EmbeddingOverrides) == 0 && len(e.lastSeqTokens) > 0 && len(e.lastSeqTokens) <= e.slidingWindow {
 		e.mu.Lock()
 		limit := len(promptIDs) - 1
 		if len(e.lastSeqTokens) < limit {
@@ -2437,14 +2577,24 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 
 	// Wire optional DFlash-2 target layer taps before prefill/decode.
+	dflashWindow := 2048
+	if realDF, ok := opts.Drafter.(*RealDFlash2Drafter); ok && realDF != nil {
+		dflashWindow = realDF.Config.EffectiveSlidingWindow()
+	}
 	if opts.Drafter != nil && greedy && e.lmOnGPU && maxTok >= 3 {
 		ids := opts.Drafter.TargetLayerIDs()
 		e.captureTaps = len(ids) > 0
-		if terr := e.ensureTaps(ids); terr != nil {
+		tapCap := glimmerMaxStagedVerify
+		if e.captureTaps && len(promptIDs) > glimmerMaxStagedVerify && e.prefillMaxB > glimmerMaxStagedVerify {
+			tapCap = min(e.prefillMaxB, 128)
+		}
+		if terr := e.ensureTapsCap(ids, tapCap); terr != nil {
 			unlock()
 			return nil, e.Stats(), terr
 		}
+		e.resetDFlashContext(opts.Drafter)
 	}
+	ctxStartPos := max(0, len(promptIDs)-dflashWindow)
 
 	// Batched prefill: uses lazy B=64/128 Tensor Core tile arena for prompts > 8 tokens,
 	// falling back cleanly to B<=8 for tail chunks and splicing any EmbeddingOverrides.
@@ -2487,6 +2637,16 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				unlock()
 				return nil, e.Stats(), err
 			}
+			if e.captureTaps && off >= ctxStartPos {
+				rows, rerr := e.readTapRowsHost(0, 1)
+				if rerr == nil {
+					rerr = e.ingestDFlashContext(opts.Drafter, rows)
+				}
+				if rerr != nil {
+					unlock()
+					return nil, e.Stats(), rerr
+				}
+			}
 			off++
 			continue
 		}
@@ -2507,6 +2667,18 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				return nil, e.Stats(), err
 			}
 			lastHiddenDev = e.dBX + uint64((batchLen-1)*e.hidden*4)
+		}
+		if e.captureTaps && off+batchLen > ctxStartPos {
+			startInTile := max(0, ctxStartPos-off)
+			nIngest := batchLen - startInTile
+			rows, rerr := e.readTapRowsHost(startInTile, nIngest)
+			if rerr == nil {
+				rerr = e.ingestDFlashContext(opts.Drafter, rows)
+			}
+			if rerr != nil {
+				unlock()
+				return nil, e.Stats(), rerr
+			}
 		}
 		e.seqLen += batchLen
 		if isLast {
@@ -2567,11 +2739,16 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	if emit(nextTok) {
 		// Stop token emitted on first decode token.
 	} else {
+		pendingNewTaps := 0
 		for len(gen) < maxTok {
 			rem := maxTok - len(gen)
 			// Safe sliding-window check: never let speculative KV writes overwrite live ring entries!
-			if canSpec && rem >= 2 && e.seqLen+glimmerMaxBatch <= e.slidingWindow && e.seqLen+glimmerMaxBatch <= e.maxFullSlots {
-				maxDraft := glimmerMaxBatch - 1
+			verifyCap := glimmerMaxBatch
+			if opts.Drafter != nil && e.cpuLayers > 0 {
+				verifyCap = glimmerMaxStagedVerify
+			}
+			if canSpec && rem >= 2 && e.seqLen+verifyCap <= e.slidingWindow && e.seqLen+verifyCap <= e.maxFullSlots {
+				maxDraft := verifyCap - 1
 				if e.cpuLayers > 0 && opts.Drafter == nil {
 					// Limit wasted compute on cold lookups. Long matches
 					// earn longer drafts within the same generation.
@@ -2583,16 +2760,21 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				var draft []int
 				if opts.Drafter != nil {
 					if err := e.dequantEmbedRow(e.xBuf, nextTok); err == nil {
-						taps, err := e.readTapsHost()
+						var newTaps [][][]float32
+						if pendingNewTaps > 0 {
+							var terr error
+							newTaps, terr = e.readTapRowsHost(0, pendingNewTaps)
+							if terr != nil {
+								unlock()
+								return gen, e.Stats(), terr
+							}
+						}
+						draft, err = e.proposeDFlash(opts.Drafter, newTaps, history, maxDraft)
 						if err != nil {
 							unlock()
 							return gen, e.Stats(), err
 						}
-						draft, err = e.proposeDFlash(opts.Drafter, taps, history, maxDraft)
-						if err != nil {
-							unlock()
-							return gen, e.Stats(), err
-						}
+						pendingNewTaps = 0
 					}
 				} else {
 					draft = lookupDraft(history, maxDraft)
@@ -2642,6 +2824,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 					specCommitted += committed
 					e.seqLen = basePos + committed
 					e.tapRow = committed - 1
+					pendingNewTaps = committed
 					if stopColdDraft(opts.Drafter, specRounds, specAccepted) {
 						canSpec = false
 						e.captureTaps = false
@@ -2657,6 +2840,9 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			if err != nil {
 				unlock()
 				return gen, e.Stats(), err
+			}
+			if e.captureTaps {
+				pendingNewTaps = 1
 			}
 			if !greedy {
 				nextTok = sampleToken(e.logitsBuf, opts.Temperature, opts.TopP, rng)

@@ -66,14 +66,39 @@ type LayerQuantConfig struct {
 	GroupSize int    `json:"group_size"`
 }
 type DFlash2Config struct {
-	BlockSize      int   `json:"block_size"`
-	MaskTokenID    int   `json:"mask_token_id"`
-	TargetLayerIDs []int `json:"target_layer_ids"`
-	ConvKernelSize int   `json:"conv_kernel_size"`
-	ConvGroupSize  int   `json:"conv_group_size"`
-	SelectorRank   int   `json:"selector_rank"`
-	SelectorTopK   int   `json:"selector_top_k"`
+	BlockSize             int     `json:"block_size"`
+	MaskTokenID           int     `json:"mask_token_id"`
+	TargetLayerIDs        []int   `json:"target_layer_ids"`
+	ConvKernelSize        int     `json:"conv_kernel_size"`
+	ConvGroupSize         int     `json:"conv_group_size"`
+	SelectorRank          int     `json:"selector_rank"`
+	SelectorTopK          int     `json:"selector_top_k"`
+	OutputMultiplier      float64 `json:"output_multiplier,omitempty"`
+	FinalLogitSoftcapping float64 `json:"final_logit_softcapping,omitempty"`
+	InputEmbeddingScale   float64 `json:"input_embedding_scale,omitempty"`
 }
+
+func (c DFlash2Config) EffectiveOutputMultiplier() float32 {
+	if c.OutputMultiplier > 0 {
+		return float32(c.OutputMultiplier)
+	}
+	return 1.0
+}
+
+func (c DFlash2Config) EffectiveInputEmbeddingScale() float32 {
+	if c.InputEmbeddingScale > 0 {
+		return float32(c.InputEmbeddingScale)
+	}
+	return 1.0
+}
+
+func (c DFlash2Config) EffectiveFinalLogitSoftcapping() float32 {
+	if c.FinalLogitSoftcapping > 0 {
+		return float32(c.FinalLogitSoftcapping)
+	}
+	return 0
+}
+
 type AssistantConfig struct {
 	Architectures     []string      `json:"architectures"`
 	ModelType         string        `json:"model_type"`
@@ -88,6 +113,13 @@ type AssistantConfig struct {
 	NumTargetLayers   int           `json:"num_target_layers"`
 	SlidingWindow     int           `json:"sliding_window"`
 	DFlashConfig      DFlash2Config `json:"dflash_config"`
+}
+
+func (c AssistantConfig) EffectiveSlidingWindow() int {
+	if c.SlidingWindow > 0 {
+		return c.SlidingWindow
+	}
+	return 2048
 }
 type MemoryBudget struct {
 	ContextLen               int

@@ -324,7 +324,7 @@ func (e *SM120Engine) runPrefillTile(tokens []int, basePos int, overrides map[in
 						return err
 					}
 				}
-				if err := e.captureTap(li, e.dPX+uint64((B-1)*e.hidden*4), 1); err != nil {
+				if err := e.captureTap(li, e.dPX, B); err != nil {
 					return err
 				}
 			}
@@ -359,13 +359,20 @@ func (e *SM120Engine) runPrefillTile(tokens []int, basePos int, overrides map[in
 
 // Keep every verification row until the target has decided how many to commit.
 func (e *SM120Engine) ensureTaps(layerIDs []int) error {
+	return e.ensureTapsCap(layerIDs, glimmerMaxBatch)
+}
+
+func (e *SM120Engine) ensureTapsCap(layerIDs []int, capRows int) error {
 	if len(layerIDs) == 0 {
 		return nil
+	}
+	if capRows < glimmerMaxBatch {
+		capRows = glimmerMaxBatch
 	}
 	if !e.d.hasDtoD {
 		return fmt.Errorf("drafter requires device-to-device copies")
 	}
-	if e.dTaps != 0 && slices.Equal(layerIDs, e.tapIDs) {
+	if e.dTaps != 0 && e.tapCapRows >= capRows && slices.Equal(layerIDs, e.tapIDs) {
 		return nil
 	}
 	indices := make(map[int]int, len(layerIDs))
@@ -379,14 +386,19 @@ func (e *SM120Engine) ensureTaps(layerIDs []int) error {
 		if err := cudaErr("free dTaps", e.d.free(e.dTaps)); err != nil {
 			return err
 		}
-		e.gpuUsedB -= int64(len(e.tapIDs) * glimmerMaxBatch * e.hidden * 4)
+		oldCap := e.tapCapRows
+		if oldCap <= 0 {
+			oldCap = glimmerMaxBatch
+		}
+		e.gpuUsedB -= int64(len(e.tapIDs) * oldCap * e.hidden * 4)
 		e.dTaps = 0
 	}
-	bytes := len(layerIDs) * glimmerMaxBatch * e.hidden * 4
+	bytes := len(layerIDs) * capRows * e.hidden * 4
 	if err := cudaErr("alloc dTaps", e.d.alloc(&e.dTaps, uintptr(bytes))); err != nil {
 		return err
 	}
 	e.gpuUsedB += int64(bytes)
+	e.tapCapRows = capRows
 	e.tapIDs = append([]int(nil), layerIDs...)
 	e.tapMap = indices
 	e.tapsHost = make([][]float32, len(layerIDs))
@@ -404,20 +416,59 @@ func (e *SM120Engine) captureTap(layer int, src uint64, rows int) error {
 	if !ok {
 		return nil
 	}
-	if rows < 1 || rows > glimmerMaxBatch {
-		return fmt.Errorf("invalid tap row count %d", rows)
+	capRows := e.tapCapRows
+	if capRows <= 0 {
+		capRows = glimmerMaxBatch
+	}
+	if rows < 1 || rows > capRows {
+		return fmt.Errorf("invalid tap row count %d (cap %d)", rows, capRows)
 	}
 	e.tapRow = rows - 1
-	dst := e.dTaps + uint64(i*glimmerMaxBatch*e.hidden*4)
+	dst := e.dTaps + uint64(i*capRows*e.hidden*4)
 	return cudaErr("capture drafter tap", e.d.dtoD(dst, src, uintptr(rows*e.hidden*4)))
+}
+
+func (e *SM120Engine) readTapRowsHost(startRow, count int) ([][][]float32, error) {
+	if !e.captureTaps || count <= 0 {
+		return nil, nil
+	}
+	capRows := e.tapCapRows
+	if capRows <= 0 {
+		capRows = glimmerMaxBatch
+	}
+	if startRow < 0 || startRow+count > capRows {
+		return nil, fmt.Errorf("tap slice [%d:%d] out of range [0,%d)", startRow, startRow+count, capRows)
+	}
+	nTaps := len(e.tapIDs)
+	out := make([][][]float32, count)
+	for r := 0; r < count; r++ {
+		out[r] = make([][]float32, nTaps)
+	}
+	tmp := make([]float32, count*e.hidden)
+	for ti := 0; ti < nTaps; ti++ {
+		src := e.dTaps + uint64((ti*capRows+startRow)*e.hidden*4)
+		if err := cudaErr("read drafter taps", e.d.dtoH(unsafe.Pointer(&tmp[0]), src, uintptr(count*e.hidden*4))); err != nil {
+			return nil, err
+		}
+		for r := 0; r < count; r++ {
+			row := make([]float32, e.hidden)
+			copy(row, tmp[r*e.hidden:(r+1)*e.hidden])
+			out[r][ti] = row
+		}
+	}
+	return out, nil
 }
 
 func (e *SM120Engine) readTapsHost() ([][]float32, error) {
 	if !e.captureTaps {
 		return nil, nil
 	}
+	capRows := e.tapCapRows
+	if capRows <= 0 {
+		capRows = glimmerMaxBatch
+	}
 	for i, row := range e.tapsHost {
-		src := e.dTaps + uint64((i*glimmerMaxBatch+e.tapRow)*e.hidden*4)
+		src := e.dTaps + uint64((i*capRows+e.tapRow)*e.hidden*4)
 		if err := cudaErr("read drafter tap", e.d.dtoH(unsafe.Pointer(&row[0]), src, uintptr(e.hidden*4))); err != nil {
 			return nil, err
 		}

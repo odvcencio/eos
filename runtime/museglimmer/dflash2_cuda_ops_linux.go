@@ -643,11 +643,518 @@ extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s2(
         outIDs[outOff + j] = bestI[j];
     }
 }
+
+__device__ __forceinline__ unsigned short df_f32_to_f16(float x) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+__device__ __forceinline__ float df_f16_to_f32(unsigned short h) {
+    float x;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(h));
+    return x;
+}
+
+__device__ __forceinline__ unsigned int df_bf16_pair(float lo, float hi) {
+    unsigned int v;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(v) : "f"(hi), "f"(lo));
+    return v;
+}
+
+__device__ __forceinline__ void df_e2m1x2(unsigned int byteVal, float& f0, float& f1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    unsigned int h2;
+    asm("{\n\t"
+        ".reg .b8 _b;\n\t"
+        "cvt.u8.u32 _b, %1;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %0, _b;\n\t"
+        "}" : "=r"(h2) : "r"(byteVal));
+    unsigned short h0 = (unsigned short)(h2 & 0xffffu);
+    unsigned short h1 = (unsigned short)(h2 >> 16);
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"(h0));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"(h1));
+#else
+    f0 = df_e2m1(byteVal & 0x0fu);
+    f1 = df_e2m1((byteVal >> 4) & 0x0fu);
+#endif
+}
+
+__device__ __forceinline__ uint2 df_ld_cg_u2(const void* p) {
+    uint2 v;
+    asm("ld.global.cg.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ unsigned char df_ld_cg_u8(const unsigned char* p) {
+    unsigned int v;
+    asm("ld.global.cg.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return (unsigned char)v;
+}
+
+template<int N_TILES>
+__device__ __forceinline__ void df_nvfp4_mma_tile(
+    const unsigned char* __restrict__ codes,
+    const unsigned char* __restrict__ scales,
+    const float* __restrict__ x,
+    int tileRow, int warp, int lane, int token0,
+    int maxRows, int cols, int batch, float acc[N_TILES][4])
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int laneRow = lane >> 2;
+    const int gLocal = lane & 3;
+    const int laneBase = lane & ~3;
+    const int pair = gLocal * 2;
+    const int colGroups = cols >> 4;
+    const int rowBytes = cols >> 1;
+    const int row0 = tileRow + warp * 16 + laneRow;
+
+    if ((cols & 63) == 0) {
+        for (int k0 = 0; k0 < cols; k0 += 64) {
+            uint2 wp[2] = {};
+            float sVal[2] = {};
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const int row = row0 + i * 8;
+                if (row < maxRows) {
+                    wp[i] = df_ld_cg_u2(codes + (size_t)row * rowBytes + (k0 >> 1) + (gLocal << 3));
+                    sVal[i] = df_ue4m3(df_ld_cg_u8(scales + (size_t)row * colGroups + (k0 >> 4) + gLocal));
+                }
+            }
+            const int shift = gLocal << 3;
+            #pragma unroll
+            for (int step = 0; step < 4; step++) {
+                unsigned int a[4] = {};
+                const int srcLane = laneBase + step;
+                #pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    const unsigned int px = __shfl_sync(0xffffffffu, wp[i].x, srcLane);
+                    const unsigned int py = __shfl_sync(0xffffffffu, wp[i].y, srcLane);
+                    const float s = __shfl_sync(0xffffffffu, sVal[i], srcLane);
+                    float lo0, hi0, lo1, hi1;
+                    df_e2m1x2((px >> shift) & 0xffu, lo0, hi0);
+                    df_e2m1x2((py >> shift) & 0xffu, lo1, hi1);
+                    a[i]     = df_bf16_pair(lo0 * s, hi0 * s);
+                    a[i + 2] = df_bf16_pair(lo1 * s, hi1 * s);
+                }
+                const int kOff = k0 + (step << 4) + pair;
+                #pragma unroll
+                for (int n = 0; n < N_TILES; n++) {
+                    const int token = token0 + 8 * n + laneRow;
+                    unsigned int b[2] = {};
+                    if (token < batch) {
+                        const float* v = x + (size_t)token * cols + kOff;
+                        const float2 v0 = *(const float2*)v;
+                        const float2 v1 = *(const float2*)(v + 8);
+                        b[0] = df_bf16_pair(v0.x, v0.y);
+                        b[1] = df_bf16_pair(v1.x, v1.y);
+                    }
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[n][0]), "+f"(acc[n][1]), "+f"(acc[n][2]), "+f"(acc[n][3])
+                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+                }
+            }
+        }
+        return;
+    }
+
+    for (int k0 = 0; k0 < cols; k0 += 16) {
+        unsigned int a[4] = {};
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int row = row0 + i * 8;
+            if (row < maxRows) {
+                const float s = df_ue4m3(scales[(size_t)row * colGroups + (k0 >> 4)]);
+                const unsigned char* w = codes + (size_t)row * rowBytes + ((k0 + pair) >> 1);
+                #pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    float lo, hi;
+                    df_e2m1x2(w[j * 4], lo, hi);
+                    a[i + 2 * j] = df_bf16_pair(lo * s, hi * s);
+                }
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < N_TILES; n++) {
+            const int token = token0 + 8 * n + laneRow;
+            unsigned int b[2] = {};
+            if (token < batch) {
+                const float* v = x + (size_t)token * cols + k0 + pair;
+                b[0] = df_bf16_pair(v[0], v[1]);
+                b[1] = df_bf16_pair(v[8], v[9]);
+            }
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[n][0]), "+f"(acc[n][1]), "+f"(acc[n][2]), "+f"(acc[n][3])
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+        }
+    }
+#else
+    (void)codes; (void)scales; (void)x; (void)tileRow; (void)warp; (void)lane; (void)token0;
+    (void)maxRows; (void)cols; (void)batch; (void)acc;
+#endif
+}
+
+// SM80+/SM120 BF16 Tensor Core NVFP4 GEMM: 64 rows x 16 tokens per 128-thread block.
+// Fast coalesced uint2 + .cg + __shfl_sync path for cols % 64 == 0; skips empty n=1 half for B<=8.
+extern "C" __global__ __launch_bounds__(128) void dflash_nvfp4_gemm_a16(
+    const unsigned char* __restrict__ codes,
+    const unsigned char* __restrict__ scales,
+    float scale2,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows, int cols, int batch)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int tileRow = blockIdx.x * 64;
+    const int row0 = tileRow + warp * 16 + (lane >> 2);
+    const int token0 = blockIdx.y * 16;
+    const int pair = (lane & 3) * 2;
+
+    if (token0 + 8 >= batch) {
+        float acc[1][4] = {};
+        df_nvfp4_mma_tile<1>(codes, scales, x, tileRow, warp, lane, token0, rows, cols, batch, acc);
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int token = token0 + pair + (j & 1);
+            const int row = row0 + (j >> 1) * 8;
+            if (row < rows && token < batch) out[(size_t)token * rows + row] = acc[0][j] * scale2;
+        }
+    } else {
+        float acc[2][4] = {};
+        df_nvfp4_mma_tile<2>(codes, scales, x, tileRow, warp, lane, token0, rows, cols, batch, acc);
+        #pragma unroll
+        for (int n = 0; n < 2; n++) {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int token = token0 + 8 * n + pair + (j & 1);
+                const int row = row0 + (j >> 1) * 8;
+                if (row < rows && token < batch) out[(size_t)token * rows + row] = acc[n][j] * scale2;
+            }
+        }
+    }
+#else
+    (void)codes; (void)scales; (void)scale2; (void)x; (void)out; (void)rows; (void)cols; (void)batch;
+#endif
+}
+
+// Persistent-grid SM80+/SM120 BF16 Tensor Core LM-head top-K stage 1.
+// Reads each 64-row vocab tile ONCE across up to 16 draft positions.
+extern "C" __global__ __launch_bounds__(128) void dflash_lmhead_topk_s1_a16(
+    const unsigned char* __restrict__ codes,
+    const unsigned char* __restrict__ scales,
+    float scale2,
+    const float* __restrict__ x,
+    float* __restrict__ outVals,
+    int* __restrict__ outIDs,
+    int vocab, int cols, int batch, int k)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (batch <= 0 || k <= 0) return;
+    if (batch > 16) batch = 16;
+    if (k > 16) k = 16;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int laneRow = lane >> 2;
+    const int pair = (lane & 3) * 2;
+    const float negInf = -3.402823466e+38f;
+
+    __shared__ float smLogits[16][64];
+    __shared__ float smV[16][16];
+    __shared__ int smI[16][16];
+
+    for (int b = threadIdx.x; b < batch; b += 128) {
+        for (int j = 0; j < k; j++) {
+            smV[b][j] = negInf;
+            smI[b][j] = 0x7fffffff;
+        }
+    }
+    __syncthreads();
+
+    const int stride = gridDim.x * 64;
+    for (int tileRow = blockIdx.x * 64; tileRow < vocab; tileRow += stride) {
+        if (batch <= 8) {
+            float acc[1][4] = {};
+            df_nvfp4_mma_tile<1>(codes, scales, x, tileRow, warp, lane, 0, vocab, cols, batch, acc);
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int token = pair + (j & 1);
+                const int lr = warp * 16 + laneRow + (j >> 1) * 8;
+                if (token < batch) smLogits[token][lr] = acc[0][j] * scale2;
+            }
+        } else {
+            float acc[2][4] = {};
+            df_nvfp4_mma_tile<2>(codes, scales, x, tileRow, warp, lane, 0, vocab, cols, batch, acc);
+            #pragma unroll
+            for (int n = 0; n < 2; n++) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int token = 8 * n + pair + (j & 1);
+                    const int lr = warp * 16 + laneRow + (j >> 1) * 8;
+                    if (token < batch) smLogits[token][lr] = acc[n][j] * scale2;
+                }
+            }
+        }
+        __syncthreads();
+        const int validRows = min(64, vocab - tileRow);
+        for (int b = threadIdx.x; b < batch; b += 128) {
+            for (int lr = 0; lr < validRows; lr++) {
+                df_topk_insert(smV[b], smI[b], k, smLogits[b][lr], tileRow + lr);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int b = threadIdx.x; b < batch; b += 128) {
+        const size_t outOff = ((size_t)b * gridDim.x + blockIdx.x) * k;
+        for (int j = 0; j < k; j++) {
+            outVals[outOff + j] = smV[b][j];
+            outIDs[outOff + j] = smI[b][j];
+        }
+    }
+#else
+    (void)codes; (void)scales; (void)scale2; (void)x; (void)outVals; (void)outIDs; (void)vocab; (void)cols; (void)batch; (void)k;
+#endif
+}
+
+// Normalizes + applies split-half RoPE to nNew context K rows at pos = ctxStart + row,
+// then writes K and V as FP16 into sliding-window ring slot (ctxStart + row) % window.
+// grid=(nKV, nNew, 1), block=(128).
+extern "C" __global__ __launch_bounds__(128) void dflash_k_norm_rope_cache_f16(
+    const float* __restrict__ kIn,
+    const float* __restrict__ vIn,
+    const float* __restrict__ kNorm,
+    unsigned short* __restrict__ kCache,
+    unsigned short* __restrict__ vCache,
+    int nKV, int headDim, float eps, float ropeTheta,
+    int ctxStart, int nNew, int window)
+{
+    const int kvh = blockIdx.x;
+    const int row = blockIdx.y;
+    if (kvh >= nKV || row >= nNew || headDim <= 0 || headDim > 256 || window <= 0) return;
+    if (row + window < nNew) return; // avoid concurrent write race; newer row owns this ring slot
+
+    const int t = threadIdx.x;
+    const int half = headDim >> 1;
+    const int pos = ctxStart + row;
+    const int slot = pos % window;
+    const size_t inOff = ((size_t)row * nKV + kvh) * headDim;
+    const size_t outOff = ((size_t)slot * nKV + kvh) * headDim;
+    const float* kSrc = kIn + inOff;
+    const float* vSrc = vIn + inOff;
+    unsigned short* kDst = kCache + outOff;
+    unsigned short* vDst = vCache + outOff;
+
+    __shared__ float smK[256];
+    __shared__ float smRed[128];
+
+    float sq = 0.0f;
+    for (int i = t; i < headDim; i += 128) {
+        const float val = kSrc[i];
+        sq = fmaf(val, val, sq);
+    }
+    smRed[t] = sq;
+    __syncthreads();
+    #pragma unroll
+    for (int s = 64; s > 0; s >>= 1) {
+        if (t < s) smRed[t] += smRed[t + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smRed[0] / (float)headDim + eps);
+    for (int i = t; i < headDim; i += 128) {
+        smK[i] = kSrc[i] * inv * kNorm[i];
+    }
+    __syncthreads();
+    for (int i = t; i < half; i += 128) {
+        const float ang = (float)pos * powf(ropeTheta, -(float)i / (float)half);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        const float u = smK[i];
+        const float w = smK[i + half];
+        kDst[i] = df_f32_to_f16(cs * u - sn * w);
+        kDst[i + half] = df_f32_to_f16(sn * u + cs * w);
+    }
+    for (int i = t; i < headDim; i += 128) {
+        vDst[i] = df_f32_to_f16(vSrc[i]);
+    }
+}
+
+// Normalizes + applies split-half RoPE in-place to fresh block K rows at pos = totalCtx + row.
+// grid=(nKV, batch, 1), block=(128).
+extern "C" __global__ __launch_bounds__(128) void dflash_k_norm_rope_blk_f32(
+    float* __restrict__ kBlk,
+    const float* __restrict__ kNorm,
+    int nKV, int headDim, float eps, float ropeTheta,
+    int totalCtx, int batch)
+{
+    const int kvh = blockIdx.x;
+    const int row = blockIdx.y;
+    if (kvh >= nKV || row >= batch || headDim <= 0 || headDim > 256) return;
+
+    const int t = threadIdx.x;
+    const int half = headDim >> 1;
+    const int pos = totalCtx + row;
+    float* kp = kBlk + ((size_t)row * nKV + kvh) * headDim;
+
+    __shared__ float smK[256];
+    __shared__ float smRed[128];
+
+    float sq = 0.0f;
+    for (int i = t; i < headDim; i += 128) {
+        const float val = kp[i];
+        sq = fmaf(val, val, sq);
+    }
+    smRed[t] = sq;
+    __syncthreads();
+    #pragma unroll
+    for (int s = 64; s > 0; s >>= 1) {
+        if (t < s) smRed[t] += smRed[t + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smRed[0] / (float)headDim + eps);
+    for (int i = t; i < headDim; i += 128) {
+        smK[i] = kp[i] * inv * kNorm[i];
+    }
+    __syncthreads();
+    for (int i = t; i < half; i += 128) {
+        const float ang = (float)pos * powf(ropeTheta, -(float)i / (float)half);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        const float u = smK[i];
+        const float w = smK[i + half];
+        kp[i] = cs * u - sn * w;
+        kp[i + half] = sn * u + cs * w;
+    }
+}
+
+// Flash-style online-softmax non-causal GQA over FP16 sliding-window context KV
+// plus pre-normalized/RoPE'd FP32 block K/V.
+// Zero smScore[window] shared memory; supports arbitrary window size.
+// grid=(nQ, batch, 1), block=(128).
+extern "C" __global__ __launch_bounds__(128) void dflash_noncausal_gqa_ctx_f32(
+    const float* __restrict__ q,
+    const unsigned short* __restrict__ kCache,
+    const unsigned short* __restrict__ vCache,
+    const float* __restrict__ kBlk,
+    const float* __restrict__ vBlk,
+    const float* __restrict__ qNorm,
+    float* __restrict__ out,
+    int nQ, int nKV, int headDim, float eps, float ropeTheta,
+    int totalCtx, int window, int batch)
+{
+    const int head = blockIdx.x;
+    const int qRow = blockIdx.y;
+    if (head >= nQ || qRow >= batch || batch <= 0 || batch > 16 || headDim <= 0 || headDim > 256 || window <= 0) return;
+
+    const int group = nQ / nKV;
+    const int kvHead = head / group;
+    const int half = headDim >> 1;
+    const int t = threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int qPos = totalCtx + qRow;
+    const float scale = rsqrtf((float)headDim);
+
+    __shared__ float smQ[256];
+    __shared__ float smRed[4];
+
+    const float* qSrc = q + ((size_t)qRow * nQ + head) * headDim;
+    float qSq = 0.0f;
+    for (int i = t; i < headDim; i += 128) {
+        const float val = qSrc[i];
+        qSq = fmaf(val, val, qSq);
+    }
+    qSq = df_warp_sum(qSq);
+    if (lane == 0) smRed[warp] = qSq;
+    __syncthreads();
+    if (t == 0) smRed[0] = rsqrtf((smRed[0] + smRed[1] + smRed[2] + smRed[3]) / (float)headDim + eps);
+    __syncthreads();
+    const float qInv = smRed[0];
+    for (int i = t; i < headDim; i += 128) {
+        smQ[i] = qSrc[i] * qInv * qNorm[i];
+    }
+    __syncthreads();
+    for (int i = t; i < half; i += 128) {
+        const float ang = (float)qPos * powf(ropeTheta, -(float)i / (float)half);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        const float u = smQ[i];
+        const float w = smQ[i + half];
+        smQ[i] = cs * u - sn * w;
+        smQ[i + half] = sn * u + cs * w;
+    }
+    __syncthreads();
+
+    float m = -3.402823466e+38f;
+    float l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    const bool has0 = (t < headDim);
+    const bool has1 = (t + 128 < headDim);
+
+    // 1. Stream over visible cached context positions in the sliding window.
+    const int activeCtx = min(totalCtx, window);
+    const int startPos = totalCtx - activeCtx;
+    for (int p = startPos; p < totalCtx; p++) {
+        if (qPos - p >= window) continue;
+        const int slot = p % window;
+        const size_t kvOff = ((size_t)slot * nKV + kvHead) * headDim;
+        const unsigned short* kPtr = kCache + kvOff;
+        const unsigned short* vPtr = vCache + kvOff;
+        float dot = 0.0f;
+        if (has0) dot = fmaf(smQ[t], df_f16_to_f32(kPtr[t]), dot);
+        if (has1) dot = fmaf(smQ[t + 128], df_f16_to_f32(kPtr[t + 128]), dot);
+        dot = df_warp_sum(dot);
+        if (lane == 0) smRed[warp] = dot;
+        __syncthreads();
+        const float sc = (smRed[0] + smRed[1] + smRed[2] + smRed[3]) * scale;
+        const float newM = fmaxf(m, sc);
+        const float alpha = expf(m - newM);
+        const float beta = expf(sc - newM);
+        l = l * alpha + beta;
+        if (has0) acc0 = fmaf(acc0, alpha, beta * df_f16_to_f32(vPtr[t]));
+        if (has1) acc1 = fmaf(acc1, alpha, beta * df_f16_to_f32(vPtr[t + 128]));
+        m = newM;
+        __syncthreads();
+    }
+
+    // 2. Stream over fresh block K/V (already kNorm + RoPE'd at totalCtx + kb).
+    for (int kb = 0; kb < batch; kb++) {
+        const size_t kvOff = ((size_t)kb * nKV + kvHead) * headDim;
+        const float* kPtr = kBlk + kvOff;
+        const float* vPtr = vBlk + kvOff;
+        float dot = 0.0f;
+        if (has0) dot = fmaf(smQ[t], kPtr[t], dot);
+        if (has1) dot = fmaf(smQ[t + 128], kPtr[t + 128], dot);
+        dot = df_warp_sum(dot);
+        if (lane == 0) smRed[warp] = dot;
+        __syncthreads();
+        const float sc = (smRed[0] + smRed[1] + smRed[2] + smRed[3]) * scale;
+        const float newM = fmaxf(m, sc);
+        const float alpha = expf(m - newM);
+        const float beta = expf(sc - newM);
+        l = l * alpha + beta;
+        if (has0) acc0 = fmaf(acc0, alpha, beta * vPtr[t]);
+        if (has1) acc1 = fmaf(acc1, alpha, beta * vPtr[t + 128]);
+        m = newM;
+        __syncthreads();
+    }
+
+    const float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float* dst = out + ((size_t)qRow * nQ + head) * headDim;
+    if (has0) dst[t] = acc0 * invL;
+    if (has1) dst[t + 128] = acc1 * invL;
+}
 `
 
 type dflash2CUDAOps struct {
 	lib, module                                                               uintptr
-	bf16, nvfp4, rmsnorm, conv, residual, swiglu, copy, attention, topk1, topk2 uintptr
+	bf16, nvfp4, nvfp4A16, rmsnorm, conv, residual, swiglu, copy              uintptr
+	attention, attentionCtx, kCacheF16, kNormRoPEBlk, topk1, topk1A16, topk2  uintptr
+	smMajor                                                                   int
 }
 
 func (o *dflash2CUDAOps) close(d nvfp4Driver) {
@@ -717,9 +1224,21 @@ func compileDFlash2CUDAOps(d nvfp4Driver, info CUDAHardwareInfo) (*dflash2CUDAOp
 		_ = purego.Dlclose(lib)
 		return nil, fmt.Errorf("nvrtcCreateProgram returned %d", rc)
 	}
-	arch := []byte("--gpu-architecture=compute_" + strconv.Itoa(info.SMMajor) + strconv.Itoa(info.SMMinor) + "\x00")
+	archStr := "--gpu-architecture=compute_" + strconv.Itoa(info.SMMajor) + strconv.Itoa(info.SMMinor)
+	if info.SMMajor >= 12 {
+		archStr += "a"
+	}
+	arch := []byte(archStr + "\x00")
 	args := []*byte{&arch[0]}
-	if rc := compile(prog, 1, &args[0]); rc != 0 {
+	rc := compile(prog, 1, &args[0])
+	if rc != 0 && info.SMMajor >= 12 {
+		archFB := []byte("--gpu-architecture=compute_" + strconv.Itoa(info.SMMajor) + strconv.Itoa(info.SMMinor) + "\x00")
+		argsFB := []*byte{&archFB[0]}
+		rc = compile(prog, 1, &argsFB[0])
+		runtime.KeepAlive(archFB)
+		runtime.KeepAlive(argsFB)
+	}
+	if rc != 0 {
 		var lsz uintptr
 		_ = logSize(prog, &lsz)
 		var msg string
@@ -735,6 +1254,7 @@ func compileDFlash2CUDAOps(d nvfp4Driver, info CUDAHardwareInfo) (*dflash2CUDAOp
 	runtime.KeepAlive(src)
 	runtime.KeepAlive(name)
 	runtime.KeepAlive(arch)
+	runtime.KeepAlive(args)
 	var sz uintptr
 	if rc := ptxSize(prog, &sz); rc != 0 || sz == 0 {
 		_ = destroy(&prog)
@@ -749,7 +1269,7 @@ func compileDFlash2CUDAOps(d nvfp4Driver, info CUDAHardwareInfo) (*dflash2CUDAOp
 	}
 	_ = destroy(&prog)
 
-	o := &dflash2CUDAOps{lib: lib}
+	o := &dflash2CUDAOps{lib: lib, smMajor: info.SMMajor}
 	if e := cudaErr("cuModuleLoadData(dflash2)", d.load(&o.module, unsafe.Pointer(&ptx[0]))); e != nil {
 		_ = purego.Dlclose(lib)
 		return nil, e
@@ -761,13 +1281,18 @@ func compileDFlash2CUDAOps(d nvfp4Driver, info CUDAHardwareInfo) (*dflash2CUDAOp
 	}{
 		{"dflash_bf16_gemm_f32", &o.bf16},
 		{"dflash_nvfp4_gemm_f32", &o.nvfp4},
+		{"dflash_nvfp4_gemm_a16", &o.nvfp4A16},
 		{"dflash_rmsnorm_f32", &o.rmsnorm},
 		{"dflash_dynamic_conv_f32", &o.conv},
 		{"dflash_res_add_f32", &o.residual},
 		{"dflash_swiglu_f32", &o.swiglu},
 		{"dflash_copy_f32", &o.copy},
 		{"dflash_noncausal_gqa_f32", &o.attention},
+		{"dflash_noncausal_gqa_ctx_f32", &o.attentionCtx},
+		{"dflash_k_norm_rope_cache_f16", &o.kCacheF16},
+		{"dflash_k_norm_rope_blk_f32", &o.kNormRoPEBlk},
 		{"dflash_lmhead_topk_s1", &o.topk1},
+		{"dflash_lmhead_topk_s1_a16", &o.topk1A16},
 		{"dflash_lmhead_topk_s2", &o.topk2},
 	} {
 		n := append([]byte(spec.n), 0)

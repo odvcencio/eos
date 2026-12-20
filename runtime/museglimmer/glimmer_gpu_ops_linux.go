@@ -151,6 +151,67 @@ extern "C" __global__ __launch_bounds__(128, 8) void glimmer_nvfp4_gemv(
     if (lane == 0) out[blockIdx.y * rows + row] = v;
 }
 
+// Bit-exact batched NVFP4 GEMV (1 <= batch <= 16 via gridDim.y = ceil(batch/8)):
+// reads each weight group ONCE per 8-row tile while preserving the exact per-row
+// lane/group FMA order of glimmer_nvfp4_gemv.
+extern "C" __global__ __launch_bounds__(128, 4) void glimmer_nvfp4_gemv_batch(
+    const unsigned char* __restrict__ wCodes,
+    const unsigned char* __restrict__ wScales,
+    float wGlobalScale,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols,
+    int batch
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + warp;
+    int bBase = blockIdx.y * 8;
+    if (row >= rows || bBase >= batch) return;
+    int validB = batch - bBase;
+    if (validB > 8) validB = 8;
+
+    int groups = cols >> 4;
+    const unsigned char* rowC = wCodes + (size_t)row * (cols >> 1);
+    const unsigned char* rowS = wScales + (size_t)row * groups;
+    const float4* x4Base = reinterpret_cast<const float4*>(x + (size_t)bBase * cols);
+    int stride4 = cols >> 2;
+
+    float acc[8];
+    #pragma unroll
+    for (int b = 0; b < 8; b++) acc[b] = 0.0f;
+
+    for (int g = lane; g < groups; g += 32) {
+        uint2 c = ld_cg_u2(rowC + (g << 3));
+        unsigned char sb = ld_cg_u8(rowS + g);
+        float sc = glimmer_decode_ue4m3(sb);
+        int base4 = g << 2;
+        #pragma unroll
+        for (int b = 0; b < 8; b++) {
+            if (b < validB) {
+                const float4* x4 = x4Base + (size_t)b * stride4 + base4;
+                float4 x0 = __ldg(x4);
+                float4 x1 = __ldg(x4 + 1);
+                float4 x2 = __ldg(x4 + 2);
+                float4 x3 = __ldg(x4 + 3);
+                acc[b] = fmaf(glimmer_dot_e2m1_group(c, x0, x1, x2, x3), sc, acc[b]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < 8; b++) {
+        if (b < validB) {
+            float s = acc[b];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s += __shfl_down_sync(0xffffffffu, s, off);
+            }
+            if (lane == 0) out[(size_t)(bBase + b) * rows + row] = s * wGlobalScale;
+        }
+    }
+}
+
 // Fused Q + K + V + Gate GEMV in a single grid launch.
 // Grid: (2*qDim + 2*kvDim + 3) / 4, Block: 128 (4 warps).
 extern "C" __global__ __launch_bounds__(128, 8) void glimmer_nvfp4_qkv_gate_gemv(
@@ -2352,6 +2413,7 @@ type glimmerOps struct {
 	kGQAGate               uintptr
 	kArgmax                uintptr
 	kGEMV                  uintptr
+	kGEMVBatch             uintptr
 	kGEMMA16               uintptr
 	kQKVGateGEMV           uintptr
 	kGateUpSwiGLUGEMV      uintptr
@@ -2506,6 +2568,7 @@ func compileGlimmerOps(d nvfp4Driver, smMajor, smMinor int) (*glimmerOps, error)
 		{"glimmer_gqa_decode_gate", &ops.kGQAGate},
 		{"glimmer_softcap_argmax", &ops.kArgmax},
 		{"glimmer_nvfp4_gemv", &ops.kGEMV},
+		{"glimmer_nvfp4_gemv_batch", &ops.kGEMVBatch},
 		{"glimmer_nvfp4_gemm_a16", &ops.kGEMMA16},
 		{"glimmer_nvfp4_qkv_gate_gemv", &ops.kQKVGateGEMV},
 		{"glimmer_nvfp4_gate_up_swiglu_gemv", &ops.kGateUpSwiGLUGEMV},

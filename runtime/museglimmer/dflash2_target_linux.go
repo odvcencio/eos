@@ -58,17 +58,45 @@ func (e *SM120Engine) AttachDFlash2GPU(d *RealDFlash2Drafter, mode string) error
 	return nil
 }
 
+func (e *SM120Engine) resetDFlashContext(d TokenDrafter) {
+	if e.dflashGPU != nil {
+		e.dflashGPU.ResetContext()
+	}
+	if real, ok := d.(*RealDFlash2Drafter); ok && real != nil {
+		real.ResetContext()
+	}
+}
+
+func (e *SM120Engine) ingestDFlashContext(d TokenDrafter, tapsByRow [][][]float32) error {
+	if len(tapsByRow) == 0 {
+		return nil
+	}
+	if e.dflashGPU != nil {
+		return e.dflashGPU.IngestContext(tapsByRow)
+	}
+	if real, ok := d.(*RealDFlash2Drafter); ok && real != nil {
+		return real.IngestContext(tapsByRow)
+	}
+	return nil
+}
+
 // During greedy generation the target LM head is resident and its scratch
 // buffers are idle between verification rounds. Route through GPU-native
-// DFlash-2 when attached (single batched LM-head pass); otherwise fall back
-// to CPU proposeWithTarget.
-func (e *SM120Engine) proposeDFlash(d TokenDrafter, taps [][]float32, history []int, maxDraft int) ([]int, error) {
+// DFlash-2 when attached (single batched LM-head pass + persistent context KV);
+// otherwise fall back to CPU proposeWithTarget.
+func (e *SM120Engine) proposeDFlash(d TokenDrafter, newTaps [][][]float32, history []int, maxDraft int) ([]int, error) {
+	mult := float32(1.0)
+	softcap := float32(0)
+	if real, ok := d.(*RealDFlash2Drafter); ok && real != nil {
+		mult = real.Config.DFlashConfig.EffectiveOutputMultiplier()
+		softcap = real.Config.DFlashConfig.EffectiveFinalLogitSoftcapping()
+	}
 	if e.dflashGPU != nil && len(history) > 0 && len(e.dflashMask) == e.hidden {
-		draft, err := e.dflashGPU.DraftBatch(e.xBuf, e.dflashMask, taps, history[len(history)-1], maxDraft, float32(e.cfg.TextConfig.OutputMultiplier))
-		if err != nil {
-			return nil, err
-		}
-		return draft, nil
+		return e.dflashGPU.DraftBatchWithContext(e.xBuf, e.dflashMask, newTaps, history[len(history)-1], maxDraft, mult, softcap)
+	}
+	var lastTap [][]float32
+	if len(newTaps) > 0 {
+		lastTap = newTaps[len(newTaps)-1]
 	}
 	embed := func(id int) ([]float32, error) {
 		x := make([]float32, e.hidden)
@@ -86,5 +114,5 @@ func (e *SM120Engine) proposeDFlash(d TokenDrafter, taps [][]float32, history []
 		}
 		return e.logitsBuf, nil
 	}
-	return proposeWithTarget(d, e.xBuf, taps, history, maxDraft, e.vocab, embed, logits, float32(e.cfg.TextConfig.OutputMultiplier))
+	return proposeWithTarget(d, e.xBuf, lastTap, history, maxDraft, e.vocab, embed, logits, mult)
 }

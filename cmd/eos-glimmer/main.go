@@ -73,9 +73,9 @@ func targetVRAMCapForDFlash(vramGB float64, mode string, hasDFlash bool) float64
 	if !hasDFlash || vramGB <= 0 || mode == "cpu" {
 		return vramGB
 	}
-	reserve := 0.35
+	reserve := 0.42
 	if mode == "gpu" || ((mode == "" || mode == "auto") && vramGB >= 8) {
-		reserve = 1.70
+		reserve = 1.76
 	}
 	if vramGB <= reserve+1.0 {
 		return vramGB

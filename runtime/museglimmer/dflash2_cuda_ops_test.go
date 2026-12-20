@@ -298,6 +298,70 @@ func TestDFlash2CUDAOpsParity(t *testing.T) {
 		}
 	}
 
+	// 5b. SM80+ Tensor Core dflash_nvfp4_gemm_a16 & dflash_lmhead_topk_s1_a16
+	if info.SMMajor >= 8 {
+		for _, batch := range []int{1, 2, 7, 8, 15} {
+			rows, cols := 128, 128
+			c, sc, s2 := dfPackNVFP4Random(rng, rows, cols, true)
+			x := randF32(batch * cols)
+			dC, dS, dX, dO := allocUpload(c), allocUpload(sc), allocF32(x), allocOut(batch*rows*4)
+			r32, c32, b32 := int32(rows), int32(cols), int32(batch)
+			if err := dfTestLaunch(d, ops.nvfp4A16, uint32((rows+63)/64), uint32((batch+15)/16), 1, 128,
+				unsafe.Pointer(&dC), unsafe.Pointer(&dS), unsafe.Pointer(&s2),
+				unsafe.Pointer(&dX), unsafe.Pointer(&dO),
+				unsafe.Pointer(&r32), unsafe.Pointer(&c32), unsafe.Pointer(&b32)); err != nil {
+				t.Fatal(err)
+			}
+			got := downloadF32(dO, batch*rows)
+			want := dfNVFP4Ref(c, sc, s2, x, rows, cols, batch)
+			mx := dfMaxAbs(got, want)
+			t.Logf("nvfp4_a16 B=%d max_abs=%g", batch, mx)
+			if cos := cosine(got, want); cos < 0.9999 || math.IsNaN(cos) {
+				t.Fatalf("nvfp4_a16 B=%d cos=%g max_abs=%g", batch, cos, mx)
+			}
+		}
+		for _, batch := range []int{2, 7, 15} {
+			vocab, cols, k, grid := 257, 128, 8, 4
+			c, sc, s2 := dfPackNVFP4Random(rng, vocab, cols, true)
+			x := randF32(batch * cols)
+			dC, dS, dX := allocUpload(c), allocUpload(sc), allocF32(x)
+			dS1V, dS1I := allocOut(batch*grid*k*4), allocOut(batch*grid*k*4)
+			dOV, dOI := allocOut(batch*k*4), allocOut(batch*k*4)
+			v32, c32, b32, k32, g32 := int32(vocab), int32(cols), int32(batch), int32(k), int32(grid)
+			if err := dfTestLaunch(d, ops.topk1A16, uint32(grid), 1, 1, 128,
+				unsafe.Pointer(&dC), unsafe.Pointer(&dS), unsafe.Pointer(&s2),
+				unsafe.Pointer(&dX), unsafe.Pointer(&dS1V), unsafe.Pointer(&dS1I),
+				unsafe.Pointer(&v32), unsafe.Pointer(&c32), unsafe.Pointer(&b32), unsafe.Pointer(&k32)); err != nil {
+				t.Fatal(err)
+			}
+			if err := dfTestLaunch(d, ops.topk2, uint32(batch), 1, 1, 128,
+				unsafe.Pointer(&dS1V), unsafe.Pointer(&dS1I),
+				unsafe.Pointer(&dOV), unsafe.Pointer(&dOI),
+				unsafe.Pointer(&g32), unsafe.Pointer(&b32), unsafe.Pointer(&k32)); err != nil {
+				t.Fatal(err)
+			}
+			gotV := downloadF32(dOV, batch*k)
+			gotI := downloadI32(dOI, batch*k)
+			want := dfNVFP4Ref(c, sc, s2, x, vocab, cols, batch)
+			for b := 0; b < batch; b++ {
+				maxErr := float32(0)
+				for j := 0; j < k; j++ {
+					id := int(gotI[b*k+j])
+					if id < 0 || id >= vocab {
+						t.Fatalf("topk_a16 bad id %d", id)
+					}
+					if diff := float32(math.Abs(float64(gotV[b*k+j] - want[b*vocab+id]))); diff > maxErr {
+						maxErr = diff
+					}
+				}
+				if maxErr > 0.25 {
+					t.Fatalf("topk_a16 B=%d b=%d maxErr=%g", batch, b, maxErr)
+				}
+			}
+			t.Logf("topk_a16 B=%d OK (top0 b=0 id=%d v=%g)", batch, gotI[0], gotV[0])
+		}
+	}
+
 	// 6. Non-causal GQA (batch=1, 4, 8) against draftLayer.attentionRows exact Go ref.
 	for _, batch := range []int{1, 4, 8} {
 		nQ, nKV, hd := 4, 2, 32

@@ -9,8 +9,9 @@ import (
 	"slices"
 )
 
-// RealDFlash2Drafter uses the latest committed target tap row as context.
-// Its proposals always require target verification. It keeps no speculative KV.
+// RealDFlash2Drafter keeps a sliding-window ring cache of committed target
+// tap projections so draft blocks attend across the recent sequence context.
+// Its proposals always require target verification.
 type RealDFlash2Drafter struct {
 	Config                 AssistantConfig
 	targetIDs              []int
@@ -21,6 +22,11 @@ type RealDFlash2Drafter struct {
 	predBook, succBook     []float32
 	hiddenNorm, normW      []float32
 	layers                 []draftLayer
+
+	ctxLen    int
+	ctxWindow int
+	kCache    [][][]float32 // [layer][slot][kvDim]
+	vCache    [][][]float32 // [layer][slot][kvDim]
 }
 
 type draftLinear struct {
