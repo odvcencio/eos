@@ -83,18 +83,17 @@ kernel void glimmer_nvfp4_gate_up_swiglu_mma(
     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half2 sLut[256];
-    threadgroup half xTile[64 * 8], gTile[16 * 64], uTile[16 * 64];
+    threadgroup half xTile[64 * 8], gTile[4][16 * 64], uTile[4][16 * 64];
     gm_init_lut(sLut, tid);
     uint batch0 = tg.y * 8u, row0 = tg.x * 64u + sg * 16u;
-    for (uint q = tid; q < 512u; q += 128u) {
-        uint k = q / 8u, b = batch0 + q % 8u;
-        xTile[q] = (k < cols && b < batch) ? x[ulong(b) * cols + k] : 0.0h;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint laneRow = lane >> 2, laneGroup = lane & 3u;
+    uint laneGroup = lane & 3u;
     simdgroup_float8x8 ag0 = make_filled_simdgroup_matrix<float,8,8>(0.0f), ag1 = ag0;
     simdgroup_float8x8 au0 = ag0, au1 = ag0;
     for (uint kb = 0; kb < (cols + 63u) / 64u; ++kb) {
+        for (uint q = tid; q < 512u; q += 128u) {
+            uint k = kb * 64u + q / 8u, b = batch0 + q % 8u;
+            xTile[q] = (k < cols && b < batch) ? x[ulong(b) * cols + k] : 0.0h;
+        }
         for (uint rr = 0; rr < 16u; ++rr) for (uint kk = laneGroup; kk < 64u; kk += 4u) {
             uint row = row0 + rr, k = kb * 64u + kk;
             half gv = 0.0h, uv = 0.0h;
@@ -106,16 +105,16 @@ kernel void glimmer_nvfp4_gate_up_swiglu_mma(
                 gv = ((k & 1u) ? gp.y : gp.x) * scaleG;
                 uv = ((k & 1u) ? up.y : up.x) * scaleU;
             }
-            gTile[rr * 64u + kk] = gv; uTile[rr * 64u + kk] = uv;
+            gTile[sg][rr * 64u + kk] = gv; uTile[sg][rr * 64u + kk] = uv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < 64u; kk += 8u) {
             simdgroup_half8x8 ma, mb;
             simdgroup_load(mb, &xTile[kk * 8u], 8);
-            simdgroup_load(ma, &gTile[kk], 64); simdgroup_multiply_accumulate(ag0, ma, mb, ag0);
-            simdgroup_load(ma, &uTile[kk], 64); simdgroup_multiply_accumulate(au0, ma, mb, au0);
-            simdgroup_load(ma, &gTile[8u * 64u + kk], 64); simdgroup_multiply_accumulate(ag1, ma, mb, ag1);
-            simdgroup_load(ma, &uTile[8u * 64u + kk], 64); simdgroup_multiply_accumulate(au1, ma, mb, au1);
+            simdgroup_load(ma, &gTile[sg][kk], 64); simdgroup_multiply_accumulate(ag0, ma, mb, ag0);
+            simdgroup_load(ma, &uTile[sg][kk], 64); simdgroup_multiply_accumulate(au0, ma, mb, au0);
+            simdgroup_load(ma, &gTile[sg][8u * 64u + kk], 64); simdgroup_multiply_accumulate(ag1, ma, mb, ag1);
+            simdgroup_load(ma, &uTile[sg][8u * 64u + kk], 64); simdgroup_multiply_accumulate(au1, ma, mb, au1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

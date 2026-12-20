@@ -96,6 +96,7 @@ type dflash2CUDAEngine struct {
 
 	fc         dfCUDAWeightNVFP4
 	fcStaged   dfCUDAHostLayer
+	fcPrestaged bool
 	hiddenNorm uint64
 	normW      uint64
 	hiddenProj dfCUDAWeightBF16
@@ -773,11 +774,63 @@ func (g *dflash2CUDAEngine) launchNVFP4(w dfCUDAWeightNVFP4, x, out uint64, rows
 	return err
 }
 
+func (g *dflash2CUDAEngine) SyncPrestage() error {
+	if g == nil || !g.fcPrestaged {
+		return nil
+	}
+	g.fcPrestaged = false
+	if g.copyStream != 0 {
+		return cudaErr("dflash2 sync prestage", g.d.streamSync(g.copyStream))
+	}
+	return nil
+}
+
 func (g *dflash2CUDAEngine) ResetContext() {
 	if g == nil {
 		return
 	}
+	_ = g.SyncPrestage()
 	g.ctxLen = 0
+}
+
+func (g *dflash2CUDAEngine) TruncateContext(n int) {
+	if g == nil {
+		return
+	}
+	_ = g.SyncPrestage()
+	if n < 0 {
+		n = 0
+	}
+	if n < g.ctxLen {
+		g.ctxLen = n
+	}
+}
+
+func (g *dflash2CUDAEngine) ContextLen() int {
+	if g == nil {
+		return 0
+	}
+	return g.ctxLen
+}
+
+func (g *dflash2CUDAEngine) ContextWindow() int {
+	if g == nil {
+		return 0
+	}
+	return g.ctxWindow
+}
+
+// PrestageFCAsync starts copying fcStaged into stage slot 0 on copyStream
+// so the DMA overlaps behind the target model's lm_head projection.
+func (g *dflash2CUDAEngine) PrestageFCAsync() error {
+	if g == nil || g.mode != "staged" || !g.asyncStage || g.fcPrestaged || g.fcStaged.pinned == nil {
+		return nil
+	}
+	if err := g.enqueueStage(0, &g.fcStaged); err != nil {
+		return err
+	}
+	g.fcPrestaged = true
+	return nil
 }
 
 func (g *dflash2CUDAEngine) assembleDeviceTapsToConcat(dTaps uint64, tapCapRows, startRow, nNew int) error {
@@ -918,6 +971,7 @@ func (g *dflash2CUDAEngine) IngestContext(tapsByRow [][][]float32) error {
 	if g == nil || g.ops == nil {
 		return fmt.Errorf("dflash2 cuda: engine closed")
 	}
+	g.fcPrestaged = false
 	if len(tapsByRow) == 0 {
 		return nil
 	}
@@ -1138,6 +1192,7 @@ func (g *dflash2CUDAEngine) IngestContextDevice(dTaps uint64, tapCapRows, startR
 	if g == nil || g.ops == nil {
 		return fmt.Errorf("dflash2 cuda: engine closed")
 	}
+	g.fcPrestaged = false
 	if nRows <= 0 {
 		return nil
 	}
@@ -1303,9 +1358,12 @@ func (g *dflash2CUDAEngine) draftBatchInner(anchor, mask []float32, nNewReq int,
 	var slotUsed [2]bool
 	if g.mode == "staged" && g.asyncStage {
 		if nNewReq > 0 {
-			if err := g.enqueueStage(0, &g.fcStaged); err != nil {
-				return nil, err
+			if !g.fcPrestaged {
+				if err := g.enqueueStage(0, &g.fcStaged); err != nil {
+					return nil, err
+				}
 			}
+			g.fcPrestaged = false
 			if len(g.layers) > 0 {
 				if err := g.enqueueStage(1, &g.layers[0].stagedAttn); err != nil {
 					return nil, err
@@ -1316,6 +1374,7 @@ func (g *dflash2CUDAEngine) draftBatchInner(anchor, mask []float32, nNewReq int,
 			}
 			startSlot = 1
 		} else if len(g.layers) > 0 {
+			g.fcPrestaged = false
 			if err := g.enqueueStage(0, &g.layers[0].stagedAttn); err != nil {
 				return nil, err
 			}

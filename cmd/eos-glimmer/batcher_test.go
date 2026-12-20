@@ -227,9 +227,9 @@ func TestServeSingleGreedyUsesDrafterAndConcurrentBatches(t *testing.T) {
 		t.Fatalf("expected spec_rounds in eos_stats, got %s", w.Body.String())
 	}
 	eng.mu.Lock()
-	if eng.genCall != 1 || !eng.lastOpts.SpeculateLookup || eng.lastOpts.Drafter == nil || eng.stepCall != 0 {
-		t.Fatalf("expected 1 speculative Generate and 0 StepBatchSlots, got gen=%d spec=%v drafter=%v steps=%d",
-			eng.genCall, eng.lastOpts.SpeculateLookup, eng.lastOpts.Drafter != nil, eng.stepCall)
+	if eng.genCall != 1 || !eng.lastOpts.SpeculateLookup || !eng.lastOpts.ReusePrefix || eng.lastOpts.Drafter == nil || eng.stepCall != 0 {
+		t.Fatalf("expected 1 speculative+reuse Generate and 0 StepBatchSlots, got gen=%d spec=%v reuse=%v drafter=%v steps=%d",
+			eng.genCall, eng.lastOpts.SpeculateLookup, eng.lastOpts.ReusePrefix, eng.lastOpts.Drafter != nil, eng.stepCall)
 	}
 	eng.mu.Unlock()
 
@@ -239,5 +239,83 @@ func TestServeSingleGreedyUsesDrafterAndConcurrentBatches(t *testing.T) {
 	}
 	if got := targetVRAMCapForDFlash(24.0, "auto", true); got < 22.2 || got > 22.25 {
 		t.Fatalf("targetVRAMCapForDFlash(24, auto) = %.3f, want ~22.24", got)
+	}
+}
+
+type mockReuseBatchEngine struct {
+	mockBatchEngine
+	lastReuse int
+	lastSlot  int
+	reuseCall int
+	resetCall int
+}
+
+func (m *mockReuseBatchEngine) SlotSlidingCap() int { return 2048 }
+func (m *mockReuseBatchEngine) ResetSlot(slot int) {
+	m.mu.Lock()
+	m.resetCall++
+	m.mu.Unlock()
+	m.mockBatchEngine.ResetSlot(slot)
+}
+func (m *mockReuseBatchEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, overrides map[int][]float32) (int, error) {
+	m.mu.Lock()
+	m.reuseCall++
+	m.lastReuse = reuse
+	m.lastSlot = slot
+	if m.tokIDs == nil {
+		m.tokIDs = map[int]int{}
+	}
+	m.tokIDs[slot] = 1
+	m.mu.Unlock()
+	return 100 + slot, nil
+}
+
+func TestServeBatcherSlotPrefixReuseAndInvalidation(t *testing.T) {
+	eng := &mockReuseBatchEngine{mockBatchEngine: mockBatchEngine{maxSlots: 2}}
+	sb := newServeBatcherWithDrafter(eng, 2, mockDrafter{})
+	defer sb.close()
+
+	// Turn 1 (temperature > 0 routes through multi-slot batcher, populating slot affinity).
+	r1 := sb.submit(&batchRequest{promptIDs: []int{10, 20, 30, 40}, maxTokens: 3, temperature: 0.7})
+	if r1.err != nil {
+		t.Fatalf("turn 1: %v", r1.err)
+	}
+	if r1.stats.PrefixCachedTokens != 0 {
+		t.Fatalf("turn 1 expected 0 cached, got %d", r1.stats.PrefixCachedTokens)
+	}
+
+	// Turn 2 shares prompt [10,20,30,40] + 2 generated KV tokens.
+	t2Prompt := append(append([]int(nil), 10, 20, 30, 40), r1.tokens[0], r1.tokens[1], 55)
+	r2 := sb.submit(&batchRequest{promptIDs: t2Prompt, maxTokens: 2, temperature: 0.7})
+	if r2.err != nil {
+		t.Fatalf("turn 2: %v", r2.err)
+	}
+	if r2.stats.PrefixCachedTokens != 6 {
+		t.Fatalf("turn 2 expected 6 cached tokens (4 prompt + 2 gen KV), got %d", r2.stats.PrefixCachedTokens)
+	}
+	eng.mu.Lock()
+	if eng.reuseCall != 1 || eng.lastReuse != 6 || eng.resetCall != 0 {
+		t.Fatalf("unexpected reuse state: reuseCall=%d lastReuse=%d resetCall=%d", eng.reuseCall, eng.lastReuse, eng.resetCall)
+	}
+	eng.mu.Unlock()
+
+	// Single greedy DFlash-2 request clears slot prefix table so shared KV cannot go stale.
+	r3 := sb.submit(&batchRequest{promptIDs: []int{10, 20, 30, 40}, maxTokens: 2, temperature: 0})
+	if r3.err != nil {
+		t.Fatalf("single greedy: %v", r3.err)
+	}
+	eng.mu.Lock()
+	if !eng.lastOpts.ReusePrefix {
+		t.Fatalf("expected ReusePrefix=true on single greedy DFlash-2")
+	}
+	eng.mu.Unlock()
+
+	// Turn 4 after single greedy must NOT reuse cleared slot prefixes.
+	r4 := sb.submit(&batchRequest{promptIDs: []int{10, 20, 30, 40, 55}, maxTokens: 2, temperature: 0.7})
+	if r4.err != nil {
+		t.Fatalf("turn 4: %v", r4.err)
+	}
+	if r4.stats.PrefixCachedTokens != 0 {
+		t.Fatalf("turn 4 expected 0 cached after single-user invalidation, got %d", r4.stats.PrefixCachedTokens)
 	}
 }

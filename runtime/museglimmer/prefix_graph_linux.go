@@ -28,6 +28,12 @@ type prefixGraphEntry struct { exec uintptr; disabled bool }
 type residentPrefixGraph struct { mu sync.Mutex; d graphCaptureDriver; entries map[prefixGraphKey]prefixGraphEntry; closed bool }
 func newResidentPrefixGraph() *residentPrefixGraph { return &residentPrefixGraph{entries:make(map[prefixGraphKey]prefixGraphEntry)} }
 func newResidentPrefixGraphWithDriver(d graphCaptureDriver) *residentPrefixGraph { return &residentPrefixGraph{d:d,entries:make(map[prefixGraphKey]prefixGraphEntry)} }
+func newNVFP4PrefixGraph(d nvfp4Driver) *residentPrefixGraph {
+	if !d.hasGraphs {
+		return nil
+	}
+	return newResidentPrefixGraphWithDriver(cudaGraphCaptureDriver{d: d})
+}
 func (g *residentPrefixGraph) LaunchOrCapture(key prefixGraphKey, stream uintptr, captureFn func() error)(bool,error) {
  g.mu.Lock(); defer g.mu.Unlock(); if g.closed{return false,fmt.Errorf("prefix graph closed")}
  e,ok:=g.entries[key]; if ok { if e.disabled{return false,nil}; if err:=g.d.launch(e.exec,stream); err!=nil {return false,err}; return true,nil }
@@ -37,6 +43,7 @@ func (g *residentPrefixGraph) LaunchOrCapture(key prefixGraphKey, stream uintptr
  if err:=captureFn(); err!=nil { _,_=g.d.end(stream); return false,err }
  graph,err:=g.d.end(stream); if err!=nil{return false,err}
  exec,err:=g.d.instantiate(graph); _=g.d.destroyGraph(graph); if err!=nil{return false,err}
+ if err:=g.d.launch(exec,stream); err!=nil { _=g.d.destroyExec(exec); return false,err }
  g.entries[key]=prefixGraphEntry{exec:exec}; return false,nil
 }
 func (g *residentPrefixGraph) Invalidate(){g.mu.Lock();defer g.mu.Unlock();g.clearLocked();g.entries=make(map[prefixGraphKey]prefixGraphEntry)}

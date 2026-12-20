@@ -72,6 +72,16 @@ func (e *SM120Engine) resetDFlashContext(d TokenDrafter) {
 	}
 }
 
+func (e *SM120Engine) canReuseDFlashContext(lcp int) bool {
+	return e.dflashGPU != nil && lcp > 0 && lcp <= e.dflashGPU.ContextLen() && lcp <= e.dflashGPU.ContextWindow()
+}
+
+func (e *SM120Engine) truncateDFlashContext(lcp int) {
+	if e.dflashGPU != nil {
+		e.dflashGPU.TruncateContext(lcp)
+	}
+}
+
 func (e *SM120Engine) ingestDFlashContext(d TokenDrafter, tapsByRow [][][]float32) error {
 	if len(tapsByRow) == 0 {
 		return nil

@@ -122,6 +122,11 @@ func (e *SM120Engine) runPrefillTile(tokens []int, basePos int, overrides map[in
 			return err
 		}
 	}
+	if e.dflashGPU != nil {
+		if err := e.dflashGPU.SyncPrestage(); err != nil {
+			return err
+		}
+	}
 	activeStream := e.spillPipe.computeStreamHandle()
 	if activeStream != 0 {
 		if err := e.spillPipe.beginPass(&e.d, e.layers); err != nil {
@@ -383,6 +388,9 @@ func (e *SM120Engine) ensureTapsCap(layerIDs []int, capRows int) error {
 		indices[id] = i
 	}
 	if e.dTaps != 0 {
+		if e.prefixGraph != nil {
+			e.prefixGraph.Invalidate()
+		}
 		if err := cudaErr("free dTaps", e.d.free(e.dTaps)); err != nil {
 			return err
 		}
@@ -493,6 +501,11 @@ func (e *SM120Engine) MaxBatchSlots() int { return e.maxBatchSlots }
 func (e *SM120Engine) SlotContextCap() int {
 	capFull := e.maxFullSlots / max(1, e.maxBatchSlots)
 	return capFull
+}
+
+// SlotSlidingCap returns the per-slot sliding window KV ring capacity.
+func (e *SM120Engine) SlotSlidingCap() int {
+	return e.slotCapSlide
 }
 
 // The same allocation also serves single-sequence generation, which needs
@@ -630,6 +643,12 @@ func (e *SM120Engine) slotLayer(li, slot int) devLayer {
 // PrefillSlot prefills a prompt directly into KV partition `slot` and returns the
 // first greedy output token. Leaves all other active slots untouched!
 func (e *SM120Engine) PrefillSlot(slot int, promptIDs []int, overrides map[int][]float32) (int, error) {
+	return e.PrefillSlotReuse(slot, promptIDs, 0, overrides)
+}
+
+// PrefillSlotReuse prefills promptIDs into KV partition `slot`, skipping the
+// first `reuse` tokens when they are safely resident in the slot's KV cache.
+func (e *SM120Engine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, overrides map[int][]float32) (int, error) {
 	if slot < 0 || slot >= e.maxBatchSlots {
 		return 0, fmt.Errorf("slot %d out of range [0,%d)", slot, e.maxBatchSlots)
 	}
@@ -651,11 +670,18 @@ func (e *SM120Engine) PrefillSlot(slot int, promptIDs []int, overrides map[int][
 	if err := e.ensureMultiSlotState(); err != nil {
 		return 0, err
 	}
-	e.slotSeqLens[slot] = 0
+	e.lastSeqTokens = nil
+	off := 0
+	slideOK := e.slotCapSlide <= 0 || (reuse < e.slotCapSlide && e.slotSeqLens[slot] < e.slotCapSlide)
+	if reuse > 0 && reuse < len(promptIDs) && slideOK && e.slotSeqLens[slot] >= reuse && len(overrides) == 0 {
+		off = reuse
+		e.slotSeqLens[slot] = reuse
+	} else {
+		e.slotSeqLens[slot] = 0
+	}
 	// The sliding ring has space for a full tile. When the full-attention
 	// cache wraps, switch to the one-token path to avoid overwriting history.
-	off := 0
-	if e.slotPrefill && len(promptIDs) > glimmerMaxBatch {
+	if e.slotPrefill && len(promptIDs)-off > glimmerMaxBatch {
 		if tile := e.ensurePrefillBuffers(); tile > glimmerMaxBatch {
 			limit := min(len(promptIDs), e.slotTileLimit(tile))
 			for off < limit {
@@ -723,6 +749,7 @@ func (e *SM120Engine) StepBatchSlots(slots []int, tokenIDs []int) ([]int, error)
 	if err := e.ensureMultiSlotState(); err != nil {
 		return nil, err
 	}
+	e.lastSeqTokens = nil
 	return e.stepBatchSlotsLocked(slots, tokenIDs, true, nil)
 }
 
