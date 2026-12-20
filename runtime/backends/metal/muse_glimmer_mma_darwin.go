@@ -81,13 +81,13 @@ static void *gmMMAContents(void *buf) {
 }
 
 static int gmMMARunGemm(gmMMAState *st, void *w, void *s, void *x, void *y,
-                        unsigned rows, unsigned cols, unsigned batch, int iters) {
+                        unsigned rows, unsigned cols, unsigned batch, unsigned tileB, int iters) {
     @autoreleasepool {
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)st->queue;
         id<MTLComputePipelineState> ps = (__bridge id<MTLComputePipelineState>)st->pGemm;
         id<MTLCommandBuffer> cb = [q commandBuffer];
         if (!cb) return 1;
-        MTLSize grid = MTLSizeMake((rows + 63u) / 64u, (batch + 7u) / 8u, 1);
+        MTLSize grid = MTLSizeMake((rows + 63u) / 64u, (batch + tileB - 1u) / tileB, 1);
         MTLSize tpg = MTLSizeMake(128, 1, 1);
         for (int i = 0; i < iters; ++i) {
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
@@ -110,13 +110,13 @@ static int gmMMARunGemm(gmMMAState *st, void *w, void *s, void *x, void *y,
 }
 
 static int gmMMARunGateUp(gmMMAState *st, void *gW, void *gS, void *uW, void *uS,
-                          void *x, void *y, unsigned rows, unsigned cols, unsigned batch, int iters) {
+                          void *x, void *y, unsigned rows, unsigned cols, unsigned batch, unsigned tileB, int iters) {
     @autoreleasepool {
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)st->queue;
         id<MTLComputePipelineState> ps = (__bridge id<MTLComputePipelineState>)st->pGateUp;
         id<MTLCommandBuffer> cb = [q commandBuffer];
         if (!cb) return 1;
-        MTLSize grid = MTLSizeMake((rows + 63u) / 64u, (batch + 7u) / 8u, 1);
+        MTLSize grid = MTLSizeMake((rows + 63u) / 64u, (batch + tileB - 1u) / tileB, 1);
         MTLSize tpg = MTLSizeMake(128, 1, 1);
         for (int i = 0; i < iters; ++i) {
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
@@ -148,12 +148,19 @@ import (
 	"unsafe"
 )
 
+const glimmerMMATileB = 16
+
 type glimmerMMARunner struct {
-	st *C.gmMMAState
+	st    *C.gmMMAState
+	tileB int
 }
 
 func newGlimmerMMARunner() (*glimmerMMARunner, error) {
-	csrc := C.CString(MuseGlimmerMMASource)
+	return newGlimmerMMARunnerWithSource(MuseGlimmerMMASource, glimmerMMATileB)
+}
+
+func newGlimmerMMARunnerWithSource(src string, tileB int) (*glimmerMMARunner, error) {
+	csrc := C.CString(src)
 	defer C.free(unsafe.Pointer(csrc))
 	var cerr *C.char
 	st := C.gmMMANew(csrc, &cerr)
@@ -165,7 +172,7 @@ func newGlimmerMMARunner() (*glimmerMMARunner, error) {
 		}
 		return nil, fmt.Errorf("muse glimmer mma: %s", msg)
 	}
-	return &glimmerMMARunner{st: st}, nil
+	return &glimmerMMARunner{st: st, tileB: tileB}, nil
 }
 
 func (r *glimmerMMARunner) Close() {
@@ -187,11 +194,11 @@ func (r *glimmerMMARunner) RunGemm(w, scales []byte, xF16 []uint16, rows, cols, 
 		C.gmMMARelease(bx)
 		C.gmMMARelease(by)
 	}()
-	if rc := C.gmMMARunGemm(r.st, bw, bs, bx, by, C.uint(rows), C.uint(cols), C.uint(batch), 2); rc != 0 {
+	if rc := C.gmMMARunGemm(r.st, bw, bs, bx, by, C.uint(rows), C.uint(cols), C.uint(batch), C.uint(r.tileB), 8); rc != 0 {
 		return nil, 0, fmt.Errorf("gemm warmup failed rc=%d", int(rc))
 	}
 	t0 := time.Now()
-	if rc := C.gmMMARunGemm(r.st, bw, bs, bx, by, C.uint(rows), C.uint(cols), C.uint(batch), C.int(iters)); rc != 0 {
+	if rc := C.gmMMARunGemm(r.st, bw, bs, bx, by, C.uint(rows), C.uint(cols), C.uint(batch), C.uint(r.tileB), C.int(iters)); rc != 0 {
 		return nil, 0, fmt.Errorf("gemm run failed rc=%d", int(rc))
 	}
 	dur := time.Since(t0)
@@ -216,11 +223,11 @@ func (r *glimmerMMARunner) RunGateUp(gW, gS, uW, uS []byte, xF16 []uint16, rows,
 		C.gmMMARelease(bx)
 		C.gmMMARelease(by)
 	}()
-	if rc := C.gmMMARunGateUp(r.st, bgw, bgs, buw, bus, bx, by, C.uint(rows), C.uint(cols), C.uint(batch), 2); rc != 0 {
+	if rc := C.gmMMARunGateUp(r.st, bgw, bgs, buw, bus, bx, by, C.uint(rows), C.uint(cols), C.uint(batch), C.uint(r.tileB), 8); rc != 0 {
 		return nil, 0, fmt.Errorf("gate_up warmup failed rc=%d", int(rc))
 	}
 	t0 := time.Now()
-	if rc := C.gmMMARunGateUp(r.st, bgw, bgs, buw, bus, bx, by, C.uint(rows), C.uint(cols), C.uint(batch), C.int(iters)); rc != 0 {
+	if rc := C.gmMMARunGateUp(r.st, bgw, bgs, buw, bus, bx, by, C.uint(rows), C.uint(cols), C.uint(batch), C.uint(r.tileB), C.int(iters)); rc != 0 {
 		return nil, 0, fmt.Errorf("gate_up run failed rc=%d", int(rc))
 	}
 	dur := time.Since(t0)

@@ -1848,8 +1848,107 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_mma(
                             sLut, sWG, sWU, sX, sOG, sOU, sg, lane, tid);
 }
 
-// 32–34) Tile the batch across the Y dimension. Each 128-thread group
-// processes up to eight tokens with the same tile math as B<=8.
+// Helper: 64 rows x 16 tokens hardware simdgroup_half8x8 K=64 GEMM tile (4 sg/TG, 128 thr, 16 rows/sg).
+// Reuses sW[sg] for epilogue staging to keep threadgroup memory at 11 KiB.
+template <uint ACTIVE_BT>
+inline void glimmer_mma_b16_k64_16r_core(
+    device const uchar* wCodes,
+    device const uchar* wScales,
+    float wGlobalScale,
+    device const half* x,
+    device float* out,
+    uint rBase,
+    uint rows,
+    uint cols,
+    uint validB,
+    threadgroup const half2* sLut,
+    threadgroup half (*sW)[16 * 64],
+    threadgroup half* sX,
+    uint sg, uint lane, uint tid
+) {
+    uint p64 = cols >> 6;
+    uint cs = cols >> 1;
+    uint ss = cols >> 4;
+    simdgroup_float8x8 acc0[ACTIVE_BT], acc1[ACTIVE_BT];
+    for (uint bi = 0u; bi < ACTIVE_BT; ++bi) {
+        acc0[bi] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[bi] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    uint rLocal = lane >> 2;
+    uint gLocal = lane & 3u;
+    uint gRow0 = min(rBase + rLocal, rows - 1u);
+    uint gRow1 = min(rBase + 8u + rLocal, rows - 1u);
+    device const uchar* rC0 = wCodes + (ulong)gRow0 * cs;
+    device const uchar* rS0 = wScales + (ulong)gRow0 * ss;
+    device const uchar* rC1 = wCodes + (ulong)gRow1 * cs;
+    device const uchar* rS1 = wScales + (ulong)gRow1 * ss;
+    for (uint kBlk = 0u; kBlk < p64; ++kBlk) {
+        uint kBase = kBlk << 6;
+        for (uint q = tid; q < ACTIVE_BT * 8u * 16u; q += 128u) {
+            uint bIdx = q >> 4;
+            uint kb = (q & 15u) << 2;
+            if (bIdx < validB) {
+                half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + kBase + kb);
+                sX[(kb + 0u) * 16u + bIdx] = xv.x;
+                sX[(kb + 1u) * 16u + bIdx] = xv.y;
+                sX[(kb + 2u) * 16u + bIdx] = xv.z;
+                sX[(kb + 3u) * 16u + bIdx] = xv.w;
+            } else {
+                sX[(kb + 0u) * 16u + bIdx] = 0.0h;
+                sX[(kb + 1u) * 16u + bIdx] = 0.0h;
+                sX[(kb + 2u) * 16u + bIdx] = 0.0h;
+                sX[(kb + 3u) * 16u + bIdx] = 0.0h;
+            }
+        }
+        uint grp = (kBlk << 2) + gLocal;
+        {
+            half sc = glimmer_decode_ue4m3_h(rS0[grp]);
+            uint2 pk = *reinterpret_cast<device const uint2*>(rC0 + (grp << 3));
+            threadgroup half2* d = reinterpret_cast<threadgroup half2*>(&sW[sg][rLocal * 64u + gLocal * 16u]);
+            d[0] = sLut[pk.x & 255u] * sc; d[1] = sLut[(pk.x >> 8) & 255u] * sc;
+            d[2] = sLut[(pk.x >> 16) & 255u] * sc; d[3] = sLut[pk.x >> 24] * sc;
+            d[4] = sLut[pk.y & 255u] * sc; d[5] = sLut[(pk.y >> 8) & 255u] * sc;
+            d[6] = sLut[(pk.y >> 16) & 255u] * sc; d[7] = sLut[pk.y >> 24] * sc;
+        }
+        {
+            half sc = glimmer_decode_ue4m3_h(rS1[grp]);
+            uint2 pk = *reinterpret_cast<device const uint2*>(rC1 + (grp << 3));
+            threadgroup half2* d = reinterpret_cast<threadgroup half2*>(&sW[sg][(rLocal + 8u) * 64u + gLocal * 16u]);
+            d[0] = sLut[pk.x & 255u] * sc; d[1] = sLut[(pk.x >> 8) & 255u] * sc;
+            d[2] = sLut[(pk.x >> 16) & 255u] * sc; d[3] = sLut[pk.x >> 24] * sc;
+            d[4] = sLut[pk.y & 255u] * sc; d[5] = sLut[(pk.y >> 8) & 255u] * sc;
+            d[6] = sLut[(pk.y >> 16) & 255u] * sc; d[7] = sLut[pk.y >> 24] * sc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mA0, mA1;
+            simdgroup_load(mA0, &sW[sg][kk], 64);
+            simdgroup_load(mA1, &sW[sg][8u * 64u + kk], 64);
+            for (uint bi = 0u; bi < ACTIVE_BT; ++bi) {
+                simdgroup_half8x8 mB;
+                simdgroup_load(mB, &sX[kk * 16u + bi * 8u], 16);
+                simdgroup_multiply_accumulate(acc0[bi], mA0, mB, acc0[bi]);
+                simdgroup_multiply_accumulate(acc1[bi], mA1, mB, acc1[bi]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&sW[sg][0]);
+    for (uint bi = 0u; bi < ACTIVE_BT; ++bi) {
+        simdgroup_store(acc0[bi], sO, 8);
+        simdgroup_store(acc1[bi], sO + 64u, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < 128u; i += 32u) {
+            uint rr = rBase + (i >> 3);
+            uint bb = bi * 8u + (i & 7u);
+            if (rr < rows && bb < validB) out[(ulong)bb * rows + rr] = sO[i] * wGlobalScale;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// 32–34) Tile the batch across the Y dimension. GEMM reuses each weight tile
+// across up to 16 tokens per 128-thread group (11 KiB threadgroup memory).
 kernel void glimmer_metal_nvfp4_gemm_b64_mma(
     device const uchar* wCodes       [[buffer(0)]],
     device const uchar* wScales      [[buffer(1)]],
@@ -1865,20 +1964,25 @@ kernel void glimmer_metal_nvfp4_gemm_b64_mma(
     uint lane                        [[thread_index_in_simdgroup]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
-    uint bBase = tg.y * 8u;
+    uint bBase = tg.y * 16u;
     if (bBase >= uint(B)) return;
-    uint validB = min(8u, uint(B) - bBase);
+    uint validB = min(16u, uint(B) - bBase);
     threadgroup half2 sLut[256];
     threadgroup half sW[4][16 * 64];
-    threadgroup half sX[64 * 8];
-    threadgroup float sO[4][128];
+    threadgroup half sX[64 * 16];
     sLut[tid] = lut256[tid];
     sLut[tid + 128u] = lut256[tid + 128u];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint rBase = tg.x * 64u + sg * 16u;
-    glimmer_mma_b8_k64_16r(wCodes, wScales, wGlobalScale,
-                          x + (ulong)bBase * uint(cols), out + (ulong)bBase * uint(rows),
-                          rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sO, sg, lane, tid);
+    if (validB <= 8u) {
+        glimmer_mma_b16_k64_16r_core<1u>(wCodes, wScales, wGlobalScale,
+            x + (ulong)bBase * uint(cols), out + (ulong)bBase * uint(rows),
+            rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
+    } else {
+        glimmer_mma_b16_k64_16r_core<2u>(wCodes, wScales, wGlobalScale,
+            x + (ulong)bBase * uint(cols), out + (ulong)bBase * uint(rows),
+            rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
+    }
 }
 
 // Q and KV dimensions must be multiples of 64.

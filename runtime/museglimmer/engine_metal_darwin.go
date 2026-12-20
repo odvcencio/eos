@@ -898,6 +898,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
         const float preEps = e->preEps, postEps = e->postEps, attnScale = e->attnScale;
 
         const NSUInteger tiles = (NSUInteger)((B + 7) / 8);
+        const NSUInteger gemmTiles = B > 8 ? (NSUInteger)((B + 15) / 16) : tiles;
         void *gemm = B > 8 ? e->pGEMMB64MMA : e->pGEMMB8MMA;
         void *qkv = B > 8 ? e->pQKVGateB64MMA : e->pQKVGateB8MMA;
         void *gateUp = B > 8 ? e->pGateUpSwiGLUB64MMA : e->pGateUpSwiGLUB8MMA;
@@ -1034,7 +1035,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
                 [enc setBytes:&Q length:4 atIndex:6];
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), gemmTiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
@@ -1114,7 +1115,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
                 [enc setBytes:&I length:4 atIndex:6];
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 63) / 64), gemmTiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
@@ -1167,7 +1168,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
                 [enc setBytes:&H length:4 atIndex:6];
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 63) / 64), tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 63) / 64), gemmTiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];

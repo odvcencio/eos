@@ -78,70 +78,77 @@ func TestMuseGlimmerMMAParityAndBench(t *testing.T) {
 	defer runner.Close()
 	rng := rand.New(rand.NewSource(42))
 
-	// 1. Parity vs FP64 reference (including UE4M3 subnormals 0x01..0x07).
-	rows, cols, batch := 128, 256, 8
-	gW, gS, gRef := gmTestPackNVFP4(rng, rows, cols)
-	uW, uS, uRef := gmTestPackNVFP4(rng, rows, cols)
-	xF16 := make([]uint16, batch*cols)
-	xRef := make([]float64, batch*cols)
-	for i := range xF16 {
-		h := gmTestF32ToF16(float32(rng.NormFloat64() * 0.5))
-		xF16[i] = h
-		xRef[i] = gmTestF16ToF64(h)
-	}
+	// 1. Parity vs FP64 reference (including UE4M3 subnormals 0x01..0x07) across B=1,8,13,16,32.
+	checkParity := func(label string, r *glimmerMMARunner, rows, cols, batch int) {
+		gW, gS, gRef := gmTestPackNVFP4(rng, rows, cols)
+		uW, uS, uRef := gmTestPackNVFP4(rng, rows, cols)
+		xF16 := make([]uint16, batch*cols)
+		xRef := make([]float64, batch*cols)
+		for i := range xF16 {
+			h := gmTestF32ToF16(float32(rng.NormFloat64() * 0.5))
+			xF16[i] = h
+			xRef[i] = gmTestF16ToF64(h)
+		}
 
-	gotGemm, _, err := runner.RunGemm(gW, gS, xF16, rows, cols, batch, 1)
-	if err != nil {
-		t.Fatalf("RunGemm parity: %v", err)
-	}
-	maxAbsG, maxRelG := 0.0, 0.0
-	for b := 0; b < batch; b++ {
-		for r := 0; r < rows; r++ {
-			sum := 0.0
-			for k := 0; k < cols; k++ {
-				sum += gRef[r*cols+k] * xRef[b*cols+k]
-			}
-			diff := math.Abs(float64(gotGemm[b*rows+r]) - sum)
-			if diff > maxAbsG {
-				maxAbsG = diff
-			}
-			if rel := diff / math.Max(1.0, math.Abs(sum)); rel > maxRelG {
-				maxRelG = rel
+		gotGemm, _, err := r.RunGemm(gW, gS, xF16, rows, cols, batch, 1)
+		if err != nil {
+			t.Fatalf("%s RunGemm parity (%dx%d B=%d): %v", label, rows, cols, batch, err)
+		}
+		maxAbsG, maxRelG := 0.0, 0.0
+		for b := 0; b < batch; b++ {
+			for rr := 0; rr < rows; rr++ {
+				sum := 0.0
+				for k := 0; k < cols; k++ {
+					sum += gRef[rr*cols+k] * xRef[b*cols+k]
+				}
+				diff := math.Abs(float64(gotGemm[b*rows+rr]) - sum)
+				if diff > maxAbsG {
+					maxAbsG = diff
+				}
+				if rel := diff / math.Max(1.0, math.Abs(sum)); rel > maxRelG {
+					maxRelG = rel
+				}
 			}
 		}
-	}
-	t.Logf("glimmer_nvfp4_gemm_mma parity (%dx%d B=%d): maxAbs=%.4e maxRel=%.4e", rows, cols, batch, maxAbsG, maxRelG)
-	if maxRelG > 5e-2 {
-		t.Fatalf("gemm_mma parity exceeded 5e-2: maxAbs=%.4e maxRel=%.4e", maxAbsG, maxRelG)
-	}
+		t.Logf("%s gemm_mma parity (%dx%d B=%2d): maxAbs=%.4e maxRel=%.4e", label, rows, cols, batch, maxAbsG, maxRelG)
+		if maxRelG > 5e-2 {
+			t.Fatalf("%s gemm_mma parity exceeded 5e-2 (%dx%d B=%d): maxAbs=%.4e maxRel=%.4e", label, rows, cols, batch, maxAbsG, maxRelG)
+		}
 
-	gotGU, _, err := runner.RunGateUp(gW, gS, uW, uS, xF16, rows, cols, batch, 1)
-	if err != nil {
-		t.Fatalf("RunGateUp parity: %v", err)
-	}
-	maxAbsU, maxRelU := 0.0, 0.0
-	for b := 0; b < batch; b++ {
-		for r := 0; r < rows; r++ {
-			sg, su := 0.0, 0.0
-			for k := 0; k < cols; k++ {
-				xk := xRef[b*cols+k]
-				sg += gRef[r*cols+k] * xk
-				su += uRef[r*cols+k] * xk
-			}
-			want := (sg / (1.0 + math.Exp(-sg))) * su
-			diff := math.Abs(float64(gotGU[b*rows+r]) - want)
-			if diff > maxAbsU {
-				maxAbsU = diff
-			}
-			if rel := diff / math.Max(1.0, math.Abs(want)); rel > maxRelU {
-				maxRelU = rel
+		gotGU, _, err := r.RunGateUp(gW, gS, uW, uS, xF16, rows, cols, batch, 1)
+		if err != nil {
+			t.Fatalf("%s RunGateUp parity (%dx%d B=%d): %v", label, rows, cols, batch, err)
+		}
+		maxAbsU, maxRelU := 0.0, 0.0
+		for b := 0; b < batch; b++ {
+			for rr := 0; rr < rows; rr++ {
+				sg, su := 0.0, 0.0
+				for k := 0; k < cols; k++ {
+					xk := xRef[b*cols+k]
+					sg += gRef[rr*cols+k] * xk
+					su += uRef[rr*cols+k] * xk
+				}
+				want := (sg / (1.0 + math.Exp(-sg))) * su
+				diff := math.Abs(float64(gotGU[b*rows+rr]) - want)
+				if diff > maxAbsU {
+					maxAbsU = diff
+				}
+				if rel := diff / math.Max(1.0, math.Abs(want)); rel > maxRelU {
+					maxRelU = rel
+				}
 			}
 		}
+		t.Logf("%s gate_up_swiglu_mma parity (%dx%d B=%2d): maxAbs=%.4e maxRel=%.4e", label, rows, cols, batch, maxAbsU, maxRelU)
+		if maxRelU > 5e-2 {
+			t.Fatalf("%s gate_up_swiglu_mma parity exceeded 5e-2 (%dx%d B=%d): maxAbs=%.4e maxRel=%.4e", label, rows, cols, batch, maxAbsU, maxRelU)
+		}
 	}
-	t.Logf("glimmer_nvfp4_gate_up_swiglu_mma parity (%dx%d B=%d): maxAbs=%.4e maxRel=%.4e", rows, cols, batch, maxAbsU, maxRelU)
-	if maxRelU > 5e-2 {
-		t.Fatalf("gate_up_swiglu_mma parity exceeded 5e-2: maxAbs=%.4e maxRel=%.4e", maxAbsU, maxRelU)
+
+	for _, b := range []int{1, 8, 13, 16, 32} {
+		checkParity("aligned", runner, 128, 256, b)
 	}
+	checkParity("odd", runner, 131, 200, 13)
+	checkParity("tiny", runner, 17, 65, 3)
 
 	// 2. Microbench on real Glimmer 1.5 dimensions (6656x6656 GEMM, 19968x6656 fused Gate+Up).
 	for _, b := range []int{8, 32} {
@@ -151,7 +158,7 @@ func TestMuseGlimmerMMAParityAndBench(t *testing.T) {
 		for i := range mx {
 			mx[i] = gmTestF32ToF16(float32(rng.NormFloat64() * 0.25))
 		}
-		const iters = 16
+		const iters = 64
 		_, dur, err := runner.RunGemm(mw, ms, mx, mr, mc, b, iters)
 		if err != nil {
 			t.Fatalf("RunGemm bench B=%d: %v", b, err)
@@ -170,7 +177,7 @@ func TestMuseGlimmerMMAParityAndBench(t *testing.T) {
 		for i := range mx {
 			mx[i] = gmTestF32ToF16(float32(rng.NormFloat64() * 0.25))
 		}
-		const iters = 8
+		const iters = 32
 		_, dur, err := runner.RunGateUp(gw, gs, uw, us, mx, mr, mc, b, iters)
 		if err != nil {
 			t.Fatalf("RunGateUp bench B=%d: %v", b, err)
