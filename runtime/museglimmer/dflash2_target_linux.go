@@ -85,6 +85,31 @@ func (e *SM120Engine) ingestDFlashContext(d TokenDrafter, tapsByRow [][][]float3
 	return nil
 }
 
+func (e *SM120Engine) ingestDFlashContextDevice(startRow, nRows int) error {
+	if nRows <= 0 || e.dflashGPU == nil {
+		return nil
+	}
+	capRows := e.tapCapRows
+	if capRows <= 0 {
+		capRows = glimmerMaxBatch
+	}
+	return e.dflashGPU.IngestContextDevice(e.dTaps, capRows, startRow, nRows)
+}
+
+func (e *SM120Engine) proposeDFlashDevice(d TokenDrafter, startRow, nNewRows int, history []int, maxDraft int) ([]int, error) {
+	mult := float32(1.0)
+	softcap := float32(0)
+	if real, ok := d.(*RealDFlash2Drafter); ok && real != nil {
+		mult = real.Config.DFlashConfig.EffectiveOutputMultiplier()
+		softcap = real.Config.DFlashConfig.EffectiveFinalLogitSoftcapping()
+	}
+	capRows := e.tapCapRows
+	if capRows <= 0 {
+		capRows = glimmerMaxBatch
+	}
+	return e.dflashGPU.DraftBatchWithDeviceTaps(e.xBuf, e.dflashMask, e.dTaps, capRows, startRow, nNewRows, history[len(history)-1], maxDraft, mult, softcap)
+}
+
 // During greedy generation the target LM head is resident and its scratch
 // buffers are idle between verification rounds. Route through GPU-native
 // DFlash-2 when attached (single batched LM-head pass + persistent context KV);

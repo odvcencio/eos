@@ -780,6 +780,90 @@ func (g *dflash2CUDAEngine) ResetContext() {
 	g.ctxLen = 0
 }
 
+func (g *dflash2CUDAEngine) assembleDeviceTapsToConcat(dTaps uint64, tapCapRows, startRow, nNew int) error {
+	if nNew <= 0 {
+		return nil
+	}
+	if dTaps == 0 || tapCapRows <= 0 || startRow < 0 || startRow+nNew > tapCapRows {
+		return fmt.Errorf("dflash2 cuda: invalid device tap slice [%d:%d] (cap=%d dTaps=%#x)", startRow, startRow+nNew, tapCapRows, dTaps)
+	}
+	nTaps := len(g.targetIDs)
+	rowBytes := uintptr(g.hidden * 4)
+	concatColsBytes := uint64(nTaps) * uint64(rowBytes)
+	stream := g.activeStream()
+	if stream != 0 && g.d.dtoDAsync != nil {
+		for r := 0; r < nNew; r++ {
+			dstRow := g.dConcat + uint64(r)*concatColsBytes
+			for ti := 0; ti < nTaps; ti++ {
+				src := dTaps + uint64((ti*tapCapRows+startRow+r)*g.hidden*4)
+				dst := dstRow + uint64(ti)*uint64(rowBytes)
+				if err := cudaErr("dflash2 gather tap async", g.d.dtoDAsync(dst, src, rowBytes, stream)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if g.d.dtoD == nil {
+		return fmt.Errorf("dflash2 cuda: cuMemcpyDtoD_v2 unavailable")
+	}
+	if err := g.syncActiveStream("dflash2 gather tap pre-sync"); err != nil {
+		return err
+	}
+	for r := 0; r < nNew; r++ {
+		dstRow := g.dConcat + uint64(r)*concatColsBytes
+		for ti := 0; ti < nTaps; ti++ {
+			src := dTaps + uint64((ti*tapCapRows+startRow+r)*g.hidden*4)
+			dst := dstRow + uint64(ti)*uint64(rowBytes)
+			if err := cudaErr("dflash2 gather tap", g.d.dtoD(dst, src, rowBytes)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (g *dflash2CUDAEngine) projectConcatToContext(nNew int, stageBase uint64, preStaged bool) (int, error) {
+	concatCols := len(g.targetIDs) * g.hidden
+	fcW := g.fc
+	if g.mode == "staged" {
+		if !preStaged {
+			if err := g.stageHostSlabTo(stageBase, &g.fcStaged, g.activeStream()); err != nil {
+				return 0, err
+			}
+		}
+		fcW = g.bindStagedNVFP4Base(stageBase, g.fcStaged.q)
+	}
+	if err := g.launchNVFP4(fcW, g.dConcat, g.dContext, g.hidden, concatCols, nNew); err != nil {
+		return 0, err
+	}
+	if g.hiddenNorm != 0 {
+		h32, n32, eps := int32(g.hidden), int32(nNew), g.eps
+		if err := g.launch(g.ops.rmsnorm, uint32(nNew), 1, 1, 256,
+			unsafe.Pointer(&g.dContext), unsafe.Pointer(&g.hiddenNorm), unsafe.Pointer(&g.dContext),
+			unsafe.Pointer(&h32), unsafe.Pointer(&eps), unsafe.Pointer(&n32)); err != nil {
+			return 0, err
+		}
+		runtime.KeepAlive(h32)
+		runtime.KeepAlive(n32)
+		runtime.KeepAlive(eps)
+	}
+	return nNew, nil
+}
+
+func (g *dflash2CUDAEngine) projectContextDeviceWithBase(dTaps uint64, tapCapRows, startRow, nNew int, stageBase uint64, preStaged bool) (int, error) {
+	if nNew == 0 {
+		return 0, nil
+	}
+	if nNew > g.maxIngest {
+		return 0, fmt.Errorf("dflash2 cuda: device context chunk %d exceeds maxIngest %d", nNew, g.maxIngest)
+	}
+	if err := g.assembleDeviceTapsToConcat(dTaps, tapCapRows, startRow, nNew); err != nil {
+		return 0, err
+	}
+	return g.projectConcatToContext(nNew, stageBase, preStaged)
+}
+
 func (g *dflash2CUDAEngine) projectContextRowsWithBase(tapsByRow [][][]float32, stageBase uint64, preStaged bool) (int, error) {
 	nNew := len(tapsByRow)
 	if nNew == 0 {
@@ -805,30 +889,7 @@ func (g *dflash2CUDAEngine) projectContextRowsWithBase(tapsByRow [][][]float32, 
 	if err := g.htoDF32(g.dConcat, g.concatHost[:nNew*concatCols]); err != nil {
 		return 0, err
 	}
-	fcW := g.fc
-	if g.mode == "staged" {
-		if !preStaged {
-			if err := g.stageHostSlabTo(stageBase, &g.fcStaged, g.activeStream()); err != nil {
-				return 0, err
-			}
-		}
-		fcW = g.bindStagedNVFP4Base(stageBase, g.fcStaged.q)
-	}
-	if err := g.launchNVFP4(fcW, g.dConcat, g.dContext, g.hidden, concatCols, nNew); err != nil {
-		return 0, err
-	}
-	if g.hiddenNorm != 0 {
-		h32, n32, eps := int32(g.hidden), int32(nNew), g.eps
-		if err := g.launch(g.ops.rmsnorm, uint32(nNew), 1, 1, 256,
-			unsafe.Pointer(&g.dContext), unsafe.Pointer(&g.hiddenNorm), unsafe.Pointer(&g.dContext),
-			unsafe.Pointer(&h32), unsafe.Pointer(&eps), unsafe.Pointer(&n32)); err != nil {
-			return 0, err
-		}
-		runtime.KeepAlive(h32)
-		runtime.KeepAlive(n32)
-		runtime.KeepAlive(eps)
-	}
-	return nNew, nil
+	return g.projectConcatToContext(nNew, stageBase, preStaged)
 }
 
 func (g *dflash2CUDAEngine) projectContextRows(tapsByRow [][][]float32) (int, error) {
@@ -1070,15 +1131,150 @@ func (g *dflash2CUDAEngine) IngestContext(tapsByRow [][][]float32) error {
 	return nil
 }
 
+// IngestContextDevice appends committed target tap rows directly from the
+// target engine's device tap buffer ([nTaps][tapCapRows][H]) into the
+// persistent context KV ring without host roundtrips.
+func (g *dflash2CUDAEngine) IngestContextDevice(dTaps uint64, tapCapRows, startRow, nRows int) error {
+	if g == nil || g.ops == nil {
+		return fmt.Errorf("dflash2 cuda: engine closed")
+	}
+	if nRows <= 0 {
+		return nil
+	}
+	if nRows > g.ctxWindow {
+		skip := nRows - g.ctxWindow
+		g.ctxLen += skip
+		startRow += skip
+		nRows = g.ctxWindow
+	}
+	nkv32, hd32, win32 := int32(g.nKV), int32(g.headDim), int32(g.ctxWindow)
+	eps, theta := g.eps, g.theta
+	for off := 0; off < nRows; off += g.maxIngest {
+		chunk := min(g.maxIngest, nRows-off)
+		var slotUsed [2]bool
+		if g.mode == "staged" && g.asyncStage {
+			if err := g.enqueueStage(0, &g.fcStaged); err != nil {
+				return err
+			}
+			if len(g.layers) > 0 {
+				if err := g.enqueueStage(1, &g.layers[0].stagedAttn); err != nil {
+					return err
+				}
+			}
+			if err := cudaErr("dflash2 wait fc", g.d.streamWaitEvent(g.computeStream, g.copyDone[0], 0)); err != nil {
+				return err
+			}
+		}
+		nNew, err := g.projectContextDeviceWithBase(dTaps, tapCapRows, startRow+off, chunk, g.stageBases[0], g.mode == "staged" && g.asyncStage)
+		if err != nil {
+			return err
+		}
+		if g.mode == "staged" && g.asyncStage {
+			if err := cudaErr("dflash2 compute done fc", g.d.eventRecord(g.computeDone[0], g.computeStream)); err != nil {
+				return err
+			}
+			slotUsed[0] = true
+		}
+		ctxStart32, nNew32 := int32(g.ctxLen), int32(nNew)
+		for li := range g.layers {
+			l := &g.layers[li]
+			kW, vW := l.k, l.v
+			slot := 0
+			if g.mode == "staged" {
+				if g.asyncStage {
+					slot = (1 + li) & 1
+					other := slot ^ 1
+					if err := cudaErr("dflash2 wait layer", g.d.streamWaitEvent(g.computeStream, g.copyDone[slot], 0)); err != nil {
+						return err
+					}
+					if li+1 < len(g.layers) {
+						if slotUsed[other] {
+							if err := cudaErr("dflash2 wait copy reuse", g.d.streamWaitEvent(g.copyStream, g.computeDone[other], 0)); err != nil {
+								return err
+							}
+						}
+						if err := g.enqueueStage(other, &g.layers[li+1].stagedAttn); err != nil {
+							return err
+						}
+					}
+				} else if err := g.stageHostSlabTo(g.stageBases[0], &l.stagedAttn, g.activeStream()); err != nil {
+					return err
+				}
+				kW = g.bindStagedNVFP4Base(g.stageBases[slot], l.stagedAttn.k)
+				vW = g.bindStagedNVFP4Base(g.stageBases[slot], l.stagedAttn.v)
+			}
+			if err := g.launchNVFP4(kW, g.dContext, g.dKNew, g.kvDim, g.hidden, nNew); err != nil {
+				return err
+			}
+			if err := g.launchNVFP4(vW, g.dContext, g.dVNew, g.kvDim, g.hidden, nNew); err != nil {
+				return err
+			}
+			if err := g.launch(g.ops.kCacheF16, uint32(g.nKV), uint32(nNew), 1, 128,
+				unsafe.Pointer(&g.dKNew), unsafe.Pointer(&g.dVNew), unsafe.Pointer(&l.kNorm),
+				unsafe.Pointer(&l.kCache), unsafe.Pointer(&l.vCache),
+				unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32), unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+				unsafe.Pointer(&ctxStart32), unsafe.Pointer(&nNew32), unsafe.Pointer(&win32)); err != nil {
+				return err
+			}
+			if g.mode == "staged" && g.asyncStage {
+				if err := cudaErr("dflash2 compute done layer", g.d.eventRecord(g.computeDone[slot], g.computeStream)); err != nil {
+					return err
+				}
+				slotUsed[slot] = true
+			}
+		}
+		g.ctxLen += nNew
+	}
+	if err := g.syncActiveStream("dflash2 ingest dev sync"); err != nil {
+		return err
+	}
+	runtime.KeepAlive(nkv32)
+	runtime.KeepAlive(hd32)
+	runtime.KeepAlive(win32)
+	runtime.KeepAlive(eps)
+	runtime.KeepAlive(theta)
+	return nil
+}
+
 func (g *dflash2CUDAEngine) DraftBatch(anchor, mask []float32, taps [][]float32, prevTok, maxDraft int, outputMultiplier float32) ([]int, error) {
 	g.ResetContext()
 	return g.DraftBatchWithContext(anchor, mask, [][][]float32{taps}, prevTok, maxDraft, outputMultiplier, 0)
+}
+
+func (g *dflash2CUDAEngine) DraftBatchWithDeviceTaps(anchor, mask []float32, dTaps uint64, tapCapRows, startRow, nNewRows, prevTok, maxDraft int, outputMultiplier, softcap float32) ([]int, error) {
+	if g == nil || g.ops == nil {
+		return nil, fmt.Errorf("dflash2 cuda: engine closed")
+	}
+	if nNewRows > g.maxIngest {
+		prefix := nNewRows - g.maxIngest
+		if err := g.IngestContextDevice(dTaps, tapCapRows, startRow, prefix); err != nil {
+			return nil, err
+		}
+		startRow += prefix
+		nNewRows = g.maxIngest
+	}
+	return g.draftBatchInner(anchor, mask, nNewRows, func(stageBase uint64, preStaged bool) (int, error) {
+		return g.projectContextDeviceWithBase(dTaps, tapCapRows, startRow, nNewRows, stageBase, preStaged)
+	}, prevTok, maxDraft, outputMultiplier, softcap)
 }
 
 func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTaps [][][]float32, prevTok, maxDraft int, outputMultiplier, softcap float32) ([]int, error) {
 	if g == nil || g.ops == nil {
 		return nil, fmt.Errorf("dflash2 cuda: engine closed")
 	}
+	// If more than maxIngest new rows arrived, ingest the prefix first and fuse the tail.
+	if len(newTaps) > g.maxIngest {
+		if err := g.IngestContext(newTaps[:len(newTaps)-g.maxIngest]); err != nil {
+			return nil, err
+		}
+		newTaps = newTaps[len(newTaps)-g.maxIngest:]
+	}
+	return g.draftBatchInner(anchor, mask, len(newTaps), func(stageBase uint64, preStaged bool) (int, error) {
+		return g.projectContextRowsWithBase(newTaps, stageBase, preStaged)
+	}, prevTok, maxDraft, outputMultiplier, softcap)
+}
+
+func (g *dflash2CUDAEngine) draftBatchInner(anchor, mask []float32, nNewReq int, prepFC func(stageBase uint64, preStaged bool) (int, error), prevTok, maxDraft int, outputMultiplier, softcap float32) ([]int, error) {
 	if maxDraft <= 0 {
 		return nil, nil
 	}
@@ -1089,14 +1285,6 @@ func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTap
 	}
 	if prevTok < 0 || prevTok >= g.vocab {
 		return nil, fmt.Errorf("dflash2 cuda: prevTok %d out of range [0,%d)", prevTok, g.vocab)
-	}
-
-	// If more than maxIngest new rows arrived, ingest the prefix first and fuse the tail.
-	if len(newTaps) > g.maxIngest {
-		if err := g.IngestContext(newTaps[:len(newTaps)-g.maxIngest]); err != nil {
-			return nil, err
-		}
-		newTaps = newTaps[len(newTaps)-g.maxIngest:]
 	}
 
 	B := count + 1
@@ -1114,7 +1302,7 @@ func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTap
 	startSlot := 0
 	var slotUsed [2]bool
 	if g.mode == "staged" && g.asyncStage {
-		if len(newTaps) > 0 {
+		if nNewReq > 0 {
 			if err := g.enqueueStage(0, &g.fcStaged); err != nil {
 				return nil, err
 			}
@@ -1134,11 +1322,11 @@ func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTap
 			startSlot = 0
 		}
 	}
-	nNew, err := g.projectContextRowsWithBase(newTaps, g.stageBases[0], g.mode == "staged" && g.asyncStage)
+	nNew, err := prepFC(g.stageBases[0], g.mode == "staged" && g.asyncStage)
 	if err != nil {
 		return nil, err
 	}
-	if g.mode == "staged" && g.asyncStage && len(newTaps) > 0 {
+	if g.mode == "staged" && g.asyncStage && nNewReq > 0 {
 		if err := cudaErr("dflash2 compute done fc", g.d.eventRecord(g.computeDone[0], g.computeStream)); err != nil {
 			return nil, err
 		}

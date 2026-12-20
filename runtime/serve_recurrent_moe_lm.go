@@ -519,7 +519,7 @@ func openRecurrentMoELMSlots(models map[string]RecurrentMoEServerModel) (map[str
 		if model.SharedPrefix && !model.ContinuationCache {
 			return nil, fmt.Errorf("RecurrentMoE shared prefix requires continuation cache for %q", alias)
 		}
-		if model.ContinuationCache && (model.PromptCacheBytes <= 0 || model.MaxBatch > 1 || !model.Decoder.residentPrefill || model.Decoder.dflashSelector != nil || model.Decoder.mtpDraftTokens > 0) {
+		if model.ContinuationCache && (model.PromptCacheBytes <= 0 || model.MaxBatch > 1 || !model.Decoder.residentPrefill || model.Decoder.mtpDraftTokens > 0) {
 			return nil, fmt.Errorf("invalid serial RecurrentMoE continuation cache configuration for %q", alias)
 		}
 		slot := &recurrentMoELMSlot{model: model, defaultTTC: defaultProf, active: make(chan struct{}, 1), promptCache: recurrentMoEPromptCache{limit: model.PromptCacheBytes, moveOnly: model.ContinuationCache}}

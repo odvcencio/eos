@@ -72,6 +72,7 @@ type nvfp4Driver struct {
 	htoD      func(uint64, unsafe.Pointer, uintptr) int32
 	dtoH      func(unsafe.Pointer, uint64, uintptr) int32
 	dtoD      func(uint64, uint64, uintptr) int32
+	dtoDAsync func(uint64, uint64, uintptr, uintptr) int32
 	memsetD32 func(uint64, uint32, uintptr) int32
 	hasMemset bool
 	load      func(*uintptr, unsafe.Pointer) int32
@@ -179,6 +180,9 @@ func openDriver(device int) (uintptr, nvfp4Driver, int32, CUDAHardwareInfo, erro
 	if addr, e := purego.Dlsym(lib, "cuMemcpyDtoD_v2"); e == nil {
 		purego.RegisterFunc(&d.dtoD, addr)
 		d.hasDtoD = true
+	}
+	if addr, e := purego.Dlsym(lib, "cuMemcpyDtoDAsync_v2"); e == nil {
+		purego.RegisterFunc(&d.dtoDAsync, addr)
 	}
 	if addr, e := purego.Dlsym(lib, "cuMemsetD32_v2"); e == nil {
 		purego.RegisterFunc(&d.memsetD32, addr)

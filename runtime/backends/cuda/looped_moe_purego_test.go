@@ -439,3 +439,56 @@ func BenchmarkLoopedCUDAActivationTrace(b *testing.B) {
 		step()
 	}
 }
+
+func TestLoopedCUDATheseusSkipLayersParity(t *testing.T) {
+	m := newLoopedTestGPU(t, "q4", 32, 2)
+	makeRow := func(tok int) []float32 {
+		row := make([]float32, 64)
+		for i := range row {
+			row[i] = float32(math.Sin(float64(7*i+tok)*0.31)) * 0.5
+		}
+		return row
+	}
+	// Warm one token so KV is non-empty, snapshot, draft with skipped layer 0, restore, verify exactness.
+	if _, err := m.DecodeGreedyLoopedTokenGPU(makeRow(1), 2); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := m.SnapshotLoopedStateGPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFull, err := m.DecodeGreedyLoopedTokenGPU(makeRow(2), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RestoreLoopedStateGPU(snap); err != nil {
+		t.Fatal(err)
+	}
+	// Empty skip list must match unskipped DecodeGreedyLoopedTokenGPU exactly.
+	gotNoSkip, err := m.DecodeGreedyLoopedTokenSkipGPU(makeRow(2), 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotNoSkip != wantFull {
+		t.Fatalf("empty skip got %d want %d", gotNoSkip, wantFull)
+	}
+	if err := m.RestoreLoopedStateGPU(snap); err != nil {
+		t.Fatal(err)
+	}
+	// Skipping layer 0 on a 1-pass draft must succeed, and after Restore full verify matches wantFull exactly.
+	draftTok, err := m.DecodeGreedyLoopedTokenSkipGPU(makeRow(2), 1, []int{0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RestoreLoopedStateGPU(snap); err != nil {
+		t.Fatal(err)
+	}
+	gotAfterRestore, err := m.DecodeGreedyLoopedTokenGPU(makeRow(2), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAfterRestore != wantFull {
+		t.Fatalf("post-skip restore verify got %d want %d", gotAfterRestore, wantFull)
+	}
+	t.Logf("CUDA Theseus skip=[0] draft=%d full=%d postRestore=%d EXACT", draftTok, wantFull, gotAfterRestore)
+}

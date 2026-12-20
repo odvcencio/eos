@@ -409,6 +409,10 @@ func (e *SM120Engine) ensureTapsCap(layerIDs []int, capRows int) error {
 }
 
 func (e *SM120Engine) captureTap(layer int, src uint64, rows int) error {
+	return e.captureTapOnStream(0, layer, src, rows)
+}
+
+func (e *SM120Engine) captureTapOnStream(stream uintptr, layer int, src uint64, rows int) error {
 	if !e.captureTaps {
 		return nil
 	}
@@ -425,7 +429,11 @@ func (e *SM120Engine) captureTap(layer int, src uint64, rows int) error {
 	}
 	e.tapRow = rows - 1
 	dst := e.dTaps + uint64(i*capRows*e.hidden*4)
-	return cudaErr("capture drafter tap", e.d.dtoD(dst, src, uintptr(rows*e.hidden*4)))
+	nBytes := uintptr(rows * e.hidden * 4)
+	if stream != 0 && e.d.dtoDAsync != nil {
+		return cudaErr("capture drafter tap async", e.d.dtoDAsync(dst, src, nBytes, stream))
+	}
+	return cudaErr("capture drafter tap", e.d.dtoD(dst, src, nBytes))
 }
 
 func (e *SM120Engine) readTapRowsHost(startRow, count int) ([][][]float32, error) {

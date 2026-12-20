@@ -83,7 +83,7 @@ func (d *Decoder) initExpertBank(limit uint64) error {
 		return err
 	}
 	useDMA := false
-	if !b.mx && os.Getenv("EOS_MISTRAL_SPLIT_JOIN") != "0" && limit >= uint64(4*b.topK)*uint64(b.size) {
+	if os.Getenv("EOS_MISTRAL_SPLIT_JOIN") != "0" && limit >= uint64(4*b.topK)*uint64(b.size) {
 		p, perr := moecache.New(moecache.Config{
 			Layers: layers, Experts: int(m.Experts), TopK: b.topK,
 			ExpertBytes: uint64(b.size), GateUpBytes: up, DownBytes: uint64(b.size) - up,

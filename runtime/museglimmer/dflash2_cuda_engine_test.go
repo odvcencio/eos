@@ -587,3 +587,143 @@ func TestDFlash2CUDAEngineSharedAsyncStagedAndLayerOuterIngest(t *testing.T) {
 	t.Logf("shared async staged + layer-outer ingest (37 rows) EXACT %d/%d | gpu=%.2f MiB shared_staged=%.2f MiB async=%v draft=%v",
 		len(got), len(want), float64(gpuEng.GPUBytes())/(1024*1024), float64(stEng.GPUBytes())/(1024*1024), true, got)
 }
+
+func TestDFlash2CUDAEngineDeviceTapsParity(t *testing.T) {
+	lib, drv, dev, info, err := openDriver(0)
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer purego.Dlclose(lib)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var ctx uintptr
+	if err := cudaErr("retain", drv.retain(&ctx, dev)); err != nil {
+		t.Skipf("CUDA retain failed: %v", err)
+	}
+	defer drv.release(dev)
+	if err := cudaErr("push ctx", drv.push(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { var p uintptr; _ = drv.pop(&p) }()
+
+	rng := rand.New(rand.NewSource(73))
+	df, lmC, lmS, lmS2 := makeSmallRealDFlash2(t, rng)
+	hidden, vocab := df.Config.HiddenSize, df.Config.VocabSize
+	nTaps := len(df.targetIDs)
+	var dC, dS uint64
+	if err := cudaErr("alloc lmC", drv.alloc(&dC, uintptr(len(lmC)))); err != nil {
+		t.Fatal(err)
+	}
+	defer drv.free(dC)
+	if err := cudaErr("alloc lmS", drv.alloc(&dS, uintptr(len(lmS)))); err != nil {
+		t.Fatal(err)
+	}
+	defer drv.free(dS)
+	if err := cudaErr("upload lmC", drv.htoD(dC, unsafe.Pointer(&lmC[0]), uintptr(len(lmC)))); err != nil {
+		t.Fatal(err)
+	}
+	if err := cudaErr("upload lmS", drv.htoD(dS, unsafe.Pointer(&lmS[0]), uintptr(len(lmS)))); err != nil {
+		t.Fatal(err)
+	}
+	lmDev := devNVFP4{codes: dC, scales: dS, scale2: lmS2, rows: vocab, cols: hidden}
+
+	makeRows := func(n int) [][][]float32 {
+		rows := make([][][]float32, n)
+		for r := range rows {
+			rows[r] = make([][]float32, nTaps)
+			for ti := range rows[r] {
+				v := make([]float32, hidden)
+				for k := range v {
+					v[k] = float32(rng.NormFloat64() * 0.5)
+				}
+				rows[r][ti] = v
+			}
+		}
+		return rows
+	}
+	prefixRows := makeRows(12)
+	tailRows := makeRows(6)
+	anchor := make([]float32, hidden)
+	mask := make([]float32, hidden)
+	for i := range anchor {
+		anchor[i] = float32(rng.NormFloat64() * 0.4)
+		mask[i] = float32(rng.NormFloat64() * 0.4)
+	}
+
+	// Pack [nTaps][tapCapRows][hidden] matching SM120Engine.dTaps layout.
+	packDevTaps := func(rows [][][]float32, capRows int) (uint64, error) {
+		buf := make([]float32, nTaps*capRows*hidden)
+		for r, row := range rows {
+			for ti, tap := range row {
+				off := (ti*capRows + r) * hidden
+				copy(buf[off:off+hidden], tap)
+			}
+		}
+		var ptr uint64
+		nBytes := uintptr(len(buf) * 4)
+		if err := cudaErr("alloc dev taps", drv.alloc(&ptr, nBytes)); err != nil {
+			return 0, err
+		}
+		if err := cudaErr("upload dev taps", drv.htoD(ptr, unsafe.Pointer(&buf[0]), nBytes)); err != nil {
+			_ = drv.free(ptr)
+			return 0, err
+		}
+		return ptr, nil
+	}
+
+	dPrefix, err := packDevTaps(prefixRows, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer drv.free(dPrefix)
+	dTail, err := packDevTaps(tailRows, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer drv.free(dTail)
+
+	t.Setenv("EOS_DFLASH_FP32", "1")
+	t.Setenv("EOS_ASYNC_DFLASH_STAGE", "1")
+	for _, mode := range []string{"gpu", "staged"} {
+		t.Run(mode, func(t *testing.T) {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			if err := cudaErr("push ctx", drv.push(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { var p uintptr; _ = drv.pop(&p) }()
+			eng, err := newDFlash2CUDAEngine(drv, info, df, lmDev, mode, 0)
+			if err != nil {
+				t.Fatalf("%s init: %v", mode, err)
+			}
+			defer eng.Close()
+
+			eng.ResetContext()
+			if err := eng.IngestContext(prefixRows); err != nil {
+				t.Fatalf("host IngestContext: %v", err)
+			}
+			want, err := eng.DraftBatchWithContext(anchor, mask, tailRows, 5, 7, 1.0, 0)
+			if err != nil {
+				t.Fatalf("host DraftBatchWithContext: %v", err)
+			}
+
+			eng.ResetContext()
+			if err := eng.IngestContextDevice(dPrefix, 16, 0, len(prefixRows)); err != nil {
+				t.Fatalf("device IngestContextDevice: %v", err)
+			}
+			got, err := eng.DraftBatchWithDeviceTaps(anchor, mask, dTail, 8, 0, len(tailRows), 5, 7, 1.0, 0)
+			if err != nil {
+				t.Fatalf("device DraftBatchWithDeviceTaps: %v", err)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("len mismatch: got=%v want=%v", got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("token %d mismatch: got=%v want=%v", i, got, want)
+				}
+			}
+			t.Logf("device taps (%s, asyncDtoD=%v) EXACT %d/%d draft=%v", mode, drv.dtoDAsync != nil, len(got), len(want), got)
+		})
+	}
+}

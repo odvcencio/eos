@@ -1574,50 +1574,73 @@ func (e *SM120Engine) runStagedRows(base uint64, count int) error {
 			if err := gemvBatch(dl.gate, e.dBNorm, e.dBOutGate, q32, h32); err != nil {
 				return err
 			}
-			for row := range count {
-				pos := e.seqLen + row
-				pos32, seq32 := int32(pos), int32(pos+1)
-				rq := e.dBOutQ + uint64(row*e.qDim*4)
-				rk := e.dBOutK + uint64(row*e.kvDim*4)
-				rv := e.dBOutV + uint64(row*e.kvDim*4)
-				rg := e.dBOutGate + uint64(row*e.qDim*4)
-				ra := e.dBAttn + uint64(row*e.qDim*4)
-				if dl.isQ4KV {
-					maxRoPE32 := int32(e.maxRoPEPos)
-					if err := e.launchOn(activeStream, e.ops.kQKNormRoPEQ4Batch, uint32(e.nQ+e.nKV), 1, 32,
-						unsafe.Pointer(&rq), unsafe.Pointer(&rk), unsafe.Pointer(&rv),
-						unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
-						unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
-						unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-						unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32),
-						unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
-						return err
-					}
-					if err := e.launchOn(activeStream, e.ops.kGQAPrefillBatchQ4, uint32(e.nQ), 1, 32,
-						unsafe.Pointer(&rq), unsafe.Pointer(&rg),
-						unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
-						unsafe.Pointer(&ra),
-						unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-						unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32),
-						unsafe.Pointer(&attnScale)); err != nil {
-						return err
-					}
-				} else {
-					if err := e.launchOn(activeStream, e.ops.kQKNormRoPE, uint32(e.nQ+e.nKV), 1, uint32(e.headDim),
-						unsafe.Pointer(&rq), unsafe.Pointer(&rk), unsafe.Pointer(&rv),
-						unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache),
-						unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-						unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
-						unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
-						return err
-					}
-					if err := e.launchOn(activeStream, e.ops.kGQAGate, uint32(e.nQ), 1, uint32(e.headDim),
-						unsafe.Pointer(&rq), unsafe.Pointer(&rg),
-						unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&ra),
-						unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
-						unsafe.Pointer(&seq32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
-						unsafe.Pointer(&attnScale)); err != nil {
-						return err
+			if dl.isQ4KV && os.Getenv("EOS_STAGED_SERIAL_ATTN") != "1" {
+				basePos32 := int32(e.seqLen)
+				maxRoPE32 := int32(e.maxRoPEPos)
+				if err := e.launchOn(activeStream, e.ops.kQKNormRoPEQ4Batch, uint32(e.nQ+e.nKV), uint32(count), 32,
+					unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutK), unsafe.Pointer(&e.dBOutV),
+					unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+					unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
+					unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+					unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32),
+					unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+					return err
+				}
+				if err := e.launchOn(activeStream, e.ops.kGQAPrefillBatchQ4, uint32(e.nQ), uint32(count), 32,
+					unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
+					unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+					unsafe.Pointer(&e.dBAttn),
+					unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+					unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32),
+					unsafe.Pointer(&attnScale)); err != nil {
+					return err
+				}
+			} else {
+				for row := range count {
+					pos := e.seqLen + row
+					pos32, seq32 := int32(pos), int32(pos+1)
+					rq := e.dBOutQ + uint64(row*e.qDim*4)
+					rk := e.dBOutK + uint64(row*e.kvDim*4)
+					rv := e.dBOutV + uint64(row*e.kvDim*4)
+					rg := e.dBOutGate + uint64(row*e.qDim*4)
+					ra := e.dBAttn + uint64(row*e.qDim*4)
+					if dl.isQ4KV {
+						maxRoPE32 := int32(e.maxRoPEPos)
+						if err := e.launchOn(activeStream, e.ops.kQKNormRoPEQ4Batch, uint32(e.nQ+e.nKV), 1, 32,
+							unsafe.Pointer(&rq), unsafe.Pointer(&rk), unsafe.Pointer(&rv),
+							unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+							unsafe.Pointer(&e.dRoPECosSin), unsafe.Pointer(&maxRoPE32),
+							unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+							unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32),
+							unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+							return err
+						}
+						if err := e.launchOn(activeStream, e.ops.kGQAPrefillBatchQ4, uint32(e.nQ), 1, 32,
+							unsafe.Pointer(&rq), unsafe.Pointer(&rg),
+							unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+							unsafe.Pointer(&ra),
+							unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+							unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32),
+							unsafe.Pointer(&attnScale)); err != nil {
+							return err
+						}
+					} else {
+						if err := e.launchOn(activeStream, e.ops.kQKNormRoPE, uint32(e.nQ+e.nKV), 1, uint32(e.headDim),
+							unsafe.Pointer(&rq), unsafe.Pointer(&rk), unsafe.Pointer(&rv),
+							unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache),
+							unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+							unsafe.Pointer(&pos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+							unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+							return err
+						}
+						if err := e.launchOn(activeStream, e.ops.kGQAGate, uint32(e.nQ), 1, uint32(e.headDim),
+							unsafe.Pointer(&rq), unsafe.Pointer(&rg),
+							unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&ra),
+							unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+							unsafe.Pointer(&seq32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+							unsafe.Pointer(&attnScale)); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -1680,13 +1703,19 @@ func (e *SM120Engine) runStagedRows(base uint64, count int) error {
 		}
 		if e.captureTaps {
 			if _, ok := e.tapMap[li]; ok {
-				if activeStream != 0 {
-					if err := e.spillPipe.syncPass(&e.d); err != nil {
+				if activeStream != 0 && e.d.dtoDAsync != nil {
+					if err := e.captureTapOnStream(activeStream, li, base, count); err != nil {
 						return err
 					}
-				}
-				if err := e.captureTap(li, base, count); err != nil {
-					return err
+				} else {
+					if activeStream != 0 {
+						if err := e.spillPipe.syncPass(&e.d); err != nil {
+							return err
+						}
+					}
+					if err := e.captureTap(li, base, count); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -2638,9 +2667,16 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				return nil, e.Stats(), err
 			}
 			if e.captureTaps && off >= ctxStartPos {
-				rows, rerr := e.readTapRowsHost(0, 1)
-				if rerr == nil {
-					rerr = e.ingestDFlashContext(opts.Drafter, rows)
+				var rerr error
+				if e.dflashGPU != nil {
+					rerr = e.ingestDFlashContextDevice(0, 1)
+				} else {
+					rows, err2 := e.readTapRowsHost(0, 1)
+					if err2 != nil {
+						rerr = err2
+					} else {
+						rerr = e.ingestDFlashContext(opts.Drafter, rows)
+					}
 				}
 				if rerr != nil {
 					unlock()
@@ -2671,9 +2707,16 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		if e.captureTaps && off+batchLen > ctxStartPos {
 			startInTile := max(0, ctxStartPos-off)
 			nIngest := batchLen - startInTile
-			rows, rerr := e.readTapRowsHost(startInTile, nIngest)
-			if rerr == nil {
-				rerr = e.ingestDFlashContext(opts.Drafter, rows)
+			var rerr error
+			if e.dflashGPU != nil && e.dflashGPU.mode != "staged" {
+				rerr = e.ingestDFlashContextDevice(startInTile, nIngest)
+			} else {
+				rows, err2 := e.readTapRowsHost(startInTile, nIngest)
+				if err2 != nil {
+					rerr = err2
+				} else {
+					rerr = e.ingestDFlashContext(opts.Drafter, rows)
+				}
 			}
 			if rerr != nil {
 				unlock()
@@ -2760,16 +2803,20 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				var draft []int
 				if opts.Drafter != nil {
 					if err := e.dequantEmbedRow(e.xBuf, nextTok); err == nil {
-						var newTaps [][][]float32
-						if pendingNewTaps > 0 {
-							var terr error
-							newTaps, terr = e.readTapRowsHost(0, pendingNewTaps)
-							if terr != nil {
-								unlock()
-								return gen, e.Stats(), terr
+						if e.dflashGPU != nil && pendingNewTaps <= e.dflashGPU.maxIngest {
+							draft, err = e.proposeDFlashDevice(opts.Drafter, 0, pendingNewTaps, history, maxDraft)
+						} else {
+							var newTaps [][][]float32
+							if pendingNewTaps > 0 {
+								var terr error
+								newTaps, terr = e.readTapRowsHost(0, pendingNewTaps)
+								if terr != nil {
+									unlock()
+									return gen, e.Stats(), terr
+								}
 							}
+							draft, err = e.proposeDFlash(opts.Drafter, newTaps, history, maxDraft)
 						}
-						draft, err = e.proposeDFlash(opts.Drafter, newTaps, history, maxDraft)
 						if err != nil {
 							unlock()
 							return gen, e.Stats(), err

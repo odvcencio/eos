@@ -350,6 +350,48 @@ func (d *Decoder) mqaStep(p string, a *nanoMQA, x []float32) ([]float32, error) 
 
 func (d *Decoder) nanoExperts(p string, routed, shared, scores, bias []float32, batch *deviceBatch) ([]float32, error) {
 	m := d.c.MoE
+	if batch != nil && d.gpu.bank.dma != nil {
+		latent, err := d.project(p+"routed_expert_down_proj", routed, int(m.LatentDim))
+		if err != nil {
+			return nil, err
+		}
+		out, err := batch.runSplitJoin(d.w, latent, float32(m.RoutedScale))
+		if err != nil {
+			return nil, err
+		}
+		if m.LatentNorm {
+			out, err = d.norm(p+"routed_expert_norm", out)
+			if err != nil {
+				return nil, err
+			}
+		}
+		out, err = d.project(p+"routed_expert_up_proj", out, int(d.c.Dim))
+		if err != nil {
+			return nil, err
+		}
+		if m.SharedExperts == 1 {
+			h, err := d.project(p+"shared_experts.w1", shared, int(m.HiddenDim))
+			if err != nil {
+				return nil, err
+			}
+			limit := d.c.SquaredReLUTanhClampScale
+			for i, f := range h {
+				v := limit * math.Tanh(math.Max(0, float64(f))/limit)
+				h[i] = float32(v * v)
+			}
+			sv, err := d.project(p+"shared_experts.w2", h, len(shared))
+			if err != nil {
+				return nil, err
+			}
+			for i := range out {
+				out[i] += sv[i]
+			}
+			if !finiteVector(out) {
+				return nil, fmt.Errorf("mistral: non-finite shared expert sum")
+			}
+		}
+		return out, nil
+	}
 	var selected *tokenSelection
 	if batch != nil {
 		selected = &batch.selection

@@ -2181,6 +2181,10 @@ func (ld *residentLoopedDevice) launchLoopedMessages(preLoopBlocks int) error {
 // embedBuf must already hold the embed row. The caller holds r.mu and a
 // current context; during graph capture this only records launches.
 func (ld *residentLoopedDevice) forwardLoopedBodyLocked(effectivePasses int) error {
+	return ld.forwardLoopedBodyLockedWithSkip(effectivePasses, 0)
+}
+
+func (ld *residentLoopedDevice) forwardLoopedBodyLockedWithSkip(effectivePasses int, skipMask uint64) error {
 	if effectivePasses < 1 {
 		effectivePasses = 1
 	}
@@ -2189,6 +2193,9 @@ func (ld *residentLoopedDevice) forwardLoopedBodyLocked(effectivePasses int) err
 		return err
 	}
 	for l := 0; l < ld.loopStart; l++ {
+		if skipMask != 0 && l < 64 && (skipMask&(1<<uint(l))) != 0 {
+			continue
+		}
 		if err := ld.forwardLayerGPU(l, 0, 0, false); err != nil {
 			return err
 		}
@@ -2198,6 +2205,9 @@ func (ld *residentLoopedDevice) forwardLoopedBodyLocked(effectivePasses int) err
 	}
 	preLoopBlocks := ld.blockCount
 	for l := ld.loopStart; l < ld.loopEnd; l++ {
+		if skipMask != 0 && l < 64 && (skipMask&(1<<uint(l))) != 0 {
+			continue
+		}
 		if err := ld.forwardLayerGPU(l, 0, 0, false); err != nil {
 			return err
 		}
@@ -2223,6 +2233,9 @@ func (ld *residentLoopedDevice) forwardLoopedBodyLocked(effectivePasses int) err
 		}
 	}
 	for l := ld.loopEnd; l < ld.numLayers; l++ {
+		if skipMask != 0 && l < 64 && (skipMask&(1<<uint(l))) != 0 {
+			continue
+		}
 		if err := ld.forwardLayerGPU(l, 0, 0, false); err != nil {
 			return err
 		}
@@ -2885,7 +2898,20 @@ func (m *ResidentExperts) PrefillLoopedTokenGPU(embedRow []float32, maxPass int)
 
 // Decodes one token greedily.
 func (m *ResidentExperts) DecodeGreedyLoopedTokenGPU(embedRow []float32, maxPass int) (int32, error) {
-	return m.forwardLoopedTokenInternal(embedRow, false, nil, maxPass, false)
+	return m.forwardLoopedTokenInternalSkip(embedRow, false, nil, maxPass, false, 0)
+}
+
+// DecodeGreedyLoopedTokenSkipGPU decodes one greedy draft token while skipping
+// the specified physical layer indices on pass 0 and post-loop layers (for
+// lossless Theseus self-speculative drafting where rollback restores full state).
+func (m *ResidentExperts) DecodeGreedyLoopedTokenSkipGPU(embedRow []float32, maxPass int, skipLayers []int) (int32, error) {
+	var mask uint64
+	for _, li := range skipLayers {
+		if li >= 0 && li < 64 {
+			mask |= 1 << uint(li)
+		}
+	}
+	return m.forwardLoopedTokenInternalSkip(embedRow, false, nil, maxPass, false, mask)
 }
 
 // DecodeTopKLoopedTokenGPU advances one token and returns the compact
@@ -3173,6 +3199,10 @@ func (m *ResidentExperts) loopedGraphRows(embedRows [][]float32, maxPass int, pr
 
 // Advances one token internally.
 func (m *ResidentExperts) forwardLoopedTokenInternal(embedRow []float32, computeLogits bool, logitsOut []float32, maxPass int, bodyOnly bool) (nextToken int32, err error) {
+	return m.forwardLoopedTokenInternalSkip(embedRow, computeLogits, logitsOut, maxPass, bodyOnly, 0)
+}
+
+func (m *ResidentExperts) forwardLoopedTokenInternalSkip(embedRow []float32, computeLogits bool, logitsOut []float32, maxPass int, bodyOnly bool, skipMask uint64) (nextToken int32, err error) {
 	if m == nil || m.r == nil || m.loopedDevice() == nil {
 		return 0, fmt.Errorf("looped CUDA device is not initialized")
 	}
@@ -3206,7 +3236,7 @@ func (m *ResidentExperts) forwardLoopedTokenInternal(embedRow []float32, compute
 	if effectivePasses < 1 {
 		effectivePasses = 1
 	}
-	if !computeLogits && ld.devCountersActive() && r.decodeGraphs != nil && os.Getenv("EOS_LOOPED_NO_GRAPH") != "1" {
+	if skipMask == 0 && !computeLogits && ld.devCountersActive() && r.decodeGraphs != nil && os.Getenv("EOS_LOOPED_NO_GRAPH") != "1" {
 		graphMode := 1
 		if bodyOnly {
 			graphMode = 0
@@ -3240,7 +3270,7 @@ func (m *ResidentExperts) forwardLoopedTokenInternal(embedRow []float32, compute
 		} else if err := ld.uploadF32(ld.embedBuf, embedRow); err != nil {
 			return err
 		}
-		if err := ld.forwardLoopedBodyLocked(effectivePasses); err != nil {
+		if err := ld.forwardLoopedBodyLockedWithSkip(effectivePasses, skipMask); err != nil {
 			return err
 		}
 		if bodyOnly {

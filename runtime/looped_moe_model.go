@@ -969,6 +969,20 @@ func (m *LoopedMoEDecoder) greedyWithPassesAndSkip(state *LoopedMoEState, token,
 		}
 		copy(scr.embedCopy, raw)
 		var nextTok int
+		if len(skipLayers) > 0 {
+			type loopedSkipGreedyExecutor interface {
+				DecodeGreedyLoopedTokenSkipGPU(embedRow []float32, maxPass int, skipLayers []int) (int32, error)
+			}
+			if se, ok := m.deviceExec.(loopedSkipGreedyExecutor); ok {
+				tok, err := se.DecodeGreedyLoopedTokenSkipGPU(scr.embedCopy[:len(raw)], passes, skipLayers)
+				if err != nil {
+					return 0, err
+				}
+				nextTok = int(tok)
+				state.pos++
+				return nextTok, nil
+			}
+		}
 		if fe, ok := m.deviceExec.(backend.LoopedMoEFastExecutor); ok {
 			tok, err := fe.DecodeGreedyLoopedTokenGPU(scr.embedCopy[:len(raw)], passes)
 			if err != nil {
