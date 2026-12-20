@@ -1870,6 +1870,403 @@ extern "C" __global__ void eos_dec_gemv_gate_up_swiglu_q4_dp4a(
     }
 }
 
+// Warp-level Q8 activation quantizer: 1 warp per group of 64 floats.
+// Quantizes symmetric int8 qx[i] = clamp(round(x[i] / xs[g]), -127, 127) for dp4a.s32.s32.
+static __device__ __forceinline__ void eos_dec_quant_group64_q8(
+    const float* __restrict__ src,
+    signed char* __restrict__ qx,
+    float* __restrict__ xs,
+    int g,
+    int lane
+) {
+    int base = (g << 6) + (lane << 1);
+    float2 v = __ldg((const float2*)(src + base));
+    float av = fmaxf(fabsf(v.x), fabsf(v.y));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+    }
+    float s = av * (1.0f / 127.0f);
+    float invS = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    if (lane == 0) {
+        xs[g] = s;
+    }
+    int q0 = __float2int_rn(v.x * invS);
+    int q1 = __float2int_rn(v.y * invS);
+    if (q0 > 127) q0 = 127; else if (q0 < -127) q0 = -127;
+    if (q1 > 127) q1 = 127; else if (q1 < -127) q1 = -127;
+    char2 out2;
+    out2.x = (signed char)q0;
+    out2.y = (signed char)q1;
+    ((char2*)qx)[(g << 5) + lane] = out2;
+}
+
+extern "C" __global__ void eos_dec_quant_x_q8_64(
+    const float* __restrict__ x,
+    signed char* __restrict__ qx,
+    float* __restrict__ xs,
+    int cols
+) {
+    int g = (int)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
+    if ((g << 6) >= cols) return;
+    eos_dec_quant_group64_q8(x, qx, xs, g, (int)(threadIdx.x & 31));
+}
+
+extern "C" __global__ void eos_dec_add_rmsnorm_q8_f32(
+    float* __restrict__ x,
+    const float* __restrict__ delta,
+    const float* __restrict__ normW,
+    float* __restrict__ outNorm,
+    signed char* __restrict__ qx,
+    float* __restrict__ xs,
+    int C,
+    float eps
+) {
+    int tid = (int)threadIdx.x;
+    int warpId = tid >> 5;
+    int lane = tid & 31;
+
+    float vsum = 0.0f;
+    float4* x4 = (float4*)x;
+    const float4* d4 = (const float4*)delta;
+    int C4 = C >> 2;
+    for (int i = tid; i < C4; i += 256) {
+        float4 xv = x4[i];
+        float4 dv = __ldg(d4 + i);
+        float4 s;
+        s.x = xv.x + dv.x;
+        s.y = xv.y + dv.y;
+        s.z = xv.z + dv.z;
+        s.w = xv.w + dv.w;
+        x4[i] = s;
+        vsum = fmaf(s.x, s.x, vsum);
+        vsum = fmaf(s.y, s.y, vsum);
+        vsum = fmaf(s.z, s.z, vsum);
+        vsum = fmaf(s.w, s.w, vsum);
+    }
+    vsum = eos_dec_warp_sum(vsum);
+    __shared__ float sWarp[8];
+    if (lane == 0) sWarp[warpId] = vsum;
+    __syncthreads();
+    if (warpId == 0) {
+        float val = (lane < 8) ? sWarp[lane] : 0.0f;
+        val = eos_dec_warp_sum(val);
+        if (lane == 0) sWarp[0] = rsqrtf(val / (float)C + eps);
+    }
+    __syncthreads();
+    float invRms = sWarp[0];
+    const float4* w4 = (const float4*)normW;
+    float4* o4 = (float4*)outNorm;
+    for (int i = tid; i < C4; i += 256) {
+        float4 v = x4[i];
+        float4 g = __ldg(w4 + i);
+        float4 r;
+        r.x = v.x * invRms * g.x;
+        r.y = v.y * invRms * g.y;
+        r.z = v.z * invRms * g.z;
+        r.w = v.w * invRms * g.w;
+        o4[i] = r;
+    }
+    __syncthreads();
+    int nGroups = C >> 6;
+    for (int g = warpId; g < nGroups; g += 8) {
+        eos_dec_quant_group64_q8(outNorm, qx, xs, g, lane);
+    }
+}
+
+static __device__ __forceinline__ int eos_dec_q8_dp4a_16(uint4 w, int4 x) {
+    int acc = __dp4a((int)w.x, x.x, 0);
+    acc = __dp4a((int)w.y, x.y, acc);
+    acc = __dp4a((int)w.z, x.z, acc);
+    acc = __dp4a((int)w.w, x.w, acc);
+    return acc;
+}
+
+// 1-row-per-warp Q8 DP4A GEMV (gs == 64, cols % 64 == 0, 128 threads/block = 4 rows/block).
+extern "C" __global__ void eos_dec_gemv_q8_dp4a(
+    const signed char* __restrict__ W,
+    const float* __restrict__ scales,
+    const int* __restrict__ qx,
+    const float* __restrict__ xs,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r = (int)blockIdx.x * 4 + warpId;
+    if (r >= rows) return;
+
+    int gpr = cols >> 6;
+    const uint4* row = (const uint4*)(W + (size_t)r * (size_t)cols);
+    const float* sc = scales + (size_t)r * (size_t)gpr;
+    const int4* qx4 = (const int4*)qx;
+    int cols16 = cols >> 4;
+
+    float sum = 0.0f;
+    for (int i = lane; i < cols16; i += 32) {
+        int4 xv = __ldg(qx4 + i);
+        int g = i >> 2;
+        sum = fmaf((float)eos_dec_q8_dp4a_16(__ldg(row + i), xv), __ldg(xs + g) * __ldg(sc + g), sum);
+    }
+    sum = eos_dec_warp_sum(sum);
+    if (lane == 0) {
+        if (bias != NULL) sum += __ldg(bias + r);
+        out[r] = sum;
+    }
+}
+
+// Fused T=1 Decode Attention + per-group-64 symmetric int8 quantization for headDim=128.
+// Uses compact 4 KiB shared memory (instead of 16 KiB) and eliminates quant_x_q8 before o_proj.
+extern "C" __global__ void eos_dec_attn_decode_pos_q8_f32(
+    const float* __restrict__ Q,
+    const float* __restrict__ kCache,
+    const float* __restrict__ vCache,
+    float* __restrict__ Out,
+    signed char* __restrict__ qx,
+    float* __restrict__ xs,
+    const int* __restrict__ posPtr,
+    int numQHeads,
+    int numKVHeads,
+    float scale,
+    int window
+) {
+    int qh = (int)blockIdx.x;
+    if (qh >= numQHeads) return;
+
+    int cacheLen = posPtr[0] + 1;
+    int headsPerKV = numQHeads / numKVHeads;
+    int kvh = qh / headsPerKV;
+    int kMin = (window > 0 && cacheLen > window) ? (cacheLen - window) : 0;
+
+    int tid = (int)threadIdx.x;
+    int warpId = tid >> 5;
+    int lane = tid & 31;
+
+    size_t qBase = (size_t)qh * 128;
+    float q0 = __ldg(Q + qBase + lane);
+    float q1 = __ldg(Q + qBase + lane + 32);
+    float q2 = __ldg(Q + qBase + lane + 64);
+    float q3 = __ldg(Q + qBase + lane + 96);
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+
+    for (int t = kMin + warpId; t < cacheLen; t += 8) {
+        size_t kvBase = ((size_t)t * (size_t)numKVHeads + (size_t)kvh) * 128;
+        float part = fmaf(q0, __ldg(kCache + kvBase + lane),
+                     fmaf(q1, __ldg(kCache + kvBase + lane + 32),
+                     fmaf(q2, __ldg(kCache + kvBase + lane + 64),
+                          q3 * __ldg(kCache + kvBase + lane + 96))));
+        part = eos_dec_warp_sum(part);
+        float s = part * scale;
+        float m_new = fmaxf(m_w, s);
+        float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        float p = expf(s - m_new);
+        o0 = fmaf(p, __ldg(vCache + kvBase + lane), o0 * alpha);
+        o1 = fmaf(p, __ldg(vCache + kvBase + lane + 32), o1 * alpha);
+        o2 = fmaf(p, __ldg(vCache + kvBase + lane + 64), o2 * alpha);
+        o3 = fmaf(p, __ldg(vCache + kvBase + lane + 96), o3 * alpha);
+        m_w = m_new;
+        l_w = l_w * alpha + p;
+    }
+
+    __shared__ float smemM[8];
+    __shared__ float smemL[8];
+    __shared__ float smemO[8 * 128];
+
+    if (lane == 0) {
+        smemM[warpId] = m_w;
+        smemL[warpId] = l_w;
+    }
+    smemO[warpId * 128 + lane] = o0;
+    smemO[warpId * 128 + lane + 32] = o1;
+    smemO[warpId * 128 + lane + 64] = o2;
+    smemO[warpId * 128 + lane + 96] = o3;
+    __syncthreads();
+
+    if (warpId < 2) {
+        float m_global = -1e30f;
+        #pragma unroll
+        for (int ww = 0; ww < 8; ++ww) {
+            if (smemL[ww] > 0.0f) m_global = fmaxf(m_global, smemM[ww]);
+        }
+        float l_global = 0.0f;
+        float wScale[8];
+        #pragma unroll
+        for (int ww = 0; ww < 8; ++ww) {
+            if (smemL[ww] > 0.0f) {
+                float sc = expf(smemM[ww] - m_global);
+                wScale[ww] = sc;
+                l_global += smemL[ww] * sc;
+            } else {
+                wScale[ww] = 0.0f;
+            }
+        }
+        float invL = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+        int d0 = warpId * 64 + lane;
+        int d1 = d0 + 32;
+        float v0 = 0.0f, v1 = 0.0f;
+        #pragma unroll
+        for (int ww = 0; ww < 8; ++ww) {
+            if (wScale[ww] > 0.0f) {
+                v0 = fmaf(wScale[ww], smemO[ww * 128 + d0], v0);
+                v1 = fmaf(wScale[ww], smemO[ww * 128 + d1], v1);
+            }
+        }
+        v0 *= invL;
+        v1 *= invL;
+        Out[qBase + d0] = v0;
+        Out[qBase + d1] = v1;
+
+        int g = (qh << 1) + warpId;
+        float av = fmaxf(fabsf(v0), fabsf(v1));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+        }
+        float s = av * (1.0f / 127.0f);
+        float invS = (s > 0.0f) ? (1.0f / s) : 0.0f;
+        if (lane == 0) xs[g] = s;
+        int a0 = __float2int_rn(v0 * invS);
+        int a1 = __float2int_rn(v1 * invS);
+        if (a0 > 127) a0 = 127; else if (a0 < -127) a0 = -127;
+        if (a1 > 127) a1 = 127; else if (a1 < -127) a1 = -127;
+        qx[(g << 6) + lane] = (signed char)a0;
+        qx[(g << 6) + lane + 32] = (signed char)a1;
+    }
+}
+
+// Fused QKV 2-row-per-warp Q8 DP4A GEMV (gs == 64, cols % 64 == 0, even qDim & kvDim).
+extern "C" __global__ void eos_dec_gemv_qkv_q8_dp4a(
+    const signed char* __restrict__ wQ,
+    const float* __restrict__ sQ,
+    const float* __restrict__ bQ,
+    const signed char* __restrict__ wK,
+    const float* __restrict__ sK,
+    const float* __restrict__ bK,
+    const signed char* __restrict__ wV,
+    const float* __restrict__ sV,
+    const float* __restrict__ bV,
+    const int* __restrict__ qx,
+    const float* __restrict__ xs,
+    float* __restrict__ outQ,
+    float* __restrict__ outK,
+    float* __restrict__ outV,
+    int qDim,
+    int kvDim,
+    int cols
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int gr0 = (int)blockIdx.x * 8 + warpId * 2;
+    int totalRows = qDim + 2 * kvDim;
+    if (gr0 >= totalRows) return;
+
+    const signed char* W;
+    const float* scales;
+    const float* bias;
+    float* out;
+    int r0, rows;
+    if (gr0 < qDim) {
+        W = wQ; scales = sQ; bias = bQ; out = outQ; r0 = gr0; rows = qDim;
+    } else if (gr0 < qDim + kvDim) {
+        W = wK; scales = sK; bias = bK; out = outK; r0 = gr0 - qDim; rows = kvDim;
+    } else {
+        W = wV; scales = sV; bias = bV; out = outV; r0 = gr0 - qDim - kvDim; rows = kvDim;
+    }
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+    int gpr = cols >> 6;
+    const uint4* row0 = (const uint4*)(W + (size_t)r0 * (size_t)cols);
+    const uint4* row1 = has1 ? (const uint4*)(W + (size_t)r1 * (size_t)cols) : row0;
+    const float* sc0 = scales + (size_t)r0 * (size_t)gpr;
+    const float* sc1 = has1 ? (scales + (size_t)r1 * (size_t)gpr) : sc0;
+    const int4* qx4 = (const int4*)qx;
+    int cols16 = cols >> 4;
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int i = lane; i < cols16; i += 32) {
+        int4 xv = __ldg(qx4 + i);
+        int g = i >> 2;
+        float xsc = __ldg(xs + g);
+        int a0 = eos_dec_q8_dp4a_16(__ldg(row0 + i), xv);
+        sum0 = fmaf((float)a0, xsc * __ldg(sc0 + g), sum0);
+        if (has1) {
+            int a1 = eos_dec_q8_dp4a_16(__ldg(row1 + i), xv);
+            sum1 = fmaf((float)a1, xsc * __ldg(sc1 + g), sum1);
+        }
+    }
+    sum0 = eos_dec_warp_sum(sum0);
+    sum1 = eos_dec_warp_sum(sum1);
+    if (lane == 0) {
+        if (bias != NULL) {
+            sum0 += __ldg(bias + r0);
+            if (has1) sum1 += __ldg(bias + r1);
+        }
+        out[r0] = sum0;
+        if (has1) out[r1] = sum1;
+    }
+}
+
+// Fused Gate+Up+SwiGLU 2-row-per-warp Q8 DP4A GEMV (gs == 64, cols % 64 == 0).
+extern "C" __global__ void eos_dec_gemv_gate_up_swiglu_q8_dp4a(
+    const signed char* __restrict__ wGate,
+    const float* __restrict__ sGate,
+    const signed char* __restrict__ wUp,
+    const float* __restrict__ sUp,
+    const int* __restrict__ qx,
+    const float* __restrict__ xs,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    int warpId = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r0 = (int)blockIdx.x * 8 + warpId * 2;
+    if (r0 >= rows) return;
+    int r1 = r0 + 1;
+    bool has1 = (r1 < rows);
+    int gpr = cols >> 6;
+    size_t rowOff0 = (size_t)r0 * (size_t)cols;
+    size_t rowOff1 = has1 ? ((size_t)r1 * (size_t)cols) : rowOff0;
+    size_t scOff0 = (size_t)r0 * (size_t)gpr;
+    size_t scOff1 = has1 ? ((size_t)r1 * (size_t)gpr) : scOff0;
+    const uint4* gRow0 = (const uint4*)(wGate + rowOff0);
+    const uint4* gRow1 = (const uint4*)(wGate + rowOff1);
+    const uint4* uRow0 = (const uint4*)(wUp + rowOff0);
+    const uint4* uRow1 = (const uint4*)(wUp + rowOff1);
+    const float* gSc0 = sGate + scOff0;
+    const float* gSc1 = sGate + scOff1;
+    const float* uSc0 = sUp + scOff0;
+    const float* uSc1 = sUp + scOff1;
+    const int4* qx4 = (const int4*)qx;
+    int cols16 = cols >> 4;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (int i = lane; i < cols16; i += 32) {
+        int4 xv = __ldg(qx4 + i);
+        int g = i >> 2;
+        float xsc = __ldg(xs + g);
+        g0 = fmaf((float)eos_dec_q8_dp4a_16(__ldg(gRow0 + i), xv), xsc * __ldg(gSc0 + g), g0);
+        u0 = fmaf((float)eos_dec_q8_dp4a_16(__ldg(uRow0 + i), xv), xsc * __ldg(uSc0 + g), u0);
+        if (has1) {
+            g1 = fmaf((float)eos_dec_q8_dp4a_16(__ldg(gRow1 + i), xv), xsc * __ldg(gSc1 + g), g1);
+            u1 = fmaf((float)eos_dec_q8_dp4a_16(__ldg(uRow1 + i), xv), xsc * __ldg(uSc1 + g), u1);
+        }
+    }
+    g0 = eos_dec_warp_sum(g0);
+    u0 = eos_dec_warp_sum(u0);
+    g1 = eos_dec_warp_sum(g1);
+    u1 = eos_dec_warp_sum(u1);
+    if (lane == 0) {
+        out[r0] = (g0 / (1.0f + expf(-g0))) * u0;
+        if (has1) out[r1] = (g1 / (1.0f + expf(-g1))) * u1;
+    }
+}
+
 // Fused per-head optional Q/K RMSNorm + NeoX RoPE at *posPtr + KV cache append for T=1 decode.
 // Grid: (numQHeads + numKVHeads + 3)/4, block: 128 (4 warps, 1 head/warp).
 // Supports even headDim <= 512.
@@ -3010,6 +3407,12 @@ const (
 	dikGemvQ4DP4A
 	dikGemvQKVQ4DP4A
 	dikGemvGateUpSwiGLUQ4DP4A
+	dikQuantXQ864
+	dikAddRMSNormQ8F32
+	dikGemvQ8DP4A
+	dikGemvQKVQ8DP4A
+	dikGemvGateUpSwiGLUQ8DP4A
+	dikAttnDecodePosQ8F32
 	dikCount
 )
 
@@ -3050,6 +3453,12 @@ var decInferKernelNames = []string{
 	dikGemvQ4DP4A:                "eos_dec_gemv_q4_dp4a",
 	dikGemvQKVQ4DP4A:             "eos_dec_gemv_qkv_q4_dp4a",
 	dikGemvGateUpSwiGLUQ4DP4A:    "eos_dec_gemv_gate_up_swiglu_q4_dp4a",
+	dikQuantXQ864:                "eos_dec_quant_x_q8_64",
+	dikAddRMSNormQ8F32:           "eos_dec_add_rmsnorm_q8_f32",
+	dikGemvQ8DP4A:                "eos_dec_gemv_q8_dp4a",
+	dikGemvQKVQ8DP4A:             "eos_dec_gemv_qkv_q8_dp4a",
+	dikGemvGateUpSwiGLUQ8DP4A:    "eos_dec_gemv_gate_up_swiglu_q8_dp4a",
+	dikAttnDecodePosQ8F32:        "eos_dec_attn_decode_pos_q8_f32",
 }
 
 // FastDecoderConfig configures GPU inference for Llama / Qwen2 / Qwen3 / Looped-SWA decoders.
@@ -3974,6 +4383,7 @@ type FastDecoderCUDA struct {
 	// Scratch buffers for Q4 DP4A quantized activations (gs == 64).
 	dQXE   uint64
 	dQXO   uint64
+	dQX8   uint64
 	dQXS   uint64
 	dQXSum uint64
 	dQXCap int
@@ -4313,6 +4723,9 @@ func NewFastDecoderCUDA(
 	if d.dQXO, err = kernels.AllocF32((qxCap/2 + 3) / 4); err != nil {
 		return cleanupOnErr(err)
 	}
+	if d.dQX8, err = kernels.AllocF32((qxCap + 3) / 4); err != nil {
+		return cleanupOnErr(err)
+	}
 	if d.dQXS, err = kernels.AllocF32(qxCap / 64); err != nil {
 		return cleanupOnErr(err)
 	}
@@ -4396,6 +4809,7 @@ func (d *FastDecoderCUDA) Close() {
 	free(&d.dPos)
 	free(&d.dQXE)
 	free(&d.dQXO)
+	free(&d.dQX8)
 	free(&d.dQXS)
 	free(&d.dQXSum)
 	d.dQXCap = 0
@@ -5540,10 +5954,34 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			}
 		}
 	}
+	useQ8DP4A := noLoRA && !useQ4DP4A && d.dQXCap > 0 && hidden >= 1024 && (hidden&63) == 0 && (d.qDim&63) == 0 && (inter&63) == 0 &&
+		d.qDim >= 1024 && d.kvDim >= 1024 && inter >= 1024 &&
+		d.layers[0].wq.format == "q8" && d.layers[0].wq.groupSize == 64 &&
+		((d.layers[0].wq.dataPtr | d.layers[0].wk.dataPtr | d.layers[0].wv.dataPtr) & 15) == 0
+	if useQ8DP4A {
+		for l := 0; l < logical; l++ {
+			gl := &d.layers[d.cfg.LogicalPhysicalLayer(l)]
+			if gl.wq.format != "q8" || gl.wk.format != "q8" || gl.wv.format != "q8" ||
+				gl.wo.format != "q8" || gl.wGate.format != "q8" || gl.wUp.format != "q8" || gl.wDown.format != "q8" ||
+				gl.wq.groupSize != 64 || gl.wk.groupSize != 64 || gl.wv.groupSize != 64 ||
+				gl.wo.groupSize != 64 || gl.wGate.groupSize != 64 || gl.wUp.groupSize != 64 || gl.wDown.groupSize != 64 ||
+				((gl.wq.dataPtr|gl.wk.dataPtr|gl.wv.dataPtr|gl.wo.dataPtr|gl.wGate.dataPtr|gl.wUp.dataPtr|gl.wDown.dataPtr)&15) != 0 {
+				useQ8DP4A = false
+				break
+			}
+		}
+	}
 	quantQ4X := func(src uint64, cols int) error {
 		gx := uint32(((cols >> 6) + 3) / 4)
 		return d.mod.LaunchTyped1D(stream, int(dikQuantXQ464), gx, 128, []fastTypedArg{
 			fastPtrArg(src), fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+			fastIntArg(cols),
+		})
+	}
+	quantQ8X := func(src uint64, cols int) error {
+		gx := uint32(((cols >> 6) + 3) / 4)
+		return d.mod.LaunchTyped1D(stream, int(dikQuantXQ864), gx, 128, []fastTypedArg{
+			fastPtrArg(src), fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 			fastIntArg(cols),
 		})
 	}
@@ -5563,6 +6001,10 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				if err := quantQ4X(d.dXNorm, hidden); err != nil {
 					return err
 				}
+			} else if useQ8DP4A {
+				if err := quantQ8X(d.dXNorm, hidden); err != nil {
+					return err
+				}
 			}
 		}
 		fusedQKV := false
@@ -5572,6 +6014,18 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				fastPtrArg(layer.wk.dataPtr), fastPtrArg(layer.wk.scalesPtr), fastPtrArg(layer.bk),
 				fastPtrArg(layer.wv.dataPtr), fastPtrArg(layer.wv.scalesPtr), fastPtrArg(layer.bv),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastPtrArg(d.dQ), fastPtrArg(d.dK), fastPtrArg(d.dV),
+				fastIntArg(d.qDim), fastIntArg(d.kvDim), fastIntArg(hidden),
+			}); err != nil {
+				return err
+			}
+			fusedQKV = true
+		} else if useQ8DP4A {
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQKVQ8DP4A), qkvGrid2, 128, []fastTypedArg{
+				fastPtrArg(layer.wq.dataPtr), fastPtrArg(layer.wq.scalesPtr), fastPtrArg(layer.bq),
+				fastPtrArg(layer.wk.dataPtr), fastPtrArg(layer.wk.scalesPtr), fastPtrArg(layer.bk),
+				fastPtrArg(layer.wv.dataPtr), fastPtrArg(layer.wv.scalesPtr), fastPtrArg(layer.bv),
+				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 				fastPtrArg(d.dQ), fastPtrArg(d.dK), fastPtrArg(d.dV),
 				fastIntArg(d.qDim), fastIntArg(d.kvDim), fastIntArg(hidden),
 			}); err != nil {
@@ -5687,12 +6141,24 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			}
 		}
 
-		if err := d.mod.LaunchTyped1D(stream, int(dikAttnDecodePosF32), uint32(d.cfg.NumAttentionHeads), 256, []fastTypedArg{
-			fastPtrArg(d.dQ), fastPtrArg(kLayerPtr), fastPtrArg(vLayerPtr), fastPtrArg(d.dAttnOut),
-			fastPtrArg(d.dPos), fastIntArg(d.cfg.NumAttentionHeads), fastIntArg(d.cfg.NumKeyValueHeads),
-			fastIntArg(d.cfg.HeadDim), fastFloatArg(attnScale), fastIntArg(window),
-		}); err != nil {
-			return err
+		attnQuantized := useQ8DP4A && d.cfg.HeadDim == 128
+		if attnQuantized {
+			if err := d.mod.LaunchTyped1D(stream, int(dikAttnDecodePosQ8F32), uint32(d.cfg.NumAttentionHeads), 256, []fastTypedArg{
+				fastPtrArg(d.dQ), fastPtrArg(kLayerPtr), fastPtrArg(vLayerPtr), fastPtrArg(d.dAttnOut),
+				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
+				fastPtrArg(d.dPos), fastIntArg(d.cfg.NumAttentionHeads), fastIntArg(d.cfg.NumKeyValueHeads),
+				fastFloatArg(attnScale), fastIntArg(window),
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := d.mod.LaunchTyped1D(stream, int(dikAttnDecodePosF32), uint32(d.cfg.NumAttentionHeads), 256, []fastTypedArg{
+				fastPtrArg(d.dQ), fastPtrArg(kLayerPtr), fastPtrArg(vLayerPtr), fastPtrArg(d.dAttnOut),
+				fastPtrArg(d.dPos), fastIntArg(d.cfg.NumAttentionHeads), fastIntArg(d.cfg.NumKeyValueHeads),
+				fastIntArg(d.cfg.HeadDim), fastFloatArg(attnScale), fastIntArg(window),
+			}); err != nil {
+				return err
+			}
 		}
 		if useQ4DP4A {
 			if err := quantQ4X(d.dAttnOut, d.qDim); err != nil {
@@ -5702,6 +6168,21 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ4DP4A), gxO, 128, []fastTypedArg{
 				fastPtrArg(layer.wo.dataPtr), fastPtrArg(layer.wo.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastPtrArg(layer.bo), fastPtrArg(d.dOOut),
+				fastIntArg(hidden), fastIntArg(d.qDim),
+			}); err != nil {
+				return err
+			}
+		} else if useQ8DP4A {
+			if !attnQuantized {
+				if err := quantQ8X(d.dAttnOut, d.qDim); err != nil {
+					return err
+				}
+			}
+			gxO := uint32((hidden + 3) / 4)
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ8DP4A), gxO, 128, []fastTypedArg{
+				fastPtrArg(layer.wo.dataPtr), fastPtrArg(layer.wo.scalesPtr),
+				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 				fastPtrArg(layer.bo), fastPtrArg(d.dOOut),
 				fastIntArg(hidden), fastIntArg(d.qDim),
 			}); err != nil {
@@ -5722,6 +6203,14 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ4F32), 1, 256, []fastTypedArg{
 				fastPtrArg(d.dX), fastPtrArg(d.dOOut), fastPtrArg(layer.norm2W), fastPtrArg(d.dXNorm),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastIntArg(hidden), fastFloatArg(eps),
+			}); err != nil {
+				return err
+			}
+		} else if useQ8DP4A {
+			if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ8F32), 1, 256, []fastTypedArg{
+				fastPtrArg(d.dX), fastPtrArg(d.dOOut), fastPtrArg(layer.norm2W), fastPtrArg(d.dXNorm),
+				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 				fastIntArg(hidden), fastFloatArg(eps),
 			}); err != nil {
 				return err
@@ -5748,6 +6237,16 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				fastPtrArg(layer.wGate.dataPtr), fastPtrArg(layer.wGate.scalesPtr),
 				fastPtrArg(layer.wUp.dataPtr), fastPtrArg(layer.wUp.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastPtrArg(d.dGate), fastIntArg(inter), fastIntArg(hidden),
+			}); err != nil {
+				return err
+			}
+			fusedMLP = true
+		} else if useQ8DP4A {
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvGateUpSwiGLUQ8DP4A), mlpGrid2, 128, []fastTypedArg{
+				fastPtrArg(layer.wGate.dataPtr), fastPtrArg(layer.wGate.scalesPtr),
+				fastPtrArg(layer.wUp.dataPtr), fastPtrArg(layer.wUp.scalesPtr),
+				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 				fastPtrArg(d.dGate), fastIntArg(inter), fastIntArg(hidden),
 			}); err != nil {
 				return err
@@ -5822,6 +6321,19 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			}); err != nil {
 				return err
 			}
+		} else if useQ8DP4A {
+			if err := quantQ8X(d.dGate, inter); err != nil {
+				return err
+			}
+			gxD := uint32((hidden + 3) / 4)
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ8DP4A), gxD, 128, []fastTypedArg{
+				fastPtrArg(layer.wDown.dataPtr), fastPtrArg(layer.wDown.scalesPtr),
+				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
+				fastPtrArg(0), fastPtrArg(d.dDown),
+				fastIntArg(hidden), fastIntArg(inter),
+			}); err != nil {
+				return err
+			}
 		} else {
 			if err := d.linearProject(stream, d.dGate, layer.wDown, 0, d.dDown, T, hidden, inter); err != nil {
 				return err
@@ -5848,6 +6360,27 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ4F32), 1, 256, []fastTypedArg{
 					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(d.finalNormW), fastPtrArg(d.dLastNorm),
 					fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+					fastIntArg(hidden), fastFloatArg(eps),
+				}); err != nil {
+					return err
+				}
+				fusedPrevAddNorm = true
+			}
+		} else if useQ8DP4A {
+			if l+1 < logical {
+				nextLayer := &d.layers[d.cfg.LogicalPhysicalLayer(l+1)]
+				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ8F32), 1, 256, []fastTypedArg{
+					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(nextLayer.norm1W), fastPtrArg(d.dXNorm),
+					fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
+					fastIntArg(hidden), fastFloatArg(eps),
+				}); err != nil {
+					return err
+				}
+				fusedPrevAddNorm = true
+			} else {
+				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ8F32), 1, 256, []fastTypedArg{
+					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(d.finalNormW), fastPtrArg(d.dLastNorm),
+					fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 					fastIntArg(hidden), fastFloatArg(eps),
 				}); err != nil {
 					return err
@@ -5893,6 +6426,16 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ4DP4A), gxL, 128, []fastTypedArg{
 				fastPtrArg(lmHead.dataPtr), fastPtrArg(lmHead.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
+				fastPtrArg(0), fastPtrArg(d.dLogits),
+				fastIntArg(outWidth), fastIntArg(hidden),
+			}); err != nil {
+				return err
+			}
+		} else if useQ8DP4A && lmHead.format == "q8" && lmHead.groupSize == 64 && (lmHead.dataPtr&15) == 0 && (lmHead.cols&63) == 0 {
+			gxL := uint32((outWidth + 3) / 4)
+			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ8DP4A), gxL, 128, []fastTypedArg{
+				fastPtrArg(lmHead.dataPtr), fastPtrArg(lmHead.scalesPtr),
+				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 				fastPtrArg(0), fastPtrArg(d.dLogits),
 				fastIntArg(outWidth), fastIntArg(hidden),
 			}); err != nil {

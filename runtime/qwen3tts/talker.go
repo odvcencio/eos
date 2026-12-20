@@ -108,6 +108,11 @@ type Engine struct {
 	cpStepProj     []float32
 	sampleCands    []logitCand
 	sampleProbs    []float64
+	seenCode0Epoch []uint32
+	seenCode0Gen   uint32
+	seenCode0List  []int32
+	frameCodesBuf  []int32
+	nextEmbedBuf   []float32
 }
 
 // LoadEngine loads config, tokenizer (tokenizer.json or vocab.json+merges.txt fallback),
@@ -433,22 +438,36 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		totalUpsample = cfg.SpeechTok.DecoderConfig.TotalUpsample()
 	}
 
-	// Build suppress mask: [vocab-1024 .. vocab-1] \ {codec_eos_token_id}
-	suppressed := make([]bool, tc.VocabSize)
+	// Suppress mask range: [vocab-1024 .. vocab-1] \ {codec_eos_token_id}
 	supStart := tc.VocabSize - 1024
 	if supStart < 0 {
 		supStart = 0
 	}
-	for id := supStart; id < tc.VocabSize; id++ {
-		if int32(id) != tc.CodecEOSTokenID {
-			suppressed[id] = true
+
+	initFrames := maxNew
+	if initFrames > 512 {
+		initFrames = 512
+	}
+	allCodes := make([]int32, 0, initFrames*numGroups)
+	if len(e.seenCode0Epoch) < tc.VocabSize {
+		e.seenCode0Epoch = make([]uint32, tc.VocabSize)
+		e.seenCode0Gen = 1
+	} else {
+		e.seenCode0Gen++
+		if e.seenCode0Gen == 0 {
+			clear(e.seenCode0Epoch)
+			e.seenCode0Gen = 1
 		}
 	}
-
-	var allCodes []int32
-	seenCode0 := make(map[int32]struct{}, 128)
-	frameCodes := make([]int32, numGroups)
-	nextEmbed := make([]float32, H)
+	seenEpoch := e.seenCode0Epoch
+	seenGen := e.seenCode0Gen
+	seenList := e.seenCode0List[:0]
+	if cap(e.frameCodesBuf) < numGroups {
+		e.frameCodesBuf = make([]int32, numGroups)
+	}
+	frameCodes := e.frameCodesBuf[:numGroups]
+	e.nextEmbedBuf = growF32(e.nextEmbedBuf, H)
+	nextEmbed := e.nextEmbedBuf
 	submittedFrames := 0
 	firstChunkSubmitted := false
 	reachedEOS := false
@@ -587,8 +606,8 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		// Apply repetition penalty + suppress mask + min_new_tokens guard.
 		if repPenalty != 1.0 && repPenalty > 0 {
 			p := float32(repPenalty)
-			for tokID := range seenCode0 {
-				if int(tokID) >= 0 && int(tokID) < len(logits) {
+			for _, tokID := range seenList {
+				if int(tokID) < len(logits) {
 					if logits[tokID] < 0 {
 						logits[tokID] *= p
 					} else {
@@ -598,8 +617,12 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 			}
 		}
 		negInf := float32(math.Inf(-1))
-		for id := supStart; id < len(logits) && id < len(suppressed); id++ {
-			if suppressed[id] {
+		supEnd := len(logits)
+		if tc.VocabSize < supEnd {
+			supEnd = tc.VocabSize
+		}
+		for id := supStart; id < supEnd; id++ {
+			if int32(id) != tc.CodecEOSTokenID {
 				logits[id] = negInf
 			}
 		}
@@ -613,7 +636,10 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 			reachedEOS = true
 			break
 		}
-		seenCode0[code0] = struct{}{}
+		if code0 >= 0 && int(code0) < len(seenEpoch) && seenEpoch[code0] != seenGen {
+			seenEpoch[code0] = seenGen
+			seenList = append(seenList, code0)
+		}
 		frameCodes[0] = code0
 
 		// Run 5L CodePredictor (fused fast path or CPU fallback) to produce code_1..code_{G-1}.
@@ -681,6 +707,7 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 			return allCodes, SynthesisStats{}, fmt.Errorf("talker step %d: %w", step, err)
 		}
 	}
+	e.seenCode0List = seenList
 
 	if err := submitChunk(true); err != nil {
 		_ = finishWorker(true)

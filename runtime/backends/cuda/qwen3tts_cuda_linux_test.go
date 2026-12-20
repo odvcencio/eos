@@ -1803,3 +1803,186 @@ func TestQwen3TTSTalkerCUDABench(t *testing.T) {
 		})
 	}
 }
+
+func TestQwen3TTSQ8DP4AParity(t *testing.T) {
+	// Verify both FastDecoderCUDA and Qwen3TTSCodePredictorCUDA Q8 DP4A (gs=64, H=1024, HD=128)
+	// against dequantized F32 references (exercises quant_x_q8_64, add_rmsnorm_q8_f32,
+	// attn_decode_pos_q8_f32 / q3cp_attn_q8_f32, qkv/gate_up/1row dp4a, and lm_head dp4a).
+	rng := rand.New(rand.NewSource(2028))
+
+	t.Run("talker_dp4a_gs64", func(t *testing.T) {
+		cfg := FastDecoderConfig{
+			VocabSize:             128,
+			HiddenSize:            1024,
+			IntermediateSize:      1024,
+			NumHiddenLayers:       2,
+			NumAttentionHeads:     8,
+			NumKeyValueHeads:      8,
+			HeadDim:               128,
+			MaxPositionEmbeddings: 32,
+			RMSNormEps:            1e-6,
+			RopeTheta:             1000000.0,
+		}
+		qDim, kvDim := cfg.NumAttentionHeads*cfg.HeadDim, cfg.NumKeyValueHeads*cfg.HeadDim
+		mkQ8 := func(rows, cols int, scale float32) (FastDecoderLinearWeight, FastDecoderLinearWeight) {
+			f := q3tRandSlice(rng, rows*cols, scale)
+			q, sc := q3tQuantizeQ8(f, rows, cols, 64)
+			return FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "q8", GroupSize: 64, Q8: q, Scales: sc},
+				FastDecoderLinearWeight{Rows: rows, Cols: cols, Format: "f32", F32: q3tDequantQ8(q, sc, rows, cols, 64)}
+		}
+		embedF := q3tRandSlice(rng, cfg.VocabSize*cfg.HiddenSize, 0.1)
+		embedW := FastDecoderLinearWeight{Rows: cfg.VocabSize, Cols: cfg.HiddenSize, Format: "f32", F32: embedF}
+		lmHead, lmHeadRef := mkQ8(cfg.VocabSize, cfg.HiddenSize, 0.05)
+		finalNorm := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+		for i := range finalNorm {
+			finalNorm[i] += 1.0
+		}
+		layers := make([]FastDecoderLayerWeights, cfg.NumHiddenLayers)
+		refLayers := make([]FastDecoderLayerWeights, cfg.NumHiddenLayers)
+		for i := range layers {
+			n1 := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+			n2 := q3tRandSlice(rng, cfg.HiddenSize, 0.1)
+			qn := q3tRandSlice(rng, cfg.HeadDim, 0.1)
+			kn := q3tRandSlice(rng, cfg.HeadDim, 0.1)
+			for j := range n1 {
+				n1[j] += 1.0
+				n2[j] += 1.0
+			}
+			for j := range qn {
+				qn[j] += 1.0
+				kn[j] += 1.0
+			}
+			qb := q3tRandSlice(rng, qDim, 0.02)
+			kb := q3tRandSlice(rng, kvDim, 0.02)
+			vb := q3tRandSlice(rng, kvDim, 0.02)
+			ob := q3tRandSlice(rng, cfg.HiddenSize, 0.02)
+			wq, wqR := mkQ8(qDim, cfg.HiddenSize, 0.03)
+			wk, wkR := mkQ8(kvDim, cfg.HiddenSize, 0.03)
+			wv, wvR := mkQ8(kvDim, cfg.HiddenSize, 0.03)
+			wo, woR := mkQ8(cfg.HiddenSize, qDim, 0.03)
+			wg, wgR := mkQ8(cfg.IntermediateSize, cfg.HiddenSize, 0.03)
+			wu, wuR := mkQ8(cfg.IntermediateSize, cfg.HiddenSize, 0.03)
+			wd, wdR := mkQ8(cfg.HiddenSize, cfg.IntermediateSize, 0.03)
+			layers[i] = FastDecoderLayerWeights{
+				InputLayernorm: n1, QProj: wq, QBias: qb, KProj: wk, KBias: kb, VProj: wv, VBias: vb, OProj: wo, OBias: ob,
+				QNorm: qn, KNorm: kn, PostAttentionLayernorm: n2, GateProj: wg, UpProj: wu, DownProj: wd,
+			}
+			refLayers[i] = FastDecoderLayerWeights{
+				InputLayernorm: n1, QProj: wqR, QBias: qb, KProj: wkR, KBias: kb, VProj: wvR, VBias: vb, OProj: woR, OBias: ob,
+				QNorm: qn, KNorm: kn, PostAttentionLayernorm: n2, GateProj: wgR, UpProj: wuR, DownProj: wdR,
+			}
+		}
+		dec, err := NewFastDecoderCUDA(cfg, embedW, layers, finalNorm, lmHead)
+		if err != nil {
+			if strings.Contains(err.Error(), "requires linux && cgo") {
+				t.Skipf("FastDecoderCUDA requires CGO: %v", err)
+			}
+			t.Fatalf("NewFastDecoderCUDA q8 dp4a: %v", err)
+		}
+		defer dec.Close()
+		ref, err := NewFastDecoderCUDA(cfg, embedW, refLayers, finalNorm, lmHeadRef)
+		if err != nil {
+			t.Fatalf("NewFastDecoderCUDA ref: %v", err)
+		}
+		defer ref.Close()
+		kvD, _ := dec.NewKVCache(32)
+		kvR, _ := ref.NewKVCache(32)
+		defer kvD.Close()
+		defer kvR.Close()
+
+		prefix := []int32{3, 17, 63, 100}
+		if _, err := dec.Forward(prefix, kvD); err != nil {
+			t.Fatalf("dec prefill: %v", err)
+		}
+		if _, err := ref.Forward(prefix, kvR); err != nil {
+			t.Fatalf("ref prefill: %v", err)
+		}
+		var maxLogDiff, maxHidDiff float64
+		for step, tok := range []int32{11, 29, 55, 99} {
+			gL, gH, err := dec.ForwardEmbeddings(embedF[int(tok)*cfg.HiddenSize:(int(tok)+1)*cfg.HiddenSize], kvD, true)
+			if err != nil {
+				t.Fatalf("dec step %d: %v", step, err)
+			}
+			wL, wH, err := ref.ForwardEmbeddings(embedF[int(tok)*cfg.HiddenSize:(int(tok)+1)*cfg.HiddenSize], kvR, true)
+			if err != nil {
+				t.Fatalf("ref step %d: %v", step, err)
+			}
+			if d := q3tMaxAbsDiff(gL, wL); d > maxLogDiff {
+				maxLogDiff = d
+			}
+			if d := q3tMaxAbsDiff(gH, wH); d > maxHidDiff {
+				maxHidDiff = d
+			}
+		}
+		t.Logf("Talker Q8 DP4A (gs=64, H=1024, HD=128) vs dequant F32: maxLogitDiff=%.5f maxHiddenDiff=%.5f", maxLogDiff, maxHidDiff)
+		if maxLogDiff > 0.1 || maxHidDiff > 0.1 {
+			t.Fatalf("Talker Q8 DP4A drift too large: logit=%g hidden=%g", maxLogDiff, maxHidDiff)
+		}
+	})
+
+	t.Run("codepred_dp4a_gs64", func(t *testing.T) {
+		cfg := Qwen3TTSCodePredictorConfig{
+			TalkerHiddenSize:  1024,
+			HiddenSize:        1024,
+			IntermediateSize:  1024,
+			NumHiddenLayers:   2,
+			NumAttentionHeads: 8,
+			NumKeyValueHeads:  8,
+			HeadDim:           128,
+			VocabSize:         128,
+			NumSubCodes:       4,
+			RMSNormEps:        1e-6,
+			RopeTheta:         1000000.0,
+		}
+		w := q3tMakeCPWeights(rng, cfg, 160, 4, "q8", 64, false)
+		cp, err := NewQwen3TTSCodePredictorCUDA(0, cfg, w)
+		if err != nil {
+			t.Fatalf("NewQwen3TTSCodePredictorCUDA q8 dp4a: %v", err)
+		}
+		defer cp.Close()
+		deq := func(l Qwen3TTSCodePredictorLinear) Qwen3TTSCodePredictorLinear {
+			return Qwen3TTSCodePredictorLinear{Rows: l.Rows, Cols: l.Cols, Format: "f32", F32: q3tCPLinearF32(l), Bias: l.Bias}
+		}
+		wRef := Qwen3TTSCodePredictorWeights{
+			TalkerCodecEmbed: w.TalkerCodecEmbed,
+			CPCodecEmbeds:    w.CPCodecEmbeds,
+			Layers:           make([]Qwen3TTSCodePredictorLayerWeights, len(w.Layers)),
+			FinalNorm:        w.FinalNorm,
+			LMHeads:          make([]Qwen3TTSCodePredictorLinear, len(w.LMHeads)),
+		}
+		for i, l := range w.Layers {
+			wRef.Layers[i] = Qwen3TTSCodePredictorLayerWeights{
+				InputLayernorm: l.InputLayernorm, QProj: deq(l.QProj), KProj: deq(l.KProj), VProj: deq(l.VProj), OProj: deq(l.OProj),
+				QNorm: l.QNorm, KNorm: l.KNorm, PostAttentionLayernorm: l.PostAttentionLayernorm,
+				GateProj: deq(l.GateProj), UpProj: deq(l.UpProj), DownProj: deq(l.DownProj),
+			}
+		}
+		for g, h := range w.LMHeads {
+			wRef.LMHeads[g] = deq(h)
+		}
+		cpRef, err := NewQwen3TTSCodePredictorCUDA(0, cfg, wRef)
+		if err != nil {
+			t.Fatalf("NewQwen3TTSCodePredictorCUDA ref: %v", err)
+		}
+		defer cpRef.Close()
+
+		past := q3tRandSlice(rng, cfg.TalkerHiddenSize, 0.3)
+		gotSub, wantSub := make([]int32, cfg.NumSubCodes), make([]int32, cfg.NumSubCodes)
+		gotSum, wantSum := make([]float32, cfg.TalkerHiddenSize), make([]float32, cfg.TalkerHiddenSize)
+		if err := cp.PredictFrame(past, 42, gotSub, gotSum, false, 0, 0, 1.0, 1); err != nil {
+			t.Fatalf("cp PredictFrame: %v", err)
+		}
+		if err := cpRef.PredictFrame(past, 42, wantSub, wantSum, false, 0, 0, 1.0, 1); err != nil {
+			t.Fatalf("cpRef PredictFrame: %v", err)
+		}
+		for i := range gotSub {
+			if gotSub[i] != wantSub[i] {
+				t.Fatalf("codepred Q8 DP4A greedy sub[%d]=%d, want %d (got=%v want=%v)", i, gotSub[i], wantSub[i], gotSub, wantSub)
+			}
+		}
+		if d := q3tMaxAbsDiff(gotSum, wantSum); d > 1e-4 {
+			t.Fatalf("codepred Q8 DP4A sumEmbed diff=%g > 1e-4", d)
+		}
+		t.Logf("CodePredictor Q8 DP4A (gs=64, H=1024, HD=128) greedy parity OK: sub=%v", gotSub)
+	})
+}

@@ -1392,3 +1392,56 @@ func TestSafetensorsStoreBitIdenticalAndParallelDecode(t *testing.T) {
 		}
 	}
 }
+
+func TestRepetitionPenaltyEpochDeterminismAndWraparound(t *testing.T) {
+	cfg, weights := makeSyntheticFixture(t, 16, 16, 4, 16, "custom_voice", "0b6")
+	engine, err := NewEngineFromParts(cfg, weights, mockTokenizer{})
+	if err != nil {
+		t.Fatalf("NewEngineFromParts: %v", err)
+	}
+	defer engine.Close()
+
+	rep := 1.25
+	doSample := false
+	req := SynthesisRequest{
+		Text:              "Hola mundo",
+		Language:          "spanish",
+		Speaker:           "serena",
+		Seed:              123,
+		MaxNewTokens:      12,
+		DoSample:          &doSample,
+		RepetitionPenalty: &rep,
+	}
+	pcm1, codes1, stats1, err := engine.Synthesize(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Synthesize 1: %v", err)
+	}
+	// Repeat immediately: seenCode0Gen advances and must not leak state from run 1.
+	pcm2, codes2, stats2, err := engine.Synthesize(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Synthesize 2: %v", err)
+	}
+	if stats1.Frames != stats2.Frames || !slices.Equal(codes1, codes2) || !slices.Equal(pcm1, pcm2) {
+		t.Fatalf("epoch repetition penalty leaked state between calls")
+	}
+	// Force uint32 generation counter wraparound on the next call.
+	engine.seenCode0Gen = ^uint32(0)
+	pcm3, codes3, stats3, err := engine.Synthesize(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Synthesize wraparound: %v", err)
+	}
+	if stats1.Frames != stats3.Frames || !slices.Equal(codes1, codes3) || !slices.Equal(pcm1, pcm3) {
+		t.Fatalf("epoch repetition penalty wraparound diverged")
+	}
+	if engine.seenCode0Gen != 1 {
+		t.Fatalf("seenCode0Gen after wraparound = %d, want 1", engine.seenCode0Gen)
+	}
+	// Verify uniqueness of seenCode0List.
+	seen := make(map[int32]bool, len(engine.seenCode0List))
+	for _, id := range engine.seenCode0List {
+		if seen[id] {
+			t.Fatalf("duplicate token %d in seenCode0List", id)
+		}
+		seen[id] = true
+	}
+}
