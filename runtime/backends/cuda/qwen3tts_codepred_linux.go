@@ -108,11 +108,17 @@ type Qwen3TTSCodePredictorCUDA struct {
 	gemvQ4DP4AFn        uintptr
 	gemvQKVQ4DP4AFn     uintptr
 	gemvGateUpQ4DP4AFn  uintptr
+	quantXQ864Fn        uintptr
+	addRMSNormQ8Fn      uintptr
+	gemvQ8DP4AFn        uintptr
+	gemvQKVQ8DP4AFn     uintptr
+	gemvGateUpQ8DP4AFn  uintptr
 	gemmT2F32Fn         uintptr
 	gemmT2Q8Fn     uintptr
 	gemmT2Q4Fn     uintptr
 	qkNormRopeKVFn uintptr
 	attnFn         uintptr
+	attnQ8Fn       uintptr
 	swigluFn       uintptr
 	sampleFn       uintptr
 
@@ -155,6 +161,7 @@ type Qwen3TTSCodePredictorCUDA struct {
 	dSampleTopIdx  uint64 // [maxVocab]
 	dQXE           uint64
 	dQXO           uint64
+	dQX8           uint64
 	dQXS           uint64
 	dQXSum         uint64
 	dKCache        []uint64
@@ -493,6 +500,7 @@ func NewQwen3TTSCodePredictorCUDA(deviceID int, cfg Qwen3TTSCodePredictorConfig,
 		{&cp.dSampleTopIdx, q3cpAlign256(cp.maxLMVocab * 4)},
 		{&cp.dQXE, q3cpAlign256(qxCap / 2)},
 		{&cp.dQXO, q3cpAlign256(qxCap / 2)},
+		{&cp.dQX8, q3cpAlign256(qxCap)},
 		{&cp.dQXS, q3cpAlign256((qxCap / 64) * 4)},
 		{&cp.dQXSum, q3cpAlign256((qxCap / 32) * 4)},
 	}
@@ -541,11 +549,17 @@ func NewQwen3TTSCodePredictorCUDA(deviceID int, cfg Qwen3TTSCodePredictorConfig,
 			{"q3cp_gemv_q4_dp4a", &cp.gemvQ4DP4AFn},
 			{"q3cp_gemv_qkv_q4_dp4a", &cp.gemvQKVQ4DP4AFn},
 			{"q3cp_gemv_gate_up_swiglu_q4_dp4a", &cp.gemvGateUpQ4DP4AFn},
+			{"q3cp_quant_x_q8_64", &cp.quantXQ864Fn},
+			{"q3cp_add_rmsnorm_q8_f32", &cp.addRMSNormQ8Fn},
+			{"q3cp_gemv_q8_dp4a", &cp.gemvQ8DP4AFn},
+			{"q3cp_gemv_qkv_q8_dp4a", &cp.gemvQKVQ8DP4AFn},
+			{"q3cp_gemv_gate_up_swiglu_q8_dp4a", &cp.gemvGateUpQ8DP4AFn},
 			{"q3cp_gemm_t2_f32", &cp.gemmT2F32Fn},
 			{"q3cp_gemm_t2_q8", &cp.gemmT2Q8Fn},
 			{"q3cp_gemm_t2_q4", &cp.gemmT2Q4Fn},
 			{"q3cp_qknorm_rope_kv_f32", &cp.qkNormRopeKVFn},
 			{"q3cp_attn_f32", &cp.attnFn},
+			{"q3cp_attn_q8_f32", &cp.attnQ8Fn},
 			{"q3cp_swiglu_f32", &cp.swigluFn},
 			{"q3cp_sample_f32", &cp.sampleFn},
 		} {
@@ -774,6 +788,26 @@ func (cp *Qwen3TTSCodePredictorCUDA) useQ4DP4A() bool {
 	return true
 }
 
+func (cp *Qwen3TTSCodePredictorCUDA) useQ8DP4A() bool {
+	cfg := cp.cfg
+	qDim := cfg.NumAttentionHeads * cfg.HeadDim
+	kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+	if cfg.HiddenSize < 1024 || (cfg.HiddenSize&63) != 0 || (qDim&63) != 0 || (cfg.IntermediateSize&63) != 0 ||
+		qDim < 1024 || kvDim < 1024 || cfg.IntermediateSize < 1024 {
+		return false
+	}
+	for _, dl := range cp.layers {
+		if dl.qProj.format != q3cpFmtQ8 || dl.kProj.format != q3cpFmtQ8 || dl.vProj.format != q3cpFmtQ8 ||
+			dl.oProj.format != q3cpFmtQ8 || dl.gate.format != q3cpFmtQ8 || dl.up.format != q3cpFmtQ8 || dl.down.format != q3cpFmtQ8 ||
+			dl.qProj.groupSize != 64 || dl.kProj.groupSize != 64 || dl.vProj.groupSize != 64 ||
+			dl.oProj.groupSize != 64 || dl.gate.groupSize != 64 || dl.up.groupSize != 64 || dl.down.groupSize != 64 ||
+			((dl.qProj.data|dl.kProj.data|dl.vProj.data|dl.oProj.data|dl.gate.data|dl.up.data|dl.down.data)&15) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (cp *Qwen3TTSCodePredictorCUDA) launchQuantXQ4(src uint64, cols int) error {
 	c32 := int32(cols)
 	gx := ((cols >> 6) + 3) / 4
@@ -782,12 +816,29 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchQuantXQ4(src uint64, cols int) error 
 		unsafe.Pointer(&cp.dQXS), unsafe.Pointer(&cp.dQXSum), unsafe.Pointer(&c32))
 }
 
+func (cp *Qwen3TTSCodePredictorCUDA) launchQuantXQ8(src uint64, cols int) error {
+	c32 := int32(cols)
+	gx := ((cols >> 6) + 3) / 4
+	return cp.launchOn(cp.quantXQ864Fn, gx, 1, 128,
+		unsafe.Pointer(&src), unsafe.Pointer(&cp.dQX8),
+		unsafe.Pointer(&cp.dQXS), unsafe.Pointer(&c32))
+}
+
 func (cp *Qwen3TTSCodePredictorCUDA) launchAddRMSNormQ4(x, delta, w, out uint64, C int) error {
 	c32 := int32(C)
 	eps := cp.cfg.RMSNormEps
 	return cp.launchOn(cp.addRMSNormQ4Fn, 1, 1, 256,
 		unsafe.Pointer(&x), unsafe.Pointer(&delta), unsafe.Pointer(&w), unsafe.Pointer(&out),
 		unsafe.Pointer(&cp.dQXE), unsafe.Pointer(&cp.dQXO), unsafe.Pointer(&cp.dQXS), unsafe.Pointer(&cp.dQXSum),
+		unsafe.Pointer(&c32), unsafe.Pointer(&eps))
+}
+
+func (cp *Qwen3TTSCodePredictorCUDA) launchAddRMSNormQ8(x, delta, w, out uint64, C int) error {
+	c32 := int32(C)
+	eps := cp.cfg.RMSNormEps
+	return cp.launchOn(cp.addRMSNormQ8Fn, 1, 1, 256,
+		unsafe.Pointer(&x), unsafe.Pointer(&delta), unsafe.Pointer(&w), unsafe.Pointer(&out),
+		unsafe.Pointer(&cp.dQX8), unsafe.Pointer(&cp.dQXS),
 		unsafe.Pointer(&c32), unsafe.Pointer(&eps))
 }
 
@@ -808,6 +859,7 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int, fuseFinalNorm
 	mlpGrid2 := (cfg.IntermediateSize + 7) / 8
 	qkvGrid2 := (qDim + 2*kvDim + 7) / 8
 	useDP4A := (T == 1) && cp.useQ4DP4A()
+	useQ8DP4A := (T == 1) && !useDP4A && cp.useQ8DP4A()
 
 	lin := cp.launchLinearT1
 	if T == 2 {
@@ -823,6 +875,10 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int, fuseFinalNorm
 				if err := cp.launchQuantXQ4(cp.dNorm, cfg.HiddenSize); err != nil {
 					return err
 				}
+			} else if useQ8DP4A {
+				if err := cp.launchQuantXQ8(cp.dNorm, cfg.HiddenSize); err != nil {
+					return err
+				}
 			}
 		}
 		if useDP4A {
@@ -831,6 +887,16 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int, fuseFinalNorm
 				unsafe.Pointer(&dl.kProj.data), unsafe.Pointer(&dl.kProj.scales), unsafe.Pointer(&dl.kProj.bias),
 				unsafe.Pointer(&dl.vProj.data), unsafe.Pointer(&dl.vProj.scales), unsafe.Pointer(&dl.vProj.bias),
 				unsafe.Pointer(&cp.dQXE), unsafe.Pointer(&cp.dQXO), unsafe.Pointer(&cp.dQXS), unsafe.Pointer(&cp.dQXSum),
+				unsafe.Pointer(&cp.dQ), unsafe.Pointer(&cp.dK), unsafe.Pointer(&cp.dV),
+				unsafe.Pointer(&qDim32), unsafe.Pointer(&kvDim32), unsafe.Pointer(&hidden32)); err != nil {
+				return err
+			}
+		} else if useQ8DP4A {
+			if err := cp.launchOn(cp.gemvQKVQ8DP4AFn, qkvGrid2, 1, 128,
+				unsafe.Pointer(&dl.qProj.data), unsafe.Pointer(&dl.qProj.scales), unsafe.Pointer(&dl.qProj.bias),
+				unsafe.Pointer(&dl.kProj.data), unsafe.Pointer(&dl.kProj.scales), unsafe.Pointer(&dl.kProj.bias),
+				unsafe.Pointer(&dl.vProj.data), unsafe.Pointer(&dl.vProj.scales), unsafe.Pointer(&dl.vProj.bias),
+				unsafe.Pointer(&cp.dQX8), unsafe.Pointer(&cp.dQXS),
 				unsafe.Pointer(&cp.dQ), unsafe.Pointer(&cp.dK), unsafe.Pointer(&cp.dV),
 				unsafe.Pointer(&qDim32), unsafe.Pointer(&kvDim32), unsafe.Pointer(&hidden32)); err != nil {
 				return err
@@ -855,11 +921,22 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int, fuseFinalNorm
 			unsafe.Pointer(&hd32), unsafe.Pointer(&eps)); err != nil {
 			return err
 		}
-		if err := cp.launchOn(cp.attnFn, attnBlocks, 1, 128,
-			unsafe.Pointer(&cp.dQ), unsafe.Pointer(&cp.dKCache[i]), unsafe.Pointer(&cp.dVCache[i]), unsafe.Pointer(&cp.dAttnOut),
-			unsafe.Pointer(&sp32), unsafe.Pointer(&t32), unsafe.Pointer(&qh32), unsafe.Pointer(&kvh32),
-			unsafe.Pointer(&hd32), unsafe.Pointer(&scale)); err != nil {
-			return err
+		attnQuantized := useQ8DP4A && cfg.HeadDim == 128
+		if attnQuantized {
+			if err := cp.launchOn(cp.attnQ8Fn, attnBlocks, 1, 128,
+				unsafe.Pointer(&cp.dQ), unsafe.Pointer(&cp.dKCache[i]), unsafe.Pointer(&cp.dVCache[i]), unsafe.Pointer(&cp.dAttnOut),
+				unsafe.Pointer(&cp.dQX8), unsafe.Pointer(&cp.dQXS),
+				unsafe.Pointer(&sp32), unsafe.Pointer(&qh32), unsafe.Pointer(&kvh32),
+				unsafe.Pointer(&scale)); err != nil {
+				return err
+			}
+		} else {
+			if err := cp.launchOn(cp.attnFn, attnBlocks, 1, 128,
+				unsafe.Pointer(&cp.dQ), unsafe.Pointer(&cp.dKCache[i]), unsafe.Pointer(&cp.dVCache[i]), unsafe.Pointer(&cp.dAttnOut),
+				unsafe.Pointer(&sp32), unsafe.Pointer(&t32), unsafe.Pointer(&qh32), unsafe.Pointer(&kvh32),
+				unsafe.Pointer(&hd32), unsafe.Pointer(&scale)); err != nil {
+				return err
+			}
 		}
 		if T == 1 {
 			if useDP4A {
@@ -875,6 +952,23 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int, fuseFinalNorm
 					return err
 				}
 				if err := cp.launchAddRMSNormQ4(cp.dHidden, cp.dDelta, dl.norm2, cp.dNorm, cfg.HiddenSize); err != nil {
+					return err
+				}
+			} else if useQ8DP4A {
+				if !attnQuantized {
+					if err := cp.launchQuantXQ8(cp.dAttnOut, qDim); err != nil {
+						return err
+					}
+				}
+				gxO := (cfg.HiddenSize + 3) / 4
+				if err := cp.launchOn(cp.gemvQ8DP4AFn, gxO, 1, 128,
+					unsafe.Pointer(&dl.oProj.data), unsafe.Pointer(&dl.oProj.scales),
+					unsafe.Pointer(&cp.dQX8), unsafe.Pointer(&cp.dQXS),
+					unsafe.Pointer(&dl.oProj.bias), unsafe.Pointer(&cp.dDelta),
+					unsafe.Pointer(&hidden32), unsafe.Pointer(&qDim32)); err != nil {
+					return err
+				}
+				if err := cp.launchAddRMSNormQ8(cp.dHidden, cp.dDelta, dl.norm2, cp.dNorm, cfg.HiddenSize); err != nil {
 					return err
 				}
 			} else {
@@ -900,6 +994,15 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int, fuseFinalNorm
 				unsafe.Pointer(&dl.gate.data), unsafe.Pointer(&dl.gate.scales),
 				unsafe.Pointer(&dl.up.data), unsafe.Pointer(&dl.up.scales),
 				unsafe.Pointer(&cp.dQXE), unsafe.Pointer(&cp.dQXO), unsafe.Pointer(&cp.dQXS), unsafe.Pointer(&cp.dQXSum),
+				unsafe.Pointer(&cp.dGate), unsafe.Pointer(&inter32), unsafe.Pointer(&hidden32)); err != nil {
+				return err
+			}
+			fusedMLP = true
+		} else if useQ8DP4A && dl.gate.bias == 0 && dl.up.bias == 0 {
+			if err := cp.launchOn(cp.gemvGateUpQ8DP4AFn, mlpGrid2, 1, 128,
+				unsafe.Pointer(&dl.gate.data), unsafe.Pointer(&dl.gate.scales),
+				unsafe.Pointer(&dl.up.data), unsafe.Pointer(&dl.up.scales),
+				unsafe.Pointer(&cp.dQX8), unsafe.Pointer(&cp.dQXS),
 				unsafe.Pointer(&cp.dGate), unsafe.Pointer(&inter32), unsafe.Pointer(&hidden32)); err != nil {
 				return err
 			}
@@ -965,6 +1068,21 @@ func (cp *Qwen3TTSCodePredictorCUDA) launchLayers(startPos, T int, fuseFinalNorm
 					return err
 				}
 				if err := cp.launchAddRMSNormQ4(cp.dHidden, cp.dDelta, nextW, cp.dNorm, cfg.HiddenSize); err != nil {
+					return err
+				}
+			} else if useQ8DP4A {
+				if err := cp.launchQuantXQ8(cp.dGate, cfg.IntermediateSize); err != nil {
+					return err
+				}
+				gxD := (cfg.HiddenSize + 3) / 4
+				if err := cp.launchOn(cp.gemvQ8DP4AFn, gxD, 1, 128,
+					unsafe.Pointer(&dl.down.data), unsafe.Pointer(&dl.down.scales),
+					unsafe.Pointer(&cp.dQX8), unsafe.Pointer(&cp.dQXS),
+					unsafe.Pointer(&dl.down.bias), unsafe.Pointer(&cp.dDelta),
+					unsafe.Pointer(&hidden32), unsafe.Pointer(&inter32)); err != nil {
+					return err
+				}
+				if err := cp.launchAddRMSNormQ8(cp.dHidden, cp.dDelta, nextW, cp.dNorm, cfg.HiddenSize); err != nil {
 					return err
 				}
 			} else {
@@ -1074,6 +1192,17 @@ func (cp *Qwen3TTSCodePredictorCUDA) captureGraphLocked() (err error) {
 				if err := cp.launchOn(cp.gemvQ4DP4AFn, gxL, 1, 128,
 					unsafe.Pointer(&cp.lmHeads[g].data), unsafe.Pointer(&cp.lmHeads[g].scales),
 					unsafe.Pointer(&cp.dQXE), unsafe.Pointer(&cp.dQXO), unsafe.Pointer(&cp.dQXS), unsafe.Pointer(&cp.dQXSum),
+					unsafe.Pointer(&cp.lmHeads[g].bias), unsafe.Pointer(&cp.dLogits),
+					unsafe.Pointer(&vg), unsafe.Pointer(&cpH32)); err != nil {
+					return err
+				}
+			} else if !cp.useQ4DP4A() && cp.useQ8DP4A() && cp.lmHeads[g].format == q3cpFmtQ8 && cp.lmHeads[g].groupSize == 64 &&
+				(cp.lmHeads[g].data&15) == 0 && (cp.lmHeads[g].cols&63) == 0 {
+				vg := int32(cp.lmHeads[g].rows)
+				gxL := (cp.lmHeads[g].rows + 3) / 4
+				if err := cp.launchOn(cp.gemvQ8DP4AFn, gxL, 1, 128,
+					unsafe.Pointer(&cp.lmHeads[g].data), unsafe.Pointer(&cp.lmHeads[g].scales),
+					unsafe.Pointer(&cp.dQX8), unsafe.Pointer(&cp.dQXS),
 					unsafe.Pointer(&cp.lmHeads[g].bias), unsafe.Pointer(&cp.dLogits),
 					unsafe.Pointer(&vg), unsafe.Pointer(&cpH32)); err != nil {
 					return err
