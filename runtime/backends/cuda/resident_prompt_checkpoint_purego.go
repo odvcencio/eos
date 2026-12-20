@@ -102,8 +102,8 @@ func (s *deltaNetDecodeSession) checkpointResident(prefix int, reusable bool, tu
 	r := s.model.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.lib == 0 || s.failed || s.allocation == 0 || s.indexed == nil || s.routed == nil || s.dflash != nil || s.mtp != nil {
-		return nil, 0, fmt.Errorf("cannot checkpoint inactive or speculative RecurrentMoE CUDA session")
+	if r.lib == 0 || s.failed || s.allocation == 0 || s.indexed == nil || s.routed == nil || s.mtp != nil {
+		return nil, 0, fmt.Errorf("cannot checkpoint inactive or MTP RecurrentMoE CUDA session")
 	}
 	if reusable && prefix < 0 {
 		return nil, 0, fmt.Errorf("invalid CUDA branch checkpoint prefix %d", prefix)
@@ -123,6 +123,11 @@ func (s *deltaNetDecodeSession) checkpointResident(prefix int, reusable bool, tu
 	idx, route := s.indexed, s.routed
 	alloc, ple, kv, keys := s.allocation, route.allocation, idx.allocation, idx.idxAlloc
 	adapter := s.adapter
+	df := s.dflash
+	var dfPos, dfPendingStart, dfPendingCount int
+	if df != nil {
+		dfPos, dfPendingStart, dfPendingCount = df.pos, df.pendingStart, df.pendingCount
+	}
 	layers := slices.Clone(idx.layers)
 
 	if reusable {
@@ -154,6 +159,9 @@ func (s *deltaNetDecodeSession) checkpointResident(prefix int, reusable bool, tu
 		add(alloc, s.bytes)
 	}
 	add(ple, route.bytes)
+	if df != nil {
+		add(df.kvBuf, df.totalBytes)
+	}
 	for _, l := range layers {
 		add(l.idxSum, idx.idxSumBytes)
 	}
@@ -208,13 +216,16 @@ func (s *deltaNetDecodeSession) checkpointResident(prefix int, reusable bool, tu
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if (turn != nil && (turn.slot == nil || restored)) || (!reusable && restored) ||
-			r.lib == 0 || s.failed || s.allocation != alloc || s.routed != route || s.indexed != idx || len(idx.layers) != len(layers) || route.allocation != ple || idx.allocation != kv || idx.idxAlloc != keys || s.adapter != adapter || s.dflash != nil || s.mtp != nil {
+			r.lib == 0 || s.failed || s.allocation != alloc || s.routed != route || s.indexed != idx || len(idx.layers) != len(layers) || route.allocation != ple || idx.allocation != kv || idx.idxAlloc != keys || s.adapter != adapter || s.dflash != df || s.mtp != nil {
 			return fmt.Errorf("stale CUDA prompt checkpoint")
 		}
 		restored = true
 		if err := transfer(true); err != nil {
 			s.failed = true
 			return err
+		}
+		if df != nil {
+			df.pos, df.pendingStart, df.pendingCount = dfPos, dfPendingStart, dfPendingCount
 		}
 		for i, l := range layers {
 			idx.layers[i].position = l.position

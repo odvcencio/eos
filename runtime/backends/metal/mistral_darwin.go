@@ -43,7 +43,7 @@ static int mistralRun(void *queue, MistralBuffers m, void *w, unsigned rows, uns
  [e setBytes:&groups length:4 atIndex:5];
  [e setBytes:&format length:4 atIndex:6];
  [e setBytes:&gain length:4 atIndex:7];
- [e dispatchThreadgroups:MTLSizeMake(rows,groups,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+ [e dispatchThreadgroups:MTLSizeMake((rows+3u)/4u,groups,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
  [e endEncoding];
  [cb commit];
  [cb waitUntilCompleted];

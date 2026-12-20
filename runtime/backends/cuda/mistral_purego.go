@@ -29,6 +29,7 @@ type MistralProjector struct {
 	r       *RoutedQ4
 	kernel  uintptr
 	handles map[uint64]mistralBinding
+	dmas    []*MistralExpertDMA
 	next    uint64
 	x, y    uint64
 }
@@ -144,6 +145,13 @@ func (p *MistralProjector) MatVec(h uint64, format, rows, cols, groups int, mult
 	return out, mistralops.Check(out)
 }
 func (p *MistralProjector) Close() error {
+	p.mu.Lock()
+	dmas := p.dmas
+	p.dmas = nil
+	p.mu.Unlock()
+	for _, dma := range dmas {
+		dma.Close()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.r == nil {

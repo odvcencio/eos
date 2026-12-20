@@ -948,6 +948,10 @@ func (m *LoopedMoEDecoder) DecodeStepGreedy(state *LoopedMoEState, token int) (i
 }
 
 func (m *LoopedMoEDecoder) greedyWithPasses(state *LoopedMoEState, token, passes int) (int, error) {
+	return m.greedyWithPassesAndSkip(state, token, passes, nil)
+}
+
+func (m *LoopedMoEDecoder) greedyWithPassesAndSkip(state *LoopedMoEState, token, passes int, skipLayers []int) (int, error) {
 	if state == nil || state.model != m {
 		return 0, fmt.Errorf("looped MoE requires a state from this decoder")
 	}
@@ -989,7 +993,7 @@ func (m *LoopedMoEDecoder) greedyWithPasses(state *LoopedMoEState, token, passes
 	if len(logits) == 0 {
 		return 0, fmt.Errorf("looped MoE decoder has empty vocabulary")
 	}
-	if err := m.forwardTokenCPU(state, token, logits, passes, nil); err != nil {
+	if err := m.forwardTokenCPUWithSkip(state, token, logits, passes, nil, skipLayers); err != nil {
 		return 0, err
 	}
 	return loopedArgmax(logits), nil
@@ -1350,6 +1354,19 @@ func (m *LoopedMoEDecoder) ForwardLoopedTokenTrainRange(state *LoopedMoEState, t
 }
 
 func (m *LoopedMoEDecoder) forwardTokenCPU(state *LoopedMoEState, token int, logits []float32, maxPass int, trace *LoopedTokenTrace) error {
+	return m.forwardTokenCPUWithSkip(state, token, logits, maxPass, trace, nil)
+}
+
+func (m *LoopedMoEDecoder) forwardTokenCPUWithSkip(state *LoopedMoEState, token int, logits []float32, maxPass int, trace *LoopedTokenTrace, skipLayers []int) error {
+	var skipSet map[int]bool
+	if len(skipLayers) > 0 {
+		skipSet = make(map[int]bool, len(skipLayers))
+		for _, l := range skipLayers {
+			if !m.cfg.IsBlockBoundary(l) {
+				skipSet[l] = true
+			}
+		}
+	}
 	if m == nil {
 		return fmt.Errorf("nil looped MoE decoder")
 	}
@@ -1413,6 +1430,9 @@ func (m *LoopedMoEDecoder) forwardTokenCPU(state *LoopedMoEState, token int, log
 
 	blockStates := [][]float32{}
 	for l := 0; l < loopStart; l++ {
+		if skipSet[l] {
+			continue
+		}
 		newH, ferr := m.callForwardLayer(state, l, 0, h, blockStates, nil, trace)
 		if ferr != nil {
 			return ferr
@@ -1427,6 +1447,9 @@ func (m *LoopedMoEDecoder) forwardTokenCPU(state *LoopedMoEState, token int, log
 	preLoopBlocksLen := len(blockStates)
 
 	for l := loopStart; l < loopEnd; l++ {
+		if skipSet[l] {
+			continue
+		}
 		newH, ferr := m.callForwardLayer(state, l, 0, h, blockStates, nil, trace)
 		if ferr != nil {
 			return ferr
@@ -1471,6 +1494,9 @@ func (m *LoopedMoEDecoder) forwardTokenCPU(state *LoopedMoEState, token int, log
 	}
 
 	for l := loopEnd; l < numLayers; l++ {
+		if skipSet[l] {
+			continue
+		}
 		newH, ferr := m.callForwardLayer(state, l, 0, h, blockStates, nil, trace)
 		if ferr != nil {
 			return ferr

@@ -294,28 +294,53 @@ func (d *Decoder) feedForward(layer int, prefix string, x []float32) error {
 			return err
 		}
 	}
-	out, err := routeToken(d.c, n, n, gate, nil, float32(m.RoutedScale), prepare, selected, func(expert int, kind string, in []float32) ([]float32, error) {
-		if batch != nil && expert >= 0 {
-			return batch.project(d.w, expert, kind, in)
+	var out []float32
+	if batch != nil && d.gpu.bank.dma != nil {
+		out, err = batch.runSplitJoin(d.w, n, float32(m.RoutedScale))
+		if err == nil && m.SharedExperts == 1 {
+			base := prefix + ".shared_experts"
+			g, gerr := d.project(base+".w1", n, int(m.HiddenDim))
+			if gerr != nil {
+				err = gerr
+			} else if u, uerr := d.project(base+".w3", n, int(m.HiddenDim)); uerr != nil {
+				err = uerr
+			} else {
+				for i := range u {
+					u[i] = float32(float64(g[i])/(1+math.Exp(-float64(g[i])))*float64(u[i]))
+				}
+				if sh, serr := d.project(base+".w2", u, len(x)); serr != nil {
+					err = serr
+				} else {
+					for i := range out {
+						out[i] += sh[i]
+					}
+				}
+			}
 		}
-		base := prefix + ".shared_experts"
-		if expert >= 0 {
-			base = fmt.Sprintf("%s.experts.%d", prefix, expert)
-		}
-		if d.cache != nil {
-			return d.cache.project(d.w, layer, expert, base, kind, in)
-		}
-		switch kind {
-		case "gate":
-			return d.project(base+".w1", in, int(m.HiddenDim))
-		case "up":
-			return d.project(base+".w3", in, int(m.HiddenDim))
-		case "down":
-			return d.project(base+".w2", in, len(x))
-		default:
-			return nil, fmt.Errorf("mistral: unsupported expert projection %q", kind)
-		}
-	})
+	} else {
+		out, err = routeToken(d.c, n, n, gate, nil, float32(m.RoutedScale), prepare, selected, func(expert int, kind string, in []float32) ([]float32, error) {
+			if batch != nil && expert >= 0 {
+				return batch.project(d.w, expert, kind, in)
+			}
+			base := prefix + ".shared_experts"
+			if expert >= 0 {
+				base = fmt.Sprintf("%s.experts.%d", prefix, expert)
+			}
+			if d.cache != nil {
+				return d.cache.project(d.w, layer, expert, base, kind, in)
+			}
+			switch kind {
+			case "gate":
+				return d.project(base+".w1", in, int(m.HiddenDim))
+			case "up":
+				return d.project(base+".w3", in, int(m.HiddenDim))
+			case "down":
+				return d.project(base+".w2", in, len(x))
+			default:
+				return nil, fmt.Errorf("mistral: unsupported expert projection %q", kind)
+			}
+		})
+	}
 	if release != nil {
 		if e := release(); err == nil {
 			err = e

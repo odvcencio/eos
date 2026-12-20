@@ -56,6 +56,10 @@ type drafterSetter interface {
 	SetDrafter(museglimmer.TokenDrafter)
 }
 
+type gpuDrafterAttacher interface {
+	AttachDFlash2GPU(*museglimmer.RealDFlash2Drafter, string) error
+}
+
 func attachDrafter(eng glimmerEngine, drafter museglimmer.TokenDrafter) bool {
 	setter, ok := eng.(drafterSetter)
 	if !ok {
@@ -63,6 +67,48 @@ func attachDrafter(eng glimmerEngine, drafter museglimmer.TokenDrafter) bool {
 	}
 	setter.SetDrafter(drafter)
 	return true
+}
+
+func targetVRAMCapForDFlash(vramGB float64, mode string, hasDFlash bool) float64 {
+	if !hasDFlash || vramGB <= 0 || mode == "cpu" {
+		return vramGB
+	}
+	// Shared-staging dflash-staged borrows SM120Engine's spill buffers (~44 MiB extra VRAM).
+	reserve := 0.08
+	if mode == "gpu" || ((mode == "" || mode == "auto") && vramGB >= 17.5) {
+		reserve = 1.76
+	}
+	if vramGB <= reserve+1.0 {
+		return vramGB
+	}
+	return vramGB - reserve
+}
+
+func attachDFlashDrafter(eng glimmerEngine, df *museglimmer.RealDFlash2Drafter, mode string, stderr io.Writer, quiet bool) museglimmer.TokenDrafter {
+	if df == nil {
+		return nil
+	}
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode != "cpu" {
+		if att, ok := eng.(gpuDrafterAttacher); ok {
+			if err := att.AttachDFlash2GPU(df, mode); err == nil {
+				attachDrafter(eng, df)
+				if !quiet {
+					fmt.Fprintf(stderr, "attached GPU DFlash-2 drafter (mode=%s)\n", eng.Stats().DFlashMode)
+				}
+				return df
+			} else if mode == "gpu" || mode == "staged" {
+				fmt.Fprintf(stderr, "warning: GPU DFlash-2 attach (mode=%s) failed: %v; falling back to CPU INT8\n", mode, err)
+			}
+		}
+	}
+	if qerr := df.QuantizeINT8(); qerr != nil {
+		fmt.Fprintf(stderr, "warning: dflash INT8 quantize skipped: %v\n", qerr)
+	}
+	attachDrafter(eng, df)
+	return df
 }
 
 func openGlimmerEngine(modelDir string, vramGB float64, kvBits int) (glimmerEngine, error) {
@@ -287,7 +333,11 @@ func newServeMux(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokeniz
 }
 
 func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokenizer, maxBatch int, modelDir string) *http.ServeMux {
-	batcher := newServeBatcher(eng, maxBatch)
+	return newServeMuxWithDrafter(modelID, eng, tok, maxBatch, modelDir, nil)
+}
+
+func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokenizer, maxBatch int, modelDir string, drafter museglimmer.TokenDrafter) *http.ServeMux {
+	batcher := newServeBatcherWithDrafter(eng, maxBatch, drafter)
 	var visionOnce sync.Once
 	var visionTower *museglimmer.RealVisionTower
 	var visionErr error
@@ -494,9 +544,11 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	prefillBatch := fs.Int("prefill-batch", 64, "prefill tile batch size (8..128)")
 	slotPrefill := fs.Bool("slot-prefill", false, "use batched CUDA prompt prefill inside each server slot")
 	maxBatch := fs.Int("max-batch", 4, "maximum concurrent continuous batching slots (1..8)")
+	dflashDir := fs.String("dflash", "", "optional DFlash-2 assistant directory for speculative drafting")
+	dflashMode := fs.String("dflash-mode", "auto", "DFlash-2 execution mode: auto|gpu|staged|cpu")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
 		"model": true, "addr": true, "vram-gb": true, "pin-spill-mib": true, "kv-bits": true,
-		"max-ctx": true, "prefill-batch": true, "max-batch": true,
+		"max-ctx": true, "prefill-batch": true, "max-batch": true, "dflash": true, "dflash-mode": true,
 	})); err != nil {
 		return 2
 	}
@@ -509,9 +561,10 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "eos-glimmer: load tokenizer: %v\n", err)
 		return 1
 	}
+	targetVRAM := targetVRAMCapForDFlash(*vramGB, *dflashMode, *dflashDir != "")
 	eng, err := openGlimmerEngineWithOptions(*modelDir, museglimmer.SM120Options{
 		PinSpillMiB:   *pinSpill,
-		VRAMCapGiB:    *vramGB,
+		VRAMCapGiB:    targetVRAM,
 		FullKVBits:    *kvBits,
 		MaxFullSlots:  *maxCtx,
 		PrefillBatch:  *prefillBatch,
@@ -523,12 +576,21 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer eng.Close()
+	var drafter museglimmer.TokenDrafter
+	if *dflashDir != "" {
+		df, derr := museglimmer.LoadDFlash2Assistant(*dflashDir)
+		if derr != nil {
+			fmt.Fprintf(stderr, "eos-glimmer: load dflash: %v\n", derr)
+			return 1
+		}
+		drafter = attachDFlashDrafter(eng, df, *dflashMode, stderr, false)
+	}
 	st := eng.Stats()
-	fmt.Fprintf(stderr, "serving Muse-Glimmer-1.5-30B-NVFP4 on http://%s (gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d max_batch=%d gpu_used=%.1fMiB pinned_spill=%.1fMiB load=%.1fms)\n",
-		*addr, st.GPULayers, st.CPULayers, st.LMHeadOnGPU, st.FullKVBits, st.MaxFullSlots, st.PrefillBatch, st.MaxBatchSlots, st.GPUUsedMiB, st.PinnedSpillMiB, st.LoadMS)
+	fmt.Fprintf(stderr, "serving Muse-Glimmer-1.5-30B-NVFP4 on http://%s (gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d max_batch=%d gpu_used=%.1fMiB pinned_spill=%.1fMiB async_spill=%v dflash=%s load=%.1fms)\n",
+		*addr, st.GPULayers, st.CPULayers, st.LMHeadOnGPU, st.FullKVBits, st.MaxFullSlots, st.PrefillBatch, st.MaxBatchSlots, st.GPUUsedMiB, st.PinnedSpillMiB, st.AsyncSpill, st.DFlashMode, st.LoadMS)
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newServeMuxWithOptions("muse-glimmer-1.5-30b-nvfp4", eng, tok, *maxBatch, *modelDir),
+		Handler:           newServeMuxWithDrafter("muse-glimmer-1.5-30b-nvfp4", eng, tok, *maxBatch, *modelDir, drafter),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -568,6 +630,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	imagePath := fs.String("image", "", "optional PNG/JPEG image path to encode via vision_tower")
 	imageMaxDim := fs.Int("image-max-dim", 224, "max resized image edge before patchify (multiple of 28)")
 	dflashDir := fs.String("dflash", "", "optional DFlash-2 assistant directory for speculative drafting")
+	dflashMode := fs.String("dflash-mode", "auto", "DFlash-2 execution mode: auto|gpu|staged|cpu")
 	temp := fs.Float64("temp", 0, "sampling temperature (0 = greedy)")
 	topP := fs.Float64("top-p", 0.95, "top-p nucleus cutoff")
 	chat := fs.Bool("chat", true, "wrap prompt in Muse Glimmer 1.5 chat template")
@@ -576,7 +639,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
 		"model": true, "prompt": true, "prompt-file": true, "max-tokens": true, "vram-gb": true, "pin-spill-mib": true, "kv-bits": true,
-		"max-ctx": true, "prefill-batch": true, "image": true, "image-max-dim": true, "dflash": true,
+		"max-ctx": true, "prefill-batch": true, "image": true, "image-max-dim": true, "dflash": true, "dflash-mode": true,
 		"temp": true, "top-p": true, "reasoning": true,
 	})); err != nil {
 		return 2
@@ -631,6 +694,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 			imgIDs = append(imgIDs, imgTok)
 		}
 	}
+	var loadedDF *museglimmer.RealDFlash2Drafter
 	var drafter museglimmer.TokenDrafter
 	if *dflashDir != "" {
 		df, derr := museglimmer.LoadDFlash2Assistant(*dflashDir)
@@ -638,10 +702,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "eos-glimmer: load dflash: %v\n", derr)
 			return 1
 		}
-		if qerr := df.QuantizeINT8(); qerr != nil {
-			fmt.Fprintf(stderr, "warning: dflash INT8 quantize skipped: %v\n", qerr)
-		}
-		drafter = df
+		loadedDF = df
 		if !*asJSON {
 			fmt.Fprintf(stderr, "loaded DFlash-2 assistant from %s (%d tensors, taps=%v)\n", *dflashDir, df.TensorCount(), df.TargetLayerIDs())
 		}
@@ -663,9 +724,10 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 		promptIDs = promptIDs[1:]
 	}
 
+	targetVRAM := targetVRAMCapForDFlash(*vramGB, *dflashMode, loadedDF != nil)
 	eng, err := openGlimmerEngineWithOptions(*modelDir, museglimmer.SM120Options{
 		PinSpillMiB:  *pinSpill,
-		VRAMCapGiB:   *vramGB,
+		VRAMCapGiB:   targetVRAM,
 		FullKVBits:   *kvBits,
 		MaxFullSlots: *maxCtx,
 		PrefillBatch: *prefillBatch,
@@ -675,15 +737,15 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer eng.Close()
-	if drafter != nil {
-		attachDrafter(eng, drafter)
+	if loadedDF != nil {
+		drafter = attachDFlashDrafter(eng, loadedDF, *dflashMode, stderr, *asJSON)
 		*speculate = true
 	}
 
 	st0 := eng.Stats()
 	if !*asJSON {
-		fmt.Fprintf(stderr, "loaded %s: gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d gpu_used=%.1fMiB load=%.1fms\n",
-			st0.DeviceName, st0.GPULayers, st0.CPULayers, st0.LMHeadOnGPU, st0.FullKVBits, st0.MaxFullSlots, st0.PrefillBatch, st0.GPUUsedMiB, st0.LoadMS)
+		fmt.Fprintf(stderr, "loaded %s: gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d dflash=%s gpu_used=%.1fMiB load=%.1fms\n",
+			st0.DeviceName, st0.GPULayers, st0.CPULayers, st0.LMHeadOnGPU, st0.FullKVBits, st0.MaxFullSlots, st0.PrefillBatch, st0.DFlashMode, st0.GPUUsedMiB, st0.LoadMS)
 	}
 	reply := newChatReply(*chat, *reasoning, tok.Decode)
 	opts := museglimmer.GenerateOptions{

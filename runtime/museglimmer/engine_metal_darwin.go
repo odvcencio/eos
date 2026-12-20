@@ -10,7 +10,7 @@ package museglimmer
 #include <stdlib.h>
 #include <string.h>
 
-enum { gmMaxPrefill = 64, gmMaxVerify = 8, gmMaxTaps = 5 };
+enum { gmMaxPrefill = 64, gmMaxVerify = 16, gmMaxTaps = 5 };
 
 typedef struct {
     int available;
@@ -456,7 +456,7 @@ static id<MTLComputeCommandEncoder> gm_capture_tap(EosGlimmerMetalEngine *e,
     size_t rowBytes = (size_t)e->hidden * sizeof(float);
     [blit copyFromBuffer:(__bridge id<MTLBuffer>)residual sourceOffset:0
                 toBuffer:(__bridge id<MTLBuffer>)e->dTaps
-       destinationOffset:(tapIndex - 1) * gmMaxVerify * rowBytes size:rows * rowBytes];
+       destinationOffset:(tapIndex - 1) * gmMaxPrefill * rowBytes size:rows * rowBytes];
     [blit endEncoding];
     id<MTLComputeCommandEncoder> next = [cb computeCommandEncoder];
     if (!next) *err = gm_dup_msg("Metal compute encoder after tap failed");
@@ -898,9 +898,9 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
         const float preEps = e->preEps, postEps = e->postEps, attnScale = e->attnScale;
 
         const NSUInteger tiles = (NSUInteger)((B + 7) / 8);
-        void *gemm = B > gmMaxVerify ? e->pGEMMB64MMA : e->pGEMMB8MMA;
-        void *qkv = B > gmMaxVerify ? e->pQKVGateB64MMA : e->pQKVGateB8MMA;
-        void *gateUp = B > gmMaxVerify ? e->pGateUpSwiGLUB64MMA : e->pGateUpSwiGLUB8MMA;
+        void *gemm = B > 8 ? e->pGEMMB64MMA : e->pGEMMB8MMA;
+        void *qkv = B > 8 ? e->pQKVGateB64MMA : e->pQKVGateB8MMA;
+        void *gateUp = B > 8 ? e->pGateUpSwiGLUB64MMA : e->pGateUpSwiGLUB8MMA;
 
         // Direct GPU batched embed lookup.
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedDequantBatch];
@@ -1137,7 +1137,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
             [enc setBytes:&postEps length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            if (runLMHead && e->captureTaps && l->tapIndex) {
+            if (e->captureTaps && l->tapIndex) {
                 enc = gm_capture_tap(e, cb, enc, l->tapIndex, e->dBX, B, err);
                 if (!enc) return 1;
             }
@@ -1167,7 +1167,7 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
                 [enc setBytes:&H length:4 atIndex:6];
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 63) / 64), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 63) / 64), tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
@@ -1367,10 +1367,12 @@ type MetalEngine struct {
 	seqLen int
 	closed bool
 
-	drafter   TokenDrafter
-	vocab     int
-	logitsBuf []float32
-	stats     GenerateStats
+	drafter    TokenDrafter
+	dflashGPU  *dflash2MetalEngine
+	dflashMask []float32
+	vocab      int
+	logitsBuf  []float32
+	stats      GenerateStats
 }
 
 // OpenMetalEngine loads Muse Glimmer 1.5 NVFP4 weights into Apple Silicon unified memory
@@ -1640,6 +1642,49 @@ func (e *MetalEngine) SetDrafter(d TokenDrafter) {
 	e.drafter = d
 }
 
+// AttachDFlash2GPU uploads a real DFlash-2 assistant into shared Metal unified memory
+// sharing the target engine's MTLDevice, MTLCommandQueue, and lm_head zero-copy.
+// Must be called BEFORE QuantizeINT8 clears raw NVFP4/BF16 weights.
+func (e *MetalEngine) AttachDFlash2GPU(d *RealDFlash2Drafter, mode string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.eng == nil {
+		return fmt.Errorf("dflash2 metal: target engine closed")
+	}
+	if mode == "cpu" {
+		return nil
+	}
+	if mode == "staged" {
+		mode = "gpu" // unified memory on Apple Silicon has no PCIe staging benefit
+	}
+	eng, err := newDFlash2MetalEngine(e.eng.device, e.eng.queue, e.eng.lmHead.codes, e.eng.lmHead.scales, float32(e.eng.lmHead.scale2), d)
+	if err != nil {
+		return err
+	}
+	h := e.cfg.TextConfig.HiddenSize
+	maskTok := d.Config.DFlashConfig.MaskTokenID
+	if maskTok < 0 || maskTok >= e.vocab {
+		eng.Close()
+		return fmt.Errorf("dflash2 metal: invalid mask token ID %d", maskTok)
+	}
+	codes := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.codes), maskTok*(h/2))), h/2)
+	scales := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.scales), maskTok*(h/16))), h/16)
+	mask, err := DequantNVFP4(codes, scales, float32(e.eng.embed.scale2), 1, h)
+	if err != nil {
+		eng.Close()
+		return err
+	}
+	if e.dflashGPU != nil {
+		e.dflashGPU.Close()
+	}
+	e.dflashGPU = eng
+	e.dflashMask = mask
+	e.drafter = d
+	e.stats.DFlashMode = "metal-gpu"
+	e.stats.GPUUsedMiB += float64(eng.MetalBytes()) / (1024 * 1024)
+	return nil
+}
+
 // configureTaps runs under the engine lock. Each requested layer writes into
 // its original list position, including when target IDs are out of order.
 func (e *MetalEngine) configureTaps(d TokenDrafter) ([][]float32, error) {
@@ -1665,7 +1710,7 @@ func (e *MetalEngine) configureTaps(d TokenDrafter) ([][]float32, error) {
 	}
 	if e.eng.dTaps == nil {
 		var cerr *C.char
-		e.eng.dTaps = C.gm_alloc_shared(e.eng, C.size_t(int(C.gmMaxTaps)*metalMaxBatch*h*4), nil, &cerr)
+		e.eng.dTaps = C.gm_alloc_shared(e.eng, C.size_t(int(C.gmMaxTaps)*metalMaxPrefill*h*4), nil, &cerr)
 		if e.eng.dTaps == nil {
 			return nil, takeCErr(cerr)
 		}
@@ -1674,13 +1719,33 @@ func (e *MetalEngine) configureTaps(d TokenDrafter) ([][]float32, error) {
 	return taps, nil
 }
 
+func (e *MetalEngine) readTapRows(nTaps, startRow, count int) [][][]float32 {
+	if count <= 0 || nTaps <= 0 || e.eng.dTaps == nil {
+		return nil
+	}
+	h := e.cfg.TextConfig.HiddenSize
+	out := make([][][]float32, count)
+	for r := 0; r < count; r++ {
+		out[r] = make([][]float32, nTaps)
+		for ti := 0; ti < nTaps; ti++ {
+			ptr := unsafe.Add(C.gm_contents(e.eng.dTaps), (ti*metalMaxPrefill+startRow+r)*h*4)
+			row := make([]float32, h)
+			copy(row, unsafe.Slice((*float32)(ptr), h))
+			out[r][ti] = row
+		}
+	}
+	return out
+}
+
 // The anchor is the newly emitted token's input embedding. Its predecessor's
 // residuals are read only after the Metal command buffer has completed.
-func (e *MetalEngine) propose(d TokenDrafter, taps [][]float32, row int, history []int, maxDraft int) ([]int, error) {
+func (e *MetalEngine) propose(d TokenDrafter, taps [][]float32, newTaps [][][]float32, history []int, maxDraft int) ([]int, error) {
 	h := e.cfg.TextConfig.HiddenSize
-	for i, tap := range taps {
-		ptr := unsafe.Add(C.gm_contents(e.eng.dTaps), (i*metalMaxBatch+row)*h*4)
-		copy(tap, unsafe.Slice((*float32)(ptr), h))
+	mult := float32(1.0)
+	softcap := float32(0)
+	if realDF, ok := d.(*RealDFlash2Drafter); ok && realDF != nil {
+		mult = realDF.Config.DFlashConfig.EffectiveOutputMultiplier()
+		softcap = realDF.Config.DFlashConfig.EffectiveFinalLogitSoftcapping()
 	}
 	embed := func(token int) ([]float32, error) {
 		if token < 0 || token >= e.vocab {
@@ -1701,9 +1766,23 @@ func (e *MetalEngine) propose(d TokenDrafter, taps [][]float32, row int, history
 	if err != nil {
 		return nil, err
 	}
-	draft, err := proposeWithTarget(d, anchor, taps, history, maxDraft, e.vocab, embed, logits, float32(e.cfg.TextConfig.OutputMultiplier))
-	if err != nil {
-		return nil, err
+	var draft []int
+	if e.dflashGPU != nil && len(e.dflashMask) == h {
+		draft, err = e.dflashGPU.DraftBatchWithContext(anchor, e.dflashMask, newTaps, history[len(history)-1], maxDraft, mult, softcap)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var lastTap [][]float32
+		if len(newTaps) > 0 {
+			lastTap = newTaps[len(newTaps)-1]
+		} else {
+			lastTap = taps
+		}
+		draft, err = proposeWithTarget(d, anchor, lastTap, history, maxDraft, e.vocab, embed, logits, mult)
+		if err != nil {
+			return nil, err
+		}
 	}
 	draft = draft[:min(len(draft), maxDraft)]
 	for i, id := range draft {
@@ -1807,15 +1886,23 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		drafter = e.drafter
 	}
 	var taps [][]float32
-	tapRow := 0
+	dflashWindow := 2048
 	if greedy && drafter != nil && maxTok >= 3 {
 		var err error
 		taps, err = e.configureTaps(drafter)
 		if err != nil {
 			return nil, e.stats, err
 		}
+		if realDF, ok := drafter.(*RealDFlash2Drafter); ok && realDF != nil {
+			dflashWindow = realDF.Config.EffectiveSlidingWindow()
+			realDF.ResetContext()
+		}
+		if e.dflashGPU != nil {
+			e.dflashGPU.ResetContext()
+		}
 		defer func() { e.eng.captureTaps = 0 }()
 	}
+	ctxStartPos := max(0, len(promptIDs)-dflashWindow)
 	cTokens := make([]C.int, metalMaxPrefill)
 	cPreds := make([]C.int, metalMaxBatch)
 
@@ -1842,7 +1929,6 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 
 	stepOne := func(tok int) (int, error) {
-		tapRow = 0
 		var cerr *C.char
 		var bestID C.int
 		if greedy {
@@ -1891,6 +1977,11 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				}
 				nextTok = tok
 			}
+			if e.eng.captureTaps != 0 && e.dflashGPU != nil && off >= ctxStartPos {
+				if err := e.dflashGPU.IngestContext(e.readTapRows(len(taps), 0, 1)); err != nil {
+					return nil, e.stats, err
+				}
+			}
 			off += batchLen
 			continue
 		}
@@ -1898,10 +1989,22 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		if err != nil {
 			return nil, e.stats, err
 		}
+		if e.eng.captureTaps != 0 && e.dflashGPU != nil && off+batchLen > ctxStartPos {
+			startInTile := max(0, ctxStartPos-off)
+			nIngest := batchLen - startInTile
+			if err := e.dflashGPU.IngestContext(e.readTapRows(len(taps), startInTile, nIngest)); err != nil {
+				return nil, e.stats, err
+			}
+		}
 		e.seqLen += batchLen
 		if isLast {
-			tapRow = batchLen - 1
-			nextTok = preds[tapRow]
+			nextTok = preds[batchLen-1]
+			if e.eng.captureTaps != 0 && e.dflashGPU == nil {
+				for i := range taps {
+					ptr := unsafe.Add(C.gm_contents(e.eng.dTaps), (i*metalMaxPrefill+batchLen-1)*e.cfg.TextConfig.HiddenSize*4)
+					copy(taps[i], unsafe.Slice((*float32)(ptr), e.cfg.TextConfig.HiddenSize))
+				}
+			}
 		}
 		off += batchLen
 	}
@@ -1922,6 +2025,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 
 	tDecode := time.Now()
 	if !emit(nextTok) {
+		pendingNewTaps := 0
 		for len(gen) < maxTok {
 			rem := maxTok - len(gen)
 			if (opts.SpeculateLookup || drafter != nil) && greedy && rem >= 2 {
@@ -1931,11 +2035,16 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				}
 				var draft []int
 				if drafter != nil {
+					var newTaps [][][]float32
+					if pendingNewTaps > 0 {
+						newTaps = e.readTapRows(len(taps), 0, pendingNewTaps)
+					}
 					var err error
-					draft, err = e.propose(drafter, taps, tapRow, history, maxDraft)
+					draft, err = e.propose(drafter, taps, newTaps, history, maxDraft)
 					if err != nil {
 						return gen, e.stats, err
 					}
+					pendingNewTaps = 0
 				}
 				if len(draft) == 0 {
 					draft = lookupDraft(history, maxDraft)
@@ -1982,7 +2091,13 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 					// A rejected suffix occupies only unused KV slots. Resume
 					// from the last committed row in both KV and hidden taps.
 					e.seqLen = basePos + committed
-					tapRow = committed - 1
+					pendingNewTaps = committed
+					if e.dflashGPU == nil && e.eng.captureTaps != 0 {
+						for i := range taps {
+							ptr := unsafe.Add(C.gm_contents(e.eng.dTaps), (i*metalMaxPrefill+committed-1)*e.cfg.TextConfig.HiddenSize*4)
+							copy(taps[i], unsafe.Slice((*float32)(ptr), e.cfg.TextConfig.HiddenSize))
+						}
+					}
 					if stopColdDraft(drafter, specRounds, specAccepted) {
 						drafter = nil
 						e.eng.captureTaps = 0
@@ -1996,6 +2111,9 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			tok, err := stepOne(nextTok)
 			if err != nil {
 				return gen, e.stats, err
+			}
+			if e.eng.captureTaps != 0 {
+				pendingNewTaps = 1
 			}
 			nextTok = tok
 			if emit(nextTok) {
@@ -2036,6 +2154,10 @@ func (e *MetalEngine) Close() error {
 		return nil
 	}
 	e.closed = true
+	if e.dflashGPU != nil {
+		e.dflashGPU.Close()
+		e.dflashGPU = nil
+	}
 	if e.eng != nil {
 		C.gm_destroy(e.eng)
 		e.eng = nil

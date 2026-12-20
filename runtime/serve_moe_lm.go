@@ -393,13 +393,22 @@ func loopedGenerateTokens(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPE
 	if maxNew <= 0 {
 		maxNew = 64
 	}
-	promptInts := sanitizeLoopedPromptIDs(promptIDs, dec)
+	fullPromptInts := sanitizeLoopedPromptIDs(promptIDs, dec)
+	promptInts := fullPromptInts
 	start := time.Now()
 	var state *LoopedMoEState
 	if opts.cache != nil {
 		var err error
 		var hit int
-		state, promptInts, hit, err = opts.cache.prepare(dec, promptInts, maxNew)
+		cacheBudget := maxNew
+		if opts.Temperature <= 0 && opts.grammar == nil && (opts.UseSpeculative || loopedSpeculativeEnabled(opts.Speculative)) {
+			draftPad := opts.Speculative.DraftTokens
+			if draftPad <= 0 {
+				draftPad = 4
+			}
+			cacheBudget += draftPad
+		}
+		state, promptInts, hit, err = opts.cache.prepare(dec, promptInts, cacheBudget)
 		if err != nil {
 			return loopedGenerationResult{}, err
 		}
@@ -675,7 +684,11 @@ func loopedGenerateTokens(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPE
 		return final, ctx.Err()
 	}
 	if opts.Temperature <= 0 && opts.grammar == nil && (opts.UseSpeculative || loopedSpeculativeEnabled(opts.Speculative)) {
-		if _, _, err := dec.generateSpeculative(state, promptInts, maxNew, eosInts, opts.Speculative, consume); err != nil {
+		var historyPrefix []int
+		if len(fullPromptInts) > len(promptInts) {
+			historyPrefix = fullPromptInts[:len(fullPromptInts)-len(promptInts)]
+		}
+		if _, _, err := dec.generateSpeculativeWithHistory(state, promptInts, historyPrefix, maxNew, eosInts, opts.Speculative, consume); err != nil {
 			return loopedGenerationResult{}, err
 		}
 	} else {
@@ -821,7 +834,7 @@ func (slot *loopedMoELMSlot) generate(ctx context.Context, promptIDs []int32, op
 		err = slot.model.Decoder.setNeedleActive(opts.Infill)
 	}
 	if err == nil {
-		if slot.model.PrefixCache && opts.BestOf <= 1 && !opts.UseSpeculative && !loopedSpeculativeEnabled(opts.Speculative) {
+		if slot.model.PrefixCache && opts.BestOf <= 1 {
 			opts.cache = &slot.cache
 		} else {
 			slot.cache = loopedPromptCache{}

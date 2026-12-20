@@ -19,6 +19,8 @@ type mockBatchEngine struct {
 	maxSlots int
 	maxBatch int
 	stepCall int
+	genCall  int
+	lastOpts museglimmer.GenerateOptions
 	tokIDs   map[int]int
 }
 
@@ -30,8 +32,17 @@ func (m *mockBatchEngine) Reset()                              {}
 func (m *mockBatchEngine) ForwardToken(int) ([]float32, error) { return nil, nil }
 func (m *mockBatchEngine) ForwardTokenGreedy(int) (int, error) { return 1, nil }
 func (m *mockBatchEngine) Close() error                        { return nil }
-func (m *mockBatchEngine) Generate([]int, museglimmer.GenerateOptions) ([]int, museglimmer.GenerateStats, error) {
-	return []int{glimmerEOT}, m.Stats(), nil
+func (m *mockBatchEngine) Generate(_ []int, opts museglimmer.GenerateOptions) ([]int, museglimmer.GenerateStats, error) {
+	m.mu.Lock()
+	m.genCall++
+	m.lastOpts = opts
+	m.mu.Unlock()
+	st := m.Stats()
+	if opts.Drafter != nil && opts.SpeculateLookup {
+		st.SpecRounds = 2
+		st.MeanCommitsPerRound = 6.5
+	}
+	return []int{glimmerEOT}, st, nil
 }
 func (m *mockBatchEngine) MaxBatchSlots() int  { return m.maxSlots }
 func (m *mockBatchEngine) SlotContextCap() int { return 8192 }
@@ -193,5 +204,40 @@ func TestPinSpillFlagOrder(t *testing.T) {
 		if code != 2 || !strings.Contains(stderr.String(), "usage: eos-glimmer "+args[0]) {
 			t.Fatalf("flags %v: %d %s", args, code, stderr.String())
 		}
+	}
+}
+
+func TestServeSingleGreedyUsesDrafterAndConcurrentBatches(t *testing.T) {
+	eng := &mockBatchEngine{maxSlots: 4}
+	const modelDir = "/home/draco/work/eos/datasets/muse-glimmer-1.5-30b-nvfp4"
+	tok, err := eosruntime.LoadHFBPETokenizerFromDir(modelDir)
+	if err != nil {
+		t.Skipf("tokenizer unavailable: %v", err)
+	}
+	mux := newServeMuxWithDrafter("muse-glimmer-test", eng, tok, 4, "", mockDrafter{})
+
+	// 1. Single greedy request routes through speculative Generate.
+	body := `{"model":"muse-glimmer-test","messages":[{"role":"user","content":"hi"}],"max_tokens":6,"temperature":0}`
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("single greedy status %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"spec_rounds":2`) {
+		t.Fatalf("expected spec_rounds in eos_stats, got %s", w.Body.String())
+	}
+	eng.mu.Lock()
+	if eng.genCall != 1 || !eng.lastOpts.SpeculateLookup || eng.lastOpts.Drafter == nil || eng.stepCall != 0 {
+		t.Fatalf("expected 1 speculative Generate and 0 StepBatchSlots, got gen=%d spec=%v drafter=%v steps=%d",
+			eng.genCall, eng.lastOpts.SpeculateLookup, eng.lastOpts.Drafter != nil, eng.stepCall)
+	}
+	eng.mu.Unlock()
+
+	// 2. targetVRAMCapForDFlash reserves ~0.08 GiB for shared-staging auto on <17.5 GiB.
+	if got := targetVRAMCapForDFlash(12.0, "auto", true); got < 11.9 || got > 11.93 {
+		t.Fatalf("targetVRAMCapForDFlash(12, auto) = %.3f, want ~11.92", got)
+	}
+	if got := targetVRAMCapForDFlash(24.0, "auto", true); got < 22.2 || got > 22.25 {
+		t.Fatalf("targetVRAMCapForDFlash(24, auto) = %.3f, want ~22.24", got)
 	}
 }

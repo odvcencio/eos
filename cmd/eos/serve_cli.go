@@ -141,7 +141,8 @@ func runServe(args []string) error {
 	moeNeedleFlag := fs.String("moe-needle", "", "optional .eosn v3 needle adapter for --moe-dir")
 	moeNeedleInfillOnly := fs.Bool("moe-needle-infill-only", false, "use --moe-needle only for fill-in-the-middle completions")
 	moePrefixCache := fs.Bool("moe-prefix-cache", false, "reuse one Mini prompt prefix across consecutive requests on CPU or CUDA")
-	moeSpeculativeFlag := fs.String("moe-speculative", "off", "LoopedMoE speculative decoding: off, prompt, loop, or auto")
+	moeSpeculativeFlag := fs.String("moe-speculative", "off", "LoopedMoE speculative decoding: off, prompt, loop, theseus, or auto")
+	dailyPreset := fs.Bool("daily", false, "enable tuned consumer-GPU daily-driver defaults for Aether Mini and/or Aether Max (Q4 KV, TQ3 experts, prefix cache, speculation)")
 	warmup := fs.Bool("warmup", true, "warm up models before accepting HTTP requests")
 	// Preserve existing Qwen4 scripts after generalizing the backend name.
 	fs.VisitAll(func(f *flag.Flag) {
@@ -151,6 +152,65 @@ func runServe(args []string) error {
 	})
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *dailyPreset {
+		explicit := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) {
+			explicit[f.Name] = true
+			if suffix, ok := strings.CutPrefix(f.Name, "qwen4-"); ok {
+				explicit["recurrent-moe-"+suffix] = true
+			}
+			if suffix, ok := strings.CutPrefix(f.Name, "recurrent-moe-"); ok {
+				explicit["qwen4-"+suffix] = true
+			}
+		})
+		if strings.TrimSpace(*moeDirFlag) != "" {
+			if !explicit["moe-expert-format"] {
+				*moeExpertFormatFlag = "tq3"
+			}
+			if !explicit["moe-kv-format"] {
+				*moeKVFormatFlag = "q4"
+			}
+			if !explicit["moe-prefix-cache"] {
+				*moePrefixCache = true
+			}
+			if !explicit["moe-speculative"] {
+				*moeSpeculativeFlag = "prompt"
+			}
+		}
+		if strings.TrimSpace(*recurrentMoECache) != "" {
+			if !explicit["recurrent-moe-expert-format"] {
+				*recurrentMoEPacking = "tq3"
+			}
+			if !explicit["recurrent-moe-expert-storage"] {
+				*recurrentMoEStorage = "gpu"
+			}
+			if !explicit["recurrent-moe-tq3-norm-bytes"] {
+				*recurrentMoENorm = 1
+			}
+			if !explicit["recurrent-moe-profile"] {
+				*recurrentMoEProfile = "resident"
+			}
+			if !explicit["recurrent-moe-kv-format"] {
+				*recurrentMoEKVFormat = "q4"
+			}
+			if !explicit["recurrent-moe-ple-prefetch-workers"] {
+				*recurrentMoEPLEWorkers = 4
+			}
+			if !explicit["recurrent-moe-embedding-cache-mib"] {
+				*recurrentMoEEmbeddingCache = 256
+			}
+			if !explicit["recurrent-moe-prefix-cache-mib"] {
+				*recurrentMoEPrefixCache = 2048
+			}
+			if *recurrentMoEDFlashDir != "" {
+				if !explicit["recurrent-moe-dflash-format"] {
+					*recurrentMoEDFlashFormat = "nvfp4"
+				}
+			} else if *recurrentMoEMTPCache == "" && !explicit["recurrent-moe-prompt-lookup"] {
+				*recurrentMoEPromptLookup = true
+			}
+		}
 	}
 	if *embeddingCacheMiB < 0 || *embeddingCacheMiB > math.MaxInt64>>20 {
 		return fmt.Errorf("--embedding-cache-mib must be a non-negative MiB budget that fits in int64 bytes")
@@ -352,8 +412,8 @@ func runServe(args []string) error {
 	if willPromoteResident && effPrefillBlock < 2 {
 		effPrefillBlock = 64
 	}
-	if *recurrentMoEPromptLookup && (!effDeviceReadout || !effResidentPrefill || *recurrentMoEPrefixCache > 0) {
-		return fmt.Errorf("--recurrent-moe-prompt-lookup requires GPU resident prefill, device readout, and a disabled prompt-state cache")
+	if *recurrentMoEPromptLookup && (!effDeviceReadout || !effResidentPrefill) {
+		return fmt.Errorf("--recurrent-moe-prompt-lookup requires GPU resident prefill and device readout")
 	}
 	if *recurrentMoEMTPCache != "" {
 		if *recurrentMoEPromptLookup || *recurrentMoEDFlashDir != "" || !effDeviceReadout || !effResidentPrefill || *recurrentMoEPrefixCache > 0 ||
@@ -408,8 +468,8 @@ func runServe(args []string) error {
 	if *recurrentMoESharedPrefix && !*recurrentMoEContinuationCache {
 		return fmt.Errorf("--recurrent-moe-shared-prefix requires --recurrent-moe-continuation-cache")
 	}
-	if *recurrentMoEContinuationCache && (!effResidentPrefill || *recurrentMoEPrefixCache <= 0 || *recurrentMoEMaxBatch > 1 || *recurrentMoEDFlashDir != "") {
-		return fmt.Errorf("--recurrent-moe-continuation-cache requires resident prefill, positive --recurrent-moe-prefix-cache-mib, serial serving and DFlash off")
+	if *recurrentMoEContinuationCache && (!effResidentPrefill || *recurrentMoEPrefixCache <= 0 || *recurrentMoEMaxBatch > 1) {
+		return fmt.Errorf("--recurrent-moe-continuation-cache requires resident prefill, positive --recurrent-moe-prefix-cache-mib, and serial serving (--recurrent-moe-max-batch 1)")
 	}
 	if *recurrentMoEPrefixCache < 0 || *recurrentMoEPrefixCache > math.MaxInt>>20 {
 		return fmt.Errorf("invalid --recurrent-moe-prefix-cache-mib")

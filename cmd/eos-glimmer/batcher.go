@@ -41,6 +41,7 @@ func (r batchResult) finishReason(maxTokens int, stops []int) string {
 type serveBatcher struct {
 	eng          glimmerEngine
 	batchEng     museglimmer.BatchEngine
+	drafter      museglimmer.TokenDrafter
 	maxBatch     int
 	reqCh        chan *batchRequest
 	activeSlots  atomic.Int64
@@ -52,6 +53,10 @@ type serveBatcher struct {
 }
 
 func newServeBatcher(eng glimmerEngine, maxBatch int) *serveBatcher {
+	return newServeBatcherWithDrafter(eng, maxBatch, nil)
+}
+
+func newServeBatcherWithDrafter(eng glimmerEngine, maxBatch int, drafter museglimmer.TokenDrafter) *serveBatcher {
 	var be museglimmer.BatchEngine
 	if b, ok := eng.(museglimmer.BatchEngine); ok && b.MaxBatchSlots() > 0 {
 		be = b
@@ -64,6 +69,7 @@ func newServeBatcher(eng glimmerEngine, maxBatch int) *serveBatcher {
 	sb := &serveBatcher{
 		eng:      eng,
 		batchEng: be,
+		drafter:  drafter,
 		maxBatch: maxBatch,
 		reqCh:    make(chan *batchRequest, 64),
 		stopCh:   make(chan struct{}),
@@ -87,6 +93,7 @@ func (s *serveBatcher) stats() map[string]any {
 		"queued_requests":     s.queuedReqs.Load(),
 		"total_batched_steps": s.batchedSteps.Load(),
 		"continuous_batching": s.batchEng != nil,
+		"dflash_attached":     s.drafter != nil,
 	}
 }
 
@@ -139,7 +146,9 @@ func (s *serveBatcher) loop() {
 					Temperature:        req.temperature,
 					TopP:               req.topP,
 					StopIDs:            req.stopIDs,
+					SpeculateLookup:    s.drafter != nil && req.temperature == 0,
 					EmbeddingOverrides: req.overrides,
+					Drafter:            s.drafter,
 					OnToken:            req.onToken,
 				})
 				s.activeSlots.Add(-1)
@@ -217,6 +226,27 @@ func (s *serveBatcher) loop() {
 			default:
 				draining = false
 			}
+		}
+		// When a single greedy request arrives with an attached DFlash-2 drafter
+		// and no concurrent slots are active, route through speculative Generate
+		// for 2-4x faster single-user latency; concurrent bursts use StepBatchSlots.
+		if len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0 {
+			req := pending[0]
+			pending = pending[:0]
+			s.activeSlots.Add(1)
+			toks, st, err := s.eng.Generate(req.promptIDs, museglimmer.GenerateOptions{
+				MaxTokens:          req.maxTokens,
+				Temperature:        0,
+				TopP:               req.topP,
+				StopIDs:            req.stopIDs,
+				SpeculateLookup:    true,
+				EmbeddingOverrides: req.overrides,
+				Drafter:            s.drafter,
+				OnToken:            req.onToken,
+			})
+			s.activeSlots.Add(-1)
+			req.done <- batchResult{tokens: toks, stats: st, err: err}
+			continue
 		}
 		// Admit as many pending requests as we have free KV slots.
 		for len(pending) > 0 && len(freeSlots) > 0 {
