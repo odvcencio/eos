@@ -1,0 +1,15 @@
+package museglimmer
+
+import (
+ "encoding/binary"
+ "fmt"
+ "math"
+)
+type TQ3Matrix struct { Rows, Cols int; Codes []byte; Scales []uint16 }
+func floatToHalf(f float32) uint16 { return binary.LittleEndian.Uint16([]byte{0,0}) + func()uint16{bits:=math.Float32bits(f); sign:=uint16(bits>>16)&0x8000; exp:=int((bits>>23)&255)-127+15; mant:=bits&0x7fffff; if exp<=0{return sign};if exp>=31{return sign|0x7c00};return sign|uint16(exp<<10)|uint16(mant>>13)}() }
+func halfToFloat(h uint16) float32 { sign:=uint32(h&0x8000)<<16; exp:=int((h>>10)&31); mant:=uint32(h&1023); var b uint32;if exp==0 {if mant==0{b=sign}else{e:=-14;for mant&1024==0{mant<<=1;e--};mant&=1023;b=sign|uint32(e+127)<<23|mant<<13}}else if exp==31{b=sign|0x7f800000|mant<<13}else{b=sign|uint32(exp-15+127)<<23|mant<<13};return math.Float32frombits(b) }
+func PackTQ3(weights []float32,rows,cols int)(TQ3Matrix,error){if rows<0||cols<0||len(weights)!=rows*cols{return TQ3Matrix{},fmt.Errorf("invalid dimensions")}; m:=TQ3Matrix{Rows:rows,Cols:cols,Codes:make([]byte,(len(weights)*3+7)/8),Scales:make([]uint16,(len(weights)+31)/32)};for block:=0;block<len(m.Scales);block++{start:=block*32;end:=start+32;if end>len(weights){end=len(weights)};max:=float32(0);for _,v:=range weights[start:end]{if a:=float32(math.Abs(float64(v)));a>max{max=a}};scale:=max/3.8;if scale==0{scale=1};m.Scales[block]=floatToHalf(scale);for i:=start;i<end;i++{q:=int(math.Round(float64(weights[i]/scale)));if q < -4{q=-4};if q>3{q=3};v:=uint32(q)&7;bit:=i*3;for k:=0;k<3;k++{if v&(1<<k)!=0{m.Codes[(bit+k)/8]|=1<<uint((bit+k)%8)}}}};return m,nil}
+func UnpackTQ3Row(m TQ3Matrix,row int,dst []float32)error{if row<0||row>=m.Rows||len(dst)<m.Cols||len(m.Codes)!=(m.Rows*m.Cols*3+7)/8||len(m.Scales)!=(m.Rows*m.Cols+31)/32{return fmt.Errorf("invalid matrix or destination")};for col:=0;col<m.Cols;col++{i:=row*m.Cols+col;bit:=i*3;v:=0;for k:=0;k<3;k++{v|=int((m.Codes[(bit+k)/8]>>uint((bit+k)%8))&1)<<k};if v&4!=0{v-=8};dst[col]=float32(v)*halfToFloat(m.Scales[i/32])};return nil}
+func TQ3CosineSimilarity(a,b []float32)float64{if len(a)!=len(b)||len(a)==0{return 0};var dot,aa,bb float64;for i:=range a{dot+=float64(a[i])*float64(b[i]);aa+=float64(a[i])*float64(a[i]);bb+=float64(b[i])*float64(b[i])};if aa==0||bb==0{return 0};return dot/math.Sqrt(aa*bb)}
+type SelectiveTQ3Plan struct { LayerIndices []int; NVFP4Bytes,TQ3Bytes,SavedBytes int64; FitsResidentWithDFlash bool }
+func PlanSelectiveTQ3Layers(cfg Config,vramCapGiB float64,dflashBytes int64)SelectiveTQ3Plan{t:=cfg.TextConfig;plan:=SelectiveTQ3Plan{};layers:=t.NumHiddenLayers;for i:=4;i<layers-4;i++{plan.LayerIndices=append(plan.LayerIndices,i)};params:=int64(len(plan.LayerIndices))*int64(t.HiddenSize)*int64(t.IntermediateSize)*3; plan.NVFP4Bytes=params*9/16;plan.TQ3Bytes=params*7/16;plan.SavedBytes=plan.NVFP4Bytes-plan.TQ3Bytes;resident:=int64(0);for i:=0;i<layers;i++{if i<4||i>=layers-4{resident+=int64(t.HiddenSize)*int64(t.IntermediateSize)*3*9/16}};plan.FitsResidentWithDFlash=float64(resident+dflashBytes)<=vramCapGiB*float64(uint64(1)<<30);return plan}
