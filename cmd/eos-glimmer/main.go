@@ -372,11 +372,15 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
+	thinkModelID := modelID + "-think"
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"object": "list",
-			"data":   []map[string]any{{"id": modelID, "object": "model", "owned_by": "eos"}},
+			"data": []map[string]any{
+				{"id": modelID, "object": "model", "owned_by": "eos"},
+				{"id": thinkModelID, "object": "model", "owned_by": "eos"},
+			},
 		})
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
@@ -389,24 +393,45 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 			return
 		}
 		var req struct {
-			Model           string        `json:"model"`
-			Messages        []chatMessage `json:"messages"`
-			MaxTokens       int           `json:"max_tokens"`
-			Temperature     float64       `json:"temperature"`
-			TopP            float64       `json:"top_p"`
-			Stream          bool          `json:"stream"`
-			ReasoningEffort string        `json:"reasoning_effort"`
+			Model               string        `json:"model"`
+			Messages            []chatMessage `json:"messages"`
+			MaxTokens           int           `json:"max_tokens"`
+			MaxCompletionTokens int           `json:"max_completion_tokens"`
+			Temperature         float64       `json:"temperature"`
+			TopP                float64       `json:"top_p"`
+			Stream              bool          `json:"stream"`
+			StreamOptions       *struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+			ReasoningEffort string `json:"reasoning_effort"`
+			Reasoning       *struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		respModel := modelID
+		isThinkAlias := strings.EqualFold(strings.TrimSpace(req.Model), thinkModelID)
+		if isThinkAlias {
+			respModel = thinkModelID
+		}
 		effort := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+		if effort == "" && req.Reasoning != nil {
+			effort = strings.ToLower(strings.TrimSpace(req.Reasoning.Effort))
+		}
+		if effort == "" && isThinkAlias {
+			effort = "low"
+		}
 		if _, enabled := reasoningStrength(effort); !enabled && effort != "" && effort != "off" && effort != "none" {
 			http.Error(w, "unsupported reasoning_effort", http.StatusBadRequest)
 			return
 		}
 		reply := newChatReply(true, effort, tok.Decode)
+		if req.MaxTokens <= 0 && req.MaxCompletionTokens > 0 {
+			req.MaxTokens = req.MaxCompletionTokens
+		}
 		if req.MaxTokens <= 0 {
 			req.MaxTokens = 256
 		}
@@ -480,7 +505,7 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 					}
 					piece := tok.Decode([]int32{int32(id)})
 					chunk := map[string]any{
-						"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": modelID,
+						"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": respModel,
 						"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": piece}, "finish_reason": nil}},
 					}
 					b, _ := json.Marshal(chunk)
@@ -492,12 +517,29 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 			})
 			if res.err == nil {
 				done := map[string]any{
-					"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": modelID,
+					"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": respModel,
 					"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": res.finishReason(req.MaxTokens, reply.stops())}},
 				}
 				b, _ := json.Marshal(done)
 				writeMu.Lock()
-				fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+				fmt.Fprintf(w, "data: %s\n\n", b)
+				if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
+					usageChunk := map[string]any{
+						"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": respModel,
+						"choices": []map[string]any{},
+						"usage": map[string]any{
+							"prompt_tokens":     res.stats.PromptTokens,
+							"completion_tokens": res.stats.GeneratedTokens,
+							"total_tokens":      res.stats.PromptTokens + res.stats.GeneratedTokens,
+							"prompt_tokens_details": map[string]any{
+								"cached_tokens": res.stats.PrefixCachedTokens,
+							},
+						},
+					}
+					ub, _ := json.Marshal(usageChunk)
+					fmt.Fprintf(w, "data: %s\n\n", ub)
+				}
+				fmt.Fprintf(w, "data: [DONE]\n\n")
 				fl.Flush()
 				writeMu.Unlock()
 			}
@@ -518,13 +560,17 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 		out32 := reply.content(res.tokens)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": "chatcmpl-eos", "object": "chat.completion", "created": created, "model": modelID,
+			"id": "chatcmpl-eos", "object": "chat.completion", "created": created, "model": respModel,
 			"choices": []map[string]any{{
 				"index": 0, "message": map[string]any{"role": "assistant", "content": tok.Decode(out32)}, "finish_reason": res.finishReason(req.MaxTokens, reply.stops()),
 			}},
 			"usage": map[string]any{
-				"prompt_tokens": res.stats.PromptTokens, "completion_tokens": res.stats.GeneratedTokens,
-				"total_tokens": res.stats.PromptTokens + res.stats.GeneratedTokens,
+				"prompt_tokens":     res.stats.PromptTokens,
+				"completion_tokens": res.stats.GeneratedTokens,
+				"total_tokens":      res.stats.PromptTokens + res.stats.GeneratedTokens,
+				"prompt_tokens_details": map[string]any{
+					"cached_tokens": res.stats.PrefixCachedTokens,
+				},
 			},
 			"eos_stats": res.stats,
 		})

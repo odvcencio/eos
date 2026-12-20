@@ -2562,12 +2562,15 @@ type MetalEngine struct {
 	seqLen int
 	closed bool
 
-	drafter    TokenDrafter
-	dflashGPU  *dflash2MetalEngine
-	dflashMask []float32
-	vocab      int
-	logitsBuf  []float32
-	stats      GenerateStats
+	drafter       TokenDrafter
+	dflashGPU     *dflash2MetalEngine
+	dflashMask    []float32
+	lastKVTokens  []int
+	dflashCtxBase int
+	dflashCtxEnd  int
+	vocab         int
+	logitsBuf     []float32
+	stats         GenerateStats
 }
 
 // OpenMetalEngine loads Muse Glimmer 1.5 NVFP4 weights into Apple Silicon unified memory
@@ -3026,6 +3029,12 @@ func (e *MetalEngine) Reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.seqLen = 0
+	e.lastKVTokens = nil
+	e.dflashCtxBase = 0
+	e.dflashCtxEnd = 0
+	if e.dflashGPU != nil {
+		e.dflashGPU.ResetContext()
+	}
 }
 
 func (e *MetalEngine) ForwardToken(tokenID int) ([]float32, error) {
@@ -3037,6 +3046,9 @@ func (e *MetalEngine) ForwardToken(tokenID int) ([]float32, error) {
 	if tokenID < 0 || tokenID >= e.vocab || e.seqLen >= e.stats.MaxFullSlots {
 		return nil, fmt.Errorf("Metal token %d or context position %d out of range", tokenID, e.seqLen)
 	}
+	e.lastKVTokens = nil
+	e.dflashCtxBase = 0
+	e.dflashCtxEnd = 0
 	var cerr *C.char
 	var dummy C.int
 	if C.gm_decode_step(e.eng, C.int(e.seqLen), C.int(tokenID), 0, &dummy, (*C.float)(&e.logitsBuf[0]), &cerr) != 0 {
@@ -3067,6 +3079,9 @@ func (e *MetalEngine) ForwardTokenGreedy(tokenID int) (int, error) {
 	if tokenID < 0 || tokenID >= e.vocab || e.seqLen >= e.stats.MaxFullSlots {
 		return 0, fmt.Errorf("Metal token %d or context position %d out of range", tokenID, e.seqLen)
 	}
+	e.lastKVTokens = nil
+	e.dflashCtxBase = 0
+	e.dflashCtxEnd = 0
 	var cerr *C.char
 	var bestID C.int
 	if C.gm_decode_step(e.eng, C.int(e.seqLen), C.int(tokenID), 1, &bestID, nil, &cerr) != 0 {
@@ -3109,7 +3124,25 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			return nil, e.stats, fmt.Errorf("Metal prompt token %d outside [0,%d)", id, e.vocab)
 		}
 	}
-	e.seqLen = 0
+	sw := e.cfg.TextConfig.SlidingWindow
+	if sw <= 0 {
+		sw = 2048
+	}
+	lcp := 0
+	if len(opts.EmbeddingOverrides) == 0 && len(e.lastKVTokens) > 0 {
+		limit := min(len(promptIDs)-1, len(e.lastKVTokens))
+		for lcp < limit && promptIDs[lcp] == e.lastKVTokens[lcp] {
+			lcp++
+		}
+		if len(e.lastKVTokens) > sw && lcp != len(e.lastKVTokens) {
+			lcp = 0
+		}
+	}
+	e.seqLen = lcp
+	e.stats.PrefixCachedTokens = lcp
+	if lcp == 0 {
+		e.lastKVTokens = nil
+	}
 	drafter := opts.Drafter
 	if drafter == nil {
 		drafter = e.drafter
@@ -3126,12 +3159,31 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			dflashWindow = realDF.Config.EffectiveSlidingWindow()
 			realDF.ResetContext()
 		}
-		if e.dflashGPU != nil {
-			e.dflashGPU.ResetContext()
-		}
 		defer func() { e.eng.captureTaps = 0 }()
 	}
-	ctxStartPos := max(0, len(promptIDs)-dflashWindow)
+	ctxStartPos := max(lcp, len(promptIDs)-dflashWindow)
+	if e.dflashGPU != nil {
+		if lcp > 0 && lcp >= e.dflashCtxBase && lcp <= e.dflashCtxEnd && e.dflashCtxEnd-e.dflashCtxBase <= dflashWindow {
+			e.dflashGPU.TruncateContext(lcp - e.dflashCtxBase)
+			e.dflashCtxEnd = lcp
+			ctxStartPos = lcp
+		} else {
+			e.dflashGPU.ResetContext()
+			e.dflashCtxBase = ctxStartPos
+			e.dflashCtxEnd = ctxStartPos
+		}
+	}
+	genOK := false
+	defer func() {
+		if !genOK {
+			e.lastKVTokens = nil
+			e.dflashCtxBase = 0
+			e.dflashCtxEnd = 0
+			if e.dflashGPU != nil {
+				e.dflashGPU.ResetContext()
+			}
+		}
+	}()
 	cTokens := make([]C.int, metalMaxPrefill)
 	cPreds := make([]C.int, metalMaxBatch)
 
@@ -3188,7 +3240,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 
 	tPrefill := time.Now()
 	var nextTok int
-	off := 0
+	off := lcp
 	for off < len(promptIDs) {
 		rem := len(promptIDs) - off
 		// Leave one to eight rows for the LM head, or only the final
@@ -3210,6 +3262,12 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				if err := e.dflashGPU.IngestContextDevice(e.eng.dTaps, metalMaxPrefill, 0, 1); err != nil {
 					return nil, e.stats, err
 				}
+				e.dflashCtxEnd++
+			} else if e.eng.captureTaps != 0 && e.dflashGPU == nil {
+				for i := range taps {
+					ptr := unsafe.Add(C.gm_contents(e.eng.dTaps), i*metalMaxPrefill*e.cfg.TextConfig.HiddenSize*4)
+					copy(taps[i], unsafe.Slice((*float32)(ptr), e.cfg.TextConfig.HiddenSize))
+				}
 			}
 			off += batchLen
 			continue
@@ -3224,6 +3282,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			if err := e.dflashGPU.IngestContextDevice(e.eng.dTaps, metalMaxPrefill, startInTile, nIngest); err != nil {
 				return nil, e.stats, err
 			}
+			e.dflashCtxEnd += nIngest
 		}
 		e.seqLen += batchLen
 		if isLast {
@@ -3253,12 +3312,13 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 
 	tDecode := time.Now()
+	pendingNewTaps := 0
 	if !emit(nextTok) {
-		pendingNewTaps := 0
+		draftLen := min(7, metalMaxBatch-1)
 		for len(gen) < maxTok {
 			rem := maxTok - len(gen)
 			if (opts.SpeculateLookup || drafter != nil) && greedy && rem >= 2 {
-				maxDraft := metalMaxBatch - 1
+				maxDraft := draftLen
 				if rem-1 < maxDraft {
 					maxDraft = rem - 1
 				}
@@ -3276,6 +3336,9 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 					}
 					if err != nil {
 						return gen, e.stats, err
+					}
+					if e.dflashGPU != nil {
+						e.dflashCtxEnd += pendingNewTaps
 					}
 					pendingNewTaps = 0
 				}
@@ -3318,6 +3381,11 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 						}
 					}
 					truncateDraft(drafter, len(draft), accepted)
+					if accepted >= 6 && metalMaxBatch >= 16 {
+						draftLen = metalMaxBatch - 1
+					} else if accepted <= 3 {
+						draftLen = min(7, metalMaxBatch-1)
+					}
 					specAccepted += accepted
 					committed := accepted + 1
 					specCommitted += committed
@@ -3355,10 +3423,22 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		}
 	}
 	decodeDur := time.Since(tDecode)
+	if e.eng.captureTaps != 0 && e.dflashGPU != nil && pendingNewTaps > 0 && pendingNewTaps <= metalMaxPrefill && e.dflashCtxEnd+pendingNewTaps == e.seqLen {
+		if err := e.dflashGPU.IngestContextDevice(e.eng.dTaps, metalMaxPrefill, 0, pendingNewTaps); err == nil {
+			e.dflashCtxEnd += pendingNewTaps
+		}
+	}
+	if len(opts.EmbeddingOverrides) == 0 {
+		e.lastKVTokens = append(e.lastKVTokens[:0], history[:e.seqLen]...)
+	} else {
+		e.lastKVTokens = nil
+	}
+	genOK = true
 
 	st := e.stats
 	st.GPUUsedMiB = float64(e.eng.usedBytes) / (1024 * 1024)
 	st.PromptTokens = len(promptIDs)
+	st.PrefixCachedTokens = lcp
 	st.GeneratedTokens = len(gen)
 	st.PrefillMS = float64(prefillDur) / float64(time.Millisecond)
 	st.DecodeMS = float64(decodeDur) / float64(time.Millisecond)
