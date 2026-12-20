@@ -131,6 +131,25 @@ import (
 		if (exec != NULL) cuGraphExecDestroy(exec);
 		if (graph != NULL) cuGraphDestroy(graph);
 	}
+
+	static int eosDecMemcpyDtoD(EosCudaRuntime* rt, CUdeviceptr dst, CUdeviceptr src, size_t bytes, char** err) {
+		if (bytes == 0) return 0;
+		if (rt == NULL || rt->ctx == NULL) {
+			*err = strdup("eosDecMemcpyDtoD: nil runtime");
+			return 1;
+		}
+		CUresult res = cuCtxSetCurrent(rt->ctx);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuCtxSetCurrent", res);
+			return 1;
+		}
+		res = cuMemcpyDtoD(dst, src, bytes);
+		if (res != CUDA_SUCCESS) {
+			*err = eosDecDupCuError("cuMemcpyDtoD", res);
+			return 1;
+		}
+		return 0;
+	}
 	*/
 	"C"
 )
@@ -2119,6 +2138,7 @@ type FastDecoderKVCache struct {
 	decodeGraphScratchCap    int
 	decodeGraphRoPEMax       int
 	decodeGraphLogits        bool
+	decodeGraphEmbedInput    bool
 }
 
 // Reset clears sequence lengths while keeping GPU buffers allocated.
@@ -2203,6 +2223,70 @@ func (c *FastDecoderKVCache) SeqLen(layer int) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.seqLens[layer]
+}
+
+// Clone allocates a new dense KV cache with the same geometry and copies the
+// active KV slots [0..seqLen) per layer using device-to-device memcpy.
+func (c *FastDecoderKVCache) Clone() (*FastDecoderKVCache, error) {
+	if c == nil {
+		return nil, fmt.Errorf("nil FastDecoderKVCache")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tqEnabled {
+		return nil, fmt.Errorf("FastDecoderKVCache.Clone does not support TurboQuant caches")
+	}
+	if c.kCache == 0 || c.vCache == 0 || c.kernels == nil || c.parent == nil || c.parent.rt == nil || c.parent.rt.ptr == nil {
+		return nil, fmt.Errorf("FastDecoderKVCache is closed")
+	}
+	totalElems := c.logicalLayers * c.maxSeqLen * c.kvDim
+	kPtr, err := c.kernels.AllocF32(totalElems)
+	if err != nil {
+		return nil, fmt.Errorf("alloc cloned GPU kCache (%d floats): %w", totalElems, err)
+	}
+	vPtr, err := c.kernels.AllocF32(totalElems)
+	if err != nil {
+		c.kernels.Free(kPtr)
+		return nil, fmt.Errorf("alloc cloned GPU vCache (%d floats): %w", totalElems, err)
+	}
+	layerKVBytes := uint64(c.maxSeqLen) * uint64(c.kvDim) * 4
+	seqLensCopy := make([]int, len(c.seqLens))
+	copy(seqLensCopy, c.seqLens)
+	for l := 0; l < c.logicalLayers; l++ {
+		active := seqLensCopy[l]
+		if active <= 0 {
+			continue
+		}
+		activeBytes := C.size_t(uint64(active) * uint64(c.kvDim) * 4)
+		off := uint64(l) * layerKVBytes
+		var cErr *C.char
+		if C.eosDecMemcpyDtoD(c.parent.rt.ptr, C.CUdeviceptr(kPtr+off), C.CUdeviceptr(c.kCache+off), activeBytes, &cErr) != 0 {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			c.kernels.Free(kPtr)
+			c.kernels.Free(vPtr)
+			return nil, fmt.Errorf("clone kCache layer %d: %s", l, msg)
+		}
+		if C.eosDecMemcpyDtoD(c.parent.rt.ptr, C.CUdeviceptr(vPtr+off), C.CUdeviceptr(c.vCache+off), activeBytes, &cErr) != 0 {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			c.kernels.Free(kPtr)
+			c.kernels.Free(vPtr)
+			return nil, fmt.Errorf("clone vCache layer %d: %s", l, msg)
+		}
+	}
+	return &FastDecoderKVCache{
+		parent:        c.parent,
+		kernels:       c.kernels,
+		logicalLayers: c.logicalLayers,
+		numKVHeads:    c.numKVHeads,
+		headDim:       c.headDim,
+		maxSeqLen:     c.maxSeqLen,
+		kvDim:         c.kvDim,
+		seqLens:       seqLensCopy,
+		kCache:        kPtr,
+		vCache:        vPtr,
+	}, nil
 }
 
 type tqHostRound struct {
@@ -2878,7 +2962,13 @@ func uploadLinearWeightCUDA(rt *deviceRuntime, kernels *FastKernels, w FastDecod
 	}
 }
 
+func isEmptyLinearWeight(w FastDecoderLinearWeight) bool {
+	return w.Rows == 0 && w.Cols == 0 && len(w.F32) == 0 && len(w.Q8) == 0 && len(w.Q4) == 0
+}
+
 // NewFastDecoderCUDA uploads decoder weights to GPU and compiles inference kernels.
+// embedTokens and/or lmHead may be empty when running in embedding-input mode via
+// ForwardEmbeddings.
 func NewFastDecoderCUDA(
 	cfg FastDecoderConfig,
 	embedTokens FastDecoderLinearWeight,
@@ -2886,8 +2976,16 @@ func NewFastDecoderCUDA(
 	finalNorm []float32,
 	lmHead FastDecoderLinearWeight,
 ) (*FastDecoderCUDA, error) {
-	if cfg.VocabSize <= 0 || cfg.HiddenSize <= 0 || cfg.IntermediateSize <= 0 || cfg.NumHiddenLayers <= 0 || cfg.NumAttentionHeads <= 0 {
+	hasEmbed := !isEmptyLinearWeight(embedTokens)
+	hasLMHead := !isEmptyLinearWeight(lmHead)
+	if cfg.HiddenSize <= 0 || cfg.IntermediateSize <= 0 || cfg.NumHiddenLayers <= 0 || cfg.NumAttentionHeads <= 0 {
 		return nil, fmt.Errorf("invalid FastDecoderConfig dimensions")
+	}
+	if (hasEmbed || hasLMHead) && cfg.VocabSize <= 0 {
+		return nil, fmt.Errorf("invalid FastDecoderConfig VocabSize=%d", cfg.VocabSize)
+	}
+	if cfg.TieWordEmbeddings && !hasEmbed {
+		return nil, fmt.Errorf("TieWordEmbeddings requires non-empty embedTokens")
 	}
 	if cfg.NumKeyValueHeads <= 0 {
 		cfg.NumKeyValueHeads = cfg.NumAttentionHeads
@@ -2954,16 +3052,18 @@ func NewFastDecoderCUDA(
 		return nil, err
 	}
 
-	d.embedTokens, err = uploadLinearWeightCUDA(rt, kernels, embedTokens, cfg.VocabSize, cfg.HiddenSize)
-	if err != nil {
-		return cleanupOnErr(err)
+	if hasEmbed {
+		d.embedTokens, err = uploadLinearWeightCUDA(rt, kernels, embedTokens, cfg.VocabSize, cfg.HiddenSize)
+		if err != nil {
+			return cleanupOnErr(err)
+		}
+		d.weightVRAMBytes += d.embedTokens.vramBytes
 	}
-	d.weightVRAMBytes += d.embedTokens.vramBytes
 
-	if cfg.TieWordEmbeddings || (lmHead.Rows == 0 && lmHead.Cols == 0 && len(lmHead.F32) == 0 && len(lmHead.Q8) == 0 && len(lmHead.Q4) == 0) {
+	if cfg.TieWordEmbeddings || (!hasLMHead && hasEmbed) {
 		d.lmHead = d.embedTokens
 		d.tiedHead = true
-	} else {
+	} else if hasLMHead {
 		d.lmHead, err = uploadLinearWeightCUDA(rt, kernels, lmHead, cfg.VocabSize, cfg.HiddenSize)
 		if err != nil {
 			return cleanupOnErr(err)
@@ -3515,6 +3615,13 @@ func (d *FastDecoderCUDA) ForwardLastHidden(tokens []int32, cache *FastDecoderKV
 	return d.forward(tokens, cache, false, nil)
 }
 
+// ForwardEmbeddings runs batched prefill or single-step decode directly from
+// input embeddings [T * HiddenSize], returning the post-final-RMSNorm hidden
+// state [HiddenSize] and, when computeLogits is true, the LM head logits.
+func (d *FastDecoderCUDA) ForwardEmbeddings(embeds []float32, cache *FastDecoderKVCache, computeLogits bool) (logits []float32, lastHidden []float32, err error) {
+	return d.forwardCore(nil, embeds, cache, computeLogits, true, nil)
+}
+
 func (a *fastDecoderCUDAAdapter) ForwardLastHidden(tokens []int32, cache backend.FastDecoderKVCache) ([]float32, error) {
 	c, ok := cache.(*FastDecoderKVCache)
 	if !ok || c == nil {
@@ -3524,50 +3631,82 @@ func (a *fastDecoderCUDAAdapter) ForwardLastHidden(tokens []int32, cache backend
 }
 
 func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, computeLogits bool, dst []float32) ([]float32, error) {
-	if d == nil {
-		return nil, fmt.Errorf("nil FastDecoderCUDA")
+	logits, lastHidden, err := d.forwardCore(tokens, nil, cache, computeLogits, false, dst)
+	if err != nil {
+		return nil, err
 	}
-	if len(tokens) == 0 {
-		return nil, fmt.Errorf("Forward requires at least one token")
+	if computeLogits {
+		return logits, nil
+	}
+	return lastHidden, nil
+}
+
+func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *FastDecoderKVCache, computeLogits bool, wantHidden bool, dst []float32) ([]float32, []float32, error) {
+	if d == nil {
+		return nil, nil, fmt.Errorf("nil FastDecoderCUDA")
+	}
+	useEmbedInput := embeds != nil
+	if !useEmbedInput && len(tokens) == 0 {
+		return nil, nil, fmt.Errorf("Forward requires at least one token")
+	}
+	if useEmbedInput && len(embeds) == 0 {
+		return nil, nil, fmt.Errorf("ForwardEmbeddings requires non-empty embeddings")
 	}
 	if cache == nil {
-		return nil, fmt.Errorf("Forward requires non-nil FastDecoderKVCache")
+		return nil, nil, fmt.Errorf("Forward requires non-nil FastDecoderKVCache")
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return nil, fmt.Errorf("FastDecoderCUDA is closed")
+		return nil, nil, fmt.Errorf("FastDecoderCUDA is closed")
+	}
+	if !useEmbedInput && d.embedTokens.dataPtr == 0 {
+		return nil, nil, fmt.Errorf("FastDecoderCUDA has no embed_tokens weights; use ForwardEmbeddings")
+	}
+	if computeLogits && d.lmHead.dataPtr == 0 {
+		return nil, nil, fmt.Errorf("FastDecoderCUDA has no lm_head weights")
 	}
 
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if (!cache.tqEnabled && (cache.kCache == 0 || cache.vCache == 0)) || (cache.tqEnabled && cache.tqKMSE == 0) {
-		return nil, fmt.Errorf("FastDecoderKVCache is closed")
+		return nil, nil, fmt.Errorf("FastDecoderKVCache is closed")
 	}
 	logical := d.cfg.LogicalLayers()
 	if cache.logicalLayers != logical || cache.numKVHeads != d.cfg.NumKeyValueHeads || cache.headDim != d.cfg.HeadDim {
-		return nil, fmt.Errorf("FastDecoderKVCache geometry mismatch")
+		return nil, nil, fmt.Errorf("FastDecoderKVCache geometry mismatch")
 	}
 
-	T := len(tokens)
+	hidden := d.cfg.HiddenSize
+	var T int
+	if useEmbedInput {
+		if len(embeds)%hidden != 0 {
+			return nil, nil, fmt.Errorf("ForwardEmbeddings len=%d not divisible by HiddenSize=%d", len(embeds), hidden)
+		}
+		T = len(embeds) / hidden
+	} else {
+		T = len(tokens)
+	}
 	startPos := cache.seqLens[0]
 	for l := 1; l < logical; l++ {
 		if cache.seqLens[l] != startPos {
-			return nil, fmt.Errorf("FastDecoderKVCache layer %d seqLen=%d != layer 0 seqLen=%d", l, cache.seqLens[l], startPos)
+			return nil, nil, fmt.Errorf("FastDecoderKVCache layer %d seqLen=%d != layer 0 seqLen=%d", l, cache.seqLens[l], startPos)
 		}
 	}
 	if cache.maxSeqLen > 0 && startPos+T > cache.maxSeqLen {
-		return nil, fmt.Errorf("FastDecoderKVCache exceeded max_seq_len %d (pos=%d + %d)", cache.maxSeqLen, startPos, T)
+		return nil, nil, fmt.Errorf("FastDecoderKVCache exceeded max_seq_len %d (pos=%d + %d)", cache.maxSeqLen, startPos, T)
 	}
-	for i, tok := range tokens {
-		if tok < 0 || int(tok) >= d.cfg.VocabSize {
-			return nil, fmt.Errorf("token[%d]=%d out of vocab range [0, %d)", i, tok, d.cfg.VocabSize)
+	if !useEmbedInput {
+		for i, tok := range tokens {
+			if tok < 0 || int(tok) >= d.cfg.VocabSize {
+				return nil, nil, fmt.Errorf("token[%d]=%d out of vocab range [0, %d)", i, tok, d.cfg.VocabSize)
+			}
 		}
 	}
 
 	if err := d.ensureScratch(T); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ropeNeed := startPos + T
 	useDecodeGraph := T == 1 && !cache.tqEnabled && d.rt != nil && d.rt.ptr != nil && d.kernels.Stream() != 0
@@ -3575,28 +3714,33 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 		ropeNeed = cache.maxSeqLen
 	}
 	if err := d.ensureRoPETables(ropeNeed); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if computeLogits && d.dLogits == 0 {
 		var err error
 		if d.dLogits, err = d.kernels.AllocF32(d.cfg.VocabSize); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	if d.maxActiveRank > 0 {
 		if err := d.ensureLoRATmp(T * d.maxActiveRank); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	if err := d.rt.copyInt32ToBuffer(C.CUdeviceptr(d.dTokens), tokens); err != nil {
-		return nil, err
+	if useEmbedInput {
+		if err := d.kernels.CopyF32(d.dX, embeds); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if err := d.rt.copyInt32ToBuffer(C.CUdeviceptr(d.dTokens), tokens); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	stream := d.kernels.Stream()
-	hidden := d.cfg.HiddenSize
 	inter := d.cfg.IntermediateSize
 	eps := d.cfg.RMSNormEps
 	attnScale := float32(1.0 / math.Sqrt(float64(d.cfg.HeadDim)))
@@ -3605,17 +3749,17 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 		if d.dPos == 0 {
 			var err error
 			if d.dPos, err = d.kernels.AllocI32(1); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		d.tokI32Buf[0] = int32(startPos)
 		if err := d.rt.copyInt32ToBuffer(C.CUdeviceptr(d.dPos), d.tokI32Buf[:1]); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if cache.decodeGraphExec == nil || cache.decodeGraphLoRAGen != d.loraGen ||
 			cache.decodeGraphLogitRangeGen != d.logitRangeGen ||
 			cache.decodeGraphScratchCap != d.scratchCap || cache.decodeGraphRoPEMax != d.ropeMax ||
-			cache.decodeGraphLogits != computeLogits {
+			cache.decodeGraphLogits != computeLogits || cache.decodeGraphEmbedInput != useEmbedInput {
 			if cache.decodeGraph != nil || cache.decodeGraphExec != nil {
 				C.eosDecDestroyGraph(d.rt.ptr, cache.decodeGraph, cache.decodeGraphExec)
 				cache.decodeGraph = nil
@@ -3626,9 +3770,9 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 			if C.eosDecBeginCapture(d.rt.ptr, cuStream, &cErr) != 0 {
 				msg := C.GoString(cErr)
 				C.free(unsafe.Pointer(cErr))
-				return nil, fmt.Errorf("begin decoder CUDA graph capture: %s", msg)
+				return nil, nil, fmt.Errorf("begin decoder CUDA graph capture: %s", msg)
 			}
-			enqErr := d.enqueueDenseDecodeGraphStep(stream, cache, computeLogits)
+			enqErr := d.enqueueDenseDecodeGraphStep(stream, cache, computeLogits, useEmbedInput)
 			var g C.CUgraph
 			var exec C.CUgraphExec
 			var endErr error
@@ -3641,10 +3785,10 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 				if g != nil || exec != nil {
 					C.eosDecDestroyGraph(d.rt.ptr, g, exec)
 				}
-				return nil, enqErr
+				return nil, nil, enqErr
 			}
 			if endErr != nil {
-				return nil, endErr
+				return nil, nil, endErr
 			}
 			cache.decodeGraph = g
 			cache.decodeGraphExec = exec
@@ -3653,70 +3797,81 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 			cache.decodeGraphScratchCap = d.scratchCap
 			cache.decodeGraphRoPEMax = d.ropeMax
 			cache.decodeGraphLogits = computeLogits
+			cache.decodeGraphEmbedInput = useEmbedInput
 		}
 		var cErr *C.char
 		cuStream := C.uintptr_t(stream)
 		if C.eosDecLaunchGraph(d.rt.ptr, cache.decodeGraphExec, cuStream, &cErr) != 0 {
 			msg := C.GoString(cErr)
 			C.free(unsafe.Pointer(cErr))
-			return nil, fmt.Errorf("launch decoder CUDA graph: %s", msg)
-		}
-		outPtr, outWidth := d.dLastNorm, hidden
-		if computeLogits {
-			_, outWidth = d.activeLMHeadLocked()
-			outPtr = d.dLogits
+			return nil, nil, fmt.Errorf("launch decoder CUDA graph: %s", msg)
 		}
 		if err := d.kernels.Sync(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		var out []float32
-		if cap(dst) >= outWidth {
-			out = dst[:outWidth]
-		} else {
-			out = make([]float32, outWidth)
+		var outLogits, outHidden []float32
+		if computeLogits {
+			_, outWidth := d.activeLMHeadLocked()
+			if cap(dst) >= outWidth {
+				outLogits = dst[:outWidth]
+			} else {
+				outLogits = make([]float32, outWidth)
+			}
+			if err := d.kernels.DownloadF32(outLogits, d.dLogits); err != nil {
+				return nil, nil, err
+			}
 		}
-		if err := d.kernels.DownloadF32(out, outPtr); err != nil {
-			return nil, err
+		if wantHidden || !computeLogits {
+			if !computeLogits && cap(dst) >= hidden {
+				outHidden = dst[:hidden]
+			} else {
+				outHidden = make([]float32, hidden)
+			}
+			if err := d.kernels.DownloadF32(outHidden, d.dLastNorm); err != nil {
+				return nil, nil, err
+			}
 		}
 		for l := 0; l < logical; l++ {
 			cache.seqLens[l]++
 		}
-		return out, nil
+		return outLogits, outHidden, nil
 	}
 
-	switch d.embedTokens.format {
-	case "f32":
-		if err := d.kernels.EmbedGatherFwd(stream, d.dTokens, d.embedTokens.dataPtr, d.dX, T, hidden, d.cfg.VocabSize, false); err != nil {
-			return nil, err
+	if !useEmbedInput {
+		switch d.embedTokens.format {
+		case "f32":
+			if err := d.kernels.EmbedGatherFwd(stream, d.dTokens, d.embedTokens.dataPtr, d.dX, T, hidden, d.cfg.VocabSize, false); err != nil {
+				return nil, nil, err
+			}
+		case "q8":
+			if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ8), uint32(T), 256, []fastTypedArg{
+				fastPtrArg(d.dTokens),
+				fastPtrArg(d.embedTokens.dataPtr),
+				fastPtrArg(d.embedTokens.scalesPtr),
+				fastPtrArg(d.dX),
+				fastIntArg(T),
+				fastIntArg(hidden),
+				fastIntArg(d.cfg.VocabSize),
+				fastIntArg(d.embedTokens.groupSize),
+			}); err != nil {
+				return nil, nil, err
+			}
+		case "q4":
+			if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ4), uint32(T), 256, []fastTypedArg{
+				fastPtrArg(d.dTokens),
+				fastPtrArg(d.embedTokens.dataPtr),
+				fastPtrArg(d.embedTokens.scalesPtr),
+				fastPtrArg(d.dX),
+				fastIntArg(T),
+				fastIntArg(hidden),
+				fastIntArg(d.cfg.VocabSize),
+				fastIntArg(d.embedTokens.groupSize),
+			}); err != nil {
+				return nil, nil, err
+			}
+		default:
+			return nil, nil, fmt.Errorf("unsupported embed_tokens format %q", d.embedTokens.format)
 		}
-	case "q8":
-		if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ8), uint32(T), 256, []fastTypedArg{
-			fastPtrArg(d.dTokens),
-			fastPtrArg(d.embedTokens.dataPtr),
-			fastPtrArg(d.embedTokens.scalesPtr),
-			fastPtrArg(d.dX),
-			fastIntArg(T),
-			fastIntArg(hidden),
-			fastIntArg(d.cfg.VocabSize),
-			fastIntArg(d.embedTokens.groupSize),
-		}); err != nil {
-			return nil, err
-		}
-	case "q4":
-		if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ4), uint32(T), 256, []fastTypedArg{
-			fastPtrArg(d.dTokens),
-			fastPtrArg(d.embedTokens.dataPtr),
-			fastPtrArg(d.embedTokens.scalesPtr),
-			fastPtrArg(d.dX),
-			fastIntArg(T),
-			fastIntArg(hidden),
-			fastIntArg(d.cfg.VocabSize),
-			fastIntArg(d.embedTokens.groupSize),
-		}); err != nil {
-			return nil, err
-		}
-	default:
-		return nil, fmt.Errorf("unsupported embed_tokens format %q", d.embedTokens.format)
 	}
 
 	layerKVBytes := uint64(cache.maxSeqLen) * uint64(d.kvDim) * 4
@@ -3730,52 +3885,52 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 		window := d.cfg.WindowForLayer(l)
 
 		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm1W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wq, layer.bq, d.dQ, T, d.qDim, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dQ, ad.layers[physIdx].qProj, ad.scale, T, d.qDim, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wk, layer.bk, d.dK, T, d.kvDim, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dK, ad.layers[physIdx].kProj, ad.scale, T, d.kvDim, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wv, layer.bv, d.dV, T, d.kvDim, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dV, ad.layers[physIdx].vProj, ad.scale, T, d.kvDim, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 
 		if layer.qNorm != 0 {
 			if err := d.kernels.RMSNormFwd(stream, d.dQ, layer.qNorm, d.dQ, 0, T*d.cfg.NumAttentionHeads, d.cfg.HeadDim, eps, false); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if layer.kNorm != 0 {
 			if err := d.kernels.RMSNormFwd(stream, d.dK, layer.kNorm, d.dK, 0, T*d.cfg.NumKeyValueHeads, d.cfg.HeadDim, eps, false); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 
 		if err := d.kernels.RoPEFwd(stream, d.dQ, d.dQ, d.cosTable, d.sinTable, 1, T, d.cfg.NumAttentionHeads, d.cfg.HeadDim, startPos, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := d.kernels.RoPEFwd(stream, d.dK, d.dK, d.cosTable, d.sinTable, 1, T, d.cfg.NumKeyValueHeads, d.cfg.HeadDim, startPos, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		if cache.tqEnabled {
@@ -3820,7 +3975,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 				fastIntArg(cache.kSignStride),
 				fastIntArg(cache.vPackedStride),
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			if err := d.mod.LaunchTyped1D(stream, int(dikTQPrepareQ), uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
@@ -3837,7 +3992,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 				fastIntArg(d.cfg.HeadDim),
 				fastFloatArg(attnScale),
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			if T == 1 {
@@ -3866,7 +4021,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 					fastIntArg(cache.vPackedStride),
 					fastIntArg(window),
 				}); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			} else {
 				if err := d.mod.LaunchTyped1D(stream, int(dikAttnPrefillTQ), uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
@@ -3895,7 +4050,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 					fastIntArg(cache.vPackedStride),
 					fastIntArg(window),
 				}); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		} else {
@@ -3912,7 +4067,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 				fastIntArg(T),
 				fastIntArg(d.kvDim),
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			if T == 1 {
@@ -3928,7 +4083,7 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 					fastFloatArg(attnScale),
 					fastIntArg(window),
 				}); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			} else {
 				gx := uint32(T * d.cfg.NumAttentionHeads)
@@ -3945,105 +4100,116 @@ func (d *FastDecoderCUDA) forward(tokens []int32, cache *FastDecoderKVCache, com
 					fastFloatArg(attnScale),
 					fastIntArg(window),
 				}); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		}
 
 		if err := d.linearProject(stream, d.dAttnOut, layer.wo, layer.bo, d.dOOut, T, hidden, d.qDim); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dAttnOut, d.dOOut, ad.layers[physIdx].oProj, ad.scale, T, hidden, d.qDim); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.kernels.AddInplace(stream, d.dX, d.dOOut, T*hidden, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		// SwiGLU MLP
 		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm2W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wGate, 0, d.dGate, T, inter, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dGate, ad.layers[physIdx].gateProj, ad.scale, T, inter, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.linearProject(stream, d.dXNorm, layer.wUp, 0, d.dUp, T, inter, hidden); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dUp, ad.layers[physIdx].upProj, ad.scale, T, inter, hidden); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.kernels.SwiGLUFwd(stream, d.dGate, d.dUp, d.dGate, T, inter, inter, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := d.linearProject(stream, d.dGate, layer.wDown, 0, d.dDown, T, hidden, inter); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i := range d.activeLoRAs {
 			ad := &d.activeLoRAs[i]
 			if err := d.applyLoRAGPU(stream, d.dGate, d.dDown, ad.layers[physIdx].downProj, ad.scale, T, hidden, inter); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.kernels.AddInplace(stream, d.dX, d.dDown, T*hidden, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	lastRowX := d.dX + uint64((T-1)*hidden*4)
 	if err := d.kernels.RMSNormFwd(stream, lastRowX, d.finalNormW, d.dLastNorm, 0, 1, hidden, eps, false); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	outPtr, outWidth := d.dLastNorm, hidden
 	if computeLogits {
 		lmHead, wOut := d.activeLMHeadLocked()
-		outPtr, outWidth = d.dLogits, wOut
-		if err := d.linearProject(stream, d.dLastNorm, lmHead, 0, outPtr, 1, outWidth, hidden); err != nil {
-			return nil, err
+		if err := d.linearProject(stream, d.dLastNorm, lmHead, 0, d.dLogits, 1, wOut, hidden); err != nil {
+			return nil, nil, err
 		}
 		if d.cfg.FinalLogitSoftcap > 0 {
-			gx := uint32((outWidth + 255) / 256)
+			gx := uint32((wOut + 255) / 256)
 			if err := d.mod.LaunchTyped1D(stream, int(dikSoftcapF32), gx, 256, []fastTypedArg{
-				fastPtrArg(outPtr),
-				fastIntArg(outWidth),
+				fastPtrArg(d.dLogits),
+				fastIntArg(wOut),
 				fastFloatArg(float32(d.cfg.FinalLogitSoftcap)),
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
 
 	if err := d.kernels.Sync(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []float32
-	if cap(dst) >= outWidth {
-		out = dst[:outWidth]
-	} else {
-		out = make([]float32, outWidth)
+	var outLogits, outHidden []float32
+	if computeLogits {
+		_, wOut := d.activeLMHeadLocked()
+		if cap(dst) >= wOut {
+			outLogits = dst[:wOut]
+		} else {
+			outLogits = make([]float32, wOut)
+		}
+		if err := d.kernels.DownloadF32(outLogits, d.dLogits); err != nil {
+			return nil, nil, err
+		}
 	}
-	if err := d.kernels.DownloadF32(out, outPtr); err != nil {
-		return nil, err
+	if wantHidden || !computeLogits {
+		if !computeLogits && cap(dst) >= hidden {
+			outHidden = dst[:hidden]
+		} else {
+			outHidden = make([]float32, hidden)
+		}
+		if err := d.kernels.DownloadF32(outHidden, d.dLastNorm); err != nil {
+			return nil, nil, err
+		}
 	}
 	for l := 0; l < logical; l++ {
 		cache.seqLens[l] += T
 	}
-	return out, nil
+	return outLogits, outHidden, nil
 }
 
-func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *FastDecoderKVCache, computeLogits bool) error {
+func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *FastDecoderKVCache, computeLogits bool, useEmbedInput bool) error {
 	logical := d.cfg.LogicalLayers()
 	hidden := d.cfg.HiddenSize
 	inter := d.cfg.IntermediateSize
@@ -4051,39 +4217,41 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 	attnScale := float32(1.0 / math.Sqrt(float64(d.cfg.HeadDim)))
 	const T = 1
 
-	switch d.embedTokens.format {
-	case "f32":
-		if err := d.kernels.EmbedGatherFwd(stream, d.dTokens, d.embedTokens.dataPtr, d.dX, T, hidden, d.cfg.VocabSize, false); err != nil {
-			return err
+	if !useEmbedInput {
+		switch d.embedTokens.format {
+		case "f32":
+			if err := d.kernels.EmbedGatherFwd(stream, d.dTokens, d.embedTokens.dataPtr, d.dX, T, hidden, d.cfg.VocabSize, false); err != nil {
+				return err
+			}
+		case "q8":
+			if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ8), 1, 256, []fastTypedArg{
+				fastPtrArg(d.dTokens),
+				fastPtrArg(d.embedTokens.dataPtr),
+				fastPtrArg(d.embedTokens.scalesPtr),
+				fastPtrArg(d.dX),
+				fastIntArg(T),
+				fastIntArg(hidden),
+				fastIntArg(d.cfg.VocabSize),
+				fastIntArg(d.embedTokens.groupSize),
+			}); err != nil {
+				return err
+			}
+		case "q4":
+			if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ4), 1, 256, []fastTypedArg{
+				fastPtrArg(d.dTokens),
+				fastPtrArg(d.embedTokens.dataPtr),
+				fastPtrArg(d.embedTokens.scalesPtr),
+				fastPtrArg(d.dX),
+				fastIntArg(T),
+				fastIntArg(hidden),
+				fastIntArg(d.cfg.VocabSize),
+				fastIntArg(d.embedTokens.groupSize),
+			}); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported embed_tokens format %q", d.embedTokens.format)
 		}
-	case "q8":
-		if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ8), 1, 256, []fastTypedArg{
-			fastPtrArg(d.dTokens),
-			fastPtrArg(d.embedTokens.dataPtr),
-			fastPtrArg(d.embedTokens.scalesPtr),
-			fastPtrArg(d.dX),
-			fastIntArg(T),
-			fastIntArg(hidden),
-			fastIntArg(d.cfg.VocabSize),
-			fastIntArg(d.embedTokens.groupSize),
-		}); err != nil {
-			return err
-		}
-	case "q4":
-		if err := d.mod.LaunchTyped1D(stream, int(dikEmbedGatherQ4), 1, 256, []fastTypedArg{
-			fastPtrArg(d.dTokens),
-			fastPtrArg(d.embedTokens.dataPtr),
-			fastPtrArg(d.embedTokens.scalesPtr),
-			fastPtrArg(d.dX),
-			fastIntArg(T),
-			fastIntArg(hidden),
-			fastIntArg(d.cfg.VocabSize),
-			fastIntArg(d.embedTokens.groupSize),
-		}); err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("unsupported embed_tokens format %q", d.embedTokens.format)
 	}
 
 	layerKVBytes := uint64(cache.maxSeqLen) * uint64(d.kvDim) * 4
