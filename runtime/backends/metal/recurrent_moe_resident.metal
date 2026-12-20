@@ -1210,9 +1210,8 @@ kernel void eos_rmoe_vocab_greedy_b8(
     device const float *scalesBase = reinterpret_cast<device const float *>(weight + size_t(p.rows) * wordsPerRow);
     device const float4 *xBase4 = reinterpret_cast<device const float4 *>(input + p.inputOffsetWords);
 
-    threadgroup half shX[8 * 64];
+    threadgroup half shX[64 * 8];
     threadgroup half shW[4 * 512];
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * 512u;
     threadgroup float *warpOut = reinterpret_cast<threadgroup float *>(warpW);
 
@@ -1231,7 +1230,12 @@ kernel void eos_rmoe_vocab_greedy_b8(
         simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (uint k = 0u; k < p.cols; k += 64u) {
             uint k4 = k >> 2;
-            shX4[tid] = (t0 < toks) ? half4(xBase4[size_t(t0) * stride4 + k4 + v4]) : half4(0.0h);
+            half4 xv = (t0 < toks) ? half4(xBase4[size_t(t0) * stride4 + k4 + v4]) : half4(0.0h);
+            uint kv = v4 << 2;
+            shX[(kv + 0u) * 8u + t0] = xv.x;
+            shX[(kv + 1u) * 8u + t0] = xv.y;
+            shX[(kv + 2u) * 8u + t0] = xv.z;
+            shX[(kv + 3u) * 8u + t0] = xv.w;
             uint2 q2 = validRow ? packedRow2[(k >> 4) + cPair] : uint2(0u);
             half sc = validRow ? half(scalesRow[k >> 6]) : 0.0h;
             uchar4 b0 = as_type<uchar4>(q2.x);
@@ -1251,7 +1255,7 @@ kernel void eos_rmoe_vocab_greedy_b8(
             for (uint kk = 0u; kk < 64u; kk += 8u) {
                 simdgroup_half8x8 mW, mX;
                 simdgroup_load(mW, warpW + kk, 64);
-                simdgroup_load(mX, shX + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX, shX + kk * 8u, 8u);
                 simdgroup_multiply_accumulate(acc, mW, mX, acc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1319,12 +1323,11 @@ kernel void eos_rmoe_vocab_topk16_b8(
     device const float *scalesBase = reinterpret_cast<device const float *>(weight + size_t(p.rows) * wordsPerRow);
     device const float4 *xBase4 = reinterpret_cast<device const float4 *>(input + p.inputOffsetWords);
 
-    threadgroup half shX[8 * 64];
+    threadgroup half shX[64 * 8];
     threadgroup half shW[4 * 512];
     threadgroup float shTopV[4][8][16];
     threadgroup int shTopI[4][8][16];
     threadgroup int shInv[4][8];
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * 512u;
     threadgroup float *warpOut = reinterpret_cast<threadgroup float *>(warpW);
 
@@ -1354,7 +1357,12 @@ kernel void eos_rmoe_vocab_topk16_b8(
         simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (uint k = 0u; k < p.cols; k += 64u) {
             uint k4 = k >> 2;
-            shX4[tid] = (t0 < toks) ? half4(xBase4[size_t(t0) * stride4 + k4 + v4]) : half4(0.0h);
+            half4 xv = (t0 < toks) ? half4(xBase4[size_t(t0) * stride4 + k4 + v4]) : half4(0.0h);
+            uint kv = v4 << 2;
+            shX[(kv + 0u) * 8u + t0] = xv.x;
+            shX[(kv + 1u) * 8u + t0] = xv.y;
+            shX[(kv + 2u) * 8u + t0] = xv.z;
+            shX[(kv + 3u) * 8u + t0] = xv.w;
             uint2 q2 = validRow ? packedRow2[(k >> 4) + cPair] : uint2(0u);
             half sc = validRow ? half(scalesRow[k >> 6]) : 0.0h;
             uchar4 b0 = as_type<uchar4>(q2.x);
@@ -1374,7 +1382,7 @@ kernel void eos_rmoe_vocab_topk16_b8(
             for (uint kk = 0u; kk < 64u; kk += 8u) {
                 simdgroup_half8x8 mW, mX;
                 simdgroup_load(mW, warpW + kk, 64);
-                simdgroup_load(mX, shX + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX, shX + kk * 8u, 8u);
                 simdgroup_multiply_accumulate(acc, mW, mX, acc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1764,9 +1772,15 @@ inline void residual_up_combine_mm_impl(
         for (uint k = 0u; k < p.rank; k += 64u) {
             uint k4 = k >> 2;
             for (uint idx = tid; idx < BN * 16u; idx += 64u) {
-                uint t = tokBase + (idx >> 4);
+                uint lt = idx >> 4;
+                uint t = tokBase + lt;
                 uint v4 = idx & 15u;
-                shX4[idx] = (t < p.tokens) ? half4(xBase4[size_t(t) * stride4 + k4 + v4]) : half4(0.0h);
+                half4 xv = (t < p.tokens) ? half4(xBase4[size_t(t) * stride4 + k4 + v4]) : half4(0.0h);
+                uint kv = v4 << 2;
+                shX[(kv + 0u) * BN + lt] = xv.x;
+                shX[(kv + 1u) * BN + lt] = xv.y;
+                shX[(kv + 2u) * BN + lt] = xv.z;
+                shX[(kv + 3u) * BN + lt] = xv.w;
             }
             uint2 q2 = validH ? packedRow2[(k >> 4) + cPair] : uint2(0u);
             half sc = validH ? half(scalesRow[k >> 6]) : 0.0h;
@@ -1781,11 +1795,11 @@ inline void residual_up_combine_mm_impl(
             for (uint kk = 0u; kk < 64u; kk += 8u) {
                 simdgroup_half8x8 mW, mX0;
                 simdgroup_load(mW, warpW + kk, 64);
-                simdgroup_load(mX0, shX + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX0, shX + kk * BN, BN);
                 simdgroup_multiply_accumulate(acc0, mW, mX0, acc0);
                 if (BN == 16u) {
                     simdgroup_half8x8 mX1;
-                    simdgroup_load(mX1, shX + 8u * 64u + kk, 64, ulong2(0, 0), true);
+                    simdgroup_load(mX1, shX + kk * BN + 8u, BN);
                     simdgroup_multiply_accumulate(acc1, mW, mX1, acc1);
                 }
             }
@@ -1867,7 +1881,6 @@ inline void q4_gemm_mm_impl(
                                   + size_t(validRow ? row : 0u) * groupsPerRow;
     device const float4 *xBase4 = reinterpret_cast<device const float4 *>(input + p.inputOffsetWords);
     uint stride4 = p.cols >> 2;
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * 512u;
 
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1881,29 +1894,18 @@ inline void q4_gemm_mm_impl(
 
     uint t0 = tid >> 4;
     uint v4 = tid & 15;
+    uint kv = v4 << 2;
     for (uint k = 0; k < p.cols; k += 64u) {
         uint k4 = k >> 2;
-        uint g0 = tokBase + t0;
-        shX4[tid] = (g0 < p.tokens) ? half4(xBase4[size_t(g0) * stride4 + k4 + v4]) : half4(0.0h);
-        if (BN >= 16u) {
-            uint g1 = tokBase + t0 + 8u;
-            shX4[tid + 128u] = (g1 < p.tokens) ? half4(xBase4[size_t(g1) * stride4 + k4 + v4]) : half4(0.0h);
-        }
-        if (BN >= 32u) {
-            uint g2 = tokBase + t0 + 16u;
-            uint g3 = tokBase + t0 + 24u;
-            shX4[tid + 256u] = (g2 < p.tokens) ? half4(xBase4[size_t(g2) * stride4 + k4 + v4]) : half4(0.0h);
-            shX4[tid + 384u] = (g3 < p.tokens) ? half4(xBase4[size_t(g3) * stride4 + k4 + v4]) : half4(0.0h);
-        }
-        if (BN == 64u) {
-            uint g4 = tokBase + t0 + 32u;
-            uint g5 = tokBase + t0 + 40u;
-            uint g6 = tokBase + t0 + 48u;
-            uint g7 = tokBase + t0 + 56u;
-            shX4[tid + 512u] = (g4 < p.tokens) ? half4(xBase4[size_t(g4) * stride4 + k4 + v4]) : half4(0.0h);
-            shX4[tid + 640u] = (g5 < p.tokens) ? half4(xBase4[size_t(g5) * stride4 + k4 + v4]) : half4(0.0h);
-            shX4[tid + 768u] = (g6 < p.tokens) ? half4(xBase4[size_t(g6) * stride4 + k4 + v4]) : half4(0.0h);
-            shX4[tid + 896u] = (g7 < p.tokens) ? half4(xBase4[size_t(g7) * stride4 + k4 + v4]) : half4(0.0h);
+        #pragma unroll
+        for (uint bt = 0u; bt < BN; bt += 8u) {
+            uint lt = t0 + bt;
+            uint gt = tokBase + lt;
+            half4 xv = (gt < p.tokens) ? half4(xBase4[size_t(gt) * stride4 + k4 + v4]) : half4(0.0h);
+            shX[(kv + 0u) * BN + lt] = xv.x;
+            shX[(kv + 1u) * BN + lt] = xv.y;
+            shX[(kv + 2u) * BN + lt] = xv.z;
+            shX[(kv + 3u) * BN + lt] = xv.w;
         }
         uint2 q2 = validRow ? packedRow2[(k >> 4) + cPair] : uint2(0u);
         half sc = validRow ? half(scalesRow[k >> 6]) : 0.0h;
@@ -1925,29 +1927,29 @@ inline void q4_gemm_mm_impl(
         for (uint kk = 0; kk < 64u; kk += 8u) {
             simdgroup_half8x8 mW, mX0;
             simdgroup_load(mW, warpW + kk, 64);
-            simdgroup_load(mX0, shX + kk, 64, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * BN, BN);
             simdgroup_multiply_accumulate(acc0, mW, mX0, acc0);
             if (BN >= 16u) {
                 simdgroup_half8x8 mX1;
-                simdgroup_load(mX1, shX + 8u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX1, shX + kk * BN + 8u, BN);
                 simdgroup_multiply_accumulate(acc1, mW, mX1, acc1);
             }
             if (BN >= 32u) {
                 simdgroup_half8x8 mX2, mX3;
-                simdgroup_load(mX2, shX + 16u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX2, shX + kk * BN + 16u, BN);
                 simdgroup_multiply_accumulate(acc2, mW, mX2, acc2);
-                simdgroup_load(mX3, shX + 24u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX3, shX + kk * BN + 24u, BN);
                 simdgroup_multiply_accumulate(acc3, mW, mX3, acc3);
             }
             if (BN == 64u) {
                 simdgroup_half8x8 mX4, mX5, mX6, mX7;
-                simdgroup_load(mX4, shX + 32u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX4, shX + kk * BN + 32u, BN);
                 simdgroup_multiply_accumulate(acc4, mW, mX4, acc4);
-                simdgroup_load(mX5, shX + 40u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX5, shX + kk * BN + 40u, BN);
                 simdgroup_multiply_accumulate(acc5, mW, mX5, acc5);
-                simdgroup_load(mX6, shX + 48u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX6, shX + kk * BN + 48u, BN);
                 simdgroup_multiply_accumulate(acc6, mW, mX6, acc6);
-                simdgroup_load(mX7, shX + 56u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX7, shX + kk * BN + 56u, BN);
                 simdgroup_multiply_accumulate(acc7, mW, mX7, acc7);
             }
         }
@@ -2023,7 +2025,6 @@ inline void q4_gemm_small_impl(
     uint stride4 = p.cols >> 2;
 
     threadgroup half *shX = shXAll + warp * (BN * 32u);
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *shW = shWAll + warp * 256u;
 
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2031,13 +2032,18 @@ inline void q4_gemm_small_impl(
 
     uint v4 = lane & 7;
     uint tBase = lane >> 3;
+    uint kv = v4 << 2;
     for (uint k = warp * 32u; k < p.cols; k += 128u) {
         uint k4 = k >> 2;
         #pragma unroll
         for (uint step = 0; step < BN; step += 4u) {
             uint t = step + tBase;
             uint gt = tokBase + t;
-            shX4[t * 8u + v4] = (gt < p.tokens) ? half4(xBase4[size_t(gt) * stride4 + k4 + v4]) : half4(0.0h);
+            half4 xv = (gt < p.tokens) ? half4(xBase4[size_t(gt) * stride4 + k4 + v4]) : half4(0.0h);
+            shX[(kv + 0u) * BN + t] = xv.x;
+            shX[(kv + 1u) * BN + t] = xv.y;
+            shX[(kv + 2u) * BN + t] = xv.z;
+            shX[(kv + 3u) * BN + t] = xv.w;
         }
         uint q = validRow ? packedRow[(k >> 3) + cWord] : 0u;
         half sc = validRow ? half(scalesRow[k >> 6]) : 0.0h;
@@ -2053,11 +2059,11 @@ inline void q4_gemm_small_impl(
         for (uint kk = 0; kk < 32u; kk += 8u) {
             simdgroup_half8x8 mW, mX0;
             simdgroup_load(mW, shW + kk, 32);
-            simdgroup_load(mX0, shX + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * BN, BN);
             simdgroup_multiply_accumulate(acc0, mW, mX0, acc0);
             if (BN == 16u) {
                 simdgroup_half8x8 mX1;
-                simdgroup_load(mX1, shX + 8u * 32u + kk, 32, ulong2(0, 0), true);
+                simdgroup_load(mX1, shX + kk * BN + 8u, BN);
                 simdgroup_multiply_accumulate(acc1, mW, mX1, acc1);
             }
         }
@@ -2087,6 +2093,11 @@ inline void q4_gemm_small_impl(
     }
 }
 
+// Software-pipelined (double-buffered shX/warpW + register prefetch) K_TILE=64 simdgroup_half8x8 B=3..8 Q4 GEMM:
+// - 10 KiB TG (still high occupancy on M4 Pro!) -> ONLY 1 threadgroup_barrier per K=64 tile (2x fewer barriers!)
+// - Overlaps global Q4 uint2 + float4 x loads + dequant directly with hardware MMA!
+// - Non-transposed shX[64][8] (zero read bank conflicts!)
+// Grid: ((rows+31)/32, 1, 1), Threadgroup: (128, 1, 1)
 kernel void eos_rmoe_q4_matvec_b4(
         device const uint *weight [[buffer(0)]],
         device const float *input [[buffer(1)]],
@@ -2094,9 +2105,108 @@ kernel void eos_rmoe_q4_matvec_b4(
         constant Q4MatVecParams &p [[buffer(3)]],
         uint tid [[thread_index_in_threadgroup]],
         uint2 tgid [[threadgroup_position_in_grid]]) {
-    threadgroup half shX[8 * 64];
-    threadgroup half shW[4 * 512];
-    q4_gemm_mm_impl<8u>(weight, input, output, p, shX, shW, tid, tgid);
+    threadgroup half shX[2][64 * 8];
+    threadgroup half shW[2][4 * 512];
+
+    uint warp = tid >> 5;
+    uint lane = tid & 31;
+    uint rowBase = tgid.x * 32u + warp * 8u;
+    uint rLocal = lane >> 2;
+    uint cPair = lane & 3;
+    uint row = rowBase + rLocal;
+    bool validRow = row < p.rows;
+
+    uint wordsPerRow = p.cols >> 3;
+    uint groupsPerRow = p.cols >> 6;
+    device const uint2 *packedRow2 = reinterpret_cast<device const uint2 *>(weight + size_t(validRow ? row : 0u) * wordsPerRow);
+    device const float *scalesRow = reinterpret_cast<device const float *>(weight + size_t(p.rows) * wordsPerRow)
+                                  + size_t(validRow ? row : 0u) * groupsPerRow;
+    device const float4 *xBase4 = reinterpret_cast<device const float4 *>(input + p.inputOffsetWords);
+    uint stride4 = p.cols >> 2;
+
+    uint t0 = tid >> 4;
+    uint v4 = tid & 15;
+    uint kv = v4 << 2;
+    uint toks = p.tokens;
+    uint nTiles = p.cols >> 6;
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    if (nTiles > 0u) {
+        // Prologue: fill stage 0
+        half4 xv = (t0 < toks) ? half4(xBase4[size_t(t0) * stride4 + v4]) : half4(0.0h);
+        shX[0][(kv + 0u) * 8u + t0] = xv.x;
+        shX[0][(kv + 1u) * 8u + t0] = xv.y;
+        shX[0][(kv + 2u) * 8u + t0] = xv.z;
+        shX[0][(kv + 3u) * 8u + t0] = xv.w;
+        uint2 q2 = validRow ? packedRow2[cPair] : uint2(0u);
+        half sc = validRow ? half(scalesRow[0]) : 0.0h;
+        uchar4 b0 = as_type<uchar4>(q2.x), b1 = as_type<uchar4>(q2.y);
+        half4 lo0 = (half4(b0 & uchar4(15)) - 8.0h) * sc;
+        half4 hi0 = (half4(b0 >> 4) - 8.0h) * sc;
+        half4 lo1 = (half4(b1 & uchar4(15)) - 8.0h) * sc;
+        half4 hi1 = (half4(b1 >> 4) - 8.0h) * sc;
+        threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(shW[0] + warp * 512u + rLocal * 64u + cPair * 16u);
+        dstW4[0] = half4(lo0.x, hi0.x, lo0.y, hi0.y);
+        dstW4[1] = half4(lo0.z, hi0.z, lo0.w, hi0.w);
+        dstW4[2] = half4(lo1.x, hi1.x, lo1.y, hi1.y);
+        dstW4[3] = half4(lo1.z, hi1.z, lo1.w, hi1.w);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint tile = 0u; tile < nTiles; ++tile) {
+            uint cur = tile & 1u;
+            uint nxt = cur ^ 1u;
+            bool hasNext = (tile + 1u) < nTiles;
+            uint2 q2n = uint2(0u);
+            half scn = 0.0h;
+            half4 xvn = half4(0.0h);
+            if (hasNext) {
+                uint nk = (tile + 1u) << 6;
+                uint nk4 = nk >> 2;
+                q2n = validRow ? packedRow2[(nk >> 4) + cPair] : uint2(0u);
+                scn = validRow ? half(scalesRow[tile + 1u]) : 0.0h;
+                xvn = (t0 < toks) ? half4(xBase4[size_t(t0) * stride4 + nk4 + v4]) : half4(0.0h);
+            }
+            threadgroup half *curW = shW[cur] + warp * 512u;
+            threadgroup half *curX = shX[cur];
+            #pragma unroll
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_half8x8 mW, mX;
+                simdgroup_load(mW, curW + kk, 64u);
+                simdgroup_load(mX, curX + kk * 8u, 8u);
+                simdgroup_multiply_accumulate(acc, mW, mX, acc);
+            }
+            if (hasNext) {
+                shX[nxt][(kv + 0u) * 8u + t0] = xvn.x;
+                shX[nxt][(kv + 1u) * 8u + t0] = xvn.y;
+                shX[nxt][(kv + 2u) * 8u + t0] = xvn.z;
+                shX[nxt][(kv + 3u) * 8u + t0] = xvn.w;
+                uchar4 nb0 = as_type<uchar4>(q2n.x), nb1 = as_type<uchar4>(q2n.y);
+                half4 nlo0 = (half4(nb0 & uchar4(15)) - 8.0h) * scn;
+                half4 nhi0 = (half4(nb0 >> 4) - 8.0h) * scn;
+                half4 nlo1 = (half4(nb1 & uchar4(15)) - 8.0h) * scn;
+                half4 nhi1 = (half4(nb1 >> 4) - 8.0h) * scn;
+                threadgroup half4 *ndstW4 = reinterpret_cast<threadgroup half4 *>(shW[nxt] + warp * 512u + rLocal * 64u + cPair * 16u);
+                ndstW4[0] = half4(nlo0.x, nhi0.x, nlo0.y, nhi0.y);
+                ndstW4[1] = half4(nlo0.z, nhi0.z, nlo0.w, nhi0.w);
+                ndstW4[2] = half4(nlo1.x, nhi1.x, nlo1.y, nhi1.y);
+                ndstW4[3] = half4(nlo1.z, nhi1.z, nlo1.w, nhi1.w);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    threadgroup float *warpOut = reinterpret_cast<threadgroup float *>(shW[0] + warp * 512u);
+    simdgroup_store(acc, warpOut, 8u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = lane; idx < 64u; idx += 32u) {
+        uint r = idx & 7u;
+        uint t = idx >> 3;
+        uint outRow = rowBase + r;
+        if (outRow < p.rows && t < toks) {
+            output[p.outputOffsetWords + size_t(t) * p.rows + outRow] = q4_post_act(warpOut[r * 8u + t], p.residualActInvStreams);
+        }
+    }
 }
 
 kernel void eos_rmoe_q4_matvec_b8(

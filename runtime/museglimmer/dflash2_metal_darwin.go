@@ -37,6 +37,10 @@ typedef struct {
     int ownsQueue;
     void *pBF16, *pNVFP4, *pRMSNorm, *pConv, *pResAdd, *pSwiGLU, *pCopy, *pGQA, *pTopK1, *pTopK2;
     void *pF32ToF16, *pNVFP4MMA, *pGateUpMMA, *pTopK1MMA, *pKCacheF16, *pKNormRoPEBlk, *pGQACtx;
+    void *pPackTapsF16, *pPrepareBlock, *pRMSNormH, *pConvH;
+    void *pNVFP4B8LUT, *pQKVB8LUT, *pGateUpB8LUT, *pBF16B8H, *pTopK1LUT, *pTopK2Par, *pNVFP4B32MMA;
+    void *pQKVB8MMA, *pGateUpB8MMAH, *pTopK1MMAFast, *pNVFP4B8K32MMA;
+    void *pNVFP4B8K64NoSO;
     void *lmCodes, *lmScales;
     float lmScale2;
     uint32_t vocab;
@@ -47,7 +51,7 @@ typedef struct {
     int hasHiddenNorm, hasNormW;
 
     gmd_nvfp4 fc;
-    void *hiddenNorm, *normW;
+    void *hiddenNorm, *normW, *dMask;
     gmd_bf16 hiddenProj;
     gmd_layer* layers;
 
@@ -66,6 +70,31 @@ static char* gmd_strdup(NSString* s) {
 
 static void gmd_release(void* p) {
     if (p) (void)(__bridge_transfer id)p;
+}
+
+static void* gmd_test_default_device(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        return dev ? (__bridge_retained void*)dev : NULL;
+    }
+}
+
+static void* gmd_test_new_queue(void* devPtr) {
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)devPtr;
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        return q ? (__bridge_retained void*)q : NULL;
+    }
+}
+
+static void* gmd_test_alloc_shared(void* devPtr, size_t n, const void* src) {
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)devPtr;
+        id<MTLBuffer> b = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+        if (!b) return NULL;
+        if (src) memcpy([b contents], src, n);
+        return (__bridge_retained void*)b;
+    }
 }
 
 static void* gmd_alloc_buf(id<MTLDevice> dev, size_t n, const void* src, uint64_t* total) {
@@ -143,30 +172,44 @@ static gmd_engine* gmd_init(void* devPtr, void* queuePtr, void* lmCodes, void* l
         e->topK = topK;
         e->maxBlock = maxBlock;
         e->ctxWindow = ctxWindow > 0u ? ctxWindow : 2048u;
-        e->maxIngest = maxIngest > 0u ? maxIngest : 16u;
-        e->lmBlocks = vocab > 256u ? 160u : (vocab + 3u) / 4u;
+        e->maxIngest = maxIngest > 0u ? maxIngest : 64u;
+        e->lmBlocks = vocab > 2560u ? 320u : (vocab + 7u) / 8u;
         if (e->lmBlocks == 0u) e->lmBlocks = 1u;
         e->nLayers = nLayers;
         e->eps = eps;
         e->theta = theta;
         e->layers = (gmd_layer*)calloc(nLayers, sizeof(gmd_layer));
 
-        const char* names[17] = {
+        const char* names[33] = {
             "dflash_metal_bf16_gemm_f32", "dflash_metal_nvfp4_gemm_f32", "dflash_metal_rmsnorm_f32",
             "dflash_metal_dynamic_conv_f32", "dflash_metal_res_add_f32", "dflash_metal_swiglu_f32",
             "dflash_metal_copy_f32", "dflash_metal_noncausal_gqa_f32", "dflash_metal_lmhead_topk_s1",
             "dflash_metal_lmhead_topk_s2", "dflash_metal_f32_to_f16", "dflash_metal_nvfp4_gemm_mma",
             "dflash_metal_nvfp4_gate_up_swiglu_mma", "dflash_metal_lmhead_topk_s1_mma",
             "dflash_metal_k_norm_rope_cache_f16", "dflash_metal_k_norm_rope_blk_f32",
-            "dflash_metal_noncausal_gqa_ctx_f32"
+            "dflash_metal_noncausal_gqa_ctx_f32",
+            "dflash_metal_pack_taps_f16", "dflash_metal_prepare_block_f32",
+            "dflash_metal_rmsnorm_f32_h", "dflash_metal_dynamic_conv_f32_h",
+            "dflash_metal_nvfp4_gemm_b8_lut", "dflash_metal_nvfp4_qkv_b8_lut",
+            "dflash_metal_nvfp4_gate_up_swiglu_b8_lut", "dflash_metal_bf16_gemm_b8_h",
+            "dflash_metal_lmhead_topk_s1_lut", "dflash_metal_lmhead_topk_s2_par",
+            "dflash_metal_nvfp4_gemm_b32_mma",
+            "dflash_metal_nvfp4_qkv_b8_mma", "dflash_metal_nvfp4_gate_up_swiglu_b8_mma_h",
+            "dflash_metal_lmhead_topk_s1_mma_fast", "dflash_metal_nvfp4_gemm_b8_k32_mma",
+            "dflash_metal_nvfp4_gemm_b8_k64_mma_noso"
         };
-        void** pipes[17] = {
+        void** pipes[33] = {
             &e->pBF16, &e->pNVFP4, &e->pRMSNorm, &e->pConv, &e->pResAdd,
             &e->pSwiGLU, &e->pCopy, &e->pGQA, &e->pTopK1, &e->pTopK2,
             &e->pF32ToF16, &e->pNVFP4MMA, &e->pGateUpMMA, &e->pTopK1MMA,
-            &e->pKCacheF16, &e->pKNormRoPEBlk, &e->pGQACtx
+            &e->pKCacheF16, &e->pKNormRoPEBlk, &e->pGQACtx,
+            &e->pPackTapsF16, &e->pPrepareBlock, &e->pRMSNormH, &e->pConvH,
+            &e->pNVFP4B8LUT, &e->pQKVB8LUT, &e->pGateUpB8LUT, &e->pBF16B8H,
+            &e->pTopK1LUT, &e->pTopK2Par, &e->pNVFP4B32MMA,
+            &e->pQKVB8MMA, &e->pGateUpB8MMAH, &e->pTopK1MMAFast, &e->pNVFP4B8K32MMA,
+            &e->pNVFP4B8K64NoSO
         };
-        for (int i = 0; i < 17; i++) {
+        for (int i = 0; i < 33; i++) {
             *pipes[i] = gmd_make_pipe(dev, lib, names[i], errOut);
             if (!*pipes[i]) return NULL;
         }
@@ -217,6 +260,8 @@ static gmd_engine* gmd_init(void* devPtr, void* queuePtr, void* lmCodes, void* l
         e->dTopS1I  = gmd_alloc_buf(dev, (size_t)B * e->lmBlocks * topK * 4, NULL, &e->metalBytes);
         e->dTopV    = gmd_alloc_buf(dev, (size_t)B * topK * 4, NULL, &e->metalBytes);
         e->dTopI    = gmd_alloc_buf(dev, (size_t)B * topK * 4, NULL, &e->metalBytes);
+        e->dMask    = gmd_alloc_buf(dev, (size_t)hidden * 4, NULL, &e->metalBytes);
+        void* bufs_dummy = NULL; (void)bufs_dummy;
         return e;
     }
 }
@@ -225,7 +270,7 @@ static void gmd_free(gmd_engine* e) {
     if (!e) return;
     @autoreleasepool {
         gmd_release(e->fc.codes); gmd_release(e->fc.scales);
-        gmd_release(e->hiddenNorm); gmd_release(e->normW);
+        gmd_release(e->hiddenNorm); gmd_release(e->normW); gmd_release(e->dMask);
         gmd_release(e->hiddenProj.ptr);
         if (e->layers) {
             for (uint32_t i = 0; i < e->nLayers; i++) {
@@ -247,13 +292,18 @@ static void gmd_free(gmd_engine* e) {
             e->dTopS1V, e->dTopS1I, e->dTopV, e->dTopI
         };
         for (int i = 0; i < 24; i++) gmd_release(bufs[i]);
-        void* pipes[17] = {
+        void* pipes[33] = {
             e->pBF16, e->pNVFP4, e->pRMSNorm, e->pConv, e->pResAdd,
             e->pSwiGLU, e->pCopy, e->pGQA, e->pTopK1, e->pTopK2,
             e->pF32ToF16, e->pNVFP4MMA, e->pGateUpMMA, e->pTopK1MMA,
-            e->pKCacheF16, e->pKNormRoPEBlk, e->pGQACtx
+            e->pKCacheF16, e->pKNormRoPEBlk, e->pGQACtx,
+            e->pPackTapsF16, e->pPrepareBlock, e->pRMSNormH, e->pConvH,
+            e->pNVFP4B8LUT, e->pQKVB8LUT, e->pGateUpB8LUT, e->pBF16B8H,
+            e->pTopK1LUT, e->pTopK2Par, e->pNVFP4B32MMA,
+            e->pQKVB8MMA, e->pGateUpB8MMAH, e->pTopK1MMAFast, e->pNVFP4B8K32MMA,
+            e->pNVFP4B8K64NoSO
         };
-        for (int i = 0; i < 17; i++) gmd_release(pipes[i]);
+        for (int i = 0; i < 33; i++) gmd_release(pipes[i]);
         gmd_release(e->queue);
         gmd_release(e->dev);
         free(e);
@@ -407,12 +457,251 @@ static void gmd_enc_swiglu(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void
     [enc dispatchThreadgroups:MTLSizeMake((n + 127u) / 128u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-// Encodes context ingest (nNew <= maxIngest rows) into the per-layer FP16 ring KV cache.
-static int gmd_ingest_context(gmd_engine* e, const float* concat, uint32_t ctxStart, uint32_t nNew, char** errOut) {
+static void gmd_set_mask(gmd_engine* e, const float* mask, uint32_t n) {
+    if (!e || !e->dMask || !mask || n != e->hidden) return;
+    memcpy([(__bridge id<MTLBuffer>)e->dMask contents], mask, (size_t)n * 4);
+}
+
+static void gmd_enc_pack_taps_f16(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t nRows) {
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPackTapsF16];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dTaps offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:1];
+    [enc setBytes:&e->nTaps length:4 atIndex:2];
+    [enc setBytes:&capRows length:4 atIndex:3];
+    [enc setBytes:&startRow length:4 atIndex:4];
+    [enc setBytes:&nRows length:4 atIndex:5];
+    [enc setBytes:&e->hidden length:4 atIndex:6];
+    uint32_t total = nRows * e->nTaps * e->hidden;
+    [enc dispatchThreadgroups:MTLSizeMake((total + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void gmd_enc_prepare_block(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void* dAnchor, uint32_t count) {
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPrepareBlock];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dAnchor offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dMask offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBlockX offset:0 atIndex:2];
+    [enc setBytes:&e->hidden length:4 atIndex:3];
+    [enc setBytes:&count length:4 atIndex:4];
+    uint32_t total = (count + 1u) * e->hidden;
+    [enc dispatchThreadgroups:MTLSizeMake((total + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void gmd_enc_rmsnorm_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void* x, size_t xOff, void* w, void* y, void* yH, uint32_t batch, uint32_t writeH) {
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormH];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)yH offset:0 atIndex:3];
+    [enc setBytes:&e->hidden length:4 atIndex:4];
+    [enc setBytes:&batch length:4 atIndex:5];
+    [enc setBytes:&e->eps length:4 atIndex:6];
+    [enc setBytes:&writeH length:4 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(batch, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void gmd_enc_conv_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void* x, void* base, void* delta, void* out, void* outH, uint32_t batch, uint32_t side, uint32_t writeH) {
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pConvH];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)base offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)delta offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)outH offset:0 atIndex:4];
+    [enc setBytes:&batch length:4 atIndex:5];
+    [enc setBytes:&e->hidden length:4 atIndex:6];
+    [enc setBytes:&e->convG length:4 atIndex:7];
+    [enc setBytes:&e->convK length:4 atIndex:8];
+    [enc setBytes:&side length:4 atIndex:9];
+    [enc setBytes:&writeH length:4 atIndex:10];
+    uint32_t n = batch * e->hidden;
+    [enc dispatchThreadgroups:MTLSizeMake((n + 127u) / 128u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+// NVFP4 GEMM reading pre-converted half activations xH directly (zero f32_to_f16 dispatch!).
+static void gmd_enc_nvfp4_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, gmd_nvfp4 w, void* xH, void* y, size_t yOff, uint32_t batch) {
+    if ((w.cols & 63u) == 0u && batch > 8u && e->pNVFP4B32MMA) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pNVFP4B32MMA];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w.codes offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w.scales offset:0 atIndex:1];
+        [enc setBytes:&w.scale2 length:4 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)y offset:yOff atIndex:4];
+        [enc setBytes:&w.rows length:4 atIndex:5];
+        [enc setBytes:&w.cols length:4 atIndex:6];
+        [enc setBytes:&batch length:4 atIndex:7];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((w.rows + 63u) / 64u, (batch + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if ((w.cols & 15u) == 0u && batch == 1u && e->pNVFP4B8LUT) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pNVFP4B8LUT];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w.codes offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w.scales offset:0 atIndex:1];
+        [enc setBytes:&w.scale2 length:4 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)y offset:yOff atIndex:4];
+        [enc setBytes:&w.rows length:4 atIndex:5];
+        [enc setBytes:&w.cols length:4 atIndex:6];
+        [enc setBytes:&batch length:4 atIndex:7];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((w.rows + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if ((w.cols & 63u) == 0u && batch >= 2u && batch <= 8u && e->pNVFP4B8K64NoSO) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pNVFP4B8K64NoSO];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w.codes offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w.scales offset:0 atIndex:1];
+        [enc setBytes:&w.scale2 length:4 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)y offset:yOff atIndex:4];
+        [enc setBytes:&w.rows length:4 atIndex:5];
+        [enc setBytes:&w.cols length:4 atIndex:6];
+        [enc setBytes:&batch length:4 atIndex:7];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((w.rows + 63u) / 64u, (batch + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pNVFP4MMA];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w.codes offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w.scales offset:0 atIndex:1];
+    [enc setBytes:&w.scale2 length:4 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)y offset:yOff atIndex:4];
+    [enc setBytes:&w.rows length:4 atIndex:5];
+    [enc setBytes:&w.cols length:4 atIndex:6];
+    [enc setBytes:&batch length:4 atIndex:7];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake((w.rows + 63u) / 64u, (batch + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void gmd_enc_qkv_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, gmd_layer* l, void* xH, uint32_t batch) {
+    if ((l->q.cols & 63u) == 0u && (e->qDim & 63u) == 0u && (e->kvDim & 63u) == 0u && batch >= 2u && batch <= 8u && e->pQKVB8MMA) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVB8MMA];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->q.scales offset:0 atIndex:1];
+        [enc setBytes:&l->q.scale2 length:4 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->k.codes offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->k.scales offset:0 atIndex:4];
+        [enc setBytes:&l->k.scale2 length:4 atIndex:5];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->v.codes offset:0 atIndex:6];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->v.scales offset:0 atIndex:7];
+        [enc setBytes:&l->v.scale2 length:4 atIndex:8];
+        [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:9];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dQ offset:0 atIndex:10];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dK offset:0 atIndex:11];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dV offset:0 atIndex:12];
+        [enc setBytes:&e->qDim length:4 atIndex:13];
+        [enc setBytes:&e->kvDim length:4 atIndex:14];
+        [enc setBytes:&l->q.cols length:4 atIndex:15];
+        [enc setBytes:&batch length:4 atIndex:16];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:17];
+        uint32_t totalRows = e->qDim + 2u * e->kvDim;
+        [enc dispatchThreadgroups:MTLSizeMake(totalRows / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if ((l->q.cols & 15u) == 0u && batch >= 1u && batch <= 8u && e->pQKVB8LUT) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKVB8LUT];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->q.scales offset:0 atIndex:1];
+        [enc setBytes:&l->q.scale2 length:4 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->k.codes offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->k.scales offset:0 atIndex:4];
+        [enc setBytes:&l->k.scale2 length:4 atIndex:5];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->v.codes offset:0 atIndex:6];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->v.scales offset:0 atIndex:7];
+        [enc setBytes:&l->v.scale2 length:4 atIndex:8];
+        [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:9];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dQ offset:0 atIndex:10];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dK offset:0 atIndex:11];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dV offset:0 atIndex:12];
+        [enc setBytes:&e->qDim length:4 atIndex:13];
+        [enc setBytes:&e->kvDim length:4 atIndex:14];
+        [enc setBytes:&l->q.cols length:4 atIndex:15];
+        [enc setBytes:&batch length:4 atIndex:16];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:17];
+        uint32_t totalRows = e->qDim + 2u * e->kvDim;
+        [enc dispatchThreadgroups:MTLSizeMake((totalRows + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    gmd_enc_nvfp4_h(enc, e, l->q, xH, e->dQ, 0, batch);
+    gmd_enc_nvfp4_h(enc, e, l->k, xH, e->dK, 0, batch);
+    gmd_enc_nvfp4_h(enc, e, l->v, xH, e->dV, 0, batch);
+}
+
+static void gmd_enc_bf16_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, gmd_bf16 w, void* xH, void* y, size_t yOff, uint32_t batch) {
+    if ((w.cols & 3u) == 0u && batch >= 1u && batch <= 8u && e->pBF16B8H) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pBF16B8H];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w.ptr offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)y offset:yOff atIndex:2];
+        [enc setBytes:&w.rows length:4 atIndex:3];
+        [enc setBytes:&w.cols length:4 atIndex:4];
+        [enc setBytes:&batch length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((w.rows + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pBF16];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w.ptr offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dNormY offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)y offset:yOff atIndex:2];
+    [enc setBytes:&w.rows length:4 atIndex:3];
+    [enc setBytes:&w.cols length:4 atIndex:4];
+    [enc setBytes:&batch length:4 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((w.rows + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void gmd_enc_gate_up_swiglu_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, gmd_nvfp4 gW, gmd_nvfp4 uW, void* xH, void* outH, uint32_t batch) {
+    if ((gW.cols & 63u) == 0u && batch >= 2u && e->pGateUpB8MMAH) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpB8MMAH];
+        [enc setBuffer:(__bridge id<MTLBuffer>)gW.codes offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)gW.scales offset:0 atIndex:1];
+        [enc setBytes:&gW.scale2 length:4 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)uW.codes offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)uW.scales offset:0 atIndex:4];
+        [enc setBytes:&uW.scale2 length:4 atIndex:5];
+        [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:6];
+        [enc setBuffer:(__bridge id<MTLBuffer>)outH offset:0 atIndex:7];
+        [enc setBytes:&e->inter length:4 atIndex:8];
+        [enc setBytes:&gW.cols length:4 atIndex:9];
+        [enc setBytes:&batch length:4 atIndex:10];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake((e->inter + 31u) / 32u, (batch + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if ((gW.cols & 15u) == 0u && batch >= 1u && batch <= 8u && e->pGateUpB8LUT) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpB8LUT];
+        [enc setBuffer:(__bridge id<MTLBuffer>)gW.codes offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)gW.scales offset:0 atIndex:1];
+        [enc setBytes:&gW.scale2 length:4 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)uW.codes offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)uW.scales offset:0 atIndex:4];
+        [enc setBytes:&uW.scale2 length:4 atIndex:5];
+        [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:6];
+        [enc setBuffer:(__bridge id<MTLBuffer>)outH offset:0 atIndex:7];
+        [enc setBytes:&e->inter length:4 atIndex:8];
+        [enc setBytes:&gW.cols length:4 atIndex:9];
+        [enc setBytes:&batch length:4 atIndex:10];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake((e->inter + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    gmd_enc_gate_up_swiglu(enc, e, gW, uW, e->dNormY, e->dGate, batch);
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pF32ToF16];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dGate offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)outH offset:0 atIndex:1];
+    uint32_t n = batch * e->inter;
+    [enc setBytes:&n length:4 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// Encodes context ingest (nNew <= maxIngest rows) from host concat OR zero-copy device dTaps
+// into the per-layer FP16 ring KV cache with zero intermediate f32_to_f16 dispatches.
+static int gmd_ingest_context_impl(gmd_engine* e, const float* concat, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t ctxStart, uint32_t nNew, char** errOut) {
     if (nNew == 0u) return 0;
     @autoreleasepool {
         uint32_t h = e->hidden;
-        memcpy([(__bridge id<MTLBuffer>)e->dConcat contents], concat, (size_t)nNew * e->nTaps * h * 4);
+        if (!dTaps) {
+            memcpy([(__bridge id<MTLBuffer>)e->dConcat contents], concat, (size_t)nNew * e->nTaps * h * 4);
+        }
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)e->queue;
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -420,12 +709,30 @@ static int gmd_ingest_context(gmd_engine* e, const float* concat, uint32_t ctxSt
             if (errOut) *errOut = strdup("failed to create Metal command buffer");
             return 1;
         }
-        gmd_enc_nvfp4(enc, e, e->fc, e->dConcat, 0, e->dContext, 0, nNew);
-        if (e->hasHiddenNorm) gmd_enc_rmsnorm(enc, e, e->dContext, 0, e->hiddenNorm, e->dContext, nNew);
+        if (dTaps) {
+            gmd_enc_pack_taps_f16(enc, e, dTaps, capRows, startRow, nNew);
+        } else {
+            gmd_enc_f32_to_f16(enc, e, e->dConcat, 0, nNew * e->nTaps * h);
+        }
+        if ((e->fc.cols & 15u) == 0u) {
+            gmd_enc_nvfp4_h(enc, e, e->fc, e->dXH, e->dContext, 0, nNew);
+        } else {
+            gmd_enc_nvfp4(enc, e, e->fc, e->dConcat, 0, e->dContext, 0, nNew);
+        }
+        if (e->hasHiddenNorm) {
+            gmd_enc_rmsnorm_h(enc, e, e->dContext, 0, e->hiddenNorm, e->dContext, e->dXH, nNew, 1u);
+        } else {
+            gmd_enc_f32_to_f16(enc, e, e->dContext, 0, nNew * h);
+        }
         for (uint32_t li = 0; li < e->nLayers; li++) {
             gmd_layer* l = &e->layers[li];
-            gmd_enc_nvfp4(enc, e, l->k, e->dContext, 0, e->dKNew, 0, nNew);
-            gmd_enc_nvfp4(enc, e, l->v, e->dContext, 0, e->dVNew, 0, nNew);
+            if ((l->k.cols & 15u) == 0u) {
+                gmd_enc_nvfp4_h(enc, e, l->k, e->dXH, e->dKNew, 0, nNew);
+                gmd_enc_nvfp4_h(enc, e, l->v, e->dXH, e->dVNew, 0, nNew);
+            } else {
+                gmd_enc_nvfp4(enc, e, l->k, e->dContext, 0, e->dKNew, 0, nNew);
+                gmd_enc_nvfp4(enc, e, l->v, e->dContext, 0, e->dVNew, 0, nNew);
+            }
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pKCacheF16];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dKNew offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dVNew offset:0 atIndex:1];
@@ -452,19 +759,30 @@ static int gmd_ingest_context(gmd_engine* e, const float* concat, uint32_t ctxSt
     }
 }
 
-// Encodes optional new context KV append + all 5 DFlash-2 layers + final norm +
-// hiddenProj + batched LM-head top-K (MMA) into ONE MTLCommandBuffer.
-static int gmd_run_draft_ctx(gmd_engine* e, const float* concat, uint32_t ctxStart, uint32_t nNew,
-    const float* blockIn, uint32_t count, float* topVOut, int32_t* topIOut, float* zOut, char** errOut)
+static int gmd_ingest_context(gmd_engine* e, const float* concat, uint32_t ctxStart, uint32_t nNew, char** errOut) {
+    return gmd_ingest_context_impl(e, concat, NULL, 0u, 0u, ctxStart, nNew, errOut);
+}
+
+static int gmd_ingest_context_device(gmd_engine* e, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t ctxStart, uint32_t nNew, char** errOut) {
+    return gmd_ingest_context_impl(e, NULL, dTaps, capRows, startRow, ctxStart, nNew, errOut);
+}
+
+// Encodes optional new context KV append (host or zero-copy device taps) + all 5 DFlash-2 layers
+// + final norm + hiddenProj + batched LM-head top-K into ONE MTLCommandBuffer.
+static int gmd_run_draft_ctx_impl(gmd_engine* e, const float* concat, void* dTaps, uint32_t capRows, uint32_t startRow,
+    uint32_t ctxStart, uint32_t nNew, const float* blockIn, void* dAnchor, uint32_t count,
+    float* topVOut, int32_t* topIOut, float* zOut, char** errOut)
 {
     @autoreleasepool {
         uint32_t B = count + 1u;
         uint32_t h = e->hidden;
         uint32_t totalCtx = ctxStart + nNew;
-        if (nNew > 0u) {
+        if (nNew > 0u && !dTaps) {
             memcpy([(__bridge id<MTLBuffer>)e->dConcat contents], concat, (size_t)nNew * e->nTaps * h * 4);
         }
-        memcpy([(__bridge id<MTLBuffer>)e->dBlockX contents], blockIn, (size_t)B * h * 4);
+        if (!dAnchor) {
+            memcpy([(__bridge id<MTLBuffer>)e->dBlockX contents], blockIn, (size_t)B * h * 4);
+        }
 
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)e->queue;
         id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -474,16 +792,39 @@ static int gmd_run_draft_ctx(gmd_engine* e, const float* concat, uint32_t ctxSta
             return 1;
         }
 
-        if (nNew > 0u) {
-            gmd_enc_nvfp4(enc, e, e->fc, e->dConcat, 0, e->dContext, 0, nNew);
-            if (e->hasHiddenNorm) gmd_enc_rmsnorm(enc, e, e->dContext, 0, e->hiddenNorm, e->dContext, nNew);
+        if (dAnchor) {
+            gmd_enc_prepare_block(enc, e, dAnchor, count);
         }
 
-        for (uint32_t li = 0; li < e->nLayers; li++) {
-            gmd_layer* l = &e->layers[li];
-            if (nNew > 0u) {
-                gmd_enc_nvfp4(enc, e, l->k, e->dContext, 0, e->dKNew, 0, nNew);
-                gmd_enc_nvfp4(enc, e, l->v, e->dContext, 0, e->dVNew, 0, nNew);
+        if (nNew > 0u) {
+            if (dTaps) {
+                gmd_enc_pack_taps_f16(enc, e, dTaps, capRows, startRow, nNew);
+            } else {
+                gmd_enc_f32_to_f16(enc, e, e->dConcat, 0, nNew * e->nTaps * h);
+            }
+            if ((e->fc.cols & 15u) == 0u) {
+                gmd_enc_nvfp4_h(enc, e, e->fc, e->dXH, e->dContext, 0, nNew);
+            } else {
+                gmd_enc_nvfp4(enc, e, e->fc, e->dConcat, 0, e->dContext, 0, nNew);
+            }
+            if (e->hasHiddenNorm) {
+                gmd_enc_rmsnorm_h(enc, e, e->dContext, 0, e->hiddenNorm, e->dContext, e->dXH, nNew, 1u);
+            } else {
+                gmd_enc_f32_to_f16(enc, e, e->dContext, 0, nNew * h);
+            }
+        }
+
+        // Phase 1: ingest new context K/V for all layers while dXH holds half(dContext).
+        if (nNew > 0u) {
+            for (uint32_t li = 0; li < e->nLayers; li++) {
+                gmd_layer* l = &e->layers[li];
+                if ((l->k.cols & 15u) == 0u) {
+                    gmd_enc_nvfp4_h(enc, e, l->k, e->dXH, e->dKNew, 0, nNew);
+                    gmd_enc_nvfp4_h(enc, e, l->v, e->dXH, e->dVNew, 0, nNew);
+                } else {
+                    gmd_enc_nvfp4(enc, e, l->k, e->dContext, 0, e->dKNew, 0, nNew);
+                    gmd_enc_nvfp4(enc, e, l->v, e->dContext, 0, e->dVNew, 0, nNew);
+                }
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pKCacheF16];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dKNew offset:0 atIndex:0];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dVNew offset:0 atIndex:1];
@@ -499,17 +840,17 @@ static int gmd_run_draft_ctx(gmd_engine* e, const float* concat, uint32_t ctxSta
                 [enc setBytes:&e->ctxWindow length:4 atIndex:11];
                 [enc dispatchThreadgroups:MTLSizeMake(e->nKV, nNew, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
+        }
 
-            gmd_enc_rmsnorm(enc, e, e->dBlockX, 0, l->inputNorm, e->dNormY, B);
-            void* attnIn = e->dNormY;
+        // Phase 2: draft block through all layers using fused half2 LUT256 kernels.
+        for (uint32_t li = 0; li < e->nLayers; li++) {
+            gmd_layer* l = &e->layers[li];
+            gmd_enc_rmsnorm_h(enc, e, e->dBlockX, 0, l->inputNorm, e->dNormY, e->dXH, B, 1u);
             if (l->hasAttnConv) {
-                gmd_enc_bf16(enc, e, l->attnConvProj, e->dNormY, 0, e->dDelta, 0, B);
-                gmd_enc_conv(enc, e, e->dNormY, l->attnConvBase, e->dDelta, e->dConvOut, B, 0u);
-                attnIn = e->dConvOut;
+                gmd_enc_bf16_h(enc, e, l->attnConvProj, e->dXH, e->dDelta, 0, B);
+                gmd_enc_conv_h(enc, e, e->dNormY, l->attnConvBase, e->dDelta, e->dConvOut, e->dXH, B, 0u, 1u);
             }
-            gmd_enc_nvfp4(enc, e, l->q, attnIn, 0, e->dQ, 0, B);
-            gmd_enc_nvfp4(enc, e, l->k, attnIn, 0, e->dK, 0, B);
-            gmd_enc_nvfp4(enc, e, l->v, attnIn, 0, e->dV, 0, B);
+            gmd_enc_qkv_h(enc, e, l, e->dXH, B);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pKNormRoPEBlk];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dK offset:0 atIndex:0];
@@ -540,47 +881,47 @@ static int gmd_run_draft_ctx(gmd_engine* e, const float* concat, uint32_t ctxSta
             [enc setBytes:&B length:4 atIndex:14];
             [enc dispatchThreadgroups:MTLSizeMake(e->nQ, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            gmd_enc_nvfp4(enc, e, l->o, e->dAttn, 0, e->dO, 0, B);
+            gmd_enc_f32_to_f16(enc, e, e->dAttn, 0, B * e->qDim);
+            gmd_enc_nvfp4_h(enc, e, l->o, e->dXH, e->dO, 0, B);
             void* attnOut = e->dO;
             if (l->hasAttnConv) {
-                gmd_enc_conv(enc, e, e->dO, l->attnConvBase, e->dDelta, e->dConvOut, B, 1u);
+                gmd_enc_conv_h(enc, e, e->dO, l->attnConvBase, e->dDelta, e->dConvOut, e->dXH, B, 1u, 0u);
                 attnOut = e->dConvOut;
             }
             gmd_enc_res(enc, e, e->dBlockX, attnOut, B * h);
 
-            gmd_enc_rmsnorm(enc, e, e->dBlockX, 0, l->postNorm, e->dNormY, B);
-            void* mlpIn = e->dNormY;
+            gmd_enc_rmsnorm_h(enc, e, e->dBlockX, 0, l->postNorm, e->dNormY, e->dXH, B, 1u);
             if (l->hasMlpConv) {
-                gmd_enc_bf16(enc, e, l->mlpConvProj, e->dNormY, 0, e->dDelta, 0, B);
-                gmd_enc_conv(enc, e, e->dNormY, l->mlpConvBase, e->dDelta, e->dConvOut, B, 0u);
-                mlpIn = e->dConvOut;
+                gmd_enc_bf16_h(enc, e, l->mlpConvProj, e->dXH, e->dDelta, 0, B);
+                gmd_enc_conv_h(enc, e, e->dNormY, l->mlpConvBase, e->dDelta, e->dConvOut, e->dXH, B, 0u, 1u);
             }
-            gmd_enc_gate_up_swiglu(enc, e, l->gate, l->up, mlpIn, e->dGate, B);
-            gmd_enc_nvfp4(enc, e, l->down, e->dGate, 0, e->dDown, 0, B);
+            // Write half SwiGLU activation directly into dGate (sized B*inter*4 >= B*inter*2).
+            gmd_enc_gate_up_swiglu_h(enc, e, l->gate, l->up, e->dXH, e->dGate, B);
+            gmd_enc_nvfp4_h(enc, e, l->down, e->dGate, e->dDown, 0, B);
             void* mlpOut = e->dDown;
             if (l->hasMlpConv) {
-                gmd_enc_conv(enc, e, e->dDown, l->mlpConvBase, e->dDelta, e->dConvOut, B, 1u);
+                gmd_enc_conv_h(enc, e, e->dDown, l->mlpConvBase, e->dDelta, e->dConvOut, e->dXH, B, 1u, 0u);
                 mlpOut = e->dConvOut;
             }
             gmd_enc_res(enc, e, e->dBlockX, mlpOut, B * h);
         }
 
         if (e->hasNormW) {
-            gmd_enc_rmsnorm(enc, e, e->dBlockX, (size_t)h * 4, e->normW, e->dNormY, count);
+            gmd_enc_rmsnorm_h(enc, e, e->dBlockX, (size_t)h * 4, e->normW, e->dNormY, e->dXH, count, 1u);
         } else {
             gmd_enc_copy(enc, e, e->dNormY, 0, e->dBlockX, (size_t)h * 4, count * h);
+            gmd_enc_f32_to_f16(enc, e, e->dNormY, 0, count * h);
         }
         if (e->rank > 0u) {
-            gmd_enc_bf16(enc, e, e->hiddenProj, e->dNormY, 0, e->dZ, 0, count);
+            gmd_enc_bf16_h(enc, e, e->hiddenProj, e->dXH, e->dZ, 0, count);
         }
 
         uint32_t lmBlocks = e->lmBlocks;
-        if ((e->hidden & 63u) == 0u && count >= 2u && e->pTopK1MMA) {
-            uint32_t tiles = (e->vocab + 63u) / 64u;
-            if (tiles < lmBlocks) lmBlocks = tiles;
+        if ((e->hidden & 63u) == 0u && count >= 2u && count <= 8u && e->pTopK1MMAFast) {
+            uint32_t maxB = (e->vocab + 63u) / 64u;
+            if (maxB < lmBlocks) lmBlocks = maxB;
             if (lmBlocks == 0u) lmBlocks = 1u;
-            gmd_enc_f32_to_f16(enc, e, e->dNormY, 0, count * e->hidden);
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK1MMA];
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK1MMAFast];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->lmCodes offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->lmScales offset:0 atIndex:1];
             [enc setBytes:&e->lmScale2 length:4 atIndex:2];
@@ -594,6 +935,24 @@ static int gmd_run_draft_ctx(gmd_engine* e, const float* concat, uint32_t ctxSta
             [enc setBytes:&lmBlocks length:4 atIndex:10];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(lmBlocks, (count + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if ((e->hidden & 15u) == 0u && count >= 1u && count <= 8u && e->pTopK1LUT) {
+            uint32_t maxB = (e->vocab + 7u) / 8u;
+            if (maxB < lmBlocks) lmBlocks = maxB;
+            if (lmBlocks == 0u) lmBlocks = 1u;
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK1LUT];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmCodes offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmScales offset:0 atIndex:1];
+            [enc setBytes:&e->lmScale2 length:4 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1V offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1I offset:0 atIndex:5];
+            [enc setBytes:&e->vocab length:4 atIndex:6];
+            [enc setBytes:&e->hidden length:4 atIndex:7];
+            [enc setBytes:&count length:4 atIndex:8];
+            [enc setBytes:&e->topK length:4 atIndex:9];
+            [enc setBytes:&lmBlocks length:4 atIndex:10];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(lmBlocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK1];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->lmCodes offset:0 atIndex:0];
@@ -610,7 +969,7 @@ static int gmd_run_draft_ctx(gmd_engine* e, const float* concat, uint32_t ctxSta
             [enc dispatchThreadgroups:MTLSizeMake(lmBlocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
 
-        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK2];
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK2Par];
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1V offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1I offset:0 atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopV offset:0 atIndex:2];
@@ -635,6 +994,143 @@ static int gmd_run_draft_ctx(gmd_engine* e, const float* concat, uint32_t ctxSta
         return 0;
     }
 }
+
+static int gmd_run_draft_ctx(gmd_engine* e, const float* concat, uint32_t ctxStart, uint32_t nNew,
+    const float* blockIn, uint32_t count, float* topVOut, int32_t* topIOut, float* zOut, char** errOut)
+{
+    return gmd_run_draft_ctx_impl(e, concat, NULL, 0u, 0u, ctxStart, nNew, blockIn, NULL, count, topVOut, topIOut, zOut, errOut);
+}
+
+static int gmd_run_draft_ctx_device(gmd_engine* e, void* dTaps, uint32_t capRows, uint32_t startRow,
+    uint32_t ctxStart, uint32_t nNew, void* dAnchor, uint32_t count,
+    float* topVOut, int32_t* topIOut, float* zOut, char** errOut)
+{
+    return gmd_run_draft_ctx_impl(e, NULL, dTaps, capRows, startRow, ctxStart, nNew, NULL, dAnchor, count, topVOut, topIOut, zOut, errOut);
+}
+
+static double gmd_time_block(id<MTLCommandQueue> q, void (^block)(id<MTLComputeCommandEncoder>)) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        block(enc);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+}
+
+static void gmd_bench_breakdown(gmd_engine* e, uint32_t totalCtx, uint32_t count, int warmup, int iters, double* outMs) {
+    // outMs[10]: 0=qkv, 1=gqa, 2=o, 3=gu, 4=down, 5=normConv, 6=lmS1, 7=lmS2, 8=f16, 9=hiddenProj
+    for (int i = 0; i < 10; i++) outMs[i] = 0.0;
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)e->queue;
+    gmd_layer* l = &e->layers[0];
+    uint32_t B = count + 1u;
+    uint32_t lmBlocks = e->lmBlocks;
+    uint32_t tiles = (e->vocab + 63u) / 64u;
+    if (tiles < lmBlocks) lmBlocks = tiles;
+    if (lmBlocks == 0u) lmBlocks = 1u;
+    for (int it = 0; it < warmup + iters; it++) {
+        int rec = (it >= warmup);
+        double t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            gmd_enc_f32_to_f16(enc, e, e->dNormY, 0, B * e->hidden);
+        });
+        if (rec) outMs[8] += t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            gmd_enc_qkv_h(enc, e, l, e->dXH, B);
+        });
+        if (rec) outMs[0] += t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pKNormRoPEBlk];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dK offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->kNorm offset:0 atIndex:1];
+            [enc setBytes:&e->nKV length:4 atIndex:2];
+            [enc setBytes:&e->headDim length:4 atIndex:3];
+            [enc setBytes:&e->eps length:4 atIndex:4];
+            [enc setBytes:&e->theta length:4 atIndex:5];
+            [enc setBytes:&totalCtx length:4 atIndex:6];
+            [enc setBytes:&B length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(e->nKV, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQACtx];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dQ offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dK offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dV offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->qNorm offset:0 atIndex:5];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dAttn offset:0 atIndex:6];
+            [enc setBytes:&e->nQ length:4 atIndex:7];
+            [enc setBytes:&e->nKV length:4 atIndex:8];
+            [enc setBytes:&e->headDim length:4 atIndex:9];
+            [enc setBytes:&e->eps length:4 atIndex:10];
+            [enc setBytes:&e->theta length:4 atIndex:11];
+            [enc setBytes:&totalCtx length:4 atIndex:12];
+            [enc setBytes:&e->ctxWindow length:4 atIndex:13];
+            [enc setBytes:&B length:4 atIndex:14];
+            [enc dispatchThreadgroups:MTLSizeMake(e->nQ, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+        if (rec) outMs[1] += t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            gmd_enc_f32_to_f16(enc, e, e->dAttn, 0, B * e->qDim);
+            gmd_enc_nvfp4_h(enc, e, l->o, e->dXH, e->dO, 0, B);
+        });
+        if (rec) outMs[2] += t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            gmd_enc_gate_up_swiglu_h(enc, e, l->gate, l->up, e->dXH, e->dGate, B);
+        });
+        if (rec) outMs[3] += t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            gmd_enc_nvfp4_h(enc, e, l->down, e->dGate, e->dDown, 0, B);
+        });
+        if (rec) outMs[4] += t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            gmd_enc_rmsnorm_h(enc, e, e->dBlockX, 0, l->inputNorm, e->dNormY, e->dXH, B, 1u);
+            if (l->hasAttnConv) {
+                gmd_enc_bf16_h(enc, e, l->attnConvProj, e->dXH, e->dDelta, 0, B);
+                gmd_enc_conv_h(enc, e, e->dNormY, l->attnConvBase, e->dDelta, e->dConvOut, e->dXH, B, 0u, 1u);
+                gmd_enc_conv_h(enc, e, e->dO, l->attnConvBase, e->dDelta, e->dConvOut, e->dXH, B, 1u, 0u);
+            }
+            gmd_enc_res(enc, e, e->dBlockX, e->dO, B * e->hidden);
+        });
+        if (rec) outMs[5] += t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK1MMAFast];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmCodes offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmScales offset:0 atIndex:1];
+            [enc setBytes:&e->lmScale2 length:4 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1V offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1I offset:0 atIndex:5];
+            [enc setBytes:&e->vocab length:4 atIndex:6];
+            [enc setBytes:&e->hidden length:4 atIndex:7];
+            [enc setBytes:&count length:4 atIndex:8];
+            [enc setBytes:&e->topK length:4 atIndex:9];
+            [enc setBytes:&lmBlocks length:4 atIndex:10];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(lmBlocks, (count + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+        if (rec) outMs[6] += t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK2Par];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1V offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1I offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopV offset:0 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopI offset:0 atIndex:3];
+            [enc setBytes:&lmBlocks length:4 atIndex:4];
+            [enc setBytes:&count length:4 atIndex:5];
+            [enc setBytes:&e->topK length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+        if (rec) outMs[7] += t;
+        t = gmd_time_block(q, ^(id<MTLComputeCommandEncoder> enc) {
+            if (e->rank > 0u) gmd_enc_bf16_h(enc, e, e->hiddenProj, e->dXH, e->dZ, 0, count);
+        });
+        if (rec) outMs[9] += t;
+    }
+    for (int i = 0; i < 10; i++) outMs[i] /= (double)iters;
+}
+
 */
 import "C"
 
@@ -665,6 +1161,7 @@ type dflash2MetalEngine struct {
 	topVHost   []float32
 	topIHost   []int32
 	zHost      []float32
+	maskSet    bool
 }
 
 func gmdTakeErr(ce *C.char) error {
@@ -718,7 +1215,7 @@ func newDFlash2MetalEngine(device, queue, lmCodes, lmScales unsafe.Pointer, lmSc
 	if ctxWindow < 1 {
 		ctxWindow = 1
 	}
-	const maxIngest = 16
+	const maxIngest = 64
 	eps := float32(c.RMSNormEps)
 	if eps <= 0 {
 		eps = 1e-5
@@ -866,6 +1363,145 @@ func (m *dflash2MetalEngine) IngestContext(tapsByRow [][][]float32) error {
 	return nil
 }
 
+func (m *dflash2MetalEngine) SetMask(mask []float32) {
+	if m == nil || m.eng == nil || len(mask) != m.hidden {
+		return
+	}
+	C.gmd_set_mask(m.eng, (*C.float)(&mask[0]), C.uint32_t(len(mask)))
+	m.maskSet = true
+}
+
+// IngestContextDevice appends committed target tap rows directly from the target
+// engine's Metal tap buffer ([nTaps, capRows, hidden]) into the persistent FP16
+// ring KV cache with zero CPU round-trips.
+func (m *dflash2MetalEngine) IngestContextDevice(dTaps unsafe.Pointer, capRows, startRow, nRows int) error {
+	if m == nil || m.eng == nil {
+		return fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if nRows <= 0 {
+		return nil
+	}
+	if dTaps == nil || capRows <= 0 || startRow < 0 || startRow+nRows > capRows {
+		return fmt.Errorf("dflash2 metal: invalid device tap range [%d..%d) cap=%d", startRow, startRow+nRows, capRows)
+	}
+	if nRows > m.ctxWindow {
+		skip := nRows - m.ctxWindow
+		m.ctxLen += skip
+		startRow += skip
+		nRows = m.ctxWindow
+	}
+	for off := 0; off < nRows; off += m.maxIngest {
+		chunk := min(m.maxIngest, nRows-off)
+		var cerr *C.char
+		rc := C.gmd_ingest_context_device(
+			m.eng, dTaps, C.uint32_t(capRows), C.uint32_t(startRow+off),
+			C.uint32_t(m.ctxLen), C.uint32_t(chunk), &cerr,
+		)
+		if rc != 0 {
+			return gmdTakeErr(cerr)
+		}
+		m.ctxLen += chunk
+	}
+	return nil
+}
+
+// DraftBatchWithDeviceTaps runs optional zero-copy context KV ingest from dTaps
+// plus GPU block preparation from dAnchor [hidden] and cached dMask, all 5 layers,
+// final norm, hiddenProj, and batched LM-head top-K in one MTLCommandBuffer.
+func (m *dflash2MetalEngine) DraftBatchWithDeviceTaps(dAnchor unsafe.Pointer, mask []float32, dTaps unsafe.Pointer, capRows, startRow, nNewRows, prevTok, maxDraft int, outputMultiplier, softcap float32) ([]int, error) {
+	if m == nil || m.eng == nil {
+		return nil, fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if maxDraft <= 0 {
+		return nil, nil
+	}
+	count := min(maxDraft, m.maxBlock-1)
+	if count <= 0 || dAnchor == nil {
+		return nil, fmt.Errorf("dflash2 metal: invalid device draft geometry")
+	}
+	if prevTok < 0 || prevTok >= m.vocab {
+		return nil, fmt.Errorf("dflash2 metal: prevTok %d out of range", prevTok)
+	}
+	if !m.maskSet {
+		if len(mask) != m.hidden {
+			return nil, fmt.Errorf("dflash2 metal: mask len %d != %d", len(mask), m.hidden)
+		}
+		m.SetMask(mask)
+	}
+	if nNewRows > 0 {
+		if dTaps == nil || capRows <= 0 || startRow < 0 || startRow+nNewRows > capRows {
+			return nil, fmt.Errorf("dflash2 metal: invalid device tap range [%d..%d) cap=%d", startRow, startRow+nNewRows, capRows)
+		}
+		if nNewRows > m.maxIngest {
+			prefix := nNewRows - m.maxIngest
+			if err := m.IngestContextDevice(dTaps, capRows, startRow, prefix); err != nil {
+				return nil, err
+			}
+			startRow += prefix
+			nNewRows = m.maxIngest
+		}
+	} else {
+		nNewRows = 0
+		dTaps = nil
+	}
+	var cerr *C.char
+	rc := C.gmd_run_draft_ctx_device(
+		m.eng, dTaps, C.uint32_t(capRows), C.uint32_t(startRow),
+		C.uint32_t(m.ctxLen), C.uint32_t(nNewRows), dAnchor, C.uint32_t(count),
+		(*C.float)(&m.topVHost[0]), (*C.int32_t)(&m.topIHost[0]), (*C.float)(&m.zHost[0]), &cerr,
+	)
+	if rc != 0 {
+		return nil, gmdTakeErr(cerr)
+	}
+	m.ctxLen += nNewRows
+	return m.decodeDraft(prevTok, count, outputMultiplier, softcap), nil
+}
+
+func (m *dflash2MetalEngine) decodeDraft(prevTok, count int, outputMultiplier, softcap float32) []int {
+	mult := outputMultiplier
+	if mult == 0 {
+		mult = 1
+	}
+	draft := make([]int, 0, count)
+	prev := prevTok
+	for pos := 0; pos < count; pos++ {
+		bestID, bestScore := -1, float32(math.Inf(-1))
+		var pred, z []float32
+		if m.rank > 0 && len(m.predBook) == m.vocab*m.rank && len(m.succBook) == m.vocab*m.rank {
+			pred = m.predBook[prev*m.rank : (prev+1)*m.rank]
+			z = m.zHost[pos*m.rank : (pos+1)*m.rank]
+		}
+		for j := 0; j < m.topK; j++ {
+			id := int(m.topIHost[pos*m.topK+j])
+			if id < 0 || id >= m.vocab {
+				continue
+			}
+			s := m.topVHost[pos*m.topK+j] * mult
+			if softcap > 0 {
+				s = softcap * float32(math.Tanh(float64(s/softcap)))
+			}
+			if pred != nil {
+				succ := m.succBook[id*m.rank : (id+1)*m.rank]
+				for r := 0; r < m.rank; r++ {
+					s += z[r] * pred[r] * succ[r]
+				}
+			}
+			if math.IsNaN(float64(s)) || math.IsInf(float64(s), 0) {
+				return draft
+			}
+			if s > bestScore {
+				bestID, bestScore = id, s
+			}
+		}
+		if bestID < 0 {
+			break
+		}
+		draft = append(draft, bestID)
+		prev = bestID
+	}
+	return draft
+}
+
 func (m *dflash2MetalEngine) DraftBatch(anchor, mask []float32, taps [][]float32, prevTok, maxDraft int, outputMultiplier float32) ([]int, error) {
 	m.ResetContext()
 	return m.DraftBatchWithContext(anchor, mask, [][][]float32{taps}, prevTok, maxDraft, outputMultiplier, 0)
@@ -920,48 +1556,7 @@ func (m *dflash2MetalEngine) DraftBatchWithContext(anchor, mask []float32, newTa
 		return nil, gmdTakeErr(cerr)
 	}
 	m.ctxLen += nNew
-	mult := outputMultiplier
-	if mult == 0 {
-		mult = 1
-	}
-	draft := make([]int, 0, count)
-	prev := prevTok
-	for pos := 0; pos < count; pos++ {
-		bestID, bestScore := -1, float32(math.Inf(-1))
-		var pred, z []float32
-		if m.rank > 0 && len(m.predBook) == m.vocab*m.rank && len(m.succBook) == m.vocab*m.rank {
-			pred = m.predBook[prev*m.rank : (prev+1)*m.rank]
-			z = m.zHost[pos*m.rank : (pos+1)*m.rank]
-		}
-		for j := 0; j < m.topK; j++ {
-			id := int(m.topIHost[pos*m.topK+j])
-			if id < 0 || id >= m.vocab {
-				continue
-			}
-			s := m.topVHost[pos*m.topK+j] * mult
-			if softcap > 0 {
-				s = softcap * float32(math.Tanh(float64(s/softcap)))
-			}
-			if pred != nil {
-				succ := m.succBook[id*m.rank : (id+1)*m.rank]
-				for r := 0; r < m.rank; r++ {
-					s += z[r] * pred[r] * succ[r]
-				}
-			}
-			if math.IsNaN(float64(s)) || math.IsInf(float64(s), 0) {
-				return draft, nil
-			}
-			if s > bestScore {
-				bestID, bestScore = id, s
-			}
-		}
-		if bestID < 0 {
-			break
-		}
-		draft = append(draft, bestID)
-		prev = bestID
-	}
-	return draft, nil
+	return m.decodeDraft(prevTok, count, outputMultiplier, softcap), nil
 }
 
 func (m *dflash2MetalEngine) MetalBytes() uint64 {
@@ -971,9 +1566,29 @@ func (m *dflash2MetalEngine) MetalBytes() uint64 {
 	return uint64(m.eng.metalBytes)
 }
 
+func (m *dflash2MetalEngine) benchBreakdown(totalCtx, count, warmup, iters int) [10]float64 {
+	var out [10]C.double
+	C.gmd_bench_breakdown(m.eng, C.uint32_t(totalCtx), C.uint32_t(count), C.int(warmup), C.int(iters), &out[0])
+	var res [10]float64
+	for i := range res {
+		res[i] = float64(out[i])
+	}
+	return res
+}
+
 func (m *dflash2MetalEngine) Close() {
 	if m != nil && m.eng != nil {
 		C.gmd_free(m.eng)
 		m.eng = nil
 	}
 }
+
+func gmdTestDefaultDevice() unsafe.Pointer { return C.gmd_test_default_device() }
+func gmdTestNewQueue(dev unsafe.Pointer) unsafe.Pointer { return C.gmd_test_new_queue(dev) }
+func gmdTestAllocShared(dev unsafe.Pointer, src []byte) unsafe.Pointer {
+	if len(src) == 0 {
+		return nil
+	}
+	return C.gmd_test_alloc_shared(dev, C.size_t(len(src)), unsafe.Pointer(&src[0]))
+}
+func gmdTestRelease(p unsafe.Pointer) { C.gmd_release(p) }

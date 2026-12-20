@@ -752,7 +752,7 @@ func (s *recurrentMoEBatchScheduler) admit(req *recurrentMoEBatchReq, activeCoun
 	req.state = state
 	req.device = device
 	req.deviceCap = deviceCap
-	if device != nil && s.promptCache != nil && s.promptCache.limit > 0 && !enableMTP && !s.promptCache.moveOnly && deviceCap > 0 {
+	if cached < len(req.prompt) && device != nil && s.promptCache != nil && s.promptCache.limit > 0 && !enableMTP && !s.promptCache.moveOnly && deviceCap > 0 {
 		s.promptCache.rememberResident(m, req.prompt, state, logits, device, deviceCap, m.residentSessionBytes(deviceCap), true)
 	}
 	req.result = GenerateResult{PromptTokens: req.prompt, GeneratedTokens: make([]int32, 0, req.limit), StopReason: "max_tokens"}

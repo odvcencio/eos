@@ -529,6 +529,40 @@ static void gm_encode_logits(EosGlimmerMetalEngine *e, id<MTLComputeCommandEncod
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+// Between verification rounds dNorm and dTokenIDs are idle. Dequantize the
+// newly emitted anchor token directly into dNorm on GPU with zero CPU decode.
+static int gm_embed_anchor(EosGlimmerMetalEngine *e, int token, char **err) {
+    @autoreleasepool {
+        *(int*)gm_contents(e->dTokenIDs) = token;
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)e->queue;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) {
+            *err = gm_dup_msg("Metal embed anchor encoder failed");
+            return 1;
+        }
+        const int H = e->hidden, one = 1;
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedDequantBatch];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.codes offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.scales offset:0 atIndex:1];
+        [enc setBytes:&e->embed.scale2 length:4 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dTokenIDs offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dNorm offset:0 atIndex:4];
+        [enc setBytes:&H length:4 atIndex:5];
+        [enc setBytes:&one length:4 atIndex:6];
+        NSUInteger groups = (NSUInteger)(H >> 4);
+        [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            *err = gm_dup_err("Metal embed anchor failed", cb.error);
+            return 1;
+        }
+        return 0;
+    }
+}
+
 // Between verification rounds dNorm and dLMOut are idle. Use the target
 // head directly on the assistant's normalized row without writing target KV.
 static int gm_draft_logits(EosGlimmerMetalEngine *e, const float *h, char **err) {
@@ -2838,6 +2872,7 @@ func (e *MetalEngine) AttachDFlash2GPU(d *RealDFlash2Drafter, mode string) error
 	if e.dflashGPU != nil {
 		e.dflashGPU.Close()
 	}
+	eng.SetMask(mask)
 	e.dflashGPU = eng
 	e.dflashMask = mask
 	e.drafter = d
@@ -2896,6 +2931,39 @@ func (e *MetalEngine) readTapRows(nTaps, startRow, count int) [][][]float32 {
 		}
 	}
 	return out
+}
+
+// Zero-copy device-tap draft path: embeds the anchor on GPU into dNorm and reads
+// committed tap rows directly from e.eng.dTaps without any CPU tap/anchor copies.
+func (e *MetalEngine) proposeDevice(d TokenDrafter, nNewRows int, history []int, maxDraft int) ([]int, error) {
+	if len(history) == 0 {
+		return nil, nil
+	}
+	mult := float32(1.0)
+	softcap := float32(0)
+	if realDF, ok := d.(*RealDFlash2Drafter); ok && realDF != nil {
+		mult = realDF.Config.DFlashConfig.EffectiveOutputMultiplier()
+		softcap = realDF.Config.DFlashConfig.EffectiveFinalLogitSoftcapping()
+	}
+	prevTok := history[len(history)-1]
+	if prevTok < 0 || prevTok >= e.vocab {
+		return nil, fmt.Errorf("invalid Metal embedding row %d", prevTok)
+	}
+	var cerr *C.char
+	if C.gm_embed_anchor(e.eng, C.int(prevTok), &cerr) != 0 {
+		return nil, takeCErr(cerr)
+	}
+	draft, err := e.dflashGPU.DraftBatchWithDeviceTaps(e.eng.dNorm, e.dflashMask, e.eng.dTaps, metalMaxPrefill, 0, nNewRows, prevTok, maxDraft, mult, softcap)
+	if err != nil {
+		return nil, err
+	}
+	draft = draft[:min(len(draft), maxDraft)]
+	for i, id := range draft {
+		if id < 0 || id >= e.vocab {
+			return draft[:i], nil
+		}
+	}
+	return draft, nil
 }
 
 // The anchor is the newly emitted token's input embedding. Its predecessor's
@@ -3139,7 +3207,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				nextTok = tok
 			}
 			if e.eng.captureTaps != 0 && e.dflashGPU != nil && off >= ctxStartPos {
-				if err := e.dflashGPU.IngestContext(e.readTapRows(len(taps), 0, 1)); err != nil {
+				if err := e.dflashGPU.IngestContextDevice(e.eng.dTaps, metalMaxPrefill, 0, 1); err != nil {
 					return nil, e.stats, err
 				}
 			}
@@ -3153,7 +3221,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		if e.eng.captureTaps != 0 && e.dflashGPU != nil && off+batchLen > ctxStartPos {
 			startInTile := max(0, ctxStartPos-off)
 			nIngest := batchLen - startInTile
-			if err := e.dflashGPU.IngestContext(e.readTapRows(len(taps), startInTile, nIngest)); err != nil {
+			if err := e.dflashGPU.IngestContextDevice(e.eng.dTaps, metalMaxPrefill, startInTile, nIngest); err != nil {
 				return nil, e.stats, err
 			}
 		}
@@ -3196,12 +3264,16 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				}
 				var draft []int
 				if drafter != nil {
-					var newTaps [][][]float32
-					if pendingNewTaps > 0 {
-						newTaps = e.readTapRows(len(taps), 0, pendingNewTaps)
-					}
 					var err error
-					draft, err = e.propose(drafter, taps, newTaps, history, maxDraft)
+					if e.dflashGPU != nil && len(e.dflashMask) == e.cfg.TextConfig.HiddenSize {
+						draft, err = e.proposeDevice(drafter, pendingNewTaps, history, maxDraft)
+					} else {
+						var newTaps [][][]float32
+						if pendingNewTaps > 0 {
+							newTaps = e.readTapRows(len(taps), 0, pendingNewTaps)
+						}
+						draft, err = e.propose(drafter, taps, newTaps, history, maxDraft)
+					}
 					if err != nil {
 						return gen, e.stats, err
 					}

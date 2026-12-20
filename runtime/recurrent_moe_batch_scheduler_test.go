@@ -30,6 +30,7 @@ type fakeRecurrentMoEBatchBackend struct {
 	hasForceArgmax    bool
 	mu                sync.Mutex
 	openSessions      int
+	cloneCalls        int
 	maxObservedBatch  int
 	stepCalls         int
 	needLogitsSeen    int
@@ -742,6 +743,7 @@ func TestRecurrentMoEBatchSchedulerInterleavesPrefill(t *testing.T) {
 func (s *fakeRecurrentMoEBatchSession) Clone() (backend.DeltaNetDecodeSession, error) {
 	s.parent.mu.Lock()
 	s.parent.openSessions++
+	s.parent.cloneCalls++
 	s.parent.mu.Unlock()
 	return &fakeRecurrentMoEBatchSession{
 		parent: s.parent,
@@ -1193,5 +1195,139 @@ func TestRecurrentMoEBatchSchedulerDFlashMultiSeqVerify(t *testing.T) {
 	}
 	if open != 0 {
 		t.Fatalf("leaked %d sessions", open)
+	}
+}
+
+type growableFakeBatchSession struct {
+	*fakeRecurrentMoEBatchSession
+	cap       int
+	growCalls int
+}
+
+func (s *growableFakeBatchSession) KVCapacity() int {
+	return s.cap
+}
+
+func (s *growableFakeBatchSession) GrowKV(newCapacity int) error {
+	s.cap = newCapacity
+	s.growCalls++
+	return nil
+}
+
+func (s *growableFakeBatchSession) StartRoutedDecode(_ []backend.RecurrentMoEDecodePLEBoundary, _ bool) (bool, error) {
+	return true, nil
+}
+
+func (s *growableFakeBatchSession) ForwardRoutedDecodeToken(_, _ []float32, _ [][]float32) error {
+	s.pos++
+	return nil
+}
+
+func (s *growableFakeBatchSession) StartResidentPrefill() (bool, error) {
+	return true, nil
+}
+
+func (s *growableFakeBatchSession) ForwardResidentPrefill(lastStreams, input, _ []float32, _ [][]float32) error {
+	s.pos += len(input)
+	if len(lastStreams) > 0 {
+		lastStreams[0] = 1
+	}
+	return nil
+}
+
+func (s *growableFakeBatchSession) Clone() (backend.DeltaNetDecodeSession, error) {
+	s.parent.mu.Lock()
+	s.parent.openSessions++
+	s.parent.cloneCalls++
+	s.parent.mu.Unlock()
+	return &growableFakeBatchSession{
+		fakeRecurrentMoEBatchSession: &fakeRecurrentMoEBatchSession{
+			parent: s.parent,
+			acc:    s.acc,
+			pos:    s.pos,
+		},
+		cap: s.cap,
+	}, nil
+}
+
+func TestRecurrentMoEBatchSchedulerWarmPrefixNoDuplicateClone(t *testing.T) {
+	fb := &fakeRecurrentMoEBatchBackend{maxBatch: 4, vocabSize: 6, eosToken: 5}
+	m, _ := newFakeRecurrentMoEBatchTestModel(t, fb)
+	m.prefillBlockSize = 2
+	cache := &recurrentMoEPromptCache{limit: 1 << 20}
+	defer cache.close()
+	s := &recurrentMoEBatchScheduler{model: m, promptCache: cache}
+
+	// Seed an exact-prompt snapshot with small capacity (2) so a request with limit=4
+	// triggers GrowKV (deviceCap grows to 64 > 2). Before the fix, admit() called
+	// rememberResident(..., cloneDevice=true) even on exact cache hits (cached == len(prompt)),
+	// causing a second redundant Clone() (2 clones instead of 1).
+	seedSess := &growableFakeBatchSession{fakeRecurrentMoEBatchSession: &fakeRecurrentMoEBatchSession{parent: fb, pos: 2}, cap: 2}
+	fb.mu.Lock()
+	fb.openSessions++
+	fb.mu.Unlock()
+	seedState := &RecurrentMoETextState{position: 2}
+	seedLogits := make([]float32, fb.vocabSize)
+	seedLogits[1] = 10.0
+	cache.resEntries = append(cache.resEntries, recurrentMoEResidentSnapshot{
+		tokens:   []int32{0, 1},
+		state:    seedState,
+		logits:   seedLogits,
+		device:   &recurrentMoEDeviceDecode{delta: seedSess, routed: seedSess},
+		capacity: 2,
+		bytes:    m.residentSessionBytes(2),
+	})
+
+	exactReq := &recurrentMoEBatchReq{
+		ctx:    context.Background(),
+		prompt: []int32{0, 1},
+		limit:  4,
+		opts:   GenerateOptions{Temperature: 0},
+		pipe:   newRecurrentMoEBatchChunkPipe(false),
+	}
+	admitted, requeue := s.admit(exactReq, 0, false, nil)
+	if !admitted || requeue {
+		t.Fatalf("exact hit admit = (%v, %v), want (true, false)", admitted, requeue)
+	}
+	if exactReq.cachedPromptTokens != 2 {
+		t.Fatalf("exact hit cachedPromptTokens = %d, want 2", exactReq.cachedPromptTokens)
+	}
+	if err := exactReq.closeSession(); err != nil {
+		t.Fatalf("close exactReq session: %v", err)
+	}
+	fb.mu.Lock()
+	exactClones := fb.cloneCalls
+	fb.cloneCalls = 0
+	fb.mu.Unlock()
+	if exactClones != 1 {
+		t.Fatalf("exact prefix-cache hit Clone() count = %d, want 1", exactClones)
+	}
+
+	// Partial-prefix hit (cached < len(req.prompt)) must still cache the extended prompt.
+	partialReq := &recurrentMoEBatchReq{
+		ctx:    context.Background(),
+		prompt: []int32{0, 1, 2},
+		limit:  4,
+		opts:   GenerateOptions{Temperature: 0},
+		pipe:   newRecurrentMoEBatchChunkPipe(false),
+	}
+	admitted, requeue = s.admit(partialReq, 0, false, nil)
+	if !admitted || requeue {
+		t.Fatalf("partial hit admit = (%v, %v), want (true, false)", admitted, requeue)
+	}
+	if partialReq.cachedPromptTokens != 2 {
+		t.Fatalf("partial hit cachedPromptTokens = %d, want 2", partialReq.cachedPromptTokens)
+	}
+	if err := partialReq.closeSession(); err != nil {
+		t.Fatalf("close partialReq session: %v", err)
+	}
+	fb.mu.Lock()
+	partialClones := fb.cloneCalls
+	fb.mu.Unlock()
+	if partialClones != 2 {
+		t.Fatalf("partial prefix-cache hit Clone() count = %d, want 2 (1 resume + 1 rememberResident)", partialClones)
+	}
+	if hit := cache.matchResident([]int32{0, 1, 2}, 4, false); hit == nil || len(hit.tokens) != 3 {
+		t.Fatalf("expected extended 3-token prompt to be cached, got %+v", hit)
 	}
 }

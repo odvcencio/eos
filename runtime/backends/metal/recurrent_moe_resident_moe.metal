@@ -144,20 +144,24 @@ inline void router_bf16_mm_impl(
     uint stride4 = p.hidden >> 2;
 
     threadgroup half *shX = shXAll + warp * (BN * 32u);
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *shW = shWAll + warp * 256u;
 
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     uint v4 = lane & 7, tBase = lane >> 3;
+    uint kv = v4 << 2;
     for (uint k = warp * 32u; k < p.hidden; k += 128u) {
         uint k4 = k >> 2;
         #pragma unroll
         for (uint step = 0u; step < BN; step += 4u) {
             uint t = step + tBase;
             uint gt = tokBase + t;
-            shX4[t * 8u + v4] = (gt < p.tokens) ? half4(xBase4[size_t(gt) * stride4 + k4 + v4]) : half4(0.0h);
+            half4 xv = (gt < p.tokens) ? half4(xBase4[size_t(gt) * stride4 + k4 + v4]) : half4(0.0h);
+            shX[(kv + 0u) * BN + t] = xv.x;
+            shX[(kv + 1u) * BN + t] = xv.y;
+            shX[(kv + 2u) * BN + t] = xv.z;
+            shX[(kv + 3u) * BN + t] = xv.w;
         }
         half4 a0 = half4(0.0h), a1 = half4(0.0h);
         if (validRow) bf16_unpack8_h(wRow[(k >> 3) + cWord], a0, a1);
@@ -168,11 +172,11 @@ inline void router_bf16_mm_impl(
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 mW, mX0;
             simdgroup_load(mW, shW + kk, 32);
-            simdgroup_load(mX0, shX + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * BN, BN);
             simdgroup_multiply_accumulate(acc0, mW, mX0, acc0);
             if (BN == 16u) {
                 simdgroup_half8x8 mX1;
-                simdgroup_load(mX1, shX + 8u * 32u + kk, 32, ulong2(0, 0), true);
+                simdgroup_load(mX1, shX + kk * BN + 8u, BN);
                 simdgroup_multiply_accumulate(acc1, mW, mX1, acc1);
             }
         }
@@ -564,7 +568,6 @@ inline void shared_gate_up_mm_impl(
     uint stride4 = p.hidden >> 2;
 
     threadgroup half *shX = shXAll + warp * (BN * 32u);
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *shW = shWAll + warp * 256u;
 
     simdgroup_float8x8 gAcc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -573,13 +576,18 @@ inline void shared_gate_up_mm_impl(
     simdgroup_float8x8 uAcc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     uint v4 = lane & 7, tBase = lane >> 3;
+    uint kv = v4 << 2;
     for (uint k = warp * 32u; k < p.hidden; k += 128u) {
         uint k4 = k >> 2;
         #pragma unroll
         for (uint step = 0u; step < BN; step += 4u) {
             uint t = step + tBase;
             uint gt = tokBase + t;
-            shX4[t * 8u + v4] = (gt < p.tokens) ? half4(xBase4[size_t(gt) * stride4 + k4 + v4]) : half4(0.0h);
+            half4 xv = (gt < p.tokens) ? half4(xBase4[size_t(gt) * stride4 + k4 + v4]) : half4(0.0h);
+            shX[(kv + 0u) * BN + t] = xv.x;
+            shX[(kv + 1u) * BN + t] = xv.y;
+            shX[(kv + 2u) * BN + t] = xv.z;
+            shX[(kv + 3u) * BN + t] = xv.w;
         }
         half4 a0 = half4(0.0h), a1 = half4(0.0h);
         if (validRow) bf16_unpack8_h(gRow[(k >> 3) + cWord], a0, a1);
@@ -590,11 +598,11 @@ inline void shared_gate_up_mm_impl(
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 mW, mX0;
             simdgroup_load(mW, shW + kk, 32);
-            simdgroup_load(mX0, shX + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * BN, BN);
             simdgroup_multiply_accumulate(gAcc0, mW, mX0, gAcc0);
             if (BN == 16u) {
                 simdgroup_half8x8 mX1;
-                simdgroup_load(mX1, shX + 8u * 32u + kk, 32, ulong2(0, 0), true);
+                simdgroup_load(mX1, shX + kk * BN + 8u, BN);
                 simdgroup_multiply_accumulate(gAcc1, mW, mX1, gAcc1);
             }
         }
@@ -606,11 +614,11 @@ inline void shared_gate_up_mm_impl(
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 mW, mX0;
             simdgroup_load(mW, shW + kk, 32);
-            simdgroup_load(mX0, shX + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * BN, BN);
             simdgroup_multiply_accumulate(uAcc0, mW, mX0, uAcc0);
             if (BN == 16u) {
                 simdgroup_half8x8 mX1;
-                simdgroup_load(mX1, shX + 8u * 32u + kk, 32, ulong2(0, 0), true);
+                simdgroup_load(mX1, shX + kk * BN + 8u, BN);
                 simdgroup_multiply_accumulate(uAcc1, mW, mX1, uAcc1);
             }
         }
@@ -801,20 +809,29 @@ inline void shared_down_mm_impl(
     device const uint4 *dRow = reinterpret_cast<device const uint4 *>(downW + size_t(validRow ? row : 0u) * p.width);
     device const float4 *xBase4 = reinterpret_cast<device const float4 *>(actIn);
     uint stride4 = p.width >> 2;
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * 512u;
 
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     uint t0 = tid >> 4, v4 = tid & 15;
+    uint kv = v4 << 2;
     for (uint k = 0u; k < p.width; k += 64u) {
         uint k4 = k >> 2;
         uint g0 = tokBase + t0;
-        shX4[tid] = (g0 < p.tokens) ? half4(xBase4[size_t(g0) * stride4 + k4 + v4]) : half4(0.0h);
+        half4 xv0 = (g0 < p.tokens) ? half4(xBase4[size_t(g0) * stride4 + k4 + v4]) : half4(0.0h);
+        shX[(kv + 0u) * BN + t0] = xv0.x;
+        shX[(kv + 1u) * BN + t0] = xv0.y;
+        shX[(kv + 2u) * BN + t0] = xv0.z;
+        shX[(kv + 3u) * BN + t0] = xv0.w;
         if (BN == 16u) {
-            uint g1 = tokBase + t0 + 8u;
-            shX4[tid + 128u] = (g1 < p.tokens) ? half4(xBase4[size_t(g1) * stride4 + k4 + v4]) : half4(0.0h);
+            uint lt1 = t0 + 8u;
+            uint g1 = tokBase + lt1;
+            half4 xv1 = (g1 < p.tokens) ? half4(xBase4[size_t(g1) * stride4 + k4 + v4]) : half4(0.0h);
+            shX[(kv + 0u) * BN + lt1] = xv1.x;
+            shX[(kv + 1u) * BN + lt1] = xv1.y;
+            shX[(kv + 2u) * BN + lt1] = xv1.z;
+            shX[(kv + 3u) * BN + lt1] = xv1.w;
         }
         half4 a0 = half4(0.0h), a1 = half4(0.0h), b0 = half4(0.0h), b1 = half4(0.0h);
         if (validRow) {
@@ -829,11 +846,11 @@ inline void shared_down_mm_impl(
         for (uint kk = 0u; kk < 64u; kk += 8u) {
             simdgroup_half8x8 mW, mX0;
             simdgroup_load(mW, warpW + kk, 64);
-            simdgroup_load(mX0, shX + kk, 64, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * BN, BN);
             simdgroup_multiply_accumulate(acc0, mW, mX0, acc0);
             if (BN == 16u) {
                 simdgroup_half8x8 mX1;
-                simdgroup_load(mX1, shX + 8u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX1, shX + kk * BN + 8u, BN);
                 simdgroup_multiply_accumulate(acc1, mW, mX1, acc1);
             }
         }
@@ -1356,16 +1373,24 @@ kernel void eos_rmoe_tq3_expert_multi(
     device const float4 *xpA = xBase4 + size_t(xiA) * xStride4;
     device const float4 *xpB = xBase4 + size_t(xiB) * xStride4;
 
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * (8u * 128u);
     threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 128u + sub * 32u);
 
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
+    uint kv = lane << 2;
     for (uint g = 0u; g < groups; ++g) {
         uint xOff = g * 32u + lane;
-        shX4[tA * 32u + lane] = validA ? half4(xpA[xOff]) : half4(0.0h);
-        shX4[tB * 32u + lane] = validB ? half4(xpB[xOff]) : half4(0.0h);
+        half4 xvA = validA ? half4(xpA[xOff]) : half4(0.0h);
+        half4 xvB = validB ? half4(xpB[xOff]) : half4(0.0h);
+        shX[(kv + 0u) * 8u + tA] = xvA.x;
+        shX[(kv + 1u) * 8u + tA] = xvA.y;
+        shX[(kv + 2u) * 8u + tA] = xvA.z;
+        shX[(kv + 3u) * 8u + tA] = xvA.w;
+        shX[(kv + 0u) * 8u + tB] = xvB.x;
+        shX[(kv + 1u) * 8u + tB] = xvB.y;
+        shX[(kv + 2u) * 8u + tB] = xvB.z;
+        shX[(kv + 3u) * 8u + tB] = xvB.w;
 
         uint sIdx = g * 4u + sub;
         uint u0 = validRow ? wRow[sIdx] : 0u;
@@ -1387,7 +1412,7 @@ kernel void eos_rmoe_tq3_expert_multi(
         for (uint kk = 0u; kk < 128u; kk += 8u) {
             simdgroup_half8x8 mW, mX;
             simdgroup_load(mW, warpW + kk, 128);
-            simdgroup_load(mX, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_load(mX, shX + kk * 8u, 8u);
             simdgroup_multiply_accumulate(acc, mW, mX, acc);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1461,19 +1486,27 @@ kernel void eos_rmoe_tq3_expert_multi16(
     device const float4 *xpC = xBase4 + size_t(xiC) * xStride4;
     device const float4 *xpD = xBase4 + size_t(xiD) * xStride4;
 
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * (8u * 128u);
     threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 128u + sub * 32u);
 
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
+    uint kv = lane << 2;
     for (uint g = 0u; g < groups; ++g) {
         uint xOff = g * 32u + lane;
-        shX4[tA * 32u + lane] = half4(xpA[xOff]);
-        shX4[tB * 32u + lane] = half4(xpB[xOff]);
-        shX4[tC * 32u + lane] = validC ? half4(xpC[xOff]) : half4(0.0h);
-        shX4[tD * 32u + lane] = validD ? half4(xpD[xOff]) : half4(0.0h);
+        half4 xvA = half4(xpA[xOff]);
+        half4 xvB = half4(xpB[xOff]);
+        half4 xvC = validC ? half4(xpC[xOff]) : half4(0.0h);
+        half4 xvD = validD ? half4(xpD[xOff]) : half4(0.0h);
+        shX[(kv + 0u) * 16u + tA] = xvA.x; shX[(kv + 1u) * 16u + tA] = xvA.y;
+        shX[(kv + 2u) * 16u + tA] = xvA.z; shX[(kv + 3u) * 16u + tA] = xvA.w;
+        shX[(kv + 0u) * 16u + tB] = xvB.x; shX[(kv + 1u) * 16u + tB] = xvB.y;
+        shX[(kv + 2u) * 16u + tB] = xvB.z; shX[(kv + 3u) * 16u + tB] = xvB.w;
+        shX[(kv + 0u) * 16u + tC] = xvC.x; shX[(kv + 1u) * 16u + tC] = xvC.y;
+        shX[(kv + 2u) * 16u + tC] = xvC.z; shX[(kv + 3u) * 16u + tC] = xvC.w;
+        shX[(kv + 0u) * 16u + tD] = xvD.x; shX[(kv + 1u) * 16u + tD] = xvD.y;
+        shX[(kv + 2u) * 16u + tD] = xvD.z; shX[(kv + 3u) * 16u + tD] = xvD.w;
 
         uint sIdx = g * 4u + sub;
         uint u0 = validRow ? wRow[sIdx] : 0u;
@@ -1495,9 +1528,9 @@ kernel void eos_rmoe_tq3_expert_multi16(
         for (uint kk = 0u; kk < 128u; kk += 8u) {
             simdgroup_half8x8 mW, mX0, mX1;
             simdgroup_load(mW, warpW + kk, 128);
-            simdgroup_load(mX0, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * 16u, 16u);
             simdgroup_multiply_accumulate(acc0, mW, mX0, acc0);
-            simdgroup_load(mX1, shX + 8u * 128u + kk, 128, ulong2(0, 0), true);
+            simdgroup_load(mX1, shX + kk * 16u + 8u, 16u);
             simdgroup_multiply_accumulate(acc1, mW, mX1, acc1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1879,17 +1912,25 @@ kernel void eos_rmoe_tq3_gate_up_multi(
     device const float4 *xpA = xBase4 + size_t(xiA) * xStride4;
     device const float4 *xpB = xBase4 + size_t(xiB) * xStride4;
 
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * (8u * 128u);
     threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 128u + sub * 32u);
 
     simdgroup_float8x8 gAcc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 uAcc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
+    uint kv = lane << 2;
     for (uint g = 0u; g < groups; ++g) {
         uint xOff = g * 32u + lane;
-        shX4[tA * 32u + lane] = validA ? half4(xpA[xOff]) : half4(0.0h);
-        shX4[tB * 32u + lane] = validB ? half4(xpB[xOff]) : half4(0.0h);
+        half4 xvA = validA ? half4(xpA[xOff]) : half4(0.0h);
+        half4 xvB = validB ? half4(xpB[xOff]) : half4(0.0h);
+        shX[(kv + 0u) * 8u + tA] = xvA.x;
+        shX[(kv + 1u) * 8u + tA] = xvA.y;
+        shX[(kv + 2u) * 8u + tA] = xvA.z;
+        shX[(kv + 3u) * 8u + tA] = xvA.w;
+        shX[(kv + 0u) * 8u + tB] = xvB.x;
+        shX[(kv + 1u) * 8u + tB] = xvB.y;
+        shX[(kv + 2u) * 8u + tB] = xvB.z;
+        shX[(kv + 3u) * 8u + tB] = xvB.w;
 
         uint sIdx = g * 4u + sub;
         uint u0 = validRow ? wGRow[sIdx] : 0u;
@@ -1910,7 +1951,7 @@ kernel void eos_rmoe_tq3_gate_up_multi(
         for (uint kk = 0u; kk < 128u; kk += 8u) {
             simdgroup_half8x8 mW, mX;
             simdgroup_load(mW, warpW + kk, 128);
-            simdgroup_load(mX, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_load(mX, shX + kk * 8u, 8u);
             simdgroup_multiply_accumulate(gAcc, mW, mX, gAcc);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1933,7 +1974,7 @@ kernel void eos_rmoe_tq3_gate_up_multi(
         for (uint kk = 0u; kk < 128u; kk += 8u) {
             simdgroup_half8x8 mW, mX;
             simdgroup_load(mW, warpW + kk, 128);
-            simdgroup_load(mX, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_load(mX, shX + kk * 8u, 8u);
             simdgroup_multiply_accumulate(uAcc, mW, mX, uAcc);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2013,7 +2054,6 @@ kernel void eos_rmoe_tq3_gate_up_multi16(
     device const float4 *xpC = xBase4 + size_t(xiC) * xStride4;
     device const float4 *xpD = xBase4 + size_t(xiD) * xStride4;
 
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * (8u * 128u);
     threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 128u + sub * 32u);
 
@@ -2022,12 +2062,21 @@ kernel void eos_rmoe_tq3_gate_up_multi16(
     simdgroup_float8x8 uAcc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 uAcc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
+    uint kv = lane << 2;
     for (uint g = 0u; g < groups; ++g) {
         uint xOff = g * 32u + lane;
-        shX4[tA * 32u + lane] = half4(xpA[xOff]);
-        shX4[tB * 32u + lane] = half4(xpB[xOff]);
-        shX4[tC * 32u + lane] = validC ? half4(xpC[xOff]) : half4(0.0h);
-        shX4[tD * 32u + lane] = validD ? half4(xpD[xOff]) : half4(0.0h);
+        half4 xvA = half4(xpA[xOff]);
+        half4 xvB = half4(xpB[xOff]);
+        half4 xvC = validC ? half4(xpC[xOff]) : half4(0.0h);
+        half4 xvD = validD ? half4(xpD[xOff]) : half4(0.0h);
+        shX[(kv + 0u) * 16u + tA] = xvA.x; shX[(kv + 1u) * 16u + tA] = xvA.y;
+        shX[(kv + 2u) * 16u + tA] = xvA.z; shX[(kv + 3u) * 16u + tA] = xvA.w;
+        shX[(kv + 0u) * 16u + tB] = xvB.x; shX[(kv + 1u) * 16u + tB] = xvB.y;
+        shX[(kv + 2u) * 16u + tB] = xvB.z; shX[(kv + 3u) * 16u + tB] = xvB.w;
+        shX[(kv + 0u) * 16u + tC] = xvC.x; shX[(kv + 1u) * 16u + tC] = xvC.y;
+        shX[(kv + 2u) * 16u + tC] = xvC.z; shX[(kv + 3u) * 16u + tC] = xvC.w;
+        shX[(kv + 0u) * 16u + tD] = xvD.x; shX[(kv + 1u) * 16u + tD] = xvD.y;
+        shX[(kv + 2u) * 16u + tD] = xvD.z; shX[(kv + 3u) * 16u + tD] = xvD.w;
 
         uint sIdx = g * 4u + sub;
         uint u0 = validRow ? wGRow[sIdx] : 0u;
@@ -2048,9 +2097,9 @@ kernel void eos_rmoe_tq3_gate_up_multi16(
         for (uint kk = 0u; kk < 128u; kk += 8u) {
             simdgroup_half8x8 mW, mX0, mX1;
             simdgroup_load(mW, warpW + kk, 128);
-            simdgroup_load(mX0, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * 16u, 16u);
             simdgroup_multiply_accumulate(gAcc0, mW, mX0, gAcc0);
-            simdgroup_load(mX1, shX + 8u * 128u + kk, 128, ulong2(0, 0), true);
+            simdgroup_load(mX1, shX + kk * 16u + 8u, 16u);
             simdgroup_multiply_accumulate(gAcc1, mW, mX1, gAcc1);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -2073,9 +2122,9 @@ kernel void eos_rmoe_tq3_gate_up_multi16(
         for (uint kk = 0u; kk < 128u; kk += 8u) {
             simdgroup_half8x8 mW, mX0, mX1;
             simdgroup_load(mW, warpW + kk, 128);
-            simdgroup_load(mX0, shX + kk, 128, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * 16u, 16u);
             simdgroup_multiply_accumulate(uAcc0, mW, mX0, uAcc0);
-            simdgroup_load(mX1, shX + 8u * 128u + kk, 128, ulong2(0, 0), true);
+            simdgroup_load(mX1, shX + kk * 16u + 8u, 16u);
             simdgroup_multiply_accumulate(uAcc1, mW, mX1, uAcc1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3298,20 +3347,29 @@ inline void bf16_mm_32r_impl(
     device const uint4 *wRow = reinterpret_cast<device const uint4 *>(weight + size_t(validRow ? row : 0u) * p.hidden);
     device const float4 *xBase4 = reinterpret_cast<device const float4 *>(input);
     uint stride4 = p.hidden >> 2;
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * 512u;
 
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     uint t0 = tid >> 4, v4 = tid & 15;
+    uint kv = v4 << 2;
     for (uint k = 0u; k < p.hidden; k += 64u) {
         uint k4 = k >> 2;
         uint g0 = tokBase + t0;
-        shX4[tid] = (g0 < p.tokens) ? half4(xBase4[size_t(g0) * stride4 + k4 + v4]) : half4(0.0h);
+        half4 xv0 = (g0 < p.tokens) ? half4(xBase4[size_t(g0) * stride4 + k4 + v4]) : half4(0.0h);
+        shX[(kv + 0u) * BN + t0] = xv0.x;
+        shX[(kv + 1u) * BN + t0] = xv0.y;
+        shX[(kv + 2u) * BN + t0] = xv0.z;
+        shX[(kv + 3u) * BN + t0] = xv0.w;
         if (BN == 16u) {
-            uint g1 = tokBase + t0 + 8u;
-            shX4[tid + 128u] = (g1 < p.tokens) ? half4(xBase4[size_t(g1) * stride4 + k4 + v4]) : half4(0.0h);
+            uint lt1 = t0 + 8u;
+            uint g1 = tokBase + lt1;
+            half4 xv1 = (g1 < p.tokens) ? half4(xBase4[size_t(g1) * stride4 + k4 + v4]) : half4(0.0h);
+            shX[(kv + 0u) * BN + lt1] = xv1.x;
+            shX[(kv + 1u) * BN + lt1] = xv1.y;
+            shX[(kv + 2u) * BN + lt1] = xv1.z;
+            shX[(kv + 3u) * BN + lt1] = xv1.w;
         }
         half4 a0 = half4(0.0h), a1 = half4(0.0h), b0 = half4(0.0h), b1 = half4(0.0h);
         if (validRow) {
@@ -3326,11 +3384,11 @@ inline void bf16_mm_32r_impl(
         for (uint kk = 0u; kk < 64u; kk += 8u) {
             simdgroup_half8x8 mW, mX0;
             simdgroup_load(mW, warpW + kk, 64);
-            simdgroup_load(mX0, shX + kk, 64, ulong2(0, 0), true);
+            simdgroup_load(mX0, shX + kk * BN, BN);
             simdgroup_multiply_accumulate(acc0, mW, mX0, acc0);
             if (BN == 16u) {
                 simdgroup_half8x8 mX1;
-                simdgroup_load(mX1, shX + 8u * 64u + kk, 64, ulong2(0, 0), true);
+                simdgroup_load(mX1, shX + kk * BN + 8u, BN);
                 simdgroup_multiply_accumulate(acc1, mW, mX1, acc1);
             }
         }
@@ -3398,7 +3456,6 @@ kernel void eos_rmoe_dflash_gate_up_swiglu_bf16_b8(
     device const uint4 *uRow = reinterpret_cast<device const uint4 *>(upW + size_t(validRow ? row : 0u) * p.hidden);
     device const float4 *xBase4 = reinterpret_cast<device const float4 *>(input);
     uint stride4 = p.hidden >> 2;
-    threadgroup half4 *shX4 = reinterpret_cast<threadgroup half4 *>(shX);
     threadgroup half *warpW = shW + warp * 512u;
     threadgroup half4 *dstW4 = reinterpret_cast<threadgroup half4 *>(warpW + rLocal * 64u + cPair * 16u);
 
@@ -3406,9 +3463,14 @@ kernel void eos_rmoe_dflash_gate_up_swiglu_bf16_b8(
     simdgroup_float8x8 uAcc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     uint t0 = tid >> 4, v4 = tid & 15;
+    uint kv = v4 << 2;
     for (uint k = 0u; k < p.hidden; k += 64u) {
         uint k4 = k >> 2;
-        shX4[tid] = (t0 < p.tokens) ? half4(xBase4[size_t(t0) * stride4 + k4 + v4]) : half4(0.0h);
+        half4 xv = (t0 < p.tokens) ? half4(xBase4[size_t(t0) * stride4 + k4 + v4]) : half4(0.0h);
+        shX[(kv + 0u) * 8u + t0] = xv.x;
+        shX[(kv + 1u) * 8u + t0] = xv.y;
+        shX[(kv + 2u) * 8u + t0] = xv.z;
+        shX[(kv + 3u) * 8u + t0] = xv.w;
         half4 a0 = half4(0.0h), a1 = half4(0.0h), b0 = half4(0.0h), b1 = half4(0.0h);
         uint wBase = (k >> 3) + cPair * 2u;
         if (validRow) {
@@ -3421,7 +3483,7 @@ kernel void eos_rmoe_dflash_gate_up_swiglu_bf16_b8(
         for (uint kk = 0u; kk < 64u; kk += 8u) {
             simdgroup_half8x8 mW, mX;
             simdgroup_load(mW, warpW + kk, 64);
-            simdgroup_load(mX, shX + kk, 64, ulong2(0, 0), true);
+            simdgroup_load(mX, shX + kk * 8u, 8u);
             simdgroup_multiply_accumulate(gAcc, mW, mX, gAcc);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -3435,7 +3497,7 @@ kernel void eos_rmoe_dflash_gate_up_swiglu_bf16_b8(
         for (uint kk = 0u; kk < 64u; kk += 8u) {
             simdgroup_half8x8 mW, mX;
             simdgroup_load(mW, warpW + kk, 64);
-            simdgroup_load(mX, shX + kk, 64, ulong2(0, 0), true);
+            simdgroup_load(mX, shX + kk * 8u, 8u);
             simdgroup_multiply_accumulate(uAcc, mW, mX, uAcc);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

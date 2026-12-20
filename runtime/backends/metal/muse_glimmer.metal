@@ -2045,20 +2045,40 @@ inline void glimmer_mma_b32_k32_2x4_nt_core(
     device const uchar* rS0 = wScales + (ulong)gRow0 * ss;
     for (uint kBlk = 0u; kBlk < p32; ++kBlk) {
         uint kBase = kBlk << 5;
-        for (uint q = tid; q < ACTIVE_BT * 8u * 8u; q += 128u) {
-            uint bIdx = q >> 3;
-            uint kb = (q & 7u) << 2;
-            if (bIdx < validB) {
-                half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + kBase + kb);
-                sX[(kb + 0u) * 32u + bIdx] = xv.x;
-                sX[(kb + 1u) * 32u + bIdx] = xv.y;
-                sX[(kb + 2u) * 32u + bIdx] = xv.z;
-                sX[(kb + 3u) * 32u + bIdx] = xv.w;
-            } else {
-                sX[(kb + 0u) * 32u + bIdx] = 0.0h;
-                sX[(kb + 1u) * 32u + bIdx] = 0.0h;
-                sX[(kb + 2u) * 32u + bIdx] = 0.0h;
-                sX[(kb + 3u) * 32u + bIdx] = 0.0h;
+        if (ACTIVE_BT == 4u) {
+            uint bIdx = tid & 31u;
+            uint kb0 = (tid >> 5) << 2;
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint kb = kb0 + pass * 16u;
+                if (bIdx < validB) {
+                    half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + kBase + kb);
+                    sX[(kb + 0u) * 32u + bIdx] = xv.x;
+                    sX[(kb + 1u) * 32u + bIdx] = xv.y;
+                    sX[(kb + 2u) * 32u + bIdx] = xv.z;
+                    sX[(kb + 3u) * 32u + bIdx] = xv.w;
+                } else {
+                    sX[(kb + 0u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 1u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 2u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 3u) * 32u + bIdx] = 0.0h;
+                }
+            }
+        } else {
+            for (uint q = tid; q < ACTIVE_BT * 8u * 8u; q += 128u) {
+                uint bIdx = q >> 3;
+                uint kb = (q & 7u) << 2;
+                if (bIdx < validB) {
+                    half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + kBase + kb);
+                    sX[(kb + 0u) * 32u + bIdx] = xv.x;
+                    sX[(kb + 1u) * 32u + bIdx] = xv.y;
+                    sX[(kb + 2u) * 32u + bIdx] = xv.z;
+                    sX[(kb + 3u) * 32u + bIdx] = xv.w;
+                } else {
+                    sX[(kb + 0u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 1u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 2u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 3u) * 32u + bIdx] = 0.0h;
+                }
             }
         }
         uint grp = (kBlk << 1) + gLocal;
@@ -2090,7 +2110,7 @@ inline void glimmer_mma_b32_k32_2x4_nt_core(
             uint bb = bi * 8u + (i & 7u);
             if (rr < rows && bb < validB) out[(ulong)bb * rows + rr] = sO[i] * wGlobalScale;
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (bi + 1u < ACTIVE_BT) simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -2126,20 +2146,40 @@ inline void glimmer_mma_swiglu_b32_k32_core(
     device const uchar* urS = uS + (ulong)gRow * ss;
     for (uint kBlk = 0u; kBlk < p32; ++kBlk) {
         uint kBase = kBlk << 5;
-        for (uint q = tid; q < ACTIVE_BT * 8u * 8u; q += 128u) {
-            uint bIdx = q >> 3;
-            uint kb = (q & 7u) << 2;
-            if (bIdx < validB) {
-                half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + kBase + kb);
-                sX[(kb + 0u) * 32u + bIdx] = xv.x;
-                sX[(kb + 1u) * 32u + bIdx] = xv.y;
-                sX[(kb + 2u) * 32u + bIdx] = xv.z;
-                sX[(kb + 3u) * 32u + bIdx] = xv.w;
-            } else {
-                sX[(kb + 0u) * 32u + bIdx] = 0.0h;
-                sX[(kb + 1u) * 32u + bIdx] = 0.0h;
-                sX[(kb + 2u) * 32u + bIdx] = 0.0h;
-                sX[(kb + 3u) * 32u + bIdx] = 0.0h;
+        if (ACTIVE_BT == 4u) {
+            uint bIdx = tid & 31u;
+            uint kb0 = (tid >> 5) << 2;
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint kb = kb0 + pass * 16u;
+                if (bIdx < validB) {
+                    half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + kBase + kb);
+                    sX[(kb + 0u) * 32u + bIdx] = xv.x;
+                    sX[(kb + 1u) * 32u + bIdx] = xv.y;
+                    sX[(kb + 2u) * 32u + bIdx] = xv.z;
+                    sX[(kb + 3u) * 32u + bIdx] = xv.w;
+                } else {
+                    sX[(kb + 0u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 1u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 2u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 3u) * 32u + bIdx] = 0.0h;
+                }
+            }
+        } else {
+            for (uint q = tid; q < ACTIVE_BT * 8u * 8u; q += 128u) {
+                uint bIdx = q >> 3;
+                uint kb = (q & 7u) << 2;
+                if (bIdx < validB) {
+                    half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + kBase + kb);
+                    sX[(kb + 0u) * 32u + bIdx] = xv.x;
+                    sX[(kb + 1u) * 32u + bIdx] = xv.y;
+                    sX[(kb + 2u) * 32u + bIdx] = xv.z;
+                    sX[(kb + 3u) * 32u + bIdx] = xv.w;
+                } else {
+                    sX[(kb + 0u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 1u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 2u) * 32u + bIdx] = 0.0h;
+                    sX[(kb + 3u) * 32u + bIdx] = 0.0h;
+                }
             }
         }
         uint grp = (kBlk << 1) + gLocal;
@@ -2187,7 +2227,7 @@ inline void glimmer_mma_swiglu_b32_k32_core(
                 if (writeH != 0) outH[idx] = half(o);
             }
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (bi + 1u < ACTIVE_BT) simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -2422,3 +2462,5 @@ kernel void glimmer_metal_gqa_prefill_gate_q4_batch_dev(
     *reinterpret_cast<device float4*>(out + qOff) = res;
     if (writeH != 0) *reinterpret_cast<device half4*>(outH + qOff) = half4(res);
 }
+
+// ============================================================================
