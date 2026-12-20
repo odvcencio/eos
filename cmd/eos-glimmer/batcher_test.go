@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -317,5 +318,384 @@ func TestServeBatcherSlotPrefixReuseAndInvalidation(t *testing.T) {
 	}
 	if r4.stats.PrefixCachedTokens != 0 {
 		t.Fatalf("turn 4 expected 0 cached after single-user invalidation, got %d", r4.stats.PrefixCachedTokens)
+	}
+}
+
+// mockSpecBatchEngine simulates exact per-slot KV storage and position semantics.
+// Predictions are computed deterministically from the exact KV prefix [0..pos]
+// so any off-by-one position, stale KV entry, or wrong SetSlotSeqLen immediately
+// diverges from serial StepBatchSlots.
+type mockSpecBatchEngine struct {
+	mu           sync.Mutex
+	maxSlots     int
+	capFull      int
+	capSlide     int
+	kv           map[int][]int
+	seqLens      map[int]int
+	stepCalls    int
+	specCalls    int
+	maxSpecRows  int
+	lastSetLen   map[int]int
+	setLenHist   map[int][]int
+	oracle       func(prefix []int) int
+	slotRowsSeen map[int][]int
+	slotMarker   map[int]int
+	slotDelay    time.Duration
+	reuseCall    int
+	lastReuse    int
+}
+
+func newMockSpecBatchEngine(maxSlots, capFull, capSlide int, oracle func([]int) int) *mockSpecBatchEngine {
+	return &mockSpecBatchEngine{
+		maxSlots:     maxSlots,
+		capFull:      capFull,
+		capSlide:     capSlide,
+		kv:           map[int][]int{},
+		seqLens:      map[int]int{},
+		lastSetLen:   map[int]int{},
+		setLenHist:   map[int][]int{},
+		slotRowsSeen: map[int][]int{},
+		slotMarker:   map[int]int{},
+		oracle:       oracle,
+	}
+}
+
+func (m *mockSpecBatchEngine) Config() museglimmer.Config {
+	return museglimmer.DefaultGlimmer15Config()
+}
+func (m *mockSpecBatchEngine) Stats() museglimmer.GenerateStats {
+	return museglimmer.GenerateStats{DeviceName: "mock-spec", GPULayers: 52, MaxBatchSlots: m.maxSlots}
+}
+func (m *mockSpecBatchEngine) Reset()                              {}
+func (m *mockSpecBatchEngine) ForwardToken(int) ([]float32, error) { return nil, nil }
+func (m *mockSpecBatchEngine) ForwardTokenGreedy(int) (int, error) { return 1, nil }
+func (m *mockSpecBatchEngine) Close() error                        { return nil }
+func (m *mockSpecBatchEngine) Generate(_ []int, _ museglimmer.GenerateOptions) ([]int, museglimmer.GenerateStats, error) {
+	return []int{glimmerEOT}, m.Stats(), nil
+}
+func (m *mockSpecBatchEngine) MaxBatchSlots() int  { return m.maxSlots }
+func (m *mockSpecBatchEngine) SlotContextCap() int { return m.capFull }
+func (m *mockSpecBatchEngine) SlotSlidingCap() int { return m.capSlide }
+func (m *mockSpecBatchEngine) ResetSlot(slot int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.kv, slot)
+	delete(m.seqLens, slot)
+}
+func (m *mockSpecBatchEngine) ensureSlot(slot int) {
+	if len(m.kv[slot]) < m.capFull {
+		buf := make([]int, m.capFull)
+		copy(buf, m.kv[slot])
+		m.kv[slot] = buf
+	}
+}
+func (m *mockSpecBatchEngine) PrefillSlot(slot int, promptIDs []int, _ map[int][]float32) (int, error) {
+	return m.PrefillSlotReuse(slot, promptIDs, 0, nil)
+}
+func (m *mockSpecBatchEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, _ map[int][]float32) (int, error) {
+	m.mu.Lock()
+	delay := m.slotDelay
+	m.ensureSlot(slot)
+	if reuse > 0 {
+		m.reuseCall++
+		m.lastReuse = reuse
+	}
+	copy(m.kv[slot][reuse:], promptIDs[reuse:])
+	m.seqLens[slot] = len(promptIDs)
+	if len(promptIDs) > 8 {
+		m.slotMarker[slot] = promptIDs[8]
+	}
+	tok := m.oracle(slices.Clone(m.kv[slot][:len(promptIDs)]))
+	m.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	return tok, nil
+}
+func (m *mockSpecBatchEngine) StepBatchSlots(slots, tokenIDs []int) ([]int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stepCalls++
+	out := make([]int, len(slots))
+	for i, s := range slots {
+		pos := m.seqLens[s]
+		m.kv[s][pos] = tokenIDs[i]
+		m.seqLens[s] = pos + 1
+		out[i] = m.oracle(slices.Clone(m.kv[s][:pos+1]))
+	}
+	return out, nil
+}
+func (m *mockSpecBatchEngine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.specCalls++
+	if len(slots) > m.maxSpecRows {
+		m.maxSpecRows = len(slots)
+	}
+	counts := map[int]int{}
+	lastPos := map[int]int{}
+	for i, s := range slots {
+		p := positions[i]
+		if prev, ok := lastPos[s]; ok && p != prev+1 {
+			return nil, http.ErrAbortHandler
+		}
+		lastPos[s] = p
+		counts[s]++
+		m.kv[s][p] = tokenIDs[i]
+	}
+	for s, c := range counts {
+		m.slotRowsSeen[s] = append(m.slotRowsSeen[s], c)
+	}
+	out := make([]int, len(slots))
+	for i, s := range slots {
+		p := positions[i]
+		out[i] = m.oracle(slices.Clone(m.kv[s][:p+1]))
+	}
+	// Intentionally do NOT advance m.seqLens[s] — caller must call SetSlotSeqLen.
+	return out, nil
+}
+func (m *mockSpecBatchEngine) SetSlotSeqLen(slot, seqLen int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seqLens[slot] = seqLen
+	m.lastSetLen[slot] = seqLen
+	m.setLenHist[slot] = append(m.setLenHist[slot], seqLen)
+}
+
+func TestSpecBatchParityVsSerial(t *testing.T) {
+	// Oracle repeats a deterministic cycle once the prompt ends with the anchor
+	// 4-gram [1,2,3,4], then diverges at step 7 so we exercise full accept,
+	// partial accept, and immediate mismatch in the same run.
+	oracle := func(prefix []int) int {
+		n := len(prefix)
+		if n < 4 {
+			return 50
+		}
+		last := prefix[n-1]
+		switch {
+		case last == 4:
+			return 5
+		case last == 5:
+			return 6
+		case last == 6:
+			return 7
+		case last == 7:
+			return 99 // mismatch vs prompt continuation 8
+		case last == 99:
+			return 1
+		case last == 1:
+			return 2
+		case last == 2:
+			return 3
+		case last == 3:
+			return 4
+		default:
+			return (last + 13) % 97
+		}
+	}
+
+	p0 := []int{1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 1, 2, 3, 4}
+	p1 := []int{1, 2, 3, 4, 5, 6, 7, 8, 30, 31, 1, 2, 3, 4}
+
+	runMode := func(env string) (r0, r1 batchResult, s0, s1 []int, eng *mockSpecBatchEngine) {
+		t.Setenv("EOS_MULTISLOT_SPEC", env)
+		eng = newMockSpecBatchEngine(2, 128, 128, oracle)
+		eng.slotDelay = 5 * time.Millisecond
+		sb := newServeBatcher(eng, 2)
+		defer sb.close()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			r0 = sb.submit(&batchRequest{promptIDs: p0, maxTokens: 12, temperature: 0, onToken: func(id int) { s0 = append(s0, id) }})
+		}()
+		go func() {
+			defer wg.Done()
+			r1 = sb.submit(&batchRequest{promptIDs: p1, maxTokens: 12, temperature: 0, onToken: func(id int) { s1 = append(s1, id) }})
+		}()
+		wg.Wait()
+		if r0.err != nil || r1.err != nil {
+			t.Fatalf("mode %s errors: %v / %v", env, r0.err, r1.err)
+		}
+		return
+	}
+
+	ser0, ser1, serStream0, serStream1, serEng := runMode("0")
+	spec0, spec1, specStream0, specStream1, specEng := runMode("1")
+
+	if !slices.Equal(spec0.tokens, ser0.tokens) || !slices.Equal(spec1.tokens, ser1.tokens) {
+		t.Fatalf("token mismatch vs serial:\n  spec0=%v ser0=%v\n  spec1=%v ser1=%v",
+			spec0.tokens, ser0.tokens, spec1.tokens, ser1.tokens)
+	}
+	if !slices.Equal(specStream0, serStream0) || !slices.Equal(specStream1, serStream1) {
+		t.Fatalf("stream callback mismatch vs serial")
+	}
+	if serEng.specCalls != 0 {
+		t.Fatalf("EOS_MULTISLOT_SPEC=0 called StepSpecBatchSlots %d times", serEng.specCalls)
+	}
+	if specEng.specCalls == 0 {
+		t.Fatalf("expected StepSpecBatchSlots to be called when EOS_MULTISLOT_SPEC=1")
+	}
+	serSteps := serEng.stepCalls + serEng.specCalls
+	specSteps := specEng.stepCalls + specEng.specCalls
+	if specSteps >= serSteps {
+		t.Fatalf("expected fewer steps with speculation: spec=%d serial=%d", specSteps, serSteps)
+	}
+	for slot, wantLen := range map[int]int{0: len(p0) + len(spec0.tokens) - 1, 1: len(p1) + len(spec1.tokens) - 1} {
+		// Slots may be assigned in either order; verify exact KV length matches prompt+gen-1.
+		gotLen := specEng.lastSetLen[slot]
+		if gotLen != wantLen {
+			t.Fatalf("slot %d final SetSlotSeqLen=%d, want %d", slot, gotLen, wantLen)
+		}
+	}
+	t.Logf("spec batch parity ok: steps %d -> %d (specCalls=%d maxSpecRows=%d)",
+		serSteps, specSteps, specEng.specCalls, specEng.maxSpecRows)
+}
+
+func TestSpecBatchMidDraftStopAndPrefixRecord(t *testing.T) {
+	t.Setenv("EOS_MULTISLOT_SPEC", "1")
+	const customStop = 777
+	// Prompt contains [1,2,3,4,5,customStop,99] and ends with [1,2,3,4].
+	// Lookup drafts [5, customStop, 99]. Oracle agrees with 5 and customStop!
+	oracle := func(prefix []int) int {
+		switch prefix[len(prefix)-1] {
+		case 4:
+			return 5
+		case 5:
+			return customStop
+		default:
+			return 999
+		}
+	}
+	prompt := []int{1, 2, 3, 4, 5, customStop, 99, 40, 41, 1, 2, 3, 4}
+	eng := newMockSpecBatchEngine(2, 128, 128, oracle)
+	sb := newServeBatcher(eng, 2)
+	defer sb.close()
+
+	var streamed []int
+	r1 := sb.submit(&batchRequest{
+		promptIDs:   prompt,
+		maxTokens:   10,
+		temperature: 0,
+		stopIDs:     []int{customStop},
+		onToken:     func(id int) { streamed = append(streamed, id) },
+	})
+	if r1.err != nil {
+		t.Fatalf("r1 err: %v", r1.err)
+	}
+	want := []int{5, customStop}
+	if !slices.Equal(r1.tokens, want) || !slices.Equal(streamed, want) {
+		t.Fatalf("mid-draft stop tokens=%v streamed=%v, want %v", r1.tokens, streamed, want)
+	}
+	wantKVLen := len(prompt) + len(want) - 1 // prompt + [5]; customStop is NOT in KV
+	if got := eng.lastSetLen[1]; got != wantKVLen {
+		// freeSlots pops from end so first slot is slot 1.
+		if got0 := eng.lastSetLen[0]; got0 != wantKVLen {
+			t.Fatalf("expected committed KV len %d, got slot0=%d slot1=%d", wantKVLen, got0, got)
+		}
+	}
+
+	// Follow-up turn extending prompt + [5] must reuse exact committed KV length.
+	t2Prompt := append(append([]int(nil), prompt...), 5, 42)
+	r2 := sb.submit(&batchRequest{promptIDs: t2Prompt, maxTokens: 1, temperature: 0})
+	if r2.err != nil {
+		t.Fatalf("r2 err: %v", r2.err)
+	}
+	if r2.stats.PrefixCachedTokens != wantKVLen {
+		t.Fatalf("follow-up PrefixCachedTokens=%d, want %d", r2.stats.PrefixCachedTokens, wantKVLen)
+	}
+}
+
+func TestSpecBatchMixedGreedyAndSampled(t *testing.T) {
+	oracle := func(prefix []int) int {
+		switch prefix[len(prefix)-1] {
+		case 4:
+			return 5
+		case 5:
+			return 6
+		case 6:
+			return 7
+		case 7:
+			return 8
+		default:
+			return 4
+		}
+	}
+	promptGreedy := []int{1, 2, 3, 4, 5, 6, 7, 8, 50, 1, 2, 3, 4}
+	promptSampled := []int{1, 2, 3, 4, 5, 6, 7, 8, 60, 1, 2, 3, 4}
+
+	run := func(env string) (batchResult, batchResult, *mockSpecBatchEngine) {
+		t.Setenv("EOS_MULTISLOT_SPEC", env)
+		eng := newMockSpecBatchEngine(2, 128, 128, oracle)
+		eng.slotDelay = 5 * time.Millisecond
+		sb := newServeBatcher(eng, 2)
+		defer sb.close()
+		var greedyRes, sampledRes batchResult
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			greedyRes = sb.submit(&batchRequest{promptIDs: promptGreedy, maxTokens: 8, temperature: 0})
+		}()
+		go func() {
+			defer wg.Done()
+			sampledRes = sb.submit(&batchRequest{promptIDs: promptSampled, maxTokens: 8, temperature: 0.7})
+		}()
+		wg.Wait()
+		if greedyRes.err != nil || sampledRes.err != nil {
+			t.Fatalf("env=%s errs: %v / %v", env, greedyRes.err, sampledRes.err)
+		}
+		return greedyRes, sampledRes, eng
+	}
+
+	sg, ss, _ := run("0")
+	mg, ms, eng := run("1")
+	if !slices.Equal(mg.tokens, sg.tokens) || !slices.Equal(ms.tokens, ss.tokens) {
+		t.Fatalf("mixed parity mismatch: greedy %v vs %v, sampled %v vs %v", mg.tokens, sg.tokens, ms.tokens, ss.tokens)
+	}
+	if eng.specCalls == 0 {
+		t.Fatalf("expected speculation for greedy slot in mixed batch")
+	}
+	// Verify greedy slot drafted >1 rows and sampled slot NEVER drafted >1 rows.
+	sawGreedyMulti := false
+	for slot, hist := range eng.slotRowsSeen {
+		marker := eng.slotMarker[slot]
+		for _, c := range hist {
+			if marker == 60 && c > 1 {
+				t.Fatalf("sampled slot %d speculated with %d rows (hist=%v)", slot, c, hist)
+			}
+			if marker == 50 && c > 1 {
+				sawGreedyMulti = true
+			}
+		}
+	}
+	if !sawGreedyMulti {
+		t.Fatalf("expected greedy slot to draft >1 rows, got %v (markers=%v)", eng.slotRowsSeen, eng.slotMarker)
+	}
+}
+
+func TestSpecBatchSlidingHeadroomGuard(t *testing.T) {
+	t.Setenv("EOS_MULTISLOT_SPEC", "1")
+	oracle := func(prefix []int) int {
+		switch prefix[len(prefix)-1] {
+		case 4:
+			return 5
+		case 5:
+			return 6
+		default:
+			return 4
+		}
+	}
+	// Prompt len 13, slideCap 15 -> seqLen+4 = 17 > 15 -> must NOT speculate!
+	prompt := []int{1, 2, 3, 4, 5, 6, 7, 8, 50, 1, 2, 3, 4}
+	eng := newMockSpecBatchEngine(2, 128, 15, oracle)
+	sb := newServeBatcher(eng, 2)
+	defer sb.close()
+	res := sb.submit(&batchRequest{promptIDs: prompt, maxTokens: 4, temperature: 0})
+	if res.err != nil {
+		t.Fatalf("err: %v", res.err)
+	}
+	if eng.specCalls != 0 || eng.stepCalls == 0 {
+		t.Fatalf("expected sliding headroom guard to skip spec: spec=%d step=%d", eng.specCalls, eng.stepCalls)
 	}
 }

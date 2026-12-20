@@ -671,11 +671,15 @@ func (e *SM120Engine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, ove
 		return 0, err
 	}
 	e.lastSeqTokens = nil
+	e.lastKVLen = 0
 	off := 0
-	slideOK := e.slotCapSlide <= 0 || (reuse < e.slotCapSlide && e.slotSeqLens[slot] < e.slotCapSlide)
-	if reuse > 0 && reuse < len(promptIDs) && slideOK && e.slotSeqLens[slot] >= reuse && len(overrides) == 0 {
-		off = reuse
-		e.slotSeqLens[slot] = reuse
+	if reuse > 0 && reuse < len(promptIDs) && len(overrides) == 0 {
+		if okReuse, ok := ComputeLongPrefixReuse(e.slotSeqLens[slot], e.slotCapSlide, e.slidingWindow, e.slotCapFull, reuse, 0, 0, false); ok && okReuse == reuse {
+			off = reuse
+			e.slotSeqLens[slot] = reuse
+		} else {
+			e.slotSeqLens[slot] = 0
+		}
 	} else {
 		e.slotSeqLens[slot] = 0
 	}
@@ -750,6 +754,7 @@ func (e *SM120Engine) StepBatchSlots(slots []int, tokenIDs []int) ([]int, error)
 		return nil, err
 	}
 	e.lastSeqTokens = nil
+	e.lastKVLen = 0
 	return e.stepBatchSlotsLocked(slots, tokenIDs, true, nil)
 }
 

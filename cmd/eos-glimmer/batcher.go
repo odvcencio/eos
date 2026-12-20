@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -42,10 +44,16 @@ type slotReusePrefiller interface {
 	PrefillSlotReuse(slot int, promptIDs []int, reuse int, overrides map[int][]float32) (int, error)
 }
 
+type specBatchEngine interface {
+	StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]int, error)
+	SetSlotSeqLen(slot, seqLen int)
+}
+
 type serveBatcher struct {
 	eng          glimmerEngine
 	batchEng     museglimmer.BatchEngine
 	reuseEng     slotReusePrefiller
+	specEng      specBatchEngine
 	slotPrefixes *museglimmer.SlotPrefixTable
 	drafter      museglimmer.TokenDrafter
 	maxBatch     int
@@ -65,11 +73,15 @@ func newServeBatcher(eng glimmerEngine, maxBatch int) *serveBatcher {
 func newServeBatcherWithDrafter(eng glimmerEngine, maxBatch int, drafter museglimmer.TokenDrafter) *serveBatcher {
 	var be museglimmer.BatchEngine
 	var re slotReusePrefiller
+	var se specBatchEngine
 	var sp *museglimmer.SlotPrefixTable
 	if b, ok := eng.(museglimmer.BatchEngine); ok && b.MaxBatchSlots() > 0 {
 		be = b
 		if maxBatch <= 0 || maxBatch > b.MaxBatchSlots() {
 			maxBatch = b.MaxBatchSlots()
+		}
+		if sbe, ok := eng.(specBatchEngine); ok {
+			se = sbe
 		}
 		if r, ok := eng.(slotReusePrefiller); ok {
 			re = r
@@ -86,6 +98,7 @@ func newServeBatcherWithDrafter(eng glimmerEngine, maxBatch int, drafter musegli
 		eng:          eng,
 		batchEng:     be,
 		reuseEng:     re,
+		specEng:      se,
 		slotPrefixes: sp,
 		drafter:      drafter,
 		maxBatch: maxBatch,
@@ -122,11 +135,24 @@ func (s *serveBatcher) submit(req *batchRequest) batchResult {
 	return <-req.done
 }
 
+func (s *serveBatcher) slotCaps() (slideCap, fullCap int) {
+	if s.batchEng == nil {
+		return 0, 0
+	}
+	fullCap = s.batchEng.SlotContextCap()
+	if sc, ok := s.eng.(interface{ SlotSlidingCap() int }); ok {
+		slideCap = sc.SlotSlidingCap()
+	}
+	return slideCap, fullCap
+}
+
 type activeSlotState struct {
 	slot         int
 	req          *batchRequest
 	prefixCached int
 	lastTok      int
+	seqLen       int
+	history      []int
 	gen          []int
 	stopSet      map[int]bool
 	start, first time.Time
@@ -232,12 +258,17 @@ func (s *serveBatcher) loop() {
 			req.done <- batchResult{err: err}
 			return
 		}
+		history := make([]int, len(req.promptIDs)+1)
+		copy(history, req.promptIDs)
+		history[len(req.promptIDs)] = firstTok
 		st := &activeSlotState{
 			start: start, first: first,
 			slot:         slot,
 			req:          req,
 			prefixCached: reuse,
 			lastTok:      firstTok,
+			seqLen:       len(req.promptIDs),
+			history:      history,
 			gen:          make([]int, 0, req.maxTokens),
 			stopSet:      stopSet,
 		}
@@ -318,6 +349,98 @@ func (s *serveBatcher) loop() {
 			continue
 		}
 
+		if s.specEng != nil && os.Getenv("EOS_MULTISLOT_SPEC") != "0" {
+			slideCap, fullCap := s.slotCaps()
+			drafts := make([]specSlotDraft, len(active))
+			hasDraft := false
+			for i, a := range active {
+				var draft []int
+				rem := a.req.maxTokens - len(a.gen)
+				headroomOK := fullCap > 0 && a.seqLen+4 <= fullCap && (slideCap <= 0 || a.seqLen+4 <= slideCap)
+				if a.req.temperature == 0 && rem >= 2 && headroomOK {
+					maxDraft := min(3, rem-1)
+					draft = museglimmer.PromptLookupDraft(a.history, maxDraft)
+					if len(draft) > 0 {
+						hasDraft = true
+					}
+				}
+				drafts[i] = specSlotDraft{
+					Slot:      a.slot,
+					AnchorTok: a.lastTok,
+					Draft:     draft,
+					BasePos:   a.seqLen,
+				}
+			}
+			if hasDraft {
+				plan, admitted := buildSpecBatchPlan(drafts, 16)
+				preds, err := s.specEng.StepSpecBatchSlots(plan.SlotIDs, plan.Positions, plan.Tokens)
+				end := time.Now()
+				s.batchedSteps.Add(1)
+				if err == nil && len(preds) != plan.TotalTokens {
+					err = fmt.Errorf("StepSpecBatchSlots returned %d predictions for %d tokens", len(preds), plan.TotalTokens)
+				}
+				if err != nil {
+					for _, a := range active {
+						s.activeSlots.Add(-1)
+						s.batchEng.ResetSlot(a.slot)
+						if s.slotPrefixes != nil {
+							s.slotPrefixes.Clear(a.slot)
+						}
+						freeSlots = append(freeSlots, a.slot)
+						a.req.done <- batchResult{tokens: a.gen, err: err}
+					}
+					active = active[:0]
+					continue
+				}
+				outcomes := acceptSpecBatchPredictions(plan, admitted, preds)
+				keep := active[:0]
+				baseStats := s.eng.Stats()
+				for i, o := range outcomes {
+					a := active[i]
+					finished := false
+					for k, tok := range o.Emitted {
+						a.gen = append(a.gen, tok)
+						if a.req.onToken != nil {
+							a.req.onToken(tok)
+						}
+						if a.stopSet[tok] || len(a.gen) >= a.req.maxTokens {
+							committedKVLen := a.seqLen + k + 1
+							s.specEng.SetSlotSeqLen(a.slot, committedKVLen)
+							s.activeSlots.Add(-1)
+							if s.slotPrefixes != nil && len(a.req.overrides) == 0 {
+								full := make([]int, 0, len(a.req.promptIDs)+len(a.gen)-1)
+								full = append(full, a.req.promptIDs...)
+								full = append(full, a.gen[:len(a.gen)-1]...)
+								s.slotPrefixes.Record(a.slot, full)
+							} else {
+								s.batchEng.ResetSlot(a.slot)
+								if s.slotPrefixes != nil {
+									s.slotPrefixes.Clear(a.slot)
+								}
+							}
+							freeSlots = append(freeSlots, a.slot)
+							a.req.done <- batchResult{tokens: a.gen, stats: a.stats(baseStats, end)}
+							finished = true
+							break
+						}
+					}
+					if finished {
+						continue
+					}
+					a.seqLen = o.NewSeqLen
+					a.lastTok = o.NextAnchor
+					a.history = append(a.history, o.Emitted...)
+					s.specEng.SetSlotSeqLen(a.slot, a.seqLen)
+					keep = append(keep, a)
+				}
+				for i := len(outcomes); i < len(active); i++ {
+					keep = append(keep, active[i])
+				}
+				active = keep
+				continue
+			}
+		}
+
 		// Step ALL active slots together in one batched forward pass!
 		slotIDs := make([]int, len(active))
 		tokIDs := make([]int, len(active))
@@ -346,8 +469,10 @@ func (s *serveBatcher) loop() {
 		baseStats := s.eng.Stats()
 		for i, a := range active {
 			tok := nextToks[i]
+			a.seqLen++
 			a.lastTok = tok
 			a.gen = append(a.gen, tok)
+			a.history = append(a.history, tok)
 			if a.req.onToken != nil {
 				a.req.onToken(tok)
 			}

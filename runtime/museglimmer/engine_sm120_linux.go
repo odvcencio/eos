@@ -164,6 +164,7 @@ type SM120Engine struct {
 	slotPrefill   bool
 	multiSlotOn   bool
 	seqLen        int
+	lastKVLen     int
 	lastSeqTokens []int
 
 	embedHost  hostNVFP4
@@ -955,6 +956,7 @@ func (e *SM120Engine) Reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.seqLen = 0
+	e.lastKVLen = 0
 	e.lastSeqTokens = nil
 	e.profAttnNS = 0
 	e.profFFNNS = 0
@@ -2730,30 +2732,41 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	rng := rand.New(rand.NewSource(42))
 	var prefixCached int
 	var reusedDFlash bool
-	canReuseDFlash := opts.Drafter != nil && greedy && e.dflashGPU != nil && e.lmOnGPU && maxTok >= 3 && len(promptIDs) <= e.dflashGPU.ContextWindow()
-	if opts.ReusePrefix && (opts.Drafter == nil || canReuseDFlash) && len(opts.EmbeddingOverrides) == 0 && len(e.lastSeqTokens) > 0 && len(e.lastSeqTokens) <= e.slidingWindow {
+	canReuseDFlash := opts.Drafter != nil && greedy && e.dflashGPU != nil && e.lmOnGPU && maxTok >= 3
+	if opts.ReusePrefix && (opts.Drafter == nil || canReuseDFlash) && len(opts.EmbeddingOverrides) == 0 {
 		e.mu.Lock()
-		limit := len(promptIDs) - 1
-		if len(e.lastSeqTokens) < limit {
-			limit = len(e.lastSeqTokens)
-		}
-		if opts.Drafter != nil {
-			if dLen := e.dflashGPU.ContextLen(); dLen < limit {
-				limit = dLen
+		if len(e.lastSeqTokens) > 0 && e.lastKVLen > 0 {
+			limit := len(promptIDs) - 1
+			if len(e.lastSeqTokens) < limit {
+				limit = len(e.lastSeqTokens)
 			}
-		}
-		lcp := 0
-		for lcp < limit && promptIDs[lcp] == e.lastSeqTokens[lcp] {
-			lcp++
-		}
-		if lcp > 0 && (opts.Drafter == nil || e.canReuseDFlashContext(lcp)) {
-			prefixCached = lcp
-			e.seqLen = lcp
-			reusedDFlash = opts.Drafter != nil
+			lcp := 0
+			for lcp < limit && promptIDs[lcp] == e.lastSeqTokens[lcp] {
+				lcp++
+			}
+			var dflashLen, dflashWin int
+			if opts.Drafter != nil {
+				dflashLen = e.dflashGPU.ContextLen()
+				dflashWin = e.dflashGPU.ContextWindow()
+			}
+			if reused, ok := ComputeLongPrefixReuse(e.lastKVLen, e.slidingWindow, e.slidingWindow, e.maxFullSlots, lcp, dflashLen, dflashWin, opts.Drafter != nil); ok {
+				prefixCached = reused
+				e.seqLen = reused
+				reusedDFlash = opts.Drafter != nil
+			} else {
+				e.seqLen = 0
+			}
+			e.mu.Unlock()
 		} else {
 			e.seqLen = 0
+			e.lastKVLen = 0
+			e.lastSeqTokens = nil
+			e.profAttnNS = 0
+			e.profFFNNS = 0
+			e.profLMNS = 0
+			e.profToks = 0
+			e.mu.Unlock()
 		}
-		e.mu.Unlock()
 	} else {
 		e.Reset()
 	}
@@ -2799,6 +2812,9 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		}
 	}
 	ctxStartPos := max(0, len(promptIDs)-dflashWindow)
+	if reusedDFlash {
+		ctxStartPos = prefixCached
+	}
 
 	// Batched prefill: uses lazy B=64/128 Tensor Core tile arena for prompts > 8 tokens,
 	// falling back cleanly to B<=8 for tail chunks and splicing any EmbeddingOverrides.
@@ -2954,10 +2970,10 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		return stopSet[tok]
 	}
 
+	pendingNewTaps := 0
 	if emit(nextTok) {
 		// Stop token emitted on first decode token.
 	} else {
-		pendingNewTaps := 0
 		var adaptCtrl *adaptiveDraftController
 		if opts.Drafter != nil && e.cpuLayers > 0 {
 			adaptCtrl = newAdaptiveDraftController(glimmerMaxStagedVerify - 1)
@@ -3086,6 +3102,14 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 	decodeDur := time.Since(tDecode)
 	e.lastSeqTokens = append(e.lastSeqTokens[:0], history...)
+	e.lastKVLen = e.seqLen
+	if e.captureTaps && pendingNewTaps > 0 && e.dflashGPU != nil && e.dflashGPU.ContextLen()+pendingNewTaps == e.seqLen {
+		if e.dflashGPU.mode != "staged" {
+			_ = e.ingestDFlashContextDevice(0, pendingNewTaps)
+		} else if rows, err2 := e.readTapRowsHost(0, pendingNewTaps); err2 == nil {
+			_ = e.ingestDFlashContext(opts.Drafter, rows)
+		}
+	}
 	unlock()
 
 	st := e.Stats()
