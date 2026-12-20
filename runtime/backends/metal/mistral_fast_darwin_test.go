@@ -133,6 +133,36 @@ func TestMistralMetalFastParityAndBench(t *testing.T) {
 				}
 			}
 		}
+		for _, mmaB := range []int{8, 16} {
+			xm := make([]float32, mmaB*cols)
+			for i := range xm {
+				xm[i] = float32(rng.NormFloat64() * 0.4)
+			}
+			mma, merr := p.MatMulMMA(h1, format, rows, cols, mmaB, mul, xm)
+			if merr != nil {
+				t.Fatalf("MatMulMMA fmt=%d B=%d: %v", format, mmaB, merr)
+			}
+			var maxRel float64
+			for b := 0; b < mmaB; b++ {
+				for r := 0; r < rows; r++ {
+					var acc float64
+					for c := 0; c < cols; c++ {
+						acc += w1r[r*cols+c] * float64(xm[b*cols+c])
+					}
+					want := float32(acc * float64(mul))
+					tol := 5e-2 + 1.5e-2*math.Abs(float64(want))
+					if d := math.Abs(float64(mma[b*rows+r] - want)); d > tol {
+						t.Fatalf("MatMulMMA fmt=%d B=%d b=%d r=%d got=%g want=%g (diff=%g > %g)",
+							format, mmaB, b, r, mma[b*rows+r], want, d, tol)
+					} else if math.Abs(float64(want)) > 1e-2 {
+						if rel := d / math.Abs(float64(want)); rel > maxRel {
+							maxRel = rel
+						}
+					}
+				}
+			}
+			t.Logf("MatMulMMA parity fmt=%d B=%d OK (maxRel=%.4f)", format, mmaB, maxRel)
+		}
 		_ = p.Free(h1)
 		_ = p.Free(h3)
 	}
@@ -148,7 +178,13 @@ func TestMistralMetalFastParityAndBench(t *testing.T) {
 		w3, _ := mfMetalPack(rng, tc.format, tc.rows, tc.cols)
 		h1, _ := p.Upload(w1)
 		h3, _ := p.Upload(w3)
-		x := make([]float32, 8*tc.cols)
+		x := make([]float32, 32*tc.cols)
+		// Warmup
+		_, _ = p.MatVec(h1, tc.format, tc.rows, tc.cols, 1, 1, x[:tc.cols])
+		_, _ = p.GateUpSwiGLU(h1, h3, tc.format, tc.rows, tc.cols, 1, 1, x[:tc.cols])
+		_, _ = p.MatMul(h1, tc.format, tc.rows, tc.cols, 8, 1, x[:8*tc.cols])
+		_, _ = p.MatMulMMA(h1, tc.format, tc.rows, tc.cols, 32, 1, x)
+
 		t0 := time.Now()
 		for i := 0; i < 20; i++ {
 			_, _ = p.MatVec(h1, tc.format, tc.rows, tc.cols, 1, 1, x[:tc.cols])
@@ -161,12 +197,22 @@ func TestMistralMetalFastParityAndBench(t *testing.T) {
 		guMS := float64(time.Since(t1).Nanoseconds()) / 20.0 / 1e6
 		t2 := time.Now()
 		for i := 0; i < 20; i++ {
-			_, _ = p.MatMul(h1, tc.format, tc.rows, tc.cols, 8, 1, x)
+			_, _ = p.MatMul(h1, tc.format, tc.rows, tc.cols, 8, 1, x[:8*tc.cols])
 		}
 		mmMS := float64(time.Since(t2).Nanoseconds()) / 20.0 / 1e6
+
+		// True GPU execution bandwidth (batched in 1 MTLCommandBuffer, free of per-call host sync overhead).
+		mvGPU, _ := p.benchGPUKindMS(0, h1, h3, tc.format, tc.rows, tc.cols, 1, 1, 40)
+		guGPU, _ := p.benchGPUKindMS(1, h1, h3, tc.format, tc.rows, tc.cols, 1, 1, 40)
+		mmGPU, _ := p.benchGPUKindMS(2, h1, h3, tc.format, tc.rows, tc.cols, 8, 1, 40)
+		mma8GPU, _ := p.benchGPUKindMS(3, h1, h3, tc.format, tc.rows, tc.cols, 8, 1, 40)
+		mma32GPU, _ := p.benchGPUKindMS(3, h1, h3, tc.format, tc.rows, tc.cols, 32, 1, 40)
+
 		b1 := float64(len(w1))
-		t.Logf("%s: MatVec=%.3f ms (%.1f GB/s) | GateUpSwiGLU=%.3f ms (%.1f GB/s) | MatMul(B=8)=%.3f ms (%.1f tok-equiv GB/s)",
+		t.Logf("%s [sync]: MatVec=%.3f ms (%.1f GB/s) | GateUpSwiGLU=%.3f ms (%.1f GB/s) | MatMul(B=8)=%.3f ms (%.1f tok-eq GB/s)",
 			tc.name, mvMS, b1/(mvMS*1e6), guMS, 2*b1/(guMS*1e6), mmMS, 8*b1/(mmMS*1e6))
+		t.Logf("%s [gpu ]: MatVec=%.3f ms (%.1f GB/s) | GateUpSwiGLU=%.3f ms (%.1f GB/s) | MatMul(B=8)=%.3f ms (%.1f tok-eq GB/s) | MMA(B=8)=%.3f ms (%.1f tok-eq GB/s) | MMA(B=32)=%.3f ms (%.1f tok-eq GB/s)",
+			tc.name, mvGPU, b1/(mvGPU*1e6), guGPU, 2*b1/(guGPU*1e6), mmGPU, 8*b1/(mmGPU*1e6), mma8GPU, 8*b1/(mma8GPU*1e6), mma32GPU, 32*b1/(mma32GPU*1e6))
 		_ = p.Free(h1)
 		_ = p.Free(h3)
 	}

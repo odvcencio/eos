@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 )
 
 type routedDecodeGraphs struct {
@@ -75,9 +76,17 @@ func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
 		if err := routedCUDAError("create routed decode stream", g.createStream(&g.stream, 0)); err != nil {
 			return err
 		}
-		// Multi-stream MoE fork-join adds ~60 MiB of CUDA graph driver memory
-		// on 16 GB WDDM GPUs; opt-in via EOS_RECURRENT_MOE_GRAPH_FORK=1 when VRAM headroom allows.
-		if os.Getenv("EOS_RECURRENT_MOE_GRAPH_FORK") == "1" {
+		// Multi-stream MoE fork-join adds ~60 MiB of CUDA graph driver memory;
+		// auto-enabled on Linux when >= 512 MiB free VRAM headroom exists (kill switch: EOS_RECURRENT_MOE_GRAPH_FORK=0).
+		forkEnv := os.Getenv("EOS_RECURRENT_MOE_GRAPH_FORK")
+		wantFork := forkEnv == "1"
+		if !wantFork && forkEnv != "0" && runtime.GOOS == "linux" && r.d.memInfo != nil {
+			var freeB, totalB uintptr
+			if r.d.memInfo(&freeB, &totalB) == 0 && freeB >= (512<<20) {
+				wantFork = true
+			}
+		}
+		if wantFork {
 			if err := routedCUDAError("create routed decode aux stream", g.createStream(&g.auxStream, streamNonBlocking)); err != nil {
 				return err
 			}

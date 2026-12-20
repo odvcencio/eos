@@ -73,8 +73,9 @@ func targetVRAMCapForDFlash(vramGB float64, mode string, hasDFlash bool) float64
 	if !hasDFlash || vramGB <= 0 || mode == "cpu" {
 		return vramGB
 	}
-	reserve := 0.42
-	if mode == "gpu" || ((mode == "" || mode == "auto") && vramGB >= 8) {
+	// Shared-staging dflash-staged borrows SM120Engine's spill buffers (~44 MiB extra VRAM).
+	reserve := 0.08
+	if mode == "gpu" || ((mode == "" || mode == "auto") && vramGB >= 17.5) {
 		reserve = 1.76
 	}
 	if vramGB <= reserve+1.0 {
@@ -332,7 +333,11 @@ func newServeMux(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokeniz
 }
 
 func newServeMuxWithOptions(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokenizer, maxBatch int, modelDir string) *http.ServeMux {
-	batcher := newServeBatcher(eng, maxBatch)
+	return newServeMuxWithDrafter(modelID, eng, tok, maxBatch, modelDir, nil)
+}
+
+func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.HFBPETokenizer, maxBatch int, modelDir string, drafter museglimmer.TokenDrafter) *http.ServeMux {
+	batcher := newServeBatcherWithDrafter(eng, maxBatch, drafter)
 	var visionOnce sync.Once
 	var visionTower *museglimmer.RealVisionTower
 	var visionErr error
@@ -571,20 +576,21 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer eng.Close()
+	var drafter museglimmer.TokenDrafter
 	if *dflashDir != "" {
 		df, derr := museglimmer.LoadDFlash2Assistant(*dflashDir)
 		if derr != nil {
 			fmt.Fprintf(stderr, "eos-glimmer: load dflash: %v\n", derr)
 			return 1
 		}
-		attachDFlashDrafter(eng, df, *dflashMode, stderr, false)
+		drafter = attachDFlashDrafter(eng, df, *dflashMode, stderr, false)
 	}
 	st := eng.Stats()
 	fmt.Fprintf(stderr, "serving Muse-Glimmer-1.5-30B-NVFP4 on http://%s (gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d max_batch=%d gpu_used=%.1fMiB pinned_spill=%.1fMiB async_spill=%v dflash=%s load=%.1fms)\n",
 		*addr, st.GPULayers, st.CPULayers, st.LMHeadOnGPU, st.FullKVBits, st.MaxFullSlots, st.PrefillBatch, st.MaxBatchSlots, st.GPUUsedMiB, st.PinnedSpillMiB, st.AsyncSpill, st.DFlashMode, st.LoadMS)
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newServeMuxWithOptions("muse-glimmer-1.5-30b-nvfp4", eng, tok, *maxBatch, *modelDir),
+		Handler:           newServeMuxWithDrafter("muse-glimmer-1.5-30b-nvfp4", eng, tok, *maxBatch, *modelDir, drafter),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

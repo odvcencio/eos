@@ -49,20 +49,33 @@ type dfCUDALayer struct {
 	attnConvProj, mlpConvProj         dfCUDAWeightBF16
 	q, k, v, o, gate, up, down        dfCUDAWeightNVFP4
 	kCache, vCache                    uint64 // FP16 [ctxWindow, kvDim]
-	staged                            dfCUDAHostLayer
+	stagedAttn                        dfCUDAHostLayer
+	stagedMLP                         dfCUDAHostLayer
+}
+
+type dflash2CUDAStageOpts struct {
+	extBases     [2]uint64
+	extCap       int
+	preferStaged bool
 }
 
 // dflash2CUDAEngine runs the 5-layer DFlash-2 speculative drafter natively on CUDA
-// in either resident ("gpu", ~1.66 GB VRAM) or pinned-staged ("staged", ~315 MiB
-// staging VRAM) mode. The candidate selector codebooks stay in host RAM (0 VRAM)
-// because only 1 predecessor + top-K successor rows are read per drafted token.
+// in either resident ("gpu", ~1.66 GB VRAM) or pinned-staged ("staged", ~44 MiB
+// VRAM when sharing target spill staging buffers, or ~315 MiB standalone) mode.
+// The candidate selector codebooks stay in host RAM (0 VRAM) because only 1
+// predecessor + top-K successor rows are read per drafted token.
 type dflash2CUDAEngine struct {
-	ops    *dflash2CUDAOps
-	d      nvfp4Driver
-	stream uintptr
-	mode      string
-	forceFP32 bool
-	ownsLM    bool
+	ops           *dflash2CUDAOps
+	d             nvfp4Driver
+	stream        uintptr
+	copyStream    uintptr
+	computeStream uintptr
+	copyDone      [2]uintptr
+	computeDone   [2]uintptr
+	asyncStage    bool
+	mode          string
+	forceFP32     bool
+	ownsLM        bool
 
 	cfg       AssistantConfig
 	targetIDs []int
@@ -88,8 +101,9 @@ type dflash2CUDAEngine struct {
 	hiddenProj dfCUDAWeightBF16
 	layers     []dfCUDALayer
 
-	stageBase uint64
-	stageCap  int
+	stageBases [2]uint64
+	ownsStage  [2]bool
+	stageCap   int
 
 	// Reusable device activation buffers sized for maxBlock / maxIngest.
 	dConcat     uint64
@@ -225,6 +239,10 @@ func (g *dflash2CUDAEngine) allocPinnedSlab(n int) (unsafe.Pointer, []byte, erro
 }
 
 func newDFlash2CUDAEngine(d nvfp4Driver, info CUDAHardwareInfo, drafter *RealDFlash2Drafter, lmDev devNVFP4, mode string, stream uintptr) (*dflash2CUDAEngine, error) {
+	return newDFlash2CUDAEngineWithStage(d, info, drafter, lmDev, mode, stream, dflash2CUDAStageOpts{})
+}
+
+func newDFlash2CUDAEngineWithStage(d nvfp4Driver, info CUDAHardwareInfo, drafter *RealDFlash2Drafter, lmDev devNVFP4, mode string, stream uintptr, stageOpts dflash2CUDAStageOpts) (*dflash2CUDAEngine, error) {
 	if drafter == nil || drafter.synthetic != nil {
 		return nil, fmt.Errorf("dflash2 cuda: real DFlash-2 drafter required")
 	}
@@ -239,13 +257,17 @@ func newDFlash2CUDAEngine(d nvfp4Driver, info CUDAHardwareInfo, drafter *RealDFl
 		return nil, fmt.Errorf("dflash2 cuda: invalid target lm_head device matrix (%dx%d)", lmDev.rows, lmDev.cols)
 	}
 	if mode == "" || mode == "auto" {
-		var freeB, totalB uintptr
-		if d.memInfo != nil && d.memInfo(&freeB, &totalB) == 0 && freeB >= (2200<<20) {
-			mode = "gpu"
-		} else if info.FreeVRAMBytes >= (2200 << 20) {
-			mode = "gpu"
-		} else {
+		if stageOpts.preferStaged {
 			mode = "staged"
+		} else {
+			var freeB, totalB uintptr
+			if d.memInfo != nil && d.memInfo(&freeB, &totalB) == 0 && freeB >= (2200<<20) {
+				mode = "gpu"
+			} else if info.FreeVRAMBytes >= (2200 << 20) {
+				mode = "gpu"
+			} else {
+				mode = "staged"
+			}
 		}
 	}
 	if mode != "gpu" && mode != "staged" {
@@ -459,69 +481,102 @@ func newDFlash2CUDAEngine(d nvfp4Driver, info CUDAHardwareInfo, drafter *RealDFl
 					return nil, werr
 				}
 			}
-			cur := 0
-			var st dfCUDAHostLayer
-			for _, pair := range []struct {
+			packSubSlab := func(st *dfCUDAHostLayer, entries []struct {
+				dst *dfCUDAHostMatrix
+				src *draftLinear
+				req bool
+			}) error {
+				cur := 0
+				for _, pair := range entries {
+					if !pair.req {
+						continue
+					}
+					hm, next, merr := dfPackMatrix(cur, pair.src)
+					if merr != nil {
+						return merr
+					}
+					*pair.dst = hm
+					cur = next
+				}
+				lp, lbuf, lerr := g.allocPinnedSlab(cur)
+				if lerr != nil {
+					return lerr
+				}
+				for _, pair := range entries {
+					if pair.req && pair.dst.rows > 0 {
+						dfWriteMatrix(lbuf, *pair.dst, pair.src)
+					}
+				}
+				st.bytes = cur
+				st.pinned = lp
+				if lp == nil {
+					st.heap = lbuf
+				}
+				return nil
+			}
+			var stA, stM dfCUDAHostLayer
+			if werr = packSubSlab(&stA, []struct {
 				dst *dfCUDAHostMatrix
 				src *draftLinear
 				req bool
 			}{
-				{&st.q, &src.q, true},
-				{&st.k, &src.k, true},
-				{&st.v, &src.v, true},
-				{&st.o, &src.o, true},
-				{&st.gate, &src.gate, true},
-				{&st.up, &src.up, true},
-				{&st.down, &src.down, true},
-				{&st.attnConvProj, &src.attentionConv.proj, src.attentionConv.base != nil},
-				{&st.mlpConvProj, &src.mlpConv.proj, src.mlpConv.base != nil},
-			} {
-				if !pair.req {
-					continue
-				}
-				hm, next, merr := dfPackMatrix(cur, pair.src)
-				if merr != nil {
-					g.Close()
-					return nil, merr
-				}
-				*pair.dst = hm
-				cur = next
-			}
-			lp, lbuf, lerr := g.allocPinnedSlab(cur)
-			if lerr != nil {
+				{&stA.q, &src.q, true},
+				{&stA.k, &src.k, true},
+				{&stA.v, &src.v, true},
+				{&stA.o, &src.o, true},
+				{&stA.attnConvProj, &src.attentionConv.proj, src.attentionConv.base != nil},
+			}); werr != nil {
 				g.Close()
-				return nil, lerr
+				return nil, werr
 			}
-			for _, pair := range []struct {
-				hm  dfCUDAHostMatrix
+			if werr = packSubSlab(&stM, []struct {
+				dst *dfCUDAHostMatrix
 				src *draftLinear
+				req bool
 			}{
-				{st.q, &src.q},
-				{st.k, &src.k},
-				{st.v, &src.v},
-				{st.o, &src.o},
-				{st.gate, &src.gate},
-				{st.up, &src.up},
-				{st.down, &src.down},
-				{st.attnConvProj, &src.attentionConv.proj},
-				{st.mlpConvProj, &src.mlpConv.proj},
-			} {
-				if pair.hm.rows > 0 {
-					dfWriteMatrix(lbuf, pair.hm, pair.src)
+				{&stM.gate, &src.gate, true},
+				{&stM.up, &src.up, true},
+				{&stM.down, &src.down, true},
+				{&stM.mlpConvProj, &src.mlpConv.proj, src.mlpConv.base != nil},
+			}); werr != nil {
+				g.Close()
+				return nil, werr
+			}
+			dst.stagedAttn = stA
+			dst.stagedMLP = stM
+			maxSlab = max(maxSlab, max(stA.bytes, stM.bytes))
+		}
+		allPinned := g.fcStaged.pinned != nil
+		for i := range g.layers {
+			if g.layers[i].stagedAttn.pinned == nil || g.layers[i].stagedMLP.pinned == nil {
+				allPinned = false
+				break
+			}
+		}
+		if stageOpts.extBases[0] != 0 && stageOpts.extCap >= maxSlab {
+			g.stageBases = stageOpts.extBases
+			g.ownsStage = [2]bool{false, false}
+			g.stageCap = stageOpts.extCap
+		} else {
+			g.stageCap = maxSlab
+			if werr = g.allocDev(&g.stageBases[0], maxSlab); werr != nil {
+				g.Close()
+				return nil, werr
+			}
+			g.ownsStage[0] = true
+			if allPinned && d.hasEvents && d.hasGraphs && d.hasPinned && os.Getenv("EOS_ASYNC_DFLASH_STAGE") != "0" {
+				var freeB, totalB uintptr
+				if d.memInfo != nil && d.memInfo(&freeB, &totalB) == 0 && uint64(freeB) >= uint64(maxSlab)+(256<<20) {
+					if aerr := g.allocDev(&g.stageBases[1], maxSlab); aerr == nil {
+						g.ownsStage[1] = true
+					}
 				}
 			}
-			st.bytes = cur
-			st.pinned = lp
-			if lp == nil {
-				st.heap = lbuf
-			}
-			dst.staged = st
-			maxSlab = max(maxSlab, cur)
 		}
-		g.stageCap = maxSlab
-		if werr = g.allocDev(&g.stageBase, maxSlab); werr != nil {
-			g.Close()
-			return nil, werr
+		if allPinned && g.stageBases[1] != 0 && d.hasEvents && d.hasGraphs && d.hasPinned && os.Getenv("EOS_ASYNC_DFLASH_STAGE") != "0" {
+			if err := g.initAsyncStage(); err != nil {
+				g.destroyAsyncStage()
+			}
 		}
 	}
 
@@ -579,47 +634,116 @@ func newDFlash2CUDAEngine(d nvfp4Driver, info CUDAHardwareInfo, drafter *RealDFl
 	return g, nil
 }
 
-func (g *dflash2CUDAEngine) stageHostSlab(st *dfCUDAHostLayer) error {
+func (g *dflash2CUDAEngine) initAsyncStage() error {
+	if err := cudaErr("dflash2 copy stream", g.d.streamCreate(&g.copyStream, cuStreamNonBlocking)); err != nil {
+		return err
+	}
+	if err := cudaErr("dflash2 compute stream", g.d.streamCreate(&g.computeStream, cuStreamNonBlocking)); err != nil {
+		return err
+	}
+	for i := 0; i < 2; i++ {
+		if err := cudaErr("dflash2 copy event", g.d.eventCreate(&g.copyDone[i], cuEventDisableTiming)); err != nil {
+			return err
+		}
+		if err := cudaErr("dflash2 compute event", g.d.eventCreate(&g.computeDone[i], cuEventDisableTiming)); err != nil {
+			return err
+		}
+	}
+	g.asyncStage = true
+	return nil
+}
+
+func (g *dflash2CUDAEngine) destroyAsyncStage() {
+	if g.copyStream != 0 {
+		_ = g.d.streamSync(g.copyStream)
+	}
+	if g.computeStream != 0 {
+		_ = g.d.streamSync(g.computeStream)
+	}
+	for i := range g.copyDone {
+		if g.copyDone[i] != 0 {
+			_ = g.d.eventDestroy(g.copyDone[i])
+			g.copyDone[i] = 0
+		}
+	}
+	for i := range g.computeDone {
+		if g.computeDone[i] != 0 {
+			_ = g.d.eventDestroy(g.computeDone[i])
+			g.computeDone[i] = 0
+		}
+	}
+	if g.copyStream != 0 {
+		_ = g.d.streamDestroy(g.copyStream)
+		g.copyStream = 0
+	}
+	if g.computeStream != 0 {
+		_ = g.d.streamDestroy(g.computeStream)
+		g.computeStream = 0
+	}
+	g.asyncStage = false
+}
+
+func (g *dflash2CUDAEngine) activeStream() uintptr {
+	if g.asyncStage {
+		return g.computeStream
+	}
+	return g.stream
+}
+
+func (g *dflash2CUDAEngine) stageHostSlabTo(base uint64, st *dfCUDAHostLayer, stream uintptr) error {
 	var src unsafe.Pointer
 	if st.pinned != nil {
 		src = st.pinned
 	} else {
 		src = unsafe.Pointer(&st.heap[0])
 	}
-	if g.stream != 0 && g.d.hasGraphs && st.pinned != nil {
-		return cudaErr("dflash2 stage async", g.d.htoDAsync(g.stageBase, src, uintptr(st.bytes), g.stream))
+	if stream != 0 && g.d.hasGraphs && st.pinned != nil {
+		return cudaErr("dflash2 stage async", g.d.htoDAsync(base, src, uintptr(st.bytes), stream))
 	}
-	return cudaErr("dflash2 stage", g.d.htoD(g.stageBase, src, uintptr(st.bytes)))
+	return cudaErr("dflash2 stage", g.d.htoD(base, src, uintptr(st.bytes)))
 }
 
-func (g *dflash2CUDAEngine) bindStagedNVFP4(hm dfCUDAHostMatrix) dfCUDAWeightNVFP4 {
+func (g *dflash2CUDAEngine) stageHostSlab(st *dfCUDAHostLayer) error {
+	return g.stageHostSlabTo(g.stageBases[0], st, g.activeStream())
+}
+
+func (g *dflash2CUDAEngine) bindStagedNVFP4Base(base uint64, hm dfCUDAHostMatrix) dfCUDAWeightNVFP4 {
 	return dfCUDAWeightNVFP4{
-		codes:  g.stageBase + uint64(hm.offC),
-		scales: g.stageBase + uint64(hm.offS),
+		codes:  base + uint64(hm.offC),
+		scales: base + uint64(hm.offS),
 		scale2: hm.scale2,
 		rows:   hm.rows,
 		cols:   hm.cols,
 	}
 }
 
-func (g *dflash2CUDAEngine) bindStagedBF16(hm dfCUDAHostMatrix) dfCUDAWeightBF16 {
+func (g *dflash2CUDAEngine) bindStagedBF16Base(base uint64, hm dfCUDAHostMatrix) dfCUDAWeightBF16 {
 	return dfCUDAWeightBF16{
-		ptr:  g.stageBase + uint64(hm.offC),
+		ptr:  base + uint64(hm.offC),
 		rows: hm.rows,
 		cols: hm.cols,
 	}
 }
 
+func (g *dflash2CUDAEngine) bindStagedNVFP4(hm dfCUDAHostMatrix) dfCUDAWeightNVFP4 {
+	return g.bindStagedNVFP4Base(g.stageBases[0], hm)
+}
+
+func (g *dflash2CUDAEngine) bindStagedBF16(hm dfCUDAHostMatrix) dfCUDAWeightBF16 {
+	return g.bindStagedBF16Base(g.stageBases[0], hm)
+}
+
 func (g *dflash2CUDAEngine) launch(k uintptr, gx, gy, gz, threads uint32, params ...unsafe.Pointer) error {
-	err := cudaErr("dflash2 launch", g.d.launch(k, gx, gy, gz, threads, 1, 1, 0, g.stream, &params[0], 0))
+	err := cudaErr("dflash2 launch", g.d.launch(k, gx, gy, gz, threads, 1, 1, 0, g.activeStream(), &params[0], 0))
 	runtime.KeepAlive(params)
 	return err
 }
 
 func (g *dflash2CUDAEngine) htoDF32(dst uint64, src []float32) error {
 	n := uintptr(len(src) * 4)
-	if g.stream != 0 && g.d.hasGraphs {
-		return cudaErr("dflash2 htoDAsync", g.d.htoDAsync(dst, unsafe.Pointer(&src[0]), n, g.stream))
+	st := g.activeStream()
+	if st != 0 && g.d.hasGraphs {
+		return cudaErr("dflash2 htoDAsync", g.d.htoDAsync(dst, unsafe.Pointer(&src[0]), n, st))
 	}
 	return cudaErr("dflash2 htoD", g.d.htoD(dst, unsafe.Pointer(&src[0]), n))
 }
@@ -656,7 +780,7 @@ func (g *dflash2CUDAEngine) ResetContext() {
 	g.ctxLen = 0
 }
 
-func (g *dflash2CUDAEngine) projectContextRows(tapsByRow [][][]float32) (int, error) {
+func (g *dflash2CUDAEngine) projectContextRowsWithBase(tapsByRow [][][]float32, stageBase uint64, preStaged bool) (int, error) {
 	nNew := len(tapsByRow)
 	if nNew == 0 {
 		return 0, nil
@@ -683,10 +807,12 @@ func (g *dflash2CUDAEngine) projectContextRows(tapsByRow [][][]float32) (int, er
 	}
 	fcW := g.fc
 	if g.mode == "staged" {
-		if err := g.stageHostSlab(&g.fcStaged); err != nil {
-			return 0, err
+		if !preStaged {
+			if err := g.stageHostSlabTo(stageBase, &g.fcStaged, g.activeStream()); err != nil {
+				return 0, err
+			}
 		}
-		fcW = g.bindStagedNVFP4(g.fcStaged.q)
+		fcW = g.bindStagedNVFP4Base(stageBase, g.fcStaged.q)
 	}
 	if err := g.launchNVFP4(fcW, g.dConcat, g.dContext, g.hidden, concatCols, nNew); err != nil {
 		return 0, err
@@ -705,8 +831,28 @@ func (g *dflash2CUDAEngine) projectContextRows(tapsByRow [][][]float32) (int, er
 	return nNew, nil
 }
 
+func (g *dflash2CUDAEngine) projectContextRows(tapsByRow [][][]float32) (int, error) {
+	return g.projectContextRowsWithBase(tapsByRow, g.stageBases[0], false)
+}
+
+func (g *dflash2CUDAEngine) enqueueStage(slot int, st *dfCUDAHostLayer) error {
+	if err := g.stageHostSlabTo(g.stageBases[slot], st, g.copyStream); err != nil {
+		return err
+	}
+	return cudaErr("dflash2 copy event", g.d.eventRecord(g.copyDone[slot], g.copyStream))
+}
+
+func (g *dflash2CUDAEngine) syncActiveStream(label string) error {
+	if st := g.activeStream(); st != 0 {
+		return cudaErr(label, g.d.streamSync(st))
+	}
+	return nil
+}
+
 // IngestContext appends committed target tap rows ([row][tapIdx][H]) into the
-// persistent per-layer FP16 sliding-window context KV ring.
+// persistent per-layer FP16 sliding-window context KV ring. In staged mode with
+// more than maxIngest rows, it runs layer-outer so fc and each of the 5 layers
+// are staged over PCIe exactly ONCE for the whole prompt.
 func (g *dflash2CUDAEngine) IngestContext(tapsByRow [][][]float32) error {
 	if g == nil || g.ops == nil {
 		return fmt.Errorf("dflash2 cuda: engine closed")
@@ -714,24 +860,182 @@ func (g *dflash2CUDAEngine) IngestContext(tapsByRow [][][]float32) error {
 	if len(tapsByRow) == 0 {
 		return nil
 	}
+	if len(tapsByRow) > g.ctxWindow {
+		g.ctxLen += len(tapsByRow) - g.ctxWindow
+		tapsByRow = tapsByRow[len(tapsByRow)-g.ctxWindow:]
+	}
 	nkv32, hd32, win32 := int32(g.nKV), int32(g.headDim), int32(g.ctxWindow)
 	eps, theta := g.eps, g.theta
+
+	if g.mode == "staged" && len(tapsByRow) > g.maxIngest {
+		baseCtxLen := g.ctxLen
+		totalRows := len(tapsByRow)
+		allCtx := make([]float32, totalRows*g.hidden)
+		var slotUsed [2]bool
+
+		if g.asyncStage {
+			if err := g.enqueueStage(0, &g.fcStaged); err != nil {
+				return err
+			}
+			if len(g.layers) > 0 {
+				if err := g.enqueueStage(1, &g.layers[0].stagedAttn); err != nil {
+					return err
+				}
+			}
+			if err := cudaErr("dflash2 wait fc", g.d.streamWaitEvent(g.computeStream, g.copyDone[0], 0)); err != nil {
+				return err
+			}
+		} else {
+			if err := g.stageHostSlabTo(g.stageBases[0], &g.fcStaged, g.activeStream()); err != nil {
+				return err
+			}
+		}
+
+		for off := 0; off < totalRows; off += g.maxIngest {
+			end := min(off+g.maxIngest, totalRows)
+			nNew, err := g.projectContextRowsWithBase(tapsByRow[off:end], g.stageBases[0], true)
+			if err != nil {
+				return err
+			}
+			if err := g.syncActiveStream("dflash2 ingest fc sync"); err != nil {
+				return err
+			}
+			dst := allCtx[off*g.hidden : (off+nNew)*g.hidden]
+			if err := cudaErr("dflash2 ingest read ctx", g.d.dtoH(unsafe.Pointer(&dst[0]), g.dContext, uintptr(len(dst)*4))); err != nil {
+				return err
+			}
+		}
+		if g.asyncStage {
+			if err := cudaErr("dflash2 compute done fc", g.d.eventRecord(g.computeDone[0], g.computeStream)); err != nil {
+				return err
+			}
+			slotUsed[0] = true
+		}
+
+		for li := range g.layers {
+			l := &g.layers[li]
+			slot := 0
+			if g.asyncStage {
+				slot = (1 + li) & 1
+				other := slot ^ 1
+				if err := cudaErr("dflash2 wait layer", g.d.streamWaitEvent(g.computeStream, g.copyDone[slot], 0)); err != nil {
+					return err
+				}
+				if li+1 < len(g.layers) {
+					if slotUsed[other] {
+						if err := cudaErr("dflash2 wait copy reuse", g.d.streamWaitEvent(g.copyStream, g.computeDone[other], 0)); err != nil {
+							return err
+						}
+					}
+					if err := g.enqueueStage(other, &g.layers[li+1].stagedAttn); err != nil {
+						return err
+					}
+				}
+			} else {
+				if err := g.stageHostSlabTo(g.stageBases[0], &l.stagedAttn, g.activeStream()); err != nil {
+					return err
+				}
+			}
+			base := g.stageBases[slot]
+			kW := g.bindStagedNVFP4Base(base, l.stagedAttn.k)
+			vW := g.bindStagedNVFP4Base(base, l.stagedAttn.v)
+			for off := 0; off < totalRows; off += g.maxIngest {
+				end := min(off+g.maxIngest, totalRows)
+				nNew := end - off
+				src := allCtx[off*g.hidden : end*g.hidden]
+				if err := g.htoDF32(g.dContext, src); err != nil {
+					return err
+				}
+				if err := g.launchNVFP4(kW, g.dContext, g.dKNew, g.kvDim, g.hidden, nNew); err != nil {
+					return err
+				}
+				if err := g.launchNVFP4(vW, g.dContext, g.dVNew, g.kvDim, g.hidden, nNew); err != nil {
+					return err
+				}
+				ctxStart32, nNew32 := int32(baseCtxLen+off), int32(nNew)
+				if err := g.launch(g.ops.kCacheF16, uint32(g.nKV), uint32(nNew), 1, 128,
+					unsafe.Pointer(&g.dKNew), unsafe.Pointer(&g.dVNew), unsafe.Pointer(&l.kNorm),
+					unsafe.Pointer(&l.kCache), unsafe.Pointer(&l.vCache),
+					unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32), unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+					unsafe.Pointer(&ctxStart32), unsafe.Pointer(&nNew32), unsafe.Pointer(&win32)); err != nil {
+					return err
+				}
+			}
+			if g.asyncStage {
+				if err := cudaErr("dflash2 compute done layer", g.d.eventRecord(g.computeDone[slot], g.computeStream)); err != nil {
+					return err
+				}
+				slotUsed[slot] = true
+			}
+		}
+		g.ctxLen = baseCtxLen + totalRows
+		if err := g.syncActiveStream("dflash2 ingest sync"); err != nil {
+			return err
+		}
+		runtime.KeepAlive(nkv32)
+		runtime.KeepAlive(hd32)
+		runtime.KeepAlive(win32)
+		runtime.KeepAlive(eps)
+		runtime.KeepAlive(theta)
+		return nil
+	}
+
 	for off := 0; off < len(tapsByRow); off += g.maxIngest {
 		end := min(off+g.maxIngest, len(tapsByRow))
-		nNew, err := g.projectContextRows(tapsByRow[off:end])
+		var slotUsed [2]bool
+		if g.mode == "staged" && g.asyncStage {
+			if err := g.enqueueStage(0, &g.fcStaged); err != nil {
+				return err
+			}
+			if len(g.layers) > 0 {
+				if err := g.enqueueStage(1, &g.layers[0].stagedAttn); err != nil {
+					return err
+				}
+			}
+			if err := cudaErr("dflash2 wait fc", g.d.streamWaitEvent(g.computeStream, g.copyDone[0], 0)); err != nil {
+				return err
+			}
+		}
+		nNew, err := g.projectContextRowsWithBase(tapsByRow[off:end], g.stageBases[0], g.mode == "staged" && g.asyncStage)
 		if err != nil {
 			return err
+		}
+		if g.mode == "staged" && g.asyncStage {
+			if err := cudaErr("dflash2 compute done fc", g.d.eventRecord(g.computeDone[0], g.computeStream)); err != nil {
+				return err
+			}
+			slotUsed[0] = true
 		}
 		ctxStart32, nNew32 := int32(g.ctxLen), int32(nNew)
 		for li := range g.layers {
 			l := &g.layers[li]
 			kW, vW := l.k, l.v
+			slot := 0
 			if g.mode == "staged" {
-				if err := g.stageHostSlab(&l.staged); err != nil {
-					return err
+				if g.asyncStage {
+					slot = (1 + li) & 1
+					other := slot ^ 1
+					if err := cudaErr("dflash2 wait layer", g.d.streamWaitEvent(g.computeStream, g.copyDone[slot], 0)); err != nil {
+						return err
+					}
+					if li+1 < len(g.layers) {
+						if slotUsed[other] {
+							if err := cudaErr("dflash2 wait copy reuse", g.d.streamWaitEvent(g.copyStream, g.computeDone[other], 0)); err != nil {
+								return err
+							}
+						}
+						if err := g.enqueueStage(other, &g.layers[li+1].stagedAttn); err != nil {
+							return err
+						}
+					}
+				} else {
+					if err := g.stageHostSlabTo(g.stageBases[0], &l.stagedAttn, g.activeStream()); err != nil {
+						return err
+					}
 				}
-				kW = g.bindStagedNVFP4(l.staged.k)
-				vW = g.bindStagedNVFP4(l.staged.v)
+				base := g.stageBases[slot]
+				kW = g.bindStagedNVFP4Base(base, l.stagedAttn.k)
+				vW = g.bindStagedNVFP4Base(base, l.stagedAttn.v)
 			}
 			if err := g.launchNVFP4(kW, g.dContext, g.dKNew, g.kvDim, g.hidden, nNew); err != nil {
 				return err
@@ -746,11 +1050,17 @@ func (g *dflash2CUDAEngine) IngestContext(tapsByRow [][][]float32) error {
 				unsafe.Pointer(&ctxStart32), unsafe.Pointer(&nNew32), unsafe.Pointer(&win32)); err != nil {
 				return err
 			}
+			if g.mode == "staged" && g.asyncStage {
+				if err := cudaErr("dflash2 compute done layer", g.d.eventRecord(g.computeDone[slot], g.computeStream)); err != nil {
+					return err
+				}
+				slotUsed[slot] = true
+			}
 		}
 		g.ctxLen += nNew
 	}
-	if g.stream != 0 {
-		return cudaErr("dflash2 ingest sync", g.d.streamSync(g.stream))
+	if err := g.syncActiveStream("dflash2 ingest sync"); err != nil {
+		return err
 	}
 	runtime.KeepAlive(nkv32)
 	runtime.KeepAlive(hd32)
@@ -799,10 +1109,40 @@ func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTap
 	}
 
 	// 1. Project new target context tap rows -> dContext (fused K/V cache write inside layer loop).
+	// When staged+async, immediately overlap layer 0 prefetch behind fc + hiddenNorm.
 	ctxStart := g.ctxLen
-	nNew, err := g.projectContextRows(newTaps)
+	startSlot := 0
+	var slotUsed [2]bool
+	if g.mode == "staged" && g.asyncStage {
+		if len(newTaps) > 0 {
+			if err := g.enqueueStage(0, &g.fcStaged); err != nil {
+				return nil, err
+			}
+			if len(g.layers) > 0 {
+				if err := g.enqueueStage(1, &g.layers[0].stagedAttn); err != nil {
+					return nil, err
+				}
+			}
+			if err := cudaErr("dflash2 wait fc", g.d.streamWaitEvent(g.computeStream, g.copyDone[0], 0)); err != nil {
+				return nil, err
+			}
+			startSlot = 1
+		} else if len(g.layers) > 0 {
+			if err := g.enqueueStage(0, &g.layers[0].stagedAttn); err != nil {
+				return nil, err
+			}
+			startSlot = 0
+		}
+	}
+	nNew, err := g.projectContextRowsWithBase(newTaps, g.stageBases[0], g.mode == "staged" && g.asyncStage)
 	if err != nil {
 		return nil, err
+	}
+	if g.mode == "staged" && g.asyncStage && len(newTaps) > 0 {
+		if err := cudaErr("dflash2 compute done fc", g.d.eventRecord(g.computeDone[0], g.computeStream)); err != nil {
+			return nil, err
+		}
+		slotUsed[0] = true
 	}
 	totalCtx := ctxStart + nNew
 
@@ -816,28 +1156,41 @@ func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTap
 	bi32 := int32(B * g.inter)
 	convOutDim32 := int32(g.convOutDim)
 
-	// 2. Run all 5 DFlash-2 layers (single stage per layer even in staged mode).
+	// 2. Run all 5 DFlash-2 layers (2-sub-slab double-buffered async prefetch in staged mode:
+	// stagedAttn ~59 MiB + stagedMLP ~245 MiB both fit inside SM120Engine.spillCapacity ~278 MiB).
 	for li := range g.layers {
 		l := &g.layers[li]
 		qW, kW, vW, oW := l.q, l.k, l.v, l.o
 		gateW, upW, downW := l.gate, l.up, l.down
 		acProj, mcProj := l.attnConvProj, l.mlpConvProj
+		attnSlot, mlpSlot := 0, 0
 		if g.mode == "staged" {
-			if err := g.stageHostSlab(&l.staged); err != nil {
-				return nil, err
+			if g.asyncStage {
+				attnSlot = (startSlot + 2*li) & 1
+				mlpSlot = attnSlot ^ 1
+				if err := cudaErr("dflash2 wait attn", g.d.streamWaitEvent(g.computeStream, g.copyDone[attnSlot], 0)); err != nil {
+					return nil, err
+				}
+				if slotUsed[mlpSlot] {
+					if err := cudaErr("dflash2 wait copy mlp reuse", g.d.streamWaitEvent(g.copyStream, g.computeDone[mlpSlot], 0)); err != nil {
+						return nil, err
+					}
+				}
+				if err := g.enqueueStage(mlpSlot, &l.stagedMLP); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := g.stageHostSlabTo(g.stageBases[0], &l.stagedAttn, g.activeStream()); err != nil {
+					return nil, err
+				}
 			}
-			qW = g.bindStagedNVFP4(l.staged.q)
-			kW = g.bindStagedNVFP4(l.staged.k)
-			vW = g.bindStagedNVFP4(l.staged.v)
-			oW = g.bindStagedNVFP4(l.staged.o)
-			gateW = g.bindStagedNVFP4(l.staged.gate)
-			upW = g.bindStagedNVFP4(l.staged.up)
-			downW = g.bindStagedNVFP4(l.staged.down)
+			aBase := g.stageBases[attnSlot]
+			qW = g.bindStagedNVFP4Base(aBase, l.stagedAttn.q)
+			kW = g.bindStagedNVFP4Base(aBase, l.stagedAttn.k)
+			vW = g.bindStagedNVFP4Base(aBase, l.stagedAttn.v)
+			oW = g.bindStagedNVFP4Base(aBase, l.stagedAttn.o)
 			if l.attnConvBase != 0 {
-				acProj = g.bindStagedBF16(l.staged.attnConvProj)
-			}
-			if l.mlpConvBase != 0 {
-				mcProj = g.bindStagedBF16(l.staged.mlpConvProj)
+				acProj = g.bindStagedBF16Base(aBase, l.stagedAttn.attnConvProj)
 			}
 		}
 
@@ -921,6 +1274,36 @@ func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTap
 			unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&attnOut), unsafe.Pointer(&bh32)); err != nil {
 			return nil, err
 		}
+		if g.mode == "staged" {
+			if g.asyncStage {
+				if err := cudaErr("dflash2 compute done attn", g.d.eventRecord(g.computeDone[attnSlot], g.computeStream)); err != nil {
+					return nil, err
+				}
+				slotUsed[attnSlot] = true
+				if err := cudaErr("dflash2 wait mlp", g.d.streamWaitEvent(g.computeStream, g.copyDone[mlpSlot], 0)); err != nil {
+					return nil, err
+				}
+				if li+1 < len(g.layers) {
+					if err := cudaErr("dflash2 wait copy attn reuse", g.d.streamWaitEvent(g.copyStream, g.computeDone[attnSlot], 0)); err != nil {
+						return nil, err
+					}
+					if err := g.enqueueStage(attnSlot, &g.layers[li+1].stagedAttn); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				if err := g.stageHostSlabTo(g.stageBases[0], &l.stagedMLP, g.activeStream()); err != nil {
+					return nil, err
+				}
+			}
+			mBase := g.stageBases[mlpSlot]
+			gateW = g.bindStagedNVFP4Base(mBase, l.stagedMLP.gate)
+			upW = g.bindStagedNVFP4Base(mBase, l.stagedMLP.up)
+			downW = g.bindStagedNVFP4Base(mBase, l.stagedMLP.down)
+			if l.mlpConvBase != 0 {
+				mcProj = g.bindStagedBF16Base(mBase, l.stagedMLP.mlpConvProj)
+			}
+		}
 
 		// MLP branch
 		if err := g.launch(g.ops.rmsnorm, uint32(B), 1, 1, 256,
@@ -969,6 +1352,12 @@ func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTap
 		if err := g.launch(g.ops.residual, uint32((B*g.hidden+127)/128), 1, 1, 128,
 			unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&mlpOut), unsafe.Pointer(&bh32)); err != nil {
 			return nil, err
+		}
+		if g.mode == "staged" && g.asyncStage {
+			if err := cudaErr("dflash2 compute done mlp", g.d.eventRecord(g.computeDone[mlpSlot], g.computeStream)); err != nil {
+				return nil, err
+			}
+			slotUsed[mlpSlot] = true
 		}
 	}
 	g.ctxLen = totalCtx
@@ -1023,10 +1412,8 @@ func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTap
 	}
 
 	// 6. Tiny DtoH of top-K shortlist + z vectors.
-	if g.stream != 0 {
-		if err := cudaErr("dflash2 sync", g.d.streamSync(g.stream)); err != nil {
-			return nil, err
-		}
+	if err := g.syncActiveStream("dflash2 sync"); err != nil {
+		return nil, err
 	}
 	if err := cudaErr("dflash2 read topV", g.d.dtoH(unsafe.Pointer(&g.topVHost[0]), g.dTopVals, uintptr(count*g.topK*4))); err != nil {
 		return nil, err
@@ -1125,13 +1512,21 @@ func (g *dflash2CUDAEngine) Close() {
 		}
 		st.heap = nil
 	}
+	g.destroyAsyncStage()
 	free(&g.fc.codes)
 	free(&g.fc.scales)
 	freePin(&g.fcStaged)
 	free(&g.hiddenNorm)
 	free(&g.normW)
 	free(&g.hiddenProj.ptr)
-	free(&g.stageBase)
+	for i := range g.stageBases {
+		if g.ownsStage[i] {
+			free(&g.stageBases[i])
+			g.ownsStage[i] = false
+		} else {
+			g.stageBases[i] = 0
+		}
+	}
 	for i := range g.layers {
 		l := &g.layers[i]
 		free(&l.inputNorm)
@@ -1148,7 +1543,8 @@ func (g *dflash2CUDAEngine) Close() {
 		}
 		free(&l.kCache)
 		free(&l.vCache)
-		freePin(&l.staged)
+		freePin(&l.stagedAttn)
+		freePin(&l.stagedMLP)
 	}
 	for _, p := range []*uint64{
 		&g.dConcat, &g.dContext, &g.dKNew, &g.dVNew, &g.dBlockX, &g.dNormY, &g.dDelta, &g.dConvOut, &g.dKVIn,

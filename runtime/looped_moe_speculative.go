@@ -19,6 +19,7 @@ type LoopedSpeculativeConfig struct {
 	DraftPasses         int
 	DraftTokens         int
 	ASTLang             string
+	SkipLayers          []int
 }
 
 // Counts speculative outcomes.
@@ -139,7 +140,8 @@ func restoreLoopedState(st *LoopedMoEState, snap *loopedStateSnapshot) error {
 	return nil
 }
 
-// Drafts tokens from repeated history.
+// Drafts tokens from repeated history using an O(N) 2-gram index for long
+// contexts while preserving exact longest-match-newest-occurrence semantics.
 func PromptLookupDraft(history []int, maxDraft, minMatch int) []int {
 	if maxDraft <= 0 || len(history) < 2 {
 		return nil
@@ -153,6 +155,63 @@ func PromptLookupDraft(history []int, maxDraft, minMatch int) []int {
 	maxMatch := len(history) - 1
 	if maxMatch > 16 && minMatch <= 16 {
 		maxMatch = 16
+	}
+	if len(history) > 64 && maxMatch >= 2 {
+		n := len(history)
+		index := make(map[uint64][]int, n/2)
+		for i := 0; i < n-2; i++ {
+			k := (uint64(uint32(history[i])) << 32) | uint64(uint32(history[i+1]))
+			index[k] = append(index[k], i)
+		}
+		for matchLen := maxMatch; matchLen >= max(2, minMatch); matchLen-- {
+			suffixStart := n - matchLen
+			if suffixStart < matchLen {
+				continue
+			}
+			k := (uint64(uint32(history[suffixStart])) << 32) | uint64(uint32(history[suffixStart+1]))
+			positions := index[k]
+			maxStart := suffixStart - matchLen
+			for p := len(positions) - 1; p >= 0; p-- {
+				start := positions[p]
+				if start > maxStart {
+					continue
+				}
+				match := true
+				for j := 2; j < matchLen; j++ {
+					if history[start+j] != history[suffixStart+j] {
+						match = false
+						break
+					}
+				}
+				if !match {
+					continue
+				}
+				end := start + matchLen
+				contEnd := end + maxDraft
+				if contEnd > n {
+					contEnd = n
+				}
+				if end < contEnd {
+					return append([]int(nil), history[end:contEnd]...)
+				}
+			}
+		}
+		if minMatch == 1 {
+			last := history[n-1]
+			for start := n - 2; start >= 0; start-- {
+				if history[start] == last {
+					end := start + 1
+					contEnd := end + maxDraft
+					if contEnd > n {
+						contEnd = n
+					}
+					if end < contEnd {
+						return append([]int(nil), history[end:contEnd]...)
+					}
+				}
+			}
+		}
+		return nil
 	}
 	for matchLen := maxMatch; matchLen >= minMatch; matchLen-- {
 		suffixStart := len(history) - matchLen
@@ -229,6 +288,10 @@ func (m *LoopedMoEDecoder) verifyLoopedBlock(state *LoopedMoEState, device backe
 // visit sees verified tokens only. A stop sequence or disconnect can end
 // generation before another draft or verifier step is launched.
 func (m *LoopedMoEDecoder) generateSpeculative(state *LoopedMoEState, prompt []int, maxNewTokens int, eosTokens []int, cfg LoopedSpeculativeConfig, visit func(int) (bool, error)) ([]int, LoopedSpeculativeStats, error) {
+	return m.generateSpeculativeWithHistory(state, prompt, nil, maxNewTokens, eosTokens, cfg, visit)
+}
+
+func (m *LoopedMoEDecoder) generateSpeculativeWithHistory(state *LoopedMoEState, prompt, historyPrefix []int, maxNewTokens int, eosTokens []int, cfg LoopedSpeculativeConfig, visit func(int) (bool, error)) ([]int, LoopedSpeculativeStats, error) {
 	var stats LoopedSpeculativeStats
 	if m == nil {
 		return nil, stats, fmt.Errorf("nil looped MoE decoder")
@@ -254,7 +317,7 @@ func (m *LoopedMoEDecoder) generateSpeculative(state *LoopedMoEState, prompt []i
 		draftLimit = 4
 	}
 	var verifier backend.LoopedMoEDraftExecutor
-	if m.gpuActive && os.Getenv("EOS_LOOPED_VERIFY_BLOCK") == "1" {
+	if m.gpuActive && os.Getenv("EOS_LOOPED_VERIFY_BLOCK") != "0" {
 		verifier, _ = m.deviceExec.(backend.LoopedMoEDraftExecutor)
 		if verifier != nil {
 			draftLimit = min(draftLimit, backend.MaxLoopedVerifyTokens)
@@ -264,7 +327,9 @@ func (m *LoopedMoEDecoder) generateSpeculative(state *LoopedMoEState, prompt []i
 	isEOS := func(tok int) bool { return tok == m.cfg.EndToken || slices.Contains(eosTokens, tok) }
 	var history []int
 	if cfg.EnablePromptLookup {
-		history = slices.Clone(prompt)
+		history = make([]int, 0, len(historyPrefix)+len(prompt)+maxNewTokens)
+		history = append(history, historyPrefix...)
+		history = append(history, prompt...)
 	}
 	var out []int
 	for len(out) < maxNewTokens {
@@ -292,7 +357,7 @@ func (m *LoopedMoEDecoder) generateSpeculative(state *LoopedMoEState, prompt []i
 			}
 			cur := expected
 			for i := 0; i < limit; i++ {
-				cur, err = m.greedyWithPasses(state, cur, cfg.DraftPasses)
+				cur, err = m.greedyWithPassesAndSkip(state, cur, cfg.DraftPasses, cfg.SkipLayers)
 				if err != nil {
 					return nil, stats, errors.Join(err, restoreLoopedState(state, snap))
 				}

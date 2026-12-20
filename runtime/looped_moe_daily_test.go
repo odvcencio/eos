@@ -57,8 +57,13 @@ func TestLoopedPromptCacheEditsAndTurns(t *testing.T) {
 		t.Fatalf("adapter changed, hit %d err %v", hit, err)
 	}
 	opts.UseSpeculative = true
-	if _, _, err := slot.generate(context.Background(), prompt, opts); err != nil || slot.cache.state != nil {
-		t.Fatalf("speculative bypass retained a branch: %v", err)
+	gotSpec, _, err := slot.generate(context.Background(), prompt, opts)
+	if err != nil || slot.cache.state == nil {
+		t.Fatalf("speculative cache reuse failed: state=%v err=%v", slot.cache.state != nil, err)
+	}
+	wantSpec, err := loopedGenerateTokens(context.Background(), cold, tok, prompt, loopedGenerationOptions{MaxNewTokens: opts.MaxNewTokens})
+	if err != nil || !slices.Equal(gotSpec.TokenIDs, wantSpec.TokenIDs) {
+		t.Fatalf("speculative cached %+v cold %+v err %v", gotSpec.TokenIDs, wantSpec.TokenIDs, err)
 	}
 }
 

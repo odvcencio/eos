@@ -326,3 +326,15 @@ extern "C" __global__ __launch_bounds__(128) void eos_mistral_gemm(
         }
     }
 }
+
+// In-place squared-ReLU with tanh clamp for MXFP4 Nano/NemoChonk MoE activations,
+// keeping MissGateUp -> MissDown fully GPU-resident on computeStream.
+extern "C" __global__ __launch_bounds__(256) void eos_mistral_squared_relu(
+    float* __restrict__ x, int n, float clamp)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = fmaxf(0.0f, x[i]);
+    float u = (clamp > 0.0f) ? (clamp * tanhf(v / clamp)) : v;
+    x[i] = u * u;
+}

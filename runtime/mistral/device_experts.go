@@ -3,17 +3,29 @@ package mistral
 import (
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
+	"unsafe"
 
 	"m31labs.dev/eos/runtime/backend"
 	"m31labs.dev/eos/runtime/moecache"
 )
 
+type splitJoinExecutor interface {
+	PinHost(n int) (unsafe.Pointer, []byte, error)
+	FreeHost(ptr unsafe.Pointer)
+	ExecutePlanRaw(plan moecache.Plan, x []float32, scale float32, guPtrs, dnPtrs []unsafe.Pointer, guBytes, dnBytes [][]byte, gains [][3]float32) ([]float32, error)
+	Close()
+}
+
 // One bank holds all the projections of an expert. Admit and evict them
 // together. A hit later in this layer must survive every earlier miss.
 type expertBank struct {
 	planner *moecache.Planner
+	dma     splitJoinExecutor
+	dmaPins []unsafe.Pointer
+	dmaBufs [][]byte
 	slots   [][3]gpuWeight
 	staging []byte
 	layers  map[int]int
@@ -23,6 +35,7 @@ type expertBank struct {
 	order      []int
 	busy       bool
 	size, topK int
+	upBytes    int
 	mx         bool
 }
 
@@ -65,18 +78,108 @@ func (d *Decoder) initExpertBank(limit uint64) error {
 		}
 	}
 	up := uint64(b.size)
+	b.upBytes = b.size
 	if err := add(".w2", dim, width); err != nil {
 		return err
 	}
-	// The projector already owns a transient slot outside the resident
-	// budget. Use the planner's no-transfer-reservation mode on both devices.
-	p, err := moecache.New(moecache.Config{Layers: layers, Experts: int(m.Experts), TopK: b.topK, ExpertBytes: uint64(b.size), GateUpBytes: up, DownBytes: uint64(b.size) - up, BudgetBytes: limit, Unified: true})
-	if err != nil {
-		return err
+	useDMA := false
+	if !b.mx && os.Getenv("EOS_MISTRAL_SPLIT_JOIN") != "0" && limit >= uint64(4*b.topK)*uint64(b.size) {
+		p, perr := moecache.New(moecache.Config{
+			Layers: layers, Experts: int(m.Experts), TopK: b.topK,
+			ExpertBytes: uint64(b.size), GateUpBytes: up, DownBytes: uint64(b.size) - up,
+			BudgetBytes: limit, TransientSlots: 2 * b.topK, Unified: false,
+		})
+		if perr == nil {
+			resSlots := int(p.ResidentBytes() / uint64(b.size))
+			format := 3
+			clamp := float32(0)
+			if b.mx {
+				format = 4
+				clamp = float32(c.SquaredReLUTanhClampScale)
+			}
+			exec, derr := openSplitJoin(d.gpu.Device, format, dim, width, b.topK, resSlots, 2*b.topK, clamp)
+			if derr == nil && exec != nil {
+				b.planner = p
+				b.dma = exec
+				b.slots = make([][3]gpuWeight, resSlots)
+				b.dmaPins = make([]unsafe.Pointer, b.topK)
+				b.dmaBufs = make([][]byte, b.topK)
+				for i := 0; i < b.topK; i++ {
+					if ptr, slice, ferr := exec.PinHost(b.size); ferr == nil {
+						b.dmaPins[i] = ptr
+						b.dmaBufs[i] = slice
+					}
+				}
+				useDMA = true
+			}
+		}
 	}
-	b.planner = p
-	b.slots = make([][3]gpuWeight, p.ResidentBytes()/uint64(b.size))
+	if !useDMA {
+		// The projector already owns a transient slot outside the resident
+		// budget. Use the planner's no-transfer-reservation mode on both devices.
+		p, err := moecache.New(moecache.Config{Layers: layers, Experts: int(m.Experts), TopK: b.topK, ExpertBytes: uint64(b.size), GateUpBytes: up, DownBytes: uint64(b.size) - up, BudgetBytes: limit, Unified: true})
+		if err != nil {
+			return err
+		}
+		b.planner = p
+		b.slots = make([][3]gpuWeight, p.ResidentBytes()/uint64(b.size))
+	}
 	return nil
+}
+
+// runSplitJoin executes the entire top-K routed expert pass in one split-join
+// CUDA DAG call (overlapped H2D copies + resident compute + miss compute).
+func (a *deviceBatch) runSplitJoin(w *Weights, x []float32, scale float32) ([]float32, error) {
+	b := &a.g.bank
+	if b.dma == nil {
+		return nil, nil
+	}
+	nMiss := len(a.plan.Misses)
+	guPtrs := make([]unsafe.Pointer, nMiss)
+	dnPtrs := make([]unsafe.Pointer, nMiss)
+	guBytes := make([][]byte, nMiss)
+	dnBytes := make([][]byte, nMiss)
+	gains := make([][3]float32, nMiss)
+	for i, miss := range a.plan.Misses {
+		e := &a.entries[miss.Rows[0]]
+		if e.done != nil {
+			<-e.done
+		} else {
+			if i < len(b.dmaBufs) && b.dmaBufs[i] != nil {
+				e.data = b.dmaBufs[i]
+			} else {
+				e.data = make([]byte, b.size)
+			}
+			e.err = b.read(w, e)
+		}
+		if e.err != nil {
+			return nil, e.err
+		}
+		guBytes[i] = e.data[:b.upBytes]
+		dnBytes[i] = e.data[b.upBytes:b.size]
+		gains[i] = e.gain
+		if i < len(b.dmaPins) && b.dmaPins[i] != nil && len(e.data) == b.size && &e.data[0] == (*byte)(b.dmaPins[i]) {
+			guPtrs[i] = b.dmaPins[i]
+			dnPtrs[i] = unsafe.Add(b.dmaPins[i], b.upBytes)
+		}
+	}
+	out, err := b.dma.ExecutePlanRaw(a.plan, x, scale, guPtrs, dnPtrs, guBytes, dnBytes, gains)
+	if err != nil {
+		return nil, err
+	}
+	for _, miss := range a.plan.Misses {
+		e := &a.entries[miss.Rows[0]]
+		if e.Admit {
+			if cerr := b.planner.Complete(e.Slot, e.Generation); cerr != nil {
+				return nil, cerr
+			}
+			e.Admit = false
+			a.g.stats.ExpertBytes += uint64(b.size)
+		}
+		a.g.stats.Uploaded += uint64(b.size)
+	}
+	a.g.stats.Projections += uint64(len(a.plan.Routes))
+	return out, nil
 }
 
 // Launch disk reads only for the exact top-k misses. The GPU consumes hits
@@ -148,7 +251,11 @@ func (g *accelerator) beginExperts(w *Weights, layer int, prefix string, scores,
 			e.slot = &b.slots[miss.Slot]
 		}
 		if i < n {
-			e.data = b.staging[i*b.size : (i+1)*b.size]
+			if b.dma != nil && i < len(b.dmaBufs) && b.dmaBufs[i] != nil {
+				e.data = b.dmaBufs[i]
+			} else {
+				e.data = b.staging[i*b.size : (i+1)*b.size]
+			}
 			e.done = make(chan struct{})
 			go func() { defer close(e.done); e.err = b.read(w, e) }()
 		}

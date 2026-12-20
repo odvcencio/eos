@@ -9,8 +9,9 @@ import (
 )
 
 // AttachDFlash2GPU compiles CUDA DFlash-2 kernels and uploads the 5-layer assistant
-// in resident ("gpu", ~1.59 GiB VRAM) or pinned-staged ("staged", ~304 MiB VRAM)
-// mode. Must be called BEFORE QuantizeINT8 clears raw NVFP4/BF16 weights.
+// in resident ("gpu", ~1.59 GiB VRAM) or pinned-staged ("staged", ~44 MiB VRAM when
+// borrowing target spill buffers, ~304 MiB standalone) mode. Must be called BEFORE
+// QuantizeINT8 clears raw NVFP4/BF16 weights.
 func (e *SM120Engine) AttachDFlash2GPU(d *RealDFlash2Drafter, mode string) error {
 	if mode == "cpu" {
 		return nil
@@ -30,7 +31,11 @@ func (e *SM120Engine) AttachDFlash2GPU(d *RealDFlash2Drafter, mode string) error
 	}
 	defer func() { var p uintptr; _ = e.d.pop(&p) }()
 
-	eng, err := newDFlash2CUDAEngine(e.d, e.info, d, e.lmDev, mode, 0)
+	eng, err := newDFlash2CUDAEngineWithStage(e.d, e.info, d, e.lmDev, mode, 0, dflash2CUDAStageOpts{
+		extBases:     [2]uint64{e.spillBase, e.spillBaseAlt},
+		extCap:       e.spillCapacity,
+		preferStaged: e.cpuLayers > 0,
+	})
 	if err != nil {
 		return err
 	}

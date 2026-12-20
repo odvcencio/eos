@@ -39,14 +39,24 @@ type routedQ4Driver struct {
 	hostFree      func(unsafe.Pointer) int32
 	hostGetDevPtr func(*uint64, unsafe.Pointer, uint32) int32
 	memset32      func(uint64, uint32, uintptr) int32
-	upload        func(uint64, unsafe.Pointer, uintptr) int32
-	download      func(unsafe.Pointer, uint64, uintptr) int32
-	copy          func(uint64, uint64, uintptr) int32
-	copyAsync     func(uint64, uint64, uintptr, uintptr) int32
-	load          func(*uintptr, string) int32
-	function      func(*uintptr, uintptr, string) int32
-	unload        func(uintptr) int32
-	launch        func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, unsafe.Pointer, unsafe.Pointer) int32
+	upload          func(uint64, unsafe.Pointer, uintptr) int32
+	download        func(unsafe.Pointer, uint64, uintptr) int32
+	copy            func(uint64, uint64, uintptr) int32
+	copyAsync       func(uint64, uint64, uintptr, uintptr) int32
+	streamCreate    func(*uintptr, uint32) int32
+	streamDestroy   func(uintptr) int32
+	streamSync      func(uintptr) int32
+	streamWaitEvent func(uintptr, uintptr, uint32) int32
+	eventCreate     func(*uintptr, uint32) int32
+	eventDestroy    func(uintptr) int32
+	eventRecord     func(uintptr, uintptr) int32
+	uploadAsync     func(uint64, unsafe.Pointer, uintptr, uintptr) int32
+	downloadAsync   func(unsafe.Pointer, uint64, uintptr, uintptr) int32
+	hasAsync        bool
+	load            func(*uintptr, string) int32
+	function        func(*uintptr, uintptr, string) int32
+	unload          func(uintptr) int32
+	launch          func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, unsafe.Pointer, unsafe.Pointer) int32
 }
 
 // RoutedQ4 shares a device workspace across layers with the same expert geometry.
@@ -152,6 +162,29 @@ func openCUDAWorkspace(device int) (*RoutedQ4, error) {
 		}
 		registerCUDAFunc(s.fn, addr)
 	}
+	asyncOK := true
+	for _, s := range []struct {
+		name string
+		fn   any
+	}{
+		{"cuStreamCreate", &r.d.streamCreate},
+		{"cuStreamDestroy_v2", &r.d.streamDestroy},
+		{"cuStreamSynchronize", &r.d.streamSync},
+		{"cuStreamWaitEvent", &r.d.streamWaitEvent},
+		{"cuEventCreate", &r.d.eventCreate},
+		{"cuEventDestroy_v2", &r.d.eventDestroy},
+		{"cuEventRecord", &r.d.eventRecord},
+		{"cuMemcpyHtoDAsync_v2", &r.d.uploadAsync},
+		{"cuMemcpyDtoHAsync_v2", &r.d.downloadAsync},
+	} {
+		addr, err := lookupCUDASym(lib, s.name)
+		if err != nil {
+			asyncOK = false
+			break
+		}
+		registerCUDAFunc(s.fn, addr)
+	}
+	r.d.hasAsync = asyncOK
 	if err := routedCUDAError("cuInit", r.d.init(0)); err != nil {
 		return nil, err
 	}

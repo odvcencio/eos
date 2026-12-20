@@ -441,3 +441,149 @@ func TestDFlash2CUDAEngineRealBench(t *testing.T) {
 		eng.Close()
 	}
 }
+
+func TestDFlash2CUDAEngineSharedAsyncStagedAndLayerOuterIngest(t *testing.T) {
+	lib, drv, dev, info, err := openDriver(0)
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer purego.Dlclose(lib)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var ctx uintptr
+	if err := cudaErr("retain", drv.retain(&ctx, dev)); err != nil {
+		t.Skipf("CUDA retain failed: %v", err)
+	}
+	defer drv.release(dev)
+	if err := cudaErr("push", drv.push(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { var p uintptr; _ = drv.pop(&p) }()
+
+	rng := rand.New(rand.NewSource(99))
+	df, lmC, lmS, lmS2 := makeSmallRealDFlash2(t, rng)
+	h, vocab := df.Config.HiddenSize, df.Config.VocabSize
+	var dC, dS uint64
+	if err := cudaErr("alloc lmC", drv.alloc(&dC, uintptr(len(lmC)))); err != nil {
+		t.Fatal(err)
+	}
+	defer drv.free(dC)
+	if err := cudaErr("alloc lmS", drv.alloc(&dS, uintptr(len(lmS)))); err != nil {
+		t.Fatal(err)
+	}
+	defer drv.free(dS)
+	if err := cudaErr("upload lmC", drv.htoD(dC, unsafe.Pointer(&lmC[0]), uintptr(len(lmC)))); err != nil {
+		t.Fatal(err)
+	}
+	if err := cudaErr("upload lmS", drv.htoD(dS, unsafe.Pointer(&lmS[0]), uintptr(len(lmS)))); err != nil {
+		t.Fatal(err)
+	}
+	lmDev := devNVFP4{codes: dC, scales: dS, scale2: lmS2, rows: vocab, cols: h}
+
+	randF32 := func(n int) []float32 {
+		s := make([]float32, n)
+		for i := range s {
+			s[i] = float32(rng.NormFloat64() * 0.3)
+		}
+		return s
+	}
+	anchor := randF32(h)
+	mask := randF32(h)
+	makeTapRow := func() [][]float32 {
+		row := make([][]float32, len(df.targetIDs))
+		for i := range row {
+			row[i] = randF32(h)
+		}
+		return row
+	}
+	// 37 rows > maxIngest (16) exercises layer-outer staged IngestContext.
+	prefixRows := make([][][]float32, 37)
+	for i := range prefixRows {
+		prefixRows[i] = makeTapRow()
+	}
+	tailRows := [][][]float32{makeTapRow(), makeTapRow()}
+
+	// Allocate two external staging buffers mimicking SM120Engine spillBase/spillBaseAlt.
+	const extCap = 4 << 20
+	var ext0, ext1 uint64
+	if err := cudaErr("alloc ext0", drv.alloc(&ext0, extCap)); err != nil {
+		t.Fatal(err)
+	}
+	defer drv.free(ext0)
+	if err := cudaErr("alloc ext1", drv.alloc(&ext1, extCap)); err != nil {
+		t.Fatal(err)
+	}
+	defer drv.free(ext1)
+
+	t.Setenv("EOS_DFLASH_FP32", "1")
+	t.Setenv("EOS_ASYNC_DFLASH_STAGE", "1")
+
+	gpuEng, err := newDFlash2CUDAEngine(drv, info, df, lmDev, "gpu", 0)
+	if err != nil {
+		t.Fatalf("gpu init: %v", err)
+	}
+	defer gpuEng.Close()
+	if err := gpuEng.IngestContext(prefixRows); err != nil {
+		t.Fatalf("gpu IngestContext: %v", err)
+	}
+	want, err := gpuEng.DraftBatchWithContext(anchor, mask, tailRows, 5, 7, 1.0, 0)
+	if err != nil {
+		t.Fatalf("gpu DraftBatchWithContext: %v", err)
+	}
+
+	// Verify auto chooses staged when preferStaged=true and borrows external buffers.
+	stEng, err := newDFlash2CUDAEngineWithStage(drv, info, df, lmDev, "auto", 0, dflash2CUDAStageOpts{
+		extBases:     [2]uint64{ext0, ext1},
+		extCap:       extCap,
+		preferStaged: true,
+	})
+	if err != nil {
+		t.Fatalf("shared staged init: %v", err)
+	}
+	if stEng.Mode() != "staged" {
+		stEng.Close()
+		t.Fatalf("expected auto+preferStaged -> staged, got %q", stEng.Mode())
+	}
+	if stEng.ownsStage[0] || stEng.ownsStage[1] || stEng.stageBases[0] != ext0 || stEng.stageBases[1] != ext1 {
+		stEng.Close()
+		t.Fatalf("expected borrowed external stage buffers, owns=%v bases=%v", stEng.ownsStage, stEng.stageBases)
+	}
+	if stEng.GPUBytes() >= gpuEng.GPUBytes() {
+		stEng.Close()
+		t.Fatalf("expected shared staged VRAM (%d) < gpu VRAM (%d)", stEng.GPUBytes(), gpuEng.GPUBytes())
+	}
+	if drv.hasEvents && drv.hasGraphs && drv.hasPinned && !stEng.asyncStage {
+		stEng.Close()
+		t.Fatalf("expected asyncStage=true when driver supports events/graphs/pinned")
+	}
+	if err := stEng.IngestContext(prefixRows); err != nil {
+		stEng.Close()
+		t.Fatalf("staged layer-outer IngestContext: %v", err)
+	}
+	got, err := stEng.DraftBatchWithContext(anchor, mask, tailRows, 5, 7, 1.0, 0)
+	if err != nil {
+		stEng.Close()
+		t.Fatalf("staged DraftBatchWithContext: %v", err)
+	}
+	if len(got) != len(want) {
+		stEng.Close()
+		t.Fatalf("len mismatch: got=%v want=%v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			stEng.Close()
+			t.Fatalf("token %d mismatch: got=%v want=%v", i, got, want)
+		}
+	}
+	// Close must NOT free borrowed ext0/ext1.
+	stEng.Close()
+	var probe [4]byte
+	if err := cudaErr("ext0 still valid", drv.htoD(ext0, unsafe.Pointer(&probe[0]), 4)); err != nil {
+		t.Fatalf("borrowed ext0 was freed on Close: %v", err)
+	}
+	if err := cudaErr("ext1 still valid", drv.htoD(ext1, unsafe.Pointer(&probe[0]), 4)); err != nil {
+		t.Fatalf("borrowed ext1 was freed on Close: %v", err)
+	}
+	t.Logf("shared async staged + layer-outer ingest (37 rows) EXACT %d/%d | gpu=%.2f MiB shared_staged=%.2f MiB async=%v draft=%v",
+		len(got), len(want), float64(gpuEng.GPUBytes())/(1024*1024), float64(stEng.GPUBytes())/(1024*1024), true, got)
+}

@@ -97,7 +97,7 @@ func parseMoEKVFormat(value string) (eos.LoopedKVFormat, error) {
 }
 
 // parseMoESpeculative parses a LoopedMoE speculative decoding mode:
-// off, prompt (prompt-lookup), loop (early loop exit), or auto (both).
+// off, prompt (prompt-lookup), loop (early loop exit), theseus (prompt + 1-pass with Quiet-K skip), or auto.
 func parseMoESpeculative(value string) (eos.LoopedSpeculativeConfig, bool, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "", "off", "none", "false", "disabled":
@@ -106,10 +106,12 @@ func parseMoESpeculative(value string) (eos.LoopedSpeculativeConfig, bool, error
 		return eos.LoopedSpeculativeConfig{EnablePromptLookup: true, DraftTokens: 4}, true, nil
 	case "loop", "loop-early-exit", "early-exit", "early_exit":
 		return eos.LoopedSpeculativeConfig{EnableLoopEarlyExit: true, DraftPasses: 1, DraftTokens: 4}, true, nil
+	case "theseus", "theseus2", "quiet9":
+		return eos.LoopedSpeculativeConfig{EnablePromptLookup: true, EnableLoopEarlyExit: true, DraftPasses: 1, DraftTokens: 4, SkipLayers: []int{2, 3, 4, 8, 9, 10, 14, 15, 16}}, true, nil
 	case "auto", "both":
 		return eos.LoopedSpeculativeConfig{EnablePromptLookup: true, EnableLoopEarlyExit: true, DraftPasses: 1, DraftTokens: 4}, true, nil
 	default:
-		return eos.LoopedSpeculativeConfig{}, false, fmt.Errorf("invalid speculative mode %q: want off, prompt, loop, or auto", value)
+		return eos.LoopedSpeculativeConfig{}, false, fmt.Errorf("invalid speculative mode %q: want off, prompt, loop, theseus, or auto", value)
 	}
 }
 
