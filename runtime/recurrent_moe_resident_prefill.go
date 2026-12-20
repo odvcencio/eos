@@ -168,6 +168,7 @@ func (m *RecurrentMoETextModel) prepareResidentReadout(ctx context.Context, prom
 			}
 		}
 	} else if !enableMTP && cache != nil && cache.limit > 0 {
+		cache.resumed = 0
 		if resume := cache.matchResident(prompt, capacity, true); resume != nil {
 			clonedDev, cloneErr := cloneDeviceDecode(resume.device, m)
 			if cloneErr == nil {
@@ -191,6 +192,7 @@ func (m *RecurrentMoETextModel) prepareResidentReadout(ctx context.Context, prom
 						device = clonedDev
 						stack = st
 						start = len(resume.tokens)
+						cache.resumed = start
 						allocCap = targetCap
 						if start == len(prompt) && len(resume.logits) != 0 {
 							if m.dflashSelector != nil {
@@ -209,6 +211,7 @@ func (m *RecurrentMoETextModel) prepareResidentReadout(ctx context.Context, prom
 						if !ready {
 							_ = device.delta.Close()
 							state, device, stack, start = nil, nil, nil, 0
+							cache.resumed = 0
 						} else if m.dflashSelector != nil {
 							if df, ok := device.delta.(backend.RecurrentMoEDFlashSession); ok {
 								if dfReady, dfErr := df.StartResidentDFlash(); dfErr == nil && dfReady {

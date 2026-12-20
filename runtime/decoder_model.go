@@ -1364,6 +1364,9 @@ type GenerateOptions struct {
 	Temperature         float64
 	TopK                int
 	TopP                float64
+	PresencePenalty     float64
+	FrequencyPenalty    float64
+	RepetitionPenalty   float64
 	Seed                int64
 	StopTokenIDs        []int32
 	StopStrings         []string
@@ -1719,4 +1722,36 @@ func sampleLogits(logits []float32, temperature float64, topK int, topP float64,
 		}
 	}
 	return cands[len(cands)-1].id
+}
+
+func hasLogitPenalties(opts GenerateOptions) bool {
+	return opts.PresencePenalty != 0 || opts.FrequencyPenalty != 0 || (opts.RepetitionPenalty > 0 && opts.RepetitionPenalty != 1)
+}
+
+func applyLogitPenalties(logits []float32, generated []int32, presence, frequency, repetition float64) {
+	if len(logits) == 0 || len(generated) == 0 {
+		return
+	}
+	hasRep := repetition > 0 && repetition != 1
+	if presence == 0 && frequency == 0 && !hasRep {
+		return
+	}
+	counts := make(map[int32]int, len(generated))
+	for _, id := range generated {
+		if id >= 0 && int(id) < len(logits) {
+			counts[id]++
+		}
+	}
+	for id, count := range counts {
+		v := float64(logits[id])
+		if hasRep {
+			if v > 0 {
+				v /= repetition
+			} else {
+				v *= repetition
+			}
+		}
+		v -= presence + frequency*float64(count)
+		logits[id] = float32(v)
+	}
 }

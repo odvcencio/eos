@@ -4146,6 +4146,9 @@ func (m *RecurrentMoEResident) stepResidentBatchLocked(items []backend.Recurrent
 	} else {
 		for _, s := range sessions {
 			s.kvPos++
+			if batch > 1 && s.dflash != nil {
+				s.closeDFlashLocked()
+			}
 			if s.mtp != nil {
 				s.mtp.anchored = false
 			}

@@ -106,3 +106,69 @@ func TestRecurrentMoEResidentPrefixCacheLifecycle(t *testing.T) {
 		t.Fatal("expected cache.close() to close transferred resident session")
 	}
 }
+
+func TestRecurrentMoEResidentPrefixCacheMultiUserLRU(t *testing.T) {
+	makeState := func(pos int) *RecurrentMoETextState {
+		return &RecurrentMoETextState{position: pos, layers: []recurrentMoETextLayerState{
+			{linear: &RecurrentMoELinearState{position: pos}, ple: recurrentMoEPLEState{tokens: make([]int, pos)}},
+		}}
+	}
+	cache := recurrentMoEPromptCache{limit: 4096}
+	defer cache.close()
+
+	// Insert 4 distinct user prefixes; all 4 must stay resident without evicting each other.
+	sessions := make([]*fakeResidentCloneSession, 4)
+	for i := range 4 {
+		sess := &fakeResidentCloneSession{}
+		sessions[i] = sess
+		tokens := []int32{int32(100 + i), 1, 2}
+		if took := cache.rememberResident(nil, tokens, makeState(3), nil, &recurrentMoEDeviceDecode{delta: sess}, 16, 256, false); !took {
+			t.Fatalf("user %d snapshot not taken", i)
+		}
+	}
+	for i := range 4 {
+		hit := cache.matchResident([]int32{int32(100 + i), 1, 2, 3}, 12, false)
+		if hit == nil || len(hit.tokens) != 3 || hit.tokens[0] != int32(100+i) {
+			t.Fatalf("expected user %d prefix hit, got %+v", i, hit)
+		}
+	}
+	if len(cache.resEntries) != 4 {
+		t.Fatalf("len(resEntries) = %d, want 4", len(cache.resEntries))
+	}
+
+	// Touch user 0 via matchResident so user 1 becomes the LRU victim when exceeding maxResidentPrefixEntries.
+	if hit := cache.matchResident([]int32{100, 1, 2, 9}, 12, false); hit == nil {
+		t.Fatal("expected user 0 hit")
+	}
+	extraCount := maxResidentPrefixEntries - 4 + 1
+	extra := make([]*fakeResidentCloneSession, extraCount)
+	for i := range extraCount {
+		sess := &fakeResidentCloneSession{}
+		extra[i] = sess
+		tokens := []int32{int32(200 + i), 1, 2}
+		if took := cache.rememberResident(nil, tokens, makeState(3), nil, &recurrentMoEDeviceDecode{delta: sess}, 16, 256, false); !took {
+			t.Fatalf("extra %d snapshot not taken", i)
+		}
+	}
+	if len(cache.resEntries) != maxResidentPrefixEntries {
+		t.Fatalf("len(resEntries) = %d, want %d", len(cache.resEntries), maxResidentPrefixEntries)
+	}
+	if sessions[0].closed {
+		t.Fatal("MRU user 0 should still be resident")
+	}
+	if !sessions[1].closed {
+		t.Fatal("LRU user 1 should have been evicted and closed")
+	}
+
+	// Over-budget insert evicts oldest entries until total bytes <= limit.
+	big := &fakeResidentCloneSession{}
+	if took := cache.rememberResident(nil, []int32{900, 1}, makeState(2), nil, &recurrentMoEDeviceDecode{delta: big}, 16, 4000, false); !took {
+		t.Fatal("big snapshot not taken")
+	}
+	if len(cache.resEntries) != 1 || cache.totalResidentBytes() != 4000 {
+		t.Fatalf("after budget eviction: entries=%d bytes=%d", len(cache.resEntries), cache.totalResidentBytes())
+	}
+	if !sessions[0].closed {
+		t.Fatal("expected user 0 to be evicted by budget")
+	}
+}

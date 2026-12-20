@@ -439,7 +439,14 @@ func (s *metalRecurrentMoESession) StartResidentDFlash() (bool, error) {
 		return false, nil
 	}
 	if s.dflash != nil {
+		if s.dflash.pos != s.kvPos {
+			s.closeDFlashLocked()
+			return false, nil
+		}
 		return true, nil
+	}
+	if s.kvPos > 0 {
+		return false, nil
 	}
 	df, err := m.allocDFlashSessionLocked(s.kvPos)
 	if err != nil {

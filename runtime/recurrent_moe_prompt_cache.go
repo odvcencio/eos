@@ -34,9 +34,12 @@ func (s *recurrentMoEResidentSnapshot) close() {
 	*s = recurrentMoEResidentSnapshot{}
 }
 
+const maxResidentPrefixEntries = 16
+
 // recurrentMoEPromptCache retains the latest prompt and its last complete block
 // boundary before the end, plus optional GPU-resident snapshots for multi-turn
-// agent sessions. The model's serving slot owns access to the cache.
+// agent sessions. The model's serving slot (or its batch scheduler worker) owns
+// access to the cache.
 type recurrentMoEPromptCache struct {
 	limit int
 	// The serial serving slot exclusively owns one movable end-of-turn session.
@@ -48,6 +51,7 @@ type recurrentMoEPromptCache struct {
 	full, prefix  recurrentMoEPromptSnapshot
 	resFull       recurrentMoEResidentSnapshot
 	resPrefix     recurrentMoEResidentSnapshot
+	resEntries    []recurrentMoEResidentSnapshot // LRU pool (oldest at index 0) when !moveOnly
 }
 
 func (c *recurrentMoEPromptCache) close() {
@@ -56,43 +60,83 @@ func (c *recurrentMoEPromptCache) close() {
 	}
 	c.resFull.close()
 	c.resPrefix.close()
+	for i := range c.resEntries {
+		c.resEntries[i].close()
+	}
+	c.resEntries = nil
 	c.full = recurrentMoEPromptSnapshot{}
 	c.prefix = recurrentMoEPromptSnapshot{}
 	c.lastShort = nil
+}
+
+func (c *recurrentMoEPromptCache) totalResidentBytes() int {
+	total := 0
+	for i := range c.resEntries {
+		total += c.resEntries[i].bytes
+	}
+	return total
+}
+
+func (c *recurrentMoEPromptCache) residentSnapshotMatches(snap *recurrentMoEResidentSnapshot, prompt []int32, reqCap int, allowGrow bool) bool {
+	n := len(snap.tokens)
+	if snap.device == nil || snap.state == nil || n == 0 || n > len(prompt) {
+		return false
+	}
+	if reqCap > snap.capacity {
+		if !allowGrow {
+			return false
+		}
+		if _, ok := snap.device.delta.(backend.RecurrentMoEGrowableKVSession); !ok {
+			return false
+		}
+	}
+	if snap.exactOnly && n != len(prompt) {
+		return false
+	}
+	if n == len(prompt) && len(snap.logits) == 0 && !snap.promptEnd {
+		return false
+	}
+	return slices.Equal(snap.tokens, prompt[:n])
 }
 
 func (c *recurrentMoEPromptCache) matchResident(prompt []int32, reqCap int, allowGrow bool) *recurrentMoEResidentSnapshot {
 	if c == nil || c.limit <= 0 {
 		return nil
 	}
-	var best *recurrentMoEResidentSnapshot
-	for _, snap := range []*recurrentMoEResidentSnapshot{&c.resFull, &c.resPrefix} {
-		n := len(snap.tokens)
-		if snap.device == nil || snap.state == nil || n == 0 || n > len(prompt) {
-			continue
-		}
-		if reqCap > snap.capacity {
-			if !allowGrow {
+	if c.moveOnly {
+		var best *recurrentMoEResidentSnapshot
+		for _, snap := range []*recurrentMoEResidentSnapshot{&c.resFull, &c.resPrefix} {
+			if !c.residentSnapshotMatches(snap, prompt, reqCap, allowGrow) {
 				continue
 			}
-			if _, ok := snap.device.delta.(backend.RecurrentMoEGrowableKVSession); !ok {
+			if best != nil && len(snap.tokens) <= len(best.tokens) {
 				continue
 			}
-		}
-		if best != nil && n <= len(best.tokens) {
-			continue
-		}
-		if snap.exactOnly && n != len(prompt) {
-			continue
-		}
-		if n == len(prompt) && len(snap.logits) == 0 && !snap.promptEnd {
-			continue
-		}
-		if slices.Equal(snap.tokens, prompt[:n]) {
 			best = snap
 		}
+		return best
 	}
-	return best
+	bestIdx := -1
+	for i := range c.resEntries {
+		snap := &c.resEntries[i]
+		if !c.residentSnapshotMatches(snap, prompt, reqCap, allowGrow) {
+			continue
+		}
+		if bestIdx >= 0 && len(snap.tokens) <= len(c.resEntries[bestIdx].tokens) {
+			continue
+		}
+		bestIdx = i
+	}
+	if bestIdx < 0 {
+		return nil
+	}
+	if bestIdx != len(c.resEntries)-1 {
+		hit := c.resEntries[bestIdx]
+		copy(c.resEntries[bestIdx:], c.resEntries[bestIdx+1:])
+		c.resEntries[len(c.resEntries)-1] = hit
+		bestIdx = len(c.resEntries) - 1
+	}
+	return &c.resEntries[bestIdx]
 }
 
 // Grow only a matching, exclusively owned GPU session. On failure takeResident
@@ -154,14 +198,24 @@ func (c *recurrentMoEPromptCache) rememberResident(model *RecurrentMoETextModel,
 	if _, ok := device.delta.(backend.RecurrentMoECloneableSession); !ok {
 		return false
 	}
-	target, other := &c.resFull, &c.resPrefix
-	if len(logits) != 0 {
-		// Post-prompt snapshot with logits goes into resPrefix so resFull can
-		// independently hold the end-of-turn snapshot.
-		target, other = &c.resPrefix, &c.resFull
-	}
-	if target.device != nil && slices.Equal(target.tokens, tokens) && target.capacity >= capacity {
-		return false
+	wantLogits := len(logits) > 0
+	for i := range c.resEntries {
+		e := &c.resEntries[i]
+		if (len(e.logits) > 0) != wantLogits || !slices.Equal(e.tokens, tokens) {
+			continue
+		}
+		if e.capacity >= capacity {
+			if i != len(c.resEntries)-1 {
+				hit := *e
+				copy(c.resEntries[i:], c.resEntries[i+1:])
+				c.resEntries[len(c.resEntries)-1] = hit
+			}
+			return false
+		}
+		// Replace smaller-capacity snapshot for the exact same tokens/kind.
+		e.close()
+		c.resEntries = append(c.resEntries[:i], c.resEntries[i+1:]...)
+		break
 	}
 	stored := device
 	if cloneDevice {
@@ -171,18 +225,18 @@ func (c *recurrentMoEPromptCache) rememberResident(model *RecurrentMoETextModel,
 		}
 		stored = cloned
 	}
-	target.close()
-	if other.device != nil && other.bytes > c.limit-bytes {
-		other.close()
+	for len(c.resEntries) > 0 && (len(c.resEntries) >= maxResidentPrefixEntries || c.totalResidentBytes() > c.limit-bytes) {
+		c.resEntries[0].close()
+		c.resEntries = c.resEntries[1:]
 	}
-	*target = recurrentMoEResidentSnapshot{
+	c.resEntries = append(c.resEntries, recurrentMoEResidentSnapshot{
 		tokens:   slices.Clone(tokens),
 		state:    state.clonePromptState(),
 		logits:   slices.Clone(logits),
 		device:   stored,
 		capacity: capacity,
 		bytes:    bytes,
-	}
+	})
 	return !cloneDevice
 }
 

@@ -120,6 +120,9 @@ type recurrentMoECompletionRequest struct {
 	Temperature              float64            `json:"temperature,omitempty"`
 	TopK                     int                `json:"top_k,omitempty"`
 	TopP                     float64            `json:"top_p,omitempty"`
+	PresencePenalty          float64            `json:"presence_penalty,omitempty"`
+	FrequencyPenalty         float64            `json:"frequency_penalty,omitempty"`
+	RepetitionPenalty        float64            `json:"repetition_penalty,omitempty"`
 	Seed                     int64              `json:"seed,omitempty"`
 	Stop                     json.RawMessage    `json:"stop,omitempty"`
 	Stream                   bool               `json:"stream,omitempty"`
@@ -208,7 +211,8 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 		}
 		prompt, prefilledThink = formatRecurrentMoEChatPrompt(req)
 	}
-	if prompt == "" || req.MaxTokens < 0 || req.MaxCompletionTokens < 0 || req.Temperature < 0 || req.TopP < 0 || req.TopP > 1 || req.TopK < 0 {
+	if prompt == "" || req.MaxTokens < 0 || req.MaxCompletionTokens < 0 || req.Temperature < 0 || req.TopP < 0 || req.TopP > 1 || req.TopK < 0 ||
+		req.PresencePenalty < -2 || req.PresencePenalty > 2 || req.FrequencyPenalty < -2 || req.FrequencyPenalty > 2 || req.RepetitionPenalty < 0 {
 		writeJSONError(w, http.StatusBadRequest, "prompt and sampling options are invalid")
 		return
 	}
@@ -313,8 +317,15 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 		object, id = "chat.completion", "chat"+id
 	}
 	response := map[string]any{"id": id, "model": alias, "created": start.Unix(), "object": object}
+	var batchCached int
 	setContinuationHeader := func() {
-		if slot.batch == nil && cache.moveOnly {
+		if slot.batch != nil {
+			if batchCached > 0 {
+				w.Header().Set("X-Eos-Cached-Prompt-Tokens", strconv.Itoa(batchCached))
+			}
+			return
+		}
+		if cache.moveOnly {
 			w.Header().Set("X-Eos-Cached-Prompt-Tokens", strconv.Itoa(cache.resumed))
 		}
 	}
@@ -376,10 +387,22 @@ func (s *EmbedServer) handleRecurrentMoECompletionWithProfile(w http.ResponseWri
 			}
 		}
 	}
-	res, err := model.Decoder.generate(r.Context(), input, GenerateOptions{MaxNewTokens: limit, Temperature: req.Temperature,
-		TopK: req.TopK, TopP: req.TopP, Seed: req.Seed, StopTokenIDs: stopIDs, StopStrings: stops, Tokenizer: model.Tokenizer,
-		KeepSpecialTokens: richChat, recurrentMoEGrammar: req.grammar}, emit,
-		cache, snapshot)
+	genOpts := GenerateOptions{MaxNewTokens: limit, Temperature: req.Temperature,
+		TopK: req.TopK, TopP: req.TopP, PresencePenalty: req.PresencePenalty, FrequencyPenalty: req.FrequencyPenalty,
+		RepetitionPenalty: req.RepetitionPenalty, Seed: req.Seed, StopTokenIDs: stopIDs, StopStrings: stops, Tokenizer: model.Tokenizer,
+		KeepSpecialTokens: richChat, recurrentMoEGrammar: req.grammar}
+	var res GenerateResult
+	if slot.batch != nil && snapshot == nil && (cache == nil || !cache.moveOnly) {
+		mtpWidth := model.Decoder.mtpDraftTokens
+		if genOpts.recurrentMoEGrammar != nil {
+			mtpWidth = 0
+		}
+		res, err = slot.batch.submit(r.Context(), input, genOpts, limit, mtpWidth, emit, func(cached int) {
+			batchCached = cached
+		})
+	} else {
+		res, err = model.Decoder.generate(r.Context(), input, genOpts, emit, cache, snapshot)
+	}
 	if err != nil {
 		slot.errors.Add(1)
 		if r.Context().Err() != nil {
@@ -526,14 +549,14 @@ func openRecurrentMoELMSlots(models map[string]RecurrentMoEServerModel) (map[str
 		if model.SharedPrefix {
 			slot.shared = &recurrentMoESharedPrefix{active: slot.active, members: make(chan struct{}, 2)}
 		}
-		if model.PromptCacheBytes == 0 && model.MaxBatch != 1 {
+		if !model.ContinuationCache && !model.SharedPrefix && model.MaxBatch != 1 {
 			if batchExec := model.Decoder.batchExecutor(); batchExec != nil {
 				maxBatch := batchExec.MaxResidentBatch()
 				if model.MaxBatch > 0 {
 					maxBatch = min(maxBatch, model.MaxBatch)
 				}
 				if maxBatch > 1 {
-					sched := newRecurrentMoEBatchScheduler(model.Decoder, batchExec, maxBatch, model.InterleavePrefill)
+					sched := newRecurrentMoEBatchScheduler(model.Decoder, batchExec, maxBatch, model.InterleavePrefill, &slot.promptCache)
 					slot.batch = sched
 					model.Decoder.batch = sched
 				}

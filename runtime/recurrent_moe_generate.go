@@ -37,8 +37,8 @@ func (m *RecurrentMoETextModel) generate(ctx context.Context, prompt []int32, op
 	if opts.recurrentMoEGrammar != nil {
 		mtpWidth = 0
 	}
-	if m.batch != nil && snapshot == nil && (cache == nil || cache.limit <= 0) {
-		return m.batch.submit(ctx, prompt, opts, limit, mtpWidth, emit)
+	if m.batch != nil && snapshot == nil && (cache == nil || !cache.moveOnly) {
+		return m.batch.submit(ctx, prompt, opts, limit, mtpWidth, emit, nil)
 	}
 	return m.generateSerial(ctx, prompt, opts, limit, mtpWidth, emit, cache, snapshot)
 }
@@ -79,14 +79,15 @@ func (m *RecurrentMoETextModel) generateSerial(ctx context.Context, prompt []int
 			return jointResult, nil
 		}
 	}
+	penalties := hasLogitPenalties(opts)
 	var nextGreedy int32
 	var greedy *int32
-	if _, ok := m.vocabHead.(recurrentMoEGreedyVocabHead); ok && opts.Temperature <= 0 && opts.recurrentMoEGrammar == nil {
+	if _, ok := m.vocabHead.(recurrentMoEGreedyVocabHead); ok && opts.Temperature <= 0 && !penalties && opts.recurrentMoEGrammar == nil {
 		greedy = &nextGreedy
 	}
 	greedyPrompt := false
 	if m.residentPrefill && snapshot == nil {
-		enableMTP := mtpWidth > 0 && opts.Temperature <= 0 && limit >= 3 && (cache == nil || cache.limit <= 0)
+		enableMTP := mtpWidth > 0 && opts.Temperature <= 0 && !penalties && limit >= 3 && (cache == nil || cache.limit <= 0)
 		var first *int32
 		if !enableMTP && m.dflashSelector == nil && shared == nil && (cache == nil || cache.limit <= 0 || cache.moveOnly) {
 			first = greedy
@@ -274,7 +275,14 @@ func (m *RecurrentMoETextModel) generateSerial(ctx context.Context, prompt []int
 					return result, fmt.Errorf("RecurrentMoE vocabulary logit %d is non-finite", id)
 				}
 			}
-			token = sampleLogits(logits, opts.Temperature, opts.TopK, opts.TopP, rng)
+			sampleLogitBuf := logits
+			if penalties && len(result.GeneratedTokens) > 0 {
+				if i == 0 && state == nil {
+					sampleLogitBuf = slices.Clone(logits)
+				}
+				applyLogitPenalties(sampleLogitBuf, result.GeneratedTokens, opts.PresencePenalty, opts.FrequencyPenalty, opts.RepetitionPenalty)
+			}
+			token = sampleLogits(sampleLogitBuf, opts.Temperature, opts.TopK, opts.TopP, rng)
 		}
 		result.GeneratedTokens = append(result.GeneratedTokens, token)
 		if history != nil {

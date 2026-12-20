@@ -26,10 +26,13 @@ type fakeRecurrentMoEBatchBackend struct {
 	stepDelay         time.Duration
 	vocabSize         int
 	eosToken          int32
+	forceArgmax       int32
+	hasForceArgmax    bool
 	mu                sync.Mutex
 	openSessions      int
 	maxObservedBatch  int
 	stepCalls         int
+	needLogitsSeen    int
 	lastAcc           int
 	lastPos           int
 }
@@ -69,6 +72,14 @@ func (b *fakeRecurrentMoEBatchBackend) nextLogits(acc, pos int) (int32, []float3
 	logits := make([]float32, b.vocabSize)
 	// Deterministic non-EOS cycle over tokens 0..vocabSize-2, with a deterministic EOS trigger on pos == 20.
 	var best int32
+	if b.hasForceArgmax {
+		best = b.forceArgmax
+		for i := range logits {
+			logits[i] = 1.0 - 0.1*float32(i)
+		}
+		logits[best] = 1.5
+		return best, logits
+	}
 	if pos == 20 {
 		best = b.eosToken
 	} else {
@@ -104,6 +115,9 @@ func (b *fakeRecurrentMoEBatchBackend) StepResidentBatch(items []backend.Recurre
 		best, logits := b.nextLogits(s.acc, s.pos)
 		results[i].GreedyToken = best
 		if item.NeedLogits {
+			b.mu.Lock()
+			b.needLogitsSeen++
+			b.mu.Unlock()
 			results[i].Logits = logits
 		}
 	}
@@ -694,14 +708,14 @@ func TestRecurrentMoEBatchSchedulerInterleavesPrefill(t *testing.T) {
 			s.pending = []*recurrentMoEBatchReq{req1, req2}
 			go s.run()
 			defer s.close()
-			res1, err := req1.pipe.drain(ctx, nil)
+			res1, err := req1.pipe.drain(ctx, nil, nil)
 			if err != nil {
 				t.Fatalf("first request: %v", err)
 			}
 			if len(res1.GeneratedTokens) != 3 {
 				t.Fatalf("first request generated %d tokens, want 3", len(res1.GeneratedTokens))
 			}
-			res2, err := req2.pipe.drain(ctx, nil)
+			res2, err := req2.pipe.drain(ctx, nil, nil)
 			if err != nil {
 				t.Fatalf("second request: %v", err)
 			}
@@ -722,5 +736,200 @@ func TestRecurrentMoEBatchSchedulerInterleavesPrefill(t *testing.T) {
 				t.Fatalf("leaked sessions: open=%d, want 0", open)
 			}
 		})
+	}
+}
+
+func (s *fakeRecurrentMoEBatchSession) Clone() (backend.DeltaNetDecodeSession, error) {
+	s.parent.mu.Lock()
+	s.parent.openSessions++
+	s.parent.mu.Unlock()
+	return &fakeRecurrentMoEBatchSession{
+		parent: s.parent,
+		acc:    s.acc,
+		pos:    s.pos,
+	}, nil
+}
+
+func (s *fakeRecurrentMoEBatchSession) CopyFrom(raw backend.DeltaNetDecodeSession) error {
+	src, ok := raw.(*fakeRecurrentMoEBatchSession)
+	if !ok {
+		return fmt.Errorf("unexpected session type %T", raw)
+	}
+	s.acc = src.acc
+	s.pos = src.pos
+	return nil
+}
+
+func TestRecurrentMoEBatchSchedulerWithPrefixCache(t *testing.T) {
+	fb := &fakeRecurrentMoEBatchBackend{maxBatch: 4, vocabSize: 6, eosToken: 5, stepDelay: 20 * time.Millisecond}
+	m, tok := newFakeRecurrentMoEBatchTestModel(t, fb)
+	m.prefillBlockSize = 2
+
+	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{
+		RecurrentMoELMs: map[string]RecurrentMoEServerModel{
+			"qwen": {
+				Decoder:          m,
+				Tokenizer:        tok,
+				ActiveBackend:    "fake_batch_cache",
+				MaxContext:       16,
+				MaxBatch:         4,
+				PromptCacheBytes: 1 << 20,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEmbedServer: %v", err)
+	}
+	slot := srv.recurrentMoELMs["qwen"]
+	if slot.batch == nil {
+		t.Fatal("expected slot.batch != nil when PromptCacheBytes > 0 and !ContinuationCache")
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	post := func(prompt string, maxTokens int) (int, string, string) {
+		body := fmt.Sprintf(`{"model":"qwen","prompt":%q,"max_tokens":%d,"temperature":0}`, prompt, maxTokens)
+		resp, err := http.Post(ts.URL+"/v1/completions", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST %q: %v", prompt, err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Choices []struct {
+				Text string `json:"text"`
+			} `json:"choices"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode %q: %v", prompt, err)
+		}
+		text := ""
+		if len(out.Choices) > 0 {
+			text = out.Choices[0].Text
+		}
+		return resp.StatusCode, resp.Header.Get("X-Eos-Cached-Prompt-Tokens"), text
+	}
+
+	// Fire 2 concurrent requests to prove batching stays active alongside prefix caching.
+	var wg sync.WaitGroup
+	errs := make([]string, 2)
+	prompts := []string{"ab", "cd"}
+	for i, p := range prompts {
+		wg.Add(1)
+		go func(idx int, prompt string) {
+			defer wg.Done()
+			code, _, _ := post(prompt, 4)
+			if code != http.StatusOK {
+				errs[idx] = fmt.Sprintf("status=%d", code)
+			}
+		}(i, p)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != "" {
+			t.Fatalf("round 1 req %d failed: %s", i, e)
+		}
+	}
+	fb.mu.Lock()
+	maxObs := fb.maxObservedBatch
+	fb.mu.Unlock()
+	if maxObs < 2 {
+		t.Fatalf("maxObservedBatch = %d, want >= 2", maxObs)
+	}
+
+	// Follow-up extending prompt "ab" must hit cached resident prefix tokens > 0.
+	code, cached, _ := post("aba", 2)
+	if code != http.StatusOK {
+		t.Fatalf("round 2 status = %d, want 200", code)
+	}
+	if cached == "" || cached == "0" {
+		t.Fatalf("expected X-Eos-Cached-Prompt-Tokens > 0 on follow-up turn, got %q", cached)
+	}
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("close server: %v", err)
+	}
+	fb.mu.Lock()
+	open := fb.openSessions
+	fb.mu.Unlock()
+	if open != 0 {
+		t.Fatalf("leaked %d sessions after close", open)
+	}
+}
+
+func TestRecurrentMoEBatchSchedulerLogitPenalties(t *testing.T) {
+	fb := &fakeRecurrentMoEBatchBackend{maxBatch: 4, vocabSize: 6, eosToken: 5, hasForceArgmax: true, forceArgmax: 0}
+	m, tok := newFakeRecurrentMoEBatchTestModel(t, fb)
+	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{
+		RecurrentMoELMs: map[string]RecurrentMoEServerModel{
+			"qwen": {
+				Decoder:       m,
+				Tokenizer:     tok,
+				ActiveBackend: "fake_batch_penalty",
+				MaxContext:    16,
+				MaxBatch:      4,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEmbedServer: %v", err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	post := func(payload string) (int, string) {
+		resp, err := http.Post(ts.URL+"/v1/completions", "application/json", strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Choices []struct {
+				Text string `json:"text"`
+			} `json:"choices"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			return resp.StatusCode, ""
+		}
+		if len(out.Choices) == 0 {
+			return resp.StatusCode, ""
+		}
+		return resp.StatusCode, out.Choices[0].Text
+	}
+
+	// Zero-penalty greedy stays on fast path (NeedLogits=false) and repeats token 0 ("a").
+	code, txt := post(`{"model":"qwen","prompt":"b","max_tokens":4,"temperature":0}`)
+	if code != http.StatusOK || txt != "aaaa" {
+		t.Fatalf("greedy baseline: code=%d text=%q, want 200 \"aaaa\"", code, txt)
+	}
+	fb.mu.Lock()
+	if fb.needLogitsSeen != 0 {
+		fb.mu.Unlock()
+		t.Fatalf("expected greedy zero-penalty to skip full logits, got needLogitsSeen=%d", fb.needLogitsSeen)
+	}
+	fb.mu.Unlock()
+
+	// Presence penalty even at temperature=0 requests full logits and breaks repetition.
+	code, txt = post(`{"model":"qwen","prompt":"b","max_tokens":4,"temperature":0,"presence_penalty":1.5}`)
+	if code != http.StatusOK {
+		t.Fatalf("presence_penalty status = %d, want 200", code)
+	}
+	if txt == "aaaa" || len(txt) != 4 {
+		t.Fatalf("presence_penalty failed to break repetition: got %q", txt)
+	}
+	fb.mu.Lock()
+	if fb.needLogitsSeen == 0 {
+		fb.mu.Unlock()
+		t.Fatalf("expected presence_penalty to request full logits")
+	}
+	fb.mu.Unlock()
+
+	// Out-of-range penalties must be rejected with HTTP 400.
+	if code, _ := post(`{"model":"qwen","prompt":"b","max_tokens":2,"presence_penalty":2.5}`); code != http.StatusBadRequest {
+		t.Fatalf("invalid presence_penalty status = %d, want 400", code)
+	}
+	if code, _ := post(`{"model":"qwen","prompt":"b","max_tokens":2,"repetition_penalty":-1}`); code != http.StatusBadRequest {
+		t.Fatalf("invalid repetition_penalty status = %d, want 400", code)
 	}
 }

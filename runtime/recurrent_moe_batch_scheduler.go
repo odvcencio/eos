@@ -15,14 +15,16 @@ import (
 )
 
 type recurrentMoEBatchChunkPipe struct {
-	mu         sync.Mutex
-	wantChunks bool
-	chunks     []string
-	done       bool
-	result     GenerateResult
-	err        error
-	aborted    bool
-	notify     chan struct{}
+	mu                 sync.Mutex
+	wantChunks         bool
+	chunks             []string
+	cachedReady        bool
+	cachedPromptTokens int
+	done               bool
+	result             GenerateResult
+	err                error
+	aborted            bool
+	notify             chan struct{}
 }
 
 func newRecurrentMoEBatchChunkPipe(wantChunks bool) *recurrentMoEBatchChunkPipe {
@@ -30,6 +32,14 @@ func newRecurrentMoEBatchChunkPipe(wantChunks bool) *recurrentMoEBatchChunkPipe 
 		wantChunks: wantChunks,
 		notify:     make(chan struct{}, 1),
 	}
+}
+
+func (p *recurrentMoEBatchChunkPipe) setCachedPromptTokens(n int) {
+	p.mu.Lock()
+	p.cachedPromptTokens = n
+	p.cachedReady = true
+	p.mu.Unlock()
+	p.signal()
 }
 
 func (p *recurrentMoEBatchChunkPipe) signal() {
@@ -75,9 +85,12 @@ func (p *recurrentMoEBatchChunkPipe) isAborted() bool {
 	return aborted
 }
 
-func (p *recurrentMoEBatchChunkPipe) drain(ctx context.Context, emit func(string) error) (GenerateResult, error) {
+func (p *recurrentMoEBatchChunkPipe) drain(ctx context.Context, emit func(string) error, onCached func(int)) (GenerateResult, error) {
+	cachedDelivered := false
 	for {
 		p.mu.Lock()
+		cachedReady := p.cachedReady
+		cachedTokens := p.cachedPromptTokens
 		chunks := p.chunks
 		p.chunks = nil
 		done := p.done
@@ -85,6 +98,12 @@ func (p *recurrentMoEBatchChunkPipe) drain(ctx context.Context, emit func(string
 		err := p.err
 		p.mu.Unlock()
 
+		if cachedReady && !cachedDelivered {
+			cachedDelivered = true
+			if onCached != nil {
+				onCached(cachedTokens)
+			}
+		}
 		for _, chunk := range chunks {
 			if emit != nil {
 				if emitErr := emit(chunk); emitErr != nil {
@@ -113,9 +132,11 @@ type recurrentMoEBatchReq struct {
 	mtpWidth int
 	pipe     *recurrentMoEBatchChunkPipe
 
-	state      *RecurrentMoETextState
-	device     *recurrentMoEDeviceDecode
-	verifier   backend.RecurrentMoEDraftSession
+	state              *RecurrentMoETextState
+	device             *recurrentMoEDeviceDecode
+	deviceCap          int
+	cachedPromptTokens int
+	verifier           backend.RecurrentMoEDraftSession
 	history    []int32
 	result     GenerateResult
 	rng        *rand.Rand
@@ -192,6 +213,7 @@ type batchTargetSlot struct {
 type recurrentMoEBatchScheduler struct {
 	model             *RecurrentMoETextModel
 	exec              backend.RecurrentMoEBatchExecutor
+	promptCache       *recurrentMoEPromptCache
 	maxBatch          int
 	interleavePrefill bool
 
@@ -213,10 +235,11 @@ type recurrentMoEBatchScheduler struct {
 	gatherErrs        []error
 }
 
-func newRecurrentMoEBatchScheduler(model *RecurrentMoETextModel, exec backend.RecurrentMoEBatchExecutor, maxBatch int, interleavePrefill bool) *recurrentMoEBatchScheduler {
+func newRecurrentMoEBatchScheduler(model *RecurrentMoETextModel, exec backend.RecurrentMoEBatchExecutor, maxBatch int, interleavePrefill bool, promptCache *recurrentMoEPromptCache) *recurrentMoEBatchScheduler {
 	s := &recurrentMoEBatchScheduler{
 		model:             model,
 		exec:              exec,
+		promptCache:       promptCache,
 		maxBatch:          maxBatch,
 		interleavePrefill: interleavePrefill,
 		wake:              make(chan struct{}, 1),
@@ -234,7 +257,7 @@ func (s *recurrentMoEBatchScheduler) signal() {
 }
 
 func (s *recurrentMoEBatchScheduler) submit(ctx context.Context, prompt []int32, opts GenerateOptions, limit, mtpWidth int,
-	emit func(string) error) (GenerateResult, error) {
+	emit func(string) error, onCached func(int)) (GenerateResult, error) {
 	if err := ctx.Err(); err != nil {
 		return GenerateResult{}, err
 	}
@@ -254,7 +277,7 @@ func (s *recurrentMoEBatchScheduler) submit(ctx context.Context, prompt []int32,
 	s.pending = append(s.pending, req)
 	s.mu.Unlock()
 	s.signal()
-	return req.pipe.drain(ctx, emit)
+	return req.pipe.drain(ctx, emit, onCached)
 }
 
 func (s *recurrentMoEBatchScheduler) runExclusive(ctx context.Context, fn func() error) error {
@@ -310,6 +333,16 @@ func (s *recurrentMoEBatchScheduler) run() {
 	oomBackoff := false
 
 	finishReq := func(req *recurrentMoEBatchReq, err error) {
+		if err == nil && !req.canceled() && req.device != nil && req.state != nil &&
+			s.promptCache != nil && s.promptCache.limit > 0 && !s.promptCache.moveOnly &&
+			len(req.result.GeneratedTokens) > 0 && req.deviceCap > 0 {
+			cachedTokens := append(slices.Clone(req.prompt), req.result.GeneratedTokens[:len(req.result.GeneratedTokens)-1]...)
+			if req.state.position == len(cachedTokens) &&
+				s.promptCache.rememberResident(s.model, cachedTokens, req.state, nil, req.device, req.deviceCap, s.model.residentSessionBytes(req.deviceCap), false) {
+				req.device = nil
+				req.verifier = nil
+			}
+		}
 		closeErr := req.closeSession()
 		if err == nil {
 			err = closeErr
@@ -521,10 +554,20 @@ func (s *recurrentMoEBatchScheduler) run() {
 func (s *recurrentMoEBatchScheduler) admit(req *recurrentMoEBatchReq, activeCount int, hasMorePending bool, betweenBlocks func()) (admitted bool, requeue bool) {
 	m := s.model
 	capacity := len(req.prompt) + req.limit - 1
-	// Only allocate per-sequence MTP KV when running completely solo.
-	enableMTP := req.mtpWidth > 0 && req.opts.Temperature <= 0 && req.limit >= 3 && activeCount == 0 && !hasMorePending
+	penalties := hasLogitPenalties(req.opts)
+	// Only allocate per-sequence MTP KV when running completely solo without prefix caching.
+	enableMTP := req.mtpWidth > 0 && req.opts.Temperature <= 0 && !penalties && req.limit >= 3 && activeCount == 0 && !hasMorePending && (s.promptCache == nil || s.promptCache.limit <= 0)
 
-	state, logits, device, _, err := m.prepareResidentPromptInterleaved(req.ctx, req.prompt, capacity, enableMTP, nil, betweenBlocks)
+	if s.promptCache != nil {
+		s.promptCache.resumed = 0
+	}
+	state, logits, device, deviceCap, err := m.prepareResidentPromptInterleaved(req.ctx, req.prompt, capacity, enableMTP, s.promptCache, betweenBlocks)
+	cached := 0
+	if s.promptCache != nil {
+		cached = s.promptCache.resumed
+	}
+	req.cachedPromptTokens = cached
+	req.pipe.setCachedPromptTokens(cached)
 	if err != nil {
 		if device != nil {
 			_ = device.delta.Close()
@@ -552,6 +595,10 @@ func (s *recurrentMoEBatchScheduler) admit(req *recurrentMoEBatchReq, activeCoun
 
 	req.state = state
 	req.device = device
+	req.deviceCap = deviceCap
+	if device != nil && s.promptCache != nil && s.promptCache.limit > 0 && !enableMTP && !s.promptCache.moveOnly && deviceCap > 0 {
+		s.promptCache.rememberResident(m, req.prompt, state, logits, device, deviceCap, m.residentSessionBytes(deviceCap), true)
+	}
 	req.result = GenerateResult{PromptTokens: req.prompt, GeneratedTokens: make([]int32, 0, req.limit), StopReason: "max_tokens"}
 	req.rng = rand.New(rand.NewSource(req.opts.Seed))
 
@@ -577,7 +624,7 @@ func (s *recurrentMoEBatchScheduler) admit(req *recurrentMoEBatchReq, activeCoun
 		firstTok = sampleLogits(logits, req.opts.Temperature, req.opts.TopK, req.opts.TopP, req.rng)
 	}
 
-	if req.opts.recurrentMoEGrammar == nil && m.draftRead != nil && req.opts.Temperature <= 0 && device.greedyReadout != nil {
+	if req.opts.recurrentMoEGrammar == nil && !penalties && m.draftRead != nil && req.opts.Temperature <= 0 && device.greedyReadout != nil {
 		if device.dflash != nil {
 			req.verifier, _ = device.delta.(backend.RecurrentMoEDraftSession)
 			if req.verifier != nil && m.dflashPromptLookup {
@@ -819,13 +866,14 @@ func (s *recurrentMoEBatchScheduler) gatherBatchInputs(active []*recurrentMoEBat
 			copy(req.stepRotary, sine)
 			copy(req.stepRotary[len(sine):], cosine)
 		}
-		useCompactTopK := compactReadout && req.opts.Temperature > 0 && req.opts.TopK > 0 && req.opts.TopK <= backend.RecurrentMoEBatchMaxTopK
+		penalties := hasLogitPenalties(req.opts)
+		useCompactTopK := compactReadout && !penalties && req.opts.Temperature > 0 && req.opts.TopK > 0 && req.opts.TopK <= backend.RecurrentMoEBatchMaxTopK
 		item := backend.RecurrentMoEBatchStepItem{
 			Session:    req.device.delta,
 			Input:      req.stepInput,
 			Rotary:     req.stepRotary,
 			Embeddings: req.device.pleInputs,
-			NeedLogits: req.opts.recurrentMoEGrammar != nil || (req.opts.Temperature > 0 && !useCompactTopK),
+			NeedLogits: req.opts.recurrentMoEGrammar != nil || penalties || (req.opts.Temperature > 0 && !useCompactTopK),
 		}
 		if useCompactTopK {
 			item.TopK = req.opts.TopK
@@ -866,6 +914,7 @@ func (s *recurrentMoEBatchScheduler) stepBatch(activePtr *[]*recurrentMoEBatchRe
 		}
 
 		var tok int32
+		penalties := hasLogitPenalties(req.opts)
 		if g := req.opts.recurrentMoEGrammar; g != nil {
 			var pickErr error
 			tok, pickErr = g.pick(results[b].Logits, req.opts.Tokenizer, int32(m.cfg.EndToken), req.opts.StopTokenIDs)
@@ -874,9 +923,9 @@ func (s *recurrentMoEBatchScheduler) stepBatch(activePtr *[]*recurrentMoEBatchRe
 				freed = true
 				continue
 			}
-		} else if req.opts.Temperature <= 0 {
+		} else if !penalties && req.opts.Temperature <= 0 {
 			tok = results[b].GreedyToken
-		} else if items[b].TopK > 0 {
+		} else if !penalties && items[b].TopK > 0 {
 			if len(results[b].TopKIDs) == 0 || len(results[b].TopKLogits) != len(results[b].TopKIDs) {
 				finishReq(req, fmt.Errorf("RecurrentMoE batched slot %d missing compact Top-K output", b))
 				freed = true
@@ -897,6 +946,9 @@ func (s *recurrentMoEBatchScheduler) stepBatch(activePtr *[]*recurrentMoEBatchRe
 				finishReq(req, fmt.Errorf("RecurrentMoE vocabulary logit %d is non-finite", nonFinite))
 				freed = true
 				continue
+			}
+			if penalties {
+				applyLogitPenalties(logits, req.result.GeneratedTokens, req.opts.PresencePenalty, req.opts.FrequencyPenalty, req.opts.RepetitionPenalty)
 			}
 			tok = sampleLogits(logits, req.opts.Temperature, req.opts.TopK, req.opts.TopP, req.rng)
 		}

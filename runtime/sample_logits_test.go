@@ -91,3 +91,38 @@ func TestSampleLogitsTemperatureChangesDistribution(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyLogitPenalties(t *testing.T) {
+	// No-op when no penalty active or no generated tokens.
+	base := []float32{2.0, -2.0, 1.0, 0.0}
+	noop := append([]float32(nil), base...)
+	applyLogitPenalties(noop, []int32{0, 1}, 0, 0, 1.0)
+	for i := range base {
+		if noop[i] != base[i] {
+			t.Fatalf("noop modified logits[%d]: %v != %v", i, noop[i], base[i])
+		}
+	}
+	emptyGen := append([]float32(nil), base...)
+	applyLogitPenalties(emptyGen, nil, 1.0, 1.0, 2.0)
+	for i := range base {
+		if emptyGen[i] != base[i] {
+			t.Fatalf("empty generated modified logits[%d]: %v != %v", i, emptyGen[i], base[i])
+		}
+	}
+
+	// Repetition penalty divides positive logits and multiplies non-positive logits,
+	// then subtracts presence + frequency*count. Out-of-range IDs are ignored.
+	got := append([]float32(nil), base...)
+	applyLogitPenalties(got, []int32{0, 0, 1, -5, 99}, 0.5, 0.25, 2.0)
+	want := []float32{
+		2.0/2.0 - (0.5 + 0.25*2),  // token 0 (count 2, positive): 1.0 - 1.0 = 0.0
+		-2.0*2.0 - (0.5 + 0.25*1), // token 1 (count 1, negative): -4.0 - 0.75 = -4.75
+		1.0,                       // token 2 (unseen)
+		0.0,                       // token 3 (unseen)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("logits[%d] = %v, want %v", i, got[i], want[i])
+		}
+	}
+}
