@@ -44,6 +44,19 @@ func (t *SlotPrefixTable) SetSlidingWindow(w int) {
 	t.slidingWindow = w
 }
 
+// SetSlidingCaps updates both physical ring capacity and logical sliding window
+// once the underlying engine initializes multi-slot KV state.
+func (t *SlotPrefixTable) SetSlidingCaps(ringCap, window int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if ringCap > 0 {
+		t.slide = ringCap
+	}
+	if window > 0 {
+		t.slidingWindow = window
+	}
+}
+
 func (t *SlotPrefixTable) Record(slot int, tokens []int) {
 	t.RecordWithKVLen(slot, tokens, len(tokens))
 }

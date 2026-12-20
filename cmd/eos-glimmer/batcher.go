@@ -211,9 +211,23 @@ func (s *serveBatcher) loop() {
 	pending := make([]*batchRequest, 0, 16)
 
 	admit := func(req *batchRequest) {
+		syncCaps := func() {
+			if s.slotPrefixes == nil {
+				return
+			}
+			slideCap, _ := s.slotCaps()
+			slideWin := 0
+			if sw, ok := s.eng.(interface{ SlotSlidingWindow() int }); ok {
+				slideWin = sw.SlotSlidingWindow()
+			}
+			if slideCap > 0 || slideWin > 0 {
+				s.slotPrefixes.SetSlidingCaps(slideCap, slideWin)
+			}
+		}
 		slotIdx := len(freeSlots) - 1
 		reuse := 0
 		if s.slotPrefixes != nil && len(req.overrides) == 0 {
+			syncCaps()
 			best, n := s.slotPrefixes.AcquireBestSlot(freeSlots, req.promptIDs)
 			if best >= 0 {
 				for i, fs := range freeSlots {
@@ -247,6 +261,7 @@ func (s *serveBatcher) loop() {
 			reuse = 0
 			firstTok, err = s.batchEng.PrefillSlot(slot, req.promptIDs, req.overrides)
 		}
+		syncCaps()
 		first := time.Now()
 		if err != nil {
 			s.activeSlots.Add(-1)
@@ -316,8 +331,17 @@ func (s *serveBatcher) loop() {
 		}
 		// When a single greedy request arrives with an attached DFlash-2 drafter
 		// and no concurrent slots are active, route through speculative Generate
-		// for 2-4x faster single-user latency; concurrent bursts use StepBatchSlots.
-		if len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0 {
+		// while it fits within the sliding window; longer prompts use a warm
+		// serving slot so ring slack preserves multi-turn prefix reuse.
+		useSingleSpec := len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0
+		if useSingleSpec {
+			if sw, ok := s.eng.(interface{ SlotSlidingWindow() int }); ok {
+				if win := sw.SlotSlidingWindow(); win > 0 && len(pending[0].promptIDs)+2 > win {
+					useSingleSpec = false
+				}
+			}
+		}
+		if useSingleSpec {
 			req := pending[0]
 			pending = pending[:0]
 			if s.slotPrefixes != nil {

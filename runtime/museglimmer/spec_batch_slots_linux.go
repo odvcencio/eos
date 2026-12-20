@@ -138,6 +138,7 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 		}
 	}
 	e.lastSeqTokens = nil
+	e.lastKVLen = 0
 
 	for b := 0; b < B; b++ {
 		if err := e.dequantEmbedRow(e.bxBuf[b*e.hidden:(b+1)*e.hidden], tokenIDs[b]); err != nil {

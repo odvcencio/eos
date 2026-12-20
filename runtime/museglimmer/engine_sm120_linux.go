@@ -2732,8 +2732,8 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	rng := rand.New(rand.NewSource(42))
 	var prefixCached int
 	var reusedDFlash bool
-	canReuseDFlash := opts.Drafter != nil && greedy && e.dflashGPU != nil && e.lmOnGPU && maxTok >= 3
-	if opts.ReusePrefix && (opts.Drafter == nil || canReuseDFlash) && len(opts.EmbeddingOverrides) == 0 {
+	useDFlash := opts.Drafter != nil && greedy && e.dflashGPU != nil && e.lmOnGPU && maxTok >= 3 && len(promptIDs)+2 <= e.slidingWindow
+	if opts.ReusePrefix && (opts.Drafter == nil || e.dflashGPU != nil) && len(opts.EmbeddingOverrides) == 0 {
 		e.mu.Lock()
 		if len(e.lastSeqTokens) > 0 && e.lastKVLen > 0 {
 			limit := len(promptIDs) - 1
@@ -2745,14 +2745,14 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				lcp++
 			}
 			var dflashLen, dflashWin int
-			if opts.Drafter != nil {
+			if useDFlash {
 				dflashLen = e.dflashGPU.ContextLen()
 				dflashWin = e.dflashGPU.ContextWindow()
 			}
-			if reused, ok := ComputeLongPrefixReuse(e.lastKVLen, e.slidingWindow, e.slidingWindow, e.maxFullSlots, lcp, dflashLen, dflashWin, opts.Drafter != nil); ok {
+			if reused, ok := ComputeLongPrefixReuse(e.lastKVLen, e.slidingWindow, e.slidingWindow, e.maxFullSlots, lcp, dflashLen, dflashWin, useDFlash); ok {
 				prefixCached = reused
 				e.seqLen = reused
-				reusedDFlash = opts.Drafter != nil
+				reusedDFlash = useDFlash
 			} else {
 				e.seqLen = 0
 			}
@@ -2794,7 +2794,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	if realDF, ok := opts.Drafter.(*RealDFlash2Drafter); ok && realDF != nil {
 		dflashWindow = realDF.Config.EffectiveSlidingWindow()
 	}
-	if opts.Drafter != nil && greedy && e.lmOnGPU && maxTok >= 3 {
+	if opts.Drafter != nil && greedy && e.lmOnGPU && maxTok >= 3 && (e.dflashGPU == nil || len(promptIDs)+2 <= e.slidingWindow) {
 		ids := opts.Drafter.TargetLayerIDs()
 		e.captureTaps = len(ids) > 0
 		tapCap := glimmerMaxStagedVerify

@@ -508,6 +508,11 @@ func (e *SM120Engine) SlotSlidingCap() int {
 	return e.slotCapSlide
 }
 
+// SlotSlidingWindow returns the logical sliding attention window size.
+func (e *SM120Engine) SlotSlidingWindow() int {
+	return e.slidingWindow
+}
+
 // The same allocation also serves single-sequence generation, which needs
 // at least one full sliding window. Divide the rest into equal slot rings.
 func (e *SM120Engine) tiledSlidingRows() int {
