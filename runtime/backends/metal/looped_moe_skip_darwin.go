@@ -4,13 +4,13 @@ package metal
 
 import "fmt"
 
-// DecodeGreedyLoopedTokenSkipGPU is not available on Metal while the fused
-// looped dispatch cannot omit individual physical layers safely.
+// DecodeGreedyLoopedTokenSkipGPU forwards zero-skip calls directly to
+// ForwardLoopedTokenGPU while returning an unsupported error for nonempty skip lists.
 func (m *RecurrentMoEResident) DecodeGreedyLoopedTokenSkipGPU(embedRow []float32, maxPass int, skipLayers []int) (int32, error) {
 	if len(skipLayers) != 0 {
 		return 0, fmt.Errorf("Metal looped decode does not support skipping physical layers")
 	}
-	return 0, fmt.Errorf("Metal looped greedy decode is unavailable")
+	return m.ForwardLoopedTokenGPU(embedRow, false, nil, maxPass)
 }
 
 func buildLoopedSkipMask(skipLayers []int) uint64 {

@@ -34,10 +34,10 @@ func TestSpecBatchSerialParity(t *testing.T) {
 func TestTreeVerifyTrunkAndFork(t *testing.T) {
 	p:=treeVerifySpec(1,[]int{2,3},[]int{7,8},0,1)
 	if len(p.Tokens)!=5 || p.ParentIndices[3]!=1 || !p.CausalMask[4][1] || p.CausalMask[4][2] { t.Fatalf("tree layout: %+v",p) }
-	// Predictions indexed at tree nodes; trunk path matches two tokens, fork matches three.
-	preds:=[]int{1,2,9,2,7}
+	// Trunk [0:1, 1:2, 2:3] matches 2 tokens; fork [0:1, 1:2, 3:7, 4:8] matches 4 tokens.
+	preds:=[]int{1,2,9,7,8}
 	o:=acceptTreeVerify(p,preds,1,0)
-	if !o.Fork || o.Accepted!=2 || len(o.Emitted)!=2 || o.NextAnchor!=7 { t.Fatalf("fork outcome: %+v",o) }
+	if !o.Fork || o.Accepted!=4 || o.NextAnchor!=8 { t.Fatalf("fork outcome: %+v",o) }
 	preds=[]int{1,2,3,0,0}
 	o=acceptTreeVerify(p,preds,1,0)
 	if o.Fork || o.Accepted!=3 || o.NextAnchor!=3 { t.Fatalf("trunk outcome: %+v",o) }

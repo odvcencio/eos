@@ -103,7 +103,24 @@ func (m *ResidentExperts) initHotExperts(available uint64) error {
 		return nil
 	}
 	r := m.r
-	h, err := m.hotExpertLayout(available, os.Getenv("EOS_CUDA_HOT_EXPERT_SLOTS"), os.Getenv("EOS_CUDA_HOT_EXPERT_MIB"))
+	mibEnv := os.Getenv("EOS_CUDA_HOT_EXPERT_MIB")
+	if mibEnv == "auto" {
+		var uvaBytes uint64
+		strides := [2]int{m.gateBytes, m.downBytes}
+		for _, banks := range m.uvaBanks {
+			for col, spill := range banks {
+				if spill && strides[col] > 0 {
+					uvaBytes += uint64(strides[col]) * uint64(m.numExperts)
+				}
+			}
+		}
+		if autoMiB := autoHotExpertMiB(available, uvaBytes); autoMiB > 0 {
+			mibEnv = strconv.FormatUint(autoMiB, 10)
+		} else {
+			mibEnv = ""
+		}
+	}
+	h, err := m.hotExpertLayout(available, os.Getenv("EOS_CUDA_HOT_EXPERT_SLOTS"), mibEnv)
 	if err != nil || h == nil {
 		return err
 	}

@@ -15,6 +15,9 @@ import (
 )
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "serve" {
+		return cmdServe(args[1:])
+	}
 	flags := flag.NewFlagSet("eos-mistral", flag.ContinueOnError)
 	dir := flags.String("model", "", "local checkpoint directory containing params.json")
 	context := flags.Uint64("context", 4096, "tokens per sequence")

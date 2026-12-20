@@ -132,10 +132,22 @@ func acceptTreeVerify(plan treeVerifyPlan, preds []int, anchor int, basePos int)
 	}
 	trunk := make([]int, plan.TrunkLen+1); for i:=range trunk { trunk[i]=i }
 	best := check(trunk)
-	for i:=plan.TrunkLen+1; i<len(plan.Tokens); i++ {
-		branch := make([]int, 0); for n:=i; n>0; n=plan.ParentIndices[n] { branch=append(branch,n) }
-		for a,b:=0,len(branch)-1; a<b; a,b=a+1,b-1 { branch[a],branch[b]=branch[b],branch[a] }
-		candidate:=check(branch); if candidate.Accepted>best.Accepted { candidate.Fork=true; best=candidate }
+	for i := plan.TrunkLen + 1; i < len(plan.Tokens); i++ {
+		branch := make([]int, 0)
+		for n := i; n >= 0; n = plan.ParentIndices[n] {
+			branch = append(branch, n)
+			if n == 0 {
+				break
+			}
+		}
+		for a, b := 0, len(branch)-1; a < b; a, b = a+1, b-1 {
+			branch[a], branch[b] = branch[b], branch[a]
+		}
+		candidate := check(branch)
+		if candidate.Accepted > best.Accepted {
+			candidate.Fork = true
+			best = candidate
+		}
 	}
 	return best
 }

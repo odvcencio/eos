@@ -125,9 +125,10 @@ type SM120Engine struct {
 	stream   uintptr
 	module   uintptr
 	ops      *glimmerOps
-	b64Ops   *waveYB64Ops
-	bk128Ops *waveZOps
-	dev      int32
+	b64Ops    *waveYB64Ops
+	bk128Ops  *waveZOps
+	verifyB16 *verifyB16Ops
+	dev       int32
 	info     CUDAHardwareInfo
 	kQuant   uintptr
 
@@ -456,6 +457,9 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 	}
 	if zo, zerr := compileWaveZOps(e.d, e.info.SMMajor, e.info.SMMinor); zerr == nil {
 		e.bk128Ops = zo
+	}
+	if vo, verr := openVerifyB16Ops(e.d, e.info); verr == nil {
+		e.verifyB16 = vo
 	}
 
 	store, err := OpenSafetensorsDir(modelDir)
@@ -1417,7 +1421,13 @@ func (e *SM120Engine) runStagedRows(base uint64, count int) error {
 	gy8 := uint32((count + 7) / 8)
 	gemvBatch := func(w devNVFP4, in, out uint64, rows, cols int32) error {
 		ws := w.scale2
-		err := e.launchOn(activeStream, e.ops.kGEMVBatch, uint32((rows+3)/4), gy8, 128,
+		kern := e.ops.kGEMVBatch
+		gy := gy8
+		if count > 8 && count <= 16 && e.verifyB16 != nil && os.Getenv("EOS_VERIFY_B16") == "1" {
+			kern = e.verifyB16.kGEMVB16
+			gy = 1
+		}
+		err := e.launchOn(activeStream, kern, uint32((rows+3)/4), gy, 128,
 			unsafe.Pointer(&w.codes), unsafe.Pointer(&w.scales), unsafe.Pointer(&ws),
 			unsafe.Pointer(&in), unsafe.Pointer(&out),
 			unsafe.Pointer(&rows), unsafe.Pointer(&cols), unsafe.Pointer(&b32))
@@ -1592,6 +1602,24 @@ func (e *SM120Engine) runStagedRows(base uint64, count int) error {
 					unsafe.Pointer(&e.dBAttn),
 					unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 					unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32),
+					unsafe.Pointer(&attnScale)); err != nil {
+					return err
+				}
+			} else if !dl.isQ4KV && e.verifyB16 != nil && os.Getenv("EOS_STAGED_SERIAL_ATTN") != "1" {
+				basePos32 := int32(e.seqLen)
+				if err := e.launchOn(activeStream, e.ops.kQKNormRoPEBatch, uint32(e.nQ+e.nKV), uint32(count), uint32(e.headDim),
+					unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutK), unsafe.Pointer(&e.dBOutV),
+					unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache),
+					unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+					unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
+					unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
+					return err
+				}
+				if err := e.launchOn(activeStream, e.verifyB16.kGQADecodeGateBatch128, uint32(e.nQ), uint32(count), uint32(e.headDim),
+					unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
+					unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dBAttn),
+					unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+					unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&sw32),
 					unsafe.Pointer(&attnScale)); err != nil {
 					return err
 				}
@@ -2783,6 +2811,10 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		// Stop token emitted on first decode token.
 	} else {
 		pendingNewTaps := 0
+		var adaptCtrl *adaptiveDraftController
+		if opts.Drafter != nil && e.cpuLayers > 0 {
+			adaptCtrl = newAdaptiveDraftController(glimmerMaxStagedVerify - 1)
+		}
 		for len(gen) < maxTok {
 			rem := maxTok - len(gen)
 			// Safe sliding-window check: never let speculative KV writes overwrite live ring entries!
@@ -2792,6 +2824,9 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			}
 			if canSpec && rem >= 2 && e.seqLen+verifyCap <= e.slidingWindow && e.seqLen+verifyCap <= e.maxFullSlots {
 				maxDraft := verifyCap - 1
+				if adaptCtrl != nil {
+					maxDraft = min(maxDraft, adaptCtrl.NextMaxDraft())
+				}
 				if e.cpuLayers > 0 && opts.Drafter == nil {
 					// Limit wasted compute on cold lookups. Long matches
 					// earn longer drafts within the same generation.
@@ -2866,6 +2901,9 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 						}
 					}
 					truncateDraft(opts.Drafter, len(draft), accepted)
+					if adaptCtrl != nil {
+						adaptCtrl.Observe(len(draft), accepted)
+					}
 					specAccepted += accepted
 					committed := accepted + 1
 					specCommitted += committed
@@ -3025,6 +3063,7 @@ func (e *SM120Engine) Close() error {
 			_ = e.d.free(p)
 		}
 	}
+	e.verifyB16.Close(e.d)
 	e.bk128Ops.close(e.d)
 	e.b64Ops.close(e.d)
 	e.ops.close(e.d)

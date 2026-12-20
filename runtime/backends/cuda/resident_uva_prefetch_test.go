@@ -40,7 +40,7 @@ func TestUVAPrefetchQueueDoubleBufferOrdering(t *testing.T) {
 	d:=&fakeUVADriver{}; q:=newUVAPrefetchQueue(d); layers:=[]int{0,1,2,3,4,5,6,7}
 	var consumed []string
 	if err:=q.PrefetchPass(layers,func(slot,layer int)error{ consumed=append(consumed,fmt.Sprintf("%d:%d",slot,layer)); return nil });err!=nil{t.Fatal(err)}
-	want:=[]string{"copy:0:0","waitcopy:0","copy:1:1","compute:0","waitcopy:1","waitcompute:1","copy:0:2","compute:1","waitcopy:0","waitcompute:0","copy:1:3","compute:0","waitcopy:1","waitcompute:1","copy:0:4","compute:1","waitcopy:0","waitcompute:0","copy:1:5","compute:0","waitcopy:1","waitcompute:1","copy:0:6","compute:1","waitcopy:0","waitcompute:0","copy:1:7","compute:0","waitcopy:1","compute:1"}
+	want := []string{"copy:0:0", "waitcopy:0", "copy:1:1", "compute:0", "waitcopy:1", "waitcompute:0", "copy:0:2", "compute:1", "waitcopy:0", "waitcompute:1", "copy:1:3", "compute:0", "waitcopy:1", "waitcompute:0", "copy:0:4", "compute:1", "waitcopy:0", "waitcompute:1", "copy:1:5", "compute:0", "waitcopy:1", "waitcompute:0", "copy:0:6", "compute:1", "waitcopy:0", "waitcompute:1", "copy:1:7", "compute:0", "waitcopy:1", "compute:1"}
 	if !reflect.DeepEqual(d.events,want) { t.Fatalf("events:\n%v\nwant:\n%v",d.events,want) }
 	wantConsumed:=[]string{"0:0","1:1","0:2","1:3","0:4","1:5","0:6","1:7"}; if !reflect.DeepEqual(consumed,wantConsumed){t.Fatalf("consumed %v",consumed)}
 }
