@@ -487,15 +487,39 @@ type fastBERTScratchSlot struct {
 	capacity int // in bytes
 }
 
+type fastBERTGraphKey struct {
+	modelGen  string
+	modelKey  fastBERTModelKey
+	precision string
+	batch     int
+	tokens    int
+	maxSeqLen int
+	isCLS     bool
+	eps       float32
+}
+
+type fastBERTGraphEntry struct {
+	key      fastBERTGraphKey
+	graph    *cudaGraph
+	lastUsed uint64
+}
+
+const fastBERTMaxGraphs = 8
+
 type fastBERTInferenceState struct {
 	rt       *deviceRuntime
 	lt       *FastCublasLt
 	fk       *FastKernels
 	inferMod *fastCustomModule
 
-	useClock uint64
-	models   map[fastBERTModelKey]*fastBERTModelResident
-	scratch  map[string]fastBERTScratchSlot
+	useClock          uint64
+	models            map[fastBERTModelKey]*fastBERTModelResident
+	scratch           map[string]fastBERTScratchSlot
+	scratchGen        uint64
+	graphClock        uint64
+	graphScratchGen   uint64
+	graphWorkspacePtr uint64
+	graphs            map[fastBERTGraphKey]*fastBERTGraphEntry
 }
 
 const fastBERTMaxResidentModels = 8
@@ -572,6 +596,7 @@ func getFastBERTInferenceState(rt *deviceRuntime) (*fastBERTInferenceState, erro
 		inferMod: mod,
 		models:   map[fastBERTModelKey]*fastBERTModelResident{},
 		scratch:  map[string]fastBERTScratchSlot{},
+		graphs:   map[fastBERTGraphKey]*fastBERTGraphEntry{},
 	}
 	fastBERTStateMu.Lock()
 	if existing := fastBERTStateCache[rt]; existing != nil {
@@ -584,10 +609,75 @@ func getFastBERTInferenceState(rt *deviceRuntime) (*fastBERTInferenceState, erro
 	return created, nil
 }
 
+func (st *fastBERTInferenceState) clearGraphs() {
+	if st == nil || len(st.graphs) == 0 {
+		return
+	}
+	for k, entry := range st.graphs {
+		if entry != nil && entry.graph != nil {
+			entry.graph.destroy()
+		}
+		delete(st.graphs, k)
+	}
+}
+
+func (st *fastBERTInferenceState) clearGraphsForModel(modelKey fastBERTModelKey) {
+	if st == nil || len(st.graphs) == 0 {
+		return
+	}
+	for k, entry := range st.graphs {
+		if k.modelKey == modelKey {
+			if entry != nil && entry.graph != nil {
+				entry.graph.destroy()
+			}
+			delete(st.graphs, k)
+		}
+	}
+}
+
+func (st *fastBERTInferenceState) putGraph(key fastBERTGraphKey, g *cudaGraph) {
+	if st == nil || g == nil {
+		return
+	}
+	if st.graphs == nil {
+		st.graphs = map[fastBERTGraphKey]*fastBERTGraphEntry{}
+	}
+	if existing, ok := st.graphs[key]; ok {
+		if existing != nil && existing.graph != nil {
+			existing.graph.destroy()
+		}
+		delete(st.graphs, key)
+	}
+	for len(st.graphs) >= fastBERTMaxGraphs {
+		var oldestKey fastBERTGraphKey
+		var oldest *fastBERTGraphEntry
+		for k, entry := range st.graphs {
+			if oldest == nil || entry.lastUsed < oldest.lastUsed {
+				oldest = entry
+				oldestKey = k
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		if oldest.graph != nil {
+			oldest.graph.destroy()
+		}
+		delete(st.graphs, oldestKey)
+	}
+	st.graphClock++
+	st.graphs[key] = &fastBERTGraphEntry{
+		key:      key,
+		graph:    g,
+		lastUsed: st.graphClock,
+	}
+}
+
 func (st *fastBERTInferenceState) close() {
 	if st == nil {
 		return
 	}
+	st.clearGraphs()
 	if st.fk != nil {
 		for k, slot := range st.scratch {
 			st.fk.Free(slot.ptr)
@@ -630,6 +720,7 @@ func (st *fastBERTInferenceState) ensureScratchBytes(name string, neededBytes in
 		return 0, err
 	}
 	st.scratch[name] = fastBERTScratchSlot{ptr: p, capacity: elems * 4}
+	st.scratchGen++
 	return p, nil
 }
 
@@ -760,6 +851,7 @@ func (st *fastBERTInferenceState) getOrBindModel(cfg genericBERTConfig, inputs [
 			}
 		}
 		if oldest != nil {
+			st.clearGraphsForModel(oldestKey)
 			st.releaseWeights(oldest.weights)
 			delete(st.models, oldestKey)
 		}
@@ -1054,109 +1146,164 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 		isCLSInt = 1
 	}
 	epsF32 := float32(cfg.epsilon)
-
-	if err := st.inferMod.LaunchTyped1D(stream, int(embedFn), uint32(rows), 256, []fastTypedArg{
-		fastPtrArg(inputPtr),
-		fastPtrArg(typePtr),
-		fastPtrArg(modelRes.tokEmb),
-		fastPtrArg(modelRes.tokScales),
-		fastIntArg(modelRes.tokBits),
-		fastPtrArg(modelRes.posEmb),
-		fastPtrArg(modelRes.typeEmb),
-		fastPtrArg(modelRes.embLNW),
-		fastPtrArg(modelRes.embLNB),
-		fastPtrArg(hidden),
-		fastIntArg(rows),
-		fastIntArg(tokens),
-		fastIntArg(cfg.hidden),
-		fastFloatArg(epsF32),
-	}); err != nil {
-		return nil, true, err
-	}
-
 	scale := float32(1.0 / math.Sqrt(float64(cfg.headDim)))
 	splitGrid := uint32((hiddenElements + 255) / 256)
 	geluGrid := uint32((intermediateElements + 255) / 256)
 
-	for i := 0; i < cfg.layers; i++ {
-		lr := modelRes.layers[i]
-		if err := matmul(hidden, lr.wQKV, qkvBuf, rows, 3*cfg.hidden, cfg.hidden); err != nil {
-			return nil, true, err
-		}
-		if err := st.inferMod.LaunchTyped1D(stream, int(splitFn), splitGrid, 256, []fastTypedArg{
-			fastPtrArg(qkvBuf),
-			fastPtrArg(lr.bQKV),
-			fastPtrArg(qBuf),
-			fastPtrArg(kBuf),
-			fastPtrArg(vBuf),
-			fastIntArg(rows),
-			fastIntArg(cfg.hidden),
-		}); err != nil {
-			return nil, true, err
-		}
-		if err := st.fk.FlashAttnFwd(
-			stream,
-			qBuf, kBuf, vBuf, contextBuf, 0, seqLensPtr,
-			batch, tokens, cfg.heads, cfg.heads, cfg.headDim,
-			scale, false, bf16,
-		); err != nil {
-			return nil, true, err
-		}
-		if err := matmul(contextBuf, lr.wO, attnProjBuf, rows, cfg.hidden, cfg.hidden); err != nil {
-			return nil, true, err
-		}
-		if err := st.inferMod.LaunchTyped1D(stream, int(resLnFn), uint32(rows), 256, []fastTypedArg{
-			fastPtrArg(attnProjBuf),
-			fastPtrArg(lr.bO),
+	enqueueForward := func() error {
+		if err := st.inferMod.LaunchTyped1D(stream, int(embedFn), uint32(rows), 256, []fastTypedArg{
+			fastPtrArg(inputPtr),
+			fastPtrArg(typePtr),
+			fastPtrArg(modelRes.tokEmb),
+			fastPtrArg(modelRes.tokScales),
+			fastIntArg(modelRes.tokBits),
+			fastPtrArg(modelRes.posEmb),
+			fastPtrArg(modelRes.typeEmb),
+			fastPtrArg(modelRes.embLNW),
+			fastPtrArg(modelRes.embLNB),
 			fastPtrArg(hidden),
-			fastPtrArg(lr.ln1W),
-			fastPtrArg(lr.ln1B),
-			fastPtrArg(attnLayerBuf),
 			fastIntArg(rows),
+			fastIntArg(tokens),
 			fastIntArg(cfg.hidden),
 			fastFloatArg(epsF32),
 		}); err != nil {
-			return nil, true, err
+			return err
 		}
-		if err := matmul(attnLayerBuf, lr.wFF1, interBuf, rows, cfg.intermediate, cfg.hidden); err != nil {
-			return nil, true, err
+
+		for i := 0; i < cfg.layers; i++ {
+			lr := modelRes.layers[i]
+			if err := matmul(hidden, lr.wQKV, qkvBuf, rows, 3*cfg.hidden, cfg.hidden); err != nil {
+				return err
+			}
+			if err := st.inferMod.LaunchTyped1D(stream, int(splitFn), splitGrid, 256, []fastTypedArg{
+				fastPtrArg(qkvBuf),
+				fastPtrArg(lr.bQKV),
+				fastPtrArg(qBuf),
+				fastPtrArg(kBuf),
+				fastPtrArg(vBuf),
+				fastIntArg(rows),
+				fastIntArg(cfg.hidden),
+			}); err != nil {
+				return err
+			}
+			if err := st.fk.FlashAttnFwd(
+				stream,
+				qBuf, kBuf, vBuf, contextBuf, 0, seqLensPtr,
+				batch, tokens, cfg.heads, cfg.heads, cfg.headDim,
+				scale, false, bf16,
+			); err != nil {
+				return err
+			}
+			if err := matmul(contextBuf, lr.wO, attnProjBuf, rows, cfg.hidden, cfg.hidden); err != nil {
+				return err
+			}
+			if err := st.inferMod.LaunchTyped1D(stream, int(resLnFn), uint32(rows), 256, []fastTypedArg{
+				fastPtrArg(attnProjBuf),
+				fastPtrArg(lr.bO),
+				fastPtrArg(hidden),
+				fastPtrArg(lr.ln1W),
+				fastPtrArg(lr.ln1B),
+				fastPtrArg(attnLayerBuf),
+				fastIntArg(rows),
+				fastIntArg(cfg.hidden),
+				fastFloatArg(epsF32),
+			}); err != nil {
+				return err
+			}
+			if err := matmul(attnLayerBuf, lr.wFF1, interBuf, rows, cfg.intermediate, cfg.hidden); err != nil {
+				return err
+			}
+			if err := st.inferMod.LaunchTyped1D(stream, int(geluFn), geluGrid, 256, []fastTypedArg{
+				fastPtrArg(interBuf),
+				fastPtrArg(lr.bFF1),
+				fastIntArg(intermediateElements),
+				fastIntArg(cfg.intermediate),
+			}); err != nil {
+				return err
+			}
+			if err := matmul(interBuf, lr.wFF2, outProjBuf, rows, cfg.hidden, cfg.intermediate); err != nil {
+				return err
+			}
+			if err := st.inferMod.LaunchTyped1D(stream, int(resLnFn), uint32(rows), 256, []fastTypedArg{
+				fastPtrArg(outProjBuf),
+				fastPtrArg(lr.bFF2),
+				fastPtrArg(attnLayerBuf),
+				fastPtrArg(lr.ln2W),
+				fastPtrArg(lr.ln2B),
+				fastPtrArg(hidden),
+				fastIntArg(rows),
+				fastIntArg(cfg.hidden),
+				fastFloatArg(epsF32),
+			}); err != nil {
+				return err
+			}
 		}
-		if err := st.inferMod.LaunchTyped1D(stream, int(geluFn), geluGrid, 256, []fastTypedArg{
-			fastPtrArg(interBuf),
-			fastPtrArg(lr.bFF1),
-			fastIntArg(intermediateElements),
-			fastIntArg(cfg.intermediate),
-		}); err != nil {
-			return nil, true, err
-		}
-		if err := matmul(interBuf, lr.wFF2, outProjBuf, rows, cfg.hidden, cfg.intermediate); err != nil {
-			return nil, true, err
-		}
-		if err := st.inferMod.LaunchTyped1D(stream, int(resLnFn), uint32(rows), 256, []fastTypedArg{
-			fastPtrArg(outProjBuf),
-			fastPtrArg(lr.bFF2),
-			fastPtrArg(attnLayerBuf),
-			fastPtrArg(lr.ln2W),
-			fastPtrArg(lr.ln2B),
+
+		return st.inferMod.LaunchTyped1D(stream, int(poolFn), uint32(batch), 256, []fastTypedArg{
 			fastPtrArg(hidden),
-			fastIntArg(rows),
+			fastPtrArg(maskPtr),
+			fastPtrArg(finalBuf),
+			fastIntArg(batch),
+			fastIntArg(tokens),
 			fastIntArg(cfg.hidden),
-			fastFloatArg(epsF32),
-		}); err != nil {
-			return nil, true, err
-		}
+			fastIntArg(isCLSInt),
+		})
 	}
 
-	if err := st.inferMod.LaunchTyped1D(stream, int(poolFn), uint32(batch), 256, []fastTypedArg{
-		fastPtrArg(hidden),
-		fastPtrArg(maskPtr),
-		fastPtrArg(finalBuf),
-		fastIntArg(batch),
-		fastIntArg(tokens),
-		fastIntArg(cfg.hidden),
-		fastIntArg(isCLSInt),
-	}); err != nil {
-		return nil, true, err
+	useGraph := os.Getenv("EOS_CUDA_BERT_NO_GRAPH") != "1"
+	if useGraph {
+		if st.scratchGen != st.graphScratchGen || uint64(st.lt.workspace) != st.graphWorkspacePtr {
+			st.clearGraphs()
+			st.graphScratchGen = st.scratchGen
+			st.graphWorkspacePtr = uint64(st.lt.workspace)
+		}
+		maxSeqLen := 0
+		for _, l := range seqLens {
+			if int(l) > maxSeqLen {
+				maxSeqLen = int(l)
+			}
+		}
+		gKey := fastBERTGraphKey{
+			modelGen:  generation,
+			modelKey:  modelRes.key,
+			precision: precision,
+			batch:     batch,
+			tokens:    tokens,
+			maxSeqLen: maxSeqLen,
+			isCLS:     isCLSInt == 1,
+			eps:       epsF32,
+		}
+		if entry, ok := st.graphs[gKey]; ok && entry != nil && entry.graph != nil {
+			st.graphClock++
+			entry.lastUsed = st.graphClock
+			if err := rt.launchGraphNoSync(entry.graph); err != nil {
+				return nil, true, err
+			}
+		} else {
+			// Execute eagerly first so cuBLASLt plans are created and workspace
+			// allocations settle before capturing into a CUDA Graph.
+			if err := enqueueForward(); err != nil {
+				return nil, true, err
+			}
+			if uint64(st.lt.workspace) != st.graphWorkspacePtr {
+				st.clearGraphs()
+				st.graphWorkspacePtr = uint64(st.lt.workspace)
+			}
+			st.graphScratchGen = st.scratchGen
+			if capBeginErr := rt.beginCapture(); capBeginErr == nil {
+				capErr := enqueueForward()
+				g, endErr := rt.endCapture()
+				if capErr == nil && endErr == nil && g != nil {
+					st.putGraph(gKey, g)
+				} else if g != nil {
+					g.destroy()
+				}
+			}
+		}
+	} else {
+		if err := enqueueForward(); err != nil {
+			return nil, true, err
+		}
 	}
 
 	out := make([]float32, finalElements)

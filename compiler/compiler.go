@@ -824,58 +824,191 @@ var cudaNativeEmitter = nativeKernelEmitter{
 	dequantKernel: emitCUDADequantKernel,
 	binaryExpr:    cudaBinaryExpr,
 	normalizeBody: `
-    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (row >= rows) return;
+    /* eos:warp_per_row */
+    int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    if (row >= rows || cols <= 0) return;
     int base = row * cols;
+    const float* row_in = in0 + base;
+    float* row_out = out0 + base;
+    bool vec4 = ((cols & 3) == 0) && ((((unsigned long long)row_in) | ((unsigned long long)row_out)) & 15ull) == 0ull;
+    int vcols = cols >> 2;
     float sum = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float v = in0[base + c];
-        sum += v * v;
+    if (vec4) {
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float v = row_in[c];
+            sum += v * v;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
     }
     float norm = sqrtf(sum);
     if (norm == 0.0f) norm = 1.0f;
-    for (int c = 0; c < cols; ++c) {
-        out0[base + c] = in0[base + c] / norm;
+    float inv_norm = 1.0f / norm;
+    if (vec4) {
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        float4* out4 = reinterpret_cast<float4*>(row_out);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            v.x *= inv_norm;
+            v.y *= inv_norm;
+            v.z *= inv_norm;
+            v.w *= inv_norm;
+            out4[c] = v;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            row_out[c] = row_in[c] * inv_norm;
+        }
     }
 `,
 	layerNormBody: `
-    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (row >= rows) return;
+    /* eos:warp_per_row */
+    int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    if (row >= rows || cols <= 0) return;
     int base = row * cols;
+    const float* row_in = in0 + base;
+    float* row_out = out0 + base;
+    bool vec4 = ((cols & 3) == 0) && ((((unsigned long long)row_in) | ((unsigned long long)row_out)) & 15ull) == 0ull;
+    int vcols = cols >> 2;
     float mean = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        mean += in0[base + c];
+    if (vec4) {
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            mean += v.x + v.y + v.z + v.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            mean += row_in[c];
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mean += __shfl_xor_sync(0xffffffffu, mean, off);
     }
     mean = mean / (float)cols;
     float variance = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float centered = in0[base + c] - mean;
-        variance += centered * centered;
+    if (vec4) {
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            float d0 = v.x - mean;
+            float d1 = v.y - mean;
+            float d2 = v.z - mean;
+            float d3 = v.w - mean;
+            variance += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float centered = row_in[c] - mean;
+            variance += centered * centered;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        variance += __shfl_xor_sync(0xffffffffu, variance, off);
     }
     variance = variance / (float)cols;
     float inv_std = rsqrtf(variance + 1.0e-5f);
-    for (int c = 0; c < cols; ++c) {
-        out0[base + c] = (in0[base + c] - mean) * inv_std;
+    if (vec4) {
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        float4* out4 = reinterpret_cast<float4*>(row_out);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            v.x = (v.x - mean) * inv_std;
+            v.y = (v.y - mean) * inv_std;
+            v.z = (v.z - mean) * inv_std;
+            v.w = (v.w - mean) * inv_std;
+            out4[c] = v;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            row_out[c] = (row_in[c] - mean) * inv_std;
+        }
     }
 `,
 	softmaxBody: `
-    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (row >= rows) return;
+    /* eos:warp_per_row */
+    int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    if (row >= rows || cols <= 0) return;
     int base = row * cols;
-    float max_v = in0[base];
-    for (int c = 1; c < cols; ++c) {
-        float v = in0[base + c];
-        if (v > max_v) max_v = v;
+    const float* row_in = in0 + base;
+    float* row_out = out0 + base;
+    bool vec4 = ((cols & 3) == 0) && ((((unsigned long long)row_in) | ((unsigned long long)row_out)) & 15ull) == 0ull;
+    int vcols = cols >> 2;
+    float max_v = __int_as_float(0xff800000);
+    if (vec4) {
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            if (v.x > max_v) max_v = v.x;
+            if (v.y > max_v) max_v = v.y;
+            if (v.z > max_v) max_v = v.z;
+            if (v.w > max_v) max_v = v.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float v = row_in[c];
+            if (v > max_v) max_v = v;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, max_v, off);
+        if (other > max_v) max_v = other;
     }
     float sum = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float v = expf(in0[base + c] - max_v);
-        out0[base + c] = v;
-        sum += v;
+    if (vec4) {
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        float4* out4 = reinterpret_cast<float4*>(row_out);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            float4 e;
+            e.x = expf(v.x - max_v);
+            e.y = expf(v.y - max_v);
+            e.z = expf(v.z - max_v);
+            e.w = expf(v.w - max_v);
+            out4[c] = e;
+            sum += e.x + e.y + e.z + e.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float v = expf(row_in[c] - max_v);
+            row_out[c] = v;
+            sum += v;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
     }
     if (sum == 0.0f) sum = 1.0f;
-    for (int c = 0; c < cols; ++c) {
-        out0[base + c] = out0[base + c] / sum;
+    float inv_sum = 1.0f / sum;
+    if (vec4) {
+        float4* out4 = reinterpret_cast<float4*>(row_out);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 e = out4[c];
+            e.x *= inv_sum;
+            e.y *= inv_sum;
+            e.z *= inv_sum;
+            e.w *= inv_sum;
+            out4[c] = e;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            row_out[c] *= inv_sum;
+        }
     }
 `,
 	ropeBody: `
@@ -898,42 +1031,113 @@ var cudaNativeEmitter = nativeKernelEmitter{
 `,
 	scoreBodies: map[string]string{
 		"dot": `
-    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    /* eos:warp_per_row */
+    int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = (int)(threadIdx.x & 31);
     if (row >= rows) return;
     int base = row * cols;
+    const float* row_d = docs + base;
+    bool vec4 = ((cols & 3) == 0) && ((((unsigned long long)query) | ((unsigned long long)row_d)) & 15ull) == 0ull;
     float dot = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        dot += query[c] * docs[base + c];
+    if (vec4) {
+        int vcols = cols >> 2;
+        const float4* q4 = reinterpret_cast<const float4*>(query);
+        const float4* d4 = reinterpret_cast<const float4*>(row_d);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 q = q4[c];
+            float4 d = d4[c];
+            dot += q.x * d.x + q.y * d.y + q.z * d.z + q.w * d.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            dot += query[c] * row_d[c];
+        }
     }
-    out0[row] = dot;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+    }
+    if (lane == 0) {
+        out0[row] = dot;
+    }
 `,
 		"cosine": `
-    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    /* eos:warp_per_row */
+    int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = (int)(threadIdx.x & 31);
     if (row >= rows) return;
     int base = row * cols;
+    const float* row_d = docs + base;
+    bool vec4 = ((cols & 3) == 0) && ((((unsigned long long)query) | ((unsigned long long)row_d)) & 15ull) == 0ull;
     float dot = 0.0f;
     float query_norm = 0.0f;
     float doc_norm = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float q = query[c];
-        float d = docs[base + c];
-        dot += q * d;
-        query_norm += q * q;
-        doc_norm += d * d;
+    if (vec4) {
+        int vcols = cols >> 2;
+        const float4* q4 = reinterpret_cast<const float4*>(query);
+        const float4* d4 = reinterpret_cast<const float4*>(row_d);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 q = q4[c];
+            float4 d = d4[c];
+            dot += q.x * d.x + q.y * d.y + q.z * d.z + q.w * d.w;
+            query_norm += q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            doc_norm += d.x * d.x + d.y * d.y + d.z * d.z + d.w * d.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float q = query[c];
+            float d = row_d[c];
+            dot += q * d;
+            query_norm += q * q;
+            doc_norm += d * d;
+        }
     }
-    float denom = sqrtf(query_norm) * sqrtf(doc_norm);
-    out0[row] = denom == 0.0f ? 0.0f : dot / denom;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        query_norm += __shfl_xor_sync(0xffffffffu, query_norm, off);
+        doc_norm += __shfl_xor_sync(0xffffffffu, doc_norm, off);
+    }
+    if (lane == 0) {
+        float denom = sqrtf(query_norm) * sqrtf(doc_norm);
+        out0[row] = denom == 0.0f ? 0.0f : dot / denom;
+    }
 `,
 		"l2_distance": `
-    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    /* eos:warp_per_row */
+    int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = (int)(threadIdx.x & 31);
     if (row >= rows) return;
     int base = row * cols;
+    const float* row_d = docs + base;
+    bool vec4 = ((cols & 3) == 0) && ((((unsigned long long)query) | ((unsigned long long)row_d)) & 15ull) == 0ull;
     float dist = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float diff = query[c] - docs[base + c];
-        dist += diff * diff;
+    if (vec4) {
+        int vcols = cols >> 2;
+        const float4* q4 = reinterpret_cast<const float4*>(query);
+        const float4* d4 = reinterpret_cast<const float4*>(row_d);
+        for (int c = lane; c < vcols; c += 32) {
+            float4 q = q4[c];
+            float4 d = d4[c];
+            float x = q.x - d.x;
+            float y = q.y - d.y;
+            float z = q.z - d.z;
+            float w = q.w - d.w;
+            dist += x * x + y * y + z * z + w * w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float diff = query[c] - row_d[c];
+            dist += diff * diff;
+        }
     }
-    out0[row] = sqrtf(dist);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        dist += __shfl_xor_sync(0xffffffffu, dist, off);
+    }
+    if (lane == 0) {
+        out0[row] = sqrtf(dist);
+    }
 `,
 	},
 }
@@ -947,55 +1151,145 @@ var metalNativeEmitter = nativeKernelEmitter{
 	dequantKernel: emitMetalDequantKernel,
 	binaryExpr:    metalBinaryExpr,
 	normalizeBody: `
-    if ((int)gid >= rows) return;
-    int base = ((int)gid) * cols;
+    /* eos:warp_per_row */
+    int row = (int)(gid >> 5);
+    int lane = (int)(gid & 31);
+    if (row >= rows || cols <= 0) return;
+    int base = row * cols;
+    const device float* row_in = in0 + base;
+    device float* row_out = out0 + base;
+    bool vec4 = ((cols & 3) == 0) && ((((ulong)row_in) | ((ulong)row_out)) & 15ul) == 0ul;
+    int vcols = cols >> 2;
     float sum = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float v = in0[base + c];
-        sum += v * v;
+    if (vec4) {
+        const device float4* in4 = (const device float4*)row_in;
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float v = row_in[c];
+            sum += v * v;
+        }
     }
+    sum = simd_sum(sum);
     float norm = sqrt(sum);
     if (norm == 0.0f) norm = 1.0f;
-    for (int c = 0; c < cols; ++c) {
-        out0[base + c] = in0[base + c] / norm;
+    float inv_norm = 1.0f / norm;
+    if (vec4) {
+        const device float4* in4 = (const device float4*)row_in;
+        device float4* out4 = (device float4*)row_out;
+        for (int c = lane; c < vcols; c += 32) {
+            out4[c] = in4[c] * inv_norm;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            row_out[c] = row_in[c] * inv_norm;
+        }
     }
 `,
 	layerNormBody: `
-    if ((int)gid >= rows) return;
-    int base = ((int)gid) * cols;
+    /* eos:warp_per_row */
+    int row = (int)(gid >> 5);
+    int lane = (int)(gid & 31);
+    if (row >= rows || cols <= 0) return;
+    int base = row * cols;
+    const device float* row_in = in0 + base;
+    device float* row_out = out0 + base;
+    bool vec4 = ((cols & 3) == 0) && ((((ulong)row_in) | ((ulong)row_out)) & 15ul) == 0ul;
+    int vcols = cols >> 2;
     float mean = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        mean += in0[base + c];
+    if (vec4) {
+        const device float4* in4 = (const device float4*)row_in;
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            mean += v.x + v.y + v.z + v.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            mean += row_in[c];
+        }
     }
-    mean = mean / (float)cols;
+    mean = simd_sum(mean) / (float)cols;
     float variance = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float centered = in0[base + c] - mean;
-        variance += centered * centered;
+    if (vec4) {
+        const device float4* in4 = (const device float4*)row_in;
+        for (int c = lane; c < vcols; c += 32) {
+            float4 d = in4[c] - mean;
+            variance += d.x * d.x + d.y * d.y + d.z * d.z + d.w * d.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float centered = row_in[c] - mean;
+            variance += centered * centered;
+        }
     }
-    variance = variance / (float)cols;
+    variance = simd_sum(variance) / (float)cols;
     float inv_std = rsqrt(variance + 1.0e-5f);
-    for (int c = 0; c < cols; ++c) {
-        out0[base + c] = (in0[base + c] - mean) * inv_std;
+    if (vec4) {
+        const device float4* in4 = (const device float4*)row_in;
+        device float4* out4 = (device float4*)row_out;
+        for (int c = lane; c < vcols; c += 32) {
+            out4[c] = (in4[c] - mean) * inv_std;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            row_out[c] = (row_in[c] - mean) * inv_std;
+        }
     }
 `,
 	softmaxBody: `
-    if ((int)gid >= rows) return;
-    int base = ((int)gid) * cols;
-    float max_v = in0[base];
-    for (int c = 1; c < cols; ++c) {
-        float v = in0[base + c];
-        if (v > max_v) max_v = v;
+    /* eos:warp_per_row */
+    int row = (int)(gid >> 5);
+    int lane = (int)(gid & 31);
+    if (row >= rows || cols <= 0) return;
+    int base = row * cols;
+    const device float* row_in = in0 + base;
+    device float* row_out = out0 + base;
+    bool vec4 = ((cols & 3) == 0) && ((((ulong)row_in) | ((ulong)row_out)) & 15ul) == 0ul;
+    int vcols = cols >> 2;
+    float max_v = -INFINITY;
+    if (vec4) {
+        const device float4* in4 = (const device float4*)row_in;
+        for (int c = lane; c < vcols; c += 32) {
+            float4 v = in4[c];
+            max_v = max(max_v, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            max_v = max(max_v, row_in[c]);
+        }
     }
+    max_v = simd_max(max_v);
     float sum = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float v = exp(in0[base + c] - max_v);
-        out0[base + c] = v;
-        sum += v;
+    if (vec4) {
+        const device float4* in4 = (const device float4*)row_in;
+        device float4* out4 = (device float4*)row_out;
+        for (int c = lane; c < vcols; c += 32) {
+            float4 e = exp(in4[c] - max_v);
+            out4[c] = e;
+            sum += e.x + e.y + e.z + e.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float v = exp(row_in[c] - max_v);
+            row_out[c] = v;
+            sum += v;
+        }
     }
+    sum = simd_sum(sum);
     if (sum == 0.0f) sum = 1.0f;
-    for (int c = 0; c < cols; ++c) {
-        out0[base + c] = out0[base + c] / sum;
+    float inv_sum = 1.0f / sum;
+    if (vec4) {
+        device float4* out4 = (device float4*)row_out;
+        for (int c = lane; c < vcols; c += 32) {
+            out4[c] *= inv_sum;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            row_out[c] *= inv_sum;
+        }
     }
 `,
 	ropeBody: `
@@ -1017,39 +1311,99 @@ var metalNativeEmitter = nativeKernelEmitter{
 `,
 	scoreBodies: map[string]string{
 		"dot": `
-    if ((int)gid >= rows) return;
-    int base = ((int)gid) * cols;
+    /* eos:warp_per_row */
+    int row = (int)(gid >> 5);
+    int lane = (int)(gid & 31);
+    if (row >= rows) return;
+    int base = row * cols;
+    const device float* row_d = docs + base;
+    bool vec4 = ((cols & 3) == 0) && ((((ulong)query) | ((ulong)row_d)) & 15ul) == 0ul;
     float dot = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        dot += query[c] * docs[base + c];
+    if (vec4) {
+        int vcols = cols >> 2;
+        const device float4* q4 = (const device float4*)query;
+        const device float4* d4 = (const device float4*)row_d;
+        for (int c = lane; c < vcols; c += 32) {
+            float4 q = q4[c];
+            float4 d = d4[c];
+            dot += q.x * d.x + q.y * d.y + q.z * d.z + q.w * d.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            dot += query[c] * row_d[c];
+        }
     }
-    out0[gid] = dot;
+    dot = simd_sum(dot);
+    if (lane == 0) {
+        out0[row] = dot;
+    }
 `,
 		"cosine": `
-    if ((int)gid >= rows) return;
-    int base = ((int)gid) * cols;
+    /* eos:warp_per_row */
+    int row = (int)(gid >> 5);
+    int lane = (int)(gid & 31);
+    if (row >= rows) return;
+    int base = row * cols;
+    const device float* row_d = docs + base;
+    bool vec4 = ((cols & 3) == 0) && ((((ulong)query) | ((ulong)row_d)) & 15ul) == 0ul;
     float dot = 0.0f;
     float query_norm = 0.0f;
     float doc_norm = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float q = query[c];
-        float d = docs[base + c];
-        dot += q * d;
-        query_norm += q * q;
-        doc_norm += d * d;
+    if (vec4) {
+        int vcols = cols >> 2;
+        const device float4* q4 = (const device float4*)query;
+        const device float4* d4 = (const device float4*)row_d;
+        for (int c = lane; c < vcols; c += 32) {
+            float4 q = q4[c];
+            float4 d = d4[c];
+            dot += q.x * d.x + q.y * d.y + q.z * d.z + q.w * d.w;
+            query_norm += q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            doc_norm += d.x * d.x + d.y * d.y + d.z * d.z + d.w * d.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float q = query[c];
+            float d = row_d[c];
+            dot += q * d;
+            query_norm += q * q;
+            doc_norm += d * d;
+        }
     }
-    float denom = sqrt(query_norm) * sqrt(doc_norm);
-    out0[gid] = denom == 0.0f ? 0.0f : dot / denom;
+    dot = simd_sum(dot);
+    query_norm = simd_sum(query_norm);
+    doc_norm = simd_sum(doc_norm);
+    if (lane == 0) {
+        float denom = sqrt(query_norm) * sqrt(doc_norm);
+        out0[row] = denom == 0.0f ? 0.0f : dot / denom;
+    }
 `,
 		"l2_distance": `
-    if ((int)gid >= rows) return;
-    int base = ((int)gid) * cols;
+    /* eos:warp_per_row */
+    int row = (int)(gid >> 5);
+    int lane = (int)(gid & 31);
+    if (row >= rows) return;
+    int base = row * cols;
+    const device float* row_d = docs + base;
+    bool vec4 = ((cols & 3) == 0) && ((((ulong)query) | ((ulong)row_d)) & 15ul) == 0ul;
     float dist = 0.0f;
-    for (int c = 0; c < cols; ++c) {
-        float diff = query[c] - docs[base + c];
-        dist += diff * diff;
+    if (vec4) {
+        int vcols = cols >> 2;
+        const device float4* q4 = (const device float4*)query;
+        const device float4* d4 = (const device float4*)row_d;
+        for (int c = lane; c < vcols; c += 32) {
+            float4 diff = q4[c] - d4[c];
+            dist += diff.x * diff.x + diff.y * diff.y + diff.z * diff.z + diff.w * diff.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float diff = query[c] - row_d[c];
+            dist += diff * diff;
+        }
     }
-    out0[gid] = sqrt(dist);
+    dist = simd_sum(dist);
+    if (lane == 0) {
+        out0[row] = sqrt(dist);
+    }
 `,
 	},
 }

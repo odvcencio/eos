@@ -403,8 +403,12 @@ func mistralTCEligible(format, rows, cols, batch int) bool {
 	if os.Getenv("EOS_MISTRAL_NO_TC") == "1" {
 		return false
 	}
+	minBatch := 16
+	if format == 4 {
+		minBatch = 8
+	}
 	return (format == 1 || format == 2 || format == 3 || format == 4) &&
-		batch >= 8 && rows > 0 && cols > 0 && rows%16 == 0 && cols%64 == 0
+		batch >= minBatch && rows > 0 && cols > 0 && rows%16 == 0 && cols%64 == 0
 }
 
 func (p *MistralProjector) launchMistralTCLocked(k mistralTCKernels, wPtr, xPtr, yPtr, xhPtr uint64, format, rows, cols, batch int, multiplier float32) error {

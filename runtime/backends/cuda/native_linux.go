@@ -3657,7 +3657,14 @@ func (rt *deviceRuntime) runRowWiseKernel(deviceKernel *deviceKernel, kernel eos
 	rowsArg := C.int(rows)
 	colsArg := C.int(cols)
 	block := C.uint(firstIntValue(prog.LaunchConfig["launch_block_size"], 128))
-	grid := C.uint((rows + int(block) - 1) / int(block))
+	threads := rows
+	if strings.Contains(prog.Compiled.Source, "/* eos:warp_per_row */") {
+		if block < 32 || block%32 != 0 {
+			block = 128
+		}
+		threads = rows * 32
+	}
+	grid := C.uint((threads + int(block) - 1) / int(block))
 	if err := rt.launchTyped1D(deviceKernel.ptr, grid, block, []cudaTypedLaunchArg{
 		cudaPointerLaunchArg(inBuf), cudaPointerLaunchArg(outBuf),
 		cudaIntLaunchArg(rowsArg), cudaIntLaunchArg(colsArg),
@@ -3831,7 +3838,14 @@ func (rt *deviceRuntime) runScoreKernel(deviceKernel *deviceKernel, kernel eosar
 	rowsArg := C.int(rows)
 	colsArg := C.int(cols)
 	block := C.uint(firstIntValue(prog.LaunchConfig["launch_block_size"], 128))
-	grid := C.uint((rows + int(block) - 1) / int(block))
+	threads := rows
+	if strings.Contains(prog.Compiled.Source, "/* eos:warp_per_row */") {
+		if block < 32 || block%32 != 0 {
+			block = 128
+		}
+		threads = rows * 32
+	}
+	grid := C.uint((threads + int(block) - 1) / int(block))
 	if err := rt.launchTyped1D(deviceKernel.ptr, grid, block, []cudaTypedLaunchArg{
 		cudaPointerLaunchArg(queryBuf), cudaPointerLaunchArg(docsBuf),
 		cudaPointerLaunchArg(outBuf), cudaIntLaunchArg(rowsArg), cudaIntLaunchArg(colsArg),

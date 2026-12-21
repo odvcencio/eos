@@ -788,6 +788,101 @@ func TestRoPEKernelCUDAVariantCarriesABIMarkerAndSeqLenParam(t *testing.T) {
 	}
 }
 
+func TestCompilerWarpPerRowCodegen(t *testing.T) {
+	src := []byte(`
+kernel k_norm(x: f32[T, D]) -> f32[T, D] {
+    return normalize(x)
+}
+kernel k_rms(x: f32[T, D]) -> f32[T, D] {
+    return rmsnorm(x)
+}
+kernel k_ln(x: f32[T, D]) -> f32[T, D] {
+    return layernorm(x)
+}
+kernel k_sm(x: f32[T, D]) -> f32[T, D] {
+    return softmax(x)
+}
+kernel k_rope(x: f32[T, D]) -> f32[T, D] {
+    return rope(x)
+}
+kernel k_dot(q: f32[D], d: f32[N, D]) -> f32[N] {
+    return dot(q, d)
+}
+kernel k_cos(q: f32[D], d: f32[N, D]) -> f32[N] {
+    return cosine(q, d)
+}
+kernel k_l2(q: f32[D], d: f32[N, D]) -> f32[N] {
+    return l2_distance(q, d)
+}
+pipeline p(x: f32[T, D], q: f32[D], d: f32[N, D]) -> f32[N] {
+    let a = k_norm(x)
+    let b = k_rms(a)
+    let c = k_ln(b)
+    let e = k_sm(c)
+    let r = k_rope(e)
+    let s1 = k_dot(q, d)
+    let s2 = k_cos(q, d)
+    return k_l2(q, d)
+}
+`)
+	bundle, err := Build(src, Options{ModuleName: "warp_per_row_test"})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	wantWarp := map[string]bool{
+		"k_norm": true, "k_rms": true, "k_ln": true, "k_sm": true,
+		"k_rope": false,
+		"k_dot":  true, "k_cos": true, "k_l2": true,
+	}
+	seen := 0
+	for _, kernel := range bundle.Artifact.Kernels {
+		expect, ok := wantWarp[kernel.Name]
+		if !ok {
+			continue
+		}
+		seen++
+		var cudaSrc, metalSrc string
+		for _, v := range kernel.Variants {
+			switch v.Backend {
+			case eosartifact.BackendCUDA:
+				cudaSrc = v.Source
+			case eosartifact.BackendMetal:
+				metalSrc = v.Source
+			}
+		}
+		if cudaSrc == "" || metalSrc == "" {
+			t.Fatalf("kernel %q missing CUDA or Metal source", kernel.Name)
+		}
+		if got := strings.Contains(cudaSrc, "/* eos:warp_per_row */"); got != expect {
+			t.Fatalf("kernel %q CUDA warp_per_row marker = %v, want %v", kernel.Name, got, expect)
+		}
+		if got := strings.Contains(metalSrc, "/* eos:warp_per_row */"); got != expect {
+			t.Fatalf("kernel %q Metal warp_per_row marker = %v, want %v", kernel.Name, got, expect)
+		}
+		if expect {
+			if !strings.Contains(cudaSrc, "__shfl_xor_sync") || !strings.Contains(cudaSrc, "float4") {
+				t.Fatalf("kernel %q CUDA missing warp shuffle or float4 path", kernel.Name)
+			}
+			if strings.Contains(cudaSrc, "__shared__") {
+				t.Fatalf("kernel %q CUDA must not use shared memory", kernel.Name)
+			}
+			if (!strings.Contains(metalSrc, "simd_sum") && !strings.Contains(metalSrc, "simd_max")) || !strings.Contains(metalSrc, "float4") {
+				t.Fatalf("kernel %q Metal missing simd reduction or float4 path", kernel.Name)
+			}
+			if strings.Contains(metalSrc, "threadgroup ") {
+				t.Fatalf("kernel %q Metal must not use threadgroup shared memory", kernel.Name)
+			}
+		} else {
+			if !strings.Contains(cudaSrc, "row % seq_len") || !strings.Contains(metalSrc, "seq_len") {
+				t.Fatalf("kernel %q must preserve seq_len modulo for rope", kernel.Name)
+			}
+		}
+	}
+	if seen != len(wantWarp) {
+		t.Fatalf("saw %d kernels, want %d", seen, len(wantWarp))
+	}
+}
+
 func TestBuildTinyScoreSource(t *testing.T) {
 	src := []byte(sourceForPreset(PresetTinyScore))
 

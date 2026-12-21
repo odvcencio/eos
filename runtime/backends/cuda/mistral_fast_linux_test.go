@@ -172,8 +172,8 @@ func TestMistralFastParity(t *testing.T) {
 				t.Fatalf("MatMul fmt=%d shape=%v: %v", format, shape, err)
 			}
 			tolAbs, tolRel := 1e-4, 1e-6
-			if (format == 1 || format == 2 || format == 3 || format == 4) && shape.rows%16 == 0 && shape.cols%64 == 0 {
-				// Tensor Core FP16/BF16 activation rounding vs FP64 reference.
+			if format == 4 && shape.rows%16 == 0 && shape.cols%64 == 0 {
+				// Tensor Core FP16 activation rounding vs FP64 reference (MXFP4 is TC-eligible at B=8).
 				tolAbs, tolRel = 2e-2, 1.5e-2
 			}
 			for b := 0; b < batch; b++ {
@@ -290,6 +290,26 @@ func TestMistralTensorCoreParityAndBench(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Verify tightened dense TC eligibility gate: BF16/FP16/NVFP4 require B>=16, MXFP4 allows B>=8.
+	t.Setenv("EOS_MISTRAL_NO_TC", "0")
+	for _, fmtID := range []int{1, 2, 3} {
+		if mistralTCEligible(fmtID, 128, 256, 8) {
+			t.Fatalf("fmt=%d must not be TC-eligible at batch=8", fmtID)
+		}
+		if mistralTCEligible(fmtID, 128, 256, 15) {
+			t.Fatalf("fmt=%d must not be TC-eligible at batch=15", fmtID)
+		}
+		if !mistralTCEligible(fmtID, 128, 256, 16) {
+			t.Fatalf("fmt=%d must be TC-eligible at batch=16", fmtID)
+		}
+	}
+	if mistralTCEligible(4, 128, 256, 7) {
+		t.Fatal("MXFP4 (fmt=4) must not be TC-eligible at batch=7")
+	}
+	if !mistralTCEligible(4, 128, 256, 8) {
+		t.Fatal("MXFP4 (fmt=4) must be TC-eligible at batch=8")
+	}
+
 	// Verify parity across odd aligned shapes and batches 8, 16, 64 for BF16/FP16/NVFP4/MXFP4.
 	for _, shape := range []struct{ rows, cols int }{{16, 64}, {48, 128}, {128, 256}} {
 		for _, format := range []int{1, 2, 3, 4} {
