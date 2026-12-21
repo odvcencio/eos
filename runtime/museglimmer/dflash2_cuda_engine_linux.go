@@ -469,6 +469,384 @@ type dflash2CUDAEngine struct {
 	graphCaptures   uint64
 	smMajor         int
 	smMinor         int
+
+	// Multi-slot KV ring & scratch state (enabled via EnableMultiSlot).
+	maxSlots    int
+	slotCtxLen  []int
+	actBatchCap int
+	msOps       *dfMultiSlotOps
+	dCtxMeta    uint64
+	dDraftMeta  uint64
+	dMask       uint64
+	dAnchors    uint64
+	maskSet     bool
+}
+
+type dfMultiSlotOps struct {
+	module            uintptr
+	kCacheF16Slots    uintptr
+	kNormRoPEBlkSlots uintptr
+	attentionCtxSlots uintptr
+	convSlots         uintptr
+	prepareBlockMulti uintptr
+	gatherDraftRows   uintptr
+}
+
+const dflash2MultiSlotSource = `
+__device__ __forceinline__ unsigned short dfms_f32_to_f16(float x) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+__device__ __forceinline__ float dfms_f16_to_f32(unsigned short h) {
+    float x;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(h));
+    return x;
+}
+
+__device__ __forceinline__ float dfms_warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+// Appends nNew context rows into arbitrary (slotIdx, ctxPos) pairs using
+// ctxMeta[2*row] = slotIdx, ctxMeta[2*row+1] = ctxPos.
+extern "C" __global__ __launch_bounds__(128) void dflash_k_norm_rope_cache_f16_slots(
+    const float* __restrict__ kIn,
+    const float* __restrict__ vIn,
+    const float* __restrict__ kNorm,
+    unsigned short* __restrict__ kCache,
+    unsigned short* __restrict__ vCache,
+    const unsigned int* __restrict__ ctxMeta,
+    int nKV, int headDim, float eps, float ropeTheta,
+    int nNew, int window)
+{
+    const int kvh = blockIdx.x;
+    const int row = blockIdx.y;
+    if (kvh >= nKV || row >= nNew || headDim <= 0 || headDim > 256 || window <= 0) return;
+
+    const int slotIdx = (int)ctxMeta[2 * row];
+    const int pos = (int)ctxMeta[2 * row + 1];
+    const int ringSlot = pos % window;
+    const int t = threadIdx.x;
+    const int half = headDim >> 1;
+    const size_t inOff = ((size_t)row * nKV + kvh) * headDim;
+    const size_t outOff = (((size_t)slotIdx * window + ringSlot) * nKV + kvh) * headDim;
+    const float* kSrc = kIn + inOff;
+    const float* vSrc = vIn + inOff;
+    unsigned short* kDst = kCache + outOff;
+    unsigned short* vDst = vCache + outOff;
+
+    __shared__ float smK[256];
+    __shared__ float smRed[128];
+
+    float sq = 0.0f;
+    for (int i = t; i < headDim; i += 128) {
+        const float val = kSrc[i];
+        sq = fmaf(val, val, sq);
+    }
+    smRed[t] = sq;
+    __syncthreads();
+    #pragma unroll
+    for (int s = 64; s > 0; s >>= 1) {
+        if (t < s) smRed[t] += smRed[t + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smRed[0] / (float)headDim + eps);
+    for (int i = t; i < headDim; i += 128) {
+        smK[i] = kSrc[i] * inv * kNorm[i];
+    }
+    __syncthreads();
+    for (int i = t; i < half; i += 128) {
+        const float ang = (float)pos * powf(ropeTheta, -(float)i / (float)half);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        const float u = smK[i];
+        const float w = smK[i + half];
+        kDst[i] = dfms_f32_to_f16(cs * u - sn * w);
+        kDst[i + half] = dfms_f32_to_f16(sn * u + cs * w);
+    }
+    for (int i = t; i < headDim; i += 128) {
+        vDst[i] = dfms_f32_to_f16(vSrc[i]);
+    }
+}
+
+// Per-slot K norm + split-half RoPE: pos = draftMeta[2*s + 1] + localRow.
+extern "C" __global__ __launch_bounds__(128) void dflash_k_norm_rope_blk_slots_f32(
+    float* __restrict__ kBlk,
+    const float* __restrict__ kNorm,
+    const unsigned int* __restrict__ draftMeta,
+    int nKV, int headDim, float eps, float ropeTheta,
+    int blk, int totalBatch)
+{
+    const int kvh = blockIdx.x;
+    const int row = blockIdx.y;
+    if (kvh >= nKV || row >= totalBatch || blk <= 0 || headDim <= 0 || headDim > 256) return;
+
+    const int s = row / blk;
+    const int localRow = row - s * blk;
+    const int totalCtx = (int)draftMeta[2 * s + 1];
+    const int pos = totalCtx + localRow;
+    const int t = threadIdx.x;
+    const int half = headDim >> 1;
+    float* kp = kBlk + ((size_t)row * nKV + kvh) * headDim;
+
+    __shared__ float smK[256];
+    __shared__ float smRed[128];
+
+    float sq = 0.0f;
+    for (int i = t; i < headDim; i += 128) {
+        const float val = kp[i];
+        sq = fmaf(val, val, sq);
+    }
+    smRed[t] = sq;
+    __syncthreads();
+    #pragma unroll
+    for (int st = 64; st > 0; st >>= 1) {
+        if (t < st) smRed[t] += smRed[t + st];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smRed[0] / (float)headDim + eps);
+    for (int i = t; i < headDim; i += 128) {
+        smK[i] = kp[i] * inv * kNorm[i];
+    }
+    __syncthreads();
+    for (int i = t; i < half; i += 128) {
+        const float ang = (float)pos * powf(ropeTheta, -(float)i / (float)half);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        const float u = smK[i];
+        const float w = smK[i + half];
+        kp[i] = cs * u - sn * w;
+        kp[i + half] = sn * u + cs * w;
+    }
+}
+
+// Multi-slot online-softmax non-causal GQA (strictly isolated per slot).
+extern "C" __global__ __launch_bounds__(128) void dflash_noncausal_gqa_ctx_slots_f32(
+    const float* __restrict__ q,
+    const unsigned short* __restrict__ kCache,
+    const unsigned short* __restrict__ vCache,
+    const float* __restrict__ kBlk,
+    const float* __restrict__ vBlk,
+    const float* __restrict__ qNorm,
+    const unsigned int* __restrict__ draftMeta,
+    float* __restrict__ out,
+    int nQ, int nKV, int headDim, float eps, float ropeTheta,
+    int window, int blk, int totalBatch)
+{
+    const int head = blockIdx.x;
+    const int qRow = blockIdx.y;
+    if (head >= nQ || qRow >= totalBatch || totalBatch <= 0 || totalBatch > 16 || blk <= 0 || blk > 16 || headDim <= 0 || headDim > 256 || window <= 0) return;
+
+    const int s = qRow / blk;
+    const int localRow = qRow - s * blk;
+    const int slotIdx = (int)draftMeta[2 * s];
+    const int totalCtx = (int)draftMeta[2 * s + 1];
+
+    const int group = nQ / nKV;
+    const int kvHead = head / group;
+    const int half = headDim >> 1;
+    const int t = threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int qPos = totalCtx + localRow;
+    const float scale = rsqrtf((float)headDim);
+
+    __shared__ float smQ[256];
+    __shared__ float smRed[4];
+
+    const float* qSrc = q + ((size_t)qRow * nQ + head) * headDim;
+    float qSq = 0.0f;
+    for (int i = t; i < headDim; i += 128) {
+        const float val = qSrc[i];
+        qSq = fmaf(val, val, qSq);
+    }
+    qSq = dfms_warp_sum(qSq);
+    if (lane == 0) smRed[warp] = qSq;
+    __syncthreads();
+    if (t == 0) smRed[0] = rsqrtf((smRed[0] + smRed[1] + smRed[2] + smRed[3]) / (float)headDim + eps);
+    __syncthreads();
+    const float qInv = smRed[0];
+    for (int i = t; i < headDim; i += 128) {
+        smQ[i] = qSrc[i] * qInv * qNorm[i];
+    }
+    __syncthreads();
+    for (int i = t; i < half; i += 128) {
+        const float ang = (float)qPos * powf(ropeTheta, -(float)i / (float)half);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        const float u = smQ[i];
+        const float w = smQ[i + half];
+        smQ[i] = cs * u - sn * w;
+        smQ[i + half] = sn * u + cs * w;
+    }
+    __syncthreads();
+
+    float m = -3.402823466e+38f;
+    float l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    const bool has0 = (t < headDim);
+    const bool has1 = (t + 128 < headDim);
+
+    const int activeCtx = min(totalCtx, window);
+    const int startPos = totalCtx - activeCtx;
+    const size_t slotBase = (size_t)slotIdx * window;
+    for (int p = startPos; p < totalCtx; p++) {
+        if (qPos - p >= window) continue;
+        const int ringSlot = p % window;
+        const size_t kvOff = ((slotBase + ringSlot) * nKV + kvHead) * headDim;
+        const unsigned short* kPtr = kCache + kvOff;
+        const unsigned short* vPtr = vCache + kvOff;
+        float dot = 0.0f;
+        if (has0) dot = fmaf(smQ[t], dfms_f16_to_f32(kPtr[t]), dot);
+        if (has1) dot = fmaf(smQ[t + 128], dfms_f16_to_f32(kPtr[t + 128]), dot);
+        dot = dfms_warp_sum(dot);
+        if (lane == 0) smRed[warp] = dot;
+        __syncthreads();
+        const float sc = (smRed[0] + smRed[1] + smRed[2] + smRed[3]) * scale;
+        const float newM = fmaxf(m, sc);
+        const float alpha = expf(m - newM);
+        const float beta = expf(sc - newM);
+        l = l * alpha + beta;
+        if (has0) acc0 = fmaf(acc0, alpha, beta * dfms_f16_to_f32(vPtr[t]));
+        if (has1) acc1 = fmaf(acc1, alpha, beta * dfms_f16_to_f32(vPtr[t + 128]));
+        m = newM;
+        __syncthreads();
+    }
+
+    const int blkStart = s * blk;
+    for (int kb = 0; kb < blk; kb++) {
+        const size_t kvOff = ((size_t)(blkStart + kb) * nKV + kvHead) * headDim;
+        const float* kPtr = kBlk + kvOff;
+        const float* vPtr = vBlk + kvOff;
+        float dot = 0.0f;
+        if (has0) dot = fmaf(smQ[t], kPtr[t], dot);
+        if (has1) dot = fmaf(smQ[t + 128], kPtr[t + 128], dot);
+        dot = dfms_warp_sum(dot);
+        if (lane == 0) smRed[warp] = dot;
+        __syncthreads();
+        const float sc = (smRed[0] + smRed[1] + smRed[2] + smRed[3]) * scale;
+        const float newM = fmaxf(m, sc);
+        const float alpha = expf(m - newM);
+        const float beta = expf(sc - newM);
+        l = l * alpha + beta;
+        if (has0) acc0 = fmaf(acc0, alpha, beta * vPtr[t]);
+        if (has1) acc1 = fmaf(acc1, alpha, beta * vPtr[t + 128]);
+        m = newM;
+        __syncthreads();
+    }
+
+    const float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float* dst = out + ((size_t)qRow * nQ + head) * headDim;
+    if (has0) dst[t] = acc0 * invL;
+    if (has1) dst[t + 128] = acc1 * invL;
+}
+
+// Multi-slot dynamic grouped causal convolution clamped strictly to [s*blk .. (s+1)*blk).
+extern "C" __global__ void dflash_dynamic_conv_slots_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ base,
+    const float* __restrict__ delta,
+    float* __restrict__ out,
+    int hidden, int groupSize, int kernelSize, int side, int batch, int blkSize)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = hidden * batch;
+    if (i >= n || blkSize <= 0) return;
+    const int pos = i / hidden;
+    const int ch = i - pos * hidden;
+    const int localPos = pos % blkSize;
+    const int nGroups = hidden / groupSize;
+    const int deltaStride = 2 * kernelSize * nGroups;
+    const int grp = ch / groupSize;
+    float acc = 0.0f;
+    for (int lag = 0; lag < kernelSize && lag <= localPos; lag++) {
+        const int tap = side * kernelSize + lag;
+        const float coeff = base[(size_t)tap * hidden + ch] + delta[(size_t)pos * deltaStride + tap * nGroups + grp];
+        acc = fmaf(x[(size_t)(pos - lag) * hidden + ch], coeff, acc);
+    }
+    out[i] = acc;
+}
+
+// Prepares dBlockX [S*blk, hidden] from contiguous anchors [S, hidden] and shared mask [hidden].
+extern "C" __global__ __launch_bounds__(256) void dflash_prepare_block_multi_f32(
+    const float* __restrict__ anchors,
+    const float* __restrict__ mask,
+    float* __restrict__ blockX,
+    int hidden, int numSlots, int blk)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = numSlots * blk * hidden;
+    if (i >= total || blk <= 0) return;
+    const int row = i / hidden;
+    const int c = i - row * hidden;
+    const int s = row / blk;
+    const int localRow = row - s * blk;
+    blockX[i] = (localRow == 0) ? anchors[(size_t)s * hidden + c] : mask[c];
+}
+
+// Compacts draft-only rows [S*count, hidden] (skipping row 0 anchor of each slot).
+extern "C" __global__ __launch_bounds__(256) void dflash_gather_draft_rows_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int hidden, int numSlots, int count)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = numSlots * count * hidden;
+    if (i >= total || count <= 0) return;
+    const int outRow = i / hidden;
+    const int c = i - outRow * hidden;
+    const int s = outRow / count;
+    const int d = outRow - s * count;
+    const int inRow = s * (count + 1) + 1 + d;
+    dst[i] = src[(size_t)inRow * hidden + c];
+}
+`
+
+func compileDFlash2MultiSlotOps(d nvfp4Driver, smMajor, smMinor int) (*dfMultiSlotOps, error) {
+	ptx, err := compileNVRTCSourceToPTX(dflash2MultiSlotSource, "dflash2_multislot.cu", smMajor, smMinor)
+	if err != nil {
+		return nil, err
+	}
+	o := &dfMultiSlotOps{}
+	if err := cudaErr("cuModuleLoadData(dflash2_multislot)", d.load(&o.module, unsafe.Pointer(&ptx[0]))); err != nil {
+		return nil, err
+	}
+	runtime.KeepAlive(ptx)
+	for _, spec := range []struct {
+		n string
+		p *uintptr
+	}{
+		{"dflash_k_norm_rope_cache_f16_slots", &o.kCacheF16Slots},
+		{"dflash_k_norm_rope_blk_slots_f32", &o.kNormRoPEBlkSlots},
+		{"dflash_noncausal_gqa_ctx_slots_f32", &o.attentionCtxSlots},
+		{"dflash_dynamic_conv_slots_f32", &o.convSlots},
+		{"dflash_prepare_block_multi_f32", &o.prepareBlockMulti},
+		{"dflash_gather_draft_rows_f32", &o.gatherDraftRows},
+	} {
+		name := append([]byte(spec.n), 0)
+		if err := cudaErr("cuModuleGetFunction("+spec.n+")", d.fn(spec.p, o.module, &name[0])); err != nil {
+			o.close(d)
+			return nil, err
+		}
+		runtime.KeepAlive(name)
+	}
+	return o, nil
+}
+
+func (o *dfMultiSlotOps) close(d nvfp4Driver) {
+	if o == nil {
+		return
+	}
+	if o.module != 0 && d.unload != nil {
+		_ = d.unload(o.module)
+		o.module = 0
+	}
 }
 
 func dfAlign256(n int) int { return (n + 255) &^ 255 }
@@ -969,6 +1347,8 @@ func newDFlash2CUDAEngineWithStage(d nvfp4Driver, info CUDAHardwareInfo, drafter
 	g.topIHost = make([]int32, B*g.topK)
 	g.smMajor = info.SMMajor
 	g.smMinor = info.SMMinor
+	g.maxSlots = 1
+	g.actBatchCap = B
 	if g.mode == "gpu" && g.d.hasGraphs && os.Getenv("EOS_DFLASH2_NO_GRAPH") != "1" {
 		if gops, gerr := compileDFlash2GraphOps(g.d, info); gerr == nil {
 			var statePtr uint64
@@ -1161,6 +1541,9 @@ func (g *dflash2CUDAEngine) ResetContext() {
 	}
 	_ = g.SyncPrestage()
 	g.ctxLen = 0
+	if len(g.slotCtxLen) > 0 {
+		g.slotCtxLen[0] = 0
+	}
 }
 
 func (g *dflash2CUDAEngine) TruncateContext(n int) {
@@ -1173,6 +1556,9 @@ func (g *dflash2CUDAEngine) TruncateContext(n int) {
 	}
 	if n < g.ctxLen {
 		g.ctxLen = n
+	}
+	if len(g.slotCtxLen) > 0 {
+		g.slotCtxLen[0] = g.ctxLen
 	}
 }
 
@@ -2090,6 +2476,10 @@ func (g *dflash2CUDAEngine) draftBatchGraph(anchor, mask []float32, dTaps uint64
 }
 
 func (g *dflash2CUDAEngine) selectDraftTokensCPU(count, prevTok int, outputMultiplier, softcap float32) []int {
+	return g.selectDraftTokensCPUAt(0, count, prevTok, outputMultiplier, softcap)
+}
+
+func (g *dflash2CUDAEngine) selectDraftTokensCPUAt(rowOff, count, prevTok int, outputMultiplier, softcap float32) []int {
 	mult := outputMultiplier
 	if mult == 0 {
 		mult = 1
@@ -2097,19 +2487,20 @@ func (g *dflash2CUDAEngine) selectDraftTokensCPU(count, prevTok int, outputMulti
 	draft := make([]int, 0, count)
 	prev := prevTok
 	for pos := 0; pos < count; pos++ {
+		p := rowOff + pos
 		bestID, bestScore := -1, float32(math.Inf(-1))
 		var pred []float32
 		var z []float32
 		if g.rank > 0 && len(g.predBook) == g.vocab*g.rank && len(g.succBook) == g.vocab*g.rank {
 			pred = g.predBook[prev*g.rank : (prev+1)*g.rank]
-			z = g.zHost[pos*g.rank : (pos+1)*g.rank]
+			z = g.zHost[p*g.rank : (p+1)*g.rank]
 		}
 		for j := 0; j < g.topK; j++ {
-			id := int(g.topIHost[pos*g.topK+j])
+			id := int(g.topIHost[p*g.topK+j])
 			if id < 0 || id >= g.vocab {
 				continue
 			}
-			s := g.topVHost[pos*g.topK+j] * mult
+			s := g.topVHost[p*g.topK+j] * mult
 			if softcap > 0 {
 				s = softcap * float32(math.Tanh(float64(s/softcap)))
 			}
@@ -2527,6 +2918,791 @@ func (g *dflash2CUDAEngine) draftBatchInner(anchor, mask []float32, nNewReq int,
 	return draft, nil
 }
 
+func (g *dflash2CUDAEngine) replaceDev(dst *uint64, oldBytes, newBytes int) error {
+	if *dst != 0 && g.d.free != nil {
+		_ = g.d.free(*dst)
+		*dst = 0
+		if g.gpuBytes >= uint64(oldBytes) {
+			g.gpuBytes -= uint64(oldBytes)
+		}
+	}
+	return g.allocDev(dst, newBytes)
+}
+
+func (g *dflash2CUDAEngine) EnableMultiSlot(maxSlots int) error {
+	if g == nil || g.ops == nil {
+		return fmt.Errorf("dflash2 cuda: engine closed")
+	}
+	if os.Getenv("EOS_DFLASH2_NO_MULTISLOT") == "1" {
+		return fmt.Errorf("dflash2 cuda: multi-slot disabled by EOS_DFLASH2_NO_MULTISLOT=1")
+	}
+	if maxSlots < 1 {
+		return fmt.Errorf("dflash2 cuda: maxSlots %d < 1", maxSlots)
+	}
+	if g.maxSlots == maxSlots && g.msOps != nil && len(g.slotCtxLen) == maxSlots {
+		return nil
+	}
+	if err := g.syncActiveStream("dflash2 enable multislot sync"); err != nil {
+		return err
+	}
+
+	// Check live free VRAM before reallocating KV rings & activations.
+	oldSlots := max(1, g.maxSlots)
+	oldCacheBytes := oldSlots * g.ctxWindow * g.kvDim * 2
+	newCacheBytes := maxSlots * g.ctxWindow * g.kvDim * 2
+	var extraBytes uint64
+	if newCacheBytes > oldCacheBytes {
+		extraBytes += uint64(len(g.layers)*2) * uint64(newCacheBytes-oldCacheBytes)
+	}
+	const msB = 16
+	h, inter, qd, kvd := g.hidden, g.inter, g.qDim, g.kvDim
+	if g.actBatchCap < msB {
+		grow := uint64(msB - g.actBatchCap)
+		perRow := uint64((3*h + g.convOutDim + h + 2*qd + 2*kvd + 2*inter + max(1, g.rank) + 2*g.lmBlocks*g.topK + 2*g.topK) * 4)
+		extraBytes += grow * perRow
+	}
+	extraBytes += uint64((g.maxIngest*2 + msB*2 + h + msB*h) * 4)
+	if g.d.memInfo != nil {
+		var freeB, totalB uintptr
+		if g.d.memInfo(&freeB, &totalB) == 0 {
+			const safetyMargin = uint64(256 << 20)
+			if uint64(freeB) < extraBytes+safetyMargin {
+				return fmt.Errorf("dflash2 cuda: insufficient VRAM for %d slots (need %.1f MiB + 256 MiB margin, free %.1f MiB)",
+					maxSlots, float64(extraBytes)/(1024*1024), float64(freeB)/(1024*1024))
+			}
+		}
+	}
+
+	if g.msOps == nil {
+		msOps, err := compileDFlash2MultiSlotOps(g.d, g.smMajor, g.smMinor)
+		if err != nil {
+			return err
+		}
+		g.msOps = msOps
+	}
+
+	// Invalidate captured single-slot CUDA graphs because KV/activation pointers will move.
+	for k, exec := range g.graphs {
+		if exec != 0 && g.d.graphExecDest != nil {
+			_ = g.d.graphExecDest(exec)
+		}
+		delete(g.graphs, k)
+	}
+
+	for li := range g.layers {
+		if err := g.replaceDev(&g.layers[li].kCache, oldCacheBytes, newCacheBytes); err != nil {
+			return err
+		}
+		if err := g.replaceDev(&g.layers[li].vCache, oldCacheBytes, newCacheBytes); err != nil {
+			return err
+		}
+	}
+
+	if g.actBatchCap < msB {
+		B := g.actBatchCap
+		for _, spec := range []struct {
+			dst  *uint64
+			oldN int
+			newN int
+		}{
+			{&g.dBlockX, B * h * 4, msB * h * 4},
+			{&g.dNormY, B * h * 4, msB * h * 4},
+			{&g.dDelta, B * g.convOutDim * 4, msB * g.convOutDim * 4},
+			{&g.dConvOut, B * h * 4, msB * h * 4},
+			{&g.dKVIn, (B + 1) * h * 4, (msB + 1) * h * 4},
+			{&g.dQ, B * qd * 4, msB * qd * 4},
+			{&g.dK, (B + 1) * kvd * 4, (msB + 1) * kvd * 4},
+			{&g.dV, (B + 1) * kvd * 4, (msB + 1) * kvd * 4},
+			{&g.dAttn, B * qd * 4, msB * qd * 4},
+			{&g.dO, B * h * 4, msB * h * 4},
+			{&g.dGate, B * inter * 4, msB * inter * 4},
+			{&g.dUp, B * inter * 4, msB * inter * 4},
+			{&g.dDown, B * h * 4, msB * h * 4},
+			{&g.dZ, max(1, g.rank) * B * 4, max(1, g.rank) * msB * 4},
+			{&g.dTopS1Vals, B * g.lmBlocks * g.topK * 4, msB * g.lmBlocks * g.topK * 4},
+			{&g.dTopS1IDs, B * g.lmBlocks * g.topK * 4, msB * g.lmBlocks * g.topK * 4},
+			{&g.dTopVals, B * g.topK * 4, msB * g.topK * 4},
+			{&g.dTopIDs, B * g.topK * 4, msB * g.topK * 4},
+		} {
+			if err := g.replaceDev(spec.dst, spec.oldN, spec.newN); err != nil {
+				return err
+			}
+		}
+		g.actBatchCap = msB
+	}
+	if g.dCtxMeta == 0 {
+		if err := g.allocDev(&g.dCtxMeta, g.maxIngest*2*4); err != nil {
+			return err
+		}
+	}
+	if g.dDraftMeta == 0 {
+		if err := g.allocDev(&g.dDraftMeta, msB*2*4); err != nil {
+			return err
+		}
+	}
+	if g.dMask == 0 {
+		if err := g.allocDev(&g.dMask, h*4); err != nil {
+			return err
+		}
+	}
+	if g.dAnchors == 0 {
+		if err := g.allocDev(&g.dAnchors, msB*h*4); err != nil {
+			return err
+		}
+	}
+	if len(g.blockHost) < msB*h {
+		g.blockHost = make([]float32, msB*h)
+	}
+	if len(g.zHost) < max(1, g.rank)*msB {
+		g.zHost = make([]float32, max(1, g.rank)*msB)
+	}
+	if len(g.topVHost) < msB*g.topK {
+		g.topVHost = make([]float32, msB*g.topK)
+	}
+	if len(g.topIHost) < msB*g.topK {
+		g.topIHost = make([]int32, msB*g.topK)
+	}
+	g.maxSlots = maxSlots
+	g.slotCtxLen = make([]int, maxSlots)
+	g.ctxLen = 0
+	return nil
+}
+
+func (g *dflash2CUDAEngine) MaxSlots() int {
+	if g == nil {
+		return 0
+	}
+	if g.maxSlots <= 0 {
+		return 1
+	}
+	return g.maxSlots
+}
+
+func (g *dflash2CUDAEngine) ResetSlotContext(slot int) {
+	if g == nil || slot < 0 || slot >= g.MaxSlots() {
+		return
+	}
+	if slot == 0 {
+		g.ResetContext()
+		return
+	}
+	_ = g.SyncPrestage()
+	if slot < len(g.slotCtxLen) {
+		g.slotCtxLen[slot] = 0
+	}
+}
+
+func (g *dflash2CUDAEngine) TruncateSlotContext(slot, n int) {
+	if g == nil || slot < 0 || slot >= g.MaxSlots() {
+		return
+	}
+	if slot == 0 {
+		g.TruncateContext(n)
+		return
+	}
+	_ = g.SyncPrestage()
+	if n < 0 {
+		n = 0
+	}
+	if slot < len(g.slotCtxLen) && n < g.slotCtxLen[slot] {
+		g.slotCtxLen[slot] = n
+	}
+}
+
+func (g *dflash2CUDAEngine) SlotContextLen(slot int) int {
+	if g == nil || slot < 0 || slot >= g.MaxSlots() {
+		return 0
+	}
+	if slot == 0 {
+		return g.ctxLen
+	}
+	if slot < len(g.slotCtxLen) {
+		return g.slotCtxLen[slot]
+	}
+	return 0
+}
+
+func (g *dflash2CUDAEngine) SetMask(mask []float32) {
+	if g == nil || g.ops == nil || len(mask) != g.hidden {
+		return
+	}
+	if g.dMask == 0 {
+		if err := g.allocDev(&g.dMask, g.hidden*4); err != nil {
+			return
+		}
+	}
+	if err := g.htoDF32(g.dMask, mask); err != nil {
+		return
+	}
+	_ = g.syncActiveStream("dflash2 setMask sync")
+	g.maskSet = true
+}
+
+func (g *dflash2CUDAEngine) CopySlotContext(dstSlot, srcSlot, prefixLen int) error {
+	if g == nil || g.ops == nil {
+		return fmt.Errorf("dflash2 cuda: engine closed")
+	}
+	if g.msOps == nil || len(g.slotCtxLen) == 0 {
+		return fmt.Errorf("dflash2 cuda: multi-slot not enabled")
+	}
+	if srcSlot < 0 || srcSlot >= g.maxSlots || dstSlot < 0 || dstSlot >= g.maxSlots {
+		return fmt.Errorf("dflash2 cuda: slot out of range (dst=%d src=%d max=%d)", dstSlot, srcSlot, g.maxSlots)
+	}
+	srcLen := g.SlotContextLen(srcSlot)
+	if prefixLen < 0 || prefixLen > srcLen {
+		return fmt.Errorf("dflash2 cuda: invalid prefixLen %d (srcLen=%d)", prefixLen, srcLen)
+	}
+	if dstSlot == srcSlot {
+		g.TruncateSlotContext(dstSlot, prefixLen)
+		return nil
+	}
+	if prefixLen == 0 {
+		g.slotCtxLen[dstSlot] = 0
+		if dstSlot == 0 {
+			g.ctxLen = 0
+		}
+		return nil
+	}
+	active := min(prefixLen, g.ctxWindow)
+	startPos := prefixLen - active
+	if srcLen > g.ctxWindow && prefixLen < srcLen && startPos < srcLen-g.ctxWindow {
+		return fmt.Errorf("dflash2 cuda: prefixLen %d already evicted from ring (srcLen=%d window=%d)", prefixLen, srcLen, g.ctxWindow)
+	}
+	startIdx := startPos % g.ctxWindow
+	first := min(active, g.ctxWindow-startIdx)
+	second := active - first
+
+	rowBytes := uint64(g.kvDim * 2)
+	slotStride := uint64(g.ctxWindow) * rowBytes
+	srcBase := uint64(srcSlot) * slotStride
+	dstBase := uint64(dstSlot) * slotStride
+	st := g.activeStream()
+	copySeg := func(dst, src uint64, n uintptr) error {
+		if st != 0 && g.d.dtoDAsync != nil {
+			return cudaErr("dflash2 copy slot async", g.d.dtoDAsync(dst, src, n, st))
+		}
+		if g.d.dtoD == nil {
+			return fmt.Errorf("dflash2 cuda: cuMemcpyDtoD_v2 unavailable")
+		}
+		return cudaErr("dflash2 copy slot", g.d.dtoD(dst, src, n))
+	}
+	for li := range g.layers {
+		kc := g.layers[li].kCache
+		vc := g.layers[li].vCache
+		if first > 0 {
+			off := uint64(startIdx) * rowBytes
+			n := uintptr(uint64(first) * rowBytes)
+			if err := copySeg(dstBase+kc+off, srcBase+kc+off, n); err != nil {
+				return err
+			}
+			if err := copySeg(dstBase+vc+off, srcBase+vc+off, n); err != nil {
+				return err
+			}
+		}
+		if second > 0 {
+			n := uintptr(uint64(second) * rowBytes)
+			if err := copySeg(dstBase+kc, srcBase+kc, n); err != nil {
+				return err
+			}
+			if err := copySeg(dstBase+vc, srcBase+vc, n); err != nil {
+				return err
+			}
+		}
+	}
+	if err := g.syncActiveStream("dflash2 copy slot sync"); err != nil {
+		return err
+	}
+	g.slotCtxLen[dstSlot] = prefixLen
+	if dstSlot == 0 {
+		g.ctxLen = prefixLen
+	}
+	return nil
+}
+
+func (g *dflash2CUDAEngine) IngestSlotContext(slot int, tapsByRow [][][]float32) error {
+	if g == nil || g.ops == nil {
+		return fmt.Errorf("dflash2 cuda: engine closed")
+	}
+	if slot == 0 {
+		if err := g.IngestContext(tapsByRow); err != nil {
+			return err
+		}
+		if len(g.slotCtxLen) > 0 {
+			g.slotCtxLen[0] = g.ctxLen
+		}
+		return nil
+	}
+	if g.msOps == nil || slot < 0 || slot >= g.maxSlots {
+		return fmt.Errorf("dflash2 cuda: slot %d out of range [0,%d)", slot, g.MaxSlots())
+	}
+	if len(tapsByRow) == 0 {
+		return nil
+	}
+	if len(tapsByRow) > g.ctxWindow {
+		g.slotCtxLen[slot] += len(tapsByRow) - g.ctxWindow
+		tapsByRow = tapsByRow[len(tapsByRow)-g.ctxWindow:]
+	}
+	slotOffBytes := uint64(slot) * uint64(g.ctxWindow) * uint64(g.kvDim) * 2
+	nkv32, hd32, win32 := int32(g.nKV), int32(g.headDim), int32(g.ctxWindow)
+	eps, theta := g.eps, g.theta
+	for off := 0; off < len(tapsByRow); off += g.maxIngest {
+		end := min(off+g.maxIngest, len(tapsByRow))
+		nNew, err := g.projectContextRows(tapsByRow[off:end])
+		if err != nil {
+			return err
+		}
+		ctxStart32, nNew32 := int32(g.slotCtxLen[slot]), int32(nNew)
+		for li := range g.layers {
+			l := &g.layers[li]
+			if err := g.launchNVFP4(l.k, g.dContext, g.dKNew, g.kvDim, g.hidden, nNew); err != nil {
+				return err
+			}
+			if err := g.launchNVFP4(l.v, g.dContext, g.dVNew, g.kvDim, g.hidden, nNew); err != nil {
+				return err
+			}
+			kc := l.kCache + slotOffBytes
+			vc := l.vCache + slotOffBytes
+			if err := g.launch(g.ops.kCacheF16, uint32(g.nKV), uint32(nNew), 1, 128,
+				unsafe.Pointer(&g.dKNew), unsafe.Pointer(&g.dVNew), unsafe.Pointer(&l.kNorm),
+				unsafe.Pointer(&kc), unsafe.Pointer(&vc),
+				unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32), unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+				unsafe.Pointer(&ctxStart32), unsafe.Pointer(&nNew32), unsafe.Pointer(&win32)); err != nil {
+				return err
+			}
+		}
+		g.slotCtxLen[slot] += nNew
+	}
+	return g.syncActiveStream("dflash2 ingest slot sync")
+}
+
+func (g *dflash2CUDAEngine) IngestSlotContextDevice(slot int, dTaps uint64, tapCapRows, startRow, nRows int) error {
+	if g == nil || g.ops == nil {
+		return fmt.Errorf("dflash2 cuda: engine closed")
+	}
+	if slot == 0 {
+		if err := g.IngestContextDevice(dTaps, tapCapRows, startRow, nRows); err != nil {
+			return err
+		}
+		if len(g.slotCtxLen) > 0 {
+			g.slotCtxLen[0] = g.ctxLen
+		}
+		return nil
+	}
+	if g.msOps == nil || slot < 0 || slot >= g.maxSlots {
+		return fmt.Errorf("dflash2 cuda: slot %d out of range [0,%d)", slot, g.MaxSlots())
+	}
+	if nRows <= 0 {
+		return nil
+	}
+	if nRows > g.ctxWindow {
+		skip := nRows - g.ctxWindow
+		g.slotCtxLen[slot] += skip
+		startRow += skip
+		nRows = g.ctxWindow
+	}
+	slotOffBytes := uint64(slot) * uint64(g.ctxWindow) * uint64(g.kvDim) * 2
+	nkv32, hd32, win32 := int32(g.nKV), int32(g.headDim), int32(g.ctxWindow)
+	eps, theta := g.eps, g.theta
+	for off := 0; off < nRows; off += g.maxIngest {
+		chunk := min(g.maxIngest, nRows-off)
+		nNew, err := g.projectContextDeviceWithBase(dTaps, tapCapRows, startRow+off, chunk, g.stageBases[0], false)
+		if err != nil {
+			return err
+		}
+		ctxStart32, nNew32 := int32(g.slotCtxLen[slot]), int32(nNew)
+		for li := range g.layers {
+			l := &g.layers[li]
+			if err := g.launchNVFP4(l.k, g.dContext, g.dKNew, g.kvDim, g.hidden, nNew); err != nil {
+				return err
+			}
+			if err := g.launchNVFP4(l.v, g.dContext, g.dVNew, g.kvDim, g.hidden, nNew); err != nil {
+				return err
+			}
+			kc := l.kCache + slotOffBytes
+			vc := l.vCache + slotOffBytes
+			if err := g.launch(g.ops.kCacheF16, uint32(g.nKV), uint32(nNew), 1, 128,
+				unsafe.Pointer(&g.dKNew), unsafe.Pointer(&g.dVNew), unsafe.Pointer(&l.kNorm),
+				unsafe.Pointer(&kc), unsafe.Pointer(&vc),
+				unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32), unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+				unsafe.Pointer(&ctxStart32), unsafe.Pointer(&nNew32), unsafe.Pointer(&win32)); err != nil {
+				return err
+			}
+		}
+		g.slotCtxLen[slot] += nNew
+	}
+	return g.syncActiveStream("dflash2 ingest slot dev sync")
+}
+
+// IngestSlotsContextMeta appends heterogeneous (slot, ctxPos) rows using
+// dflash_k_norm_rope_cache_f16_slots.
+func (g *dflash2CUDAEngine) IngestSlotsContextMeta(slots, ctxPos []int, tapsByRow [][][]float32) error {
+	if g == nil || g.ops == nil {
+		return fmt.Errorf("dflash2 cuda: engine closed")
+	}
+	if g.msOps == nil || len(g.slotCtxLen) == 0 {
+		return fmt.Errorf("dflash2 cuda: multi-slot not enabled")
+	}
+	n := len(tapsByRow)
+	if n == 0 {
+		return nil
+	}
+	if len(slots) != n || len(ctxPos) != n {
+		return fmt.Errorf("dflash2 cuda: meta length mismatch slots=%d ctxPos=%d rows=%d", len(slots), len(ctxPos), n)
+	}
+	nkv32, hd32, win32 := int32(g.nKV), int32(g.headDim), int32(g.ctxWindow)
+	eps, theta := g.eps, g.theta
+	st := g.activeStream()
+	for off := 0; off < n; off += g.maxIngest {
+		end := min(off+g.maxIngest, n)
+		chunk := end - off
+		nNew, err := g.projectContextRows(tapsByRow[off:end])
+		if err != nil {
+			return err
+		}
+		meta := make([]uint32, chunk*2)
+		for i := 0; i < chunk; i++ {
+			s := slots[off+i]
+			p := ctxPos[off+i]
+			if s < 0 || s >= g.maxSlots || p < 0 {
+				return fmt.Errorf("dflash2 cuda: invalid meta (slot=%d pos=%d)", s, p)
+			}
+			meta[2*i] = uint32(s)
+			meta[2*i+1] = uint32(p)
+		}
+		if st != 0 && g.d.hasGraphs {
+			if err := cudaErr("dflash2 ctxMeta htoD", g.d.htoDAsync(g.dCtxMeta, unsafe.Pointer(&meta[0]), uintptr(len(meta)*4), st)); err != nil {
+				return err
+			}
+		} else if err := cudaErr("dflash2 ctxMeta htoD", g.d.htoD(g.dCtxMeta, unsafe.Pointer(&meta[0]), uintptr(len(meta)*4))); err != nil {
+			return err
+		}
+		nNew32 := int32(nNew)
+		for li := range g.layers {
+			l := &g.layers[li]
+			if err := g.launchNVFP4(l.k, g.dContext, g.dKNew, g.kvDim, g.hidden, nNew); err != nil {
+				return err
+			}
+			if err := g.launchNVFP4(l.v, g.dContext, g.dVNew, g.kvDim, g.hidden, nNew); err != nil {
+				return err
+			}
+			if err := g.launch(g.msOps.kCacheF16Slots, uint32(g.nKV), uint32(nNew), 1, 128,
+				unsafe.Pointer(&g.dKNew), unsafe.Pointer(&g.dVNew), unsafe.Pointer(&l.kNorm),
+				unsafe.Pointer(&l.kCache), unsafe.Pointer(&l.vCache), unsafe.Pointer(&g.dCtxMeta),
+				unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32), unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+				unsafe.Pointer(&nNew32), unsafe.Pointer(&win32)); err != nil {
+				return err
+			}
+		}
+		runtime.KeepAlive(meta)
+		for i := 0; i < chunk; i++ {
+			s := slots[off+i]
+			p := ctxPos[off+i]
+			if p+1 > g.slotCtxLen[s] {
+				g.slotCtxLen[s] = p + 1
+				if s == 0 {
+					g.ctxLen = p + 1
+				}
+			}
+		}
+	}
+	return g.syncActiveStream("dflash2 ingest slots meta sync")
+}
+
+func (g *dflash2CUDAEngine) draftBatchMultiSlotInner(slots []int, dAnchors uint64, hostAnchors []float32, prevToks []int, count int, outputMultiplier, softcap float32) ([][]int, error) {
+	if g == nil || g.ops == nil {
+		return nil, fmt.Errorf("dflash2 cuda: engine closed")
+	}
+	if os.Getenv("EOS_DFLASH2_NO_MULTISLOT") == "1" {
+		return nil, fmt.Errorf("dflash2 cuda: multi-slot disabled by EOS_DFLASH2_NO_MULTISLOT=1")
+	}
+	if g.msOps == nil || len(g.slotCtxLen) == 0 {
+		return nil, fmt.Errorf("dflash2 cuda: multi-slot not enabled")
+	}
+	if g.mode != "gpu" {
+		return nil, fmt.Errorf("dflash2 cuda: multi-slot currently requires resident gpu mode (got %q)", g.mode)
+	}
+	numSlots := len(slots)
+	if numSlots == 0 {
+		return nil, nil
+	}
+	if len(prevToks) != numSlots {
+		return nil, fmt.Errorf("dflash2 cuda: prevToks len %d != slots len %d", len(prevToks), numSlots)
+	}
+	if count <= 0 || count > g.maxBlock-1 {
+		return nil, fmt.Errorf("dflash2 cuda: count %d out of range [1,%d]", count, g.maxBlock-1)
+	}
+	blk := count + 1
+	B := numSlots * blk
+	if B > 16 {
+		return nil, fmt.Errorf("dflash2 cuda: total batch %d (%d*%d) exceeds max 16", B, numSlots, blk)
+	}
+	if !g.maskSet || g.dMask == 0 {
+		return nil, fmt.Errorf("dflash2 cuda: mask not set (call SetMask first)")
+	}
+	draftMeta := make([]uint32, numSlots*2)
+	for s, slot := range slots {
+		if slot < 0 || slot >= g.maxSlots {
+			return nil, fmt.Errorf("dflash2 cuda: slot %d out of range [0,%d)", slot, g.maxSlots)
+		}
+		if prevToks[s] < 0 || prevToks[s] >= g.vocab {
+			return nil, fmt.Errorf("dflash2 cuda: prevTok %d out of range [0,%d)", prevToks[s], g.vocab)
+		}
+		draftMeta[2*s] = uint32(slot)
+		draftMeta[2*s+1] = uint32(g.SlotContextLen(slot))
+	}
+	st := g.activeStream()
+	if hostAnchors != nil {
+		if err := g.htoDF32(g.dAnchors, hostAnchors); err != nil {
+			return nil, err
+		}
+		dAnchors = g.dAnchors
+	} else if dAnchors == 0 {
+		return nil, fmt.Errorf("dflash2 cuda: nil dAnchors")
+	}
+	if st != 0 && g.d.hasGraphs {
+		if err := cudaErr("dflash2 draftMeta htoD", g.d.htoDAsync(g.dDraftMeta, unsafe.Pointer(&draftMeta[0]), uintptr(len(draftMeta)*4), st)); err != nil {
+			return nil, err
+		}
+	} else if err := cudaErr("dflash2 draftMeta htoD", g.d.htoD(g.dDraftMeta, unsafe.Pointer(&draftMeta[0]), uintptr(len(draftMeta)*4))); err != nil {
+		return nil, err
+	}
+
+	h32, s32, blk32, c32 := int32(g.hidden), int32(numSlots), int32(blk), int32(count)
+	b32 := int32(B)
+	totalDraft := numSlots * count
+	td32 := int32(totalDraft)
+	nq32, nkv32, hd32 := int32(g.nQ), int32(g.nKV), int32(g.headDim)
+	cg32, ck32, zero32, one32 := int32(g.convG), int32(g.convK), int32(0), int32(1)
+	win32 := int32(g.ctxWindow)
+	eps, theta := g.eps, g.theta
+	bh32 := int32(B * g.hidden)
+	bi32 := int32(B * g.inter)
+	convOutDim32 := int32(g.convOutDim)
+
+	// 1. Prepare dBlockX [S*blk, hidden].
+	if err := g.launch(g.msOps.prepareBlockMulti, uint32((B*g.hidden+255)/256), 1, 1, 256,
+		unsafe.Pointer(&dAnchors), unsafe.Pointer(&g.dMask), unsafe.Pointer(&g.dBlockX),
+		unsafe.Pointer(&h32), unsafe.Pointer(&s32), unsafe.Pointer(&blk32)); err != nil {
+		return nil, err
+	}
+
+	// 2. All layers with strictly isolated per-slot KV attention and dynamic conv.
+	for li := range g.layers {
+		l := &g.layers[li]
+		if err := g.launch(g.ops.rmsnorm, uint32(B), 1, 1, 256,
+			unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&l.inputNorm), unsafe.Pointer(&g.dNormY),
+			unsafe.Pointer(&h32), unsafe.Pointer(&eps), unsafe.Pointer(&b32)); err != nil {
+			return nil, err
+		}
+		attnIn := g.dNormY
+		if l.attnConvBase != 0 {
+			if err := g.launch(g.ops.bf16, uint32((g.convOutDim+3)/4), 1, 1, 128,
+				unsafe.Pointer(&l.attnConvProj.ptr), unsafe.Pointer(&g.dNormY), unsafe.Pointer(&g.dDelta),
+				unsafe.Pointer(&convOutDim32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+				return nil, err
+			}
+			if err := g.launch(g.msOps.convSlots, uint32((B*g.hidden+127)/128), 1, 1, 128,
+				unsafe.Pointer(&g.dNormY), unsafe.Pointer(&l.attnConvBase), unsafe.Pointer(&g.dDelta),
+				unsafe.Pointer(&g.dConvOut), unsafe.Pointer(&h32), unsafe.Pointer(&cg32), unsafe.Pointer(&ck32),
+				unsafe.Pointer(&zero32), unsafe.Pointer(&b32), unsafe.Pointer(&blk32)); err != nil {
+				return nil, err
+			}
+			attnIn = g.dConvOut
+		}
+		if err := g.launchNVFP4(l.q, attnIn, g.dQ, g.qDim, g.hidden, B); err != nil {
+			return nil, err
+		}
+		if err := g.launchNVFP4(l.k, attnIn, g.dK, g.kvDim, g.hidden, B); err != nil {
+			return nil, err
+		}
+		if err := g.launchNVFP4(l.v, attnIn, g.dV, g.kvDim, g.hidden, B); err != nil {
+			return nil, err
+		}
+		if err := g.launch(g.msOps.kNormRoPEBlkSlots, uint32(g.nKV), uint32(B), 1, 128,
+			unsafe.Pointer(&g.dK), unsafe.Pointer(&l.kNorm), unsafe.Pointer(&g.dDraftMeta),
+			unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32), unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+			unsafe.Pointer(&blk32), unsafe.Pointer(&b32)); err != nil {
+			return nil, err
+		}
+		if err := g.launch(g.msOps.attentionCtxSlots, uint32(g.nQ), uint32(B), 1, 128,
+			unsafe.Pointer(&g.dQ), unsafe.Pointer(&l.kCache), unsafe.Pointer(&l.vCache),
+			unsafe.Pointer(&g.dK), unsafe.Pointer(&g.dV), unsafe.Pointer(&l.qNorm), unsafe.Pointer(&g.dDraftMeta),
+			unsafe.Pointer(&g.dAttn),
+			unsafe.Pointer(&nq32), unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32),
+			unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+			unsafe.Pointer(&win32), unsafe.Pointer(&blk32), unsafe.Pointer(&b32)); err != nil {
+			return nil, err
+		}
+		if err := g.launchNVFP4(l.o, g.dAttn, g.dO, g.hidden, g.qDim, B); err != nil {
+			return nil, err
+		}
+		attnOut := g.dO
+		if l.attnConvBase != 0 {
+			if err := g.launch(g.msOps.convSlots, uint32((B*g.hidden+127)/128), 1, 1, 128,
+				unsafe.Pointer(&g.dO), unsafe.Pointer(&l.attnConvBase), unsafe.Pointer(&g.dDelta),
+				unsafe.Pointer(&g.dConvOut), unsafe.Pointer(&h32), unsafe.Pointer(&cg32), unsafe.Pointer(&ck32),
+				unsafe.Pointer(&one32), unsafe.Pointer(&b32), unsafe.Pointer(&blk32)); err != nil {
+				return nil, err
+			}
+			attnOut = g.dConvOut
+		}
+		if err := g.launch(g.ops.residual, uint32((B*g.hidden+127)/128), 1, 1, 128,
+			unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&attnOut), unsafe.Pointer(&bh32)); err != nil {
+			return nil, err
+		}
+
+		if err := g.launch(g.ops.rmsnorm, uint32(B), 1, 1, 256,
+			unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&l.postNorm), unsafe.Pointer(&g.dNormY),
+			unsafe.Pointer(&h32), unsafe.Pointer(&eps), unsafe.Pointer(&b32)); err != nil {
+			return nil, err
+		}
+		mlpIn := g.dNormY
+		if l.mlpConvBase != 0 {
+			if err := g.launch(g.ops.bf16, uint32((g.convOutDim+3)/4), 1, 1, 128,
+				unsafe.Pointer(&l.mlpConvProj.ptr), unsafe.Pointer(&g.dNormY), unsafe.Pointer(&g.dDelta),
+				unsafe.Pointer(&convOutDim32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+				return nil, err
+			}
+			if err := g.launch(g.msOps.convSlots, uint32((B*g.hidden+127)/128), 1, 1, 128,
+				unsafe.Pointer(&g.dNormY), unsafe.Pointer(&l.mlpConvBase), unsafe.Pointer(&g.dDelta),
+				unsafe.Pointer(&g.dConvOut), unsafe.Pointer(&h32), unsafe.Pointer(&cg32), unsafe.Pointer(&ck32),
+				unsafe.Pointer(&zero32), unsafe.Pointer(&b32), unsafe.Pointer(&blk32)); err != nil {
+				return nil, err
+			}
+			mlpIn = g.dConvOut
+		}
+		if err := g.launchNVFP4(l.gate, mlpIn, g.dGate, g.inter, g.hidden, B); err != nil {
+			return nil, err
+		}
+		if err := g.launchNVFP4(l.up, mlpIn, g.dUp, g.inter, g.hidden, B); err != nil {
+			return nil, err
+		}
+		if err := g.launch(g.ops.swiglu, uint32((B*g.inter+127)/128), 1, 1, 128,
+			unsafe.Pointer(&g.dGate), unsafe.Pointer(&g.dUp), unsafe.Pointer(&bi32)); err != nil {
+			return nil, err
+		}
+		if err := g.launchNVFP4(l.down, g.dGate, g.dDown, g.hidden, g.inter, B); err != nil {
+			return nil, err
+		}
+		mlpOut := g.dDown
+		if l.mlpConvBase != 0 {
+			if err := g.launch(g.msOps.convSlots, uint32((B*g.hidden+127)/128), 1, 1, 128,
+				unsafe.Pointer(&g.dDown), unsafe.Pointer(&l.mlpConvBase), unsafe.Pointer(&g.dDelta),
+				unsafe.Pointer(&g.dConvOut), unsafe.Pointer(&h32), unsafe.Pointer(&cg32), unsafe.Pointer(&ck32),
+				unsafe.Pointer(&one32), unsafe.Pointer(&b32), unsafe.Pointer(&blk32)); err != nil {
+				return nil, err
+			}
+			mlpOut = g.dConvOut
+		}
+		if err := g.launch(g.ops.residual, uint32((B*g.hidden+127)/128), 1, 1, 128,
+			unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&mlpOut), unsafe.Pointer(&bh32)); err != nil {
+			return nil, err
+		}
+	}
+
+	// 3. Compact draft-only rows [S*count, hidden] -> dO (skipping anchor row 0 of each slot).
+	draftN := totalDraft * g.hidden
+	if err := g.launch(g.msOps.gatherDraftRows, uint32((draftN+255)/256), 1, 1, 256,
+		unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&g.dO),
+		unsafe.Pointer(&h32), unsafe.Pointer(&s32), unsafe.Pointer(&c32)); err != nil {
+		return nil, err
+	}
+
+	// 4. Final norm -> dNormY.
+	if g.normW != 0 {
+		if err := g.launch(g.ops.rmsnorm, uint32(totalDraft), 1, 1, 256,
+			unsafe.Pointer(&g.dO), unsafe.Pointer(&g.normW), unsafe.Pointer(&g.dNormY),
+			unsafe.Pointer(&h32), unsafe.Pointer(&eps), unsafe.Pointer(&td32)); err != nil {
+			return nil, err
+		}
+	} else {
+		dn32 := int32(draftN)
+		if err := g.launch(g.ops.copy, uint32((draftN+127)/128), 1, 1, 128,
+			unsafe.Pointer(&g.dNormY), unsafe.Pointer(&g.dO), unsafe.Pointer(&dn32)); err != nil {
+			return nil, err
+		}
+	}
+
+	// 5. Hidden projection -> dZ [S*count, rank].
+	if g.rank > 0 {
+		r32 := int32(g.rank)
+		if err := g.launch(g.ops.bf16, uint32((g.rank+3)/4), 1, 1, 128,
+			unsafe.Pointer(&g.hiddenProj.ptr), unsafe.Pointer(&g.dNormY), unsafe.Pointer(&g.dZ),
+			unsafe.Pointer(&r32), unsafe.Pointer(&h32), unsafe.Pointer(&td32)); err != nil {
+			return nil, err
+		}
+	}
+
+	// 6. ONE batched LM-head top-K over all S*count draft rows.
+	v32, k32 := int32(g.vocab), int32(g.topK)
+	lmS2 := g.lmDev.scale2
+	lmGrid := g.lmBlocks
+	topkKernel := g.ops.topk1
+	if !g.forceFP32 && g.ops.smMajor >= 8 && g.ops.topk1A16 != 0 && totalDraft >= 2 && g.hidden%16 == 0 {
+		topkKernel = g.ops.topk1A16
+		lmGrid = min(g.lmBlocks, max(1, (g.vocab+63)/64))
+	}
+	nb32 := int32(lmGrid)
+	if err := g.launch(topkKernel, uint32(lmGrid), 1, 1, 128,
+		unsafe.Pointer(&g.lmDev.codes), unsafe.Pointer(&g.lmDev.scales), unsafe.Pointer(&lmS2),
+		unsafe.Pointer(&g.dNormY), unsafe.Pointer(&g.dTopS1Vals), unsafe.Pointer(&g.dTopS1IDs),
+		unsafe.Pointer(&v32), unsafe.Pointer(&h32), unsafe.Pointer(&td32), unsafe.Pointer(&k32)); err != nil {
+		return nil, err
+	}
+	if err := g.launch(g.ops.topk2, uint32(totalDraft), 1, 1, 128,
+		unsafe.Pointer(&g.dTopS1Vals), unsafe.Pointer(&g.dTopS1IDs),
+		unsafe.Pointer(&g.dTopVals), unsafe.Pointer(&g.dTopIDs),
+		unsafe.Pointer(&nb32), unsafe.Pointer(&td32), unsafe.Pointer(&k32)); err != nil {
+		return nil, err
+	}
+
+	if err := g.syncActiveStream("dflash2 multislot sync"); err != nil {
+		return nil, err
+	}
+	if err := cudaErr("dflash2 read topV", g.d.dtoH(unsafe.Pointer(&g.topVHost[0]), g.dTopVals, uintptr(totalDraft*g.topK*4))); err != nil {
+		return nil, err
+	}
+	if err := cudaErr("dflash2 read topI", g.d.dtoH(unsafe.Pointer(&g.topIHost[0]), g.dTopIDs, uintptr(totalDraft*g.topK*4))); err != nil {
+		return nil, err
+	}
+	if g.rank > 0 {
+		if err := cudaErr("dflash2 read z", g.d.dtoH(unsafe.Pointer(&g.zHost[0]), g.dZ, uintptr(totalDraft*g.rank*4))); err != nil {
+			return nil, err
+		}
+	}
+	runtime.KeepAlive(draftMeta)
+
+	out := make([][]int, numSlots)
+	for s := 0; s < numSlots; s++ {
+		out[s] = g.selectDraftTokensCPUAt(s*count, count, prevToks[s], outputMultiplier, softcap)
+	}
+	return out, nil
+}
+
+// DraftBatchMultiSlot runs S blocks of (count+1) rows (S*(count+1) <= 16) in one
+// pass. dAnchors is a contiguous [len(slots), hidden] float32 device pointer.
+func (g *dflash2CUDAEngine) DraftBatchMultiSlot(slots []int, dAnchors uint64, prevToks []int, count int, outputMultiplier, softcap float32) ([][]int, error) {
+	return g.draftBatchMultiSlotInner(slots, dAnchors, nil, prevToks, count, outputMultiplier, softcap)
+}
+
+// DraftBatchMultiSlotHost runs multi-slot drafting from host anchor slices ([len(slots)][hidden]).
+func (g *dflash2CUDAEngine) DraftBatchMultiSlotHost(slots []int, anchors [][]float32, prevToks []int, count int, outputMultiplier, softcap float32) ([][]int, error) {
+	if g == nil || g.ops == nil {
+		return nil, fmt.Errorf("dflash2 cuda: engine closed")
+	}
+	if len(anchors) != len(slots) {
+		return nil, fmt.Errorf("dflash2 cuda: anchors len %d != slots len %d", len(anchors), len(slots))
+	}
+	flat := make([]float32, len(slots)*g.hidden)
+	for s, a := range anchors {
+		if len(a) != g.hidden {
+			return nil, fmt.Errorf("dflash2 cuda: anchor[%d] len %d != %d", s, len(a), g.hidden)
+		}
+		copy(flat[s*g.hidden:(s+1)*g.hidden], a)
+	}
+	return g.draftBatchMultiSlotInner(slots, 0, flat, prevToks, count, outputMultiplier, softcap)
+}
+
 func (g *dflash2CUDAEngine) Mode() string {
 	if g == nil {
 		return ""
@@ -2580,6 +3756,14 @@ func (g *dflash2CUDAEngine) Close() {
 	g.ownsGraphStream = false
 	g.graphEnabled = false
 	free(&g.dDraftState)
+	free(&g.dCtxMeta)
+	free(&g.dDraftMeta)
+	free(&g.dMask)
+	free(&g.dAnchors)
+	if g.msOps != nil {
+		g.msOps.close(g.d)
+		g.msOps = nil
+	}
 	if g.graphOps != nil {
 		g.graphOps.close(g.d)
 		g.graphOps = nil

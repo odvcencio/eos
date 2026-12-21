@@ -41,6 +41,7 @@ typedef struct {
     void *pNVFP4B8LUT, *pQKVB8LUT, *pGateUpB8LUT, *pBF16B8H, *pTopK1LUT, *pTopK2Par, *pNVFP4B32MMA;
     void *pQKVB8MMA, *pGateUpB8MMAH, *pTopK1MMAFast, *pNVFP4B8K32MMA;
     void *pNVFP4B8K64NoSO;
+    void *pKCacheF16Slots, *pKNormRoPEBlkSlots, *pGQACtxSlots, *pConvHSlots, *pPrepareBlockMulti, *pGatherDraftRows;
     void *lmCodes, *lmScales;
     float lmScale2;
     uint32_t vocab;
@@ -59,6 +60,9 @@ typedef struct {
     void *dConcat, *dContext, *dKNew, *dVNew, *dBlockX, *dNormY, *dDelta, *dConvOut, *dKVIn;
     void *dQ, *dK, *dV, *dAttn, *dO, *dGate, *dUp, *dDown, *dZ;
     void *dTopS1V, *dTopS1I, *dTopV, *dTopI;
+    void *dCtxMeta, *dDraftMeta, *dAnchors;
+    uint32_t maxSlots;
+    uint32_t actBatchCap;
     void *pendingCBs[32];
     int numPendingCBs;
     uint64_t metalBytes;
@@ -182,7 +186,7 @@ static gmd_engine* gmd_init(void* devPtr, void* queuePtr, void* lmCodes, void* l
         e->theta = theta;
         e->layers = (gmd_layer*)calloc(nLayers, sizeof(gmd_layer));
 
-        const char* names[33] = {
+        const char* names[39] = {
             "dflash_metal_bf16_gemm_f32", "dflash_metal_nvfp4_gemm_f32", "dflash_metal_rmsnorm_f32",
             "dflash_metal_dynamic_conv_f32", "dflash_metal_res_add_f32", "dflash_metal_swiglu_f32",
             "dflash_metal_copy_f32", "dflash_metal_noncausal_gqa_f32", "dflash_metal_lmhead_topk_s1",
@@ -198,9 +202,15 @@ static gmd_engine* gmd_init(void* devPtr, void* queuePtr, void* lmCodes, void* l
             "dflash_metal_nvfp4_gemm_b32_mma",
             "dflash_metal_nvfp4_qkv_b8_mma", "dflash_metal_nvfp4_gate_up_swiglu_b8_mma_h",
             "dflash_metal_lmhead_topk_s1_mma_fast", "dflash_metal_nvfp4_gemm_b8_k32_mma",
-            "dflash_metal_nvfp4_gemm_b8_k64_mma_noso"
+            "dflash_metal_nvfp4_gemm_b8_k64_mma_noso",
+            "dflash_metal_k_norm_rope_cache_f16_slots",
+            "dflash_metal_k_norm_rope_blk_slots_f32",
+            "dflash_metal_noncausal_gqa_ctx_slots_f32",
+            "dflash_metal_dynamic_conv_f32_h_slots",
+            "dflash_metal_prepare_block_multi_f32",
+            "dflash_metal_gather_draft_rows_f32"
         };
-        void** pipes[33] = {
+        void** pipes[39] = {
             &e->pBF16, &e->pNVFP4, &e->pRMSNorm, &e->pConv, &e->pResAdd,
             &e->pSwiGLU, &e->pCopy, &e->pGQA, &e->pTopK1, &e->pTopK2,
             &e->pF32ToF16, &e->pNVFP4MMA, &e->pGateUpMMA, &e->pTopK1MMA,
@@ -209,9 +219,11 @@ static gmd_engine* gmd_init(void* devPtr, void* queuePtr, void* lmCodes, void* l
             &e->pNVFP4B8LUT, &e->pQKVB8LUT, &e->pGateUpB8LUT, &e->pBF16B8H,
             &e->pTopK1LUT, &e->pTopK2Par, &e->pNVFP4B32MMA,
             &e->pQKVB8MMA, &e->pGateUpB8MMAH, &e->pTopK1MMAFast, &e->pNVFP4B8K32MMA,
-            &e->pNVFP4B8K64NoSO
+            &e->pNVFP4B8K64NoSO,
+            &e->pKCacheF16Slots, &e->pKNormRoPEBlkSlots, &e->pGQACtxSlots,
+            &e->pConvHSlots, &e->pPrepareBlockMulti, &e->pGatherDraftRows
         };
-        for (int i = 0; i < 33; i++) {
+        for (int i = 0; i < 39; i++) {
             *pipes[i] = gmd_make_pipe(dev, lib, names[i], errOut);
             if (!*pipes[i]) return NULL;
         }
@@ -264,6 +276,8 @@ static gmd_engine* gmd_init(void* devPtr, void* queuePtr, void* lmCodes, void* l
         e->dTopV    = gmd_alloc_buf(dev, (size_t)B * topK * 4, NULL, &e->metalBytes);
         e->dTopI    = gmd_alloc_buf(dev, (size_t)B * topK * 4, NULL, &e->metalBytes);
         e->dMask    = gmd_alloc_buf(dev, (size_t)hidden * 4, NULL, &e->metalBytes);
+        e->maxSlots = 1u;
+        e->actBatchCap = B;
         void* bufs_dummy = NULL; (void)bufs_dummy;
         return e;
     }
@@ -291,14 +305,15 @@ static void gmd_free(gmd_engine* e) {
             }
             free(e->layers);
         }
-        void* bufs[25] = {
+        void* bufs[28] = {
             e->dLut256, e->dXH, e->dStageTapsH,
             e->dConcat, e->dContext, e->dKNew, e->dVNew, e->dBlockX, e->dNormY, e->dDelta, e->dConvOut, e->dKVIn,
             e->dQ, e->dK, e->dV, e->dAttn, e->dO, e->dGate, e->dUp, e->dDown, e->dZ,
-            e->dTopS1V, e->dTopS1I, e->dTopV, e->dTopI
+            e->dTopS1V, e->dTopS1I, e->dTopV, e->dTopI,
+            e->dCtxMeta, e->dDraftMeta, e->dAnchors
         };
-        for (int i = 0; i < 25; i++) gmd_release(bufs[i]);
-        void* pipes[33] = {
+        for (int i = 0; i < 28; i++) gmd_release(bufs[i]);
+        void* pipes[39] = {
             e->pBF16, e->pNVFP4, e->pRMSNorm, e->pConv, e->pResAdd,
             e->pSwiGLU, e->pCopy, e->pGQA, e->pTopK1, e->pTopK2,
             e->pF32ToF16, e->pNVFP4MMA, e->pGateUpMMA, e->pTopK1MMA,
@@ -307,9 +322,11 @@ static void gmd_free(gmd_engine* e) {
             e->pNVFP4B8LUT, e->pQKVB8LUT, e->pGateUpB8LUT, e->pBF16B8H,
             e->pTopK1LUT, e->pTopK2Par, e->pNVFP4B32MMA,
             e->pQKVB8MMA, e->pGateUpB8MMAH, e->pTopK1MMAFast, e->pNVFP4B8K32MMA,
-            e->pNVFP4B8K64NoSO
+            e->pNVFP4B8K64NoSO,
+            e->pKCacheF16Slots, e->pKNormRoPEBlkSlots, e->pGQACtxSlots,
+            e->pConvHSlots, e->pPrepareBlockMulti, e->pGatherDraftRows
         };
-        for (int i = 0; i < 33; i++) gmd_release(pipes[i]);
+        for (int i = 0; i < 39; i++) gmd_release(pipes[i]);
         gmd_release(e->queue);
         gmd_release(e->dev);
         free(e);
@@ -528,7 +545,7 @@ static void gmd_enc_conv_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void
 
 // NVFP4 GEMM reading pre-converted half activations xH directly (zero f32_to_f16 dispatch!).
 static void gmd_enc_nvfp4_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, gmd_nvfp4 w, void* xH, void* y, size_t yOff, uint32_t batch) {
-    if ((w.cols & 63u) == 0u && batch > 8u && e->pNVFP4B32MMA) {
+    if ((w.cols & 63u) == 0u && batch > 16u && e->pNVFP4B32MMA) {
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pNVFP4B32MMA];
         [enc setBuffer:(__bridge id<MTLBuffer>)w.codes offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)w.scales offset:0 atIndex:1];
@@ -556,7 +573,7 @@ static void gmd_enc_nvfp4_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, gmd
         [enc dispatchThreadgroups:MTLSizeMake((w.rows + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
-    if ((w.cols & 63u) == 0u && batch >= 2u && batch <= 8u && e->pNVFP4B8K64NoSO) {
+    if ((w.cols & 63u) == 0u && batch >= 2u && batch <= 16u && e->pNVFP4B8K64NoSO) {
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pNVFP4B8K64NoSO];
         [enc setBuffer:(__bridge id<MTLBuffer>)w.codes offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)w.scales offset:0 atIndex:1];
@@ -638,15 +655,19 @@ static void gmd_enc_qkv_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, gmd_l
 }
 
 static void gmd_enc_bf16_h(id<MTLComputeCommandEncoder> enc, gmd_engine* e, gmd_bf16 w, void* xH, void* y, size_t yOff, uint32_t batch) {
-    if ((w.cols & 3u) == 0u && batch >= 1u && batch <= 8u && e->pBF16B8H) {
+    if ((w.cols & 3u) == 0u && batch >= 1u && e->pBF16B8H) {
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pBF16B8H];
         [enc setBuffer:(__bridge id<MTLBuffer>)w.ptr offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:0 atIndex:1];
-        [enc setBuffer:(__bridge id<MTLBuffer>)y offset:yOff atIndex:2];
         [enc setBytes:&w.rows length:4 atIndex:3];
         [enc setBytes:&w.cols length:4 atIndex:4];
-        [enc setBytes:&batch length:4 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((w.rows + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        for (uint32_t bOff = 0u; bOff < batch; bOff += 8u) {
+            uint32_t chunk = batch - bOff;
+            if (chunk > 8u) chunk = 8u;
+            [enc setBuffer:(__bridge id<MTLBuffer>)xH offset:(size_t)bOff * (size_t)w.cols * 2u atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)y offset:yOff + (size_t)bOff * (size_t)w.rows * 4u atIndex:2];
+            [enc setBytes:&chunk length:4 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((w.rows + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         return;
     }
     [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pBF16];
@@ -1102,6 +1123,461 @@ static int gmd_run_draft_ctx_device(gmd_engine* e, void* dTaps, uint32_t capRows
     return gmd_run_draft_ctx_impl(e, NULL, dTaps, capRows, startRow, ctxStart, nNew, NULL, dAnchor, count, topVOut, topIOut, zOut, errOut);
 }
 
+static void gmd_replace_buf(id<MTLDevice> dev, void** slot, size_t oldBytes, size_t newBytes, uint64_t* total) {
+    if (*slot) {
+        gmd_release(*slot);
+        *slot = NULL;
+        if (*total >= (uint64_t)oldBytes) *total -= (uint64_t)oldBytes;
+    }
+    *slot = gmd_alloc_buf(dev, newBytes, NULL, total);
+}
+
+static int gmd_enable_multislot(gmd_engine* e, uint32_t maxSlots, char** errOut) {
+    if (!e || maxSlots == 0u) {
+        if (errOut) *errOut = strdup("invalid maxSlots");
+        return 1;
+    }
+    if (gmd_wait_ingest(e, errOut) != 0) return 1;
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)e->dev;
+        uint32_t oldSlots = e->maxSlots > 0u ? e->maxSlots : 1u;
+        size_t oldCacheBytes = (size_t)oldSlots * e->ctxWindow * e->kvDim * 2u;
+        size_t newCacheBytes = (size_t)maxSlots * e->ctxWindow * e->kvDim * 2u;
+        for (uint32_t li = 0; li < e->nLayers; li++) {
+            gmd_replace_buf(dev, &e->layers[li].kCache, oldCacheBytes, newCacheBytes, &e->metalBytes);
+            gmd_replace_buf(dev, &e->layers[li].vCache, oldCacheBytes, newCacheBytes, &e->metalBytes);
+            if (!e->layers[li].kCache || !e->layers[li].vCache) {
+                if (errOut) *errOut = strdup("failed to allocate multi-slot KV cache");
+                return 1;
+            }
+        }
+        uint32_t B = e->actBatchCap > 0u ? e->actBatchCap : e->maxBlock;
+        const uint32_t msB = 16u;
+        if (B < msB) {
+            uint32_t h = e->hidden, inter = e->inter, qd = e->qDim, kvd = e->kvDim;
+            uint32_t maxRowB = msB > e->maxIngest ? msB : e->maxIngest;
+            uint32_t oldMaxRowB = B > e->maxIngest ? B : e->maxIngest;
+            uint32_t maxDim = e->nTaps * h;
+            if (inter > maxDim) maxDim = inter;
+            if (qd > maxDim) maxDim = qd;
+            if (maxRowB > oldMaxRowB) {
+                gmd_replace_buf(dev, &e->dXH, (size_t)oldMaxRowB * maxDim * 2u, (size_t)maxRowB * maxDim * 2u, &e->metalBytes);
+            }
+            gmd_replace_buf(dev, &e->dBlockX,  (size_t)B * h * 4u,              (size_t)msB * h * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dNormY,   (size_t)B * h * 4u,              (size_t)msB * h * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dDelta,   (size_t)B * e->convOutDim * 4u,  (size_t)msB * e->convOutDim * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dConvOut, (size_t)B * h * 4u,              (size_t)msB * h * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dKVIn,    (size_t)(B + 1u) * h * 4u,       (size_t)(msB + 1u) * h * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dQ,       (size_t)B * qd * 4u,             (size_t)msB * qd * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dK,       (size_t)(B + 1u) * kvd * 4u,     (size_t)(msB + 1u) * kvd * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dV,       (size_t)(B + 1u) * kvd * 4u,     (size_t)(msB + 1u) * kvd * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dAttn,    (size_t)B * qd * 4u,             (size_t)msB * qd * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dO,       (size_t)B * h * 4u,              (size_t)msB * h * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dGate,    (size_t)B * inter * 4u,          (size_t)msB * inter * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dUp,      (size_t)B * inter * 4u,          (size_t)msB * inter * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dDown,    (size_t)B * h * 4u,              (size_t)msB * h * 4u, &e->metalBytes);
+            uint32_t rk = e->rank > 0u ? e->rank : 1u;
+            gmd_replace_buf(dev, &e->dZ,       (size_t)rk * B * 4u,             (size_t)rk * msB * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dTopS1V,  (size_t)B * e->lmBlocks * e->topK * 4u, (size_t)msB * e->lmBlocks * e->topK * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dTopS1I,  (size_t)B * e->lmBlocks * e->topK * 4u, (size_t)msB * e->lmBlocks * e->topK * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dTopV,    (size_t)B * e->topK * 4u,        (size_t)msB * e->topK * 4u, &e->metalBytes);
+            gmd_replace_buf(dev, &e->dTopI,    (size_t)B * e->topK * 4u,        (size_t)msB * e->topK * 4u, &e->metalBytes);
+            e->actBatchCap = msB;
+        }
+        if (!e->dCtxMeta) {
+            e->dCtxMeta = gmd_alloc_buf(dev, (size_t)e->maxIngest * 2u * 4u, NULL, &e->metalBytes);
+        }
+        if (!e->dDraftMeta) {
+            e->dDraftMeta = gmd_alloc_buf(dev, (size_t)msB * 2u * 4u, NULL, &e->metalBytes);
+        }
+        if (!e->dAnchors) {
+            e->dAnchors = gmd_alloc_buf(dev, (size_t)msB * e->hidden * 4u, NULL, &e->metalBytes);
+        }
+        if (!e->dCtxMeta || !e->dDraftMeta || !e->dAnchors) {
+            if (errOut) *errOut = strdup("failed to allocate multi-slot metadata buffers");
+            return 1;
+        }
+        e->maxSlots = maxSlots;
+        return 0;
+    }
+}
+
+static int gmd_copy_slot_context(gmd_engine* e, uint32_t dstSlot, uint32_t srcSlot, uint32_t startIdx, uint32_t first, uint32_t second, char** errOut) {
+    if (gmd_wait_ingest(e, errOut) != 0) return 1;
+    if (first == 0u && second == 0u) return 0;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)e->queue;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!cb || !blit) {
+            if (errOut) *errOut = strdup("failed to create Metal blit encoder");
+            return 1;
+        }
+        size_t rowBytes = (size_t)e->kvDim * 2u;
+        size_t slotStride = (size_t)e->ctxWindow * rowBytes;
+        size_t srcBase = (size_t)srcSlot * slotStride;
+        size_t dstBase = (size_t)dstSlot * slotStride;
+        for (uint32_t li = 0; li < e->nLayers; li++) {
+            id<MTLBuffer> kc = (__bridge id<MTLBuffer>)e->layers[li].kCache;
+            id<MTLBuffer> vc = (__bridge id<MTLBuffer>)e->layers[li].vCache;
+            if (first > 0u) {
+                size_t off = (size_t)startIdx * rowBytes;
+                size_t len = (size_t)first * rowBytes;
+                [blit copyFromBuffer:kc sourceOffset:srcBase + off toBuffer:kc destinationOffset:dstBase + off size:len];
+                [blit copyFromBuffer:vc sourceOffset:srcBase + off toBuffer:vc destinationOffset:dstBase + off size:len];
+            }
+            if (second > 0u) {
+                size_t len = (size_t)second * rowBytes;
+                [blit copyFromBuffer:kc sourceOffset:srcBase toBuffer:kc destinationOffset:dstBase size:len];
+                [blit copyFromBuffer:vc sourceOffset:srcBase toBuffer:vc destinationOffset:dstBase size:len];
+            }
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (errOut) *errOut = gmd_strdup(cb.error ? cb.error.localizedDescription : @"Metal blit copy failed");
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static int gmd_ingest_context_slot_impl(gmd_engine* e, uint32_t slot, const float* concat, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t ctxStart, uint32_t nNew, char** errOut) {
+    if (nNew == 0u) return 0;
+    @autoreleasepool {
+        uint32_t h = e->hidden;
+        if (!dTaps) {
+            if (gmd_wait_ingest(e, errOut) != 0) return 1;
+            memcpy([(__bridge id<MTLBuffer>)e->dConcat contents], concat, (size_t)nNew * e->nTaps * h * 4);
+        }
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)e->queue;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!cb || !enc) {
+            if (errOut) *errOut = strdup("failed to create Metal command buffer");
+            return 1;
+        }
+        if (dTaps) {
+            gmd_enc_pack_taps_f16(enc, e, dTaps, capRows, startRow, nNew);
+        } else {
+            gmd_enc_f32_to_f16(enc, e, e->dConcat, 0, nNew * e->nTaps * h);
+        }
+        if ((e->fc.cols & 15u) == 0u) {
+            gmd_enc_nvfp4_h(enc, e, e->fc, e->dXH, e->dContext, 0, nNew);
+        } else {
+            gmd_enc_nvfp4(enc, e, e->fc, e->dConcat, 0, e->dContext, 0, nNew);
+        }
+        if (e->hasHiddenNorm) {
+            gmd_enc_rmsnorm_h(enc, e, e->dContext, 0, e->hiddenNorm, e->dContext, e->dXH, nNew, 1u);
+        } else {
+            gmd_enc_f32_to_f16(enc, e, e->dContext, 0, nNew * h);
+        }
+        size_t slotOff = (size_t)slot * (size_t)e->ctxWindow * (size_t)e->kvDim * 2u;
+        for (uint32_t li = 0; li < e->nLayers; li++) {
+            gmd_layer* l = &e->layers[li];
+            if ((l->k.cols & 15u) == 0u) {
+                gmd_enc_nvfp4_h(enc, e, l->k, e->dXH, e->dKNew, 0, nNew);
+                gmd_enc_nvfp4_h(enc, e, l->v, e->dXH, e->dVNew, 0, nNew);
+            } else {
+                gmd_enc_nvfp4(enc, e, l->k, e->dContext, 0, e->dKNew, 0, nNew);
+                gmd_enc_nvfp4(enc, e, l->v, e->dContext, 0, e->dVNew, 0, nNew);
+            }
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pKCacheF16];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dKNew offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dVNew offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->kNorm offset:0 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:slotOff atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:slotOff atIndex:4];
+            [enc setBytes:&e->nKV length:4 atIndex:5];
+            [enc setBytes:&e->headDim length:4 atIndex:6];
+            [enc setBytes:&e->eps length:4 atIndex:7];
+            [enc setBytes:&e->theta length:4 atIndex:8];
+            [enc setBytes:&ctxStart length:4 atIndex:9];
+            [enc setBytes:&nNew length:4 atIndex:10];
+            [enc setBytes:&e->ctxWindow length:4 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(e->nKV, nNew, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        return gmd_track_cb(e, cb, 1, errOut);
+    }
+}
+
+static int gmd_ingest_context_slots_meta(gmd_engine* e, const float* concat, const uint32_t* ctxMeta, uint32_t nNew, char** errOut) {
+    if (nNew == 0u) return 0;
+    if (gmd_wait_ingest(e, errOut) != 0) return 1;
+    @autoreleasepool {
+        uint32_t h = e->hidden;
+        memcpy([(__bridge id<MTLBuffer>)e->dConcat contents], concat, (size_t)nNew * e->nTaps * h * 4);
+        memcpy([(__bridge id<MTLBuffer>)e->dCtxMeta contents], ctxMeta, (size_t)nNew * 2u * 4);
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)e->queue;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!cb || !enc) {
+            if (errOut) *errOut = strdup("failed to create Metal command buffer");
+            return 1;
+        }
+        gmd_enc_f32_to_f16(enc, e, e->dConcat, 0, nNew * e->nTaps * h);
+        if ((e->fc.cols & 15u) == 0u) {
+            gmd_enc_nvfp4_h(enc, e, e->fc, e->dXH, e->dContext, 0, nNew);
+        } else {
+            gmd_enc_nvfp4(enc, e, e->fc, e->dConcat, 0, e->dContext, 0, nNew);
+        }
+        if (e->hasHiddenNorm) {
+            gmd_enc_rmsnorm_h(enc, e, e->dContext, 0, e->hiddenNorm, e->dContext, e->dXH, nNew, 1u);
+        } else {
+            gmd_enc_f32_to_f16(enc, e, e->dContext, 0, nNew * h);
+        }
+        for (uint32_t li = 0; li < e->nLayers; li++) {
+            gmd_layer* l = &e->layers[li];
+            if ((l->k.cols & 15u) == 0u) {
+                gmd_enc_nvfp4_h(enc, e, l->k, e->dXH, e->dKNew, 0, nNew);
+                gmd_enc_nvfp4_h(enc, e, l->v, e->dXH, e->dVNew, 0, nNew);
+            } else {
+                gmd_enc_nvfp4(enc, e, l->k, e->dContext, 0, e->dKNew, 0, nNew);
+                gmd_enc_nvfp4(enc, e, l->v, e->dContext, 0, e->dVNew, 0, nNew);
+            }
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pKCacheF16Slots];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dKNew offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dVNew offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->kNorm offset:0 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dCtxMeta offset:0 atIndex:5];
+            [enc setBytes:&e->nKV length:4 atIndex:6];
+            [enc setBytes:&e->headDim length:4 atIndex:7];
+            [enc setBytes:&e->eps length:4 atIndex:8];
+            [enc setBytes:&e->theta length:4 atIndex:9];
+            [enc setBytes:&nNew length:4 atIndex:10];
+            [enc setBytes:&e->ctxWindow length:4 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(e->nKV, nNew, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        return gmd_track_cb(e, cb, 1, errOut);
+    }
+}
+
+static void gmd_enc_conv_h_slots(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void* x, void* base, void* delta, void* out, void* outH, uint32_t batch, uint32_t side, uint32_t writeH, uint32_t blkSize) {
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pConvHSlots];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)base offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)delta offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)outH offset:0 atIndex:4];
+    [enc setBytes:&batch length:4 atIndex:5];
+    [enc setBytes:&e->hidden length:4 atIndex:6];
+    [enc setBytes:&e->convG length:4 atIndex:7];
+    [enc setBytes:&e->convK length:4 atIndex:8];
+    [enc setBytes:&side length:4 atIndex:9];
+    [enc setBytes:&writeH length:4 atIndex:10];
+    [enc setBytes:&blkSize length:4 atIndex:11];
+    uint32_t n = batch * e->hidden;
+    [enc dispatchThreadgroups:MTLSizeMake((n + 127u) / 128u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static int gmd_run_draft_multislot(gmd_engine* e, void* dAnchors, const float* hostAnchors,
+    const uint32_t* draftMeta, uint32_t numSlots, uint32_t count,
+    float* topVOut, int32_t* topIOut, float* zOut, char** errOut)
+{
+    @autoreleasepool {
+        uint32_t blk = count + 1u;
+        uint32_t B = numSlots * blk;
+        uint32_t totalDraft = numSlots * count;
+        uint32_t h = e->hidden;
+
+        if (hostAnchors) {
+            memcpy([(__bridge id<MTLBuffer>)e->dAnchors contents], hostAnchors, (size_t)numSlots * h * 4u);
+            dAnchors = e->dAnchors;
+        }
+        memcpy([(__bridge id<MTLBuffer>)e->dDraftMeta contents], draftMeta, (size_t)numSlots * 2u * 4u);
+
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)e->queue;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!cb || !enc) {
+            if (errOut) *errOut = strdup("failed to create Metal command buffer");
+            return 1;
+        }
+
+        // 1. Prepare block input [S * blk, hidden] from S anchors + shared dMask.
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPrepareBlockMulti];
+        [enc setBuffer:(__bridge id<MTLBuffer>)dAnchors offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dMask offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBlockX offset:0 atIndex:2];
+        [enc setBytes:&h length:4 atIndex:3];
+        [enc setBytes:&numSlots length:4 atIndex:4];
+        [enc setBytes:&blk length:4 atIndex:5];
+        uint32_t prepN = B * h;
+        [enc dispatchThreadgroups:MTLSizeMake((prepN + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // 2. All DFlash-2 layers in one command buffer.
+        for (uint32_t li = 0; li < e->nLayers; li++) {
+            gmd_layer* l = &e->layers[li];
+            gmd_enc_rmsnorm_h(enc, e, e->dBlockX, 0, l->inputNorm, e->dNormY, e->dXH, B, 1u);
+            if (l->hasAttnConv) {
+                gmd_enc_bf16_h(enc, e, l->attnConvProj, e->dXH, e->dDelta, 0, B);
+                gmd_enc_conv_h_slots(enc, e, e->dNormY, l->attnConvBase, e->dDelta, e->dConvOut, e->dXH, B, 0u, 1u, blk);
+            }
+            gmd_enc_qkv_h(enc, e, l, e->dXH, B);
+
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pKNormRoPEBlkSlots];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dK offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->kNorm offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dDraftMeta offset:0 atIndex:2];
+            [enc setBytes:&e->nKV length:4 atIndex:3];
+            [enc setBytes:&e->headDim length:4 atIndex:4];
+            [enc setBytes:&e->eps length:4 atIndex:5];
+            [enc setBytes:&e->theta length:4 atIndex:6];
+            [enc setBytes:&blk length:4 atIndex:7];
+            [enc setBytes:&B length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(e->nKV, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQACtxSlots];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dQ offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dK offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dV offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)l->qNorm offset:0 atIndex:5];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dDraftMeta offset:0 atIndex:6];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dAttn offset:0 atIndex:7];
+            [enc setBytes:&e->nQ length:4 atIndex:8];
+            [enc setBytes:&e->nKV length:4 atIndex:9];
+            [enc setBytes:&e->headDim length:4 atIndex:10];
+            [enc setBytes:&e->eps length:4 atIndex:11];
+            [enc setBytes:&e->theta length:4 atIndex:12];
+            [enc setBytes:&e->ctxWindow length:4 atIndex:13];
+            [enc setBytes:&blk length:4 atIndex:14];
+            [enc setBytes:&B length:4 atIndex:15];
+            [enc dispatchThreadgroups:MTLSizeMake(e->nQ, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            gmd_enc_f32_to_f16(enc, e, e->dAttn, 0, B * e->qDim);
+            gmd_enc_nvfp4_h(enc, e, l->o, e->dXH, e->dO, 0, B);
+            void* attnOut = e->dO;
+            if (l->hasAttnConv) {
+                gmd_enc_conv_h_slots(enc, e, e->dO, l->attnConvBase, e->dDelta, e->dConvOut, e->dXH, B, 1u, 0u, blk);
+                attnOut = e->dConvOut;
+            }
+            gmd_enc_res(enc, e, e->dBlockX, attnOut, B * h);
+
+            gmd_enc_rmsnorm_h(enc, e, e->dBlockX, 0, l->postNorm, e->dNormY, e->dXH, B, 1u);
+            if (l->hasMlpConv) {
+                gmd_enc_bf16_h(enc, e, l->mlpConvProj, e->dXH, e->dDelta, 0, B);
+                gmd_enc_conv_h_slots(enc, e, e->dNormY, l->mlpConvBase, e->dDelta, e->dConvOut, e->dXH, B, 0u, 1u, blk);
+            }
+            gmd_enc_gate_up_swiglu_h(enc, e, l->gate, l->up, e->dXH, e->dGate, B);
+            gmd_enc_nvfp4_h(enc, e, l->down, e->dGate, e->dDown, 0, B);
+            void* mlpOut = e->dDown;
+            if (l->hasMlpConv) {
+                gmd_enc_conv_h_slots(enc, e, e->dDown, l->mlpConvBase, e->dDelta, e->dConvOut, e->dXH, B, 1u, 0u, blk);
+                mlpOut = e->dConvOut;
+            }
+            gmd_enc_res(enc, e, e->dBlockX, mlpOut, B * h);
+        }
+
+        // 3. Compact draft-only rows [S*count, h] into dO (skipping anchor row 0 of each slot).
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGatherDraftRows];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBlockX offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dO offset:0 atIndex:1];
+        [enc setBytes:&h length:4 atIndex:2];
+        [enc setBytes:&numSlots length:4 atIndex:3];
+        [enc setBytes:&count length:4 atIndex:4];
+        uint32_t draftN = totalDraft * h;
+        [enc dispatchThreadgroups:MTLSizeMake((draftN + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // 4. Final norm -> BOTH dNormY (FP32) and dXH (FP16) for hiddenProj & LM-head.
+        if (e->hasNormW) {
+            gmd_enc_rmsnorm_h(enc, e, e->dO, 0, e->normW, e->dNormY, e->dXH, totalDraft, 1u);
+        } else {
+            gmd_enc_copy(enc, e, e->dNormY, 0, e->dO, 0, draftN);
+            gmd_enc_f32_to_f16(enc, e, e->dNormY, 0, draftN);
+        }
+        if (e->rank > 0u) {
+            gmd_enc_bf16_h(enc, e, e->hiddenProj, e->dXH, e->dZ, 0, totalDraft);
+        }
+
+        // 5. Batched LM-head top-K over all S*count draft rows in ONE pass.
+        uint32_t lmBlocks = e->lmBlocks;
+        if ((e->hidden & 63u) == 0u && totalDraft >= 2u && totalDraft <= 16u && e->pTopK1MMAFast) {
+            uint32_t maxB = (e->vocab + 63u) / 64u;
+            if (maxB < lmBlocks) lmBlocks = maxB;
+            if (lmBlocks == 0u) lmBlocks = 1u;
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK1MMAFast];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmCodes offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmScales offset:0 atIndex:1];
+            [enc setBytes:&e->lmScale2 length:4 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1V offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1I offset:0 atIndex:5];
+            [enc setBytes:&e->vocab length:4 atIndex:6];
+            [enc setBytes:&e->hidden length:4 atIndex:7];
+            [enc setBytes:&totalDraft length:4 atIndex:8];
+            [enc setBytes:&e->topK length:4 atIndex:9];
+            [enc setBytes:&lmBlocks length:4 atIndex:10];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(lmBlocks, (totalDraft + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if ((e->hidden & 15u) == 0u && totalDraft >= 1u && totalDraft <= 8u && e->pTopK1LUT) {
+            uint32_t maxB = (e->vocab + 7u) / 8u;
+            if (maxB < lmBlocks) lmBlocks = maxB;
+            if (lmBlocks == 0u) lmBlocks = 1u;
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK1LUT];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmCodes offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmScales offset:0 atIndex:1];
+            [enc setBytes:&e->lmScale2 length:4 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1V offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1I offset:0 atIndex:5];
+            [enc setBytes:&e->vocab length:4 atIndex:6];
+            [enc setBytes:&e->hidden length:4 atIndex:7];
+            [enc setBytes:&totalDraft length:4 atIndex:8];
+            [enc setBytes:&e->topK length:4 atIndex:9];
+            [enc setBytes:&lmBlocks length:4 atIndex:10];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(lmBlocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmCodes offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmScales offset:0 atIndex:1];
+            [enc setBytes:&e->lmScale2 length:4 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dNormY offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1V offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1I offset:0 atIndex:5];
+            [enc setBytes:&e->vocab length:4 atIndex:6];
+            [enc setBytes:&e->hidden length:4 atIndex:7];
+            [enc setBytes:&totalDraft length:4 atIndex:8];
+            [enc setBytes:&e->topK length:4 atIndex:9];
+            [enc setBytes:&lmBlocks length:4 atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(lmBlocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pTopK2Par];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1V offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopS1I offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopV offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)e->dTopI offset:0 atIndex:3];
+        [enc setBytes:&lmBlocks length:4 atIndex:4];
+        [enc setBytes:&totalDraft length:4 atIndex:5];
+        [enc setBytes:&e->topK length:4 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(totalDraft, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (errOut) *errOut = gmd_strdup(cb.error ? cb.error.localizedDescription : @"Metal multi-slot command buffer failed");
+            return 1;
+        }
+        memcpy(topVOut, [(__bridge id<MTLBuffer>)e->dTopV contents], (size_t)totalDraft * e->topK * 4u);
+        memcpy(topIOut, [(__bridge id<MTLBuffer>)e->dTopI contents], (size_t)totalDraft * e->topK * 4u);
+        if (e->rank > 0u) {
+            memcpy(zOut, [(__bridge id<MTLBuffer>)e->dZ contents], (size_t)totalDraft * e->rank * 4u);
+        }
+        return 0;
+    }
+}
+
 static double gmd_time_block(id<MTLCommandQueue> q, void (^block)(id<MTLComputeCommandEncoder>)) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -1231,25 +1707,28 @@ import "C"
 import (
 	"fmt"
 	"math"
+	"os"
 	"unsafe"
 
 	"m31labs.dev/eos/runtime/backends/metal"
 )
 
 type dflash2MetalEngine struct {
-	eng       *C.gmd_engine
-	targetIDs []int
-	hidden    int
-	vocab     int
-	rank      int
-	topK      int
-	maxBlock  int
-	ctxWindow int
-	ctxLen    int
-	stageRows int
-	maxIngest int
-	predBook  []float32
-	succBook  []float32
+	eng        *C.gmd_engine
+	targetIDs  []int
+	hidden     int
+	vocab      int
+	rank       int
+	topK       int
+	maxBlock   int
+	ctxWindow  int
+	ctxLen     int
+	maxSlots   int
+	slotCtxLen []int
+	stageRows  int
+	maxIngest  int
+	predBook   []float32
+	succBook   []float32
 
 	concatHost []float32
 	blockHost  []float32
@@ -1439,6 +1918,9 @@ func (m *dflash2MetalEngine) ResetContext() {
 	_ = m.WaitPendingIngest()
 	m.ctxLen = 0
 	m.stageRows = 0
+	if len(m.slotCtxLen) > 0 {
+		m.slotCtxLen[0] = 0
+	}
 }
 
 func (m *dflash2MetalEngine) TruncateContext(n int) {
@@ -1452,6 +1934,9 @@ func (m *dflash2MetalEngine) TruncateContext(n int) {
 	}
 	if n < m.ctxLen {
 		m.ctxLen = n
+	}
+	if len(m.slotCtxLen) > 0 {
+		m.slotCtxLen[0] = m.ctxLen
 	}
 }
 
@@ -1702,6 +2187,10 @@ func (m *dflash2MetalEngine) DraftBatchWithDeviceTaps(dAnchor unsafe.Pointer, ma
 }
 
 func (m *dflash2MetalEngine) decodeDraft(prevTok, count int, outputMultiplier, softcap float32) []int {
+	return m.decodeDraftAt(prevTok, 0, count, outputMultiplier, softcap)
+}
+
+func (m *dflash2MetalEngine) decodeDraftAt(prevTok, rowOff, count int, outputMultiplier, softcap float32) []int {
 	mult := outputMultiplier
 	if mult == 0 {
 		mult = 1
@@ -1709,18 +2198,19 @@ func (m *dflash2MetalEngine) decodeDraft(prevTok, count int, outputMultiplier, s
 	draft := make([]int, 0, count)
 	prev := prevTok
 	for pos := 0; pos < count; pos++ {
+		p := rowOff + pos
 		bestID, bestScore := -1, float32(math.Inf(-1))
 		var pred, z []float32
 		if m.rank > 0 && len(m.predBook) == m.vocab*m.rank && len(m.succBook) == m.vocab*m.rank {
 			pred = m.predBook[prev*m.rank : (prev+1)*m.rank]
-			z = m.zHost[pos*m.rank : (pos+1)*m.rank]
+			z = m.zHost[p*m.rank : (p+1)*m.rank]
 		}
 		for j := 0; j < m.topK; j++ {
-			id := int(m.topIHost[pos*m.topK+j])
+			id := int(m.topIHost[p*m.topK+j])
 			if id < 0 || id >= m.vocab {
 				continue
 			}
-			s := m.topVHost[pos*m.topK+j] * mult
+			s := m.topVHost[p*m.topK+j] * mult
 			if softcap > 0 {
 				s = softcap * float32(math.Tanh(float64(s/softcap)))
 			}
@@ -1804,6 +2294,360 @@ func (m *dflash2MetalEngine) DraftBatchWithContext(anchor, mask []float32, newTa
 	}
 	m.ctxLen += nNew
 	return m.decodeDraft(prevTok, count, outputMultiplier, softcap), nil
+}
+
+func (m *dflash2MetalEngine) EnableMultiSlot(maxSlots int) error {
+	if m == nil || m.eng == nil {
+		return fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if os.Getenv("EOS_DFLASH2_NO_MULTISLOT") == "1" {
+		return fmt.Errorf("dflash2 metal: multi-slot disabled by EOS_DFLASH2_NO_MULTISLOT=1")
+	}
+	if maxSlots < 1 {
+		return fmt.Errorf("dflash2 metal: maxSlots %d < 1", maxSlots)
+	}
+	if m.maxSlots == maxSlots && len(m.slotCtxLen) == maxSlots {
+		return nil
+	}
+	var cerr *C.char
+	if C.gmd_enable_multislot(m.eng, C.uint32_t(maxSlots), &cerr) != 0 {
+		return gmdTakeErr(cerr)
+	}
+	m.maxSlots = maxSlots
+	m.slotCtxLen = make([]int, maxSlots)
+	m.ctxLen = 0
+	m.stageRows = 0
+	const msB = 16
+	if len(m.blockHost) < msB*m.hidden {
+		m.blockHost = make([]float32, msB*m.hidden)
+	}
+	if len(m.topVHost) < msB*m.topK {
+		m.topVHost = make([]float32, msB*m.topK)
+	}
+	if len(m.topIHost) < msB*m.topK {
+		m.topIHost = make([]int32, msB*m.topK)
+	}
+	if len(m.zHost) < max(1, m.rank)*msB {
+		m.zHost = make([]float32, max(1, m.rank)*msB)
+	}
+	return nil
+}
+
+func (m *dflash2MetalEngine) MaxSlots() int {
+	if m == nil {
+		return 0
+	}
+	if m.maxSlots <= 0 {
+		return 1
+	}
+	return m.maxSlots
+}
+
+func (m *dflash2MetalEngine) ResetSlotContext(slot int) {
+	if m == nil || slot < 0 || slot >= m.MaxSlots() {
+		return
+	}
+	if slot == 0 {
+		m.ResetContext()
+		return
+	}
+	_ = m.WaitPendingIngest()
+	if slot < len(m.slotCtxLen) {
+		m.slotCtxLen[slot] = 0
+	}
+}
+
+func (m *dflash2MetalEngine) TruncateSlotContext(slot, n int) {
+	if m == nil || slot < 0 || slot >= m.MaxSlots() {
+		return
+	}
+	if slot == 0 {
+		m.TruncateContext(n)
+		return
+	}
+	_ = m.WaitPendingIngest()
+	if n < 0 {
+		n = 0
+	}
+	if slot < len(m.slotCtxLen) && n < m.slotCtxLen[slot] {
+		m.slotCtxLen[slot] = n
+	}
+}
+
+func (m *dflash2MetalEngine) SlotContextLen(slot int) int {
+	if m == nil || slot < 0 || slot >= m.MaxSlots() {
+		return 0
+	}
+	if slot == 0 {
+		return m.ctxLen
+	}
+	if slot < len(m.slotCtxLen) {
+		return m.slotCtxLen[slot]
+	}
+	return 0
+}
+
+func (m *dflash2MetalEngine) CopySlotContext(dstSlot, srcSlot, prefixLen int) error {
+	if m == nil || m.eng == nil {
+		return fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if m.maxSlots < 1 || len(m.slotCtxLen) == 0 {
+		return fmt.Errorf("dflash2 metal: multi-slot not enabled")
+	}
+	if srcSlot < 0 || srcSlot >= m.maxSlots || dstSlot < 0 || dstSlot >= m.maxSlots {
+		return fmt.Errorf("dflash2 metal: slot out of range (dst=%d src=%d max=%d)", dstSlot, srcSlot, m.maxSlots)
+	}
+	srcLen := m.SlotContextLen(srcSlot)
+	if prefixLen < 0 || prefixLen > srcLen {
+		return fmt.Errorf("dflash2 metal: invalid prefixLen %d (srcLen=%d)", prefixLen, srcLen)
+	}
+	if dstSlot == srcSlot {
+		m.TruncateSlotContext(dstSlot, prefixLen)
+		return nil
+	}
+	if prefixLen == 0 {
+		m.slotCtxLen[dstSlot] = 0
+		if dstSlot == 0 {
+			m.ctxLen = 0
+			m.stageRows = 0
+		}
+		return nil
+	}
+	active := min(prefixLen, m.ctxWindow)
+	startPos := prefixLen - active
+	if srcLen > m.ctxWindow && prefixLen < srcLen && startPos < srcLen-m.ctxWindow {
+		return fmt.Errorf("dflash2 metal: prefixLen %d already evicted from ring (srcLen=%d window=%d)", prefixLen, srcLen, m.ctxWindow)
+	}
+	startIdx := startPos % m.ctxWindow
+	first := min(active, m.ctxWindow-startIdx)
+	second := active - first
+	var cerr *C.char
+	if C.gmd_copy_slot_context(m.eng, C.uint32_t(dstSlot), C.uint32_t(srcSlot), C.uint32_t(startIdx), C.uint32_t(first), C.uint32_t(second), &cerr) != 0 {
+		return gmdTakeErr(cerr)
+	}
+	m.slotCtxLen[dstSlot] = prefixLen
+	if dstSlot == 0 {
+		m.ctxLen = prefixLen
+		m.stageRows = 0
+	}
+	return nil
+}
+
+func (m *dflash2MetalEngine) IngestSlotContext(slot int, tapsByRow [][][]float32) error {
+	if m == nil || m.eng == nil {
+		return fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if slot == 0 {
+		if err := m.IngestContext(tapsByRow); err != nil {
+			return err
+		}
+		if len(m.slotCtxLen) > 0 {
+			m.slotCtxLen[0] = m.ctxLen
+		}
+		return nil
+	}
+	if m.maxSlots < 1 || slot < 0 || slot >= m.maxSlots {
+		return fmt.Errorf("dflash2 metal: slot %d out of range [0,%d)", slot, m.MaxSlots())
+	}
+	if len(tapsByRow) == 0 {
+		return nil
+	}
+	for off := 0; off < len(tapsByRow); off += m.maxIngest {
+		end := min(off+m.maxIngest, len(tapsByRow))
+		nNew, err := m.packContextRows(tapsByRow[off:end])
+		if err != nil {
+			return err
+		}
+		var cerr *C.char
+		rc := C.gmd_ingest_context_slot_impl(m.eng, C.uint32_t(slot), (*C.float)(&m.concatHost[0]), nil, 0, 0, C.uint32_t(m.slotCtxLen[slot]), C.uint32_t(nNew), &cerr)
+		if rc != 0 {
+			return gmdTakeErr(cerr)
+		}
+		m.slotCtxLen[slot] += nNew
+	}
+	return nil
+}
+
+func (m *dflash2MetalEngine) IngestSlotContextDevice(slot int, dTaps unsafe.Pointer, capRows, startRow, nRows int) error {
+	if m == nil || m.eng == nil {
+		return fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if slot == 0 {
+		if err := m.IngestContextDevice(dTaps, capRows, startRow, nRows); err != nil {
+			return err
+		}
+		if len(m.slotCtxLen) > 0 {
+			m.slotCtxLen[0] = m.ctxLen
+		}
+		return nil
+	}
+	if m.maxSlots < 1 || slot < 0 || slot >= m.maxSlots {
+		return fmt.Errorf("dflash2 metal: slot %d out of range [0,%d)", slot, m.MaxSlots())
+	}
+	if nRows <= 0 {
+		return nil
+	}
+	if dTaps == nil || capRows <= 0 || startRow < 0 || startRow+nRows > capRows {
+		return fmt.Errorf("dflash2 metal: invalid device tap range [%d..%d) cap=%d", startRow, startRow+nRows, capRows)
+	}
+	if nRows > m.ctxWindow {
+		skip := nRows - m.ctxWindow
+		m.slotCtxLen[slot] += skip
+		startRow += skip
+		nRows = m.ctxWindow
+	}
+	for off := 0; off < nRows; off += m.maxIngest {
+		chunk := min(m.maxIngest, nRows-off)
+		var cerr *C.char
+		rc := C.gmd_ingest_context_slot_impl(
+			m.eng, C.uint32_t(slot), nil, dTaps,
+			C.uint32_t(capRows), C.uint32_t(startRow+off),
+			C.uint32_t(m.slotCtxLen[slot]), C.uint32_t(chunk), &cerr,
+		)
+		if rc != 0 {
+			return gmdTakeErr(cerr)
+		}
+		m.slotCtxLen[slot] += chunk
+	}
+	return nil
+}
+
+// IngestSlotsContextMeta appends heterogeneous (slot, ctxPos) rows using the
+// dflash_metal_k_norm_rope_cache_f16_slots kernel.
+func (m *dflash2MetalEngine) IngestSlotsContextMeta(slots, ctxPos []int, tapsByRow [][][]float32) error {
+	if m == nil || m.eng == nil {
+		return fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if m.maxSlots < 1 || len(m.slotCtxLen) == 0 {
+		return fmt.Errorf("dflash2 metal: multi-slot not enabled")
+	}
+	n := len(tapsByRow)
+	if n == 0 {
+		return nil
+	}
+	if len(slots) != n || len(ctxPos) != n {
+		return fmt.Errorf("dflash2 metal: meta length mismatch slots=%d ctxPos=%d rows=%d", len(slots), len(ctxPos), n)
+	}
+	for off := 0; off < n; off += m.maxIngest {
+		end := min(off+m.maxIngest, n)
+		chunk := end - off
+		if _, err := m.packContextRows(tapsByRow[off:end]); err != nil {
+			return err
+		}
+		meta := make([]uint32, chunk*2)
+		for i := 0; i < chunk; i++ {
+			s := slots[off+i]
+			p := ctxPos[off+i]
+			if s < 0 || s >= m.maxSlots || p < 0 {
+				return fmt.Errorf("dflash2 metal: invalid meta (slot=%d pos=%d)", s, p)
+			}
+			meta[2*i] = uint32(s)
+			meta[2*i+1] = uint32(p)
+		}
+		var cerr *C.char
+		rc := C.gmd_ingest_context_slots_meta(m.eng, (*C.float)(&m.concatHost[0]), (*C.uint32_t)(&meta[0]), C.uint32_t(chunk), &cerr)
+		if rc != 0 {
+			return gmdTakeErr(cerr)
+		}
+		for i := 0; i < chunk; i++ {
+			s := slots[off+i]
+			p := ctxPos[off+i]
+			if p+1 > m.slotCtxLen[s] {
+				m.slotCtxLen[s] = p + 1
+				if s == 0 {
+					m.ctxLen = p + 1
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (m *dflash2MetalEngine) draftBatchMultiSlotInner(slots []int, dAnchors unsafe.Pointer, hostAnchors []float32, prevToks []int, count int, outputMultiplier, softcap float32) ([][]int, error) {
+	if m == nil || m.eng == nil {
+		return nil, fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if os.Getenv("EOS_DFLASH2_NO_MULTISLOT") == "1" {
+		return nil, fmt.Errorf("dflash2 metal: multi-slot disabled by EOS_DFLASH2_NO_MULTISLOT=1")
+	}
+	if m.maxSlots < 1 || len(m.slotCtxLen) == 0 {
+		return nil, fmt.Errorf("dflash2 metal: multi-slot not enabled")
+	}
+	if err := m.FlushPendingIngest(); err != nil {
+		return nil, err
+	}
+	numSlots := len(slots)
+	if numSlots == 0 {
+		return nil, nil
+	}
+	if len(prevToks) != numSlots {
+		return nil, fmt.Errorf("dflash2 metal: prevToks len %d != slots len %d", len(prevToks), numSlots)
+	}
+	if count <= 0 || count > m.maxBlock-1 {
+		return nil, fmt.Errorf("dflash2 metal: count %d out of range [1,%d]", count, m.maxBlock-1)
+	}
+	blk := count + 1
+	if numSlots*blk > 16 {
+		return nil, fmt.Errorf("dflash2 metal: total batch %d (%d*%d) exceeds max 16", numSlots*blk, numSlots, blk)
+	}
+	if !m.maskSet {
+		return nil, fmt.Errorf("dflash2 metal: mask not set (call SetMask first)")
+	}
+	draftMeta := make([]uint32, numSlots*2)
+	for s, slot := range slots {
+		if slot < 0 || slot >= m.maxSlots {
+			return nil, fmt.Errorf("dflash2 metal: slot %d out of range [0,%d)", slot, m.maxSlots)
+		}
+		if prevToks[s] < 0 || prevToks[s] >= m.vocab {
+			return nil, fmt.Errorf("dflash2 metal: prevTok %d out of range [0,%d)", prevToks[s], m.vocab)
+		}
+		draftMeta[2*s] = uint32(slot)
+		draftMeta[2*s+1] = uint32(m.SlotContextLen(slot))
+	}
+	var hostPtr *C.float
+	if hostAnchors != nil {
+		hostPtr = (*C.float)(&hostAnchors[0])
+	} else if dAnchors == nil {
+		return nil, fmt.Errorf("dflash2 metal: nil dAnchors")
+	}
+	var cerr *C.char
+	rc := C.gmd_run_draft_multislot(
+		m.eng, dAnchors, hostPtr, (*C.uint32_t)(&draftMeta[0]),
+		C.uint32_t(numSlots), C.uint32_t(count),
+		(*C.float)(&m.topVHost[0]), (*C.int32_t)(&m.topIHost[0]), (*C.float)(&m.zHost[0]), &cerr,
+	)
+	if rc != 0 {
+		return nil, gmdTakeErr(cerr)
+	}
+	out := make([][]int, numSlots)
+	for s := 0; s < numSlots; s++ {
+		out[s] = m.decodeDraftAt(prevToks[s], s*count, count, outputMultiplier, softcap)
+	}
+	return out, nil
+}
+
+// DraftBatchMultiSlot runs S blocks of (count+1) rows (S*(count+1) <= 16) in one
+// Metal command buffer. dAnchors is a contiguous [len(slots), hidden] float32 MTLBuffer.
+func (m *dflash2MetalEngine) DraftBatchMultiSlot(slots []int, dAnchors unsafe.Pointer, prevToks []int, count int, outputMultiplier, softcap float32) ([][]int, error) {
+	return m.draftBatchMultiSlotInner(slots, dAnchors, nil, prevToks, count, outputMultiplier, softcap)
+}
+
+// DraftBatchMultiSlotHost runs multi-slot drafting from host anchor slices ([len(slots)][hidden]).
+func (m *dflash2MetalEngine) DraftBatchMultiSlotHost(slots []int, anchors [][]float32, prevToks []int, count int, outputMultiplier, softcap float32) ([][]int, error) {
+	if m == nil || m.eng == nil {
+		return nil, fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if len(anchors) != len(slots) {
+		return nil, fmt.Errorf("dflash2 metal: anchors len %d != slots len %d", len(anchors), len(slots))
+	}
+	flat := make([]float32, len(slots)*m.hidden)
+	for s, a := range anchors {
+		if len(a) != m.hidden {
+			return nil, fmt.Errorf("dflash2 metal: anchor[%d] len %d != %d", s, len(a), m.hidden)
+		}
+		copy(flat[s*m.hidden:(s+1)*m.hidden], a)
+	}
+	return m.draftBatchMultiSlotInner(slots, nil, flat, prevToks, count, outputMultiplier, softcap)
 }
 
 func (m *dflash2MetalEngine) MetalBytes() uint64 {
