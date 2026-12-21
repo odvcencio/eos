@@ -173,7 +173,7 @@ static void eosMetalKernelDestroy(EosMetalKernel* kernel) {
 	free(kernel);
 }
 
-static int eosMetalLaunchRowWise(EosMetalRuntime* rt, EosMetalKernel* kernel, const float* in0, float* out0, int rows, int cols, int seqLen, int threadgroupSize, char** err) {
+static int eosMetalLaunchRowWise(EosMetalRuntime* rt, EosMetalKernel* kernel, const float* in0, float* out0, int rows, int cols, int seqLen, int threadgroupSize, int warpPerRow, char** err) {
 	@autoreleasepool {
 		id<MTLDevice> device = (__bridge id<MTLDevice>)rt->device;
 		id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)rt->queue;
@@ -201,10 +201,24 @@ static int eosMetalLaunchRowWise(EosMetalRuntime* rt, EosMetalKernel* kernel, co
 		[encoder setBuffer:colsBuf offset:0 atIndex:3];
 		if (seqLen > 0) [encoder setBytes:&seqLen length:sizeof(int) atIndex:4];
 		NSUInteger tg = threadgroupSize > 0 ? (NSUInteger)threadgroupSize : 1;
-		if (tg > pipeline.maxTotalThreadsPerThreadgroup) {
-			tg = pipeline.maxTotalThreadsPerThreadgroup;
+		NSUInteger maxTG = pipeline.maxTotalThreadsPerThreadgroup;
+		if (tg > maxTG) {
+			tg = maxTG;
 		}
-		MTLSize grid = MTLSizeMake((NSUInteger)rows, 1, 1);
+		NSUInteger totalThreads = (NSUInteger)rows;
+		if (warpPerRow) {
+			if (tg < 32 || (tg % 32) != 0) {
+				tg = 128;
+			}
+			if (tg > maxTG) {
+				tg = (maxTG / 32) * 32;
+			}
+			if (tg < 32) {
+				tg = 32;
+			}
+			totalThreads = (NSUInteger)rows * 32;
+		}
+		MTLSize grid = MTLSizeMake(totalThreads, 1, 1);
 		MTLSize group = MTLSizeMake(tg, 1, 1);
 		[encoder dispatchThreads:grid threadsPerThreadgroup:group];
 		[encoder endEncoding];
@@ -305,7 +319,7 @@ static int eosMetalLaunchUnary(EosMetalRuntime* rt, EosMetalKernel* kernel, cons
 	}
 }
 
-static int eosMetalLaunchScore(EosMetalRuntime* rt, EosMetalKernel* kernel, const float* query, const float* docs, float* out0, int rows, int cols, int threadgroupSize, char** err) {
+static int eosMetalLaunchScore(EosMetalRuntime* rt, EosMetalKernel* kernel, const float* query, const float* docs, float* out0, int rows, int cols, int threadgroupSize, int warpPerRow, char** err) {
 	@autoreleasepool {
 		id<MTLDevice> device = (__bridge id<MTLDevice>)rt->device;
 		id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)rt->queue;
@@ -335,10 +349,24 @@ static int eosMetalLaunchScore(EosMetalRuntime* rt, EosMetalKernel* kernel, cons
 		[encoder setBuffer:rowsBuf offset:0 atIndex:3];
 		[encoder setBuffer:colsBuf offset:0 atIndex:4];
 		NSUInteger tg = threadgroupSize > 0 ? (NSUInteger)threadgroupSize : 1;
-		if (tg > pipeline.maxTotalThreadsPerThreadgroup) {
-			tg = pipeline.maxTotalThreadsPerThreadgroup;
+		NSUInteger maxTG = pipeline.maxTotalThreadsPerThreadgroup;
+		if (tg > maxTG) {
+			tg = maxTG;
 		}
-		MTLSize grid = MTLSizeMake((NSUInteger)rows, 1, 1);
+		NSUInteger totalThreads = (NSUInteger)rows;
+		if (warpPerRow) {
+			if (tg < 32 || (tg % 32) != 0) {
+				tg = 128;
+			}
+			if (tg > maxTG) {
+				tg = (maxTG / 32) * 32;
+			}
+			if (tg < 32) {
+				tg = 32;
+			}
+			totalThreads = (NSUInteger)rows * 32;
+		}
+		MTLSize grid = MTLSizeMake(totalThreads, 1, 1);
 		MTLSize group = MTLSizeMake(tg, 1, 1);
 		[encoder dispatchThreads:grid threadsPerThreadgroup:group];
 		[encoder endEncoding];
@@ -596,8 +624,12 @@ func (rt *deviceRuntime) runRowWiseKernel(deviceKernel *deviceKernel, kernel eos
 	if kernel.Body[0].Op == "rope" {
 		seqLen = in.Shape[len(in.Shape)-2]
 	}
+	warpPerRow := C.int(0)
+	if strings.Contains(prog.Compiled.Source, "/* eos:warp_per_row */") {
+		warpPerRow = 1
+	}
 	var errStr *C.char
-	if C.eosMetalLaunchRowWise(rt.ptr, deviceKernel.ptr, inPtr, outPtr, C.int(rows), C.int(cols), C.int(seqLen), tg, &errStr) != 0 {
+	if C.eosMetalLaunchRowWise(rt.ptr, deviceKernel.ptr, inPtr, outPtr, C.int(rows), C.int(cols), C.int(seqLen), tg, warpPerRow, &errStr) != 0 {
 		return nil, cStringError(errStr)
 	}
 	return []*backend.Tensor{newOutputTensor(kernel, outShape, outHost)}, nil
@@ -680,8 +712,12 @@ func (rt *deviceRuntime) runScoreKernel(deviceKernel *deviceKernel, kernel eosar
 	if len(outHost) > 0 {
 		outPtr = (*C.float)(unsafe.Pointer(&outHost[0]))
 	}
+	warpPerRow := C.int(0)
+	if strings.Contains(prog.Compiled.Source, "/* eos:warp_per_row */") {
+		warpPerRow = 1
+	}
 	var errStr *C.char
-	if C.eosMetalLaunchScore(rt.ptr, deviceKernel.ptr, queryPtr, docsPtr, outPtr, C.int(rows), C.int(cols), tg, &errStr) != 0 {
+	if C.eosMetalLaunchScore(rt.ptr, deviceKernel.ptr, queryPtr, docsPtr, outPtr, C.int(rows), C.int(cols), tg, warpPerRow, &errStr) != 0 {
 		return nil, cStringError(errStr)
 	}
 	return []*backend.Tensor{newOutputTensor(kernel, []int{rows}, outHost)}, nil

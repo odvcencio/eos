@@ -9,8 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
+	"m31labs.dev/eos/compiler"
 	"m31labs.dev/eos/runtime/backend"
 )
 
@@ -632,6 +634,550 @@ func TestBERTCUDATokenTableParity(t *testing.T) {
 					t.Fatal("buffers retained after close")
 				}
 			})
+		}
+	}
+}
+
+func TestBERTCUDAFastGraphParityAndBench(t *testing.T) {
+	rt, err := newDeviceRuntime()
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer rt.close()
+	if int(rt.ptr.major) < 8 {
+		t.Skip("fast BERT needs compute capability 8.0 or later")
+	}
+
+	// 1. Parity: bit-exact (max_abs == 0.0) across capture, replay with fresh inputs, and kill-switch.
+	for _, prec := range []string{"tf32", "bf16"} {
+		t.Run("parity/"+prec, func(t *testing.T) {
+			cleanupFastBERTInferenceState(rt)
+			defer cleanupFastBERTInferenceState(rt)
+			t.Setenv("EOS_BERT_CUDA_PRECISION", prec)
+
+			spec := genericBERTTestSpec{
+				name:         "6L_384d_12h",
+				vocab:        1024,
+				maxPos:       512,
+				typeVocab:    2,
+				layers:       6,
+				hidden:       384,
+				heads:        12,
+				intermediate: 1536,
+				pooling:      "masked_mean",
+				batch:        4,
+				tokens:       128,
+				epsilon:      1e-12,
+			}
+			step, inputsA := buildSyntheticBERTInputsForGenericTestWithMode(spec, true)
+			// Build second distinct input batch (different token IDs and right-padded mask).
+			inputsB := make([]*backend.Tensor, len(inputsA))
+			copy(inputsB, inputsA)
+			idsB := make([]int32, spec.batch*spec.tokens)
+			maskB := make([]int32, spec.batch*spec.tokens)
+			typeB := make([]int32, spec.batch*spec.tokens)
+			for b := 0; b < spec.batch; b++ {
+				active := spec.tokens - b*7
+				if active < 16 {
+					active = 16
+				}
+				for tok := 0; tok < spec.tokens; tok++ {
+					idx := b*spec.tokens + tok
+					idsB[idx] = int32((idx*13 + 17) % spec.vocab)
+					if tok < active {
+						maskB[idx] = 1
+					}
+					typeB[idx] = int32((b + tok + 1) % spec.typeVocab)
+				}
+			}
+			inputsB[0] = backend.NewTensorI32([]int{spec.batch, spec.tokens}, idsB)
+			inputsB[1] = backend.NewTensorI32([]int{spec.batch, spec.tokens}, maskB)
+			inputsB[2] = backend.NewTensorI32([]int{spec.batch, spec.tokens}, typeB)
+
+			// Eager reference runs (kill-switch on).
+			t.Setenv("EOS_CUDA_BERT_NO_GRAPH", "1")
+			refA, used, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputsA, nil)
+			if err != nil || used != prec {
+				t.Fatalf("eager A (%s): used=%s err=%v", prec, used, err)
+			}
+			refB, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputsB, nil)
+			if err != nil {
+				t.Fatalf("eager B (%s): %v", prec, err)
+			}
+			st, err := getFastBERTInferenceState(rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(st.graphs) != 0 {
+				t.Fatalf("kill-switch EOS_CUDA_BERT_NO_GRAPH=1 captured %d graphs", len(st.graphs))
+			}
+
+			// Graph-enabled runs: capture on A, replay on B, replay on A again.
+			t.Setenv("EOS_CUDA_BERT_NO_GRAPH", "0")
+			gotACap, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputsA, nil)
+			if err != nil {
+				t.Fatalf("graph capture A (%s): %v", prec, err)
+			}
+			if len(st.graphs) != 1 {
+				t.Fatalf("expected 1 captured graph after A, got %d", len(st.graphs))
+			}
+			gotBReplay, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputsB, nil)
+			if err != nil {
+				t.Fatalf("graph replay B (%s): %v", prec, err)
+			}
+			gotAReplay, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputsA, nil)
+			if err != nil {
+				t.Fatalf("graph replay A (%s): %v", prec, err)
+			}
+
+			for _, pair := range []struct {
+				label    string
+				ref, got []float32
+			}{
+				{"captureA", refA.F32, gotACap.F32},
+				{"replayB", refB.F32, gotBReplay.F32},
+				{"replayA", refA.F32, gotAReplay.F32},
+			} {
+				maxAbs := 0.0
+				for i := range pair.ref {
+					d := math.Abs(float64(pair.got[i] - pair.ref[i]))
+					if d > maxAbs {
+						maxAbs = d
+					}
+					if math.Float32bits(pair.got[i]) != math.Float32bits(pair.ref[i]) {
+						t.Fatalf("%s/%s[%d]: graph=%g (%08x) != eager=%g (%08x)",
+							prec, pair.label, i, pair.got[i], math.Float32bits(pair.got[i]), pair.ref[i], math.Float32bits(pair.ref[i]))
+					}
+				}
+				t.Logf("BERT graph parity %s/%s: max_abs=%.1f (bit-exact)", prec, pair.label, maxAbs)
+			}
+
+			// Verify LRU cap of 8 graphs across distinct seqLen buckets.
+			for s := 1; s <= fastBERTMaxGraphs+3; s++ {
+				maskL := make([]int32, spec.batch*spec.tokens)
+				active := 8 + s
+				for b := 0; b < spec.batch; b++ {
+					for tok := 0; tok < active; tok++ {
+						maskL[b*spec.tokens+tok] = 1
+					}
+				}
+				inputsL := make([]*backend.Tensor, len(inputsA))
+				copy(inputsL, inputsA)
+				inputsL[1] = backend.NewTensorI32([]int{spec.batch, spec.tokens}, maskL)
+				if _, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputsL, nil); err != nil {
+					t.Fatalf("LRU bucket %d: %v", s, err)
+				}
+				if len(st.graphs) > fastBERTMaxGraphs {
+					t.Fatalf("graph cache exceeded cap: got %d > %d", len(st.graphs), fastBERTMaxGraphs)
+				}
+			}
+			t.Logf("BERT graph LRU cap verified: %d/%d entries", len(st.graphs), fastBERTMaxGraphs)
+		})
+	}
+
+	// 2. Benchmark RTX 5070 Ti latency: eager vs CUDA Graph for (B=1,S=128), (B=1,S=512), (B=16,S=128).
+	for _, prec := range []string{"tf32", "bf16"} {
+		for _, tc := range []struct{ batch, tokens int }{{1, 128}, {1, 512}, {16, 128}} {
+			t.Run(fmt.Sprintf("bench/%s_B%d_S%d", prec, tc.batch, tc.tokens), func(t *testing.T) {
+				cleanupFastBERTInferenceState(rt)
+				defer cleanupFastBERTInferenceState(rt)
+				t.Setenv("EOS_BERT_CUDA_PRECISION", prec)
+
+				spec := genericBERTTestSpec{
+					name:         fmt.Sprintf("6L_384d_B%d_S%d", tc.batch, tc.tokens),
+					vocab:        1024,
+					maxPos:       512,
+					typeVocab:    2,
+					layers:       6,
+					hidden:       384,
+					heads:        12,
+					intermediate: 1536,
+					pooling:      "cls",
+					batch:        tc.batch,
+					tokens:       tc.tokens,
+					epsilon:      1e-12,
+				}
+				step, inputs := buildSyntheticBERTInputsForGenericTestWithMode(spec, true)
+
+				timeMode := func(noGraph string, iters int) float64 {
+					t.Setenv("EOS_CUDA_BERT_NO_GRAPH", noGraph)
+					for i := 0; i < 20; i++ {
+						if _, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs, nil); err != nil {
+							t.Fatalf("warmup noGraph=%s: %v", noGraph, err)
+						}
+					}
+					t0 := time.Now()
+					for i := 0; i < iters; i++ {
+						if _, _, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs, nil); err != nil {
+							t.Fatalf("iter %d noGraph=%s: %v", i, noGraph, err)
+						}
+					}
+					return float64(time.Since(t0).Nanoseconds()) / float64(iters) / 1e6
+				}
+
+				iters := 200
+				if tc.batch >= 16 {
+					iters = 100
+				}
+				var eagerSamples, graphSamples []float64
+				for r := 0; r < 3; r++ {
+					eagerSamples = append(eagerSamples, timeMode("1", iters))
+					graphSamples = append(graphSamples, timeMode("0", iters))
+				}
+				bestOf := func(xs []float64) float64 {
+					best := xs[0]
+					for _, x := range xs[1:] {
+						if x < best {
+							best = x
+						}
+					}
+					return best
+				}
+				eagerMS := bestOf(eagerSamples)
+				graphMS := bestOf(graphSamples)
+				t.Logf("BERT Fast %s B=%d S=%d: eager=%.4f ms | graph=%.4f ms | speedup=%.2fx",
+					prec, tc.batch, tc.tokens, eagerMS, graphMS, eagerMS/graphMS)
+			})
+		}
+	}
+}
+
+func TestCompilerWarpPerRowCUDAParityAndBench(t *testing.T) {
+	rt, err := newDeviceRuntime()
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer rt.close()
+
+	src := []byte(`
+kernel k_norm(x: f32[T, D]) -> f32[T, D] {
+    return normalize(x)
+}
+kernel k_rms(x: f32[T, D]) -> f32[T, D] {
+    return rmsnorm(x)
+}
+kernel k_ln(x: f32[T, D]) -> f32[T, D] {
+    return layernorm(x)
+}
+kernel k_sm(x: f32[T, D]) -> f32[T, D] {
+    return softmax(x)
+}
+kernel k_rope(x: f32[T, D]) -> f32[T, D] {
+    return rope(x)
+}
+kernel k_dot(q: f32[D], d: f32[N, D]) -> f32[N] {
+    return dot(q, d)
+}
+kernel k_cos(q: f32[D], d: f32[N, D]) -> f32[N] {
+    return cosine(q, d)
+}
+kernel k_l2(q: f32[D], d: f32[N, D]) -> f32[N] {
+    return l2_distance(q, d)
+}
+pipeline p(x: f32[T, D], q: f32[D], d: f32[N, D]) -> f32[N] {
+    let a = k_norm(x)
+    let b = k_rms(a)
+    let c = k_ln(b)
+    let e = k_sm(c)
+    let r = k_rope(e)
+    let s1 = k_dot(q, d)
+    let s2 = k_cos(q, d)
+    return k_l2(q, d)
+}
+`)
+	bundle, err := compiler.Build(src, compiler.Options{ModuleName: "cuda_warp_bench"})
+	if err != nil {
+		t.Fatalf("compiler.Build: %v", err)
+	}
+
+	legacySources := map[string]string{
+		"k_norm": `extern "C" __global__ void k_norm_cuda(const float* in0, float* out0, int rows, int cols) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= rows) return;
+    int base = row * cols;
+    float sum = 0.0f;
+    for (int c = 0; c < cols; ++c) { float v = in0[base + c]; sum += v * v; }
+    float norm = sqrtf(sum);
+    if (norm == 0.0f) norm = 1.0f;
+    for (int c = 0; c < cols; ++c) { out0[base + c] = in0[base + c] / norm; }
+}`,
+		"k_rms": `extern "C" __global__ void k_rms_cuda(const float* in0, float* out0, int rows, int cols) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= rows) return;
+    int base = row * cols;
+    float sum = 0.0f;
+    for (int c = 0; c < cols; ++c) { float v = in0[base + c]; sum += v * v; }
+    float norm = sqrtf(sum);
+    if (norm == 0.0f) norm = 1.0f;
+    for (int c = 0; c < cols; ++c) { out0[base + c] = in0[base + c] / norm; }
+}`,
+		"k_ln": `extern "C" __global__ void k_ln_cuda(const float* in0, float* out0, int rows, int cols) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= rows) return;
+    int base = row * cols;
+    float mean = 0.0f;
+    for (int c = 0; c < cols; ++c) { mean += in0[base + c]; }
+    mean = mean / (float)cols;
+    float variance = 0.0f;
+    for (int c = 0; c < cols; ++c) { float d = in0[base + c] - mean; variance += d * d; }
+    float inv_std = rsqrtf(variance / (float)cols + 1.0e-5f);
+    for (int c = 0; c < cols; ++c) { out0[base + c] = (in0[base + c] - mean) * inv_std; }
+}`,
+		"k_sm": `extern "C" __global__ void k_sm_cuda(const float* in0, float* out0, int rows, int cols) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= rows) return;
+    int base = row * cols;
+    float max_v = in0[base];
+    for (int c = 1; c < cols; ++c) { float v = in0[base + c]; if (v > max_v) max_v = v; }
+    float sum = 0.0f;
+    for (int c = 0; c < cols; ++c) { float v = expf(in0[base + c] - max_v); out0[base + c] = v; sum += v; }
+    if (sum == 0.0f) sum = 1.0f;
+    for (int c = 0; c < cols; ++c) { out0[base + c] = out0[base + c] / sum; }
+}`,
+		"k_dot": `extern "C" __global__ void k_dot_cuda(const float* query, const float* docs, float* out0, int rows, int cols) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= rows) return;
+    int base = row * cols;
+    float dot = 0.0f;
+    for (int c = 0; c < cols; ++c) { dot += query[c] * docs[base + c]; }
+    out0[row] = dot;
+}`,
+		"k_cos": `extern "C" __global__ void k_cos_cuda(const float* query, const float* docs, float* out0, int rows, int cols) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= rows) return;
+    int base = row * cols;
+    float dot = 0.0f, qn = 0.0f, dn = 0.0f;
+    for (int c = 0; c < cols; ++c) { float q = query[c], d = docs[base + c]; dot += q * d; qn += q * q; dn += d * d; }
+    float denom = sqrtf(qn) * sqrtf(dn);
+    out0[row] = denom == 0.0f ? 0.0f : dot / denom;
+}`,
+		"k_l2": `extern "C" __global__ void k_l2_cuda(const float* query, const float* docs, float* out0, int rows, int cols) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= rows) return;
+    int base = row * cols;
+    float dist = 0.0f;
+    for (int c = 0; c < cols; ++c) { float d = query[c] - docs[base + c]; dist += d * d; }
+    out0[row] = sqrtf(dist);
+}`,
+	}
+
+	makeProg := func(entry, source string) *backend.NativeKernelProgram {
+		return &backend.NativeKernelProgram{
+			Compiled: backend.CompiledKernel{
+				Backend: eosartifact.BackendCUDA,
+				Entry:   entry,
+				Source:  source,
+			},
+			LaunchConfig: map[string]any{"launch_block_size": 128},
+		}
+	}
+
+	const rows, cols = 512, 4096
+	inData := make([]float32, rows*cols)
+	qData := make([]float32, cols)
+	for i := range inData {
+		inData[i] = float32(math.Sin(float64(i)*0.013)) * 1.5
+	}
+	for i := range qData {
+		qData[i] = float32(math.Cos(float64(i)*0.021)) * 0.8
+	}
+	inT := backend.NewTensorF32([]int{rows, cols}, inData)
+	qT := backend.NewTensorF32([]int{cols}, qData)
+
+	// Parity on both aligned (512x4096) and unaligned scalar-tail (13x131) shapes + rank-3 rope.
+	tailRows, tailCols := 13, 131
+	tailIn := backend.NewTensorF32([]int{tailRows, tailCols}, inData[:tailRows*tailCols])
+	tailQ := backend.NewTensorF32([]int{tailCols}, qData[:tailCols])
+
+	for _, k := range bundle.Artifact.Kernels {
+		var cudaVar eosartifact.KernelVariant
+		for _, v := range k.Variants {
+			if v.Backend == eosartifact.BackendCUDA {
+				cudaVar = v
+				break
+			}
+		}
+		if cudaVar.Source == "" {
+			t.Fatalf("missing CUDA variant for %s", k.Name)
+		}
+		if k.Name == "k_rope" {
+			// Verify rank-3 rope keeps position modulo seq_len.
+			const b, seq, d = 2, 5, 16
+			rIn := make([]float32, b*seq*d)
+			for i := 0; i < seq*d; i++ {
+				v := float32(math.Sin(float64(i)*0.11 + 0.3))
+				rIn[i] = v
+				rIn[seq*d+i] = v
+			}
+			prog := makeProg(cudaVar.Entry, cudaVar.Source)
+			if err := rt.attachDeviceExecution(prog, k); err != nil {
+				t.Fatalf("attach %s: %v", k.Name, err)
+			}
+			outs, err := prog.Run([]*backend.Tensor{backend.NewTensorF32([]int{b, seq, d}, rIn)})
+			if err != nil {
+				t.Fatalf("run %s: %v", k.Name, err)
+			}
+			out := outs[0].F32
+			for i := 0; i < seq*d; i++ {
+				if out[i] != out[seq*d+i] {
+					t.Fatalf("rope batch row leak at %d: %g vs %g", i, out[i], out[seq*d+i])
+				}
+			}
+			t.Logf("CUDA k_rope rank-3 invariance passed (max_abs=0.0)")
+			continue
+		}
+
+		legSrc := legacySources[k.Name]
+		warpProg := makeProg(cudaVar.Entry, cudaVar.Source)
+		legProg := makeProg(cudaVar.Entry, legSrc)
+		if err := rt.attachDeviceExecution(warpProg, k); err != nil {
+			t.Fatalf("attach warp %s: %v", k.Name, err)
+		}
+		if err := rt.attachDeviceExecution(legProg, k); err != nil {
+			t.Fatalf("attach legacy %s: %v", k.Name, err)
+		}
+
+		isScore := k.Name == "k_dot" || k.Name == "k_cos" || k.Name == "k_l2"
+		for _, sh := range []struct {
+			label string
+			ins   []*backend.Tensor
+		}{
+			{"512x4096", func() []*backend.Tensor {
+				if isScore {
+					return []*backend.Tensor{qT, inT}
+				}
+				return []*backend.Tensor{inT}
+			}()},
+			{"13x131_tail", func() []*backend.Tensor {
+				if isScore {
+					return []*backend.Tensor{tailQ, tailIn}
+				}
+				return []*backend.Tensor{tailIn}
+			}()},
+		} {
+			refOut, err := legProg.Run(sh.ins)
+			if err != nil {
+				t.Fatalf("legacy %s %s: %v", k.Name, sh.label, err)
+			}
+			gotOut, err := warpProg.Run(sh.ins)
+			if err != nil {
+				t.Fatalf("warp %s %s: %v", k.Name, sh.label, err)
+			}
+			maxAbs := 0.0
+			maxRel := 0.0
+			for i := range refOut[0].F32 {
+				d := math.Abs(float64(gotOut[0].F32[i] - refOut[0].F32[i]))
+				if d > maxAbs {
+					maxAbs = d
+				}
+				denom := math.Max(1.0, math.Abs(float64(refOut[0].F32[i])))
+				if r := d / denom; r > maxRel {
+					maxRel = r
+				}
+			}
+			tol := 1e-5
+			if k.Name == "k_dot" && sh.label == "512x4096" {
+				var maxAbs64Leg, maxAbs64Warp float64
+				for r := 0; r < rows; r++ {
+					var s64 float64
+					for c := 0; c < cols; c++ {
+						s64 += float64(qData[c]) * float64(inData[r*cols+c])
+					}
+					if dl := math.Abs(float64(refOut[0].F32[r]) - s64); dl > maxAbs64Leg {
+						maxAbs64Leg = dl
+					}
+					if dw := math.Abs(float64(gotOut[0].F32[r]) - s64); dw > maxAbs64Warp {
+						maxAbs64Warp = dw
+					}
+				}
+				t.Logf("CUDA k_dot FP64 check: legacy_err=%.3e warp_err=%.3e", maxAbs64Leg, maxAbs64Warp)
+				if maxAbs64Warp > 1e-4 {
+					t.Fatalf("k_dot warp FP64 error too high: %g", maxAbs64Warp)
+				}
+				tol = 5e-4
+			}
+			if maxRel > tol {
+				t.Fatalf("%s %s parity failed: max_abs=%g max_rel=%g", k.Name, sh.label, maxAbs, maxRel)
+			}
+			if sh.label == "13x131_tail" {
+				t.Logf("CUDA %s %s parity: max_abs=%.3e max_rel=%.3e", k.Name, sh.label, maxAbs, maxRel)
+				continue
+			}
+
+			// Benchmark pure GPU kernel execution time via fastCustomModule (no HtoD/DtoH per iteration).
+			legMod, err := compileFastCustomModule(rt, legSrc, []string{cudaVar.Entry})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer legMod.Close()
+			warpMod, err := compileFastCustomModule(rt, cudaVar.Source, []string{cudaVar.Entry})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer warpMod.Close()
+			fk, err := NewFastKernels(rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fk.Close()
+			inBuf, err := fk.UploadF32(inData)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fk.Free(inBuf)
+			qBuf, err := fk.UploadF32(qData)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fk.Free(qBuf)
+			outN := rows * cols
+			if isScore {
+				outN = rows
+			}
+			outBuf, err := fk.AllocF32(outN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fk.Free(outBuf)
+			stream := fk.Stream()
+			syncWord := make([]float32, 1)
+			timeKernel := func(mod *fastCustomModule, warp bool, iters int) float64 {
+				threads := rows
+				if warp {
+					threads = rows * 32
+				}
+				grid := uint32((threads + 127) / 128)
+				launch := func() error {
+					if isScore {
+						return mod.LaunchTyped1D(stream, 0, grid, 128, []fastTypedArg{
+							fastPtrArg(qBuf), fastPtrArg(inBuf),
+							fastPtrArg(outBuf), fastIntArg(rows), fastIntArg(cols),
+						})
+					}
+					return mod.LaunchTyped1D(stream, 0, grid, 128, []fastTypedArg{
+						fastPtrArg(inBuf), fastPtrArg(outBuf),
+						fastIntArg(rows), fastIntArg(cols),
+					})
+				}
+				for i := 0; i < 20; i++ {
+					if err := launch(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_ = fk.DownloadF32(syncWord, outBuf)
+				t0 := time.Now()
+				for i := 0; i < iters; i++ {
+					if err := launch(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_ = fk.DownloadF32(syncWord, outBuf)
+				return float64(time.Since(t0).Nanoseconds()) / float64(iters) / 1e3 // microseconds
+			}
+			legUS := timeKernel(legMod, false, 100)
+			warpUS := timeKernel(warpMod, true, 500)
+			t.Logf("CUDA %s (512x4096): max_abs=%.3e max_rel=%.3e | legacy=%.1f us | warp=%.1f us | speedup=%.2fx",
+				k.Name, maxAbs, maxRel, legUS, warpUS, legUS/warpUS)
 		}
 	}
 }
