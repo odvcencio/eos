@@ -104,9 +104,11 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	maxBatch := fs.Int("max-batch", 4, "maximum concurrent continuous batching slots (1..8)")
 	dflashDir := fs.String("dflash", "", "optional DFlash-2 assistant directory for speculative drafting")
 	dflashMode := fs.String("dflash-mode", "auto", "DFlash-2 execution mode: auto|gpu|staged|cpu")
+	prefillNode := fs.String("prefill-node", os.Getenv("EOS_PREFILL_NODE"), "optional remote prefill node URL for disaggregated serving")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
 		"model": true, "addr": true, "vram-gb": true, "pin-spill-mib": true, "kv-bits": true,
 		"max-ctx": true, "prefill-batch": true, "max-batch": true, "dflash": true, "dflash-mode": true,
+		"prefill-node": true,
 	})); err != nil {
 		return 2
 	}
@@ -129,6 +131,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		MaxBatch:     *maxBatch,
 		DFlashDir:    *dflashDir,
 		DFlashMode:   *dflashMode,
+		PrefillNode:  *prefillNode,
 		Stderr:       stderr,
 	}); err != nil {
 		fmt.Fprintf(stderr, "eos-glimmer: serve: %v\n", err)

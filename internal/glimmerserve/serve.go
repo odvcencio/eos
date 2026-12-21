@@ -67,6 +67,7 @@ type Config struct {
 	MaxBatch     int
 	DFlashDir    string
 	DFlashMode   string
+	PrefillNode  string
 	Stderr       io.Writer
 }
 
@@ -573,8 +574,14 @@ func newServeMuxAndBatcher(modelID string, eng GlimmerEngine, tok *eosruntime.HF
 		})
 		return visionTower, visionErr
 	}
+	batcher.onClose = func() {
+		if visionTower != nil {
+			visionTower.Close()
+		}
+	}
 
 	mux := http.NewServeMux()
+	RegisterDisaggPrefillHandler(mux, eng)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		resp := map[string]any{"ok": true, "model": modelID}

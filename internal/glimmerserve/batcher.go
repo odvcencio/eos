@@ -75,6 +75,15 @@ type seqLenSetter interface {
 	SetSlotSeqLen(slot, seqLen int)
 }
 
+type pagedKVReporter interface {
+	PagedKVEnabled() bool
+	PagedKVStats() museglimmer.PagedKVStats
+}
+
+type radixCommitter interface {
+	RadixCommitSlot(slot int, tokens []int)
+}
+
 type serveBatcher struct {
 	eng          GlimmerEngine
 	batchEng     museglimmer.BatchEngine
@@ -84,6 +93,8 @@ type serveBatcher struct {
 	mixedEng     museglimmer.MixedBatchEngine
 	copier       museglimmer.SlotPrefixCopier
 	msDFlash     museglimmer.MultiSlotDrafterEngine
+	pagedKV      pagedKVReporter
+	radixCommit  radixCommitter
 	prefillChunk int
 	slotPrefixes *museglimmer.SlotPrefixTable
 	drafter      museglimmer.TokenDrafter
@@ -92,6 +103,7 @@ type serveBatcher struct {
 	activeSlots  atomic.Int64
 	queuedReqs   atomic.Int64
 	batchedSteps atomic.Int64
+	onClose      func()
 	stopOnce     sync.Once
 	stopCh       chan struct{}
 	wg           sync.WaitGroup
@@ -109,6 +121,8 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 	var me museglimmer.MixedBatchEngine
 	var cp museglimmer.SlotPrefixCopier
 	var msd museglimmer.MultiSlotDrafterEngine
+	var pkv pagedKVReporter
+	var rc radixCommitter
 	var prefillChunk int
 	var sp *museglimmer.SlotPrefixTable
 	if b, ok := eng.(museglimmer.BatchEngine); ok && b.MaxBatchSlots() > 0 {
@@ -137,6 +151,12 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 		if d, ok := eng.(museglimmer.MultiSlotDrafterEngine); ok && se != nil && os.Getenv("EOS_MULTISLOT_DFLASH") != "0" {
 			msd = d
 		}
+		if p, ok := eng.(pagedKVReporter); ok {
+			pkv = p
+		}
+		if c, ok := eng.(radixCommitter); ok {
+			rc = c
+		}
 		if r, ok := eng.(slotReusePrefiller); ok {
 			re = r
 			slideCap := 0
@@ -163,6 +183,8 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 		mixedEng:     me,
 		copier:       cp,
 		msDFlash:     msd,
+		pagedKV:      pkv,
+		radixCommit:  rc,
 		prefillChunk: prefillChunk,
 		slotPrefixes: sp,
 		drafter:      drafter,
@@ -180,19 +202,32 @@ func (s *serveBatcher) close() {
 		close(s.stopCh)
 	})
 	s.wg.Wait()
+	if s.onClose != nil {
+		s.onClose()
+	}
 }
 
 func (s *serveBatcher) stats() map[string]any {
+	pagedOn := false
+	var ps museglimmer.PagedKVStats
+	if s.pagedKV != nil && s.pagedKV.PagedKVEnabled() {
+		pagedOn = true
+		ps = s.pagedKV.PagedKVStats()
+	}
 	return map[string]any{
-		"max_batch":           s.maxBatch,
-		"active_slots":        s.activeSlots.Load(),
-		"queued_requests":     s.queuedReqs.Load(),
-		"total_batched_steps": s.batchedSteps.Load(),
-		"continuous_batching": s.batchEng != nil,
-		"chunked_prefill":     s.mixedEng != nil,
-		"prefix_blit":         s.copier != nil,
-		"multislot_dflash":    s.msDFlash != nil && s.msDFlash.MultiSlotDFlashReady(),
-		"dflash_attached":     s.drafter != nil,
+		"max_batch":            s.maxBatch,
+		"active_slots":         s.activeSlots.Load(),
+		"queued_requests":      s.queuedReqs.Load(),
+		"total_batched_steps":  s.batchedSteps.Load(),
+		"continuous_batching":  s.batchEng != nil,
+		"chunked_prefill":      s.mixedEng != nil,
+		"prefix_blit":          s.copier != nil,
+		"paged_kv":             pagedOn,
+		"radix_cached_blocks":  ps.CachedRadixBlocks,
+		"paged_zero_copy_hits": ps.ZeroCopyHits,
+		"paged_cow_copies":     ps.CoWCopies,
+		"multislot_dflash":     s.msDFlash != nil && s.msDFlash.MultiSlotDFlashReady(),
+		"dflash_attached":      s.drafter != nil,
 	}
 }
 
@@ -333,6 +368,9 @@ func (s *serveBatcher) loop() {
 			full = append(full, a.req.promptIDs...)
 			full = append(full, a.gen[:len(a.gen)-1]...)
 			s.slotPrefixes.Record(a.slot, full)
+			if s.radixCommit != nil {
+				s.radixCommit.RadixCommitSlot(a.slot, full)
+			}
 		} else {
 			s.batchEng.ResetSlot(a.slot)
 			if s.slotPrefixes != nil {

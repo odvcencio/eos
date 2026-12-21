@@ -418,11 +418,10 @@ import "C"
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
-	"runtime"
 	"sync"
 	"unsafe"
+
+	"m31labs.dev/eos/runtime/backends/metal"
 )
 
 func init() {
@@ -432,16 +431,7 @@ func init() {
 }
 
 func loadVisionMetalSource() (string, error) {
-	if _, file, _, ok := runtime.Caller(0); ok {
-		p := filepath.Join(filepath.Dir(file), "..", "backends", "metal", "muse_glimmer_vision.metal")
-		if b, err := os.ReadFile(p); err == nil {
-			return string(b), nil
-		}
-	}
-	if b, err := os.ReadFile("runtime/backends/metal/muse_glimmer_vision.metal"); err == nil {
-		return string(b), nil
-	}
-	return "", fmt.Errorf("vision_metal: muse_glimmer_vision.metal not found")
+	return metal.MuseGlimmerVisionMetalSource(), nil
 }
 
 type visionMetalAccel struct {

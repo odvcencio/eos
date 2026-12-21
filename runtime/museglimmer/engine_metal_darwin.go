@@ -130,6 +130,7 @@ typedef struct {
     // Up to 64 prefill rows, with at most 8 LM-head or speculative rows.
     void *dTaps; // [target layer, verification row, hidden]
     int captureTaps;
+    int skipEmbed;
     void *dBX, *dBNorm, *dBOutH, *dBOutQ, *dBOutK, *dBOutV, *dBOutGate, *dBAttn, *dBAct;
     void *dBLMOut, *dTokenIDs, *dVerifyState; // [basePos, validB]
     void *dArgmaxBS1Vals, *dArgmaxBS1Idx, *dBestIDs;
@@ -1192,6 +1193,11 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
     }
 }
 
+static void gm_preload_bx(EosGlimmerMetalEngine *e, const float *src, int B) {
+    memcpy([(__bridge id<MTLBuffer>)e->dBX contents], src, (size_t)B * (size_t)e->hidden * sizeof(float));
+    e->skipEmbed = 1;
+}
+
 // Prefill may skip the output head. Verification produces one prediction per row.
 // When slotIdx >= 0, reads/writes that disjoint KV slot partition.
 static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int basePos, const int *tokens, int B,
@@ -1230,18 +1236,22 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
         void *gemm, *qkv, *gateUp, *lmHeadFused;
         gm_pick_batch_kernels(e, B, &gemm, &qkv, &gateUp, &lmHeadFused, &gemmRowDiv, &qkvRowDiv, &guRowDiv, &gemmTiles, &gateUpTiles, &bThreads);
 
-        // Direct GPU batched embed lookup.
-        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedDequantBatch];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.codes offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.scales offset:0 atIndex:1];
-        [enc setBytes:&e->embed.scale2 length:4 atIndex:2];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dTokenIDs offset:0 atIndex:3];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:4];
-        [enc setBytes:&H length:4 atIndex:5];
-        [enc setBytes:&B length:4 atIndex:6];
-        NSUInteger groups = (NSUInteger)(H >> 4);
-        [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        gm_barrier(enc, e);
+        // Direct GPU batched embed lookup (skipped when caller preloaded override rows into dBX).
+        if (e->skipEmbed) {
+            e->skipEmbed = 0;
+        } else {
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedDequantBatch];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.codes offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.scales offset:0 atIndex:1];
+            [enc setBytes:&e->embed.scale2 length:4 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTokenIDs offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:4];
+            [enc setBytes:&H length:4 atIndex:5];
+            [enc setBytes:&B length:4 atIndex:6];
+            NSUInteger groups = (NSUInteger)(H >> 4);
+            [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            gm_barrier(enc, e);
+        }
 
         // Weightless embed RMSNorm.
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
@@ -1637,18 +1647,22 @@ static int gm_step_slots_mixed_impl(EosGlimmerMetalEngine *e, const int *slots, 
         void *gemm, *qkv, *gateUp, *lmHeadFused;
         gm_pick_batch_kernels(e, B, &gemm, &qkv, &gateUp, &lmHeadFused, &gemmRowDiv, &qkvRowDiv, &guRowDiv, &gemmTiles, &gateUpTiles, &bThreads);
 
-        // Batched embed lookup.
-        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedDequantBatch];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.codes offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.scales offset:0 atIndex:1];
-        [enc setBytes:&e->embed.scale2 length:4 atIndex:2];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dTokenIDs offset:0 atIndex:3];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:4];
-        [enc setBytes:&H length:4 atIndex:5];
-        [enc setBytes:&B length:4 atIndex:6];
-        NSUInteger groups = (NSUInteger)(H >> 4);
-        [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        gm_barrier(enc, e);
+        // Batched embed lookup (skipped when caller preloaded override rows into dBX).
+        if (e->skipEmbed) {
+            e->skipEmbed = 0;
+        } else {
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedDequantBatch];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.codes offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.scales offset:0 atIndex:1];
+            [enc setBytes:&e->embed.scale2 length:4 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dTokenIDs offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:4];
+            [enc setBytes:&H length:4 atIndex:5];
+            [enc setBytes:&B length:4 atIndex:6];
+            NSUInteger groups = (NSUInteger)(H >> 4);
+            [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            gm_barrier(enc, e);
+        }
 
         // Weightless embed RMSNorm.
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
@@ -4892,9 +4906,6 @@ func (e *MetalEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, ove
 	if len(promptIDs) == 0 {
 		return 0, fmt.Errorf("promptIDs is empty")
 	}
-	if len(overrides) > 0 {
-		return 0, fmt.Errorf("museglimmer metal: embedding overrides unsupported in multi-slot prefill")
-	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed || e.eng == nil {
@@ -4955,6 +4966,37 @@ func (e *MetalEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, ove
 		isLast := batchLen == rem
 		for i := 0; i < batchLen; i++ {
 			cTokens[i] = C.int(promptIDs[off+i])
+		}
+		if len(overrides) > 0 {
+			hasOv := false
+			for i := 0; i < batchLen; i++ {
+				if _, ok := overrides[off+i]; ok {
+					hasOv = true
+					break
+				}
+			}
+			if hasOv {
+				h := e.cfg.TextConfig.HiddenSize
+				xHost := make([]float32, batchLen*h)
+				for i := 0; i < batchLen; i++ {
+					if ov, ok := overrides[off+i]; ok {
+						if len(ov) != h {
+							return 0, fmt.Errorf("Metal embedding override at %d has len %d != %d", off+i, len(ov), h)
+						}
+						copy(xHost[i*h:(i+1)*h], ov)
+					} else {
+						tid := promptIDs[off+i]
+						codes := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.codes), tid*(h/2))), h/2)
+						scales := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.scales), tid*(h/16))), h/16)
+						row, derr := DequantNVFP4(codes, scales, float32(e.eng.embed.scale2), 1, h)
+						if derr != nil {
+							return 0, derr
+						}
+						copy(xHost[i*h:(i+1)*h], row)
+					}
+				}
+				C.gm_preload_bx(e.eng, (*C.float)(&xHost[0]), C.int(batchLen))
+			}
 		}
 		hl := C.int(0)
 		if isLast {
