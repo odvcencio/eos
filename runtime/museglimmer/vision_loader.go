@@ -220,8 +220,20 @@ type realVisionLayer struct {
 	fc1, fc2       realLinear
 }
 
+// visionAccelerator is an optional GPU backend (CUDA/Metal) for RealVisionTower.
+type visionAccelerator interface {
+	name() string
+	encodeImage(patches []float32, gridH, gridW int) ([][]float32, error)
+	close()
+}
+
+// initVisionAccel is registered by platform GPU files (vision_cuda_linux.go,
+// vision_metal_darwin.go) via init(). When nil or when EOS_VISION_NO_GPU=1,
+// RealVisionTower falls back cleanly to EncodeImageCPU.
+var initVisionAccel func(v *RealVisionTower) (visionAccelerator, error)
+
 // RealVisionTower holds real Muse Glimmer 1.5 vision_tower + adapter + projection weights
-// kept compact in host RAM (0 bytes GPU VRAM!).
+// kept compact in host RAM, with an optional GPU accelerator (CUDA/Metal).
 type RealVisionTower struct {
 	Config      Config
 	patchW      realLinear
@@ -240,6 +252,7 @@ type RealVisionTower struct {
 	headDim     int
 	outHidden   int
 	layerNormEp float32
+	accel       visionAccelerator
 }
 
 // LoadVisionTowerFromDir loads all real model.vision_tower.*, vision_adapter.*, and
@@ -335,7 +348,28 @@ func LoadVisionTowerFromDir(modelDir string) (*RealVisionTower, error) {
 		return nil, err
 	}
 	vt.outHidden = vt.projection.rows
+	if initVisionAccel != nil && os.Getenv("EOS_VISION_NO_GPU") != "1" {
+		if acc, aerr := initVisionAccel(vt); aerr == nil && acc != nil {
+			vt.accel = acc
+		}
+	}
 	return vt, nil
+}
+
+// BackendName returns the active execution backend ("cuda", "metal", or "cpu").
+func (v *RealVisionTower) BackendName() string {
+	if v != nil && v.accel != nil {
+		return v.accel.name()
+	}
+	return "cpu"
+}
+
+// Close releases any GPU accelerator resources attached to this vision tower.
+func (v *RealVisionTower) Close() {
+	if v != nil && v.accel != nil {
+		v.accel.close()
+		v.accel = nil
+	}
 }
 
 // LayerCount returns the number of loaded ViT layers.
@@ -452,8 +486,18 @@ func geluApprox(x float32) float32 {
 }
 
 // EncodeImage runs the real 50-layer Muse Glimmer vision tower + 2x2 merge +
-// vision_adapter + vision_projection on CPU, returning [nMergedTokens][6656].
+// vision_adapter + vision_projection, using the attached GPU accelerator if
+// available and otherwise falling back to EncodeImageCPU.
 func (v *RealVisionTower) EncodeImage(patches []float32, gridH, gridW int) ([][]float32, error) {
+	if v.accel != nil {
+		return v.accel.encodeImage(patches, gridH, gridW)
+	}
+	return v.EncodeImageCPU(patches, gridH, gridW)
+}
+
+// EncodeImageCPU runs the real 50-layer Muse Glimmer vision tower + 2x2 merge +
+// vision_adapter + vision_projection on CPU, returning [nMergedTokens][6656].
+func (v *RealVisionTower) EncodeImageCPU(patches []float32, gridH, gridW int) ([][]float32, error) {
 	nP := gridH * gridW
 	if nP <= 0 || len(patches) != nP*v.patchW.cols {
 		return nil, fmt.Errorf("invalid patches len=%d for grid %dx%d (patchDim=%d)", len(patches), gridH, gridW, v.patchW.cols)
