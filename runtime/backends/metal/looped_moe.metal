@@ -780,3 +780,130 @@ kernel void eos_mtl_adamw_update(
     float adapt = (denom > 0.0f) ? mhat / denom : 0.0f;
     param[i] -= p.lr * (adapt + p.weightDecay * param[i]);
 }
+
+// Convert FP32 activations [batch, cols] to FP16 for simdgroup_half8x8 GEMM.
+kernel void eos_mtl_looped_f32_to_f16(
+        device const float *src [[buffer(0)]],
+        device half *dst [[buffer(1)]],
+        constant uint &n [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]) {
+    if (gid < n) dst[gid] = half(src[gid]);
+}
+
+struct LoopedQ4GEMMMMAParams {
+    uint rows;
+    uint cols;
+    uint batch;
+    uint accum;
+    uint hasBias;
+};
+
+// Hardware simdgroup_half8x8 Q4 batched GEMM (cols % 64 == 0).
+// Q4 layout matches eos_mtl_looped_q4_matvec_add: codes[rows*(cols/2)] low nibble
+// first (value = nib - 8, exact in FP16), followed by FP32 scales[rows*(cols/64)].
+// Each 64-wide K group applies its exact FP32 scale to the simdgroup partial sum.
+// Grid: (ceil(rows/64), ceil(batch/8), 1), TG: (128, 1, 1) (4 simdgroups).
+kernel void eos_mtl_looped_q4_gemm_mma(
+        device const uchar *weight [[buffer(0)]],
+        device const half *xH [[buffer(1)]],
+        device float *dst [[buffer(2)]],
+        device const float *bias [[buffer(3)]],
+        constant LoopedQ4GEMMMMAParams &p [[buffer(4)]],
+        uint2 tg [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    uint bBase = tg.y * 8u;
+    if (bBase >= p.batch || p.rows == 0u || p.cols == 0u || (p.cols & 63u) != 0u) return;
+    uint validB = min(8u, p.batch - bBase);
+
+    threadgroup half sW[4][16 * 64];
+    threadgroup half sX[64 * 8];
+    threadgroup float sO[4][128];
+
+    uint bpr = p.cols >> 1;
+    uint nGroups = p.cols >> 6;
+    device const float *scalesBase = reinterpret_cast<device const float *>(weight + size_t(p.rows) * bpr);
+
+    uint rBase = tg.x * 64u + sg * 16u;
+    uint rLocal = lane >> 2;
+    uint gLocal = lane & 3u;
+    uint gRow0 = min(rBase + rLocal, p.rows - 1u);
+    uint gRow1 = min(rBase + 8u + rLocal, p.rows - 1u);
+    device const uchar *cRow0 = weight + size_t(gRow0) * bpr;
+    device const uchar *cRow1 = weight + size_t(gRow1) * bpr;
+    device const half *xb = xH + size_t(bBase) * p.cols;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint g = 0u; g < nGroups; ++g) {
+        // Cooperative load of X[bBase..bBase+7, g*64..g*64+63] transposed into sX[k*8 + b].
+        uint bIdx = tid >> 4;
+        uint kQ = tid & 15u;
+        uint kb = kQ << 2;
+        if (bIdx < validB) {
+            half4 xv = *reinterpret_cast<device const half4 *>(xb + size_t(bIdx) * p.cols + (g << 6) + kb);
+            sX[(kb + 0u) * 8u + bIdx] = xv.x;
+            sX[(kb + 1u) * 8u + bIdx] = xv.y;
+            sX[(kb + 2u) * 8u + bIdx] = xv.z;
+            sX[(kb + 3u) * 8u + bIdx] = xv.w;
+        } else {
+            sX[(kb + 0u) * 8u + bIdx] = 0.0h;
+            sX[(kb + 1u) * 8u + bIdx] = 0.0h;
+            sX[(kb + 2u) * 8u + bIdx] = 0.0h;
+            sX[(kb + 3u) * 8u + bIdx] = 0.0h;
+        }
+
+        // Unpack 16 Q4 nibbles (8 bytes = uint2) for row0 and row1 into sW[sg].
+        uint byteOff = (g << 5) + (gLocal << 3);
+        uint2 pk0 = *reinterpret_cast<device const uint2 *>(cRow0 + byteOff);
+        uint2 pk1 = *reinterpret_cast<device const uint2 *>(cRow1 + byteOff);
+        threadgroup half *d0 = &sW[sg][rLocal * 64u + gLocal * 16u];
+        threadgroup half *d1 = &sW[sg][(rLocal + 8u) * 64u + gLocal * 16u];
+        for (uint wi = 0u; wi < 2u; ++wi) {
+            uint w0 = (wi == 0u) ? pk0.x : pk0.y;
+            uint w1 = (wi == 0u) ? pk1.x : pk1.y;
+            uint base = wi << 3;
+            for (uint j = 0u; j < 8u; ++j) {
+                d0[base + j] = half(int((w0 >> (j * 4u)) & 15u) - 8);
+                d1[base + j] = half(int((w1 >> (j * 4u)) & 15u) - 8);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 t0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 t1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mA0, mA1, mB;
+            simdgroup_load(mB, &sX[kk * 8u], 8);
+            simdgroup_load(mA0, &sW[sg][kk], 64);
+            simdgroup_load(mA1, &sW[sg][8u * 64u + kk], 64);
+            simdgroup_multiply_accumulate(t0, mA0, mB, t0);
+            simdgroup_multiply_accumulate(t1, mA1, mB, t1);
+        }
+        simdgroup_store(t0, &sO[sg][0], 8);
+        simdgroup_store(t1, &sO[sg][64], 8);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Map each lane to 4 outputs inside the 16x8 tile (row = i>>3, col = i&7).
+        for (uint k = 0u; k < 4u; ++k) {
+            uint i = lane + k * 32u;
+            uint rOff = i >> 3;
+            uint rIdx = min(rBase + rOff, p.rows - 1u);
+            acc[k] += sO[sg][i] * scalesBase[size_t(rIdx) * nGroups + g];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float *oBase = dst + size_t(bBase) * p.rows;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint i = lane + k * 32u;
+        uint rr = rBase + (i >> 3);
+        uint bb = i & 7u;
+        if (rr < p.rows && bb < validB) {
+            float v = acc[k] + ((p.hasBias != 0u) ? bias[rr] : 0.0f);
+            size_t off = size_t(bb) * p.rows + rr;
+            oBase[off] = (p.accum != 0u) ? (oBase[off] + v) : v;
+        }
+    }
+}

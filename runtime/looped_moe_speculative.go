@@ -16,10 +16,43 @@ import (
 type LoopedSpeculativeConfig struct {
 	EnablePromptLookup  bool
 	EnableLoopEarlyExit bool
+	EnableTheseus       bool
 	DraftPasses         int
 	DraftTokens         int
 	ASTLang             string
 	SkipLayers          []int
+}
+
+// DefaultTheseusSkipLayers returns Quiet-K non-boundary interior layer indices
+// while strictly preserving AttnRes boundary layers (0, blockSize, 2*blockSize, ...).
+// For 24 layers with blockSize=6 it selects [2, 3, 4, 8, 9, 10, 14, 15, 16].
+func DefaultTheseusSkipLayers(numLayers, blockSize int) []int {
+	if numLayers <= 2 {
+		return nil
+	}
+	if blockSize <= 0 {
+		blockSize = 6
+	}
+	const maxSkip = 9
+	var out []int
+	for base := 0; base < numLayers && len(out) < maxSkip; base += blockSize {
+		end := base + blockSize
+		if end > numLayers {
+			end = numLayers
+		}
+		// Keep boundary base, base+1, and end-1; skip interior quiet layers.
+		for l := base + 2; l < end-1 && len(out) < maxSkip; l++ {
+			out = append(out, l)
+		}
+	}
+	if len(out) == 0 {
+		for l := 1; l < numLayers-1 && len(out) < maxSkip; l++ {
+			if l%blockSize != 0 {
+				out = append(out, l)
+			}
+		}
+	}
+	return out
 }
 
 // Counts speculative outcomes.
@@ -323,7 +356,17 @@ func (m *LoopedMoEDecoder) generateSpeculativeWithHistory(state *LoopedMoEState,
 			draftLimit = min(draftLimit, backend.MaxLoopedVerifyTokens)
 		}
 	}
-	loopDraft := cfg.EnableLoopEarlyExit && cfg.DraftPasses > 0 && cfg.DraftPasses < m.cfg.loopPasses()
+	draftPasses := cfg.DraftPasses
+	skipLayers := cfg.SkipLayers
+	if cfg.EnableTheseus {
+		if draftPasses <= 0 {
+			draftPasses = 1
+		}
+		if len(skipLayers) == 0 {
+			skipLayers = DefaultTheseusSkipLayers(m.cfg.NumLayers, m.cfg.AttnResBlockSize)
+		}
+	}
+	loopDraft := (cfg.EnableLoopEarlyExit || cfg.EnableTheseus) && draftPasses > 0 && draftPasses < m.cfg.loopPasses()
 	isEOS := func(tok int) bool { return tok == m.cfg.EndToken || slices.Contains(eosTokens, tok) }
 	var history []int
 	if cfg.EnablePromptLookup {
@@ -357,7 +400,7 @@ func (m *LoopedMoEDecoder) generateSpeculativeWithHistory(state *LoopedMoEState,
 			}
 			cur := expected
 			for i := 0; i < limit; i++ {
-				cur, err = m.greedyWithPassesAndSkip(state, cur, cfg.DraftPasses, cfg.SkipLayers)
+				cur, err = m.greedyWithPassesAndSkip(state, cur, draftPasses, skipLayers)
 				if err != nil {
 					return nil, stats, errors.Join(err, restoreLoopedState(state, snap))
 				}

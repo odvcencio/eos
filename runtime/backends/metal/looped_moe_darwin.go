@@ -8,19 +8,179 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"os"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"m31labs.dev/eos/runtime/backend"
 )
 
+/*
+#cgo CFLAGS: -x objective-c -fobjc-arc
+#cgo LDFLAGS: -framework Metal -framework Foundation
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+static void *loopedMMABufAlloc(void *dev, unsigned long n) {
+    @autoreleasepool {
+        id<MTLDevice> device = (__bridge id<MTLDevice>)dev;
+        return (__bridge_retained void *)[device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    }
+}
+
+static void loopedMMABufRelease(void *obj) {
+    if (obj) (void)(__bridge_transfer id)obj;
+}
+
+static void *loopedMMABufContents(void *buf) {
+    return buf ? [(__bridge id<MTLBuffer>)buf contents] : NULL;
+}
+
+static int loopedQ4MMADispatch(
+    void *queue, void *pipeCvt, void *pipeMMA,
+    void *weightBuf, void *xF32Buf, void *xH16Buf, void *dstBuf, void *biasBuf,
+    unsigned rows, unsigned cols, unsigned batch, unsigned accum, unsigned hasBias,
+    double *gpuSecOut)
+{
+    @autoreleasepool {
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        if (!cb || !e) return 1;
+        id<MTLComputePipelineState> pCvt = (__bridge id<MTLComputePipelineState>)pipeCvt;
+        id<MTLComputePipelineState> pMMA = (__bridge id<MTLComputePipelineState>)pipeMMA;
+        if (pMMA.threadExecutionWidth != 32) return 1;
+
+        unsigned nElem = batch * cols;
+        [e setComputePipelineState:pCvt];
+        [e setBuffer:(__bridge id<MTLBuffer>)xF32Buf offset:0 atIndex:0];
+        [e setBuffer:(__bridge id<MTLBuffer>)xH16Buf offset:0 atIndex:1];
+        [e setBytes:&nElem length:4 atIndex:2];
+        [e dispatchThreadgroups:MTLSizeMake((nElem + 255u) / 256u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        struct { unsigned rows, cols, batch, accum, hasBias; } params = { rows, cols, batch, accum, hasBias };
+        [e setComputePipelineState:pMMA];
+        [e setBuffer:(__bridge id<MTLBuffer>)weightBuf offset:0 atIndex:0];
+        [e setBuffer:(__bridge id<MTLBuffer>)xH16Buf offset:0 atIndex:1];
+        [e setBuffer:(__bridge id<MTLBuffer>)dstBuf offset:0 atIndex:2];
+        [e setBuffer:(__bridge id<MTLBuffer>)(biasBuf ? biasBuf : dstBuf) offset:0 atIndex:3];
+        [e setBytes:&params length:sizeof(params) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (batch + 7u) / 8u, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (gpuSecOut) *gpuSecOut = cb.GPUEndTime - cb.GPUStartTime;
+        return cb.status != MTLCommandBufferStatusCompleted;
+    }
+}
+*/
+import "C"
+
 //go:embed looped_moe.metal
 var loopedMetalSource string
 
 var (
-	_ backend.LoopedMoEDeviceExecutor   = (*RecurrentMoEResident)(nil)
-	_ backend.LoopedMoETrainAccelerator = (*RecurrentMoEResident)(nil)
+	_ backend.LoopedMoEDeviceExecutor       = (*RecurrentMoEResident)(nil)
+	_ backend.LoopedMoETrainAccelerator     = (*RecurrentMoEResident)(nil)
+	_ backend.LoopedMoEBatchPrefillExecutor = (*RecurrentMoEResident)(nil)
+	_ backend.LoopedMoEDraftExecutor        = (*RecurrentMoEResident)(nil)
 )
+
+type loopedMetalMMACache struct {
+	mu      sync.Mutex
+	rt      *deviceRuntime
+	pCvt    *deviceKernel
+	pMMA    *deviceKernel
+	xH16    unsafe.Pointer
+	xH16Cap int
+	err     error
+}
+
+var loopedMetalMMA loopedMetalMMACache
+
+func getLoopedMetalMMA() (*loopedMetalMMACache, error) {
+	loopedMetalMMA.mu.Lock()
+	defer loopedMetalMMA.mu.Unlock()
+	if loopedMetalMMA.pMMA != nil {
+		return &loopedMetalMMA, nil
+	}
+	if loopedMetalMMA.err != nil {
+		return nil, loopedMetalMMA.err
+	}
+	rt, err := newDeviceRuntime()
+	if err != nil {
+		loopedMetalMMA.err = err
+		return nil, err
+	}
+	mmaSrc := loopedMetalSource
+	if idx := strings.Index(mmaSrc, "// Convert FP32 activations"); idx >= 0 {
+		mmaSrc = "#include <metal_stdlib>\nusing namespace metal;\n" + mmaSrc[idx:]
+	}
+	pCvt, err := rt.compileKernel(backend.CompiledKernel{Source: mmaSrc, Entry: "eos_mtl_looped_f32_to_f16"}, 0)
+	if err != nil {
+		rt.close()
+		loopedMetalMMA.err = err
+		return nil, err
+	}
+	pMMA, err := rt.compileKernel(backend.CompiledKernel{Source: mmaSrc, Entry: "eos_mtl_looped_q4_gemm_mma"}, 0)
+	if err != nil {
+		pCvt.close()
+		rt.close()
+		loopedMetalMMA.err = err
+		return nil, err
+	}
+	loopedMetalMMA.rt = rt
+	loopedMetalMMA.pCvt = pCvt
+	loopedMetalMMA.pMMA = pMMA
+	return &loopedMetalMMA, nil
+}
+
+func mtlLoopBufContents(buf unsafe.Pointer) unsafe.Pointer {
+	return C.loopedMMABufContents(buf)
+}
+
+func (c *loopedMetalMMACache) run(weightBuf, xF32Buf, dstBuf, biasBuf unsafe.Pointer, rows, cols, batch, accum int) (float64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	need := batch * cols * 2
+	if need > c.xH16Cap {
+		nCap := 4 << 20
+		if c.xH16Cap*2 > nCap {
+			nCap = c.xH16Cap * 2
+		}
+		for nCap < need {
+			nCap *= 2
+		}
+		buf := C.loopedMMABufAlloc(c.rt.ptr.device, C.ulong(nCap))
+		if buf == nil {
+			return 0, fmt.Errorf("Metal: allocate looped MMA FP16 scratch (%d bytes)", nCap)
+		}
+		if c.xH16 != nil {
+			C.loopedMMABufRelease(c.xH16)
+		}
+		c.xH16 = buf
+		c.xH16Cap = nCap
+	}
+	hasBias := C.uint(0)
+	if biasBuf != nil {
+		hasBias = 1
+	}
+	var gpuSec C.double
+	rc := C.loopedQ4MMADispatch(
+		c.rt.ptr.queue, c.pCvt.ptr.pipeline, c.pMMA.ptr.pipeline,
+		weightBuf, xF32Buf, c.xH16, dstBuf, biasBuf,
+		C.uint(rows), C.uint(cols), C.uint(batch), C.uint(accum), hasBias,
+		&gpuSec,
+	)
+	if rc != 0 {
+		return 0, fmt.Errorf("Metal: eos_mtl_looped_q4_gemm_mma dispatch failed")
+	}
+	return float64(gpuSec), nil
+}
 
 const (
 	loopedMaxPositionsMetal     = 4096
@@ -2246,6 +2406,306 @@ func (m *RecurrentMoEResident) ForwardLoopedTokenGPU(embedRow []float32, compute
 	}
 	ld.pos++
 	return nextToken, nil
+}
+
+// forwardLoopedBodyLocked enqueues one full token body + final RMSNorm into m.ops
+// (leaving normalized hidden state in ld.normBuf).
+func (ld *mtlLoopedDeviceState) forwardLoopedBodyLocked(effectivePasses int) error {
+	ld.blockCount = 0
+	if err := ld.rmsWeighted(ld.embedBuf, ld.embedNorm, ld.hCur, ld.hidden); err != nil {
+		return err
+	}
+	for l := 0; l < ld.loopStart; l++ {
+		if err := ld.forwardLayer(l, 0, nil, 0, false); err != nil {
+			return err
+		}
+	}
+	if err := ld.copyFloats(ld.preLoopH, ld.hCur, ld.hidden); err != nil {
+		return err
+	}
+	preLoopBlocks := ld.blockCount
+	core := ld.loopEnd - ld.loopStart
+	for l := ld.loopStart; l < ld.loopEnd; l++ {
+		if err := ld.forwardLayer(l, 0, nil, 0, false); err != nil {
+			return err
+		}
+	}
+	for pass := 1; pass < effectivePasses; pass++ {
+		if core > 0 && len(ld.hasMsg) > 0 {
+			if ld.msgsAll == nil {
+				return fmt.Errorf("looped message workspace is unavailable")
+			}
+			if err := ld.copyFloats(ld.prevHidden, ld.hCur, ld.hidden); err != nil {
+				return err
+			}
+			start := preLoopBlocks + 1
+			numPrev := ld.blockCount - start
+			if numPrev < 0 {
+				numPrev = 0
+				start = ld.blockCount
+			}
+			if err := ld.appendBlockState(ld.prevHidden, 0, ld.blockCount); err != nil {
+				return err
+			}
+			for idx := 0; idx < core; idx++ {
+				if !ld.hasMsg[idx] {
+					continue
+				}
+				segOff := idx * 4 * ld.hidden
+				if err := ld.zeroFloatsOff(ld.msgsAll, segOff, 4*ld.hidden); err != nil {
+					return err
+				}
+				for qi := 0; qi < 4; qi++ {
+					if ld.msgPresent == nil || !ld.msgPresent[idx*4+qi] {
+						continue
+					}
+					if err := ld.launchBlockAttnResOff(ld.blocks, start*ld.hidden, numPrev+1, ld.msgQueries, (idx*4+qi)*ld.hidden, ld.msgsAll, segOff+qi*ld.hidden, 1); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if err := ld.copyFloats(ld.hCur, ld.preLoopH, ld.hidden); err != nil {
+			return err
+		}
+		ld.blockCount = preLoopBlocks
+		for idx, l := 0, ld.loopStart; l < ld.loopEnd; idx, l = idx+1, l+1 {
+			var mp *mtlBuf
+			mpOff := 0
+			has := false
+			if len(ld.hasMsg) > idx && ld.hasMsg[idx] {
+				has = true
+				mp = ld.msgsAll
+				mpOff = idx * 4 * ld.hidden
+			}
+			if err := ld.forwardLayer(l, pass, mp, mpOff, has); err != nil {
+				return err
+			}
+		}
+	}
+	for l := ld.loopEnd; l < ld.numLayers; l++ {
+		if err := ld.forwardLayer(l, 0, nil, 0, false); err != nil {
+			return err
+		}
+	}
+	if ld.hasOutputQuery {
+		if err := ld.appendBlockState(ld.hCur, 0, ld.blockCount); err != nil {
+			return err
+		}
+		if err := ld.launchBlockAttnResOff(ld.blocks, 0, ld.blockCount+1, ld.outputQuery, 0, ld.finalBuf, 0, 1); err != nil {
+			return err
+		}
+	} else if err := ld.copyFloats(ld.finalBuf, ld.hCur, ld.hidden); err != nil {
+		return err
+	}
+	return ld.rmsWeighted(ld.finalBuf, ld.finalNorm, ld.normBuf, ld.hidden)
+}
+
+func (ld *mtlLoopedDeviceState) advanceHostCountersLocked(effectivePasses int) {
+	for l := 0; l < ld.loopStart; l++ {
+		slot := mtlLoopedLogicalSlot(l, 0, ld.loopStart, ld.loopEnd, ld.passes)
+		ld.slots[slot].visit++
+	}
+	for pass := 0; pass < effectivePasses; pass++ {
+		for l := ld.loopStart; l < ld.loopEnd; l++ {
+			slot := mtlLoopedLogicalSlot(l, pass, ld.loopStart, ld.loopEnd, ld.passes)
+			ld.slots[slot].visit++
+		}
+	}
+	for l := ld.loopEnd; l < ld.numLayers; l++ {
+		slot := mtlLoopedLogicalSlot(l, 0, ld.loopStart, ld.loopEnd, ld.passes)
+		ld.slots[slot].visit++
+	}
+	ld.pos++
+}
+
+// PrefillLoopedTokensGPU advances a batch of prompt embed rows through the
+// Metal looped body without running the vocabulary head or downloading logits.
+func (m *RecurrentMoEResident) PrefillLoopedTokensGPU(embedRows [][]float32, maxPass int) error {
+	if m == nil || m.looped == nil {
+		return fmt.Errorf("looped Metal device is not initialized")
+	}
+	if len(embedRows) == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.ctx == nil {
+		return fmt.Errorf("Metal RecurrentMoE resident workspace is closed")
+	}
+	ld := m.looped
+	if ld.layersLoaded != ld.numLayers {
+		return fmt.Errorf("looped device has %d of %d layers loaded", ld.layersLoaded, ld.numLayers)
+	}
+	for _, row := range embedRows {
+		if len(row) != ld.hidden {
+			return fmt.Errorf("looped embed row has %d values, want %d", len(row), ld.hidden)
+		}
+	}
+	effectivePasses := ld.passes
+	if maxPass > 0 && maxPass < effectivePasses {
+		effectivePasses = maxPass
+	}
+	if effectivePasses < 1 {
+		effectivePasses = 1
+	}
+	if err := ld.ensureScratchLocked(); err != nil {
+		return err
+	}
+	for _, row := range embedRows {
+		m.ops = m.ops[:0]
+		m.useRes = m.useRes[:0]
+		m.useWritable = m.useWritable[:0]
+		copy(ld.embedBuf.f32Slice(ld.hidden), row)
+		if err := ld.forwardLoopedBodyLocked(effectivePasses); err != nil {
+			m.ops = m.ops[:0]
+			return err
+		}
+		if _, err := m.execOpsLocked(); err != nil {
+			m.ops = m.ops[:0]
+			return err
+		}
+		m.ops = m.ops[:0]
+		ld.advanceHostCountersLocked(effectivePasses)
+	}
+	return nil
+}
+
+// VerifyLoopedDraftGPU advances candidate draft inputs through the full Metal
+// model, runs the batched Q4 vocabulary head ONCE using hardware
+// simdgroup_half8x8 MMA when eligible, writes greedy next-token predictions,
+// and returns a rewind closure restoring pre-verify state.
+func (m *RecurrentMoEResident) VerifyLoopedDraftGPU(embedRows [][]float32, predictions []int32) (func() error, error) {
+	n := len(embedRows)
+	if n < 2 || n > backend.MaxLoopedVerifyTokens || len(predictions) != n {
+		return nil, fmt.Errorf("invalid looped verification block: %d inputs and %d outputs", n, len(predictions))
+	}
+	if m == nil || m.looped == nil {
+		return nil, fmt.Errorf("looped Metal device is not initialized")
+	}
+	snap, err := m.SnapshotLoopedStateGPU()
+	if err != nil {
+		return nil, err
+	}
+	rewind := func() error { return m.RestoreLoopedStateGPU(snap) }
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.ctx == nil {
+		return rewind, fmt.Errorf("Metal RecurrentMoE resident workspace is closed")
+	}
+	ld := m.looped
+	if ld.layersLoaded != ld.numLayers {
+		return rewind, fmt.Errorf("looped device has %d of %d layers loaded", ld.layersLoaded, ld.numLayers)
+	}
+	if m.vocabBuf == nil || m.vocabRows <= 0 {
+		return rewind, fmt.Errorf("looped verification requires a loaded Q4 vocabulary head")
+	}
+	if ld.vocabRows > 0 && ld.vocabRows != m.vocabRows {
+		return rewind, fmt.Errorf("looped vocab rows %d do not match vocabulary head %d", ld.vocabRows, m.vocabRows)
+	}
+	for _, row := range embedRows {
+		if len(row) != ld.hidden {
+			return rewind, fmt.Errorf("looped embed row has %d values, want %d", len(row), ld.hidden)
+		}
+	}
+	if err := ld.ensureScratchLocked(); err != nil {
+		return rewind, err
+	}
+	vocabRows := m.vocabRows
+	xBatch, err := ld.allocFloats(n * ld.hidden)
+	if err != nil {
+		return rewind, err
+	}
+	defer m.freeBufLocked(xBatch)
+	logitsBatch, err := ld.allocFloats(n * vocabRows)
+	if err != nil {
+		return rewind, err
+	}
+	defer m.freeBufLocked(logitsBatch)
+
+	effectivePasses := max(1, ld.passes)
+	for t, row := range embedRows {
+		m.ops = m.ops[:0]
+		m.useRes = m.useRes[:0]
+		m.useWritable = m.useWritable[:0]
+		copy(ld.embedBuf.f32Slice(ld.hidden), row)
+		if err := ld.forwardLoopedBodyLocked(effectivePasses); err != nil {
+			m.ops = m.ops[:0]
+			return rewind, err
+		}
+		if _, err := m.execOpsLocked(); err != nil {
+			m.ops = m.ops[:0]
+			return rewind, err
+		}
+		m.ops = m.ops[:0]
+		copy(xBatch.f32Slice((t+1)*ld.hidden)[t*ld.hidden:], ld.normBuf.f32Slice(ld.hidden))
+		ld.advanceHostCountersLocked(effectivePasses)
+	}
+
+	// Batched Q4 vocab projection: use hardware simdgroup_half8x8 MMA when cols%64==0.
+	usedMMA := false
+	if ld.hidden%64 == 0 && os.Getenv("EOS_LOOPED_NO_MMA") != "1" {
+		if mma, merr := getLoopedMetalMMA(); merr == nil {
+			if _, rerr := mma.run(m.vocabBuf.ptr, xBatch.ptr, logitsBatch.ptr, nil, vocabRows, ld.hidden, n, 0); rerr == nil {
+				usedMMA = true
+			}
+		}
+	}
+	if !usedMMA {
+		for t := 0; t < n; t++ {
+			m.ops = m.ops[:0]
+			m.useRes = m.useRes[:0]
+			m.useWritable = m.useWritable[:0]
+			copy(ld.normBuf.f32Slice(ld.hidden), xBatch.f32Slice((t+1)*ld.hidden)[t*ld.hidden:])
+			m.appendQ4MatVecLocked(m.vocabBuf, ld.normBuf, ld.logits, vocabRows, ld.hidden, 1, 0, 0, 0)
+			m.appendBarrierLocked()
+			if _, err := m.execOpsLocked(); err != nil {
+				m.ops = m.ops[:0]
+				return rewind, err
+			}
+			m.ops = m.ops[:0]
+			copy(logitsBatch.f32Slice((t+1)*vocabRows)[t*vocabRows:], ld.logits.f32Slice(vocabRows))
+		}
+	}
+
+	// Apply optional LoRA + softcap + exact argmax per row (zero-copy unified memory).
+	if ld.logits == nil || ld.logits.bytes < 4*vocabRows {
+		b, aerr := ld.allocFloats(vocabRows)
+		if aerr != nil {
+			return rewind, aerr
+		}
+		ld.logits = b
+	}
+	allLogits := logitsBatch.f32Slice(n * vocabRows)
+	for t := 0; t < n; t++ {
+		rowLogits := allLogits[t*vocabRows : (t+1)*vocabRows]
+		if ld.findLoRA(-1, backend.MoETargetVocabHead) != nil || ld.finalSoftcap > 0 {
+			m.ops = m.ops[:0]
+			m.useRes = m.useRes[:0]
+			m.useWritable = m.useWritable[:0]
+			copy(ld.normBuf.f32Slice(ld.hidden), xBatch.f32Slice((t+1)*ld.hidden)[t*ld.hidden:])
+			copy(ld.logits.f32Slice(vocabRows), rowLogits)
+			if err := ld.applyLoRA(-1, backend.MoETargetVocabHead, ld.normBuf, ld.logits, ld.hidden, vocabRows); err != nil {
+				m.ops = m.ops[:0]
+				return rewind, err
+			}
+			if ld.finalSoftcap > 0 {
+				if err := ld.launchSoftcap(ld.logits, vocabRows, ld.finalSoftcap); err != nil {
+					m.ops = m.ops[:0]
+					return rewind, err
+				}
+			}
+			if _, err := m.execOpsLocked(); err != nil {
+				m.ops = m.ops[:0]
+				return rewind, err
+			}
+			m.ops = m.ops[:0]
+			rowLogits = ld.logits.f32Slice(vocabRows)
+		}
+		predictions[t] = loopedHostArgmaxMetal(rowLogits)
+	}
+	return rewind, nil
 }
 
 func mtlLoopedEntryBytesMetal(ld *mtlLoopedDeviceState, s *mtlLoopedSlot) int {

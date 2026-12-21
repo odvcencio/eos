@@ -3022,6 +3022,29 @@ func (m *ResidentExperts) DecodeTopKLoopedTokenGPU(embedRow []float32, maxPass i
 	return loopedHostTopK(logits), nil
 }
 
+// Optional sm_80+ Tensor Core Q4 batched GEMM hook registered by looped_moe_mma_linux.go.
+var loopedQ4TCBatchHook func(r *RoutedQ4, weightQ4, xBatch, dstBatch, bias uint64, rows, cols, batch, accum int) (bool, error)
+
+// launchQ4BatchLocked dispatches batched Q4 GEMM to sm_80+ Tensor Cores when
+// batch >= 8 and aligned (unless EOS_LOOPED_NO_TC=1), falling back to
+// eos_looped_q4_mmatvec_add otherwise.
+func (ld *residentLoopedDevice) launchQ4BatchLocked(weightQ4, xBatch, dstBatch, bias uint64, rows, cols, batch, accum int) error {
+	r := ld.model.r
+	if loopedQ4TCBatchHook != nil && batch >= 8 {
+		used, err := loopedQ4TCBatchHook(r, weightQ4, xBatch, dstBatch, bias, rows, cols, batch, accum)
+		if err != nil {
+			return err
+		}
+		if used {
+			return nil
+		}
+	}
+	rr, cc, aa := int32(rows), int32(cols), int32(accum)
+	return r.gpuLaunch(ld.kQ4MMatvec, (rows+3)/4, batch, 128,
+		unsafe.Pointer(&weightQ4), unsafe.Pointer(&xBatch), unsafe.Pointer(&dstBatch),
+		unsafe.Pointer(&bias), unsafe.Pointer(&rr), unsafe.Pointer(&cc), unsafe.Pointer(&aa))
+}
+
 // PrefillLoopedTokensGPU advances the body once per embed row. When
 // graphs are available every row replays the captured body graph inside
 // a single context with no per-token downloads; otherwise it falls back
