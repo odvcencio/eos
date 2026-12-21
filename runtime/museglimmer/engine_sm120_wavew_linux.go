@@ -33,6 +33,9 @@ var (
 )
 
 func (e *SM120Engine) canUseSlotGraph(B int, isSpec bool) bool {
+	if e.PagedKVEnabled() {
+		return false
+	}
 	if !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU || e.spillPipe.isActive() {
 		return false
 	}
@@ -707,6 +710,7 @@ func (e *SM120Engine) ResetSlot(slot int) {
 	defer e.mu.Unlock()
 	if slot >= 0 && slot < len(e.slotSeqLens) {
 		e.slotSeqLens[slot] = 0
+		e.releasePagedSlotLocked(slot)
 	}
 }
 
@@ -954,6 +958,18 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 		slideMeta[2*b], slideMeta[2*b+1] = int32(s*e.slotCapSlide), pos
 		fullMeta[2*b], fullMeta[2*b+1] = int32(s*e.slotCapFull), pos
 	}
+	if e.PagedKVEnabled() {
+		if st := pagedKVStateFor(e); st != nil {
+			posSlice := make([]int, B)
+			for b, s := range slots {
+				posSlice[b] = e.slotSeqLens[s]
+			}
+			activeStream := e.spillPipe.computeStreamHandle()
+			if err := e.preparePagedWritesLocked(st, activeStream, slots, posSlice); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	if runLMHead && e.canUseSlotGraph(B, false) {
 		if g := e.ensureSlotGraph(B, false, func() error {
@@ -1085,7 +1101,15 @@ func (e *SM120Engine) stepBatchSlotsBodyOnStream(activeStream uintptr, B int, ru
 			return err
 		}
 
-		if dl.isQ4KV {
+		if !dl.isSliding && e.PagedKVEnabled() {
+			if st := pagedKVStateFor(e); st != nil {
+				if err := e.launchPagedFullAttnLocked(st, activeStream, dl,
+					e.dBOutQ, e.dBOutK, e.dBOutV, e.dBOutGate, e.dBAttn,
+					B, nQ32, nKV32, hd32, maxRoPE32, ropeT, qkScale, preEps, attnScale); err != nil {
+					return err
+				}
+			}
+		} else if dl.isQ4KV {
 			cap32 := int32(e.slotCapFull)
 			if err := e.launchOn(activeStream, e.ops.kQKNormRoPEQ4Multislot, uint32(e.nQ+e.nKV), uint32(B), 32,
 				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutK), unsafe.Pointer(&e.dBOutV),

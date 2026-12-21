@@ -1517,3 +1517,208 @@ func TestMetalGlimmer30BMixedBatchBench(t *testing.T) {
 	t.Logf("METAL_30B_MIXED_BENCH 4x16=64  (%dL, proj52L) | serialGPU=%.2f ms (proj52=%.1f ms) | mixedGPU=%.2f ms (proj52=%.1f ms) | speedup=%.2fx",
 		nLayers, ser64Gpu, ser64Gpu*scale52, mix64Gpu, mix64Gpu*scale52, ser64Gpu/mix64Gpu)
 }
+
+func openMetalPagedTestEngine(t *testing.T, fullKVBits, maxSlots, slotCapFull int, paged bool) *MetalEngine {
+	t.Helper()
+	if paged {
+		t.Setenv("EOS_PAGED_KV", "1")
+	} else {
+		t.Setenv("EOS_PAGED_KV", "0")
+	}
+	e, err := newSyntheticMetalEngineOpts(2, 128, 256, 4, 2, 128, 256, 128, maxSlots*slotCapFull, fullKVBits, maxSlots, 1234)
+	if err != nil {
+		t.Fatalf("newSyntheticMetalEngineOpts(bits=%d paged=%v): %v", fullKVBits, paged, err)
+	}
+	e.stats.PrefillBatch = 64
+	// Make both layers full-attention (FP16 or Q4) so RadixMatchAndPin covers all layers cleanly.
+	if fullKVBits == 16 {
+		l0 := unsafe.Slice(e.eng.layers, 2)
+		l0[0].isSliding = 0
+		l0[0].isQ4KV = 0
+		l0[1].isSliding = 0
+		l0[1].isQ4KV = 0
+	}
+	if paged && !e.PagedKVEnabled() {
+		t.Fatalf("expected PagedKVEnabled() == true")
+	}
+	if !paged && e.PagedKVEnabled() {
+		t.Fatalf("expected PagedKVEnabled() == false with EOS_PAGED_KV=0")
+	}
+	return e
+}
+
+func TestMetalPagedAttentionParity(t *testing.T) {
+	for _, kvBits := range []int{16, 4} {
+		name := fmt.Sprintf("KV%d", kvBits)
+		t.Run(name, func(t *testing.T) {
+			ref := openMetalPagedTestEngine(t, kvBits, 4, 1024, false)
+			defer ref.Close()
+			got := openMetalPagedTestEngine(t, kvBits, 4, 1024, true)
+			defer got.Close()
+
+			// 1) Multi-slot mixed prefill + decode parity.
+			p0 := make([]int, 35)
+			p1 := make([]int, 19)
+			for i := range p0 {
+				p0[i] = (i*7 + 3) % 256
+			}
+			for i := range p1 {
+				p1[i] = (i*11 + 5) % 256
+			}
+			r0, err := ref.PrefillSlot(0, p0, nil)
+			if err != nil {
+				t.Fatalf("ref PrefillSlot(0): %v", err)
+			}
+			g0, err := got.PrefillSlot(0, p0, nil)
+			if err != nil {
+				t.Fatalf("got PrefillSlot(0): %v", err)
+			}
+			if r0 != g0 {
+				t.Fatalf("PrefillSlot(0) token mismatch: ref=%d got=%d", r0, g0)
+			}
+			got.RadixCommitSlot(0, p0)
+
+			// CoW fork at non-aligned prefixLen = 23!
+			if err := ref.CopySlotPrefix(1, 0, 23); err != nil {
+				t.Fatalf("ref CopySlotPrefix(1,0,23): %v", err)
+			}
+			if err := got.CopySlotPrefix(1, 0, 23); err != nil {
+				t.Fatalf("got CopySlotPrefix(1,0,23): %v", err)
+			}
+			stFork := got.PagedKVStats()
+			// Slot 0 has 3 blocks (0,1,2) for 35 tokens; slot 1 shares block 0 and allocates 1 private tail block -> 4 total used blocks!
+			if stFork.UsedBlocks != 4 {
+				t.Fatalf("after fork at 23: UsedBlocks=%d want 4 (stats=%+v)", stFork.UsedBlocks, stFork)
+			}
+
+			// Mixed batch advancing slot 0 (pos=35), slot 1 (pos=23..26 diverging), slot 2 (prefill 19).
+			slots := []int{0, 1, 1, 1, 1}
+			pos := []int{35, 23, 24, 25, 26}
+			toks := []int{17, 29, 31, 37, 41}
+			lRows := []int{0, 4}
+			rOut, err := ref.StepMixedBatchSlots(slots, pos, toks, lRows)
+			if err != nil {
+				t.Fatalf("ref StepMixedBatchSlots: %v", err)
+			}
+			gOut, err := got.StepMixedBatchSlots(slots, pos, toks, lRows)
+			if err != nil {
+				t.Fatalf("got StepMixedBatchSlots: %v", err)
+			}
+			if !slices.Equal(rOut, gOut) {
+				t.Fatalf("mixed post-fork mismatch: ref=%v got=%v", rOut, gOut)
+			}
+			ref.SetSlotSeqLen(0, 36)
+			got.SetSlotSeqLen(0, 36)
+			ref.SetSlotSeqLen(1, 27)
+			got.SetSlotSeqLen(1, 27)
+
+			// StepBatchSlots parity after CoW fork.
+			rStep, err := ref.StepBatchSlots([]int{0, 1}, []int{rOut[0], rOut[1]})
+			if err != nil {
+				t.Fatalf("ref StepBatchSlots: %v", err)
+			}
+			gStep, err := got.StepBatchSlots([]int{0, 1}, []int{gOut[0], gOut[1]})
+			if err != nil {
+				t.Fatalf("got StepBatchSlots: %v", err)
+			}
+			if !slices.Equal(rStep, gStep) {
+				t.Fatalf("StepBatchSlots mismatch: ref=%v got=%v", rStep, gStep)
+			}
+
+			// 2) Radix cache hit after ResetSlot.
+			got.ResetSlot(0)
+			got.ResetSlot(1)
+			hit := got.RadixMatchAndPin(2, p0)
+			if hit != 32 {
+				t.Fatalf("RadixMatchAndPin(2, p0) = %d want 32", hit)
+			}
+			gHit, err := got.PrefillSlotReuse(2, p0, hit, nil)
+			if err != nil {
+				t.Fatalf("got PrefillSlotReuse(2): %v", err)
+			}
+			if gHit != r0 {
+				t.Fatalf("radix-reused PrefillSlotReuse(2) = %d want %d", gHit, r0)
+			}
+
+			// 3) Split-K parity at len >= 512 (pos = 520).
+			longP := make([]int, 520)
+			for i := range longP {
+				longP[i] = (i*13 + 9) % 256
+			}
+			rLong, err := ref.PrefillSlot(3, longP, nil)
+			if err != nil {
+				t.Fatalf("ref long prefill: %v", err)
+			}
+			gLong, err := got.PrefillSlot(3, longP, nil)
+			if err != nil {
+				t.Fatalf("got long prefill: %v", err)
+			}
+			if rLong != gLong {
+				t.Fatalf("long prefill mismatch: ref=%d got=%d", rLong, gLong)
+			}
+			rLS, err := ref.StepBatchSlots([]int{3}, []int{rLong})
+			if err != nil {
+				t.Fatalf("ref long split-K decode: %v", err)
+			}
+			gLS, err := got.StepBatchSlots([]int{3}, []int{gLong})
+			if err != nil {
+				t.Fatalf("got long split-K decode: %v", err)
+			}
+			if !slices.Equal(rLS, gLS) {
+				t.Fatalf("long split-K decode mismatch: ref=%v got=%v", rLS, gLS)
+			}
+			t.Logf("METAL_PAGED_PARITY %s PASS | forkUsedBlocks=%d radixHit=%d longSplitTok=%d", name, stFork.UsedBlocks, hit, gLS[0])
+		})
+	}
+}
+
+func TestMetalPagedKV8SlotSharedPrefix(t *testing.T) {
+	e := openMetalPagedTestEngine(t, 4, 8, 512, true)
+	defer e.Close()
+	prefix := make([]int, 128) // 8 full 16-token blocks
+	for i := range prefix {
+		prefix[i] = (i*5 + 1) % 256
+	}
+	if _, err := e.PrefillSlot(0, prefix, nil); err != nil {
+		t.Fatalf("PrefillSlot(0): %v", err)
+	}
+	for s := 1; s < 8; s++ {
+		if err := e.CopySlotPrefix(s, 0, len(prefix)); err != nil {
+			t.Fatalf("CopySlotPrefix(%d, 0, 128): %v", s, err)
+		}
+	}
+	st := e.PagedKVStats()
+	if st.UsedBlocks != 8 {
+		t.Fatalf("expected UsedBlocks=8 (1x full-KV across 8 slots), got %+v", st)
+	}
+	t.Logf("METAL_PAGED_8SLOT_SHARE PASS | total=%d used=%d cached=%d zeroCopyHits=%d cow=%d",
+		st.TotalBlocks, st.UsedBlocks, st.CachedRadixBlocks, st.ZeroCopyHits, st.CoWCopies)
+}
+
+func TestMetalPagedVsContiguousBenchCtx4096(t *testing.T) {
+	for _, kvBits := range []int{16, 4} {
+		t.Setenv("EOS_PAGED_KV", "1")
+		e, err := newSyntheticMetalEngineOpts(1, 128, 256, 32, 2, 128, 256, 2048, 4*4096, kvBits, 4, 99)
+		if err != nil {
+			t.Fatalf("newSyntheticMetalEngineOpts(bits=%d): %v", kvBits, err)
+		}
+		if kvBits == 16 {
+			l0 := unsafe.Slice(e.eng.layers, 1)
+			l0[0].isSliding = 0
+			l0[0].isQ4KV = 0
+		}
+		slots := []int{0, 1, 2, 3}
+		positions := []int{4095, 4095, 4095, 4095}
+		cMs, pMs, maxErr, err := e.benchPagedVsContigSplitAttn(slots, positions, 32, 5, 25, 42)
+		_ = e.Close()
+		if err != nil {
+			t.Fatalf("benchPagedVsContigSplitAttn(bits=%d): %v", kvBits, err)
+		}
+		deltaPct := (pMs - cMs) / cMs * 100.0
+		t.Logf("METAL_PAGED_BENCH ctx=4096 B=4 KV%d | contig=%.4f ms | paged=%.4f ms | delta=%+.2f%% | maxErr=%.6g",
+			kvBits, cMs, pMs, deltaPct, maxErr)
+		if maxErr > 1e-5 {
+			t.Fatalf("KV%d paged vs contig maxErr=%.6g > 1e-5", kvBits, maxErr)
+		}
+	}
+}
