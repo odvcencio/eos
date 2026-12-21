@@ -8,10 +8,26 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"runtime"
 	"sync"
 	"unsafe"
 )
+
+var neuCodecTCInitHook func(c *NeuCodecCUDA, smMajor, smMinor int)
+
+const neuCodecGraphCacheMax = 8
+
+type ncGraphKey struct {
+	frames   int
+	waveform bool
+}
+
+type ncGraphEntry struct {
+	key  ncGraphKey
+	exec uintptr
+	used uint64
+}
 
 //go:generate nvcc -arch=compute_75 -ptx neucodec.cu -o neucodec.ptx
 //go:embed neucodec.ptx.gz
@@ -47,8 +63,34 @@ type NeuCodecCUDA struct {
 	device  int32
 	devName string
 
-	unpackFn, im2colFn, gemmFn, groupNormFn, layerNormFn, attnFn uintptr
-	istftFn, overlapAddFn                                        uintptr
+	unpackFn, im2colFn, gemmFn, gemmTCFn, gemmTC32x64Fn, groupNormFn, layerNormFn, attnFn uintptr
+	istftFn, overlapAddFn                                                                uintptr
+	smMajor, smMinor                                                                     int
+
+	// Optional CUDA Stream / Graph / Pinned host staging for per-frame-count LRU graph replay.
+	stream        uintptr
+	hasGraphs     bool
+	createStream  func(*uintptr, uint32) int32
+	destroyStream func(uintptr) int32
+	syncStream    func(uintptr) int32
+	beginCapture  func(uintptr, int32) int32
+	endCapture    func(uintptr, *uintptr) int32
+	graphInst     func(*uintptr, uintptr, uint64) int32
+	graphDestroy  func(uintptr) int32
+	graphLaunch   func(uintptr, uintptr) int32
+	graphExecDest func(uintptr) int32
+	htoDAsync     func(uint64, unsafe.Pointer, uintptr, uintptr) int32
+	dtoHAsync     func(unsafe.Pointer, uint64, uintptr, uintptr) int32
+	hostAllocFn   func(*unsafe.Pointer, uintptr, uint32) int32
+	hostFreeFn    func(unsafe.Pointer) int32
+	devAttrFn     func(*int32, int32, int32) int32
+	hostCodesPtr  unsafe.Pointer
+	hostCodes     []uint16
+	hostOutPtr    unsafe.Pointer
+	hostOut       []float32
+	hostOutCap    int
+	graphCache    []ncGraphEntry
+	graphClock    uint64
 
 	width, heads, fftSize, maxCodes int
 	fsq, expand, embed, spectrum    neuCodecProjDevice
@@ -105,11 +147,47 @@ func NewNeuCodecCUDA(device int, w NeuCodecWeights) (_ *NeuCodecCUDA, setupErr e
 		}
 		registerCUDAFunc(s.fn, addr)
 	}
+	if addr, e := lookupCUDASym(lib, "cuDeviceGetAttribute"); e == nil {
+		registerCUDAFunc(&c.devAttrFn, addr)
+	}
+	graphOK := true
+	for _, s := range []struct {
+		name string
+		fn   any
+	}{
+		{"cuStreamCreate", &c.createStream},
+		{"cuStreamDestroy_v2", &c.destroyStream},
+		{"cuStreamSynchronize", &c.syncStream},
+		{"cuStreamBeginCapture_v2", &c.beginCapture},
+		{"cuStreamEndCapture", &c.endCapture},
+		{"cuGraphInstantiateWithFlags", &c.graphInst},
+		{"cuGraphDestroy", &c.graphDestroy},
+		{"cuGraphLaunch", &c.graphLaunch},
+		{"cuGraphExecDestroy", &c.graphExecDest},
+		{"cuMemcpyHtoDAsync_v2", &c.htoDAsync},
+		{"cuMemcpyDtoHAsync_v2", &c.dtoHAsync},
+		{"cuMemHostAlloc", &c.hostAllocFn},
+		{"cuMemFreeHost", &c.hostFreeFn},
+	} {
+		addr, e := lookupCUDASym(lib, s.name)
+		if e != nil {
+			graphOK = false
+			break
+		}
+		registerCUDAFunc(s.fn, addr)
+	}
+	c.hasGraphs = graphOK
 	if err := routedCUDAError("cuInit", c.d.init(0)); err != nil {
 		return nil, err
 	}
 	if err := routedCUDAError("cuDeviceGet", c.d.device(&c.device, int32(device))); err != nil {
 		return nil, err
+	}
+	if c.devAttrFn != nil {
+		var maj, mn int32
+		if c.devAttrFn(&maj, 75, c.device) == 0 && c.devAttrFn(&mn, 76, c.device) == 0 {
+			c.smMajor, c.smMinor = int(maj), int(mn)
+		}
 	}
 	var name [256]byte
 	if err := routedCUDAError("cuDeviceGetName", c.d.name(&name[0], int32(len(name)), c.device)); err != nil {
@@ -247,6 +325,34 @@ func NewNeuCodecCUDA(device int, w NeuCodecWeights) (_ *NeuCodecCUDA, setupErr e
 			*p.dst = addr
 			addr += uint64(p.bytes)
 		}
+		if neuCodecTCInitHook != nil {
+			neuCodecTCInitHook(c, c.smMajor, c.smMinor)
+		}
+		if c.hasGraphs && os.Getenv("EOS_NEUCODEC_NO_GRAPH") != "1" {
+			if err := routedCUDAError("create NeuCodec stream", c.createStream(&c.stream, 1)); err == nil {
+				var pCodes, pOut unsafe.Pointer
+				outCap := maxF * max(w.FFTSize+2, max(w.FFTSize/4, 1))
+				if c.hostAllocFn(&pCodes, uintptr(2*maxF), 0) == 0 && c.hostAllocFn(&pOut, uintptr(4*outCap), 0) == 0 {
+					c.hostCodesPtr = pCodes
+					c.hostCodes = unsafe.Slice((*uint16)(pCodes), maxF)
+					c.hostOutPtr = pOut
+					c.hostOut = unsafe.Slice((*float32)(pOut), outCap)
+					c.hostOutCap = outCap
+				} else {
+					if pCodes != nil {
+						_ = c.hostFreeFn(pCodes)
+					}
+					if pOut != nil {
+						_ = c.hostFreeFn(pOut)
+					}
+					_ = c.destroyStream(c.stream)
+					c.stream = 0
+					c.hasGraphs = false
+				}
+			} else {
+				c.hasGraphs = false
+			}
+		}
 		c.vramBytes = uint64(weightBytes + scratchBytes)
 		return nil
 	}); err != nil {
@@ -273,7 +379,7 @@ func (c *NeuCodecCUDA) withContext(fn func() error) (err error) {
 
 func (c *NeuCodecCUDA) launch(fn uintptr, gx, gy, bx int, args ...unsafe.Pointer) error {
 	return routedCUDAError("cuLaunchKernel", c.d.launch(
-		fn, uint32(gx), uint32(gy), 1, uint32(bx), 1, 1, 0, 0,
+		fn, uint32(gx), uint32(gy), 1, uint32(bx), 1, 1, 0, c.stream,
 		unsafe.Pointer(&args[0]), nil,
 	))
 }
@@ -290,6 +396,18 @@ func (c *NeuCodecCUDA) applyProj(p neuCodecProjDevice, dst, input uint64, frames
 		input = c.colsBuf
 	}
 	m32, n32, k32 := int32(p.out), int32(frames), int32(stride)
+	if c.gemmTCFn != 0 && frames >= 16 && p.out%16 == 0 && stride%16 == 0 && os.Getenv("EOS_NEUCODEC_NO_TC") != "1" {
+		if frames >= 32 && c.gemmTC32x64Fn != 0 {
+			return c.launch(c.gemmTC32x64Fn, (p.out+63)/64, (frames+31)/32, 128,
+				unsafe.Pointer(&p.weight), unsafe.Pointer(&input), unsafe.Pointer(&p.bias), unsafe.Pointer(&dst),
+				unsafe.Pointer(&m32), unsafe.Pointer(&n32), unsafe.Pointer(&k32),
+				unsafe.Pointer(&silu), unsafe.Pointer(&addDst))
+		}
+		return c.launch(c.gemmTCFn, (p.out+63)/64, (frames+15)/16, 128,
+			unsafe.Pointer(&p.weight), unsafe.Pointer(&input), unsafe.Pointer(&p.bias), unsafe.Pointer(&dst),
+			unsafe.Pointer(&m32), unsafe.Pointer(&n32), unsafe.Pointer(&k32),
+			unsafe.Pointer(&silu), unsafe.Pointer(&addDst))
+	}
 	return c.launch(c.gemmFn, (p.out+63)/64, (frames+31)/32, 128,
 		unsafe.Pointer(&p.weight), unsafe.Pointer(&input), unsafe.Pointer(&p.bias), unsafe.Pointer(&dst),
 		unsafe.Pointer(&m32), unsafe.Pointer(&n32), unsafe.Pointer(&k32),
@@ -349,11 +467,7 @@ func (c *NeuCodecCUDA) applyBlock(b neuCodecBlockDevice, frames int) error {
 	return c.applyProj(b.down, c.xBuf, c.wideBuf, frames, 0, 1)
 }
 
-func (c *NeuCodecCUDA) runSpectrumLocked(codes []uint16) error {
-	frames := len(codes)
-	if err := routedCUDAError("upload NeuCodec codes", c.d.upload(c.codesBuf, unsafe.Pointer(&codes[0]), uintptr(2*frames))); err != nil {
-		return err
-	}
+func (c *NeuCodecCUDA) runSpectrumKernelsLocked(frames int) error {
 	f32 := int32(frames)
 	if err := c.launch(c.unpackFn, (frames*8+127)/128, 1, 128,
 		unsafe.Pointer(&c.codesBuf), unsafe.Pointer(&c.levelsBuf), unsafe.Pointer(&f32)); err != nil {
@@ -389,6 +503,90 @@ func (c *NeuCodecCUDA) runSpectrumLocked(codes []uint16) error {
 	return c.applyProj(c.spectrum, c.wideBuf, c.hiddenBuf, frames, 0, 0)
 }
 
+func (c *NeuCodecCUDA) runSpectrumLocked(codes []uint16) error {
+	frames := len(codes)
+	if c.stream != 0 && c.htoDAsync != nil {
+		copy(c.hostCodes[:frames], codes)
+		if err := routedCUDAError("upload NeuCodec codes async", c.htoDAsync(c.codesBuf, c.hostCodesPtr, uintptr(2*frames), c.stream)); err != nil {
+			return err
+		}
+	} else {
+		if err := routedCUDAError("upload NeuCodec codes", c.d.upload(c.codesBuf, unsafe.Pointer(&codes[0]), uintptr(2*frames))); err != nil {
+			return err
+		}
+	}
+	return c.runSpectrumKernelsLocked(frames)
+}
+
+func (c *NeuCodecCUDA) getOrCaptureGraphLocked(frames int, waveform bool, outFloats int, outDev uint64) (uintptr, error) {
+	key := ncGraphKey{frames: frames, waveform: waveform}
+	c.graphClock++
+	for i := range c.graphCache {
+		if c.graphCache[i].key == key {
+			c.graphCache[i].used = c.graphClock
+			return c.graphCache[i].exec, nil
+		}
+	}
+	if err := routedCUDAError("cuStreamBeginCapture", c.beginCapture(c.stream, 0)); err != nil {
+		return 0, err
+	}
+	capErr := func() error {
+		if err := routedCUDAError("capture codes HtoD", c.htoDAsync(c.codesBuf, c.hostCodesPtr, uintptr(2*frames), c.stream)); err != nil {
+			return err
+		}
+		if err := c.runSpectrumKernelsLocked(frames); err != nil {
+			return err
+		}
+		if waveform {
+			f32 := int32(frames)
+			if err := c.launch(c.istftFn, frames, 1, 480,
+				unsafe.Pointer(&c.wideBuf), unsafe.Pointer(&c.fftRootsBuf),
+				unsafe.Pointer(&c.istftFramesBuf), unsafe.Pointer(&f32)); err != nil {
+				return err
+			}
+			if err := c.launch(c.overlapAddFn, (outFloats+255)/256, 1, 256,
+				unsafe.Pointer(&c.istftFramesBuf), unsafe.Pointer(&c.fftWindowBuf),
+				unsafe.Pointer(&c.waveformBuf), unsafe.Pointer(&f32)); err != nil {
+				return err
+			}
+		}
+		return routedCUDAError("capture out DtoH", c.dtoHAsync(c.hostOutPtr, outDev, uintptr(4*outFloats), c.stream))
+	}()
+	var graph uintptr
+	endErr := routedCUDAError("cuStreamEndCapture", c.endCapture(c.stream, &graph))
+	if capErr != nil {
+		if graph != 0 {
+			_ = c.graphDestroy(graph)
+		}
+		return 0, capErr
+	}
+	if endErr != nil {
+		if graph != 0 {
+			_ = c.graphDestroy(graph)
+		}
+		return 0, endErr
+	}
+	var exec uintptr
+	if err := routedCUDAError("cuGraphInstantiateWithFlags", c.graphInst(&exec, graph, 0)); err != nil {
+		_ = c.graphDestroy(graph)
+		return 0, err
+	}
+	_ = c.graphDestroy(graph)
+	if len(c.graphCache) >= neuCodecGraphCacheMax {
+		victim := 0
+		for i := 1; i < len(c.graphCache); i++ {
+			if c.graphCache[i].used < c.graphCache[victim].used {
+				victim = i
+			}
+		}
+		_ = c.graphExecDest(c.graphCache[victim].exec)
+		c.graphCache[victim] = ncGraphEntry{key: key, exec: exec, used: c.graphClock}
+	} else {
+		c.graphCache = append(c.graphCache, ncGraphEntry{key: key, exec: exec, used: c.graphClock})
+	}
+	return exec, nil
+}
+
 // DecodeSpectrum runs the neural NeuCodec forward pass on GPU and downloads
 // the [frames, fftSize+2] log-magnitude + phase spectrum into dst.
 func (c *NeuCodecCUDA) DecodeSpectrum(codes []uint16, dst []float32) error {
@@ -403,8 +601,32 @@ func (c *NeuCodecCUDA) DecodeSpectrum(codes []uint16, dst []float32) error {
 		return fmt.Errorf("invalid CUDA NeuCodec decode shape: frames=%d dst=%d", frames, len(dst))
 	}
 	return c.withContext(func() error {
+		if c.hasGraphs && c.stream != 0 && want <= c.hostOutCap && os.Getenv("EOS_NEUCODEC_NO_GRAPH") != "1" {
+			exec, err := c.getOrCaptureGraphLocked(frames, false, want, c.wideBuf)
+			if err == nil {
+				copy(c.hostCodes[:frames], codes)
+				if err := routedCUDAError("cuGraphLaunch(NeuCodec spectrum)", c.graphLaunch(exec, c.stream)); err != nil {
+					return err
+				}
+				if err := routedCUDAError("cuStreamSynchronize(NeuCodec spectrum)", c.syncStream(c.stream)); err != nil {
+					return err
+				}
+				copy(dst, c.hostOut[:want])
+				return nil
+			}
+		}
 		if err := c.runSpectrumLocked(codes); err != nil {
 			return err
+		}
+		if c.stream != 0 && c.dtoHAsync != nil {
+			if err := routedCUDAError("download NeuCodec spectrum async", c.dtoHAsync(c.hostOutPtr, c.wideBuf, uintptr(4*want), c.stream)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("sync NeuCodec spectrum", c.syncStream(c.stream)); err != nil {
+				return err
+			}
+			copy(dst, c.hostOut[:want])
+			return nil
 		}
 		return routedCUDAError("download NeuCodec spectrum", c.d.download(unsafe.Pointer(&dst[0]), c.wideBuf, uintptr(4*want)))
 	})
@@ -429,6 +651,20 @@ func (c *NeuCodecCUDA) DecodeWaveform(codes []uint16, dst []float32) error {
 		return fmt.Errorf("invalid CUDA NeuCodec waveform shape: frames=%d dst=%d want=%d", frames, len(dst), want)
 	}
 	return c.withContext(func() error {
+		if c.hasGraphs && c.stream != 0 && want <= c.hostOutCap && os.Getenv("EOS_NEUCODEC_NO_GRAPH") != "1" {
+			exec, err := c.getOrCaptureGraphLocked(frames, true, want, c.waveformBuf)
+			if err == nil {
+				copy(c.hostCodes[:frames], codes)
+				if err := routedCUDAError("cuGraphLaunch(NeuCodec waveform)", c.graphLaunch(exec, c.stream)); err != nil {
+					return err
+				}
+				if err := routedCUDAError("cuStreamSynchronize(NeuCodec waveform)", c.syncStream(c.stream)); err != nil {
+					return err
+				}
+				copy(dst, c.hostOut[:want])
+				return nil
+			}
+		}
 		if err := c.runSpectrumLocked(codes); err != nil {
 			return err
 		}
@@ -442,6 +678,16 @@ func (c *NeuCodecCUDA) DecodeWaveform(codes []uint16, dst []float32) error {
 			unsafe.Pointer(&c.istftFramesBuf), unsafe.Pointer(&c.fftWindowBuf),
 			unsafe.Pointer(&c.waveformBuf), unsafe.Pointer(&f32)); err != nil {
 			return err
+		}
+		if c.stream != 0 && c.dtoHAsync != nil {
+			if err := routedCUDAError("download NeuCodec waveform async", c.dtoHAsync(c.hostOutPtr, c.waveformBuf, uintptr(4*want), c.stream)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("sync NeuCodec waveform", c.syncStream(c.stream)); err != nil {
+				return err
+			}
+			copy(dst, c.hostOut[:want])
+			return nil
 		}
 		return routedCUDAError("download NeuCodec waveform", c.d.download(unsafe.Pointer(&dst[0]), c.waveformBuf, uintptr(4*want)))
 	})
@@ -457,6 +703,26 @@ func (c *NeuCodecCUDA) Close() error {
 	if c.ctx != 0 {
 		err = errors.Join(err, c.withContext(func() error {
 			var inner error
+			for _, ge := range c.graphCache {
+				if ge.exec != 0 && c.graphExecDest != nil {
+					_ = c.graphExecDest(ge.exec)
+				}
+			}
+			c.graphCache = nil
+			if c.stream != 0 && c.destroyStream != nil {
+				_ = c.destroyStream(c.stream)
+				c.stream = 0
+			}
+			if c.hostCodesPtr != nil && c.hostFreeFn != nil {
+				_ = c.hostFreeFn(c.hostCodesPtr)
+				c.hostCodesPtr = nil
+				c.hostCodes = nil
+			}
+			if c.hostOutPtr != nil && c.hostFreeFn != nil {
+				_ = c.hostFreeFn(c.hostOutPtr)
+				c.hostOutPtr = nil
+				c.hostOut = nil
+			}
 			if c.scratchAlloc != 0 {
 				inner = errors.Join(inner, routedCUDAError("free NeuCodec scratch", c.d.free(c.scratchAlloc)))
 				c.scratchAlloc = 0

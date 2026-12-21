@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"unsafe"
 
 	"m31labs.dev/eos/runtime/nedo"
 )
+
+var nedoDenseTCHook func(r *RoutedQ4) uintptr
 
 //go:generate nvcc -ptx -arch=compute_75 -O3 --fmad=false -o nedo_infer.ptx nedo_infer.cu
 //go:embed nedo_infer.ptx.gz
@@ -322,8 +325,16 @@ func (p *NeDOPredictor) record(flat []float32, off nedo.WeightOffsets) error {
 	sMin, sMax := cfg.EffectiveScaleBounds()
 	N, H, F, eps := uint64(n), uint64(h), uint64(f), fp(cfg.LayerNormEps)
 	p.deviceIn, p.deviceOut = in, out
+	var denseTC uintptr
+	if nedoDenseTCHook != nil && os.Getenv("EOS_NEDO_NO_TC") != "1" {
+		denseTC = nedoDenseTCHook(r)
+	}
 	p.network = func(launch nedoLaunch) {
 		linear := func(x, y uint64, weight, bias uint32, residual, inner, width, activate uint64) {
+			if denseTC != 0 && n >= 32 && inner%16 == 0 && width%16 == 0 {
+				launch(denseTC, (n+31)/32, int(width+31)/32, 128, x, w(weight), w(bias), y, residual, N, inner, width, activate)
+				return
+			}
 			// The wider tile pays off on long dots. Keep the warp
 			// kernel for small meshes and short or ragged layers.
 			fn, rows := dense, 4
