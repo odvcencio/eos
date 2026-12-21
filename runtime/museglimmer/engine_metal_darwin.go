@@ -3437,6 +3437,9 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 
 	st := e.stats
 	st.GPUUsedMiB = float64(e.eng.usedBytes) / (1024 * 1024)
+	if e.dflashGPU != nil {
+		st.GPUUsedMiB += float64(e.dflashGPU.MetalBytes()) / (1024 * 1024)
+	}
 	st.PromptTokens = len(promptIDs)
 	st.PrefixCachedTokens = lcp
 	st.GeneratedTokens = len(gen)
@@ -3454,6 +3457,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	if specRounds > 0 {
 		st.MeanCommitsPerRound = float64(specCommitted) / float64(specRounds)
 	}
+	e.stats = st
 	return gen, st, nil
 }
 
