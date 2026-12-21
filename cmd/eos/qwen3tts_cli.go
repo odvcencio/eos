@@ -15,7 +15,7 @@ import (
 	"m31labs.dev/eos/runtime/qwen3tts"
 )
 
-const qwen3TTSUsage = "eos qwen3tts --model <hf-dir> [--quant q4|q8|bf16|f32] [--device cpu|cuda|metal|auto] [--preset raw|balanced|studio] [--text \"...\" --out out.wav [--speaker name] [--language spanish] [--instruct \"...\"] [--ref-audio ref.wav [--ref-text \"...\"] [--x-vector-only]] [--target-gender auto|male|female|none] [--sing-melody \"D4:2,F4:2,...\" [--sing-bpm 72] [--sing-vibrato 0.22]] [--seed 42]] [--script script.json --out-dir dir] [--listen 127.0.0.1:8080] [--audition-dir <dir> --listen 0.0.0.0:8765]"
+const qwen3TTSUsage = "eos qwen3tts --model <hf-dir> [--quant q4|q8|bf16|f32] [--device cpu|cuda|metal|auto] [--preset raw|balanced|studio|expressive] [--text \"...\" --out out.wav [--speaker name] [--language spanish] [--instruct \"...\"] [--neg-instruct \"...\" --cfg-scale 1.25] [--ref-audio ref.wav [--ref-text \"...\"] [--x-vector-only]] [--target-gender auto|male|female|none] [--expressive-score] [--min-p 0.05] [--seed 42]] [--script script.json --out-dir dir] [--listen 127.0.0.1:8080] [--audition-dir <dir> --listen 0.0.0.0:8765]"
 
 func runQwen3TTS(args []string) error {
 	fs := flag.NewFlagSet("qwen3tts", flag.ContinueOnError)
@@ -24,16 +24,19 @@ func runQwen3TTS(args []string) error {
 	auditionDir := fs.String("audition-dir", "", "serve a built-in browser WAV audition player from this directory (no --model required)")
 	quantFlag := fs.String("quant", "q8", "linear weight storage mode: q4, q8, bf16, or f32")
 	device := fs.String("device", "auto", "execution device: cpu, cuda, metal, or auto")
-	preset := fs.String("preset", "balanced", "quality preset: raw, balanced, or studio (--master --trim-silence --target-lufs -16 --sub-temperature 0.65)")
+	preset := fs.String("preset", "balanced", "quality preset: raw, balanced, studio, or expressive (lively prosody, min-p, expressive best-of scoring)")
 	text := fs.String("text", "", "single utterance text to synthesize")
 	outWAV := fs.String("out", "", "output WAV path for --text mode")
 	speaker := fs.String("speaker", "", "speaker name (custom_voice models)")
 	language := fs.String("language", "auto", "target language (e.g. spanish, english, auto)")
 	instruct := fs.String("instruct", "", "natural-language style/voice instruction")
+	negInstruct := fs.String("neg-instruct", "", "optional negative style prompt for contrastive CFG (--cfg-scale > 1)")
+	cfgScale := fs.Float64("cfg-scale", 1.0, "classifier-free/contrastive instruct guidance scale (>1 activates dual-branch CFG on instruct models)")
 	refAudio := fs.String("ref-audio", "", "reference WAV file for Base voice cloning (ECAPA x-vector + 12Hz ICL when --ref-text is provided)")
 	refText := fs.String("ref-text", "", "transcript of --ref-audio to enable full 12Hz ICL voice cloning")
 	xVectorOnly := fs.Bool("x-vector-only", false, "force x-vector-only cloning even when --ref-text is provided")
 	targetGender := fs.String("target-gender", "auto", "gender gate for --best-of scoring: auto, male, female, or none")
+	expressiveScore := fs.Bool("expressive-score", false, "reward natural F0 contour and dynamic range in --best-of selection")
 	singMelody := fs.String("sing-melody", "", "TD-PSOLA singing melody notes (e.g. \"D4:2, F4:2, G4:2, A4:3, D4:4\")")
 	singBPM := fs.Float64("sing-bpm", 72.0, "tempo (BPM) for --sing-melody")
 	singVibrato := fs.Float64("sing-vibrato", 0.22, "vibrato depth in semitones for --sing-melody")
@@ -42,9 +45,11 @@ func runQwen3TTS(args []string) error {
 	temperature := fs.Float64("temperature", -1, "talker sampling temperature (<0 = model default)")
 	topK := fs.Int("top-k", -1, "talker top-k (<0 = model default)")
 	topP := fs.Float64("top-p", -1, "talker top-p (<0 = model default)")
+	minP := fs.Float64("min-p", -1, "talker dynamic min-p threshold relative to top token (<0 = disabled)")
 	subTemp := fs.Float64("sub-temperature", -1, "code predictor sampling temperature (<0 = model default)")
 	subTopK := fs.Int("sub-top-k", -1, "code predictor top-k (<0 = model default)")
 	subTopP := fs.Float64("sub-top-p", -1, "code predictor top-p (<0 = model default)")
+	subMinP := fs.Float64("sub-min-p", -1, "code predictor dynamic min-p threshold on CPU path (<0 = disabled)")
 	repPenalty := fs.Float64("rep-penalty", -1, "repetition penalty (<0 = model default)")
 	masterFlag := fs.Bool("master", false, "apply DC removal, LUFS normalization, and soft-knee peak limiting")
 	targetLUFS := fs.Float64("target-lufs", -16.0, "target integrated LUFS when --master is enabled")
@@ -108,7 +113,14 @@ func runQwen3TTS(args []string) error {
 	useMaster := *masterFlag
 	useTrim := *trimSilence
 	useLUFS := *targetLUFS
+	useTemp := *temperature
+	useTopK := *topK
+	useTopP := *topP
+	useMinP := *minP
+	useRep := *repPenalty
 	useSubTemp := *subTemp
+	useSubTopP := *subTopP
+	useExprScore := *expressiveScore
 	switch strings.ToLower(strings.TrimSpace(*preset)) {
 	case "", "balanced":
 	case "raw":
@@ -128,8 +140,42 @@ func runQwen3TTS(args []string) error {
 		if !setFlags["sub-temperature"] {
 			useSubTemp = 0.65
 		}
+	case "expressive":
+		if !setFlags["master"] {
+			useMaster = true
+		}
+		if !setFlags["trim-silence"] {
+			useTrim = true
+		}
+		if !setFlags["target-lufs"] {
+			useLUFS = -16.0
+		}
+		if !setFlags["temperature"] {
+			useTemp = 1.0
+		}
+		if !setFlags["min-p"] {
+			useMinP = 0.05
+		}
+		if !setFlags["top-p"] {
+			useTopP = 0.95
+		}
+		if !setFlags["top-k"] {
+			useTopK = 50
+		}
+		if !setFlags["rep-penalty"] {
+			useRep = 1.06
+		}
+		if !setFlags["sub-temperature"] {
+			useSubTemp = 0.80
+		}
+		if !setFlags["sub-top-p"] {
+			useSubTopP = 0.92
+		}
+		if !setFlags["expressive-score"] {
+			useExprScore = true
+		}
 	default:
-		return fmt.Errorf("invalid --preset %q (want raw, balanced, or studio)", *preset)
+		return fmt.Errorf("invalid --preset %q (want raw, balanced, studio, or expressive)", *preset)
 	}
 
 	var melodyNotes []qwen3tts.MelodyNote
@@ -140,20 +186,28 @@ func runQwen3TTS(args []string) error {
 		}
 	}
 
-	var optTemp, optTopP, optSubTemp, optSubTopP, optRep *float64
+	var optTemp, optTopP, optMinP, optCFG, optSubTemp, optSubTopP, optSubMinP, optRep *float64
 	var optTopK, optSubTopK *int
 	var optNonStream *bool
-	if *temperature >= 0 {
-		v := *temperature
+	if useTemp >= 0 {
+		v := useTemp
 		optTemp = &v
 	}
-	if *topK >= 0 {
-		v := *topK
+	if useTopK >= 0 {
+		v := useTopK
 		optTopK = &v
 	}
-	if *topP >= 0 {
-		v := *topP
+	if useTopP >= 0 {
+		v := useTopP
 		optTopP = &v
+	}
+	if useMinP >= 0 {
+		v := useMinP
+		optMinP = &v
+	}
+	if *cfgScale > 1.0 {
+		v := *cfgScale
+		optCFG = &v
 	}
 	if useSubTemp >= 0 {
 		v := useSubTemp
@@ -163,12 +217,16 @@ func runQwen3TTS(args []string) error {
 		v := *subTopK
 		optSubTopK = &v
 	}
-	if *subTopP >= 0 {
-		v := *subTopP
+	if useSubTopP >= 0 {
+		v := useSubTopP
 		optSubTopP = &v
 	}
-	if *repPenalty >= 0 {
-		v := *repPenalty
+	if *subMinP >= 0 {
+		v := *subMinP
+		optSubMinP = &v
+	}
+	if useRep >= 0 {
+		v := useRep
 		optRep = &v
 	}
 	switch strings.ToLower(strings.TrimSpace(*nonStreaming)) {
@@ -188,8 +246,8 @@ func runQwen3TTS(args []string) error {
 		RemoveDC:        true,
 		TrimSilence:     useTrim,
 		TrimThresholdDB: -46.0,
-		PadLeadMs:       25,
-		PadTrailMs:      120,
+		PadLeadMs:       35,
+		PadTrailMs:      160,
 		TargetLUFS:      useLUFS,
 		PeakLimitDBFS:   -1.0,
 	}
@@ -249,17 +307,22 @@ func runQwen3TTS(args []string) error {
 			Language:             *language,
 			Speaker:              *speaker,
 			Instruct:             *instruct,
+			NegInstruct:          *negInstruct,
 			RefAudio:             *refAudio,
 			RefText:              *refText,
 			XVectorOnly:          *xVectorOnly,
 			TargetGender:         *targetGender,
+			ExpressiveScore:      useExprScore,
 			NonStreamingMode:     optNonStream,
 			Temperature:          optTemp,
 			TopK:                 optTopK,
 			TopP:                 optTopP,
+			MinP:                 optMinP,
+			CFGScale:             optCFG,
 			SubtalkerTemperature: optSubTemp,
 			SubtalkerTopK:        optSubTopK,
 			SubtalkerTopP:        optSubTopP,
+			SubtalkerMinP:        optSubMinP,
 			RepetitionPenalty:    optRep,
 			Seed:                 *seed,
 			MaxNewTokens:         *maxTokens,
@@ -299,8 +362,8 @@ func runQwen3TTS(args []string) error {
 		if err := qwen3tts.WriteWAVPCM16(*outWAV, pcm, stats.SampleRate); err != nil {
 			return err
 		}
-		fmt.Printf("wrote %s: backend=%s frames=%d duration=%.2fs ttfa=%.1fms rtf=%.3f lufs=%.1f peak=%.1fdBFS f0=%.0fHz spk_cos=%.3f clips=%d cached_prefix=%d seed=%d eos=%v\n",
-			*outWAV, stats.Backend, stats.Frames, stats.DurationSeconds, stats.TTFAMs, stats.RTF, metrics.ApproxLUFS, metrics.PeakDBFS, metrics.MedianF0Hz, metrics.SpeakerCosine, metrics.ClippedSamples, stats.CachedPrefixTokens, stats.Seed, stats.ReachedEOS)
+		fmt.Printf("wrote %s: backend=%s frames=%d duration=%.2fs ttfa=%.1fms rtf=%.3f lufs=%.1f peak=%.1fdBFS f0=%.0fHz f0_iqr=%.2fst dyn=%.1fdB pauses=%d spk_cos=%.3f clips=%d cached_prefix=%d seed=%d eos=%v\n",
+			*outWAV, stats.Backend, stats.Frames, stats.DurationSeconds, stats.TTFAMs, stats.RTF, metrics.ApproxLUFS, metrics.PeakDBFS, metrics.MedianF0Hz, metrics.F0IQRST, metrics.DynamicRangeDB, metrics.NaturalPauses, metrics.SpeakerCosine, metrics.ClippedSamples, stats.CachedPrefixTokens, stats.Seed, stats.ReachedEOS)
 		return nil
 	}
 
@@ -324,10 +387,15 @@ func runQwen3TTS(args []string) error {
 			Temperature:          optTemp,
 			TopK:                 optTopK,
 			TopP:                 optTopP,
+			MinP:                 optMinP,
+			CFGScale:             optCFG,
+			NegInstruct:          *negInstruct,
 			SubtalkerTemperature: optSubTemp,
 			SubtalkerTopK:        optSubTopK,
 			SubtalkerTopP:        optSubTopP,
+			SubtalkerMinP:        optSubMinP,
 			RepetitionPenalty:    optRep,
+			ExpressiveScore:      useExprScore,
 			BestOf:               *bestOf,
 			Master:               masterOpts,
 			ScriptDir:            filepath.Dir(*scriptPath),

@@ -27,6 +27,7 @@ const (
 	DefaultMinNewTokens     = 2
 	DefaultMaxPrefixEntries = 32
 	DefaultCrossfadeSamples = 240 // 10 ms Hann overlap-add at 24 kHz
+	DefaultICLRefCtxFrames  = 72  // PreTransformer sliding window for acoustic continuity
 )
 
 // SynthesisRequest configures a single TTS generation call.
@@ -35,7 +36,8 @@ type SynthesisRequest struct {
 	Language             string
 	Speaker              string
 	Instruct             string
-	NonStreamingMode     *bool // nil uses model default (true for voice_design/custom_voice, false for base)
+	NegInstruct          string // optional negative style prompt for contrastive CFG (requires CFGScale > 1)
+	NonStreamingMode     *bool  // nil uses model default (true for voice_design/custom_voice, false for base)
 	RefText              string
 	RefAudio             string // optional WAV path to extract x-vector (+ 12Hz ICL codes if RefText is set)
 	RefCode              []int32
@@ -43,17 +45,21 @@ type SynthesisRequest struct {
 	RefSpeakerEmbedding  []float32
 	XVectorOnly          bool
 	TargetGender         string // "", "auto", "male", "female", or "none"
+	ExpressiveScore      bool   // reward lively F0 contour & dynamic range in Best-of-N selection
 	MaxNewTokens         int
 	MinNewTokens         int
 	DoSample             *bool
 	Temperature          *float64
 	TopK                 *int
 	TopP                 *float64
+	MinP                 *float64
 	RepetitionPenalty    *float64
+	CFGScale             *float64
 	SubtalkerDoSample    *bool
 	SubtalkerTemperature *float64
 	SubtalkerTopK        *int
 	SubtalkerTopP        *float64
+	SubtalkerMinP        *float64
 	Seed                 uint64
 	FirstChunkFrames     int
 	ChunkFrames          int
@@ -465,7 +471,13 @@ func (e *Engine) Close() error {
 }
 
 // Synthesize runs full synthesis and returns mono 24 kHz int16 PCM, generated codes, and stats.
+// When FirstChunkFrames and ChunkFrames are unset (0), offline synthesis defaults to single-pass
+// chunk_size=300 matching official Qwen3TTSTokenizerV2Decoder.chunked_decode.
 func (e *Engine) Synthesize(ctx context.Context, req SynthesisRequest) ([]int16, []int32, SynthesisStats, error) {
+	if req.FirstChunkFrames == 0 && req.ChunkFrames == 0 {
+		req.FirstChunkFrames = DefaultBatchChunkFrames
+		req.ChunkFrames = DefaultBatchChunkFrames
+	}
 	var pcm []int16
 	codes, stats, err := e.synthesizeStreamWithCodes(ctx, req, func(chunk []int16) error {
 		pcm = append(pcm, chunk...)
@@ -550,6 +562,7 @@ func (e *Engine) SynthesizeBestOf(ctx context.Context, req SynthesisRequest, n i
 		}
 		score := ScoreTakeWithOptions(req.Text, stats, &metrics, TakeScoreOptions{
 			TargetGender:          targetGender,
+			Expressive:            req.ExpressiveScore,
 			TargetSpeakerEmbed:    targetSpk,
 			CandidateSpeakerEmbed: candSpk,
 		})
@@ -618,12 +631,15 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 	temperature := pickFloat(req.Temperature, gc.Temperature, 0.9)
 	topK := pickInt(req.TopK, gc.TopK, 50)
 	topP := pickFloat(req.TopP, gc.TopP, 1.0)
+	minP := pickFloat(req.MinP, nil, 0.0)
 	repPenalty := pickFloat(req.RepetitionPenalty, gc.RepetitionPenalty, 1.05)
+	cfgScale := pickFloat(req.CFGScale, nil, 1.0)
 
 	subDoSample := pickBool(req.SubtalkerDoSample, gc.SubtalkerDoSample, true)
 	subTemperature := pickFloat(req.SubtalkerTemperature, gc.SubtalkerTemperature, 0.9)
 	subTopK := pickInt(req.SubtalkerTopK, gc.SubtalkerTopK, 50)
 	subTopP := pickFloat(req.SubtalkerTopP, gc.SubtalkerTopP, 1.0)
+	subMinP := pickFloat(req.SubtalkerMinP, nil, 0.0)
 
 	maxNew := req.MaxNewTokens
 	if maxNew <= 0 {
@@ -664,7 +680,43 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 	}
 	rng := rand.New(rand.NewPCG(seed, 0x9e3779b97f4a7c15))
 
-	// Prefix KV cache lookup / population.
+	// Optional dual-branch Contrastive / Classifier-Free Instruct Guidance (Talker Code-0 logits).
+	// Keeps raw CodecEOSTokenID logit strictly from positive branch 0 so utterance length stays stable.
+	useCFG := cfgScale > 1.0 && cfg.SupportsInstruct() && (req.Instruct != "" || req.NegInstruct != "")
+	var (
+		negPrompt    *BuiltPrompt
+		negLogits    []float32
+		nextEmbedNeg []float32
+		dualStepper  DualCacheStepper
+		hasDual      bool
+		posSnap      any
+		negSnap      any
+	)
+	if useCFG {
+		negPrompt, err = BuildPrompt(cfg, &e.weights.Talker, e.tokenizer, PromptRequest{
+			Text:                req.Text,
+			Language:            req.Language,
+			Speaker:             req.Speaker,
+			Instruct:            req.NegInstruct,
+			NonStreamingMode:    nonStreaming,
+			RefText:             req.RefText,
+			RefCode:             req.RefCode,
+			RefFrames:           req.RefFrames,
+			RefSpeakerEmbedding: req.RefSpeakerEmbedding,
+			XVectorOnly:         req.XVectorOnly,
+		})
+		if err != nil {
+			return nil, SynthesisStats{}, fmt.Errorf("build CFG negative prompt: %w", err)
+		}
+		dualStepper, hasDual = e.talker.(DualCacheStepper)
+		if hasDual {
+			defer func() {
+				_ = dualStepper.SetActiveCache(0)
+			}()
+		}
+	}
+
+	// Prefix KV cache lookup / population (positive branch on slot 0).
 	cacheKey := prefixCacheKey{
 		Speaker:  prompt.PrefixKey.Speaker,
 		Language: prompt.PrefixKey.Language,
@@ -675,6 +727,11 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 	}
 
 	cachedTokens := 0
+	if hasDual {
+		if err := dualStepper.SetActiveCache(0); err != nil {
+			return nil, SynthesisStats{}, err
+		}
+	}
 	if entry, ok := e.prefixCache[cacheKey]; ok {
 		if err := e.talker.Restore(entry.snap); err == nil {
 			cachedTokens = entry.tokens
@@ -693,10 +750,51 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		}
 	}
 
-	// Prefill utterance-specific suffix.
+	// Prefill utterance-specific suffix on positive branch 0.
 	logits, pastHidden, err := e.talker.ForwardEmbeddings(prompt.SuffixEmbeds, true)
 	if err != nil {
 		return nil, SynthesisStats{}, fmt.Errorf("talker suffix prefill: %w", err)
+	}
+
+	if useCFG {
+		if hasDual {
+			if err := dualStepper.SetActiveCache(1); err != nil {
+				return nil, SynthesisStats{}, err
+			}
+			dualStepper.ResetCache(1)
+		} else {
+			posSnap, err = e.talker.Snapshot()
+			if err != nil {
+				return nil, SynthesisStats{}, fmt.Errorf("cfg snapshot positive: %w", err)
+			}
+			defer func() {
+				closePrefixSnapshot(posSnap)
+				closePrefixSnapshot(negSnap)
+			}()
+			e.talker.Reset()
+		}
+		if negPrompt.PrefixTokens > 0 {
+			if _, _, err := e.talker.ForwardEmbeddings(negPrompt.PrefixEmbeds, false); err != nil {
+				return nil, SynthesisStats{}, fmt.Errorf("talker cfg negative prefix prefill: %w", err)
+			}
+		}
+		negLogits, _, err = e.talker.ForwardEmbeddings(negPrompt.SuffixEmbeds, true)
+		if err != nil {
+			return nil, SynthesisStats{}, fmt.Errorf("talker cfg negative suffix prefill: %w", err)
+		}
+		if hasDual {
+			if err := dualStepper.SetActiveCache(0); err != nil {
+				return nil, SynthesisStats{}, err
+			}
+		} else {
+			negSnap, err = e.talker.Snapshot()
+			if err != nil {
+				return nil, SynthesisStats{}, fmt.Errorf("cfg snapshot negative: %w", err)
+			}
+			if err := e.talker.Restore(posSnap); err != nil {
+				return nil, SynthesisStats{}, fmt.Errorf("cfg restore positive: %w", err)
+			}
+		}
 	}
 
 	numGroups := tc.NumCodeGroups
@@ -704,6 +802,23 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 	totalUpsample := cfg.SpeechTok.DecodeUpsampleRate
 	if totalUpsample <= 0 {
 		totalUpsample = cfg.SpeechTok.DecoderConfig.TotalUpsample()
+	}
+
+	// ICL acoustic context warm-up: prepend tail of ref_code (up to PreTransformer window = 72 frames)
+	// before generated codes on the first decode chunk so breath/formant/room tone stays continuous.
+	iclMode := len(req.RefCode) > 0 && req.RefFrames > 0 && !req.XVectorOnly && len(req.RefCode) == req.RefFrames*numGroups
+	refCtxFrames := 0
+	var refTail []int32
+	if iclMode {
+		refCtxFrames = req.RefFrames
+		if refCtxFrames > DefaultICLRefCtxFrames {
+			refCtxFrames = DefaultICLRefCtxFrames
+		}
+		refTail = req.RefCode[(req.RefFrames-refCtxFrames)*numGroups : req.RefFrames*numGroups]
+	}
+
+	if useCFG {
+		nextEmbedNeg = make([]float32, H)
 	}
 
 	// Suppress mask range: [vocab-1024 .. vocab-1] \ {codec_eos_token_id}
@@ -896,15 +1011,29 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		if !force && pending < target {
 			return nil
 		}
-		ctxFrames := leftCtx
-		if submittedFrames < ctxFrames {
-			ctxFrames = submittedFrames
+		var (
+			buf         []int32
+			sliceFrames int
+			ctxFrames   int
+		)
+		if submittedFrames == 0 && refCtxFrames > 0 {
+			src := allCodes[:totalFrames*numGroups]
+			buf = make([]int32, len(refTail)+len(src))
+			copy(buf, refTail)
+			copy(buf[len(refTail):], src)
+			sliceFrames = refCtxFrames + totalFrames
+			ctxFrames = refCtxFrames
+		} else {
+			ctxFrames = leftCtx
+			if submittedFrames < ctxFrames {
+				ctxFrames = submittedFrames
+			}
+			sliceStart := submittedFrames - ctxFrames
+			sliceFrames = totalFrames - sliceStart
+			src := allCodes[sliceStart*numGroups : totalFrames*numGroups]
+			buf = make([]int32, len(src))
+			copy(buf, src)
 		}
-		sliceStart := submittedFrames - ctxFrames
-		sliceFrames := totalFrames - sliceStart
-		src := allCodes[sliceStart*numGroups : totalFrames*numGroups]
-		buf := make([]int32, len(src))
-		copy(buf, src)
 		job := codecJob{
 			codes:     buf,
 			frames:    sliceFrames,
@@ -935,6 +1064,24 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 			return allCodes, SynthesisStats{}, err
 		}
 
+		// Apply Contrastive / Classifier-Free Instruct Guidance before repetition penalty / mask.
+		// Preserve raw EOS logit from branch 0 so CFG never causes early cutoffs or rambling.
+		if useCFG && len(negLogits) == len(logits) {
+			var eosLogit float32
+			eosID := int(tc.CodecEOSTokenID)
+			hasEOS := eosID >= 0 && eosID < len(logits)
+			if hasEOS {
+				eosLogit = logits[eosID]
+			}
+			scale := float32(cfgScale)
+			for i := range logits {
+				logits[i] = negLogits[i] + scale*(logits[i]-negLogits[i])
+			}
+			if hasEOS {
+				logits[eosID] = eosLogit
+			}
+		}
+
 		// Apply repetition penalty + suppress mask + min_new_tokens guard.
 		if repPenalty != 1.0 && repPenalty > 0 {
 			p := float32(repPenalty)
@@ -963,7 +1110,7 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		}
 
 		var code0 int32
-		code0, e.sampleCands, e.sampleProbs = sampleLogitsInto(logits, doSample, temperature, topK, topP, rng, e.sampleCands, e.sampleProbs)
+		code0, e.sampleCands, e.sampleProbs = sampleLogitsWithMinPInto(logits, doSample, temperature, topK, topP, minP, rng, e.sampleCands, e.sampleProbs)
 		if code0 == tc.CodecEOSTokenID {
 			reachedEOS = true
 			break
@@ -991,7 +1138,7 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 				return allCodes, SynthesisStats{}, err
 			}
 		} else {
-			if err := e.predictSubCodes(pastHidden, code0, frameCodes[1:], subDoSample, subTemperature, subTopK, subTopP, rng); err != nil {
+			if err := e.predictSubCodes(pastHidden, code0, frameCodes[1:], subDoSample, subTemperature, subTopK, subTopP, subMinP, rng); err != nil {
 				_ = finishWorker(true)
 				return allCodes, SynthesisStats{}, err
 			}
@@ -1022,6 +1169,10 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 				}
 			}
 		}
+		if useCFG {
+			// Save pure codec sum before adding branch-0 trailing text embedding.
+			copy(nextEmbedNeg, nextEmbed)
+		}
 		if step < prompt.TrailingLen {
 			tRow := prompt.TrailingText[step*H : (step+1)*H]
 			for d := 0; d < H; d++ {
@@ -1037,6 +1188,59 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		if err != nil {
 			_ = finishWorker(true)
 			return allCodes, SynthesisStats{}, fmt.Errorf("talker step %d: %w", step, err)
+		}
+		if useCFG {
+			if step < negPrompt.TrailingLen {
+				tRow := negPrompt.TrailingText[step*H : (step+1)*H]
+				for d := 0; d < H; d++ {
+					nextEmbedNeg[d] += tRow[d]
+				}
+			} else {
+				for d := 0; d < H; d++ {
+					nextEmbedNeg[d] += negPrompt.TTSPadEmbed[d]
+				}
+			}
+			if hasDual {
+				if err := dualStepper.SetActiveCache(1); err != nil {
+					_ = finishWorker(true)
+					return allCodes, SynthesisStats{}, err
+				}
+				negLogits, _, err = e.talker.ForwardEmbeddings(nextEmbedNeg, true)
+				if err != nil {
+					_ = finishWorker(true)
+					return allCodes, SynthesisStats{}, fmt.Errorf("talker cfg negative step %d: %w", step, err)
+				}
+				if err := dualStepper.SetActiveCache(0); err != nil {
+					_ = finishWorker(true)
+					return allCodes, SynthesisStats{}, err
+				}
+			} else {
+				closePrefixSnapshot(posSnap)
+				posSnap, err = e.talker.Snapshot()
+				if err != nil {
+					_ = finishWorker(true)
+					return allCodes, SynthesisStats{}, err
+				}
+				if err := e.talker.Restore(negSnap); err != nil {
+					_ = finishWorker(true)
+					return allCodes, SynthesisStats{}, err
+				}
+				negLogits, _, err = e.talker.ForwardEmbeddings(nextEmbedNeg, true)
+				if err != nil {
+					_ = finishWorker(true)
+					return allCodes, SynthesisStats{}, fmt.Errorf("talker cfg negative step %d: %w", step, err)
+				}
+				closePrefixSnapshot(negSnap)
+				negSnap, err = e.talker.Snapshot()
+				if err != nil {
+					_ = finishWorker(true)
+					return allCodes, SynthesisStats{}, err
+				}
+				if err := e.talker.Restore(posSnap); err != nil {
+					_ = finishWorker(true)
+					return allCodes, SynthesisStats{}, err
+				}
+			}
 		}
 	}
 	e.seenCode0List = seenList
@@ -1083,6 +1287,7 @@ func (e *Engine) predictSubCodes(
 	temperature float64,
 	topK int,
 	topP float64,
+	minP float64,
 	rng *rand.Rand,
 ) error {
 	tw := &e.weights.Talker
@@ -1112,7 +1317,7 @@ func (e *Engine) predictSubCodes(
 
 	e.cpLogits = growF32(e.cpLogits, cp.LMHead[0].Rows)
 	cp.LMHead[0].MatVec(e.cpLogits, hidden)
-	outSub[0], e.sampleCands, e.sampleProbs = sampleLogitsInto(e.cpLogits, doSample, temperature, topK, topP, rng, e.sampleCands, e.sampleProbs)
+	outSub[0], e.sampleCands, e.sampleProbs = sampleLogitsWithMinPInto(e.cpLogits, doSample, temperature, topK, topP, minP, rng, e.sampleCands, e.sampleProbs)
 
 	e.cpStepRaw = growF32(e.cpStepRaw, talkerH)
 	e.cpStepProj = growF32(e.cpStepProj, cpH)
@@ -1129,7 +1334,7 @@ func (e *Engine) predictSubCodes(
 		}
 		e.cpLogits = growF32(e.cpLogits, cp.LMHead[g].Rows)
 		cp.LMHead[g].MatVec(e.cpLogits, hidden)
-		outSub[g], e.sampleCands, e.sampleProbs = sampleLogitsInto(e.cpLogits, doSample, temperature, topK, topP, rng, e.sampleCands, e.sampleProbs)
+		outSub[g], e.sampleCands, e.sampleProbs = sampleLogitsWithMinPInto(e.cpLogits, doSample, temperature, topK, topP, minP, rng, e.sampleCands, e.sampleProbs)
 	}
 	return nil
 }
@@ -1233,6 +1438,20 @@ func sampleLogitsInto(
 	candBuf []logitCand,
 	probBuf []float64,
 ) (int32, []logitCand, []float64) {
+	return sampleLogitsWithMinPInto(logits, doSample, temperature, topK, topP, 0, rng, candBuf, probBuf)
+}
+
+func sampleLogitsWithMinPInto(
+	logits []float32,
+	doSample bool,
+	temperature float64,
+	topK int,
+	topP float64,
+	minP float64,
+	rng *rand.Rand,
+	candBuf []logitCand,
+	probBuf []float64,
+) (int32, []logitCand, []float64) {
 	if !doSample || temperature <= 0 {
 		bestID := 0
 		bestVal := logits[0]
@@ -1307,6 +1526,30 @@ func sampleLogitsInto(
 	invSum := 1.0 / sum
 	for i := range probs {
 		probs[i] *= invSum
+	}
+
+	if minP > 0 && minP < 1.0 && len(probs) > 1 {
+		thresh := probs[0] * minP
+		cutoff := 1
+		for i := 1; i < len(probs); i++ {
+			if probs[i] >= thresh {
+				cutoff = i + 1
+			} else {
+				break
+			}
+		}
+		if cutoff < len(probs) {
+			cands = cands[:cutoff]
+			probs = probs[:cutoff]
+			var kept float64
+			for _, p := range probs {
+				kept += p
+			}
+			invKept := 1.0 / kept
+			for i := range probs {
+				probs[i] *= invKept
+			}
+		}
 	}
 
 	if topP > 0 && topP < 1.0 {

@@ -19,6 +19,7 @@ type SpeechHTTPRequest struct {
 	Speaker              string   `json:"speaker,omitempty"`
 	Language             string   `json:"language,omitempty"`
 	Instruct             string   `json:"instruct,omitempty"`
+	NegInstruct          string   `json:"neg_instruct,omitempty"`
 	RefText              string   `json:"ref_text,omitempty"`
 	XVectorOnly          bool     `json:"x_vector_only,omitempty"`
 	ResponseFormat       string   `json:"response_format,omitempty"`
@@ -26,7 +27,10 @@ type SpeechHTTPRequest struct {
 	Temperature          *float64 `json:"temperature,omitempty"`
 	TopK                 *int     `json:"top_k,omitempty"`
 	TopP                 *float64 `json:"top_p,omitempty"`
+	MinP                 *float64 `json:"min_p,omitempty"`
+	CFGScale             *float64 `json:"cfg_scale,omitempty"`
 	SubtalkerTemperature *float64 `json:"subtalker_temperature,omitempty"`
+	SubtalkerMinP        *float64 `json:"subtalker_min_p,omitempty"`
 	RepetitionPenalty    *float64 `json:"repetition_penalty,omitempty"`
 	MaxTokens            int      `json:"max_tokens,omitempty"`
 	NonStreamingMode     *bool    `json:"non_streaming_mode,omitempty"`
@@ -91,6 +95,7 @@ func HTTPHandler(engine *Engine) http.Handler {
 			Language:             body.Language,
 			Speaker:              speaker,
 			Instruct:             body.Instruct,
+			NegInstruct:          body.NegInstruct,
 			RefText:              body.RefText,
 			XVectorOnly:          body.XVectorOnly,
 			NonStreamingMode:     body.NonStreamingMode,
@@ -98,7 +103,10 @@ func HTTPHandler(engine *Engine) http.Handler {
 			Temperature:          body.Temperature,
 			TopK:                 body.TopK,
 			TopP:                 body.TopP,
+			MinP:                 body.MinP,
+			CFGScale:             body.CFGScale,
 			SubtalkerTemperature: body.SubtalkerTemperature,
+			SubtalkerMinP:        body.SubtalkerMinP,
 			RepetitionPenalty:    body.RepetitionPenalty,
 			MaxNewTokens:         body.MaxTokens,
 			FirstChunkFrames:     body.FirstChunkFrames,

@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -20,13 +21,18 @@ type AudioMetrics struct {
 	TrailingSilenceMs float64 `json:"trailing_silence_ms"`
 	SpeechRatio       float64 `json:"speech_ratio"`
 	MedianF0Hz        float64 `json:"median_f0_hz,omitempty"`
+	F0IQRST           float64 `json:"f0_iqr_st,omitempty"`
+	F0StdST           float64 `json:"f0_std_st,omitempty"`
+	DynamicRangeDB    float64 `json:"dynamic_range_db,omitempty"`
+	NaturalPauses     int     `json:"natural_pauses,omitempty"`
 	SpeakerCosine     float64 `json:"speaker_cosine,omitempty"`
 	CharsPerSec       float64 `json:"chars_per_sec,omitempty"`
 }
 
-// TakeScoreOptions configures gender and ECAPA speaker-cosine gating for Best-of-N selection.
+// TakeScoreOptions configures gender, ECAPA speaker-cosine, and prosody gating for Best-of-N selection.
 type TakeScoreOptions struct {
 	TargetGender          string    // "male", "female", or ""
+	Expressive            bool      // reward lively natural F0 contour & dynamic range, penalize monotone speech
 	TargetSpeakerEmbed    []float32 // optional reference ECAPA embedding
 	CandidateSpeakerEmbed []float32 // optional candidate ECAPA embedding
 }
@@ -37,8 +43,8 @@ type MasterOptions struct {
 	RemoveDC        bool
 	TrimSilence     bool
 	TrimThresholdDB float64 // default -46 dBFS
-	PadLeadMs       int     // default 25 ms
-	PadTrailMs      int     // default 120 ms
+	PadLeadMs       int     // default 35 ms
+	PadTrailMs      int     // default 160 ms
 	TargetLUFS      float64 // default -16.0 LUFS; 0 disables loudness gain
 	PeakLimitDBFS   float64 // default -1.0 dBFS
 }
@@ -50,8 +56,8 @@ func DefaultMasterOptions() MasterOptions {
 		RemoveDC:        true,
 		TrimSilence:     true,
 		TrimThresholdDB: -46.0,
-		PadLeadMs:       25,
-		PadTrailMs:      120,
+		PadLeadMs:       35,
+		PadTrailMs:      160,
 		TargetLUFS:      -16.0,
 		PeakLimitDBFS:   -1.0,
 	}
@@ -399,7 +405,8 @@ func MeasureAudio(pcm []int16, sampleRate int) AudioMetrics {
 	if lastActive >= 0 {
 		trailMs = float64(len(pcm)-1-lastActive) * 1000.0 / float64(sampleRate)
 	}
-	medF0, _ := EstimateMedianF0Hz(pcm, sampleRate)
+	medF0, _, f0IQR, f0Std := estimateF0ContourStats(pcm, sampleRate)
+	dynDB, pauses := measureFrameDynamicsAndPauses(fs, sampleRate)
 	return AudioMetrics{
 		PeakDBFS:          linToDB(peak),
 		RMSDBFS:           linToDB(rms),
@@ -410,7 +417,71 @@ func MeasureAudio(pcm []int16, sampleRate int) AudioMetrics {
 		TrailingSilenceMs: trailMs,
 		SpeechRatio:       float64(active) / float64(len(pcm)),
 		MedianF0Hz:        medF0,
+		F0IQRST:           f0IQR,
+		F0StdST:           f0Std,
+		DynamicRangeDB:    dynDB,
+		NaturalPauses:     pauses,
 	}
+}
+
+func measureFrameDynamicsAndPauses(samples []float32, sampleRate int) (dynamicRangeDB float64, naturalPauses int) {
+	if len(samples) == 0 || sampleRate <= 0 {
+		return 0, 0
+	}
+	frameLen := (sampleRate * 20) / 1000 // 20 ms
+	if frameLen <= 0 || len(samples) < frameLen {
+		return 0, 0
+	}
+	nFrames := len(samples) / frameLen
+	const (
+		activeDB = -46.0
+		pauseDB  = -42.0
+		minPause = 6  // 120 ms
+		maxPause = 40 // 800 ms
+	)
+	activeRMSDB := make([]float64, 0, nFrames)
+	isQuiet := make([]bool, nFrames)
+	firstActive, lastActive := -1, -1
+	for f := 0; f < nFrames; f++ {
+		base := f * frameLen
+		var sumSq float64
+		for i := 0; i < frameLen; i++ {
+			v := float64(samples[base+i])
+			sumSq += v * v
+		}
+		db := linToDB(math.Sqrt(sumSq / float64(frameLen)))
+		if db > activeDB {
+			activeRMSDB = append(activeRMSDB, db)
+			if firstActive < 0 {
+				firstActive = f
+			}
+			lastActive = f
+		}
+		isQuiet[f] = db < pauseDB
+	}
+	if len(activeRMSDB) >= 5 {
+		sort.Float64s(activeRMSDB)
+		p20 := percentileSorted(activeRMSDB, 0.20)
+		p90 := percentileSorted(activeRMSDB, 0.90)
+		dynamicRangeDB = p90 - p20
+	}
+	if firstActive >= 0 && lastActive > firstActive {
+		run := 0
+		for f := firstActive + 1; f < lastActive; f++ {
+			if isQuiet[f] {
+				run++
+			} else {
+				if run >= minPause && run <= maxPause {
+					naturalPauses++
+				}
+				run = 0
+			}
+		}
+		if run >= minPause && run <= maxPause {
+			naturalPauses++
+		}
+	}
+	return dynamicRangeDB, naturalPauses
 }
 
 // MasterPCM16 applies DC removal, breath-safe silence trimming with edge fades,
@@ -435,11 +506,11 @@ func MasterPCM16(pcm []int16, sampleRate int, opts MasterOptions) ([]int16, Audi
 	}
 	padLead := opts.PadLeadMs
 	if padLead <= 0 {
-		padLead = 25
+		padLead = 35
 	}
 	padTrail := opts.PadTrailMs
 	if padTrail <= 0 {
-		padTrail = 120
+		padTrail = 160
 	}
 
 	fs := make([]float32, len(pcm))
@@ -634,6 +705,33 @@ func ScoreTakeWithOptions(text string, stats SynthesisStats, metrics *AudioMetri
 		score += 45.0 * cos
 		if cos < 0.65 {
 			score -= 35.0
+		}
+	}
+	if opts.Expressive {
+		// Reward lively human pitch contour and natural volume dynamics; penalize flat robotic delivery.
+		if metrics.F0IQRST > 0 {
+			switch {
+			case metrics.F0IQRST < 2.2:
+				score -= (2.2 - metrics.F0IQRST) * 12.0 // up to ~ -25 for flat pitch
+			case metrics.F0IQRST >= 2.6 && metrics.F0IQRST <= 7.0:
+				score += math.Min(18.0, (metrics.F0IQRST-2.2)*5.0)
+			case metrics.F0IQRST > 7.0 && metrics.F0IQRST <= 11.0:
+				score += 18.0 - (metrics.F0IQRST-7.0)*2.5
+			case metrics.F0IQRST > 11.0:
+				score -= math.Min(20.0, (metrics.F0IQRST-11.0)*4.0) // penalize chaotic pitch glitches
+			}
+		}
+		if metrics.DynamicRangeDB > 0 {
+			switch {
+			case metrics.DynamicRangeDB < 4.5:
+				score -= (4.5 - metrics.DynamicRangeDB) * 3.5 // up to ~ -15 for flat loudness
+			case metrics.DynamicRangeDB >= 5.5 && metrics.DynamicRangeDB <= 14.0:
+				score += math.Min(12.0, (metrics.DynamicRangeDB-4.5)*2.0)
+			case metrics.DynamicRangeDB > 14.0 && metrics.DynamicRangeDB <= 20.0:
+				score += 12.0 - (metrics.DynamicRangeDB-14.0)*0.8
+			case metrics.DynamicRangeDB > 20.0:
+				score -= math.Min(10.0, (metrics.DynamicRangeDB-20.0)*1.5)
+			}
 		}
 	}
 	return score

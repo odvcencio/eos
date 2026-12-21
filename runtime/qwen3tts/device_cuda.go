@@ -9,49 +9,95 @@ import (
 )
 
 type cudaDecoderStepper struct {
-	dec   *cuda.FastDecoderCUDA
-	cache *cuda.FastDecoderKVCache
+	dec        *cuda.FastDecoderCUDA
+	cache      *cuda.FastDecoderKVCache
+	cacheAlt   *cuda.FastDecoderKVCache
+	maxSeq     int
+	activeSlot int
+}
+
+func (s *cudaDecoderStepper) activeCache() *cuda.FastDecoderKVCache {
+	if s.activeSlot == 1 {
+		return s.cacheAlt
+	}
+	return s.cache
+}
+
+func (s *cudaDecoderStepper) SetActiveCache(slot int) error {
+	if slot != 0 && slot != 1 {
+		return fmt.Errorf("invalid cuda cache slot %d (want 0 or 1)", slot)
+	}
+	if slot == 1 && s.cacheAlt == nil {
+		if s.dec == nil {
+			return fmt.Errorf("cuda decoder not initialized")
+		}
+		maxSeq := s.maxSeq
+		if maxSeq <= 0 {
+			maxSeq = 4096
+		}
+		alt, err := s.dec.NewKVCache(maxSeq)
+		if err != nil {
+			return fmt.Errorf("init secondary cuda kv cache: %w", err)
+		}
+		s.cacheAlt = alt
+	}
+	s.activeSlot = slot
+	return nil
+}
+
+func (s *cudaDecoderStepper) ResetCache(slot int) {
+	if slot == 0 && s.cache != nil {
+		s.cache.Reset()
+	} else if slot == 1 && s.cacheAlt != nil {
+		s.cacheAlt.Reset()
+	}
 }
 
 func (s *cudaDecoderStepper) ForwardEmbeddings(embeds []float32, computeLogits bool) ([]float32, []float32, error) {
-	return s.dec.ForwardEmbeddings(embeds, s.cache, computeLogits)
+	return s.dec.ForwardEmbeddings(embeds, s.activeCache(), computeLogits)
 }
 
 func (s *cudaDecoderStepper) Reset() {
-	if s.cache != nil {
-		s.cache.Reset()
+	if c := s.activeCache(); c != nil {
+		c.Reset()
 	}
 }
 
 func (s *cudaDecoderStepper) SeqLen() int {
-	if s.cache == nil {
-		return 0
+	if c := s.activeCache(); c != nil {
+		return c.SeqLen(0)
 	}
-	return s.cache.SeqLen(0)
+	return 0
 }
 
 func (s *cudaDecoderStepper) Snapshot() (any, error) {
-	if s.cache == nil {
+	c := s.activeCache()
+	if c == nil {
 		return nil, fmt.Errorf("cuda kv cache not initialized")
 	}
-	return s.cache.SnapshotCompact()
+	return c.SnapshotCompact()
 }
 
 func (s *cudaDecoderStepper) Restore(snap any) error {
-	if s.cache == nil {
+	c := s.activeCache()
+	if c == nil {
 		return fmt.Errorf("cuda kv cache not initialized")
 	}
 	switch v := snap.(type) {
 	case *cuda.FastDecoderKVSnapshot:
-		return s.cache.RestoreCompact(v)
+		return c.RestoreCompact(v)
 	case *cuda.FastDecoderKVCache:
 		// Fallback for legacy full-cache snapshots.
 		next, err := v.Clone()
 		if err != nil {
 			return err
 		}
-		s.cache.Close()
-		s.cache = next
+		c.Close()
+		if s.activeSlot == 1 {
+			s.cacheAlt = next
+		} else {
+			s.cache = next
+		}
 		return nil
 	default:
 		return fmt.Errorf("invalid cuda kv snapshot type %T", snap)
@@ -59,6 +105,10 @@ func (s *cudaDecoderStepper) Restore(snap any) error {
 }
 
 func (s *cudaDecoderStepper) Close() error {
+	if s.cacheAlt != nil {
+		s.cacheAlt.Close()
+		s.cacheAlt = nil
+	}
 	if s.cache != nil {
 		s.cache.Close()
 		s.cache = nil
@@ -451,7 +501,7 @@ func (e *Engine) EnableCUDA(deviceID int) error {
 		return fmt.Errorf("init CUDA Codec12Hz: %w", err)
 	}
 
-	e.SetTalkerBackend(&cudaDecoderStepper{dec: talkerDec, cache: talkerCache}, "cuda")
+	e.SetTalkerBackend(&cudaDecoderStepper{dec: talkerDec, cache: talkerCache, maxSeq: maxTalkerSeq}, "cuda")
 	e.SetCodePredictorFastPath(cpFast)
 	e.SetCodecBackend(&cudaCodec12Hz{codec: codecCUDA})
 	return nil

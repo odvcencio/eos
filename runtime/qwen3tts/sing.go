@@ -158,13 +158,20 @@ func yinFramePitch(frame []float64, sampleRate int, minLag, maxLag int, threshol
 // EstimateMedianF0Hz estimates the median fundamental frequency (Hz) and voiced ratio
 // of mono PCM16 speech/singing using YIN (40 ms window, 20 ms hop, 60–400 Hz range).
 func EstimateMedianF0Hz(pcm []int16, sampleRate int) (medianF0 float64, voicedRatio float64) {
+	med, vr, _, _ := estimateF0ContourStats(pcm, sampleRate)
+	return med, vr
+}
+
+// estimateF0ContourStats computes median F0 (Hz), voiced ratio, interquartile range (semitones),
+// and standard deviation (semitones) across voiced frames in one YIN pass.
+func estimateF0ContourStats(pcm []int16, sampleRate int) (medianF0, voicedRatio, iqrST, stdST float64) {
 	if len(pcm) == 0 || sampleRate <= 0 {
-		return 0, 0
+		return 0, 0, 0, 0
 	}
 	win := (sampleRate * 40) / 1000
 	hop := (sampleRate * 20) / 1000
 	if win < 64 || hop < 16 || len(pcm) < win {
-		return 0, 0
+		return 0, 0, 0, 0
 	}
 	minLag := sampleRate / 400
 	maxLag := sampleRate / 60
@@ -188,7 +195,7 @@ func EstimateMedianF0Hz(pcm []int16, sampleRate int) (medianF0 float64, voicedRa
 		}
 	}
 	if speechFrames == 0 || len(pitches) == 0 {
-		return 0, 0
+		return 0, 0, 0, 0
 	}
 	sort.Float64s(pitches)
 	mid := len(pitches) / 2
@@ -197,7 +204,47 @@ func EstimateMedianF0Hz(pcm []int16, sampleRate int) (medianF0 float64, voicedRa
 	} else {
 		medianF0 = pitches[mid]
 	}
-	return medianF0, float64(len(pitches)) / float64(speechFrames)
+	voicedRatio = float64(len(pitches)) / float64(speechFrames)
+	if len(pitches) >= 4 && medianF0 > 0 {
+		sts := make([]float64, len(pitches))
+		var sum float64
+		for i, f := range pitches {
+			st := 12.0 * math.Log2(f/medianF0)
+			sts[i] = st
+			sum += st
+		}
+		p25 := percentileSorted(sts, 0.25)
+		p75 := percentileSorted(sts, 0.75)
+		iqrST = p75 - p25
+		mean := sum / float64(len(sts))
+		var varSum float64
+		for _, st := range sts {
+			d := st - mean
+			varSum += d * d
+		}
+		stdST = math.Sqrt(varSum / float64(len(sts)))
+	}
+	return medianF0, voicedRatio, iqrST, stdST
+}
+
+func percentileSorted(sorted []float64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	if len(sorted) == 1 || p <= 0 {
+		return sorted[0]
+	}
+	if p >= 1 {
+		return sorted[len(sorted)-1]
+	}
+	idx := p * float64(len(sorted)-1)
+	lo := int(math.Floor(idx))
+	hi := int(math.Ceil(idx))
+	if lo == hi {
+		return sorted[lo]
+	}
+	frac := idx - float64(lo)
+	return sorted[lo]*(1-frac) + sorted[hi]*frac
 }
 
 func medianFilter5(vals []float64, voiced []bool) {

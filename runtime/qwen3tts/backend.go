@@ -22,6 +22,13 @@ type DecoderStepper interface {
 	Close() error
 }
 
+// DualCacheStepper is optionally implemented by DecoderStepper backends to support
+// zero-copy dual-branch Classifier-Free Guidance without duplicating model weights.
+type DualCacheStepper interface {
+	SetActiveCache(slot int) error // 0 = primary, 1 = secondary (lazily allocated)
+	ResetCache(slot int)
+}
+
 // Codec12HzDecoder decodes discrete 12Hz RVQ codes (flattened [frames, numQuantizers])
 // into mono 24 kHz float32 audio samples clamped to [-1, 1].
 type Codec12HzDecoder interface {
@@ -91,6 +98,12 @@ type cpuQwen3Stepper struct {
 	kCache [][]float32
 	vCache [][]float32
 
+	// Optional secondary KV cache slot for dual-branch Classifier-Free Guidance.
+	activeSlot int
+	altSeqLen  int
+	altKCache  [][]float32
+	altVCache  [][]float32
+
 	// Reusable per-step scratch buffers.
 	xBuf    []float32
 	normBuf []float32
@@ -142,6 +155,38 @@ func (s *cpuQwen3Stepper) Reset() {
 	for i := range s.kCache {
 		s.kCache[i] = s.kCache[i][:0]
 		s.vCache[i] = s.vCache[i][:0]
+	}
+}
+
+func (s *cpuQwen3Stepper) SetActiveCache(slot int) error {
+	if slot != 0 && slot != 1 {
+		return fmt.Errorf("invalid cache slot %d (want 0 or 1)", slot)
+	}
+	if slot == s.activeSlot {
+		return nil
+	}
+	if slot == 1 && s.altKCache == nil {
+		s.altKCache = make([][]float32, s.spec.NumLayers)
+		s.altVCache = make([][]float32, s.spec.NumLayers)
+	}
+	s.seqLen, s.altSeqLen = s.altSeqLen, s.seqLen
+	s.kCache, s.altKCache = s.altKCache, s.kCache
+	s.vCache, s.altVCache = s.altVCache, s.vCache
+	s.activeSlot = slot
+	return nil
+}
+
+func (s *cpuQwen3Stepper) ResetCache(slot int) {
+	if slot == s.activeSlot {
+		s.Reset()
+		return
+	}
+	if slot == 0 || slot == 1 {
+		s.altSeqLen = 0
+		for i := range s.altKCache {
+			s.altKCache[i] = s.altKCache[i][:0]
+			s.altVCache[i] = s.altVCache[i][:0]
+		}
 	}
 }
 

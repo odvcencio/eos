@@ -20,6 +20,7 @@ type CastMember struct {
 	Speaker              string   `json:"speaker,omitempty"`
 	Language             string   `json:"language,omitempty"`
 	Instruct             string   `json:"instruct,omitempty"`
+	NegInstruct          string   `json:"neg_instruct,omitempty"`
 	RefText              string   `json:"ref_text,omitempty"`
 	RefAudio             string   `json:"ref_audio,omitempty"`
 	XVectorOnly          bool     `json:"x_vector_only,omitempty"`
@@ -28,9 +29,12 @@ type CastMember struct {
 	Temperature          *float64 `json:"temperature,omitempty"`
 	TopK                 *int     `json:"top_k,omitempty"`
 	TopP                 *float64 `json:"top_p,omitempty"`
+	MinP                 *float64 `json:"min_p,omitempty"`
+	CFGScale             *float64 `json:"cfg_scale,omitempty"`
 	SubtalkerTemperature *float64 `json:"subtalker_temperature,omitempty"`
 	SubtalkerTopK        *int     `json:"subtalker_top_k,omitempty"`
 	SubtalkerTopP        *float64 `json:"subtalker_top_p,omitempty"`
+	SubtalkerMinP        *float64 `json:"subtalker_min_p,omitempty"`
 	RepetitionPenalty    *float64 `json:"repetition_penalty,omitempty"`
 }
 
@@ -42,6 +46,7 @@ type ScriptLine struct {
 	Language             string   `json:"language,omitempty"`
 	Text                 string   `json:"text"`
 	Instruct             string   `json:"instruct,omitempty"`
+	NegInstruct          string   `json:"neg_instruct,omitempty"`
 	RefAudio             string   `json:"ref_audio,omitempty"`
 	RefText              string   `json:"ref_text,omitempty"`
 	XVectorOnly          bool     `json:"x_vector_only,omitempty"`
@@ -52,9 +57,12 @@ type ScriptLine struct {
 	Temperature          *float64 `json:"temperature,omitempty"`
 	TopK                 *int     `json:"top_k,omitempty"`
 	TopP                 *float64 `json:"top_p,omitempty"`
+	MinP                 *float64 `json:"min_p,omitempty"`
+	CFGScale             *float64 `json:"cfg_scale,omitempty"`
 	SubtalkerTemperature *float64 `json:"subtalker_temperature,omitempty"`
 	SubtalkerTopK        *int     `json:"subtalker_top_k,omitempty"`
 	SubtalkerTopP        *float64 `json:"subtalker_top_p,omitempty"`
+	SubtalkerMinP        *float64 `json:"subtalker_min_p,omitempty"`
 	RepetitionPenalty    *float64 `json:"repetition_penalty,omitempty"`
 }
 
@@ -75,10 +83,15 @@ type RenderOptions struct {
 	Temperature          *float64
 	TopK                 *int
 	TopP                 *float64
+	MinP                 *float64
+	CFGScale             *float64
+	NegInstruct          string
 	SubtalkerTemperature *float64
 	SubtalkerTopK        *int
 	SubtalkerTopP        *float64
+	SubtalkerMinP        *float64
 	RepetitionPenalty    *float64
+	ExpressiveScore      bool
 	BestOf               int
 	Master               MasterOptions
 	ScriptDir            string
@@ -184,6 +197,7 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 		speaker := firstNonEmpty(line.Speaker, cast.Speaker)
 		language := firstNonEmpty(line.Language, cast.Language, "auto")
 		instruct := firstNonEmpty(line.Instruct, cast.Instruct)
+		negInstruct := firstNonEmpty(line.NegInstruct, cast.NegInstruct, opts.NegInstruct)
 		refAudio := firstNonEmpty(line.RefAudio, cast.RefAudio)
 		refText := firstNonEmpty(line.RefText, cast.RefText)
 		xVecOnly := line.XVectorOnly || cast.XVectorOnly
@@ -194,9 +208,12 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 		temp := firstPtr(line.Temperature, cast.Temperature, opts.Temperature)
 		topK := firstPtr(line.TopK, cast.TopK, opts.TopK)
 		topP := firstPtr(line.TopP, cast.TopP, opts.TopP)
+		minP := firstPtr(line.MinP, cast.MinP, opts.MinP)
+		cfgScale := firstPtr(line.CFGScale, cast.CFGScale, opts.CFGScale)
 		subTemp := firstPtr(line.SubtalkerTemperature, cast.SubtalkerTemperature, opts.SubtalkerTemperature)
 		subTopK := firstPtr(line.SubtalkerTopK, cast.SubtalkerTopK, opts.SubtalkerTopK)
 		subTopP := firstPtr(line.SubtalkerTopP, cast.SubtalkerTopP, opts.SubtalkerTopP)
+		subMinP := firstPtr(line.SubtalkerMinP, cast.SubtalkerMinP, opts.SubtalkerMinP)
 		repPenalty := firstPtr(line.RepetitionPenalty, cast.RepetitionPenalty, opts.RepetitionPenalty)
 		bestOf := line.BestOf
 		if bestOf <= 0 {
@@ -234,16 +251,21 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 				Language:             language,
 				Speaker:              speaker,
 				Instruct:             instruct,
+				NegInstruct:          negInstruct,
 				RefText:              refText,
 				RefAudio:             refAudio,
 				XVectorOnly:          xVecOnly,
 				TargetGender:         targetGender,
+				ExpressiveScore:      opts.ExpressiveScore,
 				Temperature:          temp,
 				TopK:                 topK,
 				TopP:                 topP,
+				MinP:                 minP,
+				CFGScale:             cfgScale,
 				SubtalkerTemperature: subTemp,
 				SubtalkerTopK:        subTopK,
 				SubtalkerTopP:        subTopP,
+				SubtalkerMinP:        subMinP,
 				RepetitionPenalty:    repPenalty,
 				Seed:                 seed,
 				MaxNewTokens:         opts.MaxNewTokens,

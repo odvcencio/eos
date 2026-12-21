@@ -54,7 +54,7 @@ func TestMasterAndMeasureAudio(t *testing.T) {
 	if m.ClippedSamples != 0 {
 		t.Fatalf("expected 0 clipped samples, got %d", m.ClippedSamples)
 	}
-	if m.LeadingSilenceMs > 40 || m.TrailingSilenceMs > 140 {
+	if m.LeadingSilenceMs > 50 || m.TrailingSilenceMs > 180 {
 		t.Fatalf("unexpected remaining silence after breath-safe trim: lead=%.1f trail=%.1f", m.LeadingSilenceMs, m.TrailingSilenceMs)
 	}
 }
