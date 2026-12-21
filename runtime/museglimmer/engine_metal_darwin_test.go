@@ -580,3 +580,188 @@ func TestMetalGlimmerMultiSlotBatchParity(t *testing.T) {
 		})
 	}
 }
+
+func TestMetalGlimmerFA2PrefillParity(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	// Real GQA geometry: nQ=32, nKV=4 (G=8), headDim=128.
+	const (
+		H       = 256
+		I       = 256
+		nQ      = 32
+		nKV     = 4
+		headDim = 128
+		vocab   = 128
+		sw      = 64
+	)
+	for _, tc := range []struct {
+		name      string
+		kvBits    int
+		isSliding int
+		maxSlots  int
+		slotIdx   int
+		basePos   int
+		B         int
+	}{
+		{"FP16_Full_B8_P0", 16, 0, 2, -1, 0, 8},
+		{"FP16_Full_B16_P27", 16, 0, 2, -1, 27, 16},
+		{"FP16_Full_B64_P45", 16, 0, 2, -1, 45, 64},
+		{"FP16_Slide_B9_P80", 16, 1, 2, -1, 80, 9},
+		{"FP16_Slide_B64_P96", 16, 1, 2, -1, 96, 64},
+		{"FP16_Slide_Slot1_B37_P70", 16, 1, 4, 1, 70, 37},
+		{"Q4_Full_B8_P0", 4, 0, 2, -1, 0, 8},
+		{"Q4_Full_B19_P33", 4, 0, 2, -1, 33, 19},
+		{"Q4_Full_B64_P64", 4, 0, 2, -1, 64, 64},
+		{"Q4_Full_Slot1_B37_P40", 4, 0, 4, 1, 40, 37},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			maxFull := 256 * tc.maxSlots
+			e, err := newSyntheticMetalEngineOpts(1, H, I, nQ, nKV, headDim, vocab, sw, maxFull, tc.kvBits, tc.maxSlots, 4242)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			maxErr, err := e.checkFA2Parity(tc.basePos, tc.B, tc.isSliding, tc.slotIdx, 777+int64(tc.B+tc.basePos))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s: max_abs=%.6f", tc.name, maxErr)
+			if maxErr >= 1e-2 {
+				t.Fatalf("%s: FA2 max_abs=%.6f >= 1e-2", tc.name, maxErr)
+			}
+		})
+	}
+}
+
+func TestMetalGlimmerLMHeadArgmaxB8Parity(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	e, err := newSyntheticMetalEngine(1, 4096, 16384, 32, 4, 128, 65536, 9001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	for _, B := range []int{1, 3, 7, 8} {
+		matches, err := e.checkLMHeadArgmaxB8Parity(B, 100+int64(B))
+		if err != nil {
+			t.Fatalf("B=%d: %v", B, err)
+		}
+		t.Logf("LMHEAD_ARGMAX_B8 B=%d: %d/%d exact matches", B, matches, B)
+		if matches != B {
+			t.Fatalf("LMHEAD_ARGMAX_B8 B=%d mismatch: %d/%d", B, matches, B)
+		}
+	}
+}
+
+func TestMetalGlimmerB64WeightReuseParity(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	e, err := newSyntheticMetalEngine(1, 4096, 16384, 32, 4, 128, 65536, 5150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	names := []string{"Q", "K", "V", "Gate", "O", "GateUpSwiGLU", "MLPDown"}
+	for _, B := range []int{8, 16, 32, 33, 37, 48, 56, 64} {
+		errs, err := e.checkBatchParity(B, int64(3000+B))
+		if err != nil {
+			t.Fatalf("B=%d: %v", B, err)
+		}
+		var worst float32
+		for i, v := range errs {
+			if v > worst {
+				worst = v
+			}
+			if v > 0.25 {
+				t.Errorf("B=%d %s maxAbsErr=%.5f > 0.25", B, names[i], v)
+			}
+		}
+		t.Logf("B64_REUSE_PARITY B=%2d: Q=%.4f K=%.4f V=%.4f Gate=%.4f O=%.4f GU=%.4f Down=%.4f (worst=%.4f)",
+			B, errs[0], errs[1], errs[2], errs[3], errs[4], errs[5], errs[6], worst)
+	}
+}
+
+func TestMetalGlimmerStepSpecBatchSlotsParity(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	dir := metalTestCheckpoint(t)
+	prompts := [][]int{
+		{1, 2, 3, 4, 5},
+		{10, 11, 12, 13, 14, 15, 16},
+		{20, 21, 22, 23, 24, 25, 26, 27, 28},
+	}
+	for _, bits := range []int{4, 16} {
+		t.Run(fmt.Sprintf("KV%d", bits), func(t *testing.T) {
+			e, err := OpenMetalEngineWithOptions(dir, SM120Options{
+				FullKVBits:    bits,
+				MaxFullSlots:  128,
+				MaxBatchSlots: 4,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+
+			// Ground truth via serial Generate for each prompt.
+			want := make([][]int, 3)
+			for s, p := range prompts {
+				e.Reset()
+				toks, _, err := e.Generate(p, GenerateOptions{MaxTokens: 9})
+				if err != nil {
+					t.Fatalf("serial Generate[%d]: %v", s, err)
+				}
+				want[s] = toks
+			}
+
+			// Prefill all 3 slots, then verify speculative drafts across slots in ONE call:
+			// Test both B=6 (b8_mma + fused lm_head argmax) and B=16 (b64_mma + dBLMOut argmax).
+			ft := make([]int, 3)
+			for s, p := range prompts {
+				tok, err := e.PrefillSlot(s, p, nil)
+				if err != nil {
+					t.Fatalf("PrefillSlot(%d): %v", s, err)
+				}
+				ft[s] = tok
+			}
+
+			// B=6: 2 tokens per slot (first matches want[s][0], second is bogus draft).
+			slots6 := []int{0, 0, 1, 1, 2, 2}
+			pos6 := []int{len(prompts[0]), len(prompts[0]) + 1, len(prompts[1]), len(prompts[1]) + 1, len(prompts[2]), len(prompts[2]) + 1}
+			toks6 := []int{ft[0], want[0][1], ft[1], want[1][1], ft[2], want[2][1]}
+			preds6, err := e.StepSpecBatchSlots(slots6, pos6, toks6)
+			if err != nil {
+				t.Fatalf("StepSpecBatchSlots(6): %v", err)
+			}
+			for s := 0; s < 3; s++ {
+				if preds6[s*2] != want[s][1] || preds6[s*2+1] != want[s][2] {
+					t.Fatalf("KV%d B=6 slot %d got=[%d %d] want=[%d %d]", bits, s, preds6[s*2], preds6[s*2+1], want[s][1], want[s][2])
+				}
+				e.SetSlotSeqLen(s, len(prompts[s])+2)
+			}
+
+			// B=16: slot 0 gets 6 tokens, slot 1 gets 5 tokens, slot 2 gets 5 tokens (total 16 -> exercises b64_mma!).
+			var slots16, pos16, toks16, want16 []int
+			counts := []int{6, 5, 5}
+			for s := 0; s < 3; s++ {
+				base := len(prompts[s]) + 2
+				for k := 0; k < counts[s]; k++ {
+					slots16 = append(slots16, s)
+					pos16 = append(pos16, base+k)
+					toks16 = append(toks16, want[s][2+k])
+					want16 = append(want16, want[s][3+k])
+				}
+			}
+			preds16, err := e.StepSpecBatchSlots(slots16, pos16, toks16)
+			if err != nil {
+				t.Fatalf("StepSpecBatchSlots(16): %v", err)
+			}
+			if !slices.Equal(preds16, want16) {
+				t.Fatalf("KV%d B=16 mismatch: got=%v want=%v", bits, preds16, want16)
+			}
+		})
+	}
+}

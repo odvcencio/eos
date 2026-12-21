@@ -1746,272 +1746,6 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_s1_h(
     }
 }
 
-// Helper: 64 rows x 8 tokens hardware simdgroup_half8x8 K=64 GEMM tile (4 sg/TG, 128 thr, 16 rows/sg).
-// TG sLut[256] + half4 sW stores + non-transposed sX + sW-reused epilogue (9.5 KiB TG mem).
-inline void glimmer_mma_b8_k64_16r(
-    device const uchar* wCodes,
-    device const uchar* wScales,
-    float wGlobalScale,
-    device const half* x,
-    device float* out,
-    uint rBase,
-    uint rows,
-    uint cols,
-    uint B,
-    threadgroup const half2* sLut,
-    threadgroup half (*sW)[16 * 64],
-    threadgroup half* sX,
-    uint sg, uint lane, uint tid
-) {
-    uint p64 = cols >> 6;
-    uint cs = cols >> 1;
-    uint ss = cols >> 4;
-    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    uint rLocal = lane >> 2;
-    uint gLocal = lane & 3u;
-    uint gRow0 = min(rBase + rLocal, rows - 1u);
-    uint gRow1 = min(rBase + 8u + rLocal, rows - 1u);
-    device const uchar* rC0 = wCodes + (ulong)gRow0 * cs;
-    device const uchar* rS0 = wScales + (ulong)gRow0 * ss;
-    device const uchar* rC1 = wCodes + (ulong)gRow1 * cs;
-    device const uchar* rS1 = wScales + (ulong)gRow1 * ss;
-    uint bIdx = tid >> 4;
-    uint kb = (tid & 15u) << 2;
-    for (uint kBlk = 0; kBlk < p64; ++kBlk) {
-        if (bIdx < B) {
-            half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + (kBlk << 6) + kb);
-            sX[(kb + 0u) * 8u + bIdx] = xv.x;
-            sX[(kb + 1u) * 8u + bIdx] = xv.y;
-            sX[(kb + 2u) * 8u + bIdx] = xv.z;
-            sX[(kb + 3u) * 8u + bIdx] = xv.w;
-        } else {
-            sX[(kb + 0u) * 8u + bIdx] = 0.0h;
-            sX[(kb + 1u) * 8u + bIdx] = 0.0h;
-            sX[(kb + 2u) * 8u + bIdx] = 0.0h;
-            sX[(kb + 3u) * 8u + bIdx] = 0.0h;
-        }
-        uint grp = (kBlk << 2) + gLocal;
-        glimmer_store_e2m1_16_slut(&sW[sg][rLocal * 64u + gLocal * 16u],
-                                   *reinterpret_cast<device const uint2*>(rC0 + (grp << 3)),
-                                   glimmer_decode_ue4m3_h(rS0[grp]), sLut);
-        glimmer_store_e2m1_16_slut(&sW[sg][(rLocal + 8u) * 64u + gLocal * 16u],
-                                   *reinterpret_cast<device const uint2*>(rC1 + (grp << 3)),
-                                   glimmer_decode_ue4m3_h(rS1[grp]), sLut);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint kk = 0; kk < 64u; kk += 8u) {
-            simdgroup_half8x8 mA0, mA1, mB;
-            simdgroup_load(mB, &sX[kk * 8u], 8);
-            simdgroup_load(mA0, &sW[sg][kk], 64);
-            simdgroup_load(mA1, &sW[sg][8u * 64u + kk], 64);
-            simdgroup_multiply_accumulate(acc0, mA0, mB, acc0);
-            simdgroup_multiply_accumulate(acc1, mA1, mB, acc1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&sW[sg][0]);
-    simdgroup_store(acc0, sO, 8);
-    simdgroup_store(acc1, sO + 64u, 8);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = lane; i < 128u; i += 32u) {
-        uint rr = rBase + (i >> 3);
-        uint bb = i & 7u;
-        if (rr < rows && bb < B) out[(ulong)bb * rows + rr] = sO[i] * wGlobalScale;
-    }
-}
-
-// 29) Hardware simdgroup_half8x8 B<=8 GEMM (9.5 KiB TG mem, sW-reused epilogue). Grid: (ceil(rows/64)), Thr: 128.
-kernel void glimmer_metal_nvfp4_gemm_b8_mma(
-    device const uchar* wCodes       [[buffer(0)]],
-    device const uchar* wScales      [[buffer(1)]],
-    constant float& wGlobalScale     [[buffer(2)]],
-    device const half* x             [[buffer(3)]],
-    device float* out                [[buffer(4)]],
-    constant int& rows               [[buffer(5)]],
-    constant int& cols               [[buffer(6)]],
-    constant int& B                  [[buffer(7)]],
-    constant half2* lut256           [[buffer(8)]],
-    uint tg                          [[threadgroup_position_in_grid]],
-    uint sg                          [[simdgroup_index_in_threadgroup]],
-    uint lane                        [[thread_index_in_simdgroup]],
-    uint tid                         [[thread_index_in_threadgroup]]
-) {
-    threadgroup half2 sLut[256];
-    threadgroup half sW[4][16 * 64];
-    threadgroup half sX[8 * 64];
-    sLut[tid] = lut256[tid];
-    sLut[tid + 128u] = lut256[tid + 128u];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint rBase = tg * 64u + sg * 16u;
-    glimmer_mma_b8_k64_16r(wCodes, wScales, wGlobalScale, x, out, rBase, uint(rows), uint(cols), min(uint(B), 8u), sLut, sW, sX, sg, lane, tid);
-}
-
-inline void glimmer_mma_qkv_tile(
-    device const uchar* qC, device const uchar* qS, float qScale,
-    device const uchar* kC, device const uchar* kS, float kScale,
-    device const uchar* vC, device const uchar* vS, float vScale,
-    device const uchar* gC, device const uchar* gS, float gScale,
-    device const half* x, device float* outQ, device float* outK,
-    device float* outV, device float* outGate,
-    uint qd, uint kvd, uint cols, uint validB, uint tgRow,
-    threadgroup const half2* sLut, threadgroup half (*sW)[16 * 64],
-    threadgroup half* sX,
-    uint sg, uint lane, uint tid
-) {
-    device const uchar* wC;
-    device const uchar* wS;
-    float ws;
-    device float* dst;
-    uint rows, rBase;
-    if (tgRow < qd) { wC = qC; wS = qS; ws = qScale; dst = outQ; rows = qd; rBase = tgRow + sg * 16u; }
-    else if (tgRow < qd + kvd) { wC = kC; wS = kS; ws = kScale; dst = outK; rows = kvd; rBase = (tgRow - qd) + sg * 16u; }
-    else if (tgRow < qd + 2u * kvd) { wC = vC; wS = vS; ws = vScale; dst = outV; rows = kvd; rBase = (tgRow - qd - kvd) + sg * 16u; }
-    else { wC = gC; wS = gS; ws = gScale; dst = outGate; rows = qd; rBase = (tgRow - qd - 2u * kvd) + sg * 16u; }
-    glimmer_mma_b8_k64_16r(wC, wS, ws, x, dst, rBase, rows, cols, validB, sLut, sW, sX, sg, lane, tid);
-}
-
-// 30) Fused Q+K+V+Gate hardware simdgroup_half8x8 B<=8 GEMM (9.5 KiB TG mem, requires qDim, kvDim % 64 == 0).
-kernel void glimmer_metal_nvfp4_qkv_gate_b8_mma(
-    device const uchar* qC           [[buffer(0)]],
-    device const uchar* qS           [[buffer(1)]],
-    constant float& qScale           [[buffer(2)]],
-    device const uchar* kC           [[buffer(3)]],
-    device const uchar* kS           [[buffer(4)]],
-    constant float& kScale           [[buffer(5)]],
-    device const uchar* vC           [[buffer(6)]],
-    device const uchar* vS           [[buffer(7)]],
-    constant float& vScale           [[buffer(8)]],
-    device const uchar* gC           [[buffer(9)]],
-    device const uchar* gS           [[buffer(10)]],
-    constant float& gScale           [[buffer(11)]],
-    device const half* x             [[buffer(12)]],
-    device float* outQ               [[buffer(13)]],
-    device float* outK               [[buffer(14)]],
-    device float* outV               [[buffer(15)]],
-    device float* outGate            [[buffer(16)]],
-    constant int& qDim               [[buffer(17)]],
-    constant int& kvDim              [[buffer(18)]],
-    constant int& cols               [[buffer(19)]],
-    constant int& B                  [[buffer(20)]],
-    constant half2* lut256           [[buffer(21)]],
-    uint tg                          [[threadgroup_position_in_grid]],
-    uint sg                          [[simdgroup_index_in_threadgroup]],
-    uint lane                        [[thread_index_in_simdgroup]],
-    uint tid                         [[thread_index_in_threadgroup]]
-) {
-    threadgroup half2 sLut[256];
-    threadgroup half sW[4][16 * 64];
-    threadgroup half sX[8 * 64];
-    sLut[tid] = lut256[tid];
-    sLut[tid + 128u] = lut256[tid + 128u];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint qd = uint(qDim), kvd = uint(kvDim);
-    glimmer_mma_qkv_tile(qC, qS, qScale, kC, kS, kScale, vC, vS, vScale, gC, gS, gScale,
-                         x, outQ, outK, outV, outGate, qd, kvd, uint(cols), min(uint(B), 8u),
-                         tg * 64u, sLut, sW, sX, sg, lane, tid);
-}
-
-inline void glimmer_mma_swiglu_tile(
-    device const uchar* gC, device const uchar* gS, float gScale,
-    device const uchar* uC, device const uchar* uS, float uScale,
-    device const half* x, device float* out, device half* outH, int writeH,
-    uint iu, uint cols, uint bu, uint rBase,
-    threadgroup const half2* sLut, threadgroup half (*sWG)[8 * 64],
-    threadgroup half (*sWU)[8 * 64], threadgroup half* sX,
-    uint sg, uint lane, uint tid
-) {
-    uint p64 = cols >> 6, cs = cols >> 1, ss = cols >> 4;
-    simdgroup_float8x8 accG = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 accU = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    uint rLocal = lane >> 2, gLocal = lane & 3u;
-    uint gRow = min(rBase + rLocal, iu - 1u);
-    device const uchar* grC = gC + (ulong)gRow * cs;
-    device const uchar* grS = gS + (ulong)gRow * ss;
-    device const uchar* urC = uC + (ulong)gRow * cs;
-    device const uchar* urS = uS + (ulong)gRow * ss;
-    uint bIdx = tid >> 4, kb = (tid & 15u) << 2;
-    for (uint kBlk = 0; kBlk < p64; ++kBlk) {
-        if (bIdx < bu) {
-            half4 xv = *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + (kBlk << 6) + kb);
-            sX[(kb + 0u) * 8u + bIdx] = xv.x;
-            sX[(kb + 1u) * 8u + bIdx] = xv.y;
-            sX[(kb + 2u) * 8u + bIdx] = xv.z;
-            sX[(kb + 3u) * 8u + bIdx] = xv.w;
-        } else {
-            sX[(kb + 0u) * 8u + bIdx] = 0.0h;
-            sX[(kb + 1u) * 8u + bIdx] = 0.0h;
-            sX[(kb + 2u) * 8u + bIdx] = 0.0h;
-            sX[(kb + 3u) * 8u + bIdx] = 0.0h;
-        }
-        uint grp = (kBlk << 2) + gLocal;
-        glimmer_store_e2m1_16_slut(&sWG[sg][rLocal * 64u + gLocal * 16u],
-                                   *reinterpret_cast<device const uint2*>(grC + (grp << 3)),
-                                   glimmer_decode_ue4m3_h(grS[grp]), sLut);
-        glimmer_store_e2m1_16_slut(&sWU[sg][rLocal * 64u + gLocal * 16u],
-                                   *reinterpret_cast<device const uint2*>(urC + (grp << 3)),
-                                   glimmer_decode_ue4m3_h(urS[grp]), sLut);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint kk = 0; kk < 64u; kk += 8u) {
-            simdgroup_half8x8 mG, mU, mB;
-            simdgroup_load(mB, &sX[kk * 8u], 8);
-            simdgroup_load(mG, &sWG[sg][kk], 64);
-            simdgroup_load(mU, &sWU[sg][kk], 64);
-            simdgroup_multiply_accumulate(accG, mG, mB, accG);
-            simdgroup_multiply_accumulate(accU, mU, mB, accU);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    threadgroup float* sOG = reinterpret_cast<threadgroup float*>(&sWG[sg][0]);
-    threadgroup float* sOU = reinterpret_cast<threadgroup float*>(&sWU[sg][0]);
-    simdgroup_store(accG, sOG, 8);
-    simdgroup_store(accU, sOU, 8);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = lane; i < 64u; i += 32u) {
-        uint rr = rBase + (i >> 3), bb = i & 7u;
-        if (rr < iu && bb < bu) {
-            float gv = sOG[i] * gScale;
-            float uv = sOU[i] * uScale;
-            float o = (gv / (1.0f + exp(-gv))) * uv;
-            ulong idx = (ulong)bb * iu + rr;
-            out[idx] = o;
-            if (writeH != 0) outH[idx] = half(o);
-        }
-    }
-}
-
-// 31) Fused MLP Gate+Up+SwiGLU hardware simdgroup_half8x8 B<=8 GEMM (9.5 KiB TG mem, optional half outH). Grid: (ceil(inter/32)), Thr: 128.
-kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_mma(
-    device const uchar* gC           [[buffer(0)]],
-    device const uchar* gS           [[buffer(1)]],
-    constant float& gScale           [[buffer(2)]],
-    device const uchar* uC           [[buffer(3)]],
-    device const uchar* uS           [[buffer(4)]],
-    constant float& uScale           [[buffer(5)]],
-    device const half* x             [[buffer(6)]],
-    device float* out                [[buffer(7)]],
-    constant int& inter              [[buffer(8)]],
-    constant int& cols               [[buffer(9)]],
-    constant int& B                  [[buffer(10)]],
-    constant half2* lut256           [[buffer(11)]],
-    device half* outH                [[buffer(12)]],
-    constant int& writeH             [[buffer(13)]],
-    uint tg                          [[threadgroup_position_in_grid]],
-    uint sg                          [[simdgroup_index_in_threadgroup]],
-    uint lane                        [[thread_index_in_simdgroup]],
-    uint tid                         [[thread_index_in_threadgroup]]
-) {
-    threadgroup half2 sLut[256];
-    threadgroup half sWG[4][8 * 64];
-    threadgroup half sWU[4][8 * 64];
-    threadgroup half sX[8 * 64];
-    sLut[tid] = lut256[tid];
-    sLut[tid + 128u] = lut256[tid + 128u];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    glimmer_mma_swiglu_tile(gC, gS, gScale, uC, uS, uScale, x, out, outH, writeH,
-                            uint(inter), uint(cols), min(uint(B), 8u), tg * 32u + sg * 8u,
-                            sLut, sWG, sWU, sX, sg, lane, tid);
-}
-
 // Exact branchless FP16 E2M1x4 ALU unpack (zero sLut TG bank conflicts, bit-exact for all 16 values!).
 inline half4 glimmer_e2m1_4_h(uint nibs4, half sc) {
     ushort4 u = ushort4(nibs4 & 15u, (nibs4 >> 4) & 15u, (nibs4 >> 8) & 15u, (nibs4 >> 12) & 15u);
@@ -2031,7 +1765,8 @@ inline void glimmer_store_e2m1_16_alu(threadgroup half* dst, uint2 pk, half sc) 
 }
 
 // Helper: 64 rows x 32 tokens hardware simdgroup_half8x8 K=32 GEMM tile (4 sg/TG, 128 thr, 16x32/sg).
-// ALU E2M1 dequant + coalesced row-major sX[32*32] + hardware transposed simdgroup_load (6.0 KiB TG mem!).
+// sLut[256] + coalesced row-major sX + hardware transposed simdgroup_load (7.0 KiB TG mem -> 4 TGs/core,
+// 5-18% faster than ALU and 64x64/32x64 on Apple M4 Pro!).
 template <uint ACTIVE_BT>
 inline void glimmer_mma_b32_k32_2x4_nt_core(
     device const uchar* wCodes,
@@ -2043,6 +1778,7 @@ inline void glimmer_mma_b32_k32_2x4_nt_core(
     uint rows,
     uint cols,
     uint validB,
+    threadgroup const half2* sLut,
     threadgroup half (*sW)[16 * 32],
     threadgroup half* sX,
     uint sg, uint lane, uint tid
@@ -2086,9 +1822,9 @@ inline void glimmer_mma_b32_k32_2x4_nt_core(
             }
         }
         uint grp = (kBlk << 1) + gLocal;
-        glimmer_store_e2m1_16_alu(&sW[sg][rLocal * 32u + (gLocal << 4)],
+        glimmer_store_e2m1_16_slut(&sW[sg][rLocal * 32u + (gLocal << 4)],
                                   *reinterpret_cast<device const uint2*>(rC0 + (grp << 3)),
-                                  glimmer_decode_ue4m3_h(rS0[grp]));
+                                  glimmer_decode_ue4m3_h(rS0[grp]), sLut);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 mA0, mA1, mB[ACTIVE_BT];
@@ -2119,7 +1855,7 @@ inline void glimmer_mma_b32_k32_2x4_nt_core(
 }
 
 // Helper: 64 rows x 32 tokens hardware simdgroup_half8x8 K=32 fused Gate+Up+SwiGLU tile.
-// ALU E2M1 dequant + coalesced row-major sX + hardware transpose (10.0 KiB TG mem, 2.0 MMAs/load!).
+// ALU E2M1 dequant keeps TG mem at 10.0 KiB -> 3 TGs/core occupancy!
 template <uint ACTIVE_BT>
 inline void glimmer_mma_swiglu_b32_k32_core(
     device const uchar* gC, device const uchar* gS, float gScale,
@@ -2220,7 +1956,498 @@ inline void glimmer_mma_swiglu_b32_k32_core(
     }
 }
 
-// 32–34) Verified-winner 64x32 K=32 ALU + coalesced row-major sX + hardware transpose prefill kernels.
+// Helper: 64 rows x 8 tokens hardware simdgroup_half8x8 K=64 GEMM tile (4 sg/TG, 128 thr, 16x8/sg).
+// Branchless ALU E2M1 dequant + coalesced row-major sX[8*64] + HW transposed simdgroup_load (4.5 KiB TG mem!).
+inline void glimmer_mma_b8_k64_alu_nt_core(
+    device const uchar* wCodes,
+    device const uchar* wScales,
+    float wGlobalScale,
+    device const half* x,
+    device float* out,
+    uint rBase,
+    uint rows,
+    uint cols,
+    uint validB,
+    threadgroup half (*sW)[16 * 64],
+    threadgroup half* sX,
+    uint sg, uint lane, uint tid
+) {
+    uint p64 = cols >> 6;
+    uint cs = cols >> 1;
+    uint ss = cols >> 4;
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint rLocal = lane >> 2;
+    uint gLocal = lane & 3u;
+    uint gRow0 = min(rBase + rLocal, rows - 1u);
+    uint gRow1 = min(rBase + 8u + rLocal, rows - 1u);
+    device const uchar* rC0 = wCodes + (ulong)gRow0 * cs;
+    device const uchar* rS0 = wScales + (ulong)gRow0 * ss;
+    device const uchar* rC1 = wCodes + (ulong)gRow1 * cs;
+    device const uchar* rS1 = wScales + (ulong)gRow1 * ss;
+    uint bIdx = tid >> 4;        // 0..7
+    uint kb = (tid & 15u) << 2;  // 0,4,...,60
+    for (uint kBlk = 0u; kBlk < p64; ++kBlk) {
+        half4 xv = (bIdx < validB)
+            ? *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + (kBlk << 6) + kb)
+            : half4(0.0h);
+        *reinterpret_cast<threadgroup half4*>(&sX[bIdx * 64u + kb]) = xv;
+        uint grp = (kBlk << 2) + gLocal;
+        glimmer_store_e2m1_16_alu(&sW[sg][rLocal * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(rC0 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(rS0[grp]));
+        glimmer_store_e2m1_16_alu(&sW[sg][(rLocal + 8u) * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(rC1 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(rS1[grp]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mA0, mA1, mB;
+            simdgroup_load(mB, &sX[kk], 64, 0, true);
+            simdgroup_load(mA0, &sW[sg][kk], 64);
+            simdgroup_load(mA1, &sW[sg][8u * 64u + kk], 64);
+            simdgroup_multiply_accumulate(acc0, mA0, mB, acc0);
+            simdgroup_multiply_accumulate(acc1, mA1, mB, acc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&sW[sg][0]);
+    simdgroup_store(acc0, sO, 8);
+    simdgroup_store(acc1, sO + 64u, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < 128u; i += 32u) {
+        uint rr = rBase + (i >> 3);
+        uint bb = i & 7u;
+        if (rr < rows && bb < validB) out[(ulong)bb * rows + rr] = sO[i] * wGlobalScale;
+    }
+}
+
+// Helper: 32 rows x 64 tokens hardware simdgroup_half8x8 K=32 GEMM tile (4 sg/TG, 128 thr, 8x64/sg).
+// True 64-token weight reuse with SAME 8 accumulators/sg & 6.0 KiB TG mem as 64x32!
+// Total weight bytes read across grid = 1x sizeof(W) (half of 64x32's 2x!).
+template <uint ACTIVE_BT1>
+inline void glimmer_mma_b64_k32_1x8_nt_core(
+    device const uchar* wCodes,
+    device const uchar* wScales,
+    float wGlobalScale,
+    device const half* x,
+    device float* out,
+    uint rBase,
+    uint rows,
+    uint cols,
+    uint validB,
+    threadgroup half (*sW)[8 * 32],
+    threadgroup half* sX,
+    uint sg, uint lane, uint tid
+) {
+    uint p32 = cols >> 5;
+    uint cs = cols >> 1;
+    uint ss = cols >> 4;
+    simdgroup_float8x8 accA[4];
+    simdgroup_float8x8 accB[ACTIVE_BT1];
+    for (uint bi = 0u; bi < 4u; ++bi) accA[bi] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint bi = 0u; bi < ACTIVE_BT1; ++bi) accB[bi] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    // 32 lanes cooperatively load 8 rows x 32 cols = 16 groups of 16 halfs (lane >> 2 = row 0..7, lane & 3 = 0..3 -> 2 groups/row).
+    uint rLocal = lane >> 2;   // 0..7
+    uint gLocal = lane & 1u;   // 0..1 (16 cols each)
+    bool activeW = ((lane & 2u) == 0u);
+    uint gRow = min(rBase + rLocal, rows - 1u);
+    device const uchar* rC = wCodes + (ulong)gRow * cs;
+    device const uchar* rS = wScales + (ulong)gRow * ss;
+    uint xTok = tid >> 3;        // 0..15
+    uint xK4 = (tid & 7u) << 2;  // 0,4,..,28
+    uint maxTok = 32u + ACTIVE_BT1 * 8u;
+    for (uint kBlk = 0u; kBlk < p32; ++kBlk) {
+        uint kBase = kBlk << 5;
+        *reinterpret_cast<threadgroup half4*>(&sX[xTok * 32u + xK4]) =
+            *reinterpret_cast<device const half4*>(x + (ulong)xTok * cols + kBase + xK4);
+        uint tok1 = xTok + 16u;
+        *reinterpret_cast<threadgroup half4*>(&sX[tok1 * 32u + xK4]) =
+            *reinterpret_cast<device const half4*>(x + (ulong)tok1 * cols + kBase + xK4);
+        uint tok2 = xTok + 32u;
+        if (tok2 < maxTok) {
+            half4 xv2 = (tok2 < validB)
+                ? *reinterpret_cast<device const half4*>(x + (ulong)tok2 * cols + kBase + xK4)
+                : half4(0.0h);
+            *reinterpret_cast<threadgroup half4*>(&sX[tok2 * 32u + xK4]) = xv2;
+        }
+        uint tok3 = xTok + 48u;
+        if (tok3 < maxTok) {
+            half4 xv3 = (tok3 < validB)
+                ? *reinterpret_cast<device const half4*>(x + (ulong)tok3 * cols + kBase + xK4)
+                : half4(0.0h);
+            *reinterpret_cast<threadgroup half4*>(&sX[tok3 * 32u + xK4]) = xv3;
+        }
+        if (activeW) {
+            uint grp = (kBlk << 1) + gLocal;
+            glimmer_store_e2m1_16_alu(&sW[sg][rLocal * 32u + (gLocal << 4)],
+                                      *reinterpret_cast<device const uint2*>(rC + (grp << 3)),
+                                      glimmer_decode_ue4m3_h(rS[grp]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 mA, mB0, mB1, mB2, mB3;
+            simdgroup_load(mA, &sW[sg][kk], 32);
+            simdgroup_load(mB0, &sX[0u * 8u * 32u + kk], 32, 0, true);
+            simdgroup_load(mB1, &sX[1u * 8u * 32u + kk], 32, 0, true);
+            simdgroup_load(mB2, &sX[2u * 8u * 32u + kk], 32, 0, true);
+            simdgroup_load(mB3, &sX[3u * 8u * 32u + kk], 32, 0, true);
+            simdgroup_multiply_accumulate(accA[0], mA, mB0, accA[0]);
+            simdgroup_multiply_accumulate(accA[1], mA, mB1, accA[1]);
+            simdgroup_multiply_accumulate(accA[2], mA, mB2, accA[2]);
+            simdgroup_multiply_accumulate(accA[3], mA, mB3, accA[3]);
+            for (uint bi = 0u; bi < ACTIVE_BT1; ++bi) {
+                simdgroup_half8x8 mBt;
+                simdgroup_load(mBt, &sX[(4u + bi) * 8u * 32u + kk], 32, 0, true);
+                simdgroup_multiply_accumulate(accB[bi], mA, mBt, accB[bi]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&sW[sg][0]);
+    for (uint bi = 0u; bi < 4u; ++bi) {
+        simdgroup_store(accA[bi], sO, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < 64u; i += 32u) {
+            uint rr = rBase + (i >> 3);
+            uint bb = bi * 8u + (i & 7u);
+            if (rr < rows && bb < validB) out[(ulong)bb * rows + rr] = sO[i] * wGlobalScale;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint bi = 0u; bi < ACTIVE_BT1; ++bi) {
+        simdgroup_store(accB[bi], sO, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < 64u; i += 32u) {
+            uint rr = rBase + (i >> 3);
+            uint bb = 32u + bi * 8u + (i & 7u);
+            if (rr < rows && bb < validB) out[(ulong)bb * rows + rr] = sO[i] * wGlobalScale;
+        }
+        if (bi + 1u < ACTIVE_BT1) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Helper: 64 rows x 8 tokens fused Gate+Up+SwiGLU K=64 ALU + coalesced row-major sX + HW transpose (9.0 KiB TG mem!).
+// Two 32-row passes per K=64 block reuse sX in TG memory -> HALF the sX loads & 3 TGs/core occupancy!
+inline void glimmer_mma_swiglu_b8_k64_alu_64r(
+    device const uchar* gC, device const uchar* gS, float gScale,
+    device const uchar* uC, device const uchar* uS, float uScale,
+    device const half* x, device float* out, device half* outH, int writeH,
+    uint iu, uint cols, uint validB, uint rBase,
+    threadgroup half (*sWG)[8 * 64],
+    threadgroup half (*sWU)[8 * 64],
+    threadgroup half* sX,
+    uint sg, uint lane, uint tid
+) {
+    uint p64 = cols >> 6, cs = cols >> 1, ss = cols >> 4;
+    simdgroup_float8x8 accG0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 accU0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 accG1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 accU1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint rLocal = lane >> 2, gLocal = lane & 3u;
+    uint gRow0 = min(rBase + rLocal, iu - 1u);
+    uint gRow1 = min(rBase + 8u + rLocal, iu - 1u);
+    device const uchar* grC0 = gC + (ulong)gRow0 * cs;
+    device const uchar* grS0 = gS + (ulong)gRow0 * ss;
+    device const uchar* urC0 = uC + (ulong)gRow0 * cs;
+    device const uchar* urS0 = uS + (ulong)gRow0 * ss;
+    device const uchar* grC1 = gC + (ulong)gRow1 * cs;
+    device const uchar* grS1 = gS + (ulong)gRow1 * ss;
+    device const uchar* urC1 = uC + (ulong)gRow1 * cs;
+    device const uchar* urS1 = uS + (ulong)gRow1 * ss;
+    uint bIdx = tid >> 4;
+    uint kb = (tid & 15u) << 2;
+    for (uint kBlk = 0u; kBlk < p64; ++kBlk) {
+        half4 xv = (bIdx < validB)
+            ? *reinterpret_cast<device const half4*>(x + (ulong)bIdx * cols + (kBlk << 6) + kb)
+            : half4(0.0h);
+        *reinterpret_cast<threadgroup half4*>(&sX[bIdx * 64u + kb]) = xv;
+        uint grp = (kBlk << 2) + gLocal;
+        glimmer_store_e2m1_16_alu(&sWG[sg][rLocal * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(grC0 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(grS0[grp]));
+        glimmer_store_e2m1_16_alu(&sWU[sg][rLocal * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(urC0 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(urS0[grp]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mG, mU, mB;
+            simdgroup_load(mB, &sX[kk], 64, 0, true);
+            simdgroup_load(mG, &sWG[sg][kk], 64);
+            simdgroup_load(mU, &sWU[sg][kk], 64);
+            simdgroup_multiply_accumulate(accG0, mG, mB, accG0);
+            simdgroup_multiply_accumulate(accU0, mU, mB, accU0);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        glimmer_store_e2m1_16_alu(&sWG[sg][rLocal * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(grC1 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(grS1[grp]));
+        glimmer_store_e2m1_16_alu(&sWU[sg][rLocal * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(urC1 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(urS1[grp]));
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mG, mU, mB;
+            simdgroup_load(mB, &sX[kk], 64, 0, true);
+            simdgroup_load(mG, &sWG[sg][kk], 64);
+            simdgroup_load(mU, &sWU[sg][kk], 64);
+            simdgroup_multiply_accumulate(accG1, mG, mB, accG1);
+            simdgroup_multiply_accumulate(accU1, mU, mB, accU1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* sOG = reinterpret_cast<threadgroup float*>(&sWG[sg][0]);
+    threadgroup float* sOU = reinterpret_cast<threadgroup float*>(&sWU[sg][0]);
+    simdgroup_store(accG0, sOG, 8);
+    simdgroup_store(accG1, sOG + 64u, 8);
+    simdgroup_store(accU0, sOU, 8);
+    simdgroup_store(accU1, sOU + 64u, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < 128u; i += 32u) {
+        uint rr = rBase + (i >> 3), bb = i & 7u;
+        if (rr < iu && bb < validB) {
+            float gv = sOG[i] * gScale;
+            float uv = sOU[i] * uScale;
+            float o = (gv / (1.0f + exp(-gv))) * uv;
+            ulong idx = (ulong)bb * iu + rr;
+            out[idx] = o;
+            if (writeH != 0) outH[idx] = half(o);
+        }
+    }
+}
+
+// 29) Hardware simdgroup_half8x8 B<=8 GEMM (K=64 sLut[256] + coalesced row-major sX + HW transpose, 10.0 KiB TG mem).
+// Grid: (ceil(rows/64)), Thr: 128.
+kernel void glimmer_metal_nvfp4_gemm_b8_mma(
+    device const uchar* wCodes       [[buffer(0)]],
+    device const uchar* wScales      [[buffer(1)]],
+    constant float& wGlobalScale     [[buffer(2)]],
+    device const half* x             [[buffer(3)]],
+    device float* out                [[buffer(4)]],
+    constant int& rows               [[buffer(5)]],
+    constant int& cols               [[buffer(6)]],
+    constant int& B                  [[buffer(7)]],
+    constant half2* lut256           [[buffer(8)]],
+    uint tg                          [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    threadgroup half2 sLut[256];
+    threadgroup half sW[4][16 * 64];
+    threadgroup half sX[8 * 64];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rBase = tg * 64u + sg * 16u;
+    uint p64 = uint(cols) >> 6, cs = uint(cols) >> 1, ss = uint(cols) >> 4;
+    uint validB = min(uint(B), 8u);
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint rLocal = lane >> 2, gLocal = lane & 3u;
+    device const uchar* rC0 = wCodes + (ulong)min(rBase + rLocal, uint(rows) - 1u) * cs;
+    device const uchar* rS0 = wScales + (ulong)min(rBase + rLocal, uint(rows) - 1u) * ss;
+    device const uchar* rC1 = wCodes + (ulong)min(rBase + 8u + rLocal, uint(rows) - 1u) * cs;
+    device const uchar* rS1 = wScales + (ulong)min(rBase + 8u + rLocal, uint(rows) - 1u) * ss;
+    uint bIdx = tid >> 4, kb = (tid & 15u) << 2;
+    for (uint kBlk = 0u; kBlk < p64; ++kBlk) {
+        half4 xv = (bIdx < validB)
+            ? *reinterpret_cast<device const half4*>(x + (ulong)bIdx * uint(cols) + (kBlk << 6) + kb)
+            : half4(0.0h);
+        *reinterpret_cast<threadgroup half4*>(&sX[bIdx * 64u + kb]) = xv;
+        uint grp = (kBlk << 2) + gLocal;
+        glimmer_store_e2m1_16_slut(&sW[sg][rLocal * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(rC0 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(rS0[grp]), sLut);
+        glimmer_store_e2m1_16_slut(&sW[sg][(rLocal + 8u) * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(rC1 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(rS1[grp]), sLut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mA0, mA1, mB;
+            simdgroup_load(mB, &sX[kk], 64, 0, true);
+            simdgroup_load(mA0, &sW[sg][kk], 64);
+            simdgroup_load(mA1, &sW[sg][8u * 64u + kk], 64);
+            simdgroup_multiply_accumulate(acc0, mA0, mB, acc0);
+            simdgroup_multiply_accumulate(acc1, mA1, mB, acc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&sW[sg][0]);
+    simdgroup_store(acc0, sO, 8);
+    simdgroup_store(acc1, sO + 64u, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < 128u; i += 32u) {
+        uint rr = rBase + (i >> 3), bb = i & 7u;
+        if (rr < uint(rows) && bb < validB) out[(ulong)bb * uint(rows) + rr] = sO[i] * wGlobalScale;
+    }
+}
+
+// 30) Fused Q+K+V+Gate hardware simdgroup_half8x8 B<=8 GEMM (K=64 sLut[256] + HW transpose, 10.0 KiB TG mem).
+kernel void glimmer_metal_nvfp4_qkv_gate_b8_mma(
+    device const uchar* qC           [[buffer(0)]],
+    device const uchar* qS           [[buffer(1)]],
+    constant float& qScale           [[buffer(2)]],
+    device const uchar* kC           [[buffer(3)]],
+    device const uchar* kS           [[buffer(4)]],
+    constant float& kScale           [[buffer(5)]],
+    device const uchar* vC           [[buffer(6)]],
+    device const uchar* vS           [[buffer(7)]],
+    constant float& vScale           [[buffer(8)]],
+    device const uchar* gC           [[buffer(9)]],
+    device const uchar* gS           [[buffer(10)]],
+    constant float& gScale           [[buffer(11)]],
+    device const half* x             [[buffer(12)]],
+    device float* outQ               [[buffer(13)]],
+    device float* outK               [[buffer(14)]],
+    device float* outV               [[buffer(15)]],
+    device float* outGate            [[buffer(16)]],
+    constant int& qDim               [[buffer(17)]],
+    constant int& kvDim              [[buffer(18)]],
+    constant int& cols               [[buffer(19)]],
+    constant int& B                  [[buffer(20)]],
+    constant half2* lut256           [[buffer(21)]],
+    uint tg                          [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    threadgroup half2 sLut[256];
+    threadgroup half sW[4][16 * 64];
+    threadgroup half sX[8 * 64];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint qd = uint(qDim), kvd = uint(kvDim), tgRow = tg * 64u;
+    device const uchar* wC;
+    device const uchar* wS;
+    float ws;
+    device float* dst;
+    uint rows, rBase;
+    if (tgRow < qd) { wC = qC; wS = qS; ws = qScale; dst = outQ; rows = qd; rBase = tgRow + sg * 16u; }
+    else if (tgRow < qd + kvd) { wC = kC; wS = kS; ws = kScale; dst = outK; rows = kvd; rBase = (tgRow - qd) + sg * 16u; }
+    else if (tgRow < qd + 2u * kvd) { wC = vC; wS = vS; ws = vScale; dst = outV; rows = kvd; rBase = (tgRow - qd - kvd) + sg * 16u; }
+    else { wC = gC; wS = gS; ws = gScale; dst = outGate; rows = qd; rBase = (tgRow - qd - 2u * kvd) + sg * 16u; }
+    uint p64 = uint(cols) >> 6, cs = uint(cols) >> 1, ss = uint(cols) >> 4;
+    uint validB = min(uint(B), 8u);
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint rLocal = lane >> 2, gLocal = lane & 3u;
+    device const uchar* rC0 = wC + (ulong)min(rBase + rLocal, rows - 1u) * cs;
+    device const uchar* rS0 = wS + (ulong)min(rBase + rLocal, rows - 1u) * ss;
+    device const uchar* rC1 = wC + (ulong)min(rBase + 8u + rLocal, rows - 1u) * cs;
+    device const uchar* rS1 = wS + (ulong)min(rBase + 8u + rLocal, rows - 1u) * ss;
+    uint bIdx = tid >> 4, kb = (tid & 15u) << 2;
+    for (uint kBlk = 0u; kBlk < p64; ++kBlk) {
+        half4 xv = (bIdx < validB)
+            ? *reinterpret_cast<device const half4*>(x + (ulong)bIdx * uint(cols) + (kBlk << 6) + kb)
+            : half4(0.0h);
+        *reinterpret_cast<threadgroup half4*>(&sX[bIdx * 64u + kb]) = xv;
+        uint grp = (kBlk << 2) + gLocal;
+        glimmer_store_e2m1_16_slut(&sW[sg][rLocal * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(rC0 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(rS0[grp]), sLut);
+        glimmer_store_e2m1_16_slut(&sW[sg][(rLocal + 8u) * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(rC1 + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(rS1[grp]), sLut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mA0, mA1, mB;
+            simdgroup_load(mB, &sX[kk], 64, 0, true);
+            simdgroup_load(mA0, &sW[sg][kk], 64);
+            simdgroup_load(mA1, &sW[sg][8u * 64u + kk], 64);
+            simdgroup_multiply_accumulate(acc0, mA0, mB, acc0);
+            simdgroup_multiply_accumulate(acc1, mA1, mB, acc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&sW[sg][0]);
+    simdgroup_store(acc0, sO, 8);
+    simdgroup_store(acc1, sO + 64u, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < 128u; i += 32u) {
+        uint rr = rBase + (i >> 3), bb = i & 7u;
+        if (rr < rows && bb < validB) dst[(ulong)bb * rows + rr] = sO[i] * ws;
+    }
+}
+
+// 31) Fused MLP Gate+Up+SwiGLU hardware simdgroup_half8x8 B<=8 GEMM (32 rows/TG single-pass, K=64 sLut[256] + HW transpose, 10.0 KiB TG mem).
+kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_mma(
+    device const uchar* gC           [[buffer(0)]],
+    device const uchar* gS           [[buffer(1)]],
+    constant float& gScale           [[buffer(2)]],
+    device const uchar* uC           [[buffer(3)]],
+    device const uchar* uS           [[buffer(4)]],
+    constant float& uScale           [[buffer(5)]],
+    device const half* x             [[buffer(6)]],
+    device float* out                [[buffer(7)]],
+    constant int& inter              [[buffer(8)]],
+    constant int& cols               [[buffer(9)]],
+    constant int& B                  [[buffer(10)]],
+    constant half2* lut256           [[buffer(11)]],
+    device half* outH                [[buffer(12)]],
+    constant int& writeH             [[buffer(13)]],
+    uint tg                          [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    threadgroup half2 sLut[256];
+    threadgroup half sWG[4][8 * 64];
+    threadgroup half sWU[4][8 * 64];
+    threadgroup half sX[8 * 64];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint iu = uint(inter), p64 = uint(cols) >> 6, cs = uint(cols) >> 1, ss = uint(cols) >> 4;
+    uint validB = min(uint(B), 8u), rBase = tg * 32u + sg * 8u;
+    simdgroup_float8x8 accG = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 accU = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint rLocal = lane >> 2, gLocal = lane & 3u;
+    uint gRow = min(rBase + rLocal, iu - 1u);
+    device const uchar* grC = gC + (ulong)gRow * cs; device const uchar* grS = gS + (ulong)gRow * ss;
+    device const uchar* urC = uC + (ulong)gRow * cs; device const uchar* urS = uS + (ulong)gRow * ss;
+    uint bIdx = tid >> 4, kb = (tid & 15u) << 2;
+    for (uint kBlk = 0u; kBlk < p64; ++kBlk) {
+        half4 xv = (bIdx < validB)
+            ? *reinterpret_cast<device const half4*>(x + (ulong)bIdx * uint(cols) + (kBlk << 6) + kb)
+            : half4(0.0h);
+        *reinterpret_cast<threadgroup half4*>(&sX[bIdx * 64u + kb]) = xv;
+        uint grp = (kBlk << 2) + gLocal;
+        glimmer_store_e2m1_16_slut(&sWG[sg][rLocal * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(grC + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(grS[grp]), sLut);
+        glimmer_store_e2m1_16_slut(&sWU[sg][rLocal * 64u + (gLocal << 4)],
+                                  *reinterpret_cast<device const uint2*>(urC + (grp << 3)),
+                                  glimmer_decode_ue4m3_h(urS[grp]), sLut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 mG, mU, mB;
+            simdgroup_load(mB, &sX[kk], 64, 0, true);
+            simdgroup_load(mG, &sWG[sg][kk], 64);
+            simdgroup_load(mU, &sWU[sg][kk], 64);
+            simdgroup_multiply_accumulate(accG, mG, mB, accG);
+            simdgroup_multiply_accumulate(accU, mU, mB, accU);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* sOG = reinterpret_cast<threadgroup float*>(&sWG[sg][0]);
+    threadgroup float* sOU = reinterpret_cast<threadgroup float*>(&sWU[sg][0]);
+    simdgroup_store(accG, sOG, 8);
+    simdgroup_store(accU, sOU, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < 64u; i += 32u) {
+        uint rr = rBase + (i >> 3), bb = i & 7u;
+        if (rr < iu && bb < validB) {
+            float gv = sOG[i] * gScale, uv = sOU[i] * uScale;
+            float o = (gv / (1.0f + exp(-gv))) * uv;
+            ulong idx = (ulong)bb * iu + rr;
+            out[idx] = o;
+            if (writeH != 0) outH[idx] = half(o);
+        }
+    }
+}
+
+// 32–34) Verified M4 Pro winner: 64x32 K=32 sLut[256] + coalesced row-major sX + HW transpose (7.0 KiB TG mem -> 4 TGs/core!).
 // Grid GEMM/QKV: (ceil(rows/64), ceil(B/32)), Threads: 128.
 kernel void glimmer_metal_nvfp4_gemm_b64_mma(
     device const uchar* wCodes       [[buffer(0)]],
@@ -2237,27 +2464,30 @@ kernel void glimmer_metal_nvfp4_gemm_b64_mma(
     uint lane                        [[thread_index_in_simdgroup]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
-    (void)lut256;
     uint bBase = tg.y * 32u;
     if (bBase >= uint(B)) return;
     uint validB = min(32u, uint(B) - bBase);
+    threadgroup half2 sLut[256];
     threadgroup half sW[4][16 * 32];
     threadgroup half sX[32 * 32];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint rBase = tg.x * 64u + sg * 16u;
     device const half* xb = x + (ulong)bBase * uint(cols);
     device float* ob = out + (ulong)bBase * uint(rows);
     if (validB <= 8u) {
-        glimmer_mma_b32_k32_2x4_nt_core<1u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sW, sX, sg, lane, tid);
+        glimmer_mma_b32_k32_2x4_nt_core<1u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     } else if (validB <= 16u) {
-        glimmer_mma_b32_k32_2x4_nt_core<2u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sW, sX, sg, lane, tid);
+        glimmer_mma_b32_k32_2x4_nt_core<2u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     } else if (validB <= 24u) {
-        glimmer_mma_b32_k32_2x4_nt_core<3u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sW, sX, sg, lane, tid);
+        glimmer_mma_b32_k32_2x4_nt_core<3u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     } else {
-        glimmer_mma_b32_k32_2x4_nt_core<4u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sW, sX, sg, lane, tid);
+        glimmer_mma_b32_k32_2x4_nt_core<4u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     }
 }
 
-// Q and KV dimensions must be multiples of 64. 64 rows x 32 tokens/TG (6.0 KiB TG mem).
+// Q and KV dimensions must be multiples of 64. 64 rows x 32 tokens/TG (7.0 KiB TG mem -> 4 TGs/core!).
 kernel void glimmer_metal_nvfp4_qkv_gate_b64_mma(
     device const uchar* qC           [[buffer(0)]],
     device const uchar* qS           [[buffer(1)]],
@@ -2286,12 +2516,15 @@ kernel void glimmer_metal_nvfp4_qkv_gate_b64_mma(
     uint lane                        [[thread_index_in_simdgroup]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
-    (void)lut256;
     uint bBase = tg.y * 32u;
     if (bBase >= uint(B)) return;
     uint validB = min(32u, uint(B) - bBase);
+    threadgroup half2 sLut[256];
     threadgroup half sW[4][16 * 32];
     threadgroup half sX[32 * 32];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint qd = uint(qDim), kvd = uint(kvDim), tgRow = tg.x * 64u;
     device const uchar* wC;
     device const uchar* wS;
@@ -2304,13 +2537,126 @@ kernel void glimmer_metal_nvfp4_qkv_gate_b64_mma(
     else { wC = gC; wS = gS; ws = gScale; dst = outGate + (ulong)bBase * qd; rows = qd; rBase = (tgRow - qd - 2u * kvd) + sg * 16u; }
     device const half* xb = x + (ulong)bBase * uint(cols);
     if (validB <= 8u) {
-        glimmer_mma_b32_k32_2x4_nt_core<1u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sW, sX, sg, lane, tid);
+        glimmer_mma_b32_k32_2x4_nt_core<1u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     } else if (validB <= 16u) {
-        glimmer_mma_b32_k32_2x4_nt_core<2u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sW, sX, sg, lane, tid);
+        glimmer_mma_b32_k32_2x4_nt_core<2u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     } else if (validB <= 24u) {
-        glimmer_mma_b32_k32_2x4_nt_core<3u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sW, sX, sg, lane, tid);
+        glimmer_mma_b32_k32_2x4_nt_core<3u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     } else {
-        glimmer_mma_b32_k32_2x4_nt_core<4u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sW, sX, sg, lane, tid);
+        glimmer_mma_b32_k32_2x4_nt_core<4u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sLut, sW, sX, sg, lane, tid);
+    }
+}
+
+// Fused online-argmax NVFP4 lm_head for B <= 8 (K=64 sLut[256] + HW transpose, zero B x V logits allocation!).
+// Grid: (bArgGrid=1024), Threads/TG: 128. Output layout matches glimmer_metal_argmax_batch_s2.
+kernel void glimmer_metal_nvfp4_lmhead_argmax_b8_mma(
+    device const uchar* wCodes       [[buffer(0)]],
+    device const uchar* wScales      [[buffer(1)]],
+    constant float& wGlobalScale     [[buffer(2)]],
+    device const half* x             [[buffer(3)]],
+    constant int& vocab              [[buffer(4)]],
+    constant int& cols               [[buffer(5)]],
+    constant int& B                  [[buffer(6)]],
+    device float* blockBestVal       [[buffer(7)]],
+    device int* blockBestIdx         [[buffer(8)]],
+    constant half2* lut256           [[buffer(9)]],
+    uint tg                          [[threadgroup_position_in_grid]],
+    uint ntg                         [[threadgroups_per_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    threadgroup half2 sLut[256];
+    threadgroup half sW[4][16 * 64];
+    threadgroup half sX[8 * 64];
+    threadgroup float sBestV[4][8];
+    threadgroup int sBestI[4][8];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint vu = uint(vocab);
+    uint bu = min(uint(B), 8u);
+    uint p64 = uint(cols) >> 6;
+    uint cs = uint(cols) >> 1;
+    uint ss = uint(cols) >> 4;
+    uint rLocal = lane >> 2;
+    uint gLocal = lane & 3u;
+    uint bIdx = tid >> 4;
+    uint kb = (tid & 15u) << 2;
+    uint stride = ntg * 64u;
+    float bv = -1e30f;
+    int bi = 0x7fffffff;
+
+    for (uint rowTile = tg * 64u; rowTile < vu; rowTile += stride) {
+        uint rBase = rowTile + sg * 16u;
+        uint gRow0 = min(rBase + rLocal, vu - 1u);
+        uint gRow1 = min(rBase + 8u + rLocal, vu - 1u);
+        device const uchar* rC0 = wCodes + (ulong)gRow0 * cs;
+        device const uchar* rS0 = wScales + (ulong)gRow0 * ss;
+        device const uchar* rC1 = wCodes + (ulong)gRow1 * cs;
+        device const uchar* rS1 = wScales + (ulong)gRow1 * ss;
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint kBlk = 0u; kBlk < p64; ++kBlk) {
+            half4 xv = (bIdx < bu)
+                ? *reinterpret_cast<device const half4*>(x + (ulong)bIdx * uint(cols) + (kBlk << 6) + kb)
+                : half4(0.0h);
+            *reinterpret_cast<threadgroup half4*>(&sX[bIdx * 64u + kb]) = xv;
+            uint grp = (kBlk << 2) + gLocal;
+            glimmer_store_e2m1_16_slut(&sW[sg][rLocal * 64u + (gLocal << 4)],
+                                      *reinterpret_cast<device const uint2*>(rC0 + (grp << 3)),
+                                      glimmer_decode_ue4m3_h(rS0[grp]), sLut);
+            glimmer_store_e2m1_16_slut(&sW[sg][(rLocal + 8u) * 64u + (gLocal << 4)],
+                                      *reinterpret_cast<device const uint2*>(rC1 + (grp << 3)),
+                                      glimmer_decode_ue4m3_h(rS1[grp]), sLut);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_half8x8 mA0, mA1, mB;
+                simdgroup_load(mB, &sX[kk], 64, 0, true);
+                simdgroup_load(mA0, &sW[sg][kk], 64);
+                simdgroup_load(mA1, &sW[sg][8u * 64u + kk], 64);
+                simdgroup_multiply_accumulate(acc0, mA0, mB, acc0);
+                simdgroup_multiply_accumulate(acc1, mA1, mB, acc1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup float* sO = reinterpret_cast<threadgroup float*>(&sW[sg][0]);
+        simdgroup_store(acc0, sO, 8);
+        simdgroup_store(acc1, sO + 64u, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane < bu) {
+            for (uint r = 0u; r < 16u; ++r) {
+                uint rr = rBase + r;
+                if (rr < vu) {
+                    float v = sO[r * 8u + lane] * wGlobalScale;
+                    if (v > bv || (v == bv && int(rr) < bi)) {
+                        bv = v;
+                        bi = int(rr);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane < bu) {
+        sBestV[sg][lane] = bv;
+        sBestI[sg][lane] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < bu) {
+        float fv = sBestV[0][lane];
+        int fi = sBestI[0][lane];
+        for (uint s = 1u; s < 4u; ++s) {
+            float rv = sBestV[s][lane];
+            int ri = sBestI[s][lane];
+            if (rv > fv || (rv == fv && ri < fi)) {
+                fv = rv;
+                fi = ri;
+            }
+        }
+        ulong outOff = (ulong)lane * ntg + tg;
+        blockBestVal[outOff] = fv;
+        blockBestIdx[outOff] = fi;
     }
 }
 
@@ -2463,7 +2809,372 @@ kernel void glimmer_metal_gqa_prefill_gate_q4_batch_dev(
 // ============================================================================
 
 // ============================================================================
-// 37-40) Multi-slot continuous batching KV kernels (dSlotMeta = [slot, pos] * B).
+// 41-42) Tiled FlashAttention-2 Metal 4 prefill (FP16 KV and Q4 KV).
+// Q[16x128] x K[32x128] in threadgroup memory with simdgroup_half8x8 MMA,
+// sharing each KV tile across GQA Q-heads and query tokens (15.2 KiB TG mem -> 2 TGs/core!).
+// Grid: (nKV, ceil(B * (nQ/nKV) / 16)), Threads/TG: 128 (4 simdgroups).
+// ============================================================================
+
+inline void glimmer_fa2_load_q_tile(
+    device const float* q,
+    threadgroup half* sQ,
+    int kvh, int G, int nQ, int headDim, int qTileBase, int tileRows, float attnScale,
+    uint tid
+) {
+    uint qDim = uint(nQ * headDim);
+    for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
+        uint r = idx >> 5;       // 0..15
+        uint dLane = idx & 31u;  // 0..31 (4 elems each)
+        half4 qv = half4(0.0h);
+        if (int(r) < tileRows) {
+            int qIdx = qTileBase + int(r);
+            int b = qIdx / G;
+            int qh = kvh * G + (qIdx - b * G);
+            ulong qOff = (ulong)b * qDim + uint(qh * headDim) + (dLane << 2);
+            qv = half4(*reinterpret_cast<device const float4*>(q + qOff) * attnScale);
+        }
+        *reinterpret_cast<threadgroup half4*>(&sQ[r * 128u + (dLane << 2)]) = qv;
+    }
+}
+
+inline void glimmer_fa2_load_kv_fp16(
+    device const half* cache,
+    threadgroup half* sKV,
+    int kvh, int nKV, int headDim, int maxSlots, int kvTileStart, int minStartPos, int maxEndPos,
+    uint tid
+) {
+    uint kvDim = uint(nKV * headDim);
+    for (uint idx = tid; idx < 32u * 32u; idx += 128u) {
+        uint r = idx >> 5;       // 0..31
+        uint dLane = idx & 31u;  // 0..31 (4 elems each)
+        int kvPos = kvTileStart + int(r);
+        half4 vv = half4(0.0h);
+        if (kvPos >= minStartPos && kvPos <= maxEndPos) {
+            int slot = kvPos % maxSlots;
+            ulong off = (ulong)slot * kvDim + uint(kvh * headDim) + (dLane << 2);
+            vv = *reinterpret_cast<device const half4*>(cache + off);
+        }
+        *reinterpret_cast<threadgroup half4*>(&sKV[r * 128u + (dLane << 2)]) = vv;
+    }
+}
+
+inline void glimmer_fa2_load_kv_q4(
+    device const uchar* codes,
+    device const ushort* scales,
+    threadgroup half* sKV,
+    int kvh, int nKV, int maxSlots, int kvTileStart, int minStartPos, int maxEndPos,
+    uint tid
+) {
+    for (uint idx = tid; idx < 32u * 32u; idx += 128u) {
+        uint r = idx >> 5;       // 0..31
+        uint dLane = idx & 31u;  // 0..31 (4 elems each)
+        int kvPos = kvTileStart + int(r);
+        half4 vv = half4(0.0h);
+        if (kvPos >= minStartPos && kvPos <= maxEndPos) {
+            int slot = kvPos % maxSlots;
+            ulong kv = (ulong)slot * uint(nKV) + uint(kvh);
+            ushort pk = *reinterpret_cast<device const ushort*>(codes + kv * 64u + (dLane << 1));
+            vv = half4(glimmer_metal_q4_unpack4(pk, scales[kv * 8u + (dLane >> 2)]));
+        }
+        *reinterpret_cast<threadgroup half4*>(&sKV[r * 128u + (dLane << 2)]) = vv;
+    }
+}
+
+inline void glimmer_fa2_qkt_tile(
+    threadgroup const half* sQ,
+    threadgroup const half* sKV,
+    threadgroup float* sS,
+    uint sg_m, uint sg_n
+) {
+    simdgroup_float8x8 sTile0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 sTile1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint qRow = sg_m * 8u;
+    uint kRow0 = sg_n * 16u;
+    uint kRow1 = kRow0 + 8u;
+    for (uint kk = 0u; kk < 128u; kk += 8u) {
+        simdgroup_half8x8 mQ, mK0, mK1;
+        simdgroup_load(mQ, &sQ[qRow * 128u + kk], 128);
+        simdgroup_load(mK0, &sKV[kRow0 * 128u + kk], 128, 0, true);
+        simdgroup_load(mK1, &sKV[kRow1 * 128u + kk], 128, 0, true);
+        simdgroup_multiply_accumulate(sTile0, mQ, mK0, sTile0);
+        simdgroup_multiply_accumulate(sTile1, mQ, mK1, sTile1);
+    }
+    simdgroup_store(sTile0, &sS[qRow * 32u + kRow0], 32);
+    simdgroup_store(sTile1, &sS[qRow * 32u + kRow1], 32);
+}
+
+inline void glimmer_fa2_online_softmax(
+    threadgroup const float* sS,
+    threadgroup half* sP,
+    threadgroup float* sM,
+    threadgroup float* sL,
+    threadgroup float* sAlpha,
+    int basePos, int G, int qTileBase, int tileRows, int cap, int kvTileStart,
+    uint sg, uint lane
+) {
+    uint r = sg * 4u + (lane >> 3);  // 0..15
+    uint cBase = lane & 7u;          // 0..7
+    bool rowValid = (int(r) < tileRows);
+    int rowPos = -1;
+    int rowStart = 0;
+    if (rowValid) {
+        int b = (qTileBase + int(r)) / G;
+        rowPos = basePos + b;
+        rowStart = max(0, rowPos + 1 - cap);
+    }
+    int k0 = kvTileStart + int(cBase);
+    int k1 = k0 + 8;
+    int k2 = k0 + 16;
+    int k3 = k0 + 24;
+    float sc0 = (rowValid && k0 >= rowStart && k0 <= rowPos) ? sS[r * 32u + cBase +  0u] : -1e30f;
+    float sc1 = (rowValid && k1 >= rowStart && k1 <= rowPos) ? sS[r * 32u + cBase +  8u] : -1e30f;
+    float sc2 = (rowValid && k2 >= rowStart && k2 <= rowPos) ? sS[r * 32u + cBase + 16u] : -1e30f;
+    float sc3 = (rowValid && k3 >= rowStart && k3 <= rowPos) ? sS[r * 32u + cBase + 24u] : -1e30f;
+    float tm = max(max(sc0, sc1), max(sc2, sc3));
+    tm = max(tm, simd_shuffle_xor(tm, 1u));
+    tm = max(tm, simd_shuffle_xor(tm, 2u));
+    tm = max(tm, simd_shuffle_xor(tm, 4u));
+    float mOld = sM[r];
+    float alpha = 1.0f;
+    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+    float mNew = mOld;
+    if (tm > -1e29f) {
+        mNew = max(mOld, tm);
+        alpha = (mOld > -1e29f) ? exp(mOld - mNew) : 0.0f;
+        if (sc0 > -1e29f) p0 = exp(sc0 - mNew);
+        if (sc1 > -1e29f) p1 = exp(sc1 - mNew);
+        if (sc2 > -1e29f) p2 = exp(sc2 - mNew);
+        if (sc3 > -1e29f) p3 = exp(sc3 - mNew);
+    }
+    float rowSum = p0 + p1 + p2 + p3;
+    rowSum += simd_shuffle_xor(rowSum, 1u);
+    rowSum += simd_shuffle_xor(rowSum, 2u);
+    rowSum += simd_shuffle_xor(rowSum, 4u);
+    if ((lane & 7u) == 0u) {
+        sM[r] = mNew;
+        sL[r] = sL[r] * alpha + rowSum;
+        sAlpha[r] = alpha;
+    }
+    sP[r * 32u + cBase +  0u] = half(p0);
+    sP[r * 32u + cBase +  8u] = half(p1);
+    sP[r * 32u + cBase + 16u] = half(p2);
+    sP[r * 32u + cBase + 24u] = half(p3);
+}
+
+inline void glimmer_fa2_rescale_and_pv(
+    threadgroup const half* sP,
+    threadgroup const half* sKV,
+    threadgroup float* sTmp,
+    threadgroup const float* sAlpha,
+    thread simdgroup_float8x8* accO,
+    uint sg_m, uint sg_d, uint lane
+) {
+    bool needRescale = false;
+    for (uint r = 0u; r < 8u; ++r) {
+        if (sAlpha[sg_m * 8u + r] != 1.0f) needRescale = true;
+    }
+    if (needRescale) {
+        for (uint t = 0u; t < 8u; ++t) {
+            simdgroup_store(accO[t], sTmp, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = lane; i < 64u; i += 32u) {
+                sTmp[i] *= sAlpha[sg_m * 8u + (i >> 3)];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_load(accO[t], sTmp, 8);
+        }
+    }
+    uint qRow = sg_m * 8u;
+    uint dBase = sg_d * 64u;
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+        simdgroup_half8x8 mP;
+        simdgroup_load(mP, &sP[qRow * 32u + kk], 32);
+        for (uint t = 0u; t < 8u; ++t) {
+            simdgroup_half8x8 mV;
+            simdgroup_load(mV, &sKV[kk * 128u + dBase + t * 8u], 128);
+            simdgroup_multiply_accumulate(accO[t], mP, mV, accO[t]);
+        }
+    }
+}
+
+inline void glimmer_fa2_epilogue(
+    thread simdgroup_float8x8* accO,
+    threadgroup float* sTmp,
+    threadgroup const float* sL,
+    device const float* gate,
+    device float* out,
+    device half* outH,
+    int writeH,
+    int kvh, int G, int nQ, int headDim, int qTileBase, int tileRows,
+    uint sg_m, uint sg_d, uint lane
+) {
+    uint qRow = sg_m * 8u;
+    uint dBase = sg_d * 64u;
+    uint qDim = uint(nQ * headDim);
+    for (uint t = 0u; t < 8u; ++t) {
+        simdgroup_store(accO[t], sTmp, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < 64u; i += 32u) {
+            uint r = qRow + (i >> 3);
+            if (int(r) < tileRows) {
+                int qIdx = qTileBase + int(r);
+                int b = qIdx / G;
+                int qh = kvh * G + (qIdx - b * G);
+                uint d = dBase + t * 8u + (i & 7u);
+                ulong qOff = (ulong)b * qDim + uint(qh * headDim) + d;
+                float l = sL[r];
+                float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+                float gVal = gate[qOff];
+                float res = (sTmp[i] * invL) / (1.0f + exp(-gVal));
+                out[qOff] = res;
+                if (writeH != 0) outH[qOff] = half(res);
+            }
+        }
+        if (t + 1u < 8u) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void glimmer_metal_gqa_prefill_fa2_batch_dev(
+    device const float* q            [[buffer(0)]],
+    device const float* gate         [[buffer(1)]],
+    device const half* kCache        [[buffer(2)]],
+    device const half* vCache        [[buffer(3)]],
+    device float* out                [[buffer(4)]],
+    constant int& nQ                 [[buffer(5)]],
+    constant int& nKV                [[buffer(6)]],
+    constant int& headDim            [[buffer(7)]],
+    device const int* dVerifyState   [[buffer(8)]],
+    constant int& maxSlots           [[buffer(9)]],
+    constant int& isSliding          [[buffer(10)]],
+    constant int& slidingWindow      [[buffer(11)]],
+    constant float& attnScale        [[buffer(12)]],
+    device half* outH                [[buffer(13)]],
+    constant int& writeH             [[buffer(14)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    int validB = dVerifyState[1];
+    int basePos = dVerifyState[0];
+    int kvh = int(tg.x);
+    int G = nQ / nKV;
+    int totalRows = validB * G;
+    int qTileBase = int(tg.y) * 16;
+    if (qTileBase >= totalRows) return;
+    int tileRows = min(16, totalRows - qTileBase);
+
+    threadgroup half sQ[16 * 128];
+    threadgroup half sKV[32 * 128];
+    threadgroup float sS[16 * 32];
+    threadgroup half sP[16 * 32];
+    threadgroup float sM[16];
+    threadgroup float sL[16];
+    threadgroup float sAlpha[16];
+
+    glimmer_fa2_load_q_tile(q, sQ, kvh, G, nQ, headDim, qTileBase, tileRows, attnScale, tid);
+    if (tid < 16u) {
+        sM[tid] = -1e30f;
+        sL[tid] = 0.0f;
+        sAlpha[tid] = 1.0f;
+    }
+    simdgroup_float8x8 accO[8];
+    for (uint t = 0u; t < 8u; ++t) accO[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int firstB = qTileBase / G;
+    int lastB = (qTileBase + tileRows - 1) / G;
+    int cap = (isSliding != 0) ? slidingWindow : maxSlots;
+    int minStartPos = max(0, basePos + firstB + 1 - cap);
+    int maxEndPos = basePos + lastB;
+    uint sg_m = sg >> 1;
+    uint sg_n = sg & 1u;
+    threadgroup float* sTmp = &sS[sg * 64u];
+
+    for (int kvTileStart = minStartPos; kvTileStart <= maxEndPos; kvTileStart += 32) {
+        glimmer_fa2_load_kv_fp16(kCache, sKV, kvh, nKV, headDim, maxSlots, kvTileStart, minStartPos, maxEndPos, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        glimmer_fa2_qkt_tile(sQ, sKV, sS, sg_m, sg_n);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        glimmer_fa2_online_softmax(sS, sP, sM, sL, sAlpha, basePos, G, qTileBase, tileRows, cap, kvTileStart, sg, lane);
+        glimmer_fa2_load_kv_fp16(vCache, sKV, kvh, nKV, headDim, maxSlots, kvTileStart, minStartPos, maxEndPos, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        glimmer_fa2_rescale_and_pv(sP, sKV, sTmp, sAlpha, accO, sg_m, sg_n, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    glimmer_fa2_epilogue(accO, sTmp, sL, gate, out, outH, writeH, kvh, G, nQ, headDim, qTileBase, tileRows, sg_m, sg_n, lane);
+}
+
+kernel void glimmer_metal_gqa_prefill_fa2_q4_batch_dev(
+    device const float* q            [[buffer(0)]],
+    device const float* gate         [[buffer(1)]],
+    device const uchar* kCodes       [[buffer(2)]],
+    device const ushort* kScales     [[buffer(3)]],
+    device const uchar* vCodes       [[buffer(4)]],
+    device const ushort* vScales     [[buffer(5)]],
+    device float* out                [[buffer(6)]],
+    constant int& nQ                 [[buffer(7)]],
+    constant int& nKV                [[buffer(8)]],
+    constant int& headDim            [[buffer(9)]],
+    device const int* dVerifyState   [[buffer(10)]],
+    constant int& maxSlots           [[buffer(11)]],
+    constant float& attnScale        [[buffer(12)]],
+    device half* outH                [[buffer(13)]],
+    constant int& writeH             [[buffer(14)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    int validB = dVerifyState[1];
+    int basePos = dVerifyState[0];
+    int kvh = int(tg.x);
+    int G = nQ / nKV;
+    int totalRows = validB * G;
+    int qTileBase = int(tg.y) * 16;
+    if (qTileBase >= totalRows) return;
+    int tileRows = min(16, totalRows - qTileBase);
+
+    threadgroup half sQ[16 * 128];
+    threadgroup half sKV[32 * 128];
+    threadgroup float sS[16 * 32];
+    threadgroup half sP[16 * 32];
+    threadgroup float sM[16];
+    threadgroup float sL[16];
+    threadgroup float sAlpha[16];
+
+    glimmer_fa2_load_q_tile(q, sQ, kvh, G, nQ, headDim, qTileBase, tileRows, attnScale, tid);
+    if (tid < 16u) {
+        sM[tid] = -1e30f;
+        sL[tid] = 0.0f;
+        sAlpha[tid] = 1.0f;
+    }
+    simdgroup_float8x8 accO[8];
+    for (uint t = 0u; t < 8u; ++t) accO[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int firstB = qTileBase / G;
+    int lastB = (qTileBase + tileRows - 1) / G;
+    int cap = maxSlots;
+    int minStartPos = max(0, basePos + firstB + 1 - cap);
+    int maxEndPos = basePos + lastB;
+    uint sg_m = sg >> 1;
+    uint sg_n = sg & 1u;
+    threadgroup float* sTmp = &sS[sg * 64u];
+
+    for (int kvTileStart = minStartPos; kvTileStart <= maxEndPos; kvTileStart += 32) {
+        glimmer_fa2_load_kv_q4(kCodes, kScales, sKV, kvh, nKV, maxSlots, kvTileStart, minStartPos, maxEndPos, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        glimmer_fa2_qkt_tile(sQ, sKV, sS, sg_m, sg_n);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        glimmer_fa2_online_softmax(sS, sP, sM, sL, sAlpha, basePos, G, qTileBase, tileRows, cap, kvTileStart, sg, lane);
+        glimmer_fa2_load_kv_q4(vCodes, vScales, sKV, kvh, nKV, maxSlots, kvTileStart, minStartPos, maxEndPos, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        glimmer_fa2_rescale_and_pv(sP, sKV, sTmp, sAlpha, accO, sg_m, sg_n, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    glimmer_fa2_epilogue(accO, sTmp, sL, gate, out, outH, writeH, kvh, G, nQ, headDim, qTileBase, tileRows, sg_m, sg_n, lane);
+}
 // Each row b reads/writes its disjoint slot partition at slotIdx * slotCap.
 // ============================================================================
 
