@@ -82,15 +82,19 @@ Muse Glimmer serving supports OpenAI-compatible SSE streaming, tool calling (wit
 python3 scripts/bench_serving.py --url http://127.0.0.1:8080/v1 --concurrency 4 --max-tokens 96
 ```
 
-Verified live measurements (`muse-glimmer-1.5-30b-nvfp4`, `eos serve` / `eos-glimmer serve`):
+Verified live measurements (`muse-glimmer-1.5-30b-nvfp4`, `eos serve` / `eos-glimmer serve`, plus kernel parity benches):
 
 | Hardware / Backend | Workload | Result | Notes |
 | --- | --- | --- | --- |
-| **Apple M4 Pro (48 GiB · Metal 4)** | Single-stream SSE + GPU DFlash-2 | **17.32 tok/s** decode (`13.68` e2e) | TTFT `1,475.2 ms`, `96` tok; non-stream `17.00 tok/s` (`spec_rounds=42`, `53/290` accepted, `2.26` commits/round) |
-| **Apple M4 Pro (48 GiB · Metal 4)** | Multi-turn `>2K` prefix cache | **50.48×** TTFT speedup (`52.2×` prefill) | SSE `34,753.5 → 688.5 ms`; non-stream `3,363/3,407` cached (`35,301.3 → 676.4 ms`, `5,036.8 tok/s` eff; `40.60 tok/s` structured decode, `8.0` commits/round) |
-| **Apple M4 Pro (48 GiB · Metal 4)** | 4-way continuous batching (`max_batch=4`) | **16.22 tok/s** agg (`4.06`/req) | `343` tok in `21,142.5 ms`, `batched_steps+=95`, `errs=0`, `17,771.1 MiB` (`+468 MiB` over single-slot), `4.84 s` load |
+| **Apple M4 Pro (48 GiB · Metal 4)** | Cold `3,372`-tok prefill (FA2 + `64×32_lut`) | **109.72 tok/s** (`30,731.6 ms`) | Down from `35,301.3 ms` (`95.52 tok/s`, **+14.9%**); short `177`-tok prefill `1,764.7 → 1,464.9 ms` (**+20.5%**) |
+| **Apple M4 Pro (48 GiB · Metal 4)** | Multi-turn `>2K` prefix cache (`3,363/3,407` hit) | **52.68×** TTFT speedup | SSE `30,743.4 → 583.6 ms`; non-stream `30,731.6 → 568.9 ms` (**`5,988.6 tok/s`** eff, up from `5,036.8`); structured decode **`41.60 tok/s`** (`8.0` commits/round) |
+| **Apple M4 Pro (48 GiB · Metal 4)** | Single-stream prose + GPU DFlash-2 | `15.18 tok/s` SSE (`15.00` non-stream) | `spec_rounds=46`, `48/311` accepted (`2.04` commits/round; prior run `17.32 tok/s` at `2.26` commits/round); `0 ms` prompt-lookup fast path (`>=4` tok) |
+| **Apple M4 Pro (48 GiB · Metal 4)** | 4-way continuous batching (`max_batch=4`) | **16.25 tok/s** agg (`4.06`/req) | `343` tok in `21,104.0 ms`, `batched_steps+=90` (down from `95`), `errs=0`, `17,779.4 MiB`, fused `b8` argmax `lm_head`, `StepSpecBatchSlots` |
 | **Apple M4 Pro (48 GiB · Metal 4)** | Strict `json_schema` + 2-turn tools | **5/5 PASS** · **0 tool loops** | Verified via `scripts/bench_serving.py` and `buckley --tools read_file` (`requests=2`, `tool_calls=1`) |
-| **NVIDIA RTX 5070 Ti (16 GiB · CUDA `sm_120`, 12 GiB cap)** | Unified `eos serve` + strict `json_schema` | `319.24 tok/s` prefill · `9.64 tok/s` decode | `41` GPU / `11` CPU layers, `11,981.3 MiB` VRAM, `2,855.5 MiB` pinned async spill, `13.8 s` load, exact `{"is_prime":true,"number":17}` |
+| **Apple M4 Pro (48 GiB · Metal 4)** | Qwen4 Split-WY DeltaNet + NVFP4 DFlash-2 | **1.55×** WY (`t=64` FP32) · **3.01×** DFlash-2 | `t=64` FP32 `0.2208 → 0.1424 ms`, `t=128` FP32 `0.2821 → 0.1860 ms` (`max_err<=1.7e-5`); NVFP4 DFlash-2 `0.3740 → 0.1245 ms` (`cosine=0.9896`) |
+| **NVIDIA RTX 5070 Ti (16 GiB · CUDA `sm_120`)** | Glimmer FA2 prefill (`B=64, pos=2050`) | **1.60×** FP16 · **2.93×** Q4 | FP16 sliding `0.903 → 0.565 ms` (`max_err<=7.5e-8`); Q4 full `1.725 → 0.589 ms` (`max_err<=8.9e-8`); `graphVerify8Taps` + batched `verifyStaged` `lm_head` |
+| **NVIDIA RTX 5070 Ti (16 GiB · CUDA `sm_120`)** | Qwen4 TF32 WY DeltaNet + batched draft verify | **2.29–6.48×** WY · **1.42–2.93×** batch verify | Clean WY `t=64` `0.1804 → 0.0278 ms` (`6.48×`), `t=256` `0.3151 → 0.0734 ms` (`4.29×`); FP16 `VerifyResidentDraftBatch` `three_sessions_all_accept` `8.433 → 2.875 ms` (`2.93×`) |
+| **NVIDIA RTX 5070 Ti (12 GiB cap · `sm_120`)** | Unified `eos serve` + strict `json_schema` | Exact typed JSON | `41` GPU / `11` CPU layers, `12,081.2 MiB` VRAM, `2,855.5 MiB` pinned async spill, `max_full_slots=4096` (`--slot-prefill`), exact `{"is_prime":true,"number":17}` |
 
 ### 1. Serve Qwen4-35B-A3B at 1M Context (Fully Offline)
 
