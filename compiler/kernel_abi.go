@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
@@ -15,16 +16,32 @@ import (
 const (
 	kernelABIParserFull      = "gotreesitter-cpp-normalized-v1"
 	kernelABIParserSignature = "gotreesitter-cpp-signature-v1"
+	kernelABIParserVulkan    = "glsl450-bindings-v1"
+	kernelABIParserWebGPU    = "wgsl-bindings-v1"
 )
 
-// extractKernelABI parses the generated CUDA/Metal source with the pure-Go
-// C++ grammar and returns the typed source-level launch contract. CUDA and
-// Metal use a small number of vendor qualifiers that are not part of the C++
-// grammar shipped by gotreesitter; maskKernelExtensions replaces those tokens
-// with spaces (preserving byte offsets) before parsing, then reads annotations
-// from the original source.
+var (
+	glslBufferDeclRe       = regexp.MustCompile(`layout\s*\(\s*[^)]*binding\s*=\s*(\d+)[^)]*\)\s*(?:(readonly|writeonly)\s+)?buffer\s+([A-Za-z_]\w*)\s*\{([^}]*)\}`)
+	glslPushConstantDeclRe = regexp.MustCompile(`layout\s*\(\s*push_constant\s*\)\s*uniform\s+[A-Za-z_]\w*\s*\{([^}]*)\}`)
+	glslFieldDeclRe        = regexp.MustCompile(`^\s*([A-Za-z_]\w*(?:\s*<[^>]+>)?)\s+([A-Za-z_]\w*)(\s*\[\s*\])?\s*;`)
+	wgslBindingDeclRe      = regexp.MustCompile(`@group\s*\(\s*(\d+)\s*\)\s*@binding\s*\(\s*(\d+)\s*\)\s*var\s*<\s*([a-z_]+)(?:\s*,\s*([a-z_]+))?\s*>\s*([A-Za-z_]\w*)\s*:\s*([^;]+);`)
+	wgslBuiltinParamRe     = regexp.MustCompile(`@builtin\s*\(\s*([a-z_]+)\s*\)\s*([A-Za-z_]\w*)\s*:\s*([^,)]+)`)
+)
+
+// extractKernelABI parses the generated CUDA/Metal/Vulkan/WebGPU source and
+// returns the typed source-level launch contract. CUDA and Metal use the
+// pure-Go gotreesitter C++ grammar (masking vendor qualifiers); Vulkan parses
+// GLSL 450 std430 buffer bindings and push constants; WebGPU parses WGSL
+// @group/@binding declarations and @builtin entry parameters.
 func extractKernelABI(backend eosartifact.BackendKind, entry, source string) (*eosartifact.KernelABI, error) {
-	if backend != eosartifact.BackendCUDA && backend != eosartifact.BackendMetal {
+	switch backend {
+	case eosartifact.BackendCUDA, eosartifact.BackendMetal:
+		// handled below via gotreesitter C++ grammar
+	case eosartifact.BackendVulkan:
+		return extractVulkanKernelABI(entry, source)
+	case eosartifact.BackendWebGPU:
+		return extractWebGPUKernelABI(entry, source)
+	default:
 		return nil, nil
 	}
 	if entry == "" {
@@ -487,4 +504,162 @@ func matchingBrace(source []byte, open int) int {
 		}
 	}
 	return -1
+}
+
+func extractVulkanKernelABI(entry, source string) (*eosartifact.KernelABI, error) {
+	if entry == "" {
+		return nil, fmt.Errorf("kernel ABI entry is empty")
+	}
+	if source == "" {
+		return nil, fmt.Errorf("kernel ABI source is empty for %q", entry)
+	}
+	if !strings.Contains(source, "void main(") && !strings.Contains(source, "void "+entry+"(") {
+		return nil, fmt.Errorf("parse vulkan kernel %q: missing GLSL entry function", entry)
+	}
+
+	hash := sha256.Sum256([]byte(source))
+	abi := &eosartifact.KernelABI{
+		Version:      eosartifact.KernelABIVersion,
+		Entry:        entry,
+		Parser:       kernelABIParserVulkan,
+		SourceSHA256: hex.EncodeToString(hash[:]),
+	}
+
+	argIndex := 0
+	for _, match := range glslBufferDeclRe.FindAllStringSubmatch(source, -1) {
+		bindingNum := match[1]
+		qualifier := match[2]
+		blockName := match[3]
+		body := match[4]
+		access := "read_write"
+		switch qualifier {
+		case "readonly":
+			access = "read"
+		case "writeonly":
+			access = "write"
+		}
+		fieldName := strings.ToLower(blockName)
+		fieldType := "float[]"
+		for _, line := range strings.Split(body, "\n") {
+			if fm := glslFieldDeclRe.FindStringSubmatch(line); fm != nil {
+				fieldType = fm[1]
+				if strings.TrimSpace(fm[3]) != "" {
+					fieldType += "[]"
+				}
+				fieldName = fm[2]
+				break
+			}
+		}
+		abi.Args = append(abi.Args, eosartifact.KernelABIArg{
+			Index:        argIndex,
+			Name:         fieldName,
+			Type:         fieldType,
+			Kind:         "pointer",
+			AddressSpace: "storage",
+			Access:       access,
+			Location:     "binding:" + bindingNum,
+		})
+		argIndex++
+	}
+
+	for _, match := range glslPushConstantDeclRe.FindAllStringSubmatch(source, -1) {
+		body := match[1]
+		for _, line := range strings.Split(body, "\n") {
+			if fm := glslFieldDeclRe.FindStringSubmatch(line); fm != nil {
+				fieldType := fm[1]
+				if strings.TrimSpace(fm[3]) != "" {
+					fieldType += "[]"
+				}
+				abi.Args = append(abi.Args, eosartifact.KernelABIArg{
+					Index:        argIndex,
+					Name:         fm[2],
+					Type:         fieldType,
+					Kind:         "value",
+					AddressSpace: "push_constant",
+					Access:       "value",
+					Location:     "push_constant",
+				})
+				argIndex++
+			}
+		}
+	}
+
+	return abi, nil
+}
+
+func extractWebGPUKernelABI(entry, source string) (*eosartifact.KernelABI, error) {
+	if entry == "" {
+		return nil, fmt.Errorf("kernel ABI entry is empty")
+	}
+	if source == "" {
+		return nil, fmt.Errorf("kernel ABI source is empty for %q", entry)
+	}
+	fnOffset := findKernelEntryOffset([]byte(source), entry)
+	if fnOffset < 0 {
+		return nil, fmt.Errorf("parse webgpu kernel %q: missing WGSL entry function", entry)
+	}
+
+	hash := sha256.Sum256([]byte(source))
+	abi := &eosartifact.KernelABI{
+		Version:      eosartifact.KernelABIVersion,
+		Entry:        entry,
+		Parser:       kernelABIParserWebGPU,
+		SourceSHA256: hex.EncodeToString(hash[:]),
+	}
+
+	argIndex := 0
+	for _, match := range wgslBindingDeclRe.FindAllStringSubmatch(source, -1) {
+		groupNum := match[1]
+		bindingNum := match[2]
+		space := match[3]
+		accessMode := match[4]
+		name := match[5]
+		typeText := strings.Join(strings.Fields(strings.TrimSpace(match[6])), " ")
+		access := "read"
+		switch space {
+		case "storage":
+			switch accessMode {
+			case "read_write":
+				access = "read_write"
+			case "read":
+				access = "read"
+			default:
+				access = "read"
+			}
+		case "uniform":
+			access = "read"
+		}
+		abi.Args = append(abi.Args, eosartifact.KernelABIArg{
+			Index:        argIndex,
+			Name:         name,
+			Type:         typeText,
+			Kind:         "pointer",
+			AddressSpace: space,
+			Access:       access,
+			Location:     fmt.Sprintf("group:%s,binding:%s", groupNum, bindingNum),
+		})
+		argIndex++
+	}
+
+	sigTail := source[fnOffset:]
+	if openBrace := strings.IndexByte(sigTail, '{'); openBrace >= 0 {
+		sigTail = sigTail[:openBrace]
+	}
+	for _, match := range wgslBuiltinParamRe.FindAllStringSubmatch(sigTail, -1) {
+		builtin := match[1]
+		name := match[2]
+		typeText := strings.Join(strings.Fields(strings.TrimSpace(match[3])), " ")
+		abi.Args = append(abi.Args, eosartifact.KernelABIArg{
+			Index:        argIndex,
+			Name:         name,
+			Type:         typeText,
+			Kind:         "value",
+			AddressSpace: "builtin",
+			Access:       "value",
+			Location:     "builtin:" + builtin,
+		})
+		argIndex++
+	}
+
+	return abi, nil
 }

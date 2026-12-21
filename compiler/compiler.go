@@ -798,6 +798,7 @@ var kernelBackendEmitters = []kernelBackendEmitter{
 		prelude:         "#version 450\n",
 		signaturePrefix: "void ",
 		params:          noKernelParams,
+		native:          vulkanNativeEmitter,
 	},
 	{
 		backend:         eosartifact.BackendDirectML,
@@ -812,6 +813,7 @@ var kernelBackendEmitters = []kernelBackendEmitter{
 		prelude:         "/* wgsl */\n",
 		signaturePrefix: "@compute @workgroup_size(1)\nfn ",
 		params:          noKernelParams,
+		native:          webgpuNativeEmitter,
 	},
 }
 
