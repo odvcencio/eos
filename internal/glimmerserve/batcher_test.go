@@ -1172,3 +1172,133 @@ func TestMultiSlotDFlashIntegrationAndKillSwitch(t *testing.T) {
 		t.Fatalf("expected EOS_MULTISLOT_DFLASH=0 to disable DraftMultiSlot, got %d", engOff.draftCalls)
 	}
 }
+
+func TestWarmSlotPreservedOverUseSingleSpec(t *testing.T) {
+	t.Setenv("EOS_CHUNKED_PREFILL", "1")
+	t.Setenv("EOS_PREFIX_BLIT", "1")
+	t.Setenv("EOS_MULTISLOT_SPEC", "1")
+	t.Setenv("EOS_MULTISLOT_DFLASH", "1")
+
+	oracle := func(prefix []int) int {
+		if len(prefix) == 0 {
+			return 7
+		}
+		return (prefix[len(prefix)-1]*3 + len(prefix)) % 200
+	}
+	eng := &mockMultiSlotDFlashEngine{mockMixedBatchEngine: newMockMixedBatchEngine(4, 256, 256, 256, 128, oracle), ready: true}
+	sb := newServeBatcherWithDrafter(eng, 4, nil)
+	defer sb.close()
+
+	shared := make([]int, 96)
+	for i := range shared {
+		shared[i] = i + 1
+	}
+	p1 := append(append([]int(nil), shared...), 101, 102)
+	p2 := append(append([]int(nil), shared...), 201, 202)
+	// Seed slot 0 via batcher (simulate 2 concurrent warm requests first).
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p := p1
+			if idx == 1 {
+				p = p2
+			}
+			_ = sb.submit(&batchRequest{promptIDs: p, maxTokens: 4, temperature: 0})
+		}(i)
+	}
+	wg.Wait()
+
+	// Now send a single request matching shared prefix with a drafter installed via mock.
+	sb.drafter = &mockSimpleDrafter{}
+	r3 := sb.submit(&batchRequest{promptIDs: append(append([]int(nil), shared...), 301, 302), maxTokens: 4, temperature: 0})
+	if r3.err != nil {
+		t.Fatalf("r3 err: %v", r3.err)
+	}
+	if r3.stats.PrefixCachedTokens < 96 {
+		t.Fatalf("expected warm slot prefix reuse >= 96 (preserving warm slots over useSingleSpec), got %d", r3.stats.PrefixCachedTokens)
+	}
+}
+
+type mockSimpleDrafter struct{}
+
+func (mockSimpleDrafter) TargetLayerIDs() []int                                       { return nil }
+func (mockSimpleDrafter) Propose(_ []float32, _ [][]float32, _ []int, _ int) []int { return nil }
+
+func TestLateArrivingSiblingAttachesToInFlightDonor(t *testing.T) {
+	t.Setenv("EOS_CHUNKED_PREFILL", "1")
+	t.Setenv("EOS_PREFIX_BLIT", "1")
+	t.Setenv("EOS_MULTISLOT_SPEC", "0")
+	t.Setenv("EOS_PREFILL_CHUNK", "32")
+
+	oracle := func(prefix []int) int {
+		if len(prefix) == 0 {
+			return 13
+		}
+		return (prefix[len(prefix)-1]*5 + len(prefix)*3) % 250
+	}
+	eng := newMockMixedBatchEngine(4, 256, 256, 256, 128, oracle)
+	eng.mixedDelay = 15 * time.Millisecond
+	sb := newServeBatcher(eng, 4)
+	defer sb.close()
+
+	shared := make([]int, 100)
+	for i := range shared {
+		shared[i] = i + 10
+	}
+	p1 := append(append([]int(nil), shared...), 501, 502, 503)
+	p2 := append(append([]int(nil), shared...), 601, 602, 603)
+
+	var wg sync.WaitGroup
+	var r1, r2 batchResult
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r1 = sb.submit(&batchRequest{promptIDs: p1, maxTokens: 4, temperature: 0})
+	}()
+	// Wait until donor has started prefilling in-flight, then submit sibling!
+	time.Sleep(20 * time.Millisecond)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r2 = sb.submit(&batchRequest{promptIDs: p2, maxTokens: 4, temperature: 0})
+	}()
+	wg.Wait()
+	if r1.err != nil || r2.err != nil {
+		t.Fatalf("errs: r1=%v r2=%v", r1.err, r2.err)
+	}
+	if r2.stats.PrefixCachedTokens < 100 {
+		t.Fatalf("expected late-arriving sibling to attach to in-flight donor and reuse >= 100 tokens, got %d", r2.stats.PrefixCachedTokens)
+	}
+}
+
+func TestMultiSlotSpecWorksPastSlidingRingCap(t *testing.T) {
+	t.Setenv("EOS_CHUNKED_PREFILL", "1")
+	t.Setenv("EOS_PREFIX_BLIT", "0")
+	t.Setenv("EOS_MULTISLOT_SPEC", "1")
+	t.Setenv("EOS_MULTISLOT_DFLASH", "1")
+
+	oracle := func(prefix []int) int {
+		if len(prefix) == 0 {
+			return 19
+		}
+		return (prefix[len(prefix)-1]*7 + len(prefix)) % 200
+	}
+	// slideCap=40, slideWin=32 -> slack=9 >= 4, prompt length 50 > slideCap!
+	eng := &mockMultiSlotDFlashEngine{mockMixedBatchEngine: newMockMixedBatchEngine(2, 128, 40, 32, 128, oracle), ready: true}
+	sb := newServeBatcher(eng, 2)
+	defer sb.close()
+
+	p := make([]int, 50)
+	for i := range p {
+		p[i] = (i % 20) + 1
+	}
+	r := sb.submit(&batchRequest{promptIDs: p, maxTokens: 8, temperature: 0})
+	if r.err != nil {
+		t.Fatalf("err: %v", r.err)
+	}
+	if eng.draftCalls == 0 {
+		t.Fatalf("expected multi-slot DFlash speculation to stay active past slideCap when ring slack >= 4")
+	}
+}

@@ -549,6 +549,12 @@ func (s *serveBatcher) loop() {
 		// while it fits within the engine's single-sequence ring cap; longer prompts
 		// use a warm serving slot so ring slack preserves multi-turn prefix reuse.
 		useSingleSpec := len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0 && pending[0].constraint == nil
+		if useSingleSpec && s.slotPrefixes != nil && len(pending[0].overrides) == 0 && len(freeSlots) > 0 {
+			syncCaps()
+			if best, reuse := s.slotPrefixes.AcquireBestSlot(freeSlots, pending[0].promptIDs); best >= 0 && reuse >= 64 {
+				useSingleSpec = false
+			}
+		}
 		if useSingleSpec {
 			if gc, ok := s.eng.(interface{ GenerateSlidingCap() int }); ok {
 				if cap := gc.GenerateSlidingCap(); cap > 0 && len(pending[0].promptIDs)+2 > cap {
@@ -563,7 +569,7 @@ func (s *serveBatcher) loop() {
 		// Briefly coalesce concurrent arrivals so simultaneous multi-client bursts
 		// batch together in one MMA forward pass instead of taking exclusive Generate().
 		if useSingleSpec && s.maxBatch > 1 {
-			timer := time.NewTimer(3 * time.Millisecond)
+			timer := time.NewTimer(10 * time.Millisecond)
 			select {
 			case req := <-s.reqCh:
 				s.queuedReqs.Add(-1)
@@ -633,6 +639,38 @@ func (s *serveBatcher) loop() {
 				if len(req.overrides) > 0 {
 					admit(req)
 					continue
+				}
+				// Attach late-arriving requests to an already-active in-flight prefilling donor
+				// instead of launching a duplicate cold prefill.
+				if s.copier != nil && s.slotPrefixes != nil && len(req.promptIDs) > 64 {
+					var bestInFlight *activeSlotState
+					bestInFlightLCP := 0
+					for _, d := range active {
+						if !d.prefilling || d.waitingForDonor != nil || len(d.req.overrides) > 0 || len(d.req.promptIDs) <= 64 {
+							continue
+						}
+						lcp := museglimmer.LongestCommonPrefix([][]int{d.req.promptIDs, req.promptIDs})
+						if maxLCP := min(len(d.req.promptIDs), len(req.promptIDs)) - 1; lcp > maxLCP {
+							lcp = maxLCP
+						}
+						if lcp >= 64 && lcp > bestInFlightLCP {
+							bestInFlight = d
+							bestInFlightLCP = lcp
+						}
+					}
+					if bestInFlight != nil {
+						syncCaps()
+						_, bestFreeReuse := s.slotPrefixes.AcquireBestSlot(freeSlots, req.promptIDs)
+						if bestInFlightLCP > bestFreeReuse+32 {
+							if bestInFlight.prefillOff >= bestInFlightLCP {
+								s.slotPrefixes.RecordActivePrefix(bestInFlight.slot, bestInFlight.req.promptIDs[:bestInFlight.prefillOff], bestInFlight.prefillOff)
+								admitMixed(req, nil, 0)
+							} else {
+								admitMixed(req, bestInFlight, bestInFlightLCP)
+							}
+							continue
+						}
+					}
 				}
 				var matched []int
 				if s.copier != nil && s.slotPrefixes != nil && len(freeSlots) >= 2 && len(req.promptIDs) > 64 {
@@ -976,6 +1014,10 @@ func (s *serveBatcher) loop() {
 
 		if s.specEng != nil && os.Getenv("EOS_MULTISLOT_SPEC") != "0" {
 			slideCap, fullCap := s.slotCaps()
+			slideWin := 0
+			if sw, ok := s.eng.(interface{ SlotSlidingWindow() int }); ok {
+				slideWin = sw.SlotSlidingWindow()
+			}
 			drafts := make([]specSlotDraft, len(active))
 			hasDraft := false
 			var dfIdx, dfSlots, dfAnchors []int
@@ -983,7 +1025,8 @@ func (s *serveBatcher) loop() {
 			for i, a := range active {
 				var draft []int
 				rem := a.req.maxTokens - len(a.gen)
-				headroomOK := fullCap > 0 && a.seqLen+4 <= fullCap && (slideCap <= 0 || a.seqLen+4 <= slideCap)
+				slideOK := slideCap <= 0 || (slideWin > 0 && slideCap-slideWin+1 >= 4) || a.seqLen+4 <= slideCap
+				headroomOK := fullCap > 0 && a.seqLen+4 <= fullCap && slideOK
 				if a.req.temperature == 0 && rem >= 2 && headroomOK {
 					maxDraft := min(3, rem-1)
 					draft = museglimmer.PromptLookupDraft(a.history, maxDraft)
@@ -1004,7 +1047,11 @@ func (s *serveBatcher) loop() {
 				}
 			}
 			if len(dfSlots) > 0 {
-				perSlotMax := min(3, (16/len(dfSlots))-1)
+				capPerSlot := 3
+				if len(active) == 1 {
+					capPerSlot = 7
+				}
+				perSlotMax := min(capPerSlot, (16/len(dfSlots))-1)
 				if perSlotMax > 0 {
 					if dfDrafts, err := s.msDFlash.DraftMultiSlot(dfSlots, dfAnchors, perSlotMax); err == nil {
 						for j, origIdx := range dfIdx {
@@ -1016,6 +1063,10 @@ func (s *serveBatcher) loop() {
 							cand := dfDrafts[j]
 							if len(cand) > rem-1 {
 								cand = cand[:rem-1]
+							}
+							slideOK := slideCap <= 0 || (slideWin > 0 && slideCap-slideWin+1 >= len(cand)+1) || a.seqLen+len(cand)+1 <= slideCap
+							if !slideOK || (fullCap > 0 && a.seqLen+len(cand)+1 > fullCap) {
+								continue
 							}
 							if len(cand) > len(drafts[origIdx].Draft) {
 								drafts[origIdx].Draft = cand

@@ -4746,8 +4746,25 @@ func (e *MetalEngine) StepMixedBatchSlots(slots, positions, tokenIDs, logitRows 
 		defer func() { e.eng.captureTaps = 0 }()
 	}
 	var cerr *C.char
-	if C.gm_step_slots_mixed(e.eng, &cSlots[0], &cPos[0], &cToks[0], C.int(n), cLogitPtr, C.int(numL), cPredPtr, &cerr) != 0 {
-		return nil, takeCErr(cerr)
+	singleContig := n >= 16 && numL == 0
+	if singleContig {
+		s0, p0 := slots[0], positions[0]
+		for i := 1; i < n; i++ {
+			if slots[i] != s0 || positions[i] != p0+i {
+				singleContig = false
+				break
+			}
+		}
+	}
+	if singleContig {
+		// Un-mixed contiguous prefill chunk: route through Metal FA2 fast path.
+		if C.gm_verify_batch_slot(e.eng, C.int(slots[0]), C.int(positions[0]), &cToks[0], C.int(n), C.int(0), nil, &cerr) != 0 {
+			return nil, takeCErr(cerr)
+		}
+	} else {
+		if C.gm_step_slots_mixed(e.eng, &cSlots[0], &cPos[0], &cToks[0], C.int(n), cLogitPtr, C.int(numL), cPredPtr, &cerr) != 0 {
+			return nil, takeCErr(cerr)
+		}
 	}
 	if wantMSTaps {
 		runStart, runSlot, runPos, runLen := 0, slots[0], positions[0], 1
