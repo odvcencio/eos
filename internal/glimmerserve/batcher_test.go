@@ -1080,3 +1080,95 @@ func TestMixedBatchSlidingWindowSafeChunk(t *testing.T) {
 		t.Fatalf("sliding parity mismatch: got %v want %v", got.tokens, ref.tokens)
 	}
 }
+
+type mockMultiSlotDFlashEngine struct {
+	*mockMixedBatchEngine
+	ready       bool
+	draftCalls  int
+	commitCalls int
+	draftSeq    []int
+}
+
+func (m *mockMultiSlotDFlashEngine) MultiSlotDFlashReady() bool { return m.ready }
+
+func (m *mockMultiSlotDFlashEngine) DraftMultiSlot(slots, anchorToks []int, maxDraft int) ([][]int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.draftCalls++
+	out := make([][]int, len(slots))
+	for i, s := range slots {
+		prefix := append([]int(nil), m.kv[s]...)
+		prefix = append(prefix, anchorToks[i])
+		d := make([]int, 0, maxDraft)
+		for k := 0; k < maxDraft; k++ {
+			next := m.oracle(prefix)
+			d = append(d, next)
+			prefix = append(prefix, next)
+		}
+		out[i] = d
+	}
+	return out, nil
+}
+
+func (m *mockMultiSlotDFlashEngine) CommitMultiSlotDraft(slot, newSeqLen int) {
+	m.mu.Lock()
+	m.commitCalls++
+	m.mu.Unlock()
+}
+
+func TestMultiSlotDFlashIntegrationAndKillSwitch(t *testing.T) {
+	t.Setenv("EOS_CHUNKED_PREFILL", "0")
+	t.Setenv("EOS_PREFIX_BLIT", "0")
+	t.Setenv("EOS_MULTISLOT_SPEC", "1")
+	t.Setenv("EOS_MULTISLOT_DFLASH", "1")
+
+	oracle := func(prefix []int) int {
+		if len(prefix) == 0 {
+			return 11
+		}
+		return (len(prefix)*7 + prefix[len(prefix)-1]*3 + 11) % 200
+	}
+	ref := &mockMultiSlotDFlashEngine{mockMixedBatchEngine: newMockMixedBatchEngine(4, 64, 64, 64, 128, oracle), ready: false}
+	t.Setenv("EOS_MULTISLOT_SPEC", "0")
+	sbRef := newServeBatcher(ref, 4)
+	r1 := sbRef.submit(&batchRequest{promptIDs: []int{1, 2, 3, 4}, maxTokens: 10, temperature: 0})
+	sbRef.close()
+	if r1.err != nil {
+		t.Fatalf("ref err: %v", r1.err)
+	}
+
+	t.Setenv("EOS_MULTISLOT_SPEC", "1")
+	eng := &mockMultiSlotDFlashEngine{mockMixedBatchEngine: newMockMixedBatchEngine(4, 64, 64, 64, 128, oracle), ready: true}
+	sb := newServeBatcher(eng, 4)
+	var wg sync.WaitGroup
+	res := make([]batchResult, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res[idx] = sb.submit(&batchRequest{promptIDs: []int{1, 2, 3, 4}, maxTokens: 10, temperature: 0})
+		}(i)
+	}
+	wg.Wait()
+	sb.close()
+	for i, r := range res {
+		if r.err != nil {
+			t.Fatalf("slot %d err: %v", i, r.err)
+		}
+		if !slices.Equal(r.tokens, r1.tokens) {
+			t.Fatalf("slot %d mismatch: got %v want %v", i, r.tokens, r1.tokens)
+		}
+	}
+	if eng.draftCalls == 0 || eng.commitCalls == 0 {
+		t.Fatalf("expected multi-slot DFlash calls, got draft=%d commit=%d", eng.draftCalls, eng.commitCalls)
+	}
+
+	t.Setenv("EOS_MULTISLOT_DFLASH", "0")
+	engOff := &mockMultiSlotDFlashEngine{mockMixedBatchEngine: newMockMixedBatchEngine(4, 64, 64, 64, 128, oracle), ready: true}
+	sbOff := newServeBatcher(engOff, 4)
+	_ = sbOff.submit(&batchRequest{promptIDs: []int{5, 6, 7, 8}, maxTokens: 6, temperature: 0})
+	sbOff.close()
+	if engOff.draftCalls != 0 {
+		t.Fatalf("expected EOS_MULTISLOT_DFLASH=0 to disable DraftMultiSlot, got %d", engOff.draftCalls)
+	}
+}

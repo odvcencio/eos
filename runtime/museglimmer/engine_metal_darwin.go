@@ -3676,6 +3676,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -3824,13 +3825,18 @@ type MetalEngine struct {
 	seqLen int
 	closed bool
 
-	drafter       TokenDrafter
-	dflashGPU     *dflash2MetalEngine
-	dflashMask    []float32
-	lastKVTokens  []int
-	dflashCtxBase int
-	dflashCtxEnd  int
-	slotSeqLens   []int
+	drafter         TokenDrafter
+	dflashGPU       *dflash2MetalEngine
+	dflashMask      []float32
+	lastKVTokens    []int
+	dflashCtxBase   int
+	dflashCtxEnd    int
+	msDFlashReady   bool
+	msDFlash        *RealDFlash2Drafter
+	msDFlashAnchors unsafe.Pointer
+	msSpecSlots     []int
+	msSpecPos       []int
+	slotSeqLens     []int
 	vocab         int
 	logitsBuf     []float32
 	stats         GenerateStats
@@ -4163,15 +4169,21 @@ func (e *MetalEngine) GenerateSlidingCap() int {
 func (e *MetalEngine) clearSlotsLocked() {
 	for i := range e.slotSeqLens {
 		e.slotSeqLens[i] = 0
+		if e.dflashGPU != nil && e.msDFlashReady && i < e.dflashGPU.MaxSlots() {
+			e.dflashGPU.ResetSlotContext(i)
+		}
 	}
+	e.msSpecSlots = e.msSpecSlots[:0]
+	e.msSpecPos = e.msSpecPos[:0]
 }
 
 func (e *MetalEngine) clearSingleLocked() {
+	wasSingle := e.seqLen > 0 || len(e.lastKVTokens) > 0 || e.dflashCtxEnd > 0
 	e.seqLen = 0
 	e.lastKVTokens = nil
 	e.dflashCtxBase = 0
 	e.dflashCtxEnd = 0
-	if e.dflashGPU != nil {
+	if wasSingle && e.dflashGPU != nil {
 		e.dflashGPU.ResetContext()
 	}
 }
@@ -4181,6 +4193,9 @@ func (e *MetalEngine) ResetSlot(slot int) {
 	defer e.mu.Unlock()
 	if slot >= 0 && slot < len(e.slotSeqLens) {
 		e.slotSeqLens[slot] = 0
+		if e.dflashGPU != nil && e.msDFlashReady && slot < e.dflashGPU.MaxSlots() {
+			e.dflashGPU.ResetSlotContext(slot)
+		}
 	}
 }
 
@@ -4197,6 +4212,198 @@ func (e *MetalEngine) SetSlotSeqLen(slot, seqLen int) {
 // PrefillSlot prefills promptIDs into disjoint KV partition `slot` and returns the first greedy token.
 func (e *MetalEngine) PrefillSlot(slot int, promptIDs []int, overrides map[int][]float32) (int, error) {
 	return e.PrefillSlotReuse(slot, promptIDs, 0, overrides)
+}
+
+func (e *MetalEngine) msDFlashEnabledLocked() bool {
+	return e.msDFlashReady && e.dflashGPU != nil && e.eng != nil && os.Getenv("EOS_MULTISLOT_DFLASH") != "0" && os.Getenv("EOS_DFLASH2_NO_MULTISLOT") != "1"
+}
+
+func (e *MetalEngine) ingestCommittedRunLocked(slot, startRow, startPos, count int) {
+	if !e.msDFlashEnabledLocked() || count <= 0 || slot < 0 || slot >= e.dflashGPU.MaxSlots() {
+		return
+	}
+	if e.eng.dTaps == nil {
+		return
+	}
+	cur := e.dflashGPU.SlotContextLen(slot)
+	// Skip rows already ingested; require contiguous start to stay exact.
+	if startPos < cur {
+		skip := cur - startPos
+		if skip >= count {
+			return
+		}
+		startRow += skip
+		startPos += skip
+		count -= skip
+	}
+	if startPos != cur {
+		// Context fell out of sync; keep slot disabled until reset/reuse.
+		return
+	}
+	_ = e.dflashGPU.IngestSlotContextDevice(slot, e.eng.dTaps, metalMaxPrefill, startRow, count)
+}
+
+func (e *MetalEngine) syncSlotDFlashPrefixLocked(slot, reuse int) {
+	if !e.msDFlashEnabledLocked() || slot < 0 || slot >= e.dflashGPU.MaxSlots() {
+		return
+	}
+	if reuse == 0 {
+		e.dflashGPU.ResetSlotContext(slot)
+		return
+	}
+	cur := e.dflashGPU.SlotContextLen(slot)
+	win := e.dflashGPU.ContextWindow()
+	if reuse == cur {
+		return
+	}
+	if reuse < cur && cur <= win {
+		e.dflashGPU.TruncateSlotContext(slot, reuse)
+		return
+	}
+	e.dflashGPU.ResetSlotContext(slot)
+}
+
+// MultiSlotDFlashReady reports whether GPU multi-slot DFlash-2 drafting is active.
+func (e *MetalEngine) MultiSlotDFlashReady() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.msDFlashEnabledLocked()
+}
+
+// DraftMultiSlot proposes up to maxDraft speculative tokens per slot in a single
+// batched Metal DFlash-2 command buffer. Slots whose DFlash context length does
+// not match the target slotSeqLen return nil for that slot (graceful skip).
+func (e *MetalEngine) DraftMultiSlot(slots, anchorToks []int, maxDraft int) ([][]int, error) {
+	if len(slots) == 0 || len(slots) != len(anchorToks) || maxDraft <= 0 {
+		return nil, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.eng == nil || !e.msDFlashEnabledLocked() {
+		return nil, nil
+	}
+	out := make([][]int, len(slots))
+	validIdx := make([]int, 0, len(slots))
+	validSlots := make([]int, 0, len(slots))
+	validAnchors := make([]int, 0, len(slots))
+	for i, s := range slots {
+		if s < 0 || s >= e.dflashGPU.MaxSlots() || s >= len(e.slotSeqLens) {
+			continue
+		}
+		tok := anchorToks[i]
+		if tok < 0 || tok >= e.vocab {
+			continue
+		}
+		if e.dflashGPU.SlotContextLen(s) != e.slotSeqLens[s] {
+			continue
+		}
+		validIdx = append(validIdx, i)
+		validSlots = append(validSlots, s)
+		validAnchors = append(validAnchors, tok)
+	}
+	if len(validSlots) == 0 {
+		return out, nil
+	}
+	count := min(maxDraft, (metalMaxBatch/len(validSlots))-1)
+	if count <= 0 {
+		return out, nil
+	}
+	h := e.cfg.TextConfig.HiddenSize
+	if e.msDFlashAnchors == nil {
+		var cerr *C.char
+		e.msDFlashAnchors = C.gm_alloc_shared(e.eng, C.size_t(metalMaxBatch*h*4), nil, &cerr)
+		if e.msDFlashAnchors == nil {
+			return nil, takeCErr(cerr)
+		}
+	}
+	dstBase := C.gm_contents(e.msDFlashAnchors)
+	srcNorm := C.gm_contents(e.eng.dNorm)
+	rowBytes := h * 4
+	for j, tok := range validAnchors {
+		var cerr *C.char
+		if C.gm_embed_anchor(e.eng, C.int(tok), &cerr) != 0 {
+			return nil, takeCErr(cerr)
+		}
+		copy(unsafe.Slice((*byte)(unsafe.Add(dstBase, j*rowBytes)), rowBytes), unsafe.Slice((*byte)(srcNorm), rowBytes))
+	}
+	mult := float32(1.0)
+	softcap := float32(0)
+	if e.msDFlash != nil {
+		mult = e.msDFlash.Config.DFlashConfig.EffectiveOutputMultiplier()
+		softcap = e.msDFlash.Config.DFlashConfig.EffectiveFinalLogitSoftcapping()
+	}
+	drafts, err := e.dflashGPU.DraftBatchMultiSlot(validSlots, e.msDFlashAnchors, validAnchors, count, mult, softcap)
+	if err != nil {
+		return nil, err
+	}
+	for j, origIdx := range validIdx {
+		if j >= len(drafts) {
+			break
+		}
+		d := drafts[j]
+		if len(d) > count {
+			d = d[:count]
+		}
+		for k, id := range d {
+			if id < 0 || id >= e.vocab {
+				d = d[:k]
+				break
+			}
+		}
+		out[origIdx] = d
+	}
+	return out, nil
+}
+
+// CommitMultiSlotDraft ingests the accepted contiguous tap rows for `slot` from
+// the most recent StepSpecBatchSlots call so DFlash-2 context stays aligned with
+// the target KV length.
+func (e *MetalEngine) CommitMultiSlotDraft(slot, newSeqLen int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.msDFlashEnabledLocked() || slot < 0 || slot >= e.dflashGPU.MaxSlots() || e.eng.dTaps == nil {
+		return
+	}
+	cur := e.dflashGPU.SlotContextLen(slot)
+	if newSeqLen < cur {
+		if cur <= e.dflashGPU.ContextWindow() {
+			e.dflashGPU.TruncateSlotContext(slot, newSeqLen)
+		} else {
+			e.dflashGPU.ResetSlotContext(slot)
+		}
+		return
+	}
+	if newSeqLen == cur || len(e.msSpecSlots) == 0 {
+		return
+	}
+	// Walk contiguous matching runs belonging to `slot` within [cur, newSeqLen).
+	runStart := -1
+	runPos := -1
+	runLen := 0
+	flush := func() {
+		if runLen > 0 {
+			e.ingestCommittedRunLocked(slot, runStart, runPos, runLen)
+			runStart = -1
+			runPos = -1
+			runLen = 0
+		}
+	}
+	for i, s := range e.msSpecSlots {
+		p := e.msSpecPos[i]
+		if s == slot && p >= cur && p < newSeqLen {
+			if runLen > 0 && p == runPos+runLen {
+				runLen++
+			} else {
+				flush()
+				runStart = i
+				runPos = p
+				runLen = 1
+			}
+		} else {
+			flush()
+		}
+	}
+	flush()
 }
 
 // PrefillSlotReuse prefills promptIDs into disjoint KV partition `slot`, skipping
@@ -4241,6 +4448,16 @@ func (e *MetalEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, ove
 	} else {
 		e.slotSeqLens[slot] = 0
 	}
+	e.syncSlotDFlashPrefixLocked(slot, off)
+	wantMSTaps := e.msDFlashEnabledLocked() && e.eng.dTaps != nil
+	if wantMSTaps {
+		e.eng.captureTaps = 1
+		defer func() { e.eng.captureTaps = 0 }()
+	}
+	dfWin := 0
+	if wantMSTaps {
+		dfWin = e.dflashGPU.ContextWindow()
+	}
 
 	maxHead := metalMaxBatch
 	if e.eng.useTuned == 0 && maxHead > 8 {
@@ -4266,7 +4483,13 @@ func (e *MetalEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, ove
 		var cerr *C.char
 		if C.gm_verify_batch_slot(e.eng, C.int(slot), C.int(off), &cTokens[0], C.int(batchLen), hl, &cPreds[0], &cerr) != 0 {
 			e.slotSeqLens[slot] = 0
+			if wantMSTaps {
+				e.dflashGPU.ResetSlotContext(slot)
+			}
 			return 0, takeCErr(cerr)
+		}
+		if wantMSTaps && (dfWin <= 0 || off+batchLen > len(promptIDs)-dfWin) {
+			e.ingestCommittedRunLocked(slot, 0, off, batchLen)
 		}
 		off += batchLen
 		e.slotSeqLens[slot] = off
@@ -4317,12 +4540,20 @@ func (e *MetalEngine) StepBatchSlots(slots []int, tokenIDs []int) ([]int, error)
 		cToks[i] = C.int(tok)
 	}
 	e.clearSingleLocked()
+	wantMSTaps := e.msDFlashEnabledLocked() && e.eng.dTaps != nil
+	if wantMSTaps {
+		e.eng.captureTaps = 1
+		defer func() { e.eng.captureTaps = 0 }()
+	}
 	var cerr *C.char
 	if C.gm_step_slots(e.eng, &cSlots[0], &cPos[0], &cToks[0], C.int(len(slots)), &cPreds[0], &cerr) != 0 {
 		return nil, takeCErr(cerr)
 	}
 	out := make([]int, len(slots))
 	for i, s := range slots {
+		if wantMSTaps {
+			e.ingestCommittedRunLocked(s, i, e.slotSeqLens[s], 1)
+		}
 		e.slotSeqLens[s]++
 		out[i] = int(cPreds[i])
 	}
@@ -4377,9 +4608,21 @@ func (e *MetalEngine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 		cToks[i] = C.int(tok)
 	}
 	e.clearSingleLocked()
+	wantMSTaps := e.msDFlashEnabledLocked() && e.eng.dTaps != nil
+	if wantMSTaps {
+		e.eng.captureTaps = 1
+		defer func() { e.eng.captureTaps = 0 }()
+	}
 	var cerr *C.char
 	if C.gm_step_slots(e.eng, &cSlots[0], &cPos[0], &cToks[0], C.int(n), &cPreds[0], &cerr) != 0 {
 		return nil, takeCErr(cerr)
+	}
+	if wantMSTaps {
+		e.msSpecSlots = append(e.msSpecSlots[:0], slots...)
+		e.msSpecPos = append(e.msSpecPos[:0], positions...)
+	} else {
+		e.msSpecSlots = e.msSpecSlots[:0]
+		e.msSpecPos = e.msSpecPos[:0]
 	}
 	out := make([]int, n)
 	for i := 0; i < n; i++ {
@@ -4497,9 +4740,26 @@ func (e *MetalEngine) StepMixedBatchSlots(slots, positions, tokenIDs, logitRows 
 		cPredPtr = &cPreds[0]
 	}
 	e.clearSingleLocked()
+	wantMSTaps := e.msDFlashEnabledLocked() && e.eng.dTaps != nil
+	if wantMSTaps {
+		e.eng.captureTaps = 1
+		defer func() { e.eng.captureTaps = 0 }()
+	}
 	var cerr *C.char
 	if C.gm_step_slots_mixed(e.eng, &cSlots[0], &cPos[0], &cToks[0], C.int(n), cLogitPtr, C.int(numL), cPredPtr, &cerr) != 0 {
 		return nil, takeCErr(cerr)
+	}
+	if wantMSTaps {
+		runStart, runSlot, runPos, runLen := 0, slots[0], positions[0], 1
+		for i := 1; i < n; i++ {
+			if slots[i] == runSlot && positions[i] == runPos+runLen {
+				runLen++
+			} else {
+				e.ingestCommittedRunLocked(runSlot, runStart, runPos, runLen)
+				runStart, runSlot, runPos, runLen = i, slots[i], positions[i], 1
+			}
+		}
+		e.ingestCommittedRunLocked(runSlot, runStart, runPos, runLen)
 	}
 	if numL == 0 {
 		return nil, nil
@@ -4540,6 +4800,11 @@ func (e *MetalEngine) CopySlotPrefix(dstSlot, srcSlot, prefixLen int) error {
 		return takeCErr(cerr)
 	}
 	e.slotSeqLens[dstSlot] = prefixLen
+	if e.msDFlashEnabledLocked() && srcSlot < e.dflashGPU.MaxSlots() && dstSlot < e.dflashGPU.MaxSlots() {
+		if err := e.dflashGPU.CopySlotContext(dstSlot, srcSlot, prefixLen); err != nil {
+			e.dflashGPU.ResetSlotContext(dstSlot)
+		}
+	}
 	return nil
 }
 
@@ -4585,10 +4850,25 @@ func (e *MetalEngine) AttachDFlash2GPU(d *RealDFlash2Drafter, mode string) error
 	if e.dflashGPU != nil {
 		e.dflashGPU.Close()
 	}
+	if e.msDFlashAnchors != nil {
+		C.gm_release(e.msDFlashAnchors)
+		e.msDFlashAnchors = nil
+	}
+	e.msDFlashReady = false
+	e.msDFlash = nil
 	eng.SetMask(mask)
 	e.dflashGPU = eng
 	e.dflashMask = mask
 	e.drafter = d
+	if e.eng.maxBatchSlots > 1 && os.Getenv("EOS_MULTISLOT_DFLASH") != "0" && os.Getenv("EOS_DFLASH2_NO_MULTISLOT") != "1" {
+		if err := eng.EnableMultiSlot(int(e.eng.maxBatchSlots)); err == nil {
+			if _, tapErr := e.configureTaps(d); tapErr == nil {
+				e.eng.captureTaps = 0
+				e.msDFlash = d
+				e.msDFlashReady = true
+			}
+		}
+	}
 	e.stats.DFlashMode = "metal-gpu"
 	e.stats.GPUUsedMiB += float64(eng.MetalBytes()) / (1024 * 1024)
 	return nil
@@ -5258,6 +5538,12 @@ func (e *MetalEngine) Close() error {
 		e.dflashGPU.Close()
 		e.dflashGPU = nil
 	}
+	if e.msDFlashAnchors != nil {
+		C.gm_release(e.msDFlashAnchors)
+		e.msDFlashAnchors = nil
+	}
+	e.msDFlashReady = false
+	e.msDFlash = nil
 	if e.eng != nil {
 		C.gm_destroy(e.eng)
 		e.eng = nil

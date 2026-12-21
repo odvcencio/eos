@@ -83,6 +83,7 @@ type serveBatcher struct {
 	seqSetter    seqLenSetter
 	mixedEng     museglimmer.MixedBatchEngine
 	copier       museglimmer.SlotPrefixCopier
+	msDFlash     museglimmer.MultiSlotDrafterEngine
 	prefillChunk int
 	slotPrefixes *museglimmer.SlotPrefixTable
 	drafter      museglimmer.TokenDrafter
@@ -107,6 +108,7 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 	var ss seqLenSetter
 	var me museglimmer.MixedBatchEngine
 	var cp museglimmer.SlotPrefixCopier
+	var msd museglimmer.MultiSlotDrafterEngine
 	var prefillChunk int
 	var sp *museglimmer.SlotPrefixTable
 	if b, ok := eng.(museglimmer.BatchEngine); ok && b.MaxBatchSlots() > 0 {
@@ -131,6 +133,9 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 		}
 		if c, ok := eng.(museglimmer.SlotPrefixCopier); ok && os.Getenv("EOS_PREFIX_BLIT") != "0" {
 			cp = c
+		}
+		if d, ok := eng.(museglimmer.MultiSlotDrafterEngine); ok && se != nil && os.Getenv("EOS_MULTISLOT_DFLASH") != "0" {
+			msd = d
 		}
 		if r, ok := eng.(slotReusePrefiller); ok {
 			re = r
@@ -157,6 +162,7 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 		seqSetter:    ss,
 		mixedEng:     me,
 		copier:       cp,
+		msDFlash:     msd,
 		prefillChunk: prefillChunk,
 		slotPrefixes: sp,
 		drafter:      drafter,
@@ -185,6 +191,7 @@ func (s *serveBatcher) stats() map[string]any {
 		"continuous_batching": s.batchEng != nil,
 		"chunked_prefill":     s.mixedEng != nil,
 		"prefix_blit":         s.copier != nil,
+		"multislot_dflash":    s.msDFlash != nil && s.msDFlash.MultiSlotDFlashReady(),
 		"dflash_attached":     s.drafter != nil,
 	}
 }
@@ -971,6 +978,8 @@ func (s *serveBatcher) loop() {
 			slideCap, fullCap := s.slotCaps()
 			drafts := make([]specSlotDraft, len(active))
 			hasDraft := false
+			var dfIdx, dfSlots, dfAnchors []int
+			dfReady := s.msDFlash != nil && s.msDFlash.MultiSlotDFlashReady()
 			for i, a := range active {
 				var draft []int
 				rem := a.req.maxTokens - len(a.gen)
@@ -981,12 +990,39 @@ func (s *serveBatcher) loop() {
 					if len(draft) > 0 {
 						hasDraft = true
 					}
+					if dfReady && len(draft) < 2 {
+						dfIdx = append(dfIdx, i)
+						dfSlots = append(dfSlots, a.slot)
+						dfAnchors = append(dfAnchors, a.lastTok)
+					}
 				}
 				drafts[i] = specSlotDraft{
 					Slot:      a.slot,
 					AnchorTok: a.lastTok,
 					Draft:     draft,
 					BasePos:   a.seqLen,
+				}
+			}
+			if len(dfSlots) > 0 {
+				perSlotMax := min(3, (16/len(dfSlots))-1)
+				if perSlotMax > 0 {
+					if dfDrafts, err := s.msDFlash.DraftMultiSlot(dfSlots, dfAnchors, perSlotMax); err == nil {
+						for j, origIdx := range dfIdx {
+							if j >= len(dfDrafts) || len(dfDrafts[j]) == 0 {
+								continue
+							}
+							a := active[origIdx]
+							rem := a.req.maxTokens - len(a.gen)
+							cand := dfDrafts[j]
+							if len(cand) > rem-1 {
+								cand = cand[:rem-1]
+							}
+							if len(cand) > len(drafts[origIdx].Draft) {
+								drafts[origIdx].Draft = cand
+								hasDraft = true
+							}
+						}
+					}
 				}
 			}
 			if hasDraft {
@@ -1023,6 +1059,9 @@ func (s *serveBatcher) loop() {
 						}
 						if a.stopSet[tok] || len(a.gen) >= a.req.maxTokens || a.req.cancelled() {
 							committedKVLen := a.seqLen + k + 1
+							if s.msDFlash != nil {
+								s.msDFlash.CommitMultiSlotDraft(a.slot, committedKVLen)
+							}
 							s.specEng.SetSlotSeqLen(a.slot, committedKVLen)
 							s.activeSlots.Add(-1)
 							if s.slotPrefixes != nil && len(a.req.overrides) == 0 {
@@ -1048,6 +1087,9 @@ func (s *serveBatcher) loop() {
 					a.seqLen = o.NewSeqLen
 					a.lastTok = o.NextAnchor
 					a.history = append(a.history, o.Emitted...)
+					if s.msDFlash != nil {
+						s.msDFlash.CommitMultiSlotDraft(a.slot, a.seqLen)
+					}
 					s.specEng.SetSlotSeqLen(a.slot, a.seqLen)
 					keep = append(keep, a)
 				}

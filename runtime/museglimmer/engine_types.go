@@ -52,6 +52,15 @@ type SlotPrefixCopier interface {
 	CopySlotPrefix(dstSlot, srcSlot, prefixLen int) error
 }
 
+// MultiSlotDrafterEngine is optionally implemented by GPU engines whose attached
+// GPU drafter can generate speculative drafts for multiple active serving slots
+// in a single batched pass and commit accepted tap rows after verification.
+type MultiSlotDrafterEngine interface {
+	MultiSlotDFlashReady() bool
+	DraftMultiSlot(slots, anchorToks []int, maxDraft int) ([][]int, error)
+	CommitMultiSlotDraft(slot, newSeqLen int)
+}
+
 // DraftTruncater lets a stateful TokenDrafter discard an uncommitted suffix.
 // After a partial match, accepted is the number of tokens to keep from the
 // most recent proposal. It excludes the target's anchor and correction.
