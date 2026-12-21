@@ -64,6 +64,328 @@ type dflash2CUDAStageOpts struct {
 // VRAM when sharing target spill staging buffers, or ~315 MiB standalone) mode.
 // The candidate selector codebooks stay in host RAM (0 VRAM) because only 1
 // predecessor + top-K successor rows are read per drafted token.
+type dfGraphKey struct {
+	blockCount int
+	newTier    int // 0: no new taps, 1: nNew==1, 2: nNew in [2..8], 3: nNew in [9..16]
+	dTaps      uint64
+	tapCapRows int
+}
+
+type dfGraphOps struct {
+	module       uintptr
+	gatherTapsDS uintptr
+	kCacheF16DS  uintptr
+	kNormRoPEDS  uintptr
+	attentionDS  uintptr
+}
+
+const dflash2GraphDSSource = `
+__device__ __forceinline__ unsigned short dfg_f32_to_f16(float x) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+__device__ __forceinline__ float dfg_f16_to_f32(unsigned short h) {
+    float x;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(h));
+    return x;
+}
+
+__device__ __forceinline__ float dfg_warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+// Device-state tap gather: state = [ctxStart, nNew, totalCtx, startRow].
+extern "C" __global__ __launch_bounds__(256) void dflash_gather_taps_ds(
+    float* __restrict__ dst,
+    const float* __restrict__ dTaps,
+    int tapCapRows, int nTaps, int hidden,
+    const int* __restrict__ state)
+{
+    const int nNew = state[1];
+    const int startRow = state[3];
+    const int total = nNew * nTaps * hidden;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int h = idx % hidden;
+    const int tmp = idx / hidden;
+    const int ti = tmp % nTaps;
+    const int r = tmp / nTaps;
+    dst[idx] = dTaps[((size_t)ti * tapCapRows + startRow + r) * hidden + h];
+}
+
+// Device-state wrapper matching dflash_k_norm_rope_cache_f16 bit-for-bit.
+// state = [ctxStart, nNew, totalCtx, startRow].
+extern "C" __global__ __launch_bounds__(128) void dflash_k_norm_rope_cache_f16_ds(
+    const float* __restrict__ kIn,
+    const float* __restrict__ vIn,
+    const float* __restrict__ kNorm,
+    unsigned short* __restrict__ kCache,
+    unsigned short* __restrict__ vCache,
+    int nKV, int headDim, float eps, float ropeTheta,
+    const int* __restrict__ state, int window)
+{
+    const int ctxStart = state[0];
+    const int nNew = state[1];
+    const int kvh = blockIdx.x;
+    const int row = blockIdx.y;
+    if (kvh >= nKV || row >= nNew || headDim <= 0 || headDim > 256 || window <= 0) return;
+    if (row + window < nNew) return;
+
+    const int t = threadIdx.x;
+    const int half = headDim >> 1;
+    const int pos = ctxStart + row;
+    const int slot = pos % window;
+    const size_t inOff = ((size_t)row * nKV + kvh) * headDim;
+    const size_t outOff = ((size_t)slot * nKV + kvh) * headDim;
+    const float* kSrc = kIn + inOff;
+    const float* vSrc = vIn + inOff;
+    unsigned short* kDst = kCache + outOff;
+    unsigned short* vDst = vCache + outOff;
+
+    __shared__ float smK[256];
+    __shared__ float smRed[128];
+
+    float sq = 0.0f;
+    for (int i = t; i < headDim; i += 128) {
+        const float val = kSrc[i];
+        sq = fmaf(val, val, sq);
+    }
+    smRed[t] = sq;
+    __syncthreads();
+    #pragma unroll
+    for (int s = 64; s > 0; s >>= 1) {
+        if (t < s) smRed[t] += smRed[t + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smRed[0] / (float)headDim + eps);
+    for (int i = t; i < headDim; i += 128) {
+        smK[i] = kSrc[i] * inv * kNorm[i];
+    }
+    __syncthreads();
+    for (int i = t; i < half; i += 128) {
+        const float ang = (float)pos * powf(ropeTheta, -(float)i / (float)half);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        const float u = smK[i];
+        const float w = smK[i + half];
+        kDst[i] = dfg_f32_to_f16(cs * u - sn * w);
+        kDst[i + half] = dfg_f32_to_f16(sn * u + cs * w);
+    }
+    for (int i = t; i < headDim; i += 128) {
+        vDst[i] = dfg_f32_to_f16(vSrc[i]);
+    }
+}
+
+// Device-state wrapper matching dflash_k_norm_rope_blk_f32 bit-for-bit.
+// state = [ctxStart, nNew, totalCtx, startRow].
+extern "C" __global__ __launch_bounds__(128) void dflash_k_norm_rope_blk_f32_ds(
+    float* __restrict__ kBlk,
+    const float* __restrict__ kNorm,
+    int nKV, int headDim, float eps, float ropeTheta,
+    const int* __restrict__ state, int batch)
+{
+    const int totalCtx = state[2];
+    const int kvh = blockIdx.x;
+    const int row = blockIdx.y;
+    if (kvh >= nKV || row >= batch || headDim <= 0 || headDim > 256) return;
+
+    const int t = threadIdx.x;
+    const int half = headDim >> 1;
+    const int pos = totalCtx + row;
+    float* kp = kBlk + ((size_t)row * nKV + kvh) * headDim;
+
+    __shared__ float smK[256];
+    __shared__ float smRed[128];
+
+    float sq = 0.0f;
+    for (int i = t; i < headDim; i += 128) {
+        const float val = kp[i];
+        sq = fmaf(val, val, sq);
+    }
+    smRed[t] = sq;
+    __syncthreads();
+    #pragma unroll
+    for (int s = 64; s > 0; s >>= 1) {
+        if (t < s) smRed[t] += smRed[t + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smRed[0] / (float)headDim + eps);
+    for (int i = t; i < headDim; i += 128) {
+        smK[i] = kp[i] * inv * kNorm[i];
+    }
+    __syncthreads();
+    for (int i = t; i < half; i += 128) {
+        const float ang = (float)pos * powf(ropeTheta, -(float)i / (float)half);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        const float u = smK[i];
+        const float w = smK[i + half];
+        kp[i] = cs * u - sn * w;
+        kp[i + half] = sn * u + cs * w;
+    }
+}
+
+// Device-state wrapper matching dflash_noncausal_gqa_ctx_f32 bit-for-bit.
+// state = [ctxStart, nNew, totalCtx, startRow].
+extern "C" __global__ __launch_bounds__(128) void dflash_noncausal_gqa_ctx_f32_ds(
+    const float* __restrict__ q,
+    const unsigned short* __restrict__ kCache,
+    const unsigned short* __restrict__ vCache,
+    const float* __restrict__ kBlk,
+    const float* __restrict__ vBlk,
+    const float* __restrict__ qNorm,
+    float* __restrict__ out,
+    int nQ, int nKV, int headDim, float eps, float ropeTheta,
+    const int* __restrict__ state, int window, int batch)
+{
+    const int totalCtx = state[2];
+    const int head = blockIdx.x;
+    const int qRow = blockIdx.y;
+    if (head >= nQ || qRow >= batch || batch <= 0 || batch > 16 || headDim <= 0 || headDim > 256 || window <= 0) return;
+
+    const int group = nQ / nKV;
+    const int kvHead = head / group;
+    const int half = headDim >> 1;
+    const int t = threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int qPos = totalCtx + qRow;
+    const float scale = rsqrtf((float)headDim);
+
+    __shared__ float smQ[256];
+    __shared__ float smRed[4];
+
+    const float* qSrc = q + ((size_t)qRow * nQ + head) * headDim;
+    float qSq = 0.0f;
+    for (int i = t; i < headDim; i += 128) {
+        const float val = qSrc[i];
+        qSq = fmaf(val, val, qSq);
+    }
+    qSq = dfg_warp_sum(qSq);
+    if (lane == 0) smRed[warp] = qSq;
+    __syncthreads();
+    if (t == 0) smRed[0] = rsqrtf((smRed[0] + smRed[1] + smRed[2] + smRed[3]) / (float)headDim + eps);
+    __syncthreads();
+    const float qInv = smRed[0];
+    for (int i = t; i < headDim; i += 128) {
+        smQ[i] = qSrc[i] * qInv * qNorm[i];
+    }
+    __syncthreads();
+    for (int i = t; i < half; i += 128) {
+        const float ang = (float)qPos * powf(ropeTheta, -(float)i / (float)half);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        const float u = smQ[i];
+        const float w = smQ[i + half];
+        smQ[i] = cs * u - sn * w;
+        smQ[i + half] = sn * u + cs * w;
+    }
+    __syncthreads();
+
+    float m = -3.402823466e+38f;
+    float l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    const bool has0 = (t < headDim);
+    const bool has1 = (t + 128 < headDim);
+
+    const int activeCtx = min(totalCtx, window);
+    const int startPos = totalCtx - activeCtx;
+    for (int p = startPos; p < totalCtx; p++) {
+        if (qPos - p >= window) continue;
+        const int slot = p % window;
+        const size_t kvOff = ((size_t)slot * nKV + kvHead) * headDim;
+        const unsigned short* kPtr = kCache + kvOff;
+        const unsigned short* vPtr = vCache + kvOff;
+        float dot = 0.0f;
+        if (has0) dot = fmaf(smQ[t], dfg_f16_to_f32(kPtr[t]), dot);
+        if (has1) dot = fmaf(smQ[t + 128], dfg_f16_to_f32(kPtr[t + 128]), dot);
+        dot = dfg_warp_sum(dot);
+        if (lane == 0) smRed[warp] = dot;
+        __syncthreads();
+        const float sc = (smRed[0] + smRed[1] + smRed[2] + smRed[3]) * scale;
+        const float newM = fmaxf(m, sc);
+        const float alpha = expf(m - newM);
+        const float beta = expf(sc - newM);
+        l = l * alpha + beta;
+        if (has0) acc0 = fmaf(acc0, alpha, beta * dfg_f16_to_f32(vPtr[t]));
+        if (has1) acc1 = fmaf(acc1, alpha, beta * dfg_f16_to_f32(vPtr[t + 128]));
+        m = newM;
+        __syncthreads();
+    }
+
+    for (int kb = 0; kb < batch; kb++) {
+        const size_t kvOff = ((size_t)kb * nKV + kvHead) * headDim;
+        const float* kPtr = kBlk + kvOff;
+        const float* vPtr = vBlk + kvOff;
+        float dot = 0.0f;
+        if (has0) dot = fmaf(smQ[t], kPtr[t], dot);
+        if (has1) dot = fmaf(smQ[t + 128], kPtr[t + 128], dot);
+        dot = dfg_warp_sum(dot);
+        if (lane == 0) smRed[warp] = dot;
+        __syncthreads();
+        const float sc = (smRed[0] + smRed[1] + smRed[2] + smRed[3]) * scale;
+        const float newM = fmaxf(m, sc);
+        const float alpha = expf(m - newM);
+        const float beta = expf(sc - newM);
+        l = l * alpha + beta;
+        if (has0) acc0 = fmaf(acc0, alpha, beta * vPtr[t]);
+        if (has1) acc1 = fmaf(acc1, alpha, beta * vPtr[t + 128]);
+        m = newM;
+        __syncthreads();
+    }
+
+    const float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float* dst = out + ((size_t)qRow * nQ + head) * headDim;
+    if (has0) dst[t] = acc0 * invL;
+    if (has1) dst[t + 128] = acc1 * invL;
+}
+`
+
+func compileDFlash2GraphOps(d nvfp4Driver, info CUDAHardwareInfo) (*dfGraphOps, error) {
+	ptx, err := compileNVRTCSourceToPTX(dflash2GraphDSSource, "dflash2_graph_ds.cu", info.SMMajor, info.SMMinor)
+	if err != nil {
+		return nil, err
+	}
+	o := &dfGraphOps{}
+	if err := cudaErr("cuModuleLoadData(dflash2_graph_ds)", d.load(&o.module, unsafe.Pointer(&ptx[0]))); err != nil {
+		return nil, err
+	}
+	runtime.KeepAlive(ptx)
+	for _, spec := range []struct {
+		n string
+		p *uintptr
+	}{
+		{"dflash_gather_taps_ds", &o.gatherTapsDS},
+		{"dflash_k_norm_rope_cache_f16_ds", &o.kCacheF16DS},
+		{"dflash_k_norm_rope_blk_f32_ds", &o.kNormRoPEDS},
+		{"dflash_noncausal_gqa_ctx_f32_ds", &o.attentionDS},
+	} {
+		name := append([]byte(spec.n), 0)
+		if err := cudaErr("cuModuleGetFunction("+spec.n+")", d.fn(spec.p, o.module, &name[0])); err != nil {
+			o.close(d)
+			return nil, err
+		}
+		runtime.KeepAlive(name)
+	}
+	return o, nil
+}
+
+func (o *dfGraphOps) close(d nvfp4Driver) {
+	if o == nil {
+		return
+	}
+	if o.module != 0 && d.unload != nil {
+		_ = d.unload(o.module)
+		o.module = 0
+	}
+}
+
 type dflash2CUDAEngine struct {
 	ops           *dflash2CUDAOps
 	d             nvfp4Driver
@@ -134,6 +456,19 @@ type dflash2CUDAEngine struct {
 
 	gpuBytes    uint64
 	pinnedBytes uint64
+
+	// Per-(blockCount, hasNewTaps tier, dTaps) CUDA Graph capture for resident GPU mode.
+	graphEnabled    bool
+	graphOps        *dfGraphOps
+	graphStream     uintptr
+	ownsGraphStream bool
+	dDraftState     uint64 // int32[4]: [ctxStart, nNew, totalCtx, startRow]
+	draftStateHost  [4]int32
+	graphs          map[dfGraphKey]uintptr
+	graphHits       uint64
+	graphCaptures   uint64
+	smMajor         int
+	smMinor         int
 }
 
 func dfAlign256(n int) int { return (n + 255) &^ 255 }
@@ -632,6 +967,38 @@ func newDFlash2CUDAEngineWithStage(d nvfp4Driver, info CUDAHardwareInfo, drafter
 	g.zHost = make([]float32, max(1, g.rank)*B)
 	g.topVHost = make([]float32, B*g.topK)
 	g.topIHost = make([]int32, B*g.topK)
+	g.smMajor = info.SMMajor
+	g.smMinor = info.SMMinor
+	if g.mode == "gpu" && g.d.hasGraphs && os.Getenv("EOS_DFLASH2_NO_GRAPH") != "1" {
+		if gops, gerr := compileDFlash2GraphOps(g.d, info); gerr == nil {
+			var statePtr uint64
+			if aerr := g.allocDev(&statePtr, 256); aerr == nil {
+				gs := g.stream
+				ownsGS := false
+				if gs == 0 {
+					if err := cudaErr("dflash2 graph stream", g.d.streamCreate(&gs, cuStreamNonBlocking)); err != nil {
+						gs = 0
+					} else {
+						ownsGS = true
+					}
+				}
+				if gs != 0 {
+					g.graphOps = gops
+					g.dDraftState = statePtr
+					g.graphStream = gs
+					g.ownsGraphStream = ownsGS
+					g.graphs = make(map[dfGraphKey]uintptr)
+					g.graphEnabled = true
+				} else {
+					_ = g.d.free(statePtr)
+					g.gpuBytes -= 256
+					gops.close(g.d)
+				}
+			} else {
+				gops.close(g.d)
+			}
+		}
+	}
 	return g, nil
 }
 
@@ -687,6 +1054,9 @@ func (g *dflash2CUDAEngine) destroyAsyncStage() {
 func (g *dflash2CUDAEngine) activeStream() uintptr {
 	if g.asyncStage {
 		return g.computeStream
+	}
+	if g.graphEnabled && g.graphStream != 0 {
+		return g.graphStream
 	}
 	return g.stream
 }
@@ -1308,6 +1678,9 @@ func (g *dflash2CUDAEngine) DraftBatchWithDeviceTaps(anchor, mask []float32, dTa
 		startRow += prefix
 		nNewRows = g.maxIngest
 	}
+	if g.canUseDraftGraph(nNewRows) {
+		return g.draftBatchGraph(anchor, mask, dTaps, tapCapRows, startRow, nNewRows, nil, prevTok, maxDraft, outputMultiplier, softcap)
+	}
 	return g.draftBatchInner(anchor, mask, nNewRows, func(stageBase uint64, preStaged bool) (int, error) {
 		return g.projectContextDeviceWithBase(dTaps, tapCapRows, startRow, nNewRows, stageBase, preStaged)
 	}, prevTok, maxDraft, outputMultiplier, softcap)
@@ -1324,9 +1697,442 @@ func (g *dflash2CUDAEngine) DraftBatchWithContext(anchor, mask []float32, newTap
 		}
 		newTaps = newTaps[len(newTaps)-g.maxIngest:]
 	}
+	if g.canUseDraftGraph(len(newTaps)) {
+		return g.draftBatchGraph(anchor, mask, 0, 0, 0, len(newTaps), newTaps, prevTok, maxDraft, outputMultiplier, softcap)
+	}
 	return g.draftBatchInner(anchor, mask, len(newTaps), func(stageBase uint64, preStaged bool) (int, error) {
 		return g.projectContextRowsWithBase(newTaps, stageBase, preStaged)
 	}, prevTok, maxDraft, outputMultiplier, softcap)
+}
+
+func (g *dflash2CUDAEngine) canUseDraftGraph(nNew int) bool {
+	return g.graphEnabled && g.mode == "gpu" && g.graphStream != 0 && g.graphOps != nil &&
+		g.dDraftState != 0 && nNew >= 0 && nNew <= g.maxIngest &&
+		os.Getenv("EOS_DFLASH2_NO_GRAPH") != "1"
+}
+
+func dfNewTapTier(nNew int) (tier int, capBatch int) {
+	switch {
+	case nNew <= 0:
+		return 0, 0
+	case nNew == 1:
+		return 1, 1
+	case nNew <= 8:
+		return 2, 8
+	default:
+		return 3, 16
+	}
+}
+
+func (g *dflash2CUDAEngine) launchOnStream(st uintptr, k uintptr, gx, gy, gz, threads uint32, params ...unsafe.Pointer) error {
+	err := cudaErr("dflash2 graph launch", g.d.launch(k, gx, gy, gz, threads, 1, 1, 0, st, &params[0], 0))
+	runtime.KeepAlive(params)
+	return err
+}
+
+func (g *dflash2CUDAEngine) captureDraftGraph(key dfGraphKey, capBatch, count int) (uintptr, error) {
+	st := g.graphStream
+	B := count + 1
+	if err := cudaErr("dflash2 beginCapture", g.d.beginCapture(st, 1)); err != nil {
+		return 0, err
+	}
+	capErr := func() error {
+		h32, qd32 := int32(g.hidden), int32(g.qDim)
+		nq32, nkv32, hd32 := int32(g.nQ), int32(g.nKV), int32(g.headDim)
+		b32, c32, one32 := int32(B), int32(count), int32(1)
+		cg32, ck32, zero32 := int32(g.convG), int32(g.convK), int32(0)
+		win32 := int32(g.ctxWindow)
+		eps, theta := g.eps, g.theta
+		bh32 := int32(B * g.hidden)
+		bi32 := int32(B * g.inter)
+		convOutDim32 := int32(g.convOutDim)
+
+		launchNVFP4St := func(w dfCUDAWeightNVFP4, x, out uint64, rows, cols, batch int) error {
+			r32, cc32, bb32 := int32(rows), int32(cols), int32(batch)
+			s2 := w.scale2
+			if !g.forceFP32 && g.ops.smMajor >= 8 && g.ops.nvfp4A16 != 0 && batch >= 2 && cols%16 == 0 {
+				return g.launchOnStream(st, g.ops.nvfp4A16, uint32((rows+63)/64), uint32((batch+15)/16), 1, 128,
+					unsafe.Pointer(&w.codes), unsafe.Pointer(&w.scales), unsafe.Pointer(&s2),
+					unsafe.Pointer(&x), unsafe.Pointer(&out),
+					unsafe.Pointer(&r32), unsafe.Pointer(&cc32), unsafe.Pointer(&bb32))
+			}
+			return g.launchOnStream(st, g.ops.nvfp4, uint32((rows+3)/4), 1, 1, 128,
+				unsafe.Pointer(&w.codes), unsafe.Pointer(&w.scales), unsafe.Pointer(&s2),
+				unsafe.Pointer(&x), unsafe.Pointer(&out),
+				unsafe.Pointer(&r32), unsafe.Pointer(&cc32), unsafe.Pointer(&bb32))
+		}
+
+		// 1. Optional device tap gather + FC + hiddenNorm.
+		if capBatch > 0 {
+			nTaps := len(g.targetIDs)
+			concatCols := nTaps * g.hidden
+			if key.dTaps != 0 {
+				tapCap32, nTaps32 := int32(key.tapCapRows), int32(nTaps)
+				total := capBatch * concatCols
+				if err := g.launchOnStream(st, g.graphOps.gatherTapsDS, uint32((total+255)/256), 1, 1, 256,
+					unsafe.Pointer(&g.dConcat), unsafe.Pointer(&key.dTaps),
+					unsafe.Pointer(&tapCap32), unsafe.Pointer(&nTaps32), unsafe.Pointer(&h32),
+					unsafe.Pointer(&g.dDraftState)); err != nil {
+					return err
+				}
+			}
+			if err := launchNVFP4St(g.fc, g.dConcat, g.dContext, g.hidden, concatCols, capBatch); err != nil {
+				return err
+			}
+			if g.hiddenNorm != 0 {
+				cb32 := int32(capBatch)
+				if err := g.launchOnStream(st, g.ops.rmsnorm, uint32(capBatch), 1, 1, 256,
+					unsafe.Pointer(&g.dContext), unsafe.Pointer(&g.hiddenNorm), unsafe.Pointer(&g.dContext),
+					unsafe.Pointer(&h32), unsafe.Pointer(&eps), unsafe.Pointer(&cb32)); err != nil {
+					return err
+				}
+			}
+		}
+
+		// 2. All DFlash-2 layers.
+		for li := range g.layers {
+			l := &g.layers[li]
+			if capBatch > 0 {
+				if err := launchNVFP4St(l.k, g.dContext, g.dKNew, g.kvDim, g.hidden, capBatch); err != nil {
+					return err
+				}
+				if err := launchNVFP4St(l.v, g.dContext, g.dVNew, g.kvDim, g.hidden, capBatch); err != nil {
+					return err
+				}
+				if err := g.launchOnStream(st, g.graphOps.kCacheF16DS, uint32(g.nKV), uint32(capBatch), 1, 128,
+					unsafe.Pointer(&g.dKNew), unsafe.Pointer(&g.dVNew), unsafe.Pointer(&l.kNorm),
+					unsafe.Pointer(&l.kCache), unsafe.Pointer(&l.vCache),
+					unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32), unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+					unsafe.Pointer(&g.dDraftState), unsafe.Pointer(&win32)); err != nil {
+					return err
+				}
+			}
+
+			// Attention branch
+			if err := g.launchOnStream(st, g.ops.rmsnorm, uint32(B), 1, 1, 256,
+				unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&l.inputNorm), unsafe.Pointer(&g.dNormY),
+				unsafe.Pointer(&h32), unsafe.Pointer(&eps), unsafe.Pointer(&b32)); err != nil {
+				return err
+			}
+			attnIn := g.dNormY
+			if l.attnConvBase != 0 {
+				if err := g.launchOnStream(st, g.ops.bf16, uint32((g.convOutDim+3)/4), 1, 1, 128,
+					unsafe.Pointer(&l.attnConvProj.ptr), unsafe.Pointer(&g.dNormY), unsafe.Pointer(&g.dDelta),
+					unsafe.Pointer(&convOutDim32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+					return err
+				}
+				if err := g.launchOnStream(st, g.ops.conv, uint32((B*g.hidden+127)/128), 1, 1, 128,
+					unsafe.Pointer(&g.dNormY), unsafe.Pointer(&l.attnConvBase), unsafe.Pointer(&g.dDelta),
+					unsafe.Pointer(&g.dConvOut), unsafe.Pointer(&h32), unsafe.Pointer(&cg32), unsafe.Pointer(&ck32),
+					unsafe.Pointer(&zero32), unsafe.Pointer(&b32)); err != nil {
+					return err
+				}
+				attnIn = g.dConvOut
+			}
+			if err := launchNVFP4St(l.q, attnIn, g.dQ, g.qDim, g.hidden, B); err != nil {
+				return err
+			}
+			if err := launchNVFP4St(l.k, attnIn, g.dK, g.kvDim, g.hidden, B); err != nil {
+				return err
+			}
+			if err := launchNVFP4St(l.v, attnIn, g.dV, g.kvDim, g.hidden, B); err != nil {
+				return err
+			}
+			if err := g.launchOnStream(st, g.graphOps.kNormRoPEDS, uint32(g.nKV), uint32(B), 1, 128,
+				unsafe.Pointer(&g.dK), unsafe.Pointer(&l.kNorm),
+				unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32), unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+				unsafe.Pointer(&g.dDraftState), unsafe.Pointer(&b32)); err != nil {
+				return err
+			}
+			if err := g.launchOnStream(st, g.graphOps.attentionDS, uint32(g.nQ), uint32(B), 1, 128,
+				unsafe.Pointer(&g.dQ), unsafe.Pointer(&l.kCache), unsafe.Pointer(&l.vCache),
+				unsafe.Pointer(&g.dK), unsafe.Pointer(&g.dV), unsafe.Pointer(&l.qNorm),
+				unsafe.Pointer(&g.dAttn),
+				unsafe.Pointer(&nq32), unsafe.Pointer(&nkv32), unsafe.Pointer(&hd32),
+				unsafe.Pointer(&eps), unsafe.Pointer(&theta),
+				unsafe.Pointer(&g.dDraftState), unsafe.Pointer(&win32), unsafe.Pointer(&b32)); err != nil {
+				return err
+			}
+			if err := launchNVFP4St(l.o, g.dAttn, g.dO, g.hidden, g.qDim, B); err != nil {
+				return err
+			}
+			attnOut := g.dO
+			if l.attnConvBase != 0 {
+				if err := g.launchOnStream(st, g.ops.conv, uint32((B*g.hidden+127)/128), 1, 1, 128,
+					unsafe.Pointer(&g.dO), unsafe.Pointer(&l.attnConvBase), unsafe.Pointer(&g.dDelta),
+					unsafe.Pointer(&g.dConvOut), unsafe.Pointer(&h32), unsafe.Pointer(&cg32), unsafe.Pointer(&ck32),
+					unsafe.Pointer(&one32), unsafe.Pointer(&b32)); err != nil {
+					return err
+				}
+				attnOut = g.dConvOut
+			}
+			if err := g.launchOnStream(st, g.ops.residual, uint32((B*g.hidden+127)/128), 1, 1, 128,
+				unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&attnOut), unsafe.Pointer(&bh32)); err != nil {
+				return err
+			}
+
+			// MLP branch
+			if err := g.launchOnStream(st, g.ops.rmsnorm, uint32(B), 1, 1, 256,
+				unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&l.postNorm), unsafe.Pointer(&g.dNormY),
+				unsafe.Pointer(&h32), unsafe.Pointer(&eps), unsafe.Pointer(&b32)); err != nil {
+				return err
+			}
+			mlpIn := g.dNormY
+			if l.mlpConvBase != 0 {
+				if err := g.launchOnStream(st, g.ops.bf16, uint32((g.convOutDim+3)/4), 1, 1, 128,
+					unsafe.Pointer(&l.mlpConvProj.ptr), unsafe.Pointer(&g.dNormY), unsafe.Pointer(&g.dDelta),
+					unsafe.Pointer(&convOutDim32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+					return err
+				}
+				if err := g.launchOnStream(st, g.ops.conv, uint32((B*g.hidden+127)/128), 1, 1, 128,
+					unsafe.Pointer(&g.dNormY), unsafe.Pointer(&l.mlpConvBase), unsafe.Pointer(&g.dDelta),
+					unsafe.Pointer(&g.dConvOut), unsafe.Pointer(&h32), unsafe.Pointer(&cg32), unsafe.Pointer(&ck32),
+					unsafe.Pointer(&zero32), unsafe.Pointer(&b32)); err != nil {
+					return err
+				}
+				mlpIn = g.dConvOut
+			}
+			if err := launchNVFP4St(l.gate, mlpIn, g.dGate, g.inter, g.hidden, B); err != nil {
+				return err
+			}
+			if err := launchNVFP4St(l.up, mlpIn, g.dUp, g.inter, g.hidden, B); err != nil {
+				return err
+			}
+			if err := g.launchOnStream(st, g.ops.swiglu, uint32((B*g.inter+127)/128), 1, 1, 128,
+				unsafe.Pointer(&g.dGate), unsafe.Pointer(&g.dUp), unsafe.Pointer(&bi32)); err != nil {
+				return err
+			}
+			if err := launchNVFP4St(l.down, g.dGate, g.dDown, g.hidden, g.inter, B); err != nil {
+				return err
+			}
+			mlpOut := g.dDown
+			if l.mlpConvBase != 0 {
+				if err := g.launchOnStream(st, g.ops.conv, uint32((B*g.hidden+127)/128), 1, 1, 128,
+					unsafe.Pointer(&g.dDown), unsafe.Pointer(&l.mlpConvBase), unsafe.Pointer(&g.dDelta),
+					unsafe.Pointer(&g.dConvOut), unsafe.Pointer(&h32), unsafe.Pointer(&cg32), unsafe.Pointer(&ck32),
+					unsafe.Pointer(&one32), unsafe.Pointer(&b32)); err != nil {
+					return err
+				}
+				mlpOut = g.dConvOut
+			}
+			if err := g.launchOnStream(st, g.ops.residual, uint32((B*g.hidden+127)/128), 1, 1, 128,
+				unsafe.Pointer(&g.dBlockX), unsafe.Pointer(&mlpOut), unsafe.Pointer(&bh32)); err != nil {
+				return err
+			}
+		}
+
+		// 3. Final norm.
+		draftRowsPtr := g.dBlockX + uint64(g.hidden*4)
+		if g.normW != 0 {
+			if err := g.launchOnStream(st, g.ops.rmsnorm, uint32(count), 1, 1, 256,
+				unsafe.Pointer(&draftRowsPtr), unsafe.Pointer(&g.normW), unsafe.Pointer(&g.dNormY),
+				unsafe.Pointer(&h32), unsafe.Pointer(&eps), unsafe.Pointer(&c32)); err != nil {
+				return err
+			}
+		} else {
+			ch32 := int32(count * g.hidden)
+			if err := g.launchOnStream(st, g.ops.copy, uint32((count*g.hidden+127)/128), 1, 1, 128,
+				unsafe.Pointer(&g.dNormY), unsafe.Pointer(&draftRowsPtr), unsafe.Pointer(&ch32)); err != nil {
+				return err
+			}
+		}
+
+		// 4. Hidden projection -> dZ.
+		if g.rank > 0 {
+			r32 := int32(g.rank)
+			if err := g.launchOnStream(st, g.ops.bf16, uint32((g.rank+3)/4), 1, 1, 128,
+				unsafe.Pointer(&g.hiddenProj.ptr), unsafe.Pointer(&g.dNormY), unsafe.Pointer(&g.dZ),
+				unsafe.Pointer(&r32), unsafe.Pointer(&h32), unsafe.Pointer(&c32)); err != nil {
+				return err
+			}
+		}
+
+		// 5. LM-head top-K.
+		v32, k32 := int32(g.vocab), int32(g.topK)
+		lmS2 := g.lmDev.scale2
+		lmGrid := g.lmBlocks
+		topkKernel := g.ops.topk1
+		if !g.forceFP32 && g.ops.smMajor >= 8 && g.ops.topk1A16 != 0 && count >= 2 && g.hidden%16 == 0 {
+			topkKernel = g.ops.topk1A16
+			lmGrid = min(g.lmBlocks, max(1, (g.vocab+63)/64))
+		}
+		nb32 := int32(lmGrid)
+		if err := g.launchOnStream(st, topkKernel, uint32(lmGrid), 1, 1, 128,
+			unsafe.Pointer(&g.lmDev.codes), unsafe.Pointer(&g.lmDev.scales), unsafe.Pointer(&lmS2),
+			unsafe.Pointer(&g.dNormY), unsafe.Pointer(&g.dTopS1Vals), unsafe.Pointer(&g.dTopS1IDs),
+			unsafe.Pointer(&v32), unsafe.Pointer(&h32), unsafe.Pointer(&c32), unsafe.Pointer(&k32)); err != nil {
+			return err
+		}
+		runtime.KeepAlive(qd32)
+		return g.launchOnStream(st, g.ops.topk2, uint32(count), 1, 1, 128,
+			unsafe.Pointer(&g.dTopS1Vals), unsafe.Pointer(&g.dTopS1IDs),
+			unsafe.Pointer(&g.dTopVals), unsafe.Pointer(&g.dTopIDs),
+			unsafe.Pointer(&nb32), unsafe.Pointer(&c32), unsafe.Pointer(&k32))
+	}()
+	var graph uintptr
+	endErr := cudaErr("dflash2 endCapture", g.d.endCapture(st, &graph))
+	if capErr != nil {
+		if graph != 0 {
+			_ = g.d.graphDestroy(graph)
+		}
+		return 0, capErr
+	}
+	if endErr != nil {
+		if graph != 0 {
+			_ = g.d.graphDestroy(graph)
+		}
+		return 0, endErr
+	}
+	var exec uintptr
+	if err := cudaErr("dflash2 graphInst", g.d.graphInst(&exec, graph, 0)); err != nil {
+		_ = g.d.graphDestroy(graph)
+		return 0, err
+	}
+	_ = g.d.graphDestroy(graph)
+	g.graphs[key] = exec
+	g.graphCaptures++
+	return exec, nil
+}
+
+func (g *dflash2CUDAEngine) draftBatchGraph(anchor, mask []float32, dTaps uint64, tapCapRows, startRow, nNew int, newTaps [][][]float32, prevTok, maxDraft int, outputMultiplier, softcap float32) ([]int, error) {
+	if maxDraft <= 0 {
+		return nil, nil
+	}
+	count := min(maxDraft, g.maxBlock-1)
+	if count <= 0 || len(anchor) != g.hidden || len(mask) != g.hidden {
+		return nil, fmt.Errorf("dflash2 cuda: invalid draft geometry (count=%d anchor=%d mask=%d)",
+			count, len(anchor), len(mask))
+	}
+	if prevTok < 0 || prevTok >= g.vocab {
+		return nil, fmt.Errorf("dflash2 cuda: prevTok %d out of range [0,%d)", prevTok, g.vocab)
+	}
+	if nNew > 0 && dTaps != 0 && (tapCapRows <= 0 || startRow < 0 || startRow+nNew > tapCapRows) {
+		return nil, fmt.Errorf("dflash2 cuda: invalid device tap slice [%d:%d] (cap=%d)", startRow, startRow+nNew, tapCapRows)
+	}
+
+	B := count + 1
+	copy(g.blockHost[:g.hidden], anchor)
+	for pos := 1; pos < B; pos++ {
+		copy(g.blockHost[pos*g.hidden:(pos+1)*g.hidden], mask)
+	}
+	tier, capBatch := dfNewTapTier(nNew)
+	key := dfGraphKey{blockCount: count, newTier: tier}
+	if tier > 0 && dTaps != 0 {
+		key.dTaps = dTaps
+		key.tapCapRows = tapCapRows
+	}
+	exec, ok := g.graphs[key]
+	if !ok {
+		var err error
+		exec, err = g.captureDraftGraph(key, capBatch, count)
+		if err != nil {
+			// Fall back cleanly to eager path if capture fails on this driver.
+			return g.draftBatchInner(anchor, mask, nNew, func(stageBase uint64, preStaged bool) (int, error) {
+				if dTaps != 0 {
+					return g.projectContextDeviceWithBase(dTaps, tapCapRows, startRow, nNew, stageBase, preStaged)
+				}
+				return g.projectContextRowsWithBase(newTaps, stageBase, preStaged)
+			}, prevTok, maxDraft, outputMultiplier, softcap)
+		}
+	} else {
+		g.graphHits++
+	}
+
+	st := g.graphStream
+	if err := cudaErr("dflash2 graph blockX htoD", g.d.htoDAsync(g.dBlockX, unsafe.Pointer(&g.blockHost[0]), uintptr(B*g.hidden*4), st)); err != nil {
+		return nil, err
+	}
+	if nNew > 0 && dTaps == 0 {
+		nTaps := len(g.targetIDs)
+		concatCols := nTaps * g.hidden
+		for r, taps := range newTaps {
+			if len(taps) != nTaps {
+				return nil, fmt.Errorf("dflash2 cuda: row %d has %d taps, want %d", r, len(taps), nTaps)
+			}
+			rowOff := r * concatCols
+			for ti, tap := range taps {
+				if len(tap) != g.hidden {
+					return nil, fmt.Errorf("dflash2 cuda: row %d tap %d length %d != %d", r, ti, len(tap), g.hidden)
+				}
+				copy(g.concatHost[rowOff+ti*g.hidden:rowOff+(ti+1)*g.hidden], tap)
+			}
+		}
+		if err := cudaErr("dflash2 graph concat htoD", g.d.htoDAsync(g.dConcat, unsafe.Pointer(&g.concatHost[0]), uintptr(nNew*concatCols*4), st)); err != nil {
+			return nil, err
+		}
+	}
+	ctxStart := g.ctxLen
+	totalCtx := ctxStart + nNew
+	g.draftStateHost = [4]int32{int32(ctxStart), int32(nNew), int32(totalCtx), int32(startRow)}
+	if err := cudaErr("dflash2 graph state htoD", g.d.htoDAsync(g.dDraftState, unsafe.Pointer(&g.draftStateHost[0]), 16, st)); err != nil {
+		return nil, err
+	}
+	if err := cudaErr("dflash2 cuGraphLaunch", g.d.graphLaunch(exec, st)); err != nil {
+		return nil, err
+	}
+	g.ctxLen = totalCtx
+
+	if err := cudaErr("dflash2 graph sync", g.d.streamSync(st)); err != nil {
+		return nil, err
+	}
+	if err := cudaErr("dflash2 read topV", g.d.dtoH(unsafe.Pointer(&g.topVHost[0]), g.dTopVals, uintptr(count*g.topK*4))); err != nil {
+		return nil, err
+	}
+	if err := cudaErr("dflash2 read topI", g.d.dtoH(unsafe.Pointer(&g.topIHost[0]), g.dTopIDs, uintptr(count*g.topK*4))); err != nil {
+		return nil, err
+	}
+	if g.rank > 0 {
+		if err := cudaErr("dflash2 read z", g.d.dtoH(unsafe.Pointer(&g.zHost[0]), g.dZ, uintptr(count*g.rank*4))); err != nil {
+			return nil, err
+		}
+	}
+	return g.selectDraftTokensCPU(count, prevTok, outputMultiplier, softcap), nil
+}
+
+func (g *dflash2CUDAEngine) selectDraftTokensCPU(count, prevTok int, outputMultiplier, softcap float32) []int {
+	mult := outputMultiplier
+	if mult == 0 {
+		mult = 1
+	}
+	draft := make([]int, 0, count)
+	prev := prevTok
+	for pos := 0; pos < count; pos++ {
+		bestID, bestScore := -1, float32(math.Inf(-1))
+		var pred []float32
+		var z []float32
+		if g.rank > 0 && len(g.predBook) == g.vocab*g.rank && len(g.succBook) == g.vocab*g.rank {
+			pred = g.predBook[prev*g.rank : (prev+1)*g.rank]
+			z = g.zHost[pos*g.rank : (pos+1)*g.rank]
+		}
+		for j := 0; j < g.topK; j++ {
+			id := int(g.topIHost[pos*g.topK+j])
+			if id < 0 || id >= g.vocab {
+				continue
+			}
+			s := g.topVHost[pos*g.topK+j] * mult
+			if softcap > 0 {
+				s = softcap * float32(math.Tanh(float64(s/softcap)))
+			}
+			if pred != nil {
+				succ := g.succBook[id*g.rank : (id+1)*g.rank]
+				for r := 0; r < g.rank; r++ {
+					s += z[r] * pred[r] * succ[r]
+				}
+			}
+			if math.IsNaN(float64(s)) || math.IsInf(float64(s), 0) {
+				return draft
+			}
+			if s > bestScore {
+				bestID, bestScore = id, s
+			}
+		}
+		if bestID < 0 {
+			break
+		}
+		draft = append(draft, bestID)
+		prev = bestID
+	}
+	return draft
 }
 
 func (g *dflash2CUDAEngine) draftBatchInner(anchor, mask []float32, nNewReq int, prepFC func(stageBase uint64, preStaged bool) (int, error), prevTok, maxDraft int, outputMultiplier, softcap float32) ([]int, error) {
@@ -1760,6 +2566,24 @@ func (g *dflash2CUDAEngine) Close() {
 		st.heap = nil
 	}
 	g.destroyAsyncStage()
+	for k, exec := range g.graphs {
+		if exec != 0 && g.d.graphExecDest != nil {
+			_ = g.d.graphExecDest(exec)
+		}
+		delete(g.graphs, k)
+	}
+	g.graphs = nil
+	if g.ownsGraphStream && g.graphStream != 0 && g.d.streamDestroy != nil {
+		_ = g.d.streamDestroy(g.graphStream)
+	}
+	g.graphStream = 0
+	g.ownsGraphStream = false
+	g.graphEnabled = false
+	free(&g.dDraftState)
+	if g.graphOps != nil {
+		g.graphOps.close(g.d)
+		g.graphOps = nil
+	}
 	free(&g.fc.codes)
 	free(&g.fc.scales)
 	freePin(&g.fcStaged)
