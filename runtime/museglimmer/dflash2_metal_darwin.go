@@ -55,10 +55,12 @@ typedef struct {
     gmd_bf16 hiddenProj;
     gmd_layer* layers;
 
-    void *dLut256, *dXH;
+    void *dLut256, *dXH, *dStageTapsH;
     void *dConcat, *dContext, *dKNew, *dVNew, *dBlockX, *dNormY, *dDelta, *dConvOut, *dKVIn;
     void *dQ, *dK, *dV, *dAttn, *dO, *dGate, *dUp, *dDown, *dZ;
     void *dTopS1V, *dTopS1I, *dTopV, *dTopI;
+    void *pendingCBs[32];
+    int numPendingCBs;
     uint64_t metalBytes;
 } gmd_engine;
 
@@ -231,6 +233,7 @@ static gmd_engine* gmd_init(void* devPtr, void* queuePtr, void* lmCodes, void* l
         if (inter > maxDim) maxDim = inter;
         if (e->qDim > maxDim) maxDim = e->qDim;
         e->dXH = gmd_alloc_buf(dev, (size_t)maxRowB * maxDim * 2, NULL, &e->metalBytes);
+        e->dStageTapsH = gmd_alloc_buf(dev, (size_t)MI * nTaps * hidden * 2, NULL, &e->metalBytes);
 
         for (uint32_t li = 0; li < nLayers; li++) {
             size_t cacheBytes = (size_t)e->ctxWindow * e->kvDim * 2;
@@ -266,9 +269,12 @@ static gmd_engine* gmd_init(void* devPtr, void* queuePtr, void* lmCodes, void* l
     }
 }
 
+static int gmd_wait_ingest(gmd_engine* e, char** errOut);
+
 static void gmd_free(gmd_engine* e) {
     if (!e) return;
     @autoreleasepool {
+        gmd_wait_ingest(e, NULL);
         gmd_release(e->fc.codes); gmd_release(e->fc.scales);
         gmd_release(e->hiddenNorm); gmd_release(e->normW); gmd_release(e->dMask);
         gmd_release(e->hiddenProj.ptr);
@@ -285,13 +291,13 @@ static void gmd_free(gmd_engine* e) {
             }
             free(e->layers);
         }
-        void* bufs[24] = {
-            e->dLut256, e->dXH,
+        void* bufs[25] = {
+            e->dLut256, e->dXH, e->dStageTapsH,
             e->dConcat, e->dContext, e->dKNew, e->dVNew, e->dBlockX, e->dNormY, e->dDelta, e->dConvOut, e->dKVIn,
             e->dQ, e->dK, e->dV, e->dAttn, e->dO, e->dGate, e->dUp, e->dDown, e->dZ,
             e->dTopS1V, e->dTopS1I, e->dTopV, e->dTopI
         };
-        for (int i = 0; i < 24; i++) gmd_release(bufs[i]);
+        for (int i = 0; i < 25; i++) gmd_release(bufs[i]);
         void* pipes[33] = {
             e->pBF16, e->pNVFP4, e->pRMSNorm, e->pConv, e->pResAdd,
             e->pSwiGLU, e->pCopy, e->pGQA, e->pTopK1, e->pTopK2,
@@ -462,10 +468,10 @@ static void gmd_set_mask(gmd_engine* e, const float* mask, uint32_t n) {
     memcpy([(__bridge id<MTLBuffer>)e->dMask contents], mask, (size_t)n * 4);
 }
 
-static void gmd_enc_pack_taps_f16(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t nRows) {
+static void gmd_enc_pack_taps_f16_dst(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void* dTaps, uint32_t capRows, uint32_t startRow, void* dstH, size_t dstOff, uint32_t nRows) {
     [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPackTapsF16];
     [enc setBuffer:(__bridge id<MTLBuffer>)dTaps offset:0 atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dstH offset:dstOff atIndex:1];
     [enc setBytes:&e->nTaps length:4 atIndex:2];
     [enc setBytes:&capRows length:4 atIndex:3];
     [enc setBytes:&startRow length:4 atIndex:4];
@@ -473,6 +479,10 @@ static void gmd_enc_pack_taps_f16(id<MTLComputeCommandEncoder> enc, gmd_engine* 
     [enc setBytes:&e->hidden length:4 atIndex:6];
     uint32_t total = nRows * e->nTaps * e->hidden;
     [enc dispatchThreadgroups:MTLSizeMake((total + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void gmd_enc_pack_taps_f16(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t nRows) {
+    gmd_enc_pack_taps_f16_dst(enc, e, dTaps, capRows, startRow, e->dXH, 0, nRows);
 }
 
 static void gmd_enc_prepare_block(id<MTLComputeCommandEncoder> enc, gmd_engine* e, void* dAnchor, uint32_t count) {
@@ -693,13 +703,91 @@ static void gmd_enc_gate_up_swiglu_h(id<MTLComputeCommandEncoder> enc, gmd_engin
     [enc dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-// Encodes context ingest (nNew <= maxIngest rows) from host concat OR zero-copy device dTaps
-// into the per-layer FP16 ring KV cache with zero intermediate f32_to_f16 dispatches.
-static int gmd_ingest_context_impl(gmd_engine* e, const float* concat, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t ctxStart, uint32_t nNew, char** errOut) {
+static int gmd_wait_ingest(gmd_engine* e, char** errOut) {
+    if (!e || e->numPendingCBs <= 0) return 0;
+    @autoreleasepool {
+        int rc = 0;
+        int n = e->numPendingCBs;
+        e->numPendingCBs = 0;
+        for (int i = 0; i < n; i++) {
+            id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)e->pendingCBs[i];
+            e->pendingCBs[i] = NULL;
+            if (!cb) continue;
+            [cb waitUntilCompleted];
+            if (rc == 0 && cb.status != MTLCommandBufferStatusCompleted) {
+                if (errOut) *errOut = gmd_strdup(cb.error ? cb.error.localizedDescription : @"Metal async ingest failed");
+                rc = 1;
+            }
+        }
+        return rc;
+    }
+}
+
+static int gmd_track_cb(gmd_engine* e, id<MTLCommandBuffer> cb, int sync, char** errOut) {
+    if (sync || e->ownsQueue) {
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (errOut) *errOut = gmd_strdup(cb.error ? cb.error.localizedDescription : @"Metal ingest failed");
+            return 1;
+        }
+        return 0;
+    }
+    // Reap any already-completed CBs from the head to stay bounded without stalling.
+    int rc = 0;
+    while (e->numPendingCBs > 0) {
+        id<MTLCommandBuffer> head = (__bridge id<MTLCommandBuffer>)e->pendingCBs[0];
+        if (head.status == MTLCommandBufferStatusCompleted || head.status == MTLCommandBufferStatusError) {
+            (void)(__bridge_transfer id<MTLCommandBuffer>)e->pendingCBs[0];
+            memmove(&e->pendingCBs[0], &e->pendingCBs[1], (size_t)(e->numPendingCBs - 1) * sizeof(void*));
+            e->numPendingCBs--;
+            if (rc == 0 && head.status == MTLCommandBufferStatusError) {
+                if (errOut) *errOut = gmd_strdup(head.error ? head.error.localizedDescription : @"Metal async ingest failed");
+                rc = 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if (e->numPendingCBs >= 32) {
+        id<MTLCommandBuffer> head = (__bridge_transfer id<MTLCommandBuffer>)e->pendingCBs[0];
+        memmove(&e->pendingCBs[0], &e->pendingCBs[1], (size_t)(e->numPendingCBs - 1) * sizeof(void*));
+        e->numPendingCBs--;
+        [head waitUntilCompleted];
+        if (rc == 0 && head.status != MTLCommandBufferStatusCompleted) {
+            if (errOut) *errOut = gmd_strdup(head.error ? head.error.localizedDescription : @"Metal async ingest failed");
+            rc = 1;
+        }
+    }
+    e->pendingCBs[e->numPendingCBs++] = (__bridge_retained void*)cb;
+    return rc;
+}
+
+static int gmd_stage_taps_f16_async(gmd_engine* e, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t dstRow, uint32_t nNew, char** errOut) {
+    if (nNew == 0u) return 0;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)e->queue;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!cb || !enc) {
+            if (errOut) *errOut = strdup("failed to create Metal stage command buffer");
+            return 1;
+        }
+        size_t dstOff = (size_t)dstRow * (size_t)e->nTaps * (size_t)e->hidden * 2u;
+        gmd_enc_pack_taps_f16_dst(enc, e, dTaps, capRows, startRow, e->dStageTapsH, dstOff, nNew);
+        [enc endEncoding];
+        [cb commit];
+        return gmd_track_cb(e, cb, 0, errOut);
+    }
+}
+
+// Encodes context ingest (nNew <= maxIngest rows) from host concat, zero-copy device dTaps,
+// or pre-packed FP16 dStageTapsH into the per-layer FP16 ring KV cache.
+static int gmd_ingest_context_impl(gmd_engine* e, const float* concat, void* dTaps, int useStaged, int asyncCommit, uint32_t capRows, uint32_t startRow, uint32_t ctxStart, uint32_t nNew, char** errOut) {
     if (nNew == 0u) return 0;
     @autoreleasepool {
         uint32_t h = e->hidden;
-        if (!dTaps) {
+        if (!dTaps && !useStaged) {
+            if (gmd_wait_ingest(e, errOut) != 0) return 1;
             memcpy([(__bridge id<MTLBuffer>)e->dConcat contents], concat, (size_t)nNew * e->nTaps * h * 4);
         }
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)e->queue;
@@ -709,13 +797,16 @@ static int gmd_ingest_context_impl(gmd_engine* e, const float* concat, void* dTa
             if (errOut) *errOut = strdup("failed to create Metal command buffer");
             return 1;
         }
-        if (dTaps) {
+        void* fcInH = e->dXH;
+        if (useStaged) {
+            fcInH = e->dStageTapsH;
+        } else if (dTaps) {
             gmd_enc_pack_taps_f16(enc, e, dTaps, capRows, startRow, nNew);
         } else {
             gmd_enc_f32_to_f16(enc, e, e->dConcat, 0, nNew * e->nTaps * h);
         }
         if ((e->fc.cols & 15u) == 0u) {
-            gmd_enc_nvfp4_h(enc, e, e->fc, e->dXH, e->dContext, 0, nNew);
+            gmd_enc_nvfp4_h(enc, e, e->fc, fcInH, e->dContext, 0, nNew);
         } else {
             gmd_enc_nvfp4(enc, e, e->fc, e->dConcat, 0, e->dContext, 0, nNew);
         }
@@ -750,21 +841,24 @@ static int gmd_ingest_context_impl(gmd_engine* e, const float* concat, void* dTa
         }
         [enc endEncoding];
         [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            if (errOut) *errOut = gmd_strdup(cb.error ? cb.error.localizedDescription : @"Metal ingest failed");
-            return 1;
-        }
-        return 0;
+        return gmd_track_cb(e, cb, asyncCommit ? 0 : 1, errOut);
     }
 }
 
 static int gmd_ingest_context(gmd_engine* e, const float* concat, uint32_t ctxStart, uint32_t nNew, char** errOut) {
-    return gmd_ingest_context_impl(e, concat, NULL, 0u, 0u, ctxStart, nNew, errOut);
+    return gmd_ingest_context_impl(e, concat, NULL, 0, 0, 0u, 0u, ctxStart, nNew, errOut);
 }
 
 static int gmd_ingest_context_device(gmd_engine* e, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t ctxStart, uint32_t nNew, char** errOut) {
-    return gmd_ingest_context_impl(e, NULL, dTaps, capRows, startRow, ctxStart, nNew, errOut);
+    return gmd_ingest_context_impl(e, NULL, dTaps, 0, 0, capRows, startRow, ctxStart, nNew, errOut);
+}
+
+static int gmd_ingest_context_device_async(gmd_engine* e, void* dTaps, uint32_t capRows, uint32_t startRow, uint32_t ctxStart, uint32_t nNew, char** errOut) {
+    return gmd_ingest_context_impl(e, NULL, dTaps, 0, 1, capRows, startRow, ctxStart, nNew, errOut);
+}
+
+static int gmd_ingest_context_staged_async(gmd_engine* e, uint32_t ctxStart, uint32_t nNew, char** errOut) {
+    return gmd_ingest_context_impl(e, NULL, NULL, 1, 1, 0u, 0u, ctxStart, nNew, errOut);
 }
 
 // Encodes optional new context KV append (host or zero-copy device taps) + all 5 DFlash-2 layers
@@ -1152,6 +1246,7 @@ type dflash2MetalEngine struct {
 	maxBlock  int
 	ctxWindow int
 	ctxLen    int
+	stageRows int
 	maxIngest int
 	predBook  []float32
 	succBook  []float32
@@ -1215,7 +1310,7 @@ func newDFlash2MetalEngine(device, queue, lmCodes, lmScales unsafe.Pointer, lmSc
 	if ctxWindow < 1 {
 		ctxWindow = 1
 	}
-	const maxIngest = 64
+	const maxIngest = 256
 	eps := float32(c.RMSNormEps)
 	if eps <= 0 {
 		eps = 1e-5
@@ -1308,17 +1403,50 @@ func newDFlash2MetalEngine(device, queue, lmCodes, lmScales unsafe.Pointer, lmSc
 	}, nil
 }
 
+func (m *dflash2MetalEngine) WaitPendingIngest() error {
+	if m == nil || m.eng == nil {
+		return nil
+	}
+	var cerr *C.char
+	if C.gmd_wait_ingest(m.eng, &cerr) != 0 {
+		return gmdTakeErr(cerr)
+	}
+	return nil
+}
+
+func (m *dflash2MetalEngine) FlushPendingIngest() error {
+	if m == nil || m.eng == nil {
+		return fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if m.stageRows > 0 {
+		var cerr *C.char
+		rc := C.gmd_ingest_context_staged_async(m.eng, C.uint32_t(m.ctxLen), C.uint32_t(m.stageRows), &cerr)
+		if rc != 0 {
+			m.stageRows = 0
+			_ = m.WaitPendingIngest()
+			return gmdTakeErr(cerr)
+		}
+		m.ctxLen += m.stageRows
+		m.stageRows = 0
+	}
+	return m.WaitPendingIngest()
+}
+
 func (m *dflash2MetalEngine) ResetContext() {
 	if m == nil {
 		return
 	}
+	_ = m.WaitPendingIngest()
 	m.ctxLen = 0
+	m.stageRows = 0
 }
 
 func (m *dflash2MetalEngine) TruncateContext(n int) {
 	if m == nil {
 		return
 	}
+	_ = m.WaitPendingIngest()
+	m.stageRows = 0
 	if n < 0 {
 		n = 0
 	}
@@ -1370,6 +1498,9 @@ func (m *dflash2MetalEngine) IngestContext(tapsByRow [][][]float32) error {
 	if m == nil || m.eng == nil {
 		return fmt.Errorf("dflash2 metal: engine closed")
 	}
+	if err := m.FlushPendingIngest(); err != nil {
+		return err
+	}
 	if len(tapsByRow) == 0 {
 		return nil
 	}
@@ -1404,6 +1535,9 @@ func (m *dflash2MetalEngine) IngestContextDevice(dTaps unsafe.Pointer, capRows, 
 	if m == nil || m.eng == nil {
 		return fmt.Errorf("dflash2 metal: engine closed")
 	}
+	if err := m.FlushPendingIngest(); err != nil {
+		return err
+	}
 	if nRows <= 0 {
 		return nil
 	}
@@ -1431,12 +1565,96 @@ func (m *dflash2MetalEngine) IngestContextDevice(dTaps unsafe.Pointer, capRows, 
 	return nil
 }
 
+// StageContextDeviceAsync packs committed tap rows directly into the FP16 staging buffer
+// on the shared Metal command queue without waiting for completion. Whenever maxIngest (256)
+// rows accumulate, it asynchronously submits a single batched context ingest CB.
+func (m *dflash2MetalEngine) StageContextDeviceAsync(dTaps unsafe.Pointer, capRows, startRow, nRows int) error {
+	if m == nil || m.eng == nil {
+		return fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if nRows <= 0 {
+		return nil
+	}
+	if dTaps == nil || capRows <= 0 || startRow < 0 || startRow+nRows > capRows {
+		return fmt.Errorf("dflash2 metal: invalid device tap range [%d..%d) cap=%d", startRow, startRow+nRows, capRows)
+	}
+	if nRows > m.ctxWindow {
+		skip := nRows - m.ctxWindow
+		if err := m.FlushPendingIngest(); err != nil {
+			return err
+		}
+		m.ctxLen += skip
+		startRow += skip
+		nRows = m.ctxWindow
+	}
+	for off := 0; off < nRows; {
+		space := m.maxIngest - m.stageRows
+		take := min(space, nRows-off)
+		var cerr *C.char
+		if C.gmd_stage_taps_f16_async(m.eng, dTaps, C.uint32_t(capRows), C.uint32_t(startRow+off), C.uint32_t(m.stageRows), C.uint32_t(take), &cerr) != 0 {
+			return gmdTakeErr(cerr)
+		}
+		m.stageRows += take
+		off += take
+		if m.stageRows == m.maxIngest {
+			if C.gmd_ingest_context_staged_async(m.eng, C.uint32_t(m.ctxLen), C.uint32_t(m.stageRows), &cerr) != 0 {
+				m.stageRows = 0
+				return gmdTakeErr(cerr)
+			}
+			m.ctxLen += m.stageRows
+			m.stageRows = 0
+		}
+	}
+	return nil
+}
+
+// IngestContextDeviceAsync commits context ingest directly from dTaps on the shared
+// Metal command queue without blocking on waitUntilCompleted.
+func (m *dflash2MetalEngine) IngestContextDeviceAsync(dTaps unsafe.Pointer, capRows, startRow, nRows int) error {
+	if m == nil || m.eng == nil {
+		return fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if m.stageRows > 0 {
+		var cerr *C.char
+		if C.gmd_ingest_context_staged_async(m.eng, C.uint32_t(m.ctxLen), C.uint32_t(m.stageRows), &cerr) != 0 {
+			m.stageRows = 0
+			return gmdTakeErr(cerr)
+		}
+		m.ctxLen += m.stageRows
+		m.stageRows = 0
+	}
+	if nRows <= 0 {
+		return nil
+	}
+	if dTaps == nil || capRows <= 0 || startRow < 0 || startRow+nRows > capRows {
+		return fmt.Errorf("dflash2 metal: invalid device tap range [%d..%d) cap=%d", startRow, startRow+nRows, capRows)
+	}
+	if nRows > m.ctxWindow {
+		skip := nRows - m.ctxWindow
+		m.ctxLen += skip
+		startRow += skip
+		nRows = m.ctxWindow
+	}
+	for off := 0; off < nRows; off += m.maxIngest {
+		chunk := min(m.maxIngest, nRows-off)
+		var cerr *C.char
+		if C.gmd_ingest_context_device_async(m.eng, dTaps, C.uint32_t(capRows), C.uint32_t(startRow+off), C.uint32_t(m.ctxLen), C.uint32_t(chunk), &cerr) != 0 {
+			return gmdTakeErr(cerr)
+		}
+		m.ctxLen += chunk
+	}
+	return nil
+}
+
 // DraftBatchWithDeviceTaps runs optional zero-copy context KV ingest from dTaps
 // plus GPU block preparation from dAnchor [hidden] and cached dMask, all 5 layers,
 // final norm, hiddenProj, and batched LM-head top-K in one MTLCommandBuffer.
 func (m *dflash2MetalEngine) DraftBatchWithDeviceTaps(dAnchor unsafe.Pointer, mask []float32, dTaps unsafe.Pointer, capRows, startRow, nNewRows, prevTok, maxDraft int, outputMultiplier, softcap float32) ([]int, error) {
 	if m == nil || m.eng == nil {
 		return nil, fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if err := m.FlushPendingIngest(); err != nil {
+		return nil, err
 	}
 	if maxDraft <= 0 {
 		return nil, nil
@@ -1536,6 +1754,9 @@ func (m *dflash2MetalEngine) DraftBatch(anchor, mask []float32, taps [][]float32
 func (m *dflash2MetalEngine) DraftBatchWithContext(anchor, mask []float32, newTaps [][][]float32, prevTok, maxDraft int, outputMultiplier, softcap float32) ([]int, error) {
 	if m == nil || m.eng == nil {
 		return nil, fmt.Errorf("dflash2 metal: engine closed")
+	}
+	if err := m.FlushPendingIngest(); err != nil {
+		return nil, err
 	}
 	if maxDraft <= 0 {
 		return nil, nil

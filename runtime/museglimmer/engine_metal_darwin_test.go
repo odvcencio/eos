@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
+	"unsafe"
 )
 
 // A one-hot embedding and shifted LM head give a known continuation. The
@@ -121,7 +124,7 @@ func TestMetalGlimmerPrefillAndDraft(t *testing.T) {
 			}
 			defer e.Close()
 			st := e.Stats()
-			if st.MaxFullSlots != 96 || st.PrefillBatch != 64 || st.FullKVBits != bits {
+			if st.MaxFullSlots != 96 || st.PrefillBatch != 128 || st.FullKVBits != bits {
 				t.Fatalf("unexpected options %+v", st)
 			}
 			prompt := make([]int, 79)
@@ -160,7 +163,7 @@ func TestMetalGlimmerPrefixReuse(t *testing.T) {
 	dir := metalTestCheckpoint(t)
 	for _, bits := range []int{4, 16} {
 		t.Run(fmt.Sprintf("KV%d", bits), func(t *testing.T) {
-			e, err := OpenMetalEngineWithOptions(dir, SM120Options{FullKVBits: bits, MaxFullSlots: 96})
+			e, err := OpenMetalEngineWithOptions(dir, SM120Options{FullKVBits: bits, MaxFullSlots: 192})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -236,8 +239,8 @@ func TestMetalGlimmerPrefixReuse(t *testing.T) {
 				t.Fatalf("inside-ring >sw diverge mismatch: warm=%v cold=%v", warmDiv, coldDiv)
 			}
 
-			// 4) Unsafe rollback past sliding ring (prevLen=80, ring=66, needStart=max(0,4-3)=1 -> 80-66=14 > 1) MUST NOT reuse.
-			pVeryLong := make([]int, 80)
+			// 4) Unsafe rollback past sliding ring (prevLen=160, ring=130, needStart=max(0,4-3)=1 -> 160-130=30 > 1) MUST NOT reuse.
+			pVeryLong := make([]int, 160)
 			for i := range pVeryLong {
 				pVeryLong[i] = 1 + (i % 120)
 			}
@@ -279,14 +282,14 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 		t.Skip(err)
 	}
 	// Real Muse Glimmer 1.5 30B single-layer shape:
-	// H=4096, Q=4096 (32x128), KV=512 (4x128), I=16384, V_slice=65536 (scaled x4 for V=262144).
+	// H=6656, Q=4096 (32x128), KV=256 (2x128), I=19968, V_slice=50512 (scaled x4 for V=202048).
 	const (
-		H       = 4096
+		H       = 6656
 		nQ      = 32
-		nKV     = 4
+		nKV     = 2
 		headDim = 128
-		I       = 16384
-		VSlice  = 65536
+		I       = 19968
+		VSlice  = 50512
 		vScale  = 4.0
 		nLayers = 52
 	)
@@ -341,9 +344,9 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 		t.Errorf("B=1 maxLogitErr=%.5f too large", maxLogitErr)
 	}
 
-	// 2) Parity: B=8, 16, 19, 37, 64 GEMM/QKVGate/GateUpSwiGLU MMA vs scalar b8 reference.
+	// 2) Parity: B=8, 16, 19, 37, 64, 128 GEMM/QKVGate/GateUpSwiGLU MMA vs scalar b8 reference.
 	names := []string{"Q", "K", "V", "Gate", "O", "GateUpSwiGLU", "MLPDown"}
-	for _, B := range []int{8, 16, 19, 37, 64} {
+	for _, B := range []int{8, 16, 19, 37, 64, 128} {
 		errs, err := e.checkBatchParity(B, int64(2000+B))
 		if err != nil {
 			t.Fatalf("parity B=%d: %v", B, err)
@@ -400,19 +403,19 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 		}
 		layerSum := kb.qkvMs + kb.oMs + kb.mlpGateUpMs + kb.mlpDownMs + 2*kb.normMs
 		proj52 := float64(nLayers)*layerSum + kb.lmHeadMs*vScale
-		t.Logf("AB_GEMV warps=%d (%2d rows/TG): qkv=%.4f o=%.4f gu=%.4f down=%.4f norm=%.4f lmHead(65k)=%.4f | layer=%.4f proj52+lm(262k)=%.2f ms (%.1f tok/s)",
+		t.Logf("AB_GEMV warps=%d (%2d rows/TG): qkv=%.4f o=%.4f gu=%.4f down=%.4f norm=%.4f lmHead(50.5k)=%.4f | layer=%.4f proj52+lm(202k)=%.2f ms (%.1f tok/s)",
 			w, w*2, kb.qkvMs, kb.oMs, kb.mlpGateUpMs, kb.mlpDownMs, kb.normMs, kb.lmHeadMs,
 			layerSum, proj52, 1000.0/proj52)
 	}
 	e.setGemvWarps(8)
-	for _, B := range []int{1, 8, 16, 64} {
+	for _, B := range []int{1, 8, 16, 64, 128} {
 		kb, err := e.benchKernels(B, warmup, iters)
 		if err != nil {
 			t.Fatalf("benchKernels B=%d: %v", B, err)
 		}
 		layerSum := kb.qkvMs + kb.oMs + kb.mlpGateUpMs + kb.mlpDownMs + 2*kb.normMs
 		proj52 := float64(nLayers)*layerSum + kb.lmHeadMs*vScale
-		t.Logf("KERNELS B=%2d (ms): qkv=%.4f o=%.4f gu=%.4f down=%.4f f16=%.4f norm=%.4f lmHead(65k)=%.4f | layer=%.4f proj52+lm(262k)=%.2f ms (%.1f tok/s)",
+		t.Logf("KERNELS B=%3d (ms): qkv=%.4f o=%.4f gu=%.4f down=%.4f f16=%.4f norm=%.4f lmHead(50.5k)=%.4f | layer=%.4f proj52+lm(202k)=%.2f ms (%.1f tok/s)",
 			B, kb.qkvMs, kb.oMs, kb.mlpGateUpMs, kb.mlpDownMs, kb.f16Ms, kb.normMs, kb.lmHeadMs,
 			layerSum, proj52, float64(B)*1000.0/proj52)
 	}
@@ -443,10 +446,10 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 	b1WallLM /= iters
 	b1LMOnly := b1GpuLM - b1GpuNoLM
 	b1Proj52 := float64(nLayers)*b1GpuNoLM + b1LMOnly*vScale
-	t.Logf("E2E B=1 1L: noLM gpu=%.4f wall=%.4f | withLM65k gpu=%.4f wall=%.4f | lm65k=%.4f | proj52+lm262k=%.2f ms (%.1f tok/s)",
+	t.Logf("E2E B=1 1L: noLM gpu=%.4f wall=%.4f | withLM50.5k gpu=%.4f wall=%.4f | lm50.5k=%.4f | proj52+lm202k=%.2f ms (%.1f tok/s)",
 		b1GpuNoLM, b1WallNoLM, b1GpuLM, b1WallLM, b1LMOnly, b1Proj52, 1000.0/b1Proj52)
 
-	for _, B := range []int{8, 16, 64} {
+	for _, B := range []int{8, 16, 64, 128} {
 		toks := make([]int, B)
 		for i := range toks {
 			toks[i] = i + 1
@@ -763,5 +766,336 @@ func TestMetalGlimmerStepSpecBatchSlotsParity(t *testing.T) {
 				t.Fatalf("KV%d B=16 mismatch: got=%v want=%v", bits, preds16, want16)
 			}
 		})
+	}
+}
+
+func TestMetalGlimmerPrefill32x64AB(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	const (
+		H       = 6656
+		nQ      = 32
+		nKV     = 2
+		headDim = 128
+		I       = 19968
+		VSlice  = 50512
+		nLayers = 52
+	)
+	e, err := newSyntheticMetalEngine(1, H, I, nQ, nKV, headDim, VSlice, 1337)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	names := []string{"Q", "K", "V", "Gate", "O", "GateUpSwiGLU", "MLPDown"}
+	modeNames := []string{"hybrid_32x64GU", "all_64x32"}
+	const warmup, iters = 5, 20
+	for _, mode := range []int{1, 0} {
+		e.setPrefillMode(mode)
+		// Parity check on odd tail B=37, 64, 83, 128.
+		for _, B := range []int{37, 64, 83, 128} {
+			errs, err := e.checkBatchParity(B, int64(4000+mode*100+B))
+			if err != nil {
+				t.Fatalf("mode=%s B=%d: %v", modeNames[mode], B, err)
+			}
+			var worst float32
+			for i, v := range errs {
+				if v > worst {
+					worst = v
+				}
+				if v > 0.25 {
+					t.Errorf("PARITY mode=%s B=%d %s maxAbsErr=%.5f > 0.25", modeNames[mode], B, names[i], v)
+				}
+			}
+			t.Logf("PREFILL_PARITY %-10s B=%3d: Q=%.4f K=%.4f V=%.4f Gate=%.4f O=%.4f GU=%.4f Down=%.4f (worst=%.4f)",
+				modeNames[mode], B, errs[0], errs[1], errs[2], errs[3], errs[4], errs[5], errs[6], worst)
+		}
+		for _, B := range []int{64, 128} {
+			kb, err := e.benchKernels(B, warmup, iters)
+			if err != nil {
+				t.Fatalf("benchKernels mode=%s B=%d: %v", modeNames[mode], B, err)
+			}
+			layerSum := kb.qkvMs + kb.oMs + kb.mlpGateUpMs + kb.mlpDownMs + 2*kb.normMs
+			proj52 := float64(nLayers) * layerSum
+			t.Logf("PREFILL_AB %-10s B=%3d (ms): qkv=%.4f o=%.4f gu=%.4f down=%.4f | layer=%.4f proj52=%.2f ms (%.1f tok/s)",
+				modeNames[mode], B, kb.qkvMs, kb.oMs, kb.mlpGateUpMs, kb.mlpDownMs, layerSum, proj52, float64(B)*1000.0/proj52)
+			toks := make([]int, B)
+			for i := range toks {
+				toks[i] = 1 + (i % 512)
+			}
+			var gpuSum, wallSum float64
+			for i := 0; i < warmup+iters; i++ {
+				g, w, _, err := e.benchVerifyTimed(128, toks, false)
+				if err != nil {
+					t.Fatalf("benchVerifyTimed mode=%s B=%d: %v", modeNames[mode], B, err)
+				}
+				if i >= warmup {
+					gpuSum += g
+					wallSum += w
+				}
+			}
+			gpuAvg := gpuSum / iters
+			wallAvg := wallSum / iters
+			t.Logf("PREFILL_E2E %-10s B=%3d 1L: gpu=%.4f wall=%.4f | proj52=%.2f ms (%.1f tok/s)",
+				modeNames[mode], B, gpuAvg, wallAvg, float64(nLayers)*gpuAvg, float64(B)*1000.0/(float64(nLayers)*gpuAvg))
+		}
+	}
+}
+
+func TestMetalGlimmerMultiSlotSplitKParityAndBench(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	const (
+		H       = 256
+		I       = 256
+		nQ      = 32
+		nKV     = 2
+		headDim = 128
+		vocab   = 128
+		slotCap = 16384
+	)
+	for _, kvBits := range []int{16, 4} {
+		t.Run(fmt.Sprintf("KV%d", kvBits), func(t *testing.T) {
+			const maxSlots = 4
+			sw := slotCap // ensure FP16 tests attend full 4K/16K context
+			e, err := newSyntheticMetalEngineOpts(1, H, I, nQ, nKV, headDim, vocab, sw, slotCap*maxSlots, kvBits, maxSlots, 6161)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			for _, seqLen := range []int{4096, 16384} {
+				for _, B := range []int{1, 4} {
+					slots := make([]int, B)
+					positions := make([]int, B)
+					for b := range B {
+						slots[b] = b
+						positions[b] = seqLen - 1
+					}
+					for _, splits := range []int{16, 32} {
+						oneMs, splitMs, maxErr, err := e.checkAndBenchSlotAttnSplit(slots, positions, splits, 5, 20, int64(9000+kvBits*100+seqLen+B+splits))
+						if err != nil {
+							t.Fatalf("KV%d seq=%d B=%d splits=%d: %v", kvBits, seqLen, B, splits, err)
+						}
+						t.Logf("SPLITK_SLOTS KV%2d seq=%5d B=%d splits=%2d: 1pass=%.4f ms split=%.4f ms (%.2fx) maxErr=%.7f",
+							kvBits, seqLen, B, splits, oneMs, splitMs, oneMs/splitMs, maxErr)
+						if maxErr > 1e-4 {
+							t.Errorf("SPLITK_SLOTS KV%2d seq=%5d B=%d splits=%2d maxErr=%.7f > 1e-4", kvBits, seqLen, B, splits, maxErr)
+						}
+					}
+				}
+			}
+			// Also test B=8 with mixed lengths (short <512 and long >=4096) in one call via synthetic slots=0..3 reused.
+			slots8 := []int{0, 1, 2, 3, 0, 1, 2, 3}
+			pos8 := []int{100, 4095, 16383, 511, 200, 4095, 16383, 1024}
+			for _, splits := range []int{16, 32} {
+				oneMs, splitMs, maxErr, err := e.checkAndBenchSlotAttnSplit(slots8, pos8, splits, 5, 20, int64(9900+kvBits+splits))
+				if err != nil {
+					t.Fatalf("KV%d mixed B=8 splits=%d: %v", kvBits, splits, err)
+				}
+				t.Logf("SPLITK_SLOTS KV%2d mixed B=8 splits=%2d: 1pass=%.4f ms split=%.4f ms (%.2fx) maxErr=%.7f",
+					kvBits, splits, oneMs, splitMs, oneMs/splitMs, maxErr)
+				if maxErr > 1e-4 {
+					t.Errorf("SPLITK_SLOTS KV%2d mixed B=8 splits=%2d maxErr=%.7f > 1e-4", kvBits, splits, maxErr)
+				}
+			}
+		})
+	}
+}
+
+func TestMetalGlimmerBarrierABAudit(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	const (
+		H       = 6656
+		nQ      = 32
+		nKV     = 2
+		headDim = 128
+		I       = 19968
+		VSlice  = 50512
+		nLayers = 52
+	)
+	e, err := newSyntheticMetalEngine(1, H, I, nQ, nKV, headDim, VSlice, 2026)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	const warmup, iters = 5, 30
+
+	// B=1 decode barrier A/B (multi-iteration stress + exact logit diff).
+	var logitsBar1, logitsBar0 []float32
+	var g1, w1, g0, w0 float64
+	e.setExplicitBarriers(1)
+	for i := 0; i < warmup+iters; i++ {
+		g, w, _, lg, err := e.benchDecodeTimed(128, 7+(i%64), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == warmup {
+			logitsBar1 = lg
+		}
+		if i >= warmup {
+			g1 += g
+			w1 += w
+		}
+	}
+	e.setExplicitBarriers(0)
+	maxErr := float32(0)
+	mismatches := 0
+	for i := 0; i < warmup+iters; i++ {
+		g, w, _, lg, err := e.benchDecodeTimed(128, 7+(i%64), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == warmup {
+			logitsBar0 = lg
+			for k := range logitsBar1 {
+				d := float32(math.Abs(float64(logitsBar1[k] - logitsBar0[k])))
+				if d > maxErr {
+					maxErr = d
+				}
+				if logitsBar1[k] != logitsBar0[k] {
+					mismatches++
+				}
+			}
+		}
+		if i >= warmup {
+			g0 += g
+			w0 += w
+		}
+	}
+	t.Logf("BARRIER_AB B= 1: bar1 gpu=%.4f wall=%.4f | bar0 gpu=%.4f wall=%.4f | delta_wall=%+.4f ms | maxLogitErr=%.7f diffElems=%d",
+		g1/iters, w1/iters, g0/iters, w0/iters, (w0-w1)/iters, maxErr, mismatches)
+
+	// B=4, 8, 16, 64 stress + timing.
+	for _, B := range []int{4, 8, 16, 64} {
+		toks := make([]int, B)
+		for i := range toks {
+			toks[i] = 10 + (i % 100)
+		}
+		runLM := B <= 16
+		var refPreds []int
+		var sg1, sw1, sg0, sw0 float64
+		predDiffs := 0
+		e.setExplicitBarriers(1)
+		for i := 0; i < warmup+iters; i++ {
+			g, w, p, err := e.benchVerifyTimed(128, toks, runLM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == warmup && runLM {
+				refPreds = p
+			}
+			if i >= warmup {
+				sg1 += g
+				sw1 += w
+			}
+		}
+		e.setExplicitBarriers(0)
+		for i := 0; i < warmup+iters; i++ {
+			g, w, p, err := e.benchVerifyTimed(128, toks, runLM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i >= warmup && runLM {
+				for k := range p {
+					if p[k] != refPreds[k] {
+						predDiffs++
+					}
+				}
+			}
+			if i >= warmup {
+				sg0 += g
+				sw0 += w
+			}
+		}
+		t.Logf("BARRIER_AB B=%2d: bar1 gpu=%.4f wall=%.4f | bar0 gpu=%.4f wall=%.4f | delta_wall=%+.4f ms | proj52_delta=%+.2f ms | predDiffs=%d",
+			B, sg1/iters, sw1/iters, sg0/iters, sw0/iters, (sw0-sw1)/iters, float64(nLayers)*(sg0-sg1)/iters, predDiffs)
+	}
+	e.setExplicitBarriers(1)
+}
+
+func TestMetalGlimmerDFlash2AsyncIngestParityAndBench(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	rng := rand.New(rand.NewSource(7070))
+	df, lmCodes, lmScales, lmScale2 := gmdtMakeSmallRealDFlash2(t, rng)
+	dev := gmdTestDefaultDevice()
+	if dev == nil {
+		t.Skip("no Metal device")
+	}
+	defer gmdTestRelease(dev)
+	queue := gmdTestNewQueue(dev)
+	defer gmdTestRelease(queue)
+	dLmC := gmdTestAllocShared(dev, lmCodes)
+	defer gmdTestRelease(dLmC)
+	dLmS := gmdTestAllocShared(dev, lmScales)
+	defer gmdTestRelease(dLmS)
+	eng, err := newDFlash2MetalEngine(dev, queue, dLmC, dLmS, lmScale2, df)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	// Exercise async path on shared queue (mirrors AttachDFlash2GPU where ownsQueue=0).
+	eng.eng.ownsQueue = 0
+
+	h := df.Config.HiddenSize
+	nTaps := len(df.targetIDs)
+	const tileRows = 128
+	const totalRows = 2048
+	tapData := make([]float32, nTaps*tileRows*h)
+	for i := range tapData {
+		tapData[i] = float32(rng.NormFloat64() * 0.25)
+	}
+	tapBytes := unsafe.Slice((*byte)(unsafe.Pointer(&tapData[0])), len(tapData)*4)
+	dTaps := gmdTestAllocShared(dev, tapBytes)
+	defer gmdTestRelease(dTaps)
+	anchor := make([]float32, h)
+	mask := make([]float32, h)
+	for i := range h {
+		anchor[i] = float32(rng.NormFloat64() * 0.25)
+		mask[i] = float32(rng.NormFloat64() * 0.25)
+	}
+	eng.SetMask(mask)
+	dAnchor := gmdTestAllocShared(dev, unsafe.Slice((*byte)(unsafe.Pointer(&anchor[0])), len(anchor)*4))
+	defer gmdTestRelease(dAnchor)
+
+	// 1) Sync 64-row ingest (old path) over 2048 tokens.
+	eng.ResetContext()
+	tSync := time.Now()
+	for off := 0; off < totalRows; off += 64 {
+		if err := eng.IngestContextDevice(dTaps, tileRows, off%tileRows, 64); err != nil {
+			t.Fatalf("sync IngestContextDevice: %v", err)
+		}
+	}
+	syncMs := float64(time.Since(tSync)) / float64(time.Millisecond)
+	draftSync, err := eng.DraftBatchWithDeviceTaps(dAnchor, mask, dTaps, tileRows, 0, 0, 1, 7, 1.0, 0)
+	if err != nil {
+		t.Fatalf("sync draft: %v", err)
+	}
+
+	// 2) Batched async 256-row staged ingest (new path) over 2048 tokens.
+	eng.ResetContext()
+	tAsync := time.Now()
+	for off := 0; off < totalRows; off += tileRows {
+		if err := eng.StageContextDeviceAsync(dTaps, tileRows, 0, tileRows); err != nil {
+			t.Fatalf("StageContextDeviceAsync: %v", err)
+		}
+	}
+	if err := eng.FlushPendingIngest(); err != nil {
+		t.Fatalf("FlushPendingIngest: %v", err)
+	}
+	asyncMs := float64(time.Since(tAsync)) / float64(time.Millisecond)
+	draftAsync, err := eng.DraftBatchWithDeviceTaps(dAnchor, mask, dTaps, tileRows, 0, 0, 1, 7, 1.0, 0)
+	if err != nil {
+		t.Fatalf("async draft: %v", err)
+	}
+
+	t.Logf("DFLASH2_INGEST 2048 rows: sync64=%.3f ms | asyncStage256=%.3f ms (%.2fx) | draftSync=%v draftAsync=%v",
+		syncMs, asyncMs, syncMs/asyncMs, draftSync, draftAsync)
+	if !slices.Equal(draftSync, draftAsync) {
+		t.Fatalf("DFlash-2 async ingest draft mismatch: sync=%v async=%v", draftSync, draftAsync)
 	}
 }
