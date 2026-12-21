@@ -477,6 +477,71 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 	}
 }
 
+func TestMetalGlimmerPrefillModeABAndParity(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	const (
+		H       = 6656
+		nQ      = 32
+		nKV     = 2
+		headDim = 128
+		I       = 19968
+		VSlice  = 50512
+		nLayers = 52
+	)
+	e, err := newSyntheticMetalEngine(1, H, I, nQ, nKV, headDim, VSlice, 2025)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.setUseTuned(true)
+	names := []string{"Q", "K", "V", "Gate", "O", "GateUpSwiGLU", "MLPDown"}
+	modes := []struct {
+		id   int
+		name string
+	}{
+		{1, "legacy_64x32"},
+		{3, "k64_u4_64x32"},
+		{2, "new_64x64_k64"},
+	}
+	for _, m := range modes {
+		e.setPrefillMode(m.id)
+		for _, B := range []int{37, 64, 128} {
+			errs, err := e.checkBatchParity(B, int64(5000+m.id*100+B))
+			if err != nil {
+				t.Fatalf("mode=%s B=%d: %v", m.name, B, err)
+			}
+			var worst float32
+			for i, v := range errs {
+				if v > worst {
+					worst = v
+				}
+				if v > 0.25 {
+					t.Errorf("PARITY mode=%s B=%d %s maxAbsErr=%.5f > 0.25", m.name, B, names[i], v)
+				}
+			}
+			t.Logf("PARITY mode=%-13s B=%3d: Q=%.4f K=%.4f V=%.4f Gate=%.4f O=%.4f GU=%.4f Down=%.4f (worst=%.4f)",
+				m.name, B, errs[0], errs[1], errs[2], errs[3], errs[4], errs[5], errs[6], worst)
+		}
+	}
+	const warmup, iters = 5, 20
+	for _, B := range []int{64, 128} {
+		for _, m := range modes {
+			e.setPrefillMode(m.id)
+			kb, err := e.benchKernels(B, warmup, iters)
+			if err != nil {
+				t.Fatalf("benchKernels mode=%s B=%d: %v", m.name, B, err)
+			}
+			layerSum := kb.qkvMs + kb.oMs + kb.mlpGateUpMs + kb.mlpDownMs + 2*kb.normMs
+			proj52 := float64(nLayers) * layerSum
+			t.Logf("PREFILL_AB B=%3d mode=%-13s: qkv=%.4f o=%.4f gu=%.4f down=%.4f | layer=%.4f proj52=%.2f ms (%.1f tok/s)",
+				B, m.name, kb.qkvMs, kb.oMs, kb.mlpGateUpMs, kb.mlpDownMs, layerSum, proj52, float64(B)*1000.0/proj52)
+		}
+	}
+	e.setPrefillMode(0)
+}
+
 func TestMetalGlimmerMultiSlotBatchParity(t *testing.T) {
 	if _, err := QueryMetalHardware(); err != nil {
 		t.Skip(err)

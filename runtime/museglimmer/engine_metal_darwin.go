@@ -85,6 +85,8 @@ typedef struct {
     int b8Mode; // EOS_GLIMMER_METAL_B8_MODE: 0=auto, 1=gemv, 2=mma
     void *pGEMMB64MMA, *pQKVGateB64MMA, *pGateUpSwiGLUB64MMA;
     void *pGateUpSwiGLUB128SLUT;
+    void *pGEMMB64K64MMA, *pQKVGateB64K64MMA;
+    void *pGEMMB64_64x64K64MMA, *pQKVGateB64_64x64K64MMA, *pGateUpSwiGLUB128K64MMA;
     void *pQKNormRoPEQ4, *pGQASplitQ4Dev, *pQKNormRoPEQ4BatchDev, *pGQAPrefillQ4BatchDev;
     void *pGQAPrefillFA2BatchDev, *pGQAPrefillFA2Q4BatchDev;
     void *pQKNormRoPESlots, *pGQADecodeGateSlots, *pQKNormRoPEQ4Slots, *pGQADecodeGateQ4Slots;
@@ -96,7 +98,7 @@ typedef struct {
     void *dLogitRows;
     int maxBatchSlots, slotCapSlide, slotCapFull;
     int maxBlocksPerSlot, usePagedKV, fullSlotBaseRow;
-    int prefillMode; // 0 = hybrid (64x32 sLut GEMM/QKV + 32x64 sLut GU for B>32), 1 = all 64x32
+    int prefillMode; // EOS_GLIMMER_METAL_PREFILL_MODE: 0=auto, 1=legacy_64x32, 2=new_64x64, 3=k64_u4
     int explicitBarriers; // EOS_GLIMMER_METAL_BARRIERS kill-switch (default 1)
     int slotSplits; // Split-K partitions for multi-slot decode >= slotSplitMinLen (default 32)
     int slotSplitMinLen; // Min maxActiveLen to engage split-K multi-slot decode (512)
@@ -261,6 +263,8 @@ static void gm_destroy(EosGlimmerMetalEngine *e) {
         gm_release(e->pGEMMB8GEMVH); gm_release(e->pQKVGateB8GEMVH); gm_release(e->pGateUpSwiGLUB8GEMVH); gm_release(e->pLMHeadArgmaxB8GEMVH);
         gm_release(e->pGEMMB64MMA); gm_release(e->pQKVGateB64MMA); gm_release(e->pGateUpSwiGLUB64MMA);
         gm_release(e->pGateUpSwiGLUB128SLUT);
+        gm_release(e->pGEMMB64K64MMA); gm_release(e->pQKVGateB64K64MMA);
+        gm_release(e->pGEMMB64_64x64K64MMA); gm_release(e->pQKVGateB64_64x64K64MMA); gm_release(e->pGateUpSwiGLUB128K64MMA);
         gm_release(e->pQKNormRoPEQ4); gm_release(e->pGQASplitQ4Dev);
         gm_release(e->pQKNormRoPEQ4BatchDev); gm_release(e->pGQAPrefillQ4BatchDev);
         gm_release(e->pGQAPrefillFA2BatchDev); gm_release(e->pGQAPrefillFA2Q4BatchDev);
@@ -384,6 +388,11 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             {"glimmer_metal_nvfp4_qkv_gate_b64_mma", &e->pQKVGateB64MMA},
             {"glimmer_metal_nvfp4_gate_up_swiglu_b64_mma", &e->pGateUpSwiGLUB64MMA},
             {"glimmer_metal_nvfp4_gate_up_swiglu_b128_32x64_slut", &e->pGateUpSwiGLUB128SLUT},
+            {"glimmer_metal_nvfp4_gemm_b64_k64_mma", &e->pGEMMB64K64MMA},
+            {"glimmer_metal_nvfp4_qkv_gate_b64_k64_mma", &e->pQKVGateB64K64MMA},
+            {"glimmer_metal_nvfp4_gemm_b64_64x64_k64_mma", &e->pGEMMB64_64x64K64MMA},
+            {"glimmer_metal_nvfp4_qkv_gate_b64_64x64_k64_mma", &e->pQKVGateB64_64x64K64MMA},
+            {"glimmer_metal_nvfp4_gate_up_swiglu_b128_32x64_k64_mma", &e->pGateUpSwiGLUB128K64MMA},
             {"glimmer_metal_qk_norm_rope_kv_append_q4", &e->pQKNormRoPEQ4},
             {"glimmer_metal_gqa_decode_split_q4_dev", &e->pGQASplitQ4Dev},
             {"glimmer_metal_qk_norm_rope_kv_append_q4_batch_dev", &e->pQKNormRoPEQ4BatchDev},
@@ -471,6 +480,12 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             e->dActH = gm_alloc_shared(e, (size_t)maxB * (size_t)inter * 2, NULL, err);
             e->gemvWarps = 8;
             e->prefillMode = 0;
+            const char *pfEnv = getenv("EOS_GLIMMER_METAL_PREFILL_MODE");
+            if (pfEnv) {
+                if (strcmp(pfEnv, "1") == 0 || strcmp(pfEnv, "legacy_64x32") == 0) e->prefillMode = 1;
+                else if (strcmp(pfEnv, "2") == 0 || strcmp(pfEnv, "new_64x64") == 0) e->prefillMode = 2;
+                else if (strcmp(pfEnv, "3") == 0 || strcmp(pfEnv, "k64_u4") == 0) e->prefillMode = 3;
+            }
             e->b8Mode = 0;
             const char *b8Env = getenv("EOS_GLIMMER_METAL_B8_MODE");
             if (b8Env) {
@@ -675,15 +690,34 @@ static inline void gm_pick_batch_kernels(EosGlimmerMetalEngine *e, int B,
         if (outThreads) *outThreads = 256;
         return;
     }
-    const NSUInteger tiles32 = (NSUInteger)((B + 31) / 32);
-    *outGemm = e->pGEMMB64MMA;
-    *outQKV = e->pQKVGateB64MMA;
+    const int cols64 = ((e->hidden % 64) == 0 && (e->qDim % 64) == 0 && (e->inter % 64) == 0);
     if (outLMHead) *outLMHead = NULL;
+    if (e->prefillMode == 2 && B > 32 && cols64 && e->pGEMMB64_64x64K64MMA && e->pQKVGateB64_64x64K64MMA && e->pGateUpSwiGLUB128K64MMA) {
+        const NSUInteger tiles64 = (NSUInteger)((B + 63) / 64);
+        *outGemm = e->pGEMMB64_64x64K64MMA;
+        *outQKV = e->pQKVGateB64_64x64K64MMA;
+        *outGU = e->pGateUpSwiGLUB128K64MMA;
+        *outGemmRowDiv = 64;
+        *outQKVRowDiv = 64;
+        *outGURowDiv = 32;
+        *outGemmTiles = tiles64;
+        *outGUTiles = tiles64;
+        if (outThreads) *outThreads = 256;
+        return;
+    }
+    const NSUInteger tiles32 = (NSUInteger)((B + 31) / 32);
+    if ((e->prefillMode == 3 || e->prefillMode == 0) && cols64 && e->pGEMMB64K64MMA && e->pQKVGateB64K64MMA) {
+        *outGemm = e->pGEMMB64K64MMA;
+        *outQKV = e->pQKVGateB64K64MMA;
+    } else {
+        *outGemm = e->pGEMMB64MMA;
+        *outQKV = e->pQKVGateB64MMA;
+    }
     *outGemmRowDiv = 64;
     *outQKVRowDiv = 64;
     *outGemmTiles = tiles32;
     if (outThreads) *outThreads = 128;
-    if (B > 32 && e->prefillMode == 0) {
+    if (B > 32 && e->prefillMode != 1) {
         *outGU = e->pGateUpSwiGLUB128SLUT;
         *outGURowDiv = 32;
         *outGUTiles = (NSUInteger)((B + 63) / 64);
