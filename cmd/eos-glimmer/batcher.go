@@ -19,7 +19,20 @@ type batchRequest struct {
 	topP        float64
 	stopIDs     []int
 	onToken     func(tokenID int)
+	cancel      <-chan struct{}
 	done        chan batchResult
+}
+
+func (r *batchRequest) cancelled() bool {
+	if r == nil || r.cancel == nil {
+		return false
+	}
+	select {
+	case <-r.cancel:
+		return true
+	default:
+		return false
+	}
 }
 
 type batchResult struct {
@@ -186,6 +199,10 @@ func (s *serveBatcher) loop() {
 				return
 			case req := <-s.reqCh:
 				s.queuedReqs.Add(-1)
+				if req.cancelled() {
+					req.done <- batchResult{}
+					continue
+				}
 				s.activeSlots.Add(1)
 				toks, st, err := s.eng.Generate(req.promptIDs, museglimmer.GenerateOptions{
 					MaxTokens:          req.maxTokens,
@@ -196,6 +213,7 @@ func (s *serveBatcher) loop() {
 					EmbeddingOverrides: req.overrides,
 					Drafter:            s.drafter,
 					OnToken:            req.onToken,
+					Cancel:             req.cancel,
 				})
 				s.activeSlots.Add(-1)
 				req.done <- batchResult{tokens: toks, stats: st, err: err}
@@ -344,6 +362,10 @@ func (s *serveBatcher) loop() {
 		if useSingleSpec {
 			req := pending[0]
 			pending = pending[:0]
+			if req.cancelled() {
+				req.done <- batchResult{}
+				continue
+			}
 			if s.slotPrefixes != nil {
 				s.slotPrefixes.ClearAll()
 			}
@@ -358,6 +380,7 @@ func (s *serveBatcher) loop() {
 				EmbeddingOverrides: req.overrides,
 				Drafter:            s.drafter,
 				OnToken:            req.onToken,
+				Cancel:             req.cancel,
 			})
 			s.activeSlots.Add(-1)
 			req.done <- batchResult{tokens: toks, stats: st, err: err}
@@ -367,6 +390,10 @@ func (s *serveBatcher) loop() {
 		for len(pending) > 0 && len(freeSlots) > 0 {
 			req := pending[0]
 			pending = pending[1:]
+			if req.cancelled() {
+				req.done <- batchResult{}
+				continue
+			}
 			admit(req)
 		}
 		if len(active) == 0 {
@@ -427,7 +454,7 @@ func (s *serveBatcher) loop() {
 						if a.req.onToken != nil {
 							a.req.onToken(tok)
 						}
-						if a.stopSet[tok] || len(a.gen) >= a.req.maxTokens {
+						if a.stopSet[tok] || len(a.gen) >= a.req.maxTokens || a.req.cancelled() {
 							committedKVLen := a.seqLen + k + 1
 							s.specEng.SetSlotSeqLen(a.slot, committedKVLen)
 							s.activeSlots.Add(-1)
@@ -500,7 +527,7 @@ func (s *serveBatcher) loop() {
 			if a.req.onToken != nil {
 				a.req.onToken(tok)
 			}
-			if a.stopSet[tok] || len(a.gen) >= a.req.maxTokens {
+			if a.stopSet[tok] || len(a.gen) >= a.req.maxTokens || a.req.cancelled() {
 				s.activeSlots.Add(-1)
 				if s.slotPrefixes != nil && len(a.req.overrides) == 0 {
 					full := make([]int, 0, len(a.req.promptIDs)+len(a.gen)-1)

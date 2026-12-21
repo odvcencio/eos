@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -205,20 +206,30 @@ func reasoningStrength(level string) (int, bool) {
 }
 
 func formatGlimmerSystemBlock(customSystem string, strength int) string {
+	return formatGlimmerSystemBlockWithTools(customSystem, strength, nil, nil)
+}
+
+func formatGlimmerSystemBlockWithTools(customSystem string, strength int, tools []openAITool, rf *openAIResponseFormat) string {
 	var parts []string
 	parts = append(parts, "You are an open source large language model trained by Meta Superintelligence Labs")
 	parts = append(parts, "Knowledge cutoff: 2026-02-28.")
-	if strings.TrimSpace(customSystem) != "" {
-		parts = append(parts, strings.TrimSpace(customSystem))
+	normSys := effortToStrength.Replace(strings.TrimSpace(customSystem))
+	if normSys != "" {
+		parts = append(parts, normSys)
 	}
-	if !strings.Contains(strings.ToLower(customSystem), "reasoning strength:") {
+	if len(tools) > 0 {
+		parts = append(parts, renderToolDefs(tools))
+	}
+	if rf != nil && rf.Type == "json_schema" && rf.JSONSchema != nil && len(rf.JSONSchema.Schema) > 0 {
+		var schemaObj map[string]any
+		if err := json.Unmarshal(rf.JSONSchema.Schema, &schemaObj); err == nil {
+			parts = append(parts, "In your final response to the user's latest message the output must adhere to the following json schema: "+chatEscape.Replace(renderJSONCompactNoEscape(schemaObj)))
+		}
+	}
+	if !strings.Contains(strings.ToLower(normSys), "reasoning strength:") {
 		parts = append(parts, fmt.Sprintf("Reasoning strength: %d.", strength))
 	}
-	parts = append(parts, "Use the appropriate recipient for each message:\n\n"+
-		"- \"self\": private reasoning and tool planning.\n"+
-		"- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"+
-		"- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"+
-		"# Valid recipients: \"self\", \"commentary\", \"user\".")
+	parts = append(parts, renderValidRecipients(tools))
 	return "<|start|>system<|message|>" + strings.Join(parts, "\n\n") + "<|eot|>"
 }
 
@@ -227,21 +238,36 @@ func formatChatPrompt(userPrompt string) string {
 }
 
 type chatMessage struct {
-	Role      string   `json:"role"`
-	Content   string   `json:"content"`
-	ImageURLs []string `json:"-"`
+	Role             string           `json:"role"`
+	Content          string           `json:"content"`
+	Name             string           `json:"name,omitempty"`
+	ToolCallID       string           `json:"tool_call_id,omitempty"`
+	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	Reasoning        string           `json:"reasoning,omitempty"`
+	ImageURLs        []string         `json:"-"`
 }
 
 func (m *chatMessage) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role             string           `json:"role"`
+		Content          json.RawMessage  `json:"content"`
+		Name             string           `json:"name"`
+		ToolCallID       string           `json:"tool_call_id"`
+		ToolCalls        []openAIToolCall `json:"tool_calls"`
+		ReasoningContent string           `json:"reasoning_content"`
+		Reasoning        string           `json:"reasoning"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	m.Role = raw.Role
-	if len(raw.Content) == 0 {
+	m.Name = raw.Name
+	m.ToolCallID = raw.ToolCallID
+	m.ToolCalls = raw.ToolCalls
+	m.ReasoningContent = raw.ReasoningContent
+	m.Reasoning = raw.Reasoning
+	if len(raw.Content) == 0 || string(raw.Content) == "null" {
 		return nil
 	}
 	var s string
@@ -262,9 +288,9 @@ func (m *chatMessage) UnmarshalJSON(data []byte) error {
 	var textParts []string
 	for _, p := range parts {
 		switch p.Type {
-		case "text":
+		case "text", "input_text", "output_text":
 			textParts = append(textParts, p.Text)
-		case "image_url":
+		case "image_url", "input_image":
 			if p.ImageURL.URL != "" {
 				m.ImageURLs = append(m.ImageURLs, p.ImageURL.URL)
 			}
@@ -272,6 +298,25 @@ func (m *chatMessage) UnmarshalJSON(data []byte) error {
 	}
 	m.Content = strings.Join(textParts, "\n")
 	return nil
+}
+
+func parseStopSequences(raw json.RawMessage) ([]string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if s == "" {
+			return nil, nil
+		}
+		return []string{s}, nil
+	}
+	var arr []string
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return nil, fmt.Errorf("invalid stop parameter: %w", err)
+	}
+	return arr, nil
 }
 
 func decodeDataURL(u string) ([]byte, error) {
@@ -291,7 +336,25 @@ func formatChatMessages(msgs []chatMessage) string {
 }
 
 func formatChatMessagesWithReasoning(msgs []chatMessage, reasoning string) string {
+	return formatChatMessagesFull(msgs, reasoning, nil, toolChoiceSpec{mode: "auto"}, nil)
+}
+
+func formatChatMessagesFull(msgs []chatMessage, reasoning string, tools []openAITool, tc toolChoiceSpec, rf *openAIResponseFormat) string {
 	strength, allowReasoning := reasoningStrength(reasoning)
+	activeTools := tools
+	if tc.mode == "none" {
+		// Keep tool defs only if prior history contains tool calls/outputs.
+		hasHistoryTools := false
+		for _, m := range msgs {
+			if strings.EqualFold(strings.TrimSpace(m.Role), "tool") || len(m.ToolCalls) > 0 {
+				hasHistoryTools = true
+				break
+			}
+		}
+		if !hasHistoryTools {
+			activeTools = nil
+		}
+	}
 	var customSys string
 	rest := msgs
 	if len(msgs) > 0 {
@@ -301,18 +364,84 @@ func formatChatMessagesWithReasoning(msgs []chatMessage, reasoning string) strin
 			rest = msgs[1:]
 		}
 	}
+	toolCallNames := make(map[string]string)
+	for _, m := range msgs {
+		for _, call := range m.ToolCalls {
+			if call.ID != "" && call.Function.Name != "" {
+				toolCallNames[call.ID] = call.Function.Name
+			}
+		}
+	}
 	var b strings.Builder
-	b.WriteString(formatGlimmerSystemBlock(customSys, strength))
-	for _, m := range rest {
+	b.WriteString(formatGlimmerSystemBlockWithTools(customSys, strength, activeTools, rf))
+	for i, m := range rest {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		if role == "" {
 			role = "user"
 		}
-		if role == "assistant" {
-			b.WriteString("<|start|>assistant to=user<|message|>")
+		endToken := "<|eot|>"
+		if i+1 < len(rest) && strings.ToLower(strings.TrimSpace(rest[i+1].Role)) == role {
+			endToken = "<|eom|>"
+		}
+		switch role {
+		case "system", "developer":
+			b.WriteString("<|start|>")
+			b.WriteString(role)
+			b.WriteString("<|message|>")
 			b.WriteString(chatEscape.Replace(m.Content))
 			b.WriteString("<|eot|>")
-		} else {
+		case "user":
+			b.WriteString("<|start|>user<|message|>")
+			b.WriteString(chatEscape.Replace(m.Content))
+			b.WriteString("<|eot|>")
+		case "tool":
+			tname := strings.TrimSpace(m.Name)
+			if tname == "" && m.ToolCallID != "" {
+				tname = toolCallNames[m.ToolCallID]
+				if tname == "" {
+					tname = m.ToolCallID
+				}
+			}
+			b.WriteString("<|start|>tool ")
+			b.WriteString(roleEscape.Replace(chatEscape.Replace(tname)))
+			b.WriteString("<|message|><tool_output name=\"")
+			b.WriteString(escAttr(tname))
+			b.WriteString("\">\n")
+			b.WriteString(chatEscape.Replace(m.Content))
+			b.WriteString("\n</tool_output><|eot|>")
+		case "assistant":
+			rc := m.ReasoningContent
+			if rc == "" {
+				rc = m.Reasoning
+			}
+			if rc != "" {
+				b.WriteString("<|start|>assistant to=self<|message|>")
+				b.WriteString(chatEscape.Replace(rc))
+				b.WriteString("<|eom|>")
+			}
+			if len(m.ToolCalls) > 0 {
+				if m.Content != "" {
+					b.WriteString("<|start|>assistant to=commentary<|message|>")
+					b.WriteString(chatEscape.Replace(m.Content))
+					b.WriteString("<|eom|>")
+				}
+				for j, call := range m.ToolCalls {
+					b.WriteString("<|start|>assistant to=")
+					b.WriteString(roleEscape.Replace(chatEscape.Replace(call.Function.Name)))
+					b.WriteString("<|message|>")
+					b.WriteString(renderATEMToolCall(call))
+					if j+1 < len(m.ToolCalls) {
+						b.WriteString("<|eom|>")
+					} else {
+						b.WriteString(endToken)
+					}
+				}
+			} else if m.Content != "" || rc == "" {
+				b.WriteString("<|start|>assistant to=user<|message|>")
+				b.WriteString(chatEscape.Replace(m.Content))
+				b.WriteString("<|eot|>")
+			}
+		default:
 			b.WriteString("<|start|>")
 			b.WriteString(roleEscape.Replace(chatEscape.Replace(role)))
 			b.WriteString("<|message|>")
@@ -320,8 +449,17 @@ func formatChatMessagesWithReasoning(msgs []chatMessage, reasoning string) strin
 			b.WriteString("<|eot|>")
 		}
 	}
+	hasTools := len(tools) > 0 && tc.mode != "none"
 	if allowReasoning {
 		b.WriteString("<|start|>assistant")
+	} else if hasTools && tc.forcedName != "" {
+		b.WriteString("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=")
+		b.WriteString(roleEscape.Replace(chatEscape.Replace(tc.forcedName)))
+		b.WriteString("<|message|><atem:function_calls>\n<atem:invoke name=\"")
+		b.WriteString(escAttr(tc.forcedName))
+		b.WriteString("\">\n")
+	} else if hasTools {
+		b.WriteString("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=")
 	} else {
 		b.WriteString("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>")
 	}
@@ -373,14 +511,36 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 	thinkModelID := modelID + "-think"
+	directSupportedParams := []string{
+		"tools", "tool_choice", "parallel_tool_calls",
+		"response_format", "stop",
+	}
+	thinkSupportedParams := []string{
+		"tools", "tool_choice", "parallel_tool_calls",
+		"reasoning_effort", "reasoning_content", "response_format", "stop",
+	}
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		ctxLen := 0
+		if eng != nil {
+			ctxLen = eng.Stats().MaxFullSlots
+		}
+		mkModel := func(id string, params []string) map[string]any {
+			m := map[string]any{
+				"id":                   id,
+				"object":               "model",
+				"owned_by":             "eos",
+				"supported_parameters": params,
+			}
+			if ctxLen > 0 {
+				m["context_length"] = ctxLen
+				m["max_model_len"] = ctxLen
+			}
+			return m
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"object": "list",
-			"data": []map[string]any{
-				{"id": modelID, "object": "model", "owned_by": "eos"},
-				{"id": thinkModelID, "object": "model", "owned_by": "eos"},
-			},
+			"data":   []map[string]any{mkModel(modelID, directSupportedParams), mkModel(thinkModelID, thinkSupportedParams)},
 		})
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
@@ -393,13 +553,17 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 			return
 		}
 		var req struct {
-			Model               string        `json:"model"`
-			Messages            []chatMessage `json:"messages"`
-			MaxTokens           int           `json:"max_tokens"`
-			MaxCompletionTokens int           `json:"max_completion_tokens"`
-			Temperature         float64       `json:"temperature"`
-			TopP                float64       `json:"top_p"`
-			Stream              bool          `json:"stream"`
+			Model               string                `json:"model"`
+			Messages            []chatMessage         `json:"messages"`
+			Tools               []openAITool          `json:"tools"`
+			ToolChoice          json.RawMessage       `json:"tool_choice"`
+			ResponseFormat      *openAIResponseFormat `json:"response_format"`
+			Stop                json.RawMessage       `json:"stop"`
+			MaxTokens           int                   `json:"max_tokens"`
+			MaxCompletionTokens int                   `json:"max_completion_tokens"`
+			Temperature         float64               `json:"temperature"`
+			TopP                float64               `json:"top_p"`
+			Stream              bool                  `json:"stream"`
 			StreamOptions       *struct {
 				IncludeUsage bool `json:"include_usage"`
 			} `json:"stream_options"`
@@ -409,6 +573,16 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 			} `json:"reasoning"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		tc, err := parseToolChoice(req.ToolChoice, req.Tools)
+		if err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		stopStrings, err := parseStopSequences(req.Stop)
+		if err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -428,12 +602,12 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 			http.Error(w, "unsupported reasoning_effort", http.StatusBadRequest)
 			return
 		}
-		reply := newChatReply(true, effort, tok.Decode)
+		router := newGlimmerStreamRouter(true, effort, req.Tools, tc, tok.Decode, stopStrings)
 		if req.MaxTokens <= 0 && req.MaxCompletionTokens > 0 {
 			req.MaxTokens = req.MaxCompletionTokens
 		}
 		if req.MaxTokens <= 0 {
-			req.MaxTokens = 256
+			req.MaxTokens = 2048
 		}
 		var overrides map[int][]float32
 		var imgIDs []int
@@ -472,7 +646,7 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 				}
 			}
 		}
-		text := formatChatMessagesWithReasoning(req.Messages, effort)
+		text := formatChatMessagesFull(req.Messages, effort, req.Tools, tc, req.ResponseFormat)
 		enc := tok.Encode(text)
 		promptIDs := make([]int, 0, len(enc)+1+len(imgIDs))
 		promptIDs = append(promptIDs, glimmerBOS)
@@ -481,6 +655,18 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 			promptIDs = append(promptIDs, int(id))
 		}
 		created := time.Now().Unix()
+		reqCtx, cancelReq := context.WithCancel(r.Context())
+		defer cancelReq()
+
+		finishReasonFor := func(res batchResult) string {
+			if len(router.toolCalls) > 0 {
+				return "tool_calls"
+			}
+			if router.stopTriggered {
+				return "stop"
+			}
+			return res.finishReason(req.MaxTokens, router.stops())
+		}
 
 		if req.Stream {
 			fl, ok := w.(http.Flusher)
@@ -492,33 +678,55 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("Connection", "keep-alive")
 			var writeMu sync.Mutex
-			res := batcher.submit(&batchRequest{
-				promptIDs:   promptIDs,
-				overrides:   overrides,
-				maxTokens:   req.MaxTokens,
-				temperature: req.Temperature,
-				topP:        req.TopP,
-				stopIDs:     reply.stops(),
-				onToken: func(id int) {
-					if !reply.accept(id) {
-						return
+			writeEvent := func(evs []streamEvent) {
+				for _, ev := range evs {
+					delta := map[string]any{}
+					if ev.reasoning != "" {
+						delta["reasoning_content"] = ev.reasoning
 					}
-					piece := tok.Decode([]int32{int32(id)})
+					if ev.content != "" {
+						delta["content"] = ev.content
+					}
+					if ev.toolCall != nil {
+						delta["tool_calls"] = []openAIToolCall{*ev.toolCall}
+					}
+					if len(delta) == 0 {
+						continue
+					}
 					chunk := map[string]any{
 						"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": respModel,
-						"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": piece}, "finish_reason": nil}},
+						"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": nil}},
 					}
 					b, _ := json.Marshal(chunk)
 					writeMu.Lock()
 					fmt.Fprintf(w, "data: %s\n\n", b)
 					fl.Flush()
 					writeMu.Unlock()
+				}
+			}
+			res := batcher.submit(&batchRequest{
+				promptIDs:   promptIDs,
+				overrides:   overrides,
+				maxTokens:   req.MaxTokens,
+				temperature: req.Temperature,
+				topP:        req.TopP,
+				stopIDs:     router.stops(),
+				cancel:      reqCtx.Done(),
+				onToken: func(id int) {
+					writeEvent(router.accept(id))
+					if router.stopTriggered {
+						cancelReq()
+					}
 				},
 			})
+			if r.Context().Err() != nil {
+				return
+			}
 			if res.err == nil {
+				writeEvent(router.flush())
 				done := map[string]any{
 					"id": "chatcmpl-eos", "object": "chat.completion.chunk", "created": created, "model": respModel,
-					"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": res.finishReason(req.MaxTokens, reply.stops())}},
+					"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": finishReasonFor(res)}},
 				}
 				b, _ := json.Marshal(done)
 				writeMu.Lock()
@@ -551,18 +759,49 @@ func newServeMuxWithDrafter(modelID string, eng glimmerEngine, tok *eosruntime.H
 			maxTokens:   req.MaxTokens,
 			temperature: req.Temperature,
 			topP:        req.TopP,
-			stopIDs:     reply.stops(),
+			stopIDs:     router.stops(),
+			cancel:      reqCtx.Done(),
+			onToken: func(id int) {
+				router.accept(id)
+				if router.stopTriggered {
+					cancelReq()
+				}
+			},
 		})
+		if r.Context().Err() != nil {
+			return
+		}
 		if res.err != nil {
 			http.Error(w, res.err.Error(), http.StatusInternalServerError)
 			return
 		}
-		out32 := reply.content(res.tokens)
+		router.flush()
+		msg := map[string]any{"role": "assistant"}
+		contentStr := router.contentAll.String()
+		if len(router.toolCalls) > 0 {
+			// Strip optional streaming index on buffered response tool_calls.
+			calls := make([]openAIToolCall, len(router.toolCalls))
+			for i, c := range router.toolCalls {
+				c.Index = nil
+				calls[i] = c
+			}
+			msg["tool_calls"] = calls
+			if contentStr == "" {
+				msg["content"] = nil
+			} else {
+				msg["content"] = contentStr
+			}
+		} else {
+			msg["content"] = contentStr
+		}
+		if rStr := router.reasoningAll.String(); rStr != "" {
+			msg["reasoning_content"] = rStr
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": "chatcmpl-eos", "object": "chat.completion", "created": created, "model": respModel,
 			"choices": []map[string]any{{
-				"index": 0, "message": map[string]any{"role": "assistant", "content": tok.Decode(out32)}, "finish_reason": res.finishReason(req.MaxTokens, reply.stops()),
+				"index": 0, "message": msg, "finish_reason": finishReasonFor(res),
 			}},
 			"usage": map[string]any{
 				"prompt_tokens":     res.stats.PromptTokens,

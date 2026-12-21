@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -271,5 +272,30 @@ func TestOpenAICompatBuckleyExtensions(t *testing.T) {
 	}
 	if len(eng.lastOpts.StopIDs) != len(glimmerStopIDs) {
 		t.Fatalf("reasoning.effort expected routed stops, got %v", eng.lastOpts.StopIDs)
+	}
+
+	// 5) /v1/models advertises supported_parameters including tools & reasoning_content.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"tools"`) || !strings.Contains(rec.Body.String(), `"reasoning_content"`) {
+		t.Fatalf("/v1/models missing supported_parameters: %s", rec.Body.String())
+	}
+
+	// 6) Default max_tokens raised to 2048 when omitted.
+	dBody := `{"model":"muse-glimmer-1.5-30b-nvfp4","messages":[{"role":"user","content":"hi"}]}`
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(dBody)))
+	if rec.Code != 200 || eng.lastOpts.MaxTokens != 2048 {
+		t.Fatalf("default max_tokens got %d (status=%d), want 2048", eng.lastOpts.MaxTokens, rec.Code)
+	}
+
+	// 7) Request cancellation wires non-nil Cancel channel.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(dBody)).WithContext(ctx)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if eng.lastOpts.Cancel == nil {
+		t.Fatal("expected non-nil Cancel channel on GenerateOptions")
 	}
 }

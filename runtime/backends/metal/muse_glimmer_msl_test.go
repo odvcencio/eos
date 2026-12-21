@@ -33,8 +33,8 @@ func TestMuseGlimmerMetalSource(t *testing.T) {
 		}
 	}
 	kernels := MuseGlimmerMetalKernels()
-	if len(kernels) != 36 {
-		t.Fatalf("got %d kernels, want 36", len(kernels))
+	if len(kernels) != 37 {
+		t.Fatalf("got %d kernels, want 37", len(kernels))
 	}
 	seen := make(map[string]bool)
 	for _, spec := range kernels {

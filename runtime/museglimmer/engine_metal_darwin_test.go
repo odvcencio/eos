@@ -217,15 +217,15 @@ func TestMetalGlimmerPrefixReuse(t *testing.T) {
 				t.Fatalf(">sw append mismatch: warm=%v cold=%v", warmApp, coldApp)
 			}
 
-			// 3) Partial mismatch > sliding window MUST NOT reuse (cold fallback).
+			// 3) Partial mismatch > sliding window (sw=3, ring=66) inside ringSlack stays bit-exact & reuses KV!
 			pDiverge := append([]int(nil), pLong...)
 			pDiverge[4] = 44
 			warmDiv, stDiv, err := e.Generate(pDiverge, GenerateOptions{MaxTokens: 4})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if stDiv.PrefixCachedTokens != 0 {
-				t.Fatalf(">sw partial prefix must not reuse KV: cached=%d", stDiv.PrefixCachedTokens)
+			if stDiv.PrefixCachedTokens != 4 {
+				t.Fatalf("inside-ring >sw partial prefix cached=%d, want 4", stDiv.PrefixCachedTokens)
 			}
 			e.Reset()
 			coldDiv, _, err := e.Generate(pDiverge, GenerateOptions{MaxTokens: 4})
@@ -233,10 +233,37 @@ func TestMetalGlimmerPrefixReuse(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !slices.Equal(warmDiv, coldDiv) {
-				t.Fatalf(">sw diverge mismatch: warm=%v cold=%v", warmDiv, coldDiv)
+				t.Fatalf("inside-ring >sw diverge mismatch: warm=%v cold=%v", warmDiv, coldDiv)
 			}
 
-			// 4) Reset clears prefix cache.
+			// 4) Unsafe rollback past sliding ring (prevLen=80, ring=66, needStart=max(0,4-3)=1 -> 80-66=14 > 1) MUST NOT reuse.
+			pVeryLong := make([]int, 80)
+			for i := range pVeryLong {
+				pVeryLong[i] = 1 + (i % 120)
+			}
+			e.Reset()
+			if _, _, err := e.Generate(pVeryLong, GenerateOptions{MaxTokens: 1}); err != nil {
+				t.Fatal(err)
+			}
+			pUnsafe := append([]int(nil), pVeryLong[:10]...)
+			pUnsafe[4] = 99
+			warmU, stU, err := e.Generate(pUnsafe, GenerateOptions{MaxTokens: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stU.PrefixCachedTokens != 0 {
+				t.Fatalf("unsafe past-ring partial prefix must not reuse KV: cached=%d", stU.PrefixCachedTokens)
+			}
+			e.Reset()
+			coldU, _, err := e.Generate(pUnsafe, GenerateOptions{MaxTokens: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(warmU, coldU) {
+				t.Fatalf("unsafe diverge mismatch: warm=%v cold=%v", warmU, coldU)
+			}
+
+			// 5) Reset clears prefix cache.
 			e.Reset()
 			if _, stR, err := e.Generate(pLong, GenerateOptions{MaxTokens: 2}); err != nil {
 				t.Fatal(err)

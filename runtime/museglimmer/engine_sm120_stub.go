@@ -15,6 +15,7 @@ type GenerateOptions struct {
 	EmbeddingOverrides map[int][]float32
 	Drafter            TokenDrafter
 	OnToken            func(tokenID int)
+	Cancel             <-chan struct{}
 }
 
 // GenerateStats summarizes VRAM placement and throughput for a generation run.

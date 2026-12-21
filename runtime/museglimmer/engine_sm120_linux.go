@@ -41,6 +41,7 @@ type GenerateOptions struct {
 	EmbeddingOverrides map[int][]float32
 	Drafter            TokenDrafter
 	OnToken            func(tokenID int)
+	Cancel             <-chan struct{}
 }
 
 // GenerateStats summarizes VRAM placement and throughput for a generation run.
@@ -2829,6 +2830,14 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	}
 	off := prefixCached
 	for off < len(promptIDs) {
+		if opts.Cancel != nil {
+			select {
+			case <-opts.Cancel:
+				unlock()
+				return nil, e.Stats(), nil
+			default:
+			}
+		}
 		rem := len(promptIDs) - off
 		isLast := rem <= maxPrefillB
 		batchLen := rem
@@ -2979,6 +2988,13 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			adaptCtrl = newAdaptiveDraftController(glimmerMaxStagedVerify - 1)
 		}
 		for len(gen) < maxTok {
+			if opts.Cancel != nil {
+				select {
+				case <-opts.Cancel:
+					goto doneGen
+				default:
+				}
+			}
 			rem := maxTok - len(gen)
 			// Safe sliding-window check: never let speculative KV writes overwrite live ring entries!
 			verifyCap := glimmerMaxBatch
@@ -3100,6 +3116,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			}
 		}
 	}
+doneGen:
 	decodeDur := time.Since(tDecode)
 	e.lastSeqTokens = append(e.lastSeqTokens[:0], history...)
 	e.lastKVLen = e.seqLen
