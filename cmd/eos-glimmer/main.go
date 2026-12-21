@@ -323,7 +323,7 @@ func formatChatMessagesWithReasoning(msgs []chatMessage, reasoning string) strin
 	if allowReasoning {
 		b.WriteString("<|start|>assistant")
 	} else {
-		b.WriteString("<|start|>assistant to=user<|message|>")
+		b.WriteString("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>")
 	}
 	return b.String()
 }

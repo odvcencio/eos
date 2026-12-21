@@ -120,12 +120,16 @@ func TestChatFormatAndServeEndpoints(t *testing.T) {
 	if !strings.Contains(got, "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs") {
 		t.Fatalf("missing system header: %q", got)
 	}
-	if !strings.Contains(got, "Reasoning strength: 8.") || !strings.Contains(got, "<|eot|><|start|>user<|message|>hi<|eot|><|start|>assistant to=user<|message|>") {
+	if !strings.Contains(got, "Reasoning strength: 8.") || !strings.HasSuffix(got, "<|eot|><|start|>user<|message|>hi<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>") {
 		t.Fatalf("unexpected chat template: %q", got)
 	}
 	rGot := formatChatMessagesWithReasoning([]chatMessage{{Role: "user", Content: "hi"}}, "high")
 	if !strings.Contains(rGot, "Reasoning strength: 256.") || !strings.HasSuffix(rGot, "<|eot|><|start|>assistant") {
 		t.Fatalf("unexpected reasoning template: %q", rGot)
+	}
+	offGot := formatChatMessagesWithReasoning([]chatMessage{{Role: "user", Content: "Say hi."}}, "off")
+	if !strings.HasSuffix(offGot, "<|eot|><|start|>user<|message|>Say hi.<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>") {
+		t.Fatalf("unexpected direct-mode template: %q", offGot)
 	}
 	mux := newServeMux("test-model", nil, nil)
 	rec := httptest.NewRecorder()
