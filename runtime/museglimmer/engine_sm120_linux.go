@@ -40,6 +40,7 @@ type GenerateOptions struct {
 	ReusePrefix        bool
 	EmbeddingOverrides map[int][]float32
 	Drafter            TokenDrafter
+	Constraint         TokenConstraint
 	OnToken            func(tokenID int)
 	Cancel             <-chan struct{}
 }
@@ -2729,7 +2730,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	for _, id := range opts.StopIDs {
 		stopSet[id] = true
 	}
-	greedy := opts.Temperature <= 0
+	greedy := opts.Temperature <= 0 && opts.Constraint == nil
 	rng := rand.New(rand.NewSource(42))
 	var prefixCached int
 	var reusedDFlash bool
@@ -2948,7 +2949,14 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		}
 		off += batchLen
 	}
-	if !greedy {
+	if opts.Constraint != nil {
+		tok, _, cerr := opts.Constraint.Pick(e.logitsBuf)
+		if cerr != nil {
+			unlock()
+			return nil, e.Stats(), cerr
+		}
+		nextTok = tok
+	} else if !greedy {
 		nextTok = sampleToken(e.logitsBuf, opts.Temperature, opts.TopP, rng)
 	}
 	prefillDur := time.Since(tPrefill)
@@ -2976,7 +2984,7 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		if opts.OnToken != nil {
 			opts.OnToken(tok)
 		}
-		return stopSet[tok]
+		return stopSet[tok] || (opts.Constraint != nil && opts.Constraint.Complete())
 	}
 
 	pendingNewTaps := 0
@@ -3108,7 +3116,14 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			if e.captureTaps {
 				pendingNewTaps = 1
 			}
-			if !greedy {
+			if opts.Constraint != nil {
+				tok, _, cerr := opts.Constraint.Pick(e.logitsBuf)
+				if cerr != nil {
+					unlock()
+					return gen, e.Stats(), cerr
+				}
+				nextTok = tok
+			} else if !greedy {
 				nextTok = sampleToken(e.logitsBuf, opts.Temperature, opts.TopP, rng)
 			}
 			if emit(nextTok) {

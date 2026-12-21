@@ -1,4 +1,4 @@
-package main
+package glimmerserve
 
 import (
 	"encoding/json"

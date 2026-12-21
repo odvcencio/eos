@@ -38,11 +38,14 @@ On Apple M4 Pro Metal 4 kernel microbenchmarks (`vocab=248,320`, `TQ3-log8`): `B
 ## Install & Build
 
 ```bash
+# Prebuilt release installer (falls back to source build guidance if no release asset exists)
+curl -fsSL https://raw.githubusercontent.com/odvcencio/eos/main/scripts/install.sh | bash
+
 # Pure Go build (compiler, tooling, host runtime)
-CGO_ENABLED=0 go build ./cmd/eos
+make build-pure
 
 # Full native GPU build (CUDA on Linux, Metal 4 on macOS, Vulkan 1.1 on Linux/Windows)
-CGO_ENABLED=1 go build -o eos ./cmd/eos
+make build
 
 # Or install directly
 go install m31labs.dev/eos/cmd/eos@latest
@@ -58,6 +61,36 @@ eos backends --json
 ---
 
 ## Quick Starts
+
+### 0. Zero-Friction Pull & Unified Serve (`eos pull` & `eos serve`)
+
+Pull a Hugging Face checkpoint (auto-skipping `vision_tower`-only shards unless `--include-vision` is passed) and launch the right native engine automatically across Muse Glimmer, Aether Mini/Max (LoopedMoE/RecurrentMoE), and `.mll` packages:
+
+```bash
+# Pull a checkpoint directly from Hugging Face
+eos pull hf://owner/repo[@rev]
+
+# Serve a local directory, Hugging Face ref, or .mll file (flags work before or after the target)
+eos serve /path/to/muse-glimmer-1.5-30b-nvfp4 --listen 127.0.0.1:8080 --kv-bits 4 --max-batch 4
+eos serve hf://owner/repo --listen 127.0.0.1:8080
+eos serve model-q4.mll --listen 127.0.0.1:8080
+```
+
+Muse Glimmer serving supports OpenAI-compatible SSE streaming, tool calling (with direct-mode post-tool synthesis), multi-slot continuous batching on CUDA and Apple Silicon Metal 4, and grammar-constrained `response_format` (`json_schema` and `json_object`). Reproduce the full serving suite with:
+
+```bash
+python3 scripts/bench_serving.py --url http://127.0.0.1:8080/v1 --concurrency 4 --max-tokens 96
+```
+
+Verified live measurements (`muse-glimmer-1.5-30b-nvfp4`, `eos serve` / `eos-glimmer serve`):
+
+| Hardware / Backend | Workload | Result | Notes |
+| --- | --- | --- | --- |
+| **Apple M4 Pro (48 GiB · Metal 4)** | Single-stream SSE + GPU DFlash-2 | **17.32 tok/s** decode (`13.68` e2e) | TTFT `1,475.2 ms`, `96` tok; non-stream `17.00 tok/s` (`spec_rounds=42`, `53/290` accepted, `2.26` commits/round) |
+| **Apple M4 Pro (48 GiB · Metal 4)** | Multi-turn `>2K` prefix cache | **50.48×** TTFT speedup (`52.2×` prefill) | SSE `34,753.5 → 688.5 ms`; non-stream `3,363/3,407` cached (`35,301.3 → 676.4 ms`, `5,036.8 tok/s` eff; `40.60 tok/s` structured decode, `8.0` commits/round) |
+| **Apple M4 Pro (48 GiB · Metal 4)** | 4-way continuous batching (`max_batch=4`) | **16.22 tok/s** agg (`4.06`/req) | `343` tok in `21,142.5 ms`, `batched_steps+=95`, `errs=0`, `17,771.1 MiB` (`+468 MiB` over single-slot), `4.84 s` load |
+| **Apple M4 Pro (48 GiB · Metal 4)** | Strict `json_schema` + 2-turn tools | **5/5 PASS** · **0 tool loops** | Verified via `scripts/bench_serving.py` and `buckley --tools read_file` (`requests=2`, `tool_calls=1`) |
+| **NVIDIA RTX 5070 Ti (16 GiB · CUDA `sm_120`, 12 GiB cap)** | Unified `eos serve` + strict `json_schema` | `319.24 tok/s` prefill · `9.64 tok/s` decode | `41` GPU / `11` CPU layers, `11,981.3 MiB` VRAM, `2,855.5 MiB` pinned async spill, `13.8 s` load, exact `{"is_prime":true,"number":17}` |
 
 ### 1. Serve Qwen4-35B-A3B at 1M Context (Fully Offline)
 

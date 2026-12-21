@@ -1,4 +1,4 @@
-package main
+package glimmerserve
 
 type specSlotDraft struct {
 	Slot int

@@ -1,0 +1,102 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-darwin-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Build native Metal 4 binaries (darwin-arm64)
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          mkdir -p dist/pkg
+          go build -ldflags="-s -w" -o dist/pkg/eos ./cmd/eos
+          go build -ldflags="-s -w" -o dist/pkg/eos-glimmer ./cmd/eos-glimmer
+          tar -C dist/pkg -czf dist/eos-darwin-arm64.tar.gz eos eos-glimmer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eos-darwin-arm64
+          path: dist/eos-darwin-arm64.tar.gz
+
+  build-linux-pure:
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Build pure-Go binaries (linux-${{ matrix.arch }})
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p dist/pkg
+          go build -ldflags="-s -w" -o dist/pkg/eos ./cmd/eos
+          go build -ldflags="-s -w" -o dist/pkg/eos-glimmer ./cmd/eos-glimmer
+          tar -C dist/pkg -czf dist/eos-linux-${{ matrix.arch }}.tar.gz eos eos-glimmer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eos-linux-${{ matrix.arch }}
+          path: dist/eos-linux-${{ matrix.arch }}.tar.gz
+
+  build-linux-cuda:
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - name: Install build deps
+        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates tar
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Build native CUDA binaries (linux-amd64-cuda)
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          mkdir -p dist/pkg
+          go build -ldflags="-s -w" -o dist/pkg/eos ./cmd/eos
+          go build -ldflags="-s -w" -o dist/pkg/eos-glimmer ./cmd/eos-glimmer
+          tar -C dist/pkg -czf dist/eos-linux-amd64-cuda.tar.gz eos eos-glimmer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eos-linux-amd64-cuda
+          path: dist/eos-linux-amd64-cuda.tar.gz
+
+  publish:
+    needs: [build-darwin-arm64, build-linux-pure, build-linux-cuda]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          sha256sum eos-*.tar.gz > checksums.txt
+          cat checksums.txt
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/eos-*.tar.gz dist/checksums.txt \
+            --title "Eos ${GITHUB_REF_NAME}" \
+            --generate-notes

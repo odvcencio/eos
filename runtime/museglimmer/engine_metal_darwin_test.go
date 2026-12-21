@@ -469,3 +469,114 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 			B, gpuNoLM, wallNoLM, proj52, float64(B)*1000.0/proj52)
 	}
 }
+
+func TestMetalGlimmerMultiSlotBatchParity(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	dir := metalTestCheckpoint(t)
+	prompts := [][]int{
+		{1, 2, 3, 4, 5},
+		{10, 11, 12, 13, 14, 15, 16, 17, 18},
+		{20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
+		{40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57},
+	}
+	genLens := []int{4, 7, 5, 6}
+	for _, bits := range []int{4, 16} {
+		t.Run(fmt.Sprintf("KV%d", bits), func(t *testing.T) {
+			e, err := OpenMetalEngineWithOptions(dir, SM120Options{
+				FullKVBits:    bits,
+				MaxFullSlots:  128,
+				MaxBatchSlots: 4,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			if e.MaxBatchSlots() != 4 || e.SlotContextCap() != 32 {
+				t.Fatalf("got maxBatch=%d slotCap=%d, want 4/32", e.MaxBatchSlots(), e.SlotContextCap())
+			}
+
+			want := make([][]int, 4)
+			for i, p := range prompts {
+				e.Reset()
+				toks, _, err := e.Generate(p, GenerateOptions{MaxTokens: genLens[i]})
+				if err != nil {
+					t.Fatalf("serial Generate[%d]: %v", i, err)
+				}
+				want[i] = toks
+			}
+
+			got := make([][]int, 4)
+			lastTok := make([]int, 4)
+			active := []int{0, 1, 2, 3}
+			for _, s := range active {
+				ft, err := e.PrefillSlot(s, prompts[s], nil)
+				if err != nil {
+					t.Fatalf("PrefillSlot(%d): %v", s, err)
+				}
+				got[s] = append(got[s], ft)
+				lastTok[s] = ft
+			}
+			for len(active) > 0 {
+				var stepSlots, stepToks []int
+				for _, s := range active {
+					if len(got[s]) < genLens[s] {
+						stepSlots = append(stepSlots, s)
+						stepToks = append(stepToks, lastTok[s])
+					}
+				}
+				if len(stepSlots) == 0 {
+					break
+				}
+				preds, err := e.StepBatchSlots(stepSlots, stepToks)
+				if err != nil {
+					t.Fatalf("StepBatchSlots(%v): %v", stepSlots, err)
+				}
+				var nextActive []int
+				for i, s := range stepSlots {
+					got[s] = append(got[s], preds[i])
+					lastTok[s] = preds[i]
+					if len(got[s]) < genLens[s] {
+						nextActive = append(nextActive, s)
+					}
+				}
+				active = nextActive
+			}
+			for s := range 4 {
+				if !slices.Equal(got[s], want[s]) {
+					t.Fatalf("KV%d slot %d mismatch: got=%v want=%v", bits, s, got[s], want[s])
+				}
+			}
+
+			// Warm PrefillSlotReuse on slot 2 with shared prefix (reuse=8).
+			pReuse := append([]int(nil), prompts[2]...)
+			pReuse[10] = 66
+			e.Reset()
+			wantReuse, _, err := e.Generate(pReuse, GenerateOptions{MaxTokens: 4})
+			if err != nil {
+				t.Fatalf("serial Generate reuse: %v", err)
+			}
+			if _, err := e.PrefillSlot(2, prompts[2], nil); err != nil {
+				t.Fatalf("warm PrefillSlot(2): %v", err)
+			}
+			ftReuse, err := e.PrefillSlotReuse(2, pReuse, 8, nil)
+			if err != nil {
+				t.Fatalf("PrefillSlotReuse(2): %v", err)
+			}
+			gotReuse := []int{ftReuse}
+			cur := ftReuse
+			for len(gotReuse) < 4 {
+				preds, err := e.StepBatchSlots([]int{2}, []int{cur})
+				if err != nil {
+					t.Fatalf("StepBatchSlots reuse: %v", err)
+				}
+				cur = preds[0]
+				gotReuse = append(gotReuse, cur)
+			}
+			if !slices.Equal(gotReuse, wantReuse) {
+				t.Fatalf("KV%d reuse slot 2 mismatch: got=%v want=%v", bits, gotReuse, wantReuse)
+			}
+		})
+	}
+}

@@ -1,4 +1,4 @@
-package main
+package glimmerserve
 
 import (
 	"bytes"
@@ -30,6 +30,19 @@ type chatReply struct {
 	header               []int32
 	decode               func([]int32) string
 }
+
+// NewChatReply constructs a streaming/buffered recipient filter for Muse Glimmer CLI output.
+func NewChatReply(chat bool, effort string, decode func([]int32) string) ChatReply {
+	return newChatReply(chat, effort, decode)
+}
+
+// ChatReply is the exported alias of chatReply for CLI callers.
+type ChatReply = chatReply
+
+func (r ChatReply) Stops() []int              { return r.stops() }
+func (r *ChatReply) Accept(id int) bool       { return r.accept(id) }
+func (r ChatReply) Content(ids []int) []int32 { return r.content(ids) }
+func (r ChatReply) Routed() bool              { return r.routed }
 
 func newChatReply(chat bool, effort string, decode func([]int32) string) chatReply {
 	_, routed := reasoningStrength(effort)
@@ -490,9 +503,10 @@ type streamEvent struct {
 // reasoning_content, content, and <atem:function_calls> tool_calls with
 // incremental rune-safe UTF-8 decoding and stop-sequence truncation.
 type glimmerStreamRouter struct {
-	raw           bool
-	routed        bool
-	hasTools      bool
+	raw            bool
+	routed         bool
+	quietReasoning bool
+	hasTools       bool
 	schemas       toolSchemas
 	decode        func([]int32) string
 	stopStrings   []string
@@ -707,6 +721,9 @@ func safeUTF8PrefixLen(s string) int {
 
 func (r *glimmerStreamRouter) pushReasoningToken(id int32) []streamEvent {
 	r.segIDs = append(r.segIDs, id)
+	if r.quietReasoning {
+		return nil
+	}
 	full := r.decode(r.segIDs)
 	safe := safeUTF8PrefixLen(full)
 	if safe <= r.segEmitted {
@@ -835,7 +852,7 @@ func (r *glimmerStreamRouter) closeSegment() []streamEvent {
 	var evs []streamEvent
 	switch r.channel {
 	case channelSelf:
-		if len(r.segIDs) > 0 {
+		if !r.quietReasoning && len(r.segIDs) > 0 {
 			full := r.decode(r.segIDs)
 			if len(full) > r.segEmitted {
 				piece := full[r.segEmitted:]

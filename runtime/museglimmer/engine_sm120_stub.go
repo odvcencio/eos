@@ -14,6 +14,7 @@ type GenerateOptions struct {
 	ReusePrefix        bool
 	EmbeddingOverrides map[int][]float32
 	Drafter            TokenDrafter
+	Constraint         TokenConstraint
 	OnToken            func(tokenID int)
 	Cancel             <-chan struct{}
 }

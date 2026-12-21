@@ -2461,3 +2461,236 @@ kernel void glimmer_metal_gqa_prefill_gate_q4_batch_dev(
 }
 
 // ============================================================================
+
+// ============================================================================
+// 37-40) Multi-slot continuous batching KV kernels (dSlotMeta = [slot, pos] * B).
+// Each row b reads/writes its disjoint slot partition at slotIdx * slotCap.
+// ============================================================================
+
+kernel void glimmer_metal_qk_norm_rope_kv_append_slots(
+    device float* q                  [[buffer(0)]],
+    device float* k                  [[buffer(1)]],
+    device const float* v            [[buffer(2)]],
+    device half* kCache              [[buffer(3)]],
+    device half* vCache              [[buffer(4)]],
+    device const float2* ropeTable   [[buffer(5)]],
+    constant int& maxRoPEPos         [[buffer(6)]],
+    constant int& nQ                 [[buffer(7)]],
+    constant int& nKV                [[buffer(8)]],
+    constant int& headDim            [[buffer(9)]],
+    device const int* dSlotMeta      [[buffer(10)]],
+    constant int& slotCap            [[buffer(11)]],
+    constant float& ropeTheta        [[buffer(12)]],
+    constant float& qkScale          [[buffer(13)]],
+    constant float& eps              [[buffer(14)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    int b = int(tg.y);
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    int bid = int(tg.x);
+    bool isQ = (bid < nQ);
+    int head = isQ ? bid : (bid - nQ);
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    int off = head * headDim;
+    ulong rowOff = isQ ? ((ulong)b * uint(qDim) + uint(off)) : ((ulong)b * uint(kvDim) + uint(off));
+    uint i0 = lane << 1;
+    uint i1 = i0 + 1u;
+    uint j0 = i0 + 64u;
+
+    device float* src = isQ ? (q + rowOff) : (k + rowOff);
+    float2 lo = *reinterpret_cast<device const float2*>(src + i0);
+    float2 hi = *reinterpret_cast<device const float2*>(src + j0);
+    float ss = simd_sum(lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y);
+    float inv = rsqrt(ss * (1.0f / 128.0f) + eps);
+    float x0 = lo.x * inv, x1 = lo.y * inv;
+    float y0 = hi.x * inv, y1 = hi.y * inv;
+
+    if (ropeTheta > 0.0f) {
+        float2 cs0, cs1;
+        if (pos < maxRoPEPos) {
+            device const float2* rp = ropeTable + (ulong)pos * 64u;
+            cs0 = rp[i0];
+            cs1 = rp[i1];
+        } else {
+            float f0 = float(pos) / pow(ropeTheta, float(2u * i0) * (1.0f / 128.0f));
+            float f1 = float(pos) / pow(ropeTheta, float(2u * i1) * (1.0f / 128.0f));
+            cs0 = float2(cos(f0), sin(f0));
+            cs1 = float2(cos(f1), sin(f1));
+        }
+        float nx0 = x0 * cs0.x - y0 * cs0.y;
+        float ny0 = x0 * cs0.y + y0 * cs0.x;
+        float nx1 = x1 * cs1.x - y1 * cs1.y;
+        float ny1 = x1 * cs1.y + y1 * cs1.x;
+        x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
+    }
+
+    if (isQ) {
+        *reinterpret_cast<device float2*>(q + rowOff + i0) = float2(x0 * qkScale, x1 * qkScale);
+        *reinterpret_cast<device float2*>(q + rowOff + j0) = float2(y0 * qkScale, y1 * qkScale);
+    } else {
+        int slot = slotIdx * slotCap + (pos % slotCap);
+        ulong cBase = (ulong)slot * uint(kvDim) + uint(off);
+        *reinterpret_cast<device half2*>(kCache + cBase + i0) = half2(half(x0), half(x1));
+        *reinterpret_cast<device half2*>(kCache + cBase + j0) = half2(half(y0), half(y1));
+        float2 vlo = *reinterpret_cast<device const float2*>(v + rowOff + i0);
+        float2 vhi = *reinterpret_cast<device const float2*>(v + rowOff + j0);
+        *reinterpret_cast<device half2*>(vCache + cBase + i0) = half2(half(vlo.x), half(vlo.y));
+        *reinterpret_cast<device half2*>(vCache + cBase + j0) = half2(half(vhi.x), half(vhi.y));
+    }
+}
+
+kernel void glimmer_metal_gqa_decode_gate_slots(
+    device const float* q            [[buffer(0)]],
+    device const float* gate         [[buffer(1)]],
+    device const half* kCache        [[buffer(2)]],
+    device const half* vCache        [[buffer(3)]],
+    device float* out                [[buffer(4)]],
+    constant int& nQ                 [[buffer(5)]],
+    constant int& nKV                [[buffer(6)]],
+    constant int& headDim            [[buffer(7)]],
+    device const int* dSlotMeta      [[buffer(8)]],
+    constant int& slotCap            [[buffer(9)]],
+    constant int& isSliding          [[buffer(10)]],
+    constant int& slidingWindow      [[buffer(11)]],
+    constant float& attnScale        [[buffer(12)]],
+    device half* outH                [[buffer(13)]],
+    constant int& writeH             [[buffer(14)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    int b = int(tg.y);
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    int qh = int(tg.x);
+    int kvh = qh / (nQ / nKV);
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    int dBase = int(lane) << 2;
+    ulong qOff = (ulong)b * uint(qDim) + uint(qh * headDim + dBase);
+    int kvOff = kvh * headDim + dBase;
+    float4 qv = *reinterpret_cast<device const float4*>(q + qOff) * attnScale;
+
+    int seqLen = pos + 1;
+    int cap = (isSliding != 0) ? min(slidingWindow, slotCap) : slotCap;
+    int activeLen = min(seqLen, cap);
+    int startPos = seqLen - activeLen;
+    ulong baseSlot = (ulong)slotIdx * uint(slotCap);
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < activeLen; ++i) {
+        int row = (startPos + i) % slotCap;
+        ulong base = (baseSlot + uint(row)) * uint(kvDim) + uint(kvOff);
+        float4 kf = float4(*reinterpret_cast<device const half4*>(kCache + base));
+        float sc = simd_sum(dot(qv, kf));
+        float newM = max(sc, m);
+        float alpha = exp(m - newM);
+        float beta = exp(sc - newM);
+        float4 vf = float4(*reinterpret_cast<device const half4*>(vCache + base));
+        l = l * alpha + beta;
+        acc = acc * alpha + beta * vf;
+        m = newM;
+    }
+
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
+    float4 res = (acc * invL) / (1.0f + exp(-gv));
+    *reinterpret_cast<device float4*>(out + qOff) = res;
+    if (writeH != 0) *reinterpret_cast<device half4*>(outH + qOff) = half4(res);
+}
+
+kernel void glimmer_metal_qk_norm_rope_kv_append_q4_slots(
+    device float* q                  [[buffer(0)]],
+    device float* k                  [[buffer(1)]],
+    device const float* v            [[buffer(2)]],
+    device uchar* kCodes             [[buffer(3)]],
+    device ushort* kScales           [[buffer(4)]],
+    device uchar* vCodes             [[buffer(5)]],
+    device ushort* vScales           [[buffer(6)]],
+    device const float2* ropeTable   [[buffer(7)]],
+    constant int& maxRoPEPos         [[buffer(8)]],
+    constant int& nQ                 [[buffer(9)]],
+    constant int& nKV                [[buffer(10)]],
+    constant int& headDim            [[buffer(11)]],
+    device const int* dSlotMeta      [[buffer(12)]],
+    constant int& slotCap            [[buffer(13)]],
+    constant float& ropeTheta        [[buffer(14)]],
+    constant float& qkScale          [[buffer(15)]],
+    constant float& eps              [[buffer(16)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sK[128], sV[128];
+    int b = int(tg.y);
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    ulong qOff = (ulong)b * uint(nQ * headDim);
+    ulong kvOff = (ulong)b * uint(nKV * headDim);
+    ulong slotRowOff = (ulong)slotIdx * uint(slotCap);
+    glimmer_append_q4_head(q + qOff, k + kvOff, v + kvOff,
+                           kCodes + slotRowOff * uint(nKV * 64),
+                           kScales + slotRowOff * uint(nKV * 8),
+                           vCodes + slotRowOff * uint(nKV * 64),
+                           vScales + slotRowOff * uint(nKV * 8),
+                           ropeTable, maxRoPEPos, nQ, nKV, headDim, pos, slotCap,
+                           ropeTheta, qkScale, eps, tg.x, lane, sK, sV);
+}
+
+kernel void glimmer_metal_gqa_decode_gate_q4_slots(
+    device const float* q            [[buffer(0)]],
+    device const float* gate         [[buffer(1)]],
+    device const uchar* kCodes       [[buffer(2)]],
+    device const ushort* kScales     [[buffer(3)]],
+    device const uchar* vCodes       [[buffer(4)]],
+    device const ushort* vScales     [[buffer(5)]],
+    device float* out                [[buffer(6)]],
+    constant int& nQ                 [[buffer(7)]],
+    constant int& nKV                [[buffer(8)]],
+    constant int& headDim            [[buffer(9)]],
+    device const int* dSlotMeta      [[buffer(10)]],
+    constant int& slotCap            [[buffer(11)]],
+    constant float& attnScale        [[buffer(12)]],
+    device half* outH                [[buffer(13)]],
+    constant int& writeH             [[buffer(14)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    int b = int(tg.y);
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    int seqLen = pos + 1;
+    int activeLen = min(seqLen, slotCap);
+    int startPos = seqLen - activeLen;
+    int kvh = int(tg.x) / (nQ / nKV);
+    ulong qOff = ((ulong)b * uint(nQ) + tg.x) * uint(headDim) + (lane << 2);
+    float4 qv = *reinterpret_cast<device const float4*>(q + qOff) * attnScale;
+    ulong baseSlot = (ulong)slotIdx * uint(slotCap);
+    float m = -1e30f, l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < activeLen; ++i) {
+        int row = (startPos + i) % slotCap;
+        ulong kv = (baseSlot + uint(row)) * uint(nKV) + uint(kvh);
+        ulong cb = kv * 64u + (lane << 1);
+        ulong sb = kv * 8u + (lane >> 2);
+        ushort pkK = *reinterpret_cast<device const ushort*>(kCodes + cb);
+        float4 kf = glimmer_metal_q4_unpack4(pkK, kScales[sb]);
+        float sc = simd_sum(dot(qv, kf));
+        float newM = max(sc, m);
+        float alpha = exp(m - newM);
+        float beta = exp(sc - newM);
+        ushort pkV = *reinterpret_cast<device const ushort*>(vCodes + cb);
+        float4 vf = glimmer_metal_q4_unpack4(pkV, vScales[sb]);
+        l = l * alpha + beta;
+        acc = acc * alpha + beta * vf;
+        m = newM;
+    }
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
+    float4 res = (acc * invL) / (1.0f + exp(-gv));
+    *reinterpret_cast<device float4*>(out + qOff) = res;
+    if (writeH != 0) *reinterpret_cast<device half4*>(outH + qOff) = half4(res);
+}

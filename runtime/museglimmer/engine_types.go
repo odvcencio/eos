@@ -11,6 +11,13 @@ type SM120Options struct {
 	MaxBatchSlots int    // 0 = auto (4, up to 8 concurrent serve slots)
 }
 
+// TokenConstraint enforces grammar-constrained greedy token selection on full
+// vocabulary logits (e.g. JSON schema / JSON object response_format).
+type TokenConstraint interface {
+	Pick(logits []float32) (tokenID int, complete bool, err error)
+	Complete() bool
+}
+
 // TokenDrafter produces speculative draft tokens given the anchor token embedding,
 // captured target layer hidden-state taps (indexed by layer position in TargetLayerIDs),
 // and the full committed token history.

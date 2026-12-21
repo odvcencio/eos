@@ -58,3 +58,16 @@ func TestAttachDrafter(t *testing.T) {
 		t.Fatal("unexpected setter")
 	}
 }
+
+func TestPinSpillFlagOrder(t *testing.T) {
+	for _, args := range [][]string{
+		{"generate", "--pin-spill-mib", "3000", "--speculate", "--json"},
+		{"serve", "--pin-spill-mib", "3000", "--slot-prefill", "--max-batch", "2"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(args, &stdout, &stderr)
+		if code != 2 || !strings.Contains(stderr.String(), "usage: eos-glimmer "+args[0]) {
+			t.Fatalf("flags %v: %d %s", args, code, stderr.String())
+		}
+	}
+}

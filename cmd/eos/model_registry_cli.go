@@ -14,20 +14,38 @@ func runPull(args []string) error {
 	fs := flag.NewFlagSet("pull", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	modelsDir := fs.String("models-dir", "", "local models directory (default $EOS_MODELS_DIR or ~/.eos/models)")
+	includeVision := fs.Bool("include-vision", false, "include vision_tower shards when pulling hf:// repos")
 	force := fs.Bool("force", false, "re-download and re-seal even if already installed")
 	jsonOut := fs.Bool("json", false, "write pull result as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
-		return fmt.Errorf("usage: eos pull [--models-dir dir] [--force] [--json] <alias>")
+		return fmt.Errorf("usage: eos pull [--models-dir dir] [--include-vision] [--force] [--json] <alias | hf://owner/repo[@rev]>")
 	}
-	alias := fs.Arg(0)
+	target := fs.Arg(0)
 	var logW *os.File
 	if !*jsonOut {
 		logW = os.Stderr
 	}
-	res, err := eosruntime.PullCatalogModel(context.Background(), alias, eosruntime.PullCatalogOptions{
+	if eosruntime.IsHFRef(target) {
+		res, err := eosruntime.PullHFRepo(context.Background(), target, eosruntime.HFPullOptions{
+			ModelsDir:     *modelsDir,
+			IncludeVision: *includeVision,
+			Force:         *force,
+			LogWriter:     logW,
+		})
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSON(os.Stdout, res)
+		}
+		fmt.Printf("pulled: %s@%s -> %s (downloaded=%d cached=%d skipped_vision_shards=%d)\n",
+			res.RepoID, res.Revision, res.Dir, len(res.DownloadedFiles), len(res.CachedFiles), len(res.SkippedShards))
+		return nil
+	}
+	res, err := eosruntime.PullCatalogModel(context.Background(), target, eosruntime.PullCatalogOptions{
 		ModelsDir: *modelsDir,
 		Force:     *force,
 		LogWriter: logW,

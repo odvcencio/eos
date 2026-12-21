@@ -33,8 +33,8 @@ func TestMuseGlimmerMetalSource(t *testing.T) {
 		}
 	}
 	kernels := MuseGlimmerMetalKernels()
-	if len(kernels) != 37 {
-		t.Fatalf("got %d kernels, want 37", len(kernels))
+	if len(kernels) != 41 {
+		t.Fatalf("got %d kernels, want 41", len(kernels))
 	}
 	seen := make(map[string]bool)
 	for _, spec := range kernels {
@@ -59,6 +59,10 @@ func TestMuseGlimmerMetalBatchBindings(t *testing.T) {
 		"nvfp4_gate_up_swiglu_b64_mma":        "gC gS gScale uC uS uScale x out inter cols B lut256 outH writeH",
 		"qk_norm_rope_kv_append_q4_batch_dev": "q k v kCodes kScales vCodes vScales ropeTable maxRoPEPos nQ nKV headDim dVerifyState maxSlots ropeTheta qkScale eps",
 		"gqa_prefill_gate_q4_batch_dev":       "q gate kCodes kScales vCodes vScales out nQ nKV headDim dVerifyState maxSlots attnScale outH writeH",
+		"qk_norm_rope_kv_append_slots":        "q k v kCache vCache ropeTable maxRoPEPos nQ nKV headDim dSlotMeta slotCap ropeTheta qkScale eps",
+		"gqa_decode_gate_slots":               "q gate kCache vCache out nQ nKV headDim dSlotMeta slotCap isSliding slidingWindow attnScale outH writeH",
+		"qk_norm_rope_kv_append_q4_slots":     "q k v kCodes kScales vCodes vScales ropeTable maxRoPEPos nQ nKV headDim dSlotMeta slotCap ropeTheta qkScale eps",
+		"gqa_decode_gate_q4_slots":            "q gate kCodes kScales vCodes vScales out nQ nKV headDim dSlotMeta slotCap attnScale outH writeH",
 	} {
 		t.Run(name, func(t *testing.T) {
 			spec, ok := LookupMuseGlimmerMetalKernel("glimmer_metal_" + name)

@@ -1,4 +1,4 @@
-package main
+package glimmerserve
 
 import (
 	"fmt"
@@ -18,9 +18,17 @@ type batchRequest struct {
 	temperature float64
 	topP        float64
 	stopIDs     []int
+	constraint  museglimmer.TokenConstraint
 	onToken     func(tokenID int)
 	cancel      <-chan struct{}
 	done        chan batchResult
+}
+
+func drafterFor(d museglimmer.TokenDrafter, c museglimmer.TokenConstraint) museglimmer.TokenDrafter {
+	if c != nil {
+		return nil
+	}
+	return d
 }
 
 func (r *batchRequest) cancelled() bool {
@@ -63,7 +71,7 @@ type specBatchEngine interface {
 }
 
 type serveBatcher struct {
-	eng          glimmerEngine
+	eng          GlimmerEngine
 	batchEng     museglimmer.BatchEngine
 	reuseEng     slotReusePrefiller
 	specEng      specBatchEngine
@@ -79,11 +87,11 @@ type serveBatcher struct {
 	wg           sync.WaitGroup
 }
 
-func newServeBatcher(eng glimmerEngine, maxBatch int) *serveBatcher {
+func newServeBatcher(eng GlimmerEngine, maxBatch int) *serveBatcher {
 	return newServeBatcherWithDrafter(eng, maxBatch, nil)
 }
 
-func newServeBatcherWithDrafter(eng glimmerEngine, maxBatch int, drafter museglimmer.TokenDrafter) *serveBatcher {
+func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter museglimmer.TokenDrafter) *serveBatcher {
 	var be museglimmer.BatchEngine
 	var re slotReusePrefiller
 	var se specBatchEngine
@@ -209,9 +217,10 @@ func (s *serveBatcher) loop() {
 					Temperature:        req.temperature,
 					TopP:               req.topP,
 					StopIDs:            req.stopIDs,
-					SpeculateLookup:    s.drafter != nil && req.temperature == 0,
+					SpeculateLookup:    s.drafter != nil && req.temperature == 0 && req.constraint == nil,
 					EmbeddingOverrides: req.overrides,
-					Drafter:            s.drafter,
+					Drafter:            drafterFor(s.drafter, req.constraint),
+					Constraint:         req.constraint,
 					OnToken:            req.onToken,
 					Cancel:             req.cancel,
 				})
@@ -347,17 +356,77 @@ func (s *serveBatcher) loop() {
 				draining = false
 			}
 		}
+		// Grammar-constrained requests require full-vocab logits in Generate.
+		// Wait for any active multi-slot decodes to finish first so slot KV stays isolated.
+		if len(pending) > 0 && pending[0].constraint != nil {
+			if len(active) == 0 {
+				req := pending[0]
+				pending = pending[1:]
+				if req.cancelled() {
+					req.done <- batchResult{}
+					continue
+				}
+				if s.slotPrefixes != nil {
+					s.slotPrefixes.ClearAll()
+				}
+				s.activeSlots.Add(1)
+				toks, st, err := s.eng.Generate(req.promptIDs, museglimmer.GenerateOptions{
+					MaxTokens:          req.maxTokens,
+					Temperature:        0,
+					TopP:               req.topP,
+					StopIDs:            req.stopIDs,
+					SpeculateLookup:    false,
+					ReusePrefix:        true,
+					EmbeddingOverrides: req.overrides,
+					Constraint:         req.constraint,
+					OnToken:            req.onToken,
+					Cancel:             req.cancel,
+				})
+				s.activeSlots.Add(-1)
+				req.done <- batchResult{tokens: toks, stats: st, err: err}
+				continue
+			}
+		}
 		// When a single greedy request arrives with an attached DFlash-2 drafter
 		// and no concurrent slots are active, route through speculative Generate
-		// while it fits within the sliding window; longer prompts use a warm
-		// serving slot so ring slack preserves multi-turn prefix reuse.
-		useSingleSpec := len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0
+		// while it fits within the engine's single-sequence ring cap; longer prompts
+		// use a warm serving slot so ring slack preserves multi-turn prefix reuse.
+		useSingleSpec := len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0 && pending[0].constraint == nil
 		if useSingleSpec {
-			if sw, ok := s.eng.(interface{ SlotSlidingWindow() int }); ok {
+			if gc, ok := s.eng.(interface{ GenerateSlidingCap() int }); ok {
+				if cap := gc.GenerateSlidingCap(); cap > 0 && len(pending[0].promptIDs)+2 > cap {
+					useSingleSpec = false
+				}
+			} else if sw, ok := s.eng.(interface{ SlotSlidingWindow() int }); ok {
 				if win := sw.SlotSlidingWindow(); win > 0 && len(pending[0].promptIDs)+2 > win {
 					useSingleSpec = false
 				}
 			}
+		}
+		// Briefly coalesce concurrent arrivals so simultaneous multi-client bursts
+		// batch together in one MMA forward pass instead of taking exclusive Generate().
+		if useSingleSpec && s.maxBatch > 1 {
+			timer := time.NewTimer(3 * time.Millisecond)
+			select {
+			case req := <-s.reqCh:
+				s.queuedReqs.Add(-1)
+				pending = append(pending, req)
+				for draining := true; draining; {
+					select {
+					case req2 := <-s.reqCh:
+						s.queuedReqs.Add(-1)
+						pending = append(pending, req2)
+					default:
+						draining = false
+					}
+				}
+				useSingleSpec = false
+			case <-s.stopCh:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			timer.Stop()
 		}
 		if useSingleSpec {
 			req := pending[0]
@@ -386,8 +455,8 @@ func (s *serveBatcher) loop() {
 			req.done <- batchResult{tokens: toks, stats: st, err: err}
 			continue
 		}
-		// Admit as many pending requests as we have free KV slots.
-		for len(pending) > 0 && len(freeSlots) > 0 {
+		// Admit as many pending requests as we have free KV slots (holding back constrained requests).
+		for len(pending) > 0 && len(freeSlots) > 0 && pending[0].constraint == nil {
 			req := pending[0]
 			pending = pending[1:]
 			if req.cancelled() {

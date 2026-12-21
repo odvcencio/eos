@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"m31labs.dev/eos/internal/glimmerserve"
 	"m31labs.dev/eos/internal/moecheckpoint"
 	eosruntime "m31labs.dev/eos/runtime"
 	"m31labs.dev/eos/runtime/backend"
@@ -34,6 +35,40 @@ func (f *repeatableStringFlag) Set(val string) error {
 		*f = append(*f, trimmed)
 	}
 	return nil
+}
+
+// reorderServeArgs moves positional targets after flags so both
+// `eos serve <dir> --listen ...` and `eos serve --listen ... <dir>` work.
+func reorderServeArgs(fs *flag.FlagSet, args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				continue
+			}
+			f := fs.Lookup(name)
+			isBool := false
+			if f != nil {
+				if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+					isBool = true
+				}
+			}
+			if !isBool && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return append(flags, pos...)
 }
 
 func parseServeModelSpec(spec, modelsDir string) (string, string, error) {
@@ -143,6 +178,16 @@ func runServe(args []string) error {
 	moePrefixCache := fs.Bool("moe-prefix-cache", false, "reuse one Mini prompt prefix across consecutive requests on CPU or CUDA")
 	moeSpeculativeFlag := fs.String("moe-speculative", "off", "LoopedMoE speculative decoding: off, prompt, loop, theseus, or auto")
 	dailyPreset := fs.Bool("daily", false, "enable tuned consumer-GPU daily-driver defaults for Aether Mini and/or Aether Max (Q4 KV, TQ3 experts, prefix cache, speculation)")
+	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB for auto-detected Muse Glimmer serving (0 uses live free VRAM)")
+	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits for Muse Glimmer (4 or 16)")
+	maxCtx := fs.Int("max-ctx", 0, "full-attention KV cache context slots for Muse Glimmer (0=auto)")
+	maxBatch := fs.Int("max-batch", 4, "maximum concurrent continuous batching slots for Muse Glimmer (1..8)")
+	prefillBatch := fs.Int("prefill-batch", 64, "prefill tile batch size for Muse Glimmer (8..128)")
+	slotPrefill := fs.Bool("slot-prefill", false, "use batched CUDA prompt prefill inside each Muse Glimmer server slot")
+	pinSpill := fs.Uint64("pin-spill-mib", 0, "maximum MiB of pinned host RAM for staged Muse Glimmer layers")
+	dflashDir := fs.String("dflash", "", "optional DFlash-2 assistant directory for Muse Glimmer")
+	dflashMode := fs.String("dflash-mode", "auto", "DFlash-2 execution mode for Muse Glimmer: auto|gpu|staged|cpu")
+	includeVision := fs.Bool("include-vision", false, "include vision_tower shards when auto-pulling hf:// repos")
 	warmup := fs.Bool("warmup", true, "warm up models before accepting HTTP requests")
 	// Preserve existing Qwen4 scripts after generalizing the backend name.
 	fs.VisitAll(func(f *flag.Flag) {
@@ -150,7 +195,7 @@ func runServe(args []string) error {
 			fs.Var(f.Value, "qwen4-"+suffix, "alias for --"+f.Name)
 		}
 	})
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderServeArgs(fs, args)); err != nil {
 		return err
 	}
 	if *dailyPreset {
@@ -215,8 +260,61 @@ func runServe(args []string) error {
 	if *embeddingCacheMiB < 0 || *embeddingCacheMiB > math.MaxInt64>>20 {
 		return fmt.Errorf("--embedding-cache-mib must be a non-negative MiB budget that fits in int64 bytes")
 	}
-	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: eos serve [--model alias|name=path.mll]... [--lm alias|name=path.mll]... [--models-dir dir] [--default-model alias] [--listen 127.0.0.1:8080] [--unix /tmp/eos.sock]")
+	if fs.NArg() > 1 {
+		return fmt.Errorf("usage: eos serve [<dir | hf://owner/repo[@rev] | path.mll>] [--model alias|name=path.mll]... [--lm alias|name=path.mll]... [--models-dir dir] [--default-model alias] [--listen 127.0.0.1:8080] [--unix /tmp/eos.sock]")
+	}
+	var unifiedTarget string
+	if fs.NArg() == 1 {
+		unifiedTarget = strings.TrimSpace(fs.Arg(0))
+	} else if len(modelSpecs) == 1 && len(lmSpecs) == 0 && strings.TrimSpace(*recurrentMoECache) == "" && strings.TrimSpace(*moeDirFlag) == "" && strings.TrimSpace(*bundlePath) == "" {
+		cand := strings.TrimSpace(modelSpecs[0])
+		if eosruntime.IsHFRef(cand) {
+			unifiedTarget = cand
+			modelSpecs = nil
+		} else if fi, serr := os.Stat(cand); serr == nil && fi.IsDir() {
+			unifiedTarget = cand
+			modelSpecs = nil
+		}
+	}
+	if unifiedTarget != "" {
+		action, info, err := resolveUnifiedServeTarget(context.Background(), unifiedTarget, *modelsDir, *includeVision, os.Stderr)
+		if err != nil {
+			return err
+		}
+		switch action {
+		case serveRouteGlimmer:
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			modelID := strings.TrimSpace(*defaultModel)
+			if modelID == "" {
+				modelID = "muse-glimmer-1.5-30b-nvfp4"
+			}
+			return glimmerserve.Serve(ctx, glimmerserve.Config{
+				ModelDir:     info.Path,
+				ModelID:      modelID,
+				Addr:         strings.TrimSpace(*listenAddr),
+				VRAMCapGiB:   *vramGB,
+				PinSpillMiB:  *pinSpill,
+				KVBits:       *kvBits,
+				MaxCtx:       *maxCtx,
+				PrefillBatch: *prefillBatch,
+				SlotPrefill:  *slotPrefill,
+				MaxBatch:     *maxBatch,
+				DFlashDir:    *dflashDir,
+				DFlashMode:   *dflashMode,
+				Stderr:       os.Stderr,
+			})
+		case serveRouteRecurrentMoE:
+			*recurrentMoECache = info.Path
+			*dailyPreset = true
+		case serveRouteLoopedMoE:
+			*moeDirFlag = info.Path
+			*dailyPreset = true
+		case serveRouteMLLLM:
+			lmSpecs = append(lmSpecs, info.Path)
+		case serveRouteMLLEmbed:
+			modelSpecs = append(modelSpecs, info.Path)
+		}
 	}
 	if strings.TrimSpace(*listenAddr) == "" && strings.TrimSpace(*unixSock) == "" {
 		return fmt.Errorf("at least one of --listen or --unix must be non-empty")

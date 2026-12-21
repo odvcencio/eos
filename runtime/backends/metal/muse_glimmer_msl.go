@@ -26,6 +26,8 @@ func MuseGlimmerMetalKernels() []MetalKernelSpec {
 		"glimmer_metal_nvfp4_gemm_b64_mma", "glimmer_metal_nvfp4_qkv_gate_b64_mma",
 		"glimmer_metal_nvfp4_gate_up_swiglu_b64_mma", "glimmer_metal_qk_norm_rope_kv_append_q4_batch_dev",
 		"glimmer_metal_gqa_prefill_gate_q4_batch_dev", "glimmer_metal_copy_f32",
+		"glimmer_metal_qk_norm_rope_kv_append_slots", "glimmer_metal_gqa_decode_gate_slots",
+		"glimmer_metal_qk_norm_rope_kv_append_q4_slots", "glimmer_metal_gqa_decode_gate_q4_slots",
 	}
 	kernels := make([]MetalKernelSpec, len(entries))
 	for i, entry := range entries {

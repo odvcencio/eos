@@ -1,4 +1,4 @@
-package main
+package glimmerserve
 
 import (
 	"bytes"
@@ -195,17 +195,11 @@ func TestSlotStatsChargeFirstTokenToPrefill(t *testing.T) {
 	}
 }
 
-func TestPinSpillFlagOrder(t *testing.T) {
-	for _, args := range [][]string{
-		{"generate", "--pin-spill-mib", "3000", "--speculate", "--json"},
-		{"serve", "--pin-spill-mib", "3000", "--slot-prefill", "--max-batch", "2"},
-	} {
-		var stdout, stderr bytes.Buffer
-		code := run(args, &stdout, &stderr)
-		if code != 2 || !strings.Contains(stderr.String(), "usage: eos-glimmer "+args[0]) {
-			t.Fatalf("flags %v: %d %s", args, code, stderr.String())
-		}
-	}
+type mockDrafter struct{}
+
+func (mockDrafter) TargetLayerIDs() []int { return []int{1, 13, 25, 37, 49} }
+func (mockDrafter) Propose([]float32, [][]float32, []int, int) []int {
+	return []int{7}
 }
 
 func TestServeSingleGreedyUsesDrafterAndConcurrentBatches(t *testing.T) {
