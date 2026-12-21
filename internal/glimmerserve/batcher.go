@@ -1,10 +1,13 @@
 package glimmerserve
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,28 +88,65 @@ type radixCommitter interface {
 }
 
 type serveBatcher struct {
-	eng          GlimmerEngine
-	batchEng     museglimmer.BatchEngine
-	reuseEng     slotReusePrefiller
-	specEng      specBatchEngine
-	seqSetter    seqLenSetter
-	mixedEng     museglimmer.MixedBatchEngine
-	copier       museglimmer.SlotPrefixCopier
-	msDFlash     museglimmer.MultiSlotDrafterEngine
-	pagedKV      pagedKVReporter
-	radixCommit  radixCommitter
-	prefillChunk int
-	slotPrefixes *museglimmer.SlotPrefixTable
-	drafter      museglimmer.TokenDrafter
-	maxBatch     int
-	reqCh        chan *batchRequest
-	activeSlots  atomic.Int64
-	queuedReqs   atomic.Int64
-	batchedSteps atomic.Int64
-	onClose      func()
-	stopOnce     sync.Once
-	stopCh       chan struct{}
-	wg           sync.WaitGroup
+	eng                    GlimmerEngine
+	batchEng               museglimmer.BatchEngine
+	reuseEng               slotReusePrefiller
+	specEng                specBatchEngine
+	seqSetter              seqLenSetter
+	mixedEng               museglimmer.MixedBatchEngine
+	copier                 museglimmer.SlotPrefixCopier
+	msDFlash               museglimmer.MultiSlotDrafterEngine
+	kvImporter             museglimmer.SlotKVImporter
+	remotePrefill          *RemotePrefillClient
+	disaggMinTokens        int
+	pagedKV                pagedKVReporter
+	radixCommit            radixCommitter
+	prefillChunk           int
+	slotPrefixes           *museglimmer.SlotPrefixTable
+	drafter                museglimmer.TokenDrafter
+	maxBatch               int
+	reqCh                  chan *batchRequest
+	activeSlots            atomic.Int64
+	queuedReqs             atomic.Int64
+	batchedSteps           atomic.Int64
+	disaggPrefillsOK       atomic.Int64
+	disaggPrefillsFallback atomic.Int64
+	disaggBytesRx          atomic.Int64
+	onClose                func()
+	stopOnce               sync.Once
+	stopCh                 chan struct{}
+	wg                     sync.WaitGroup
+}
+
+const defaultDisaggMinTokens = 256
+
+func readDisaggMinTokens() int {
+	if raw := strings.TrimSpace(os.Getenv("EOS_DISAGG_MIN_TOKENS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultDisaggMinTokens
+}
+
+func requestContext(req *batchRequest, stopCh <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if (req != nil && req.cancel != nil) || stopCh != nil {
+		var reqCancel <-chan struct{}
+		if req != nil {
+			reqCancel = req.cancel
+		}
+		go func() {
+			select {
+			case <-reqCancel:
+				cancel()
+			case <-stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
 }
 
 func newServeBatcher(eng GlimmerEngine, maxBatch int) *serveBatcher {
@@ -121,6 +161,7 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 	var me museglimmer.MixedBatchEngine
 	var cp museglimmer.SlotPrefixCopier
 	var msd museglimmer.MultiSlotDrafterEngine
+	var kvi museglimmer.SlotKVImporter
 	var pkv pagedKVReporter
 	var rc radixCommitter
 	var prefillChunk int
@@ -135,6 +176,9 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 		}
 		if sset, ok := eng.(seqLenSetter); ok {
 			ss = sset
+		}
+		if imp, ok := eng.(museglimmer.SlotKVImporter); ok {
+			kvi = imp
 		}
 		if m, ok := eng.(museglimmer.MixedBatchEngine); ok && ss != nil && os.Getenv("EOS_CHUNKED_PREFILL") != "0" && m.MaxMixedBatchTokens() > 0 {
 			me = m
@@ -175,26 +219,60 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 		maxBatch = 1
 	}
 	sb := &serveBatcher{
-		eng:          eng,
-		batchEng:     be,
-		reuseEng:     re,
-		specEng:      se,
-		seqSetter:    ss,
-		mixedEng:     me,
-		copier:       cp,
-		msDFlash:     msd,
-		pagedKV:      pkv,
-		radixCommit:  rc,
-		prefillChunk: prefillChunk,
-		slotPrefixes: sp,
-		drafter:      drafter,
-		maxBatch:     maxBatch,
-		reqCh:        make(chan *batchRequest, 64),
-		stopCh:       make(chan struct{}),
+		eng:             eng,
+		batchEng:        be,
+		reuseEng:        re,
+		specEng:         se,
+		seqSetter:       ss,
+		mixedEng:        me,
+		copier:          cp,
+		msDFlash:        msd,
+		kvImporter:      kvi,
+		disaggMinTokens: readDisaggMinTokens(),
+		pagedKV:         pkv,
+		radixCommit:     rc,
+		prefillChunk:    prefillChunk,
+		slotPrefixes:    sp,
+		drafter:         drafter,
+		maxBatch:        maxBatch,
+		reqCh:           make(chan *batchRequest, 64),
+		stopCh:          make(chan struct{}),
 	}
 	sb.wg.Add(1)
 	go sb.loop()
 	return sb
+}
+
+func (s *serveBatcher) setRemotePrefill(client *RemotePrefillClient) {
+	s.remotePrefill = client
+	if s.disaggMinTokens <= 0 {
+		s.disaggMinTokens = readDisaggMinTokens()
+	}
+}
+
+func (s *serveBatcher) shouldOffloadPrefill(req *batchRequest, reuse int) bool {
+	return s.remotePrefill != nil &&
+		s.kvImporter != nil &&
+		len(req.overrides) == 0 &&
+		len(req.promptIDs) >= s.disaggMinTokens &&
+		reuse < len(req.promptIDs)/2
+}
+
+func (s *serveBatcher) tryRemotePrefill(slot int, req *batchRequest) (res RemotePrefillResult, ok bool, resetSlot bool) {
+	reqCtx, cancel := requestContext(req, s.stopCh)
+	defer cancel()
+	kvBits := s.eng.Stats().FullKVBits
+	res, err := s.remotePrefill.PrefillIntoSlot(reqCtx, slot, s.kvImporter, req.promptIDs, kvBits)
+	if err != nil {
+		s.disaggPrefillsFallback.Add(1)
+		log.Printf("glimmerserve: disagg prefill offload to %s failed (slot=%d tokens=%d): %v; falling back to local prefill",
+			s.remotePrefill.BaseURL, slot, len(req.promptIDs), err)
+		resetSlot = strings.Contains(err.Error(), "import slot")
+		return RemotePrefillResult{}, false, resetSlot
+	}
+	s.disaggPrefillsOK.Add(1)
+	s.disaggBytesRx.Add(res.Bytes)
+	return res, true, false
 }
 
 func (s *serveBatcher) close() {
@@ -214,20 +292,28 @@ func (s *serveBatcher) stats() map[string]any {
 		pagedOn = true
 		ps = s.pagedKV.PagedKVStats()
 	}
+	disaggNode := ""
+	if s.remotePrefill != nil {
+		disaggNode = s.remotePrefill.BaseURL
+	}
 	return map[string]any{
-		"max_batch":            s.maxBatch,
-		"active_slots":         s.activeSlots.Load(),
-		"queued_requests":      s.queuedReqs.Load(),
-		"total_batched_steps":  s.batchedSteps.Load(),
-		"continuous_batching":  s.batchEng != nil,
-		"chunked_prefill":      s.mixedEng != nil,
-		"prefix_blit":          s.copier != nil,
-		"paged_kv":             pagedOn,
-		"radix_cached_blocks":  ps.CachedRadixBlocks,
-		"paged_zero_copy_hits": ps.ZeroCopyHits,
-		"paged_cow_copies":     ps.CoWCopies,
-		"multislot_dflash":     s.msDFlash != nil && s.msDFlash.MultiSlotDFlashReady(),
-		"dflash_attached":      s.drafter != nil,
+		"max_batch":                s.maxBatch,
+		"active_slots":             s.activeSlots.Load(),
+		"queued_requests":          s.queuedReqs.Load(),
+		"total_batched_steps":      s.batchedSteps.Load(),
+		"continuous_batching":      s.batchEng != nil,
+		"chunked_prefill":          s.mixedEng != nil,
+		"prefix_blit":              s.copier != nil,
+		"paged_kv":                 pagedOn,
+		"radix_cached_blocks":      ps.CachedRadixBlocks,
+		"paged_zero_copy_hits":     ps.ZeroCopyHits,
+		"paged_cow_copies":         ps.CoWCopies,
+		"multislot_dflash":         s.msDFlash != nil && s.msDFlash.MultiSlotDFlashReady(),
+		"dflash_attached":          s.drafter != nil,
+		"disagg_prefill_node":      disaggNode,
+		"disagg_prefills_ok":       s.disaggPrefillsOK.Load(),
+		"disagg_prefills_fallback": s.disaggPrefillsFallback.Load(),
+		"disagg_bytes_rx":          s.disaggBytesRx.Load(),
 	}
 }
 
@@ -421,6 +507,49 @@ func (s *serveBatcher) loop() {
 			}
 		}
 
+		if waitDonor == nil && s.shouldOffloadPrefill(req, reuse) {
+			if rres, ok, resetSlot := s.tryRemotePrefill(slot, req); ok {
+				first := time.Now()
+				s.seqSetter.SetSlotSeqLen(slot, len(req.promptIDs))
+				if s.slotPrefixes != nil {
+					s.slotPrefixes.RecordActivePrefix(slot, req.promptIDs, len(req.promptIDs))
+				}
+				history := make([]int, len(req.promptIDs)+1)
+				copy(history, req.promptIDs)
+				history[len(req.promptIDs)] = rres.FirstToken
+				st := &activeSlotState{
+					start:        start,
+					first:        first,
+					slot:         slot,
+					req:          req,
+					prefixCached: 0,
+					lastTok:      rres.FirstToken,
+					seqLen:       len(req.promptIDs),
+					history:      history,
+					gen:          make([]int, 0, req.maxTokens),
+					stopSet:      makeStopSet(req.stopIDs),
+					prefillOff:   len(req.promptIDs),
+				}
+				st.gen = append(st.gen, rres.FirstToken)
+				if req.onToken != nil {
+					req.onToken(rres.FirstToken)
+				}
+				if st.stopSet[rres.FirstToken] || len(st.gen) >= req.maxTokens || req.cancelled() {
+					releaseSlot(st, true)
+					req.done <- batchResult{tokens: st.gen, stats: st.stats(s.eng.Stats(), first)}
+					return nil
+				}
+				active = append(active, st)
+				return st
+			} else if resetSlot {
+				s.batchEng.ResetSlot(slot)
+				if s.slotPrefixes != nil {
+					s.slotPrefixes.Clear(slot)
+				}
+				reuse = 0
+			}
+		}
+
 		if reuse > 0 {
 			s.seqSetter.SetSlotSeqLen(slot, reuse)
 			if s.slotPrefixes != nil {
@@ -474,14 +603,36 @@ func (s *serveBatcher) loop() {
 		start := time.Now()
 		var firstTok int
 		var err error
-		if reuse > 0 && s.reuseEng != nil && len(req.overrides) == 0 {
-			firstTok, err = s.reuseEng.PrefillSlotReuse(slot, req.promptIDs, reuse, req.overrides)
-		} else {
-			if s.slotPrefixes != nil {
-				s.slotPrefixes.Clear(slot)
+		usedRemote := false
+		if s.shouldOffloadPrefill(req, reuse) {
+			if rres, ok, resetSlot := s.tryRemotePrefill(slot, req); ok {
+				firstTok = rres.FirstToken
+				reuse = 0
+				usedRemote = true
+				if s.seqSetter != nil {
+					s.seqSetter.SetSlotSeqLen(slot, len(req.promptIDs))
+				}
+				if s.slotPrefixes != nil {
+					s.slotPrefixes.RecordActivePrefix(slot, req.promptIDs, len(req.promptIDs))
+				}
+			} else if resetSlot {
+				s.batchEng.ResetSlot(slot)
+				if s.slotPrefixes != nil {
+					s.slotPrefixes.Clear(slot)
+				}
+				reuse = 0
 			}
-			reuse = 0
-			firstTok, err = s.batchEng.PrefillSlot(slot, req.promptIDs, req.overrides)
+		}
+		if !usedRemote {
+			if reuse > 0 && s.reuseEng != nil && len(req.overrides) == 0 {
+				firstTok, err = s.reuseEng.PrefillSlotReuse(slot, req.promptIDs, reuse, req.overrides)
+			} else {
+				if s.slotPrefixes != nil {
+					s.slotPrefixes.Clear(slot)
+				}
+				reuse = 0
+				firstTok, err = s.batchEng.PrefillSlot(slot, req.promptIDs, req.overrides)
+			}
 		}
 		syncCaps()
 		first := time.Now()
@@ -591,7 +742,11 @@ func (s *serveBatcher) loop() {
 			syncCaps()
 			if best, reuse := s.slotPrefixes.AcquireBestSlot(freeSlots, pending[0].promptIDs); best >= 0 && reuse >= 64 {
 				useSingleSpec = false
+			} else if s.shouldOffloadPrefill(pending[0], reuse) {
+				useSingleSpec = false
 			}
+		} else if useSingleSpec && s.shouldOffloadPrefill(pending[0], 0) {
+			useSingleSpec = false
 		}
 		if useSingleSpec {
 			if gc, ok := s.eng.(interface{ GenerateSlidingCap() int }); ok {

@@ -192,6 +192,10 @@ func Serve(ctx context.Context, cfg Config) error {
 		cfg.Addr, st.GPULayers, st.CPULayers, st.LMHeadOnGPU, st.FullKVBits, st.MaxFullSlots, st.PrefillBatch, st.MaxBatchSlots, st.GPUUsedMiB, st.PinnedSpillMiB, st.AsyncSpill, st.DFlashMode, st.LoadMS)
 
 	mux, batcher := newServeMuxAndBatcher(cfg.ModelID, eng, tok, cfg.MaxBatch, cfg.ModelDir, drafter)
+	if cfg.PrefillNode != "" {
+		batcher.setRemotePrefill(NewRemotePrefillClient(cfg.PrefillNode, nil))
+		fmt.Fprintf(stderr, "disaggregated prefill offload enabled -> %s (min_tokens=%d)\n", cfg.PrefillNode, batcher.disaggMinTokens)
+	}
 	defer batcher.close()
 	srv := &http.Server{
 		Addr:              cfg.Addr,
