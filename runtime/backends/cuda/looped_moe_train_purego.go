@@ -29,6 +29,11 @@ const loopedTrainThreads = 128
 
 var errLoopedTrainGPUUnavailable = errors.New("looped CUDA training kernels are unavailable")
 
+var (
+	loopedLoRAForwardTCHook  func(m *ResidentExperts, r *RoutedQ4, td *loopedTrainDevice, x, a, b, dst []float32, batch, inDim, outDim, rank int, scale float32) (bool, error)
+	loopedLoRABackwardTCHook func(m *ResidentExperts, r *RoutedQ4, td *loopedTrainDevice, x, dy, a, b, dA, dB, dx []float32, batch, inDim, outDim, rank int, scale float32) (bool, error)
+)
+
 type loopedTrainDevice struct {
 	module uintptr // owned training module; 0 when borrowing the looped module
 	kFwd   uintptr
@@ -62,6 +67,9 @@ type loopedTrainDevice struct {
 
 	projDyBuf, projDxBuf uint64
 	capProjDy, capProjDx int
+
+	tcHBuf, tcDHBuf uint64
+	capTCH, capTCDH int
 }
 
 var loopedTrainDevices = struct {
@@ -262,6 +270,15 @@ func (m *ResidentExperts) LoRAForwardBatch(x, a, b, dst []float32, batch, inDim,
 	}
 	err = r.withContext(func() error {
 		td, terr := m.ensureLoopedTrainLocked()
+		if loopedLoRAForwardTCHook != nil {
+			if td == nil {
+				td = &loopedTrainDevice{}
+				setLoopedTrainDevice(m, td)
+			}
+			if used, tcErr := loopedLoRAForwardTCHook(m, r, td, x, a, b, dst, batch, inDim, outDim, rank, scale); used || tcErr != nil {
+				return tcErr
+			}
+		}
 		if terr != nil {
 			return terr
 		}
@@ -382,6 +399,15 @@ func (m *ResidentExperts) LoRABackwardBatch(x, dy, a, b, dA, dB, dx []float32, b
 	}
 	err = r.withContext(func() error {
 		td, terr := m.ensureLoopedTrainLocked()
+		if loopedLoRABackwardTCHook != nil {
+			if td == nil {
+				td = &loopedTrainDevice{}
+				setLoopedTrainDevice(m, td)
+			}
+			if used, tcErr := loopedLoRABackwardTCHook(m, r, td, x, dy, a, b, dA, dB, dx, batch, inDim, outDim, rank, scale); used || tcErr != nil {
+				return tcErr
+			}
+		}
 		if terr != nil {
 			return terr
 		}
