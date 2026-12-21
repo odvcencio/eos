@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"time"
 	"unsafe"
 
@@ -55,7 +56,15 @@ type residentDeltaNet struct {
 	input, qkv, convOut, z, gated, output                                                          uint64
 	a, b, dot, decay, beta                                                                         uint64
 	convState, recurrentState                                                                      uint64
+	wyOps                                                                                          deltaNetWYLauncher
 }
+
+type deltaNetWYLauncher interface {
+	forward(r *RoutedQ4, shape deltaNetShape, tokens int,
+		convOut, dot, decay, beta, recurrentState, gated uint64, fp16State bool) error
+}
+
+var initDeltaNetWY func(r *RoutedQ4, shape deltaNetShape, maxTokens int) (deltaNetWYLauncher, error)
 
 func (m *ResidentExperts) newDeltaNetWorkspace(shape deltaNetShape) (*residentDeltaNet, error) {
 	r := m.r
@@ -137,6 +146,11 @@ func (m *ResidentExperts) newDeltaNetWorkspace(shape deltaNetShape) (*residentDe
 	}
 	if err := r.allocatePrefillBuffers(layout...); err != nil {
 		return nil, err
+	}
+	if initDeltaNetWY != nil && tokens >= 32 {
+		if wyOps, err := initDeltaNetWY(r, shape, tokens); err == nil && wyOps != nil {
+			d.wyOps = wyOps
+		}
 	}
 	return d, nil
 }
@@ -460,14 +474,20 @@ func (d *residentDeltaNet) forwardWithPrecision(r *RoutedQ4, bank deltaNetLayer,
 			}
 		}
 	}
-	recurKernel := d.recurrent
-	if fp16State {
-		recurKernel = d.recurrentFP16
-	}
-	if err := r.gpuLaunch(recurKernel, s.valueHeads*4, 1, 64, unsafe.Pointer(&d.convOut), unsafe.Pointer(&d.dot),
-		unsafe.Pointer(&d.decay), unsafe.Pointer(&d.beta), unsafe.Pointer(&recurrentState), unsafe.Pointer(&d.gated),
-		unsafe.Pointer(&keys), unsafe.Pointer(&heads), unsafe.Pointer(&qkvRows), unsafe.Pointer(&count)); err != nil {
-		return err
+	if tokens >= 32 && d.wyOps != nil && os.Getenv("EOS_DELTANET_WY_PREFILL") != "0" {
+		if err := d.wyOps.forward(r, s, tokens, d.convOut, d.dot, d.decay, d.beta, recurrentState, d.gated, fp16State); err != nil {
+			return err
+		}
+	} else {
+		recurKernel := d.recurrent
+		if fp16State {
+			recurKernel = d.recurrentFP16
+		}
+		if err := r.gpuLaunch(recurKernel, s.valueHeads*4, 1, 64, unsafe.Pointer(&d.convOut), unsafe.Pointer(&d.dot),
+			unsafe.Pointer(&d.decay), unsafe.Pointer(&d.beta), unsafe.Pointer(&recurrentState), unsafe.Pointer(&d.gated),
+			unsafe.Pointer(&keys), unsafe.Pointer(&heads), unsafe.Pointer(&qkvRows), unsafe.Pointer(&count)); err != nil {
+			return err
+		}
 	}
 	if err := r.gpuLaunch(d.outputGate, s.valueHeads, tokens, deltaHeadWidth, unsafe.Pointer(&d.gated), unsafe.Pointer(&d.z),
 		unsafe.Pointer(&bank.norm), unsafe.Pointer(&d.quantized), unsafe.Pointer(&d.inputScales),
