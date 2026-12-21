@@ -5,6 +5,7 @@ package museglimmer
 import (
 	"fmt"
 	"math"
+	"os"
 	"runtime"
 	"slices"
 	"unsafe"
@@ -184,6 +185,13 @@ func (e *SM120Engine) runPrefillTile(tokens []int, basePos int, overrides map[in
 	hBlocks64 := uint32((e.hidden + 63) / 64)
 	iBlocks32 := uint32((e.inter + 31) / 32)
 
+	useFA2 := B >= 16 && e.headDim == 128 && e.nKV > 0 && e.nQ%e.nKV == 0 && e.fa2Ops != nil && os.Getenv("EOS_GLIMMER_CUDA_FA2") != "0"
+	var fa2GX, fa2GY uint32
+	if useFA2 {
+		gqa := e.nQ / e.nKV
+		fa2GX = uint32(e.nKV * ((gqa + 3) / 4))
+		fa2GY = uint32((B + 3) / 4)
+	}
 	for li := range e.layers {
 		dl := &e.devLayers[li]
 		spillSlot := -1
@@ -229,7 +237,17 @@ func (e *SM120Engine) runPrefillTile(tokens []int, basePos int, overrides map[in
 				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
 				return err
 			}
-			if err := e.launchOn(activeStream, e.ops.kGQAPrefillBatchQ4, uint32(e.nQ), uint32(B), 32,
+			if useFA2 {
+				if err := e.launchOn(activeStream, e.fa2Ops.kQ4, fa2GX, fa2GY, 128,
+					unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutGate),
+					unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
+					unsafe.Pointer(&e.dPAttn),
+					unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+					unsafe.Pointer(&b32), unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32),
+					unsafe.Pointer(&attnScale)); err != nil {
+					return err
+				}
+			} else if err := e.launchOn(activeStream, e.ops.kGQAPrefillBatchQ4, uint32(e.nQ), uint32(B), 32,
 				unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutGate),
 				unsafe.Pointer(&dl.kCodes), unsafe.Pointer(&dl.kScales), unsafe.Pointer(&dl.vCodes), unsafe.Pointer(&dl.vScales),
 				unsafe.Pointer(&e.dPAttn),
@@ -247,7 +265,16 @@ func (e *SM120Engine) runPrefillTile(tokens []int, basePos int, overrides map[in
 				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
 				return err
 			}
-			if err := e.launchOn(activeStream, e.ops.kGQAPrefillBatch, uint32(e.nQ), uint32(B), 32,
+			if useFA2 {
+				if err := e.launchOn(activeStream, e.fa2Ops.kF16, fa2GX, fa2GY, 128,
+					unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutGate),
+					unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dPAttn),
+					unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
+					unsafe.Pointer(&b32), unsafe.Pointer(&basePos32), unsafe.Pointer(&maxSlots32), unsafe.Pointer(&isSlid32), unsafe.Pointer(&window32),
+					unsafe.Pointer(&sw32), unsafe.Pointer(&attnScale)); err != nil {
+					return err
+				}
+			} else if err := e.launchOn(activeStream, e.ops.kGQAPrefillBatch, uint32(e.nQ), uint32(B), 32,
 				unsafe.Pointer(&e.dPOutQ), unsafe.Pointer(&e.dPOutGate),
 				unsafe.Pointer(&dl.kCache), unsafe.Pointer(&dl.vCache), unsafe.Pointer(&e.dPAttn),
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
@@ -391,6 +418,7 @@ func (e *SM120Engine) ensureTapsCap(layerIDs []int, capRows int) error {
 		if e.prefixGraph != nil {
 			e.prefixGraph.Invalidate()
 		}
+		e.invalidateVerifyGraph8Taps()
 		if err := cudaErr("free dTaps", e.d.free(e.dTaps)); err != nil {
 			return err
 		}

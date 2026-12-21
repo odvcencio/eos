@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -126,9 +127,10 @@ type SM120Engine struct {
 	ctx      uintptr
 	stream   uintptr
 	module   uintptr
-	ops      *glimmerOps
+	ops         *glimmerOps
 	b64Ops      *waveYB64Ops
 	bk128Ops    *waveZOps
+	fa2Ops      *flashPrefillSM120Ops
 	verifyB16   *verifyB16Ops
 	prefixGraph *residentPrefixGraph
 	dev       int32
@@ -139,12 +141,17 @@ type SM120Engine struct {
 	kDown   uintptr
 	closed  bool
 
-	graphGreedy    uintptr
-	graphLogits    uintptr
-	graphVerify8   uintptr
-	graphGreedyOff bool
-	graphLogitsOff bool
-	graphVerifyOff bool
+	graphGreedy         uintptr
+	graphLogits         uintptr
+	graphVerify8        uintptr
+	graphVerify8Taps    uintptr
+	graphVerify8TapsPtr uint64
+	graphVerify8TapsCap int
+	graphVerify8TapsIDs []int
+	graphGreedyOff      bool
+	graphLogitsOff      bool
+	graphVerifyOff      bool
+	graphVerifyTapsOff  bool
 
 	hidden  int
 	inter   int
@@ -461,6 +468,9 @@ func OpenSM120EngineWithOptions(modelDir string, opts SM120Options) (*SM120Engin
 	}
 	if zo, zerr := compileWaveZOps(e.d, e.info.SMMajor, e.info.SMMinor); zerr == nil {
 		e.bk128Ops = zo
+	}
+	if fo, ferr := compileFlashPrefillSM120Ops(e.d, e.info.SMMajor, e.info.SMMinor); ferr == nil {
+		e.fa2Ops = fo
 	}
 	if vo, verr := openVerifyB16Ops(e.d, e.info); verr == nil {
 		e.verifyB16 = vo
@@ -2296,6 +2306,13 @@ func (e *SM120Engine) runVerifyBatch8OnStream(stream uintptr) error {
 			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
 			return err
 		}
+		if e.captureTaps {
+			if _, ok := e.tapMap[li]; ok {
+				if err := e.captureTapOnStream(stream, li, e.dBX, B); err != nil {
+					return err
+				}
+			}
+		}
 		runtime.KeepAlive(mgs)
 		runtime.KeepAlive(mus)
 		runtime.KeepAlive(mds)
@@ -2342,10 +2359,72 @@ func (e *SM120Engine) runVerifyBatch8OnStream(stream uintptr) error {
 	return nil
 }
 
+func (e *SM120Engine) invalidateVerifyGraph8Taps() {
+	if e.graphVerify8Taps != 0 && e.d.hasGraphs {
+		_ = e.d.graphExecDest(e.graphVerify8Taps)
+	}
+	e.graphVerify8Taps = 0
+	e.graphVerify8TapsPtr = 0
+	e.graphVerify8TapsCap = 0
+	e.graphVerify8TapsIDs = nil
+	e.graphVerifyTapsOff = false
+}
+
+func (e *SM120Engine) captureVerifyGraph8(label string) (uintptr, error) {
+	if err := cudaErr("cuStreamBeginCapture_v2("+label+")", e.d.beginCapture(e.stream, cuStreamCaptureThread)); err != nil {
+		return 0, err
+	}
+	stepErr := e.runVerifyBatch8OnStream(e.stream)
+	var graph uintptr
+	endErr := cudaErr("cuStreamEndCapture("+label+")", e.d.endCapture(e.stream, &graph))
+	if stepErr != nil || endErr != nil || graph == 0 {
+		if graph != 0 {
+			_ = e.d.graphDestroy(graph)
+		}
+		if stepErr != nil {
+			return 0, stepErr
+		}
+		return 0, endErr
+	}
+	var exec uintptr
+	instErr := cudaErr("cuGraphInstantiateWithFlags("+label+")", e.d.graphInst(&exec, graph, 0))
+	_ = e.d.graphDestroy(graph)
+	if instErr != nil || exec == 0 {
+		if exec != 0 {
+			_ = e.d.graphExecDest(exec)
+		}
+		return 0, instErr
+	}
+	return exec, nil
+}
+
 func (e *SM120Engine) ensureVerifyGraph8() uintptr {
-	// The shared graph has no request-specific tap copies.
-	if e.captureTaps || !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU || e.dBLMOut == 0 || e.dVerifySplitO == 0 || e.dArgmaxBS1Vals == 0 {
+	if !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU || e.dBLMOut == 0 || e.dVerifySplitO == 0 || e.dArgmaxBS1Vals == 0 {
 		return 0
+	}
+	if e.captureTaps {
+		if os.Getenv("EOS_VERIFY_GRAPH_TAPS") == "0" || e.d.dtoDAsync == nil || e.dTaps == 0 || e.tapCapRows < glimmerMaxBatch || len(e.tapIDs) == 0 {
+			return 0
+		}
+		if e.graphVerify8Taps != 0 {
+			if e.graphVerify8TapsPtr == e.dTaps && e.graphVerify8TapsCap == e.tapCapRows && slices.Equal(e.graphVerify8TapsIDs, e.tapIDs) {
+				return e.graphVerify8Taps
+			}
+			e.invalidateVerifyGraph8Taps()
+		}
+		if e.graphVerifyTapsOff {
+			return 0
+		}
+		exec, err := e.captureVerifyGraph8("verify8_taps")
+		if err != nil {
+			e.graphVerifyTapsOff = true
+			return 0
+		}
+		e.graphVerify8Taps = exec
+		e.graphVerify8TapsPtr = e.dTaps
+		e.graphVerify8TapsCap = e.tapCapRows
+		e.graphVerify8TapsIDs = append([]int(nil), e.tapIDs...)
+		return exec
 	}
 	if e.graphVerify8 != 0 {
 		return e.graphVerify8
@@ -2353,27 +2432,8 @@ func (e *SM120Engine) ensureVerifyGraph8() uintptr {
 	if e.graphVerifyOff {
 		return 0
 	}
-	if err := cudaErr("cuStreamBeginCapture_v2(verify8)", e.d.beginCapture(e.stream, cuStreamCaptureThread)); err != nil {
-		e.graphVerifyOff = true
-		return 0
-	}
-	stepErr := e.runVerifyBatch8OnStream(e.stream)
-	var graph uintptr
-	endErr := cudaErr("cuStreamEndCapture(verify8)", e.d.endCapture(e.stream, &graph))
-	if stepErr != nil || endErr != nil || graph == 0 {
-		if graph != 0 {
-			_ = e.d.graphDestroy(graph)
-		}
-		e.graphVerifyOff = true
-		return 0
-	}
-	var exec uintptr
-	instErr := cudaErr("cuGraphInstantiateWithFlags(verify8)", e.d.graphInst(&exec, graph, 0))
-	_ = e.d.graphDestroy(graph)
-	if instErr != nil || exec == 0 {
-		if exec != 0 {
-			_ = e.d.graphExecDest(exec)
-		}
+	exec, err := e.captureVerifyGraph8("verify8")
+	if err != nil {
 		e.graphVerifyOff = true
 		return 0
 	}
@@ -2400,6 +2460,61 @@ func (e *SM120Engine) verifyStaged(tokens []int) ([]int, error) {
 	}
 	if e.dflashGPU != nil && e.captureTaps && os.Getenv("EOS_PRESTAGE_FC") != "0" {
 		_ = e.dflashGPU.PrestageFCAsync()
+	}
+	if len(tokens) >= 2 && e.lmOnGPU {
+		_ = e.ensureVerifyBuffers()
+		if e.dBLMOut != 0 && e.dArgmaxBS1Vals != 0 && e.dArgmaxBS1Idx != 0 {
+			h32, v32, one32, zero32 := int32(e.hidden), int32(e.vocab), int32(1), int32(0)
+			preEps := float32(e.cfg.TextConfig.RMSNormEps)
+			argGrid32 := int32(glimmerVerifyArgGrid)
+			out := make([]int, 0, len(tokens))
+			for start := 0; start < len(tokens); start += glimmerMaxBatch {
+				chunk := min(glimmerMaxBatch, len(tokens)-start)
+				b32 := int32(chunk)
+				srcX := e.dBX + uint64(start*e.hidden*4)
+				if err := e.launch(e.ops.kRMSNormBatch, 1, uint32(chunk), 256,
+					unsafe.Pointer(&srcX), unsafe.Pointer(&e.dFinalNorm), unsafe.Pointer(&e.dBNorm),
+					unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&zero32)); err != nil {
+					return nil, err
+				}
+				if err := e.projectAttention(0, e.lmDev, e.dBNorm, e.dBLMOut, v32, h32, b32); err != nil {
+					return nil, err
+				}
+				if err := e.launch(e.ops.kArgmaxBatchS1, uint32(glimmerVerifyArgGrid), uint32(chunk), 256,
+					unsafe.Pointer(&e.dBLMOut), unsafe.Pointer(&v32), unsafe.Pointer(&e.dArgmaxBS1Vals), unsafe.Pointer(&e.dArgmaxBS1Idx)); err != nil {
+					return nil, err
+				}
+				if err := e.launch(e.ops.kArgmaxBatchS2, 1, uint32(chunk), 64,
+					unsafe.Pointer(&e.dArgmaxBS1Vals), unsafe.Pointer(&e.dArgmaxBS1Idx), unsafe.Pointer(&argGrid32), unsafe.Pointer(&e.dBestIDs)); err != nil {
+					return nil, err
+				}
+				if err := cudaErr("download bestIDs", e.d.dtoH(unsafe.Pointer(&e.bestIDBuf[0]), e.dBestIDs, uintptr(chunk*4))); err != nil {
+					return nil, err
+				}
+				runtime.KeepAlive(b32)
+				runtime.KeepAlive(srcX)
+				rejected := false
+				for i := 0; i < chunk; i++ {
+					id := int(e.bestIDBuf[i])
+					out = append(out, id)
+					gi := start + i
+					if gi+1 < len(tokens) && id != tokens[gi+1] {
+						rejected = true
+						break
+					}
+				}
+				if rejected {
+					break
+				}
+			}
+			runtime.KeepAlive(h32)
+			runtime.KeepAlive(v32)
+			runtime.KeepAlive(one32)
+			runtime.KeepAlive(zero32)
+			runtime.KeepAlive(preEps)
+			runtime.KeepAlive(argGrid32)
+			return out, nil
+		}
 	}
 	// Stop projecting after the first rejection. The caller commits only
 	// the accepted prefix and the new greedy winner.
@@ -2442,6 +2557,9 @@ func (e *SM120Engine) runVerifyBatchGPU(tokens []int) ([]int, error) {
 		}
 		if err := cudaErr("cuGraphLaunch(verify8)", e.d.graphLaunch(g, e.stream)); err != nil {
 			return nil, err
+		}
+		if e.dflashGPU != nil && e.captureTaps && os.Getenv("EOS_PRESTAGE_FC") != "0" {
+			_ = e.dflashGPU.PrestageFCAsync()
 		}
 		if err := e.dtoHStream(e.stream, unsafe.Pointer(&e.bestIDBuf[0]), e.dBestIDs, uintptr(B*4)); err != nil {
 			return nil, err
@@ -3024,7 +3142,28 @@ func (e *SM120Engine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				}
 				var draft []int
 				if opts.Drafter != nil {
-					if err := e.dequantEmbedRow(e.xBuf, nextTok); err == nil {
+					if pl := lookupDraft(history, maxDraft); len(pl) >= 4 {
+						if e.captureTaps && pendingNewTaps > 0 {
+							if e.dflashGPU != nil && e.dflashGPU.mode != "staged" && pendingNewTaps <= e.dflashGPU.maxIngest {
+								if ierr := e.ingestDFlashContextDevice(0, pendingNewTaps); ierr != nil {
+									unlock()
+									return gen, e.Stats(), ierr
+								}
+							} else {
+								rows, terr := e.readTapRowsHost(0, pendingNewTaps)
+								if terr != nil {
+									unlock()
+									return gen, e.Stats(), terr
+								}
+								if ierr := e.ingestDFlashContext(opts.Drafter, rows); ierr != nil {
+									unlock()
+									return gen, e.Stats(), ierr
+								}
+							}
+							pendingNewTaps = 0
+						}
+						draft = pl
+					} else if err := e.dequantEmbedRow(e.xBuf, nextTok); err == nil {
 						if e.dflashGPU != nil && pendingNewTaps <= e.dflashGPU.maxIngest {
 							draft, err = e.proposeDFlashDevice(opts.Drafter, 0, pendingNewTaps, history, maxDraft)
 						} else {
@@ -3193,6 +3332,7 @@ func (e *SM120Engine) Close() error {
 		_ = e.d.graphExecDest(e.graphVerify8)
 		e.graphVerify8 = 0
 	}
+	e.invalidateVerifyGraph8Taps()
 	if e.stream != 0 && e.d.hasGraphs {
 		_ = e.d.streamDestroy(e.stream)
 		e.stream = 0
@@ -3271,6 +3411,7 @@ func (e *SM120Engine) Close() error {
 		e.prefixGraph = nil
 	}
 	e.verifyB16.Close(e.d)
+	e.fa2Ops.close(e.d)
 	e.bk128Ops.close(e.d)
 	e.b64Ops.close(e.d)
 	e.ops.close(e.d)
