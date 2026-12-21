@@ -15,20 +15,28 @@ import (
 	"m31labs.dev/eos/runtime/qwen3tts"
 )
 
-const qwen3TTSUsage = "eos qwen3tts --model <hf-dir> [--quant q4|q8|bf16|f32] [--device cpu|cuda|metal|auto] [--text \"...\" --out out.wav [--speaker name] [--language spanish] [--instruct \"...\"] [--ref-audio ref.wav] [--seed 42]] [--script script.json --out-dir dir] [--listen 127.0.0.1:8080] [--master] [--target-lufs -16] [--trim-silence] [--best-of 1] [--temperature 0] [--sub-temperature 0] [--first-chunk-frames 0] [--chunk-frames 0] [--crossfade-samples 0] [--max-tokens 2048]"
+const qwen3TTSUsage = "eos qwen3tts --model <hf-dir> [--quant q4|q8|bf16|f32] [--device cpu|cuda|metal|auto] [--preset raw|balanced|studio] [--text \"...\" --out out.wav [--speaker name] [--language spanish] [--instruct \"...\"] [--ref-audio ref.wav [--ref-text \"...\"] [--x-vector-only]] [--target-gender auto|male|female|none] [--sing-melody \"D4:2,F4:2,...\" [--sing-bpm 72] [--sing-vibrato 0.22]] [--seed 42]] [--script script.json --out-dir dir] [--listen 127.0.0.1:8080] [--audition-dir <dir> --listen 0.0.0.0:8765]"
 
 func runQwen3TTS(args []string) error {
 	fs := flag.NewFlagSet("qwen3tts", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	modelDir := fs.String("model", "", "Qwen3-TTS 12Hz Hugging Face snapshot directory")
+	auditionDir := fs.String("audition-dir", "", "serve a built-in browser WAV audition player from this directory (no --model required)")
 	quantFlag := fs.String("quant", "q8", "linear weight storage mode: q4, q8, bf16, or f32")
 	device := fs.String("device", "auto", "execution device: cpu, cuda, metal, or auto")
+	preset := fs.String("preset", "balanced", "quality preset: raw, balanced, or studio (--master --trim-silence --target-lufs -16 --sub-temperature 0.65)")
 	text := fs.String("text", "", "single utterance text to synthesize")
 	outWAV := fs.String("out", "", "output WAV path for --text mode")
 	speaker := fs.String("speaker", "", "speaker name (custom_voice models)")
 	language := fs.String("language", "auto", "target language (e.g. spanish, english, auto)")
 	instruct := fs.String("instruct", "", "natural-language style/voice instruction")
-	refAudio := fs.String("ref-audio", "", "reference WAV file for Base ECAPA-TDNN voice cloning")
+	refAudio := fs.String("ref-audio", "", "reference WAV file for Base voice cloning (ECAPA x-vector + 12Hz ICL when --ref-text is provided)")
+	refText := fs.String("ref-text", "", "transcript of --ref-audio to enable full 12Hz ICL voice cloning")
+	xVectorOnly := fs.Bool("x-vector-only", false, "force x-vector-only cloning even when --ref-text is provided")
+	targetGender := fs.String("target-gender", "auto", "gender gate for --best-of scoring: auto, male, female, or none")
+	singMelody := fs.String("sing-melody", "", "TD-PSOLA singing melody notes (e.g. \"D4:2, F4:2, G4:2, A4:3, D4:4\")")
+	singBPM := fs.Float64("sing-bpm", 72.0, "tempo (BPM) for --sing-melody")
+	singVibrato := fs.Float64("sing-vibrato", 0.22, "vibrato depth in semitones for --sing-melody")
 	nonStreaming := fs.String("non-streaming", "", "override non_streaming_mode (true/false; empty = model default)")
 	seed := fs.Uint64("seed", 42, "deterministic sampling seed")
 	temperature := fs.Float64("temperature", -1, "talker sampling temperature (<0 = model default)")
@@ -44,7 +52,7 @@ func runQwen3TTS(args []string) error {
 	bestOf := fs.Int("best-of", 1, "generate N takes and keep highest-scoring take")
 	scriptPath := fs.String("script", "", "batch localization script JSON path")
 	outDir := fs.String("out-dir", "", "output directory for --script WAVs and manifest.json")
-	listenAddr := fs.String("listen", "", "HTTP listen address for /v1/audio/speech and /healthz")
+	listenAddr := fs.String("listen", "", "HTTP listen address for /v1/audio/speech (or --audition-dir player) and /healthz")
 	firstChunk := fs.Int("first-chunk-frames", 0, "12Hz frames in first streaming audio chunk (0 = auto)")
 	chunkFrames := fs.Int("chunk-frames", 0, "12Hz frames in subsequent audio chunks (0 = auto: 300 for --script, 16 for streaming)")
 	leftContext := fs.Int("left-context-frames", qwen3tts.DefaultLeftContext, "left context frames for chunked codec decoding")
@@ -54,12 +62,82 @@ func runQwen3TTS(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *modelDir == "" || fs.NArg() != 0 {
+	if fs.NArg() != 0 {
+		return fmt.Errorf("usage: %s", qwen3TTSUsage)
+	}
+	// Standalone browser audition server requires no model checkpoint.
+	if *auditionDir != "" {
+		if *listenAddr == "" {
+			*listenAddr = "127.0.0.1:8765"
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		ln, err := net.Listen("tcp", *listenAddr)
+		if err != nil {
+			return fmt.Errorf("listen %s: %w", *listenAddr, err)
+		}
+		srv := &http.Server{
+			Handler:           qwen3tts.AuditionHTTPHandler(*auditionDir),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			<-ctx.Done()
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutCtx)
+		}()
+		fmt.Printf("qwen3tts audition player listening on http://%s (dir=%s)\n", ln.Addr().String(), *auditionDir)
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			return err
+		}
+		return nil
+	}
+
+	if *modelDir == "" {
 		return fmt.Errorf("usage: %s", qwen3TTSUsage)
 	}
 	quant, err := qwen3tts.ParseQuantMode(*quantFlag)
 	if err != nil {
 		return err
+	}
+
+	// Track which flags were explicitly set so --preset studio only fills unset defaults.
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	useMaster := *masterFlag
+	useTrim := *trimSilence
+	useLUFS := *targetLUFS
+	useSubTemp := *subTemp
+	switch strings.ToLower(strings.TrimSpace(*preset)) {
+	case "", "balanced":
+	case "raw":
+		if !setFlags["master"] {
+			useMaster = false
+		}
+	case "studio":
+		if !setFlags["master"] {
+			useMaster = true
+		}
+		if !setFlags["trim-silence"] {
+			useTrim = true
+		}
+		if !setFlags["target-lufs"] {
+			useLUFS = -16.0
+		}
+		if !setFlags["sub-temperature"] {
+			useSubTemp = 0.65
+		}
+	default:
+		return fmt.Errorf("invalid --preset %q (want raw, balanced, or studio)", *preset)
+	}
+
+	var melodyNotes []qwen3tts.MelodyNote
+	if strings.TrimSpace(*singMelody) != "" {
+		melodyNotes, err = qwen3tts.ParseMelody(*singMelody)
+		if err != nil {
+			return fmt.Errorf("parse --sing-melody: %w", err)
+		}
 	}
 
 	var optTemp, optTopP, optSubTemp, optSubTopP, optRep *float64
@@ -77,8 +155,8 @@ func runQwen3TTS(args []string) error {
 		v := *topP
 		optTopP = &v
 	}
-	if *subTemp >= 0 {
-		v := *subTemp
+	if useSubTemp >= 0 {
+		v := useSubTemp
 		optSubTemp = &v
 	}
 	if *subTopK >= 0 {
@@ -106,13 +184,13 @@ func runQwen3TTS(args []string) error {
 	}
 
 	masterOpts := qwen3tts.MasterOptions{
-		Enabled:         *masterFlag,
+		Enabled:         useMaster,
 		RemoveDC:        true,
-		TrimSilence:     *trimSilence,
+		TrimSilence:     useTrim,
 		TrimThresholdDB: -46.0,
 		PadLeadMs:       25,
 		PadTrailMs:      120,
-		TargetLUFS:      *targetLUFS,
+		TargetLUFS:      useLUFS,
 		PeakLimitDBFS:   -1.0,
 	}
 
@@ -172,6 +250,9 @@ func runQwen3TTS(args []string) error {
 			Speaker:              *speaker,
 			Instruct:             *instruct,
 			RefAudio:             *refAudio,
+			RefText:              *refText,
+			XVectorOnly:          *xVectorOnly,
+			TargetGender:         *targetGender,
 			NonStreamingMode:     optNonStream,
 			Temperature:          optTemp,
 			TopK:                 optTopK,
@@ -187,15 +268,39 @@ func runQwen3TTS(args []string) error {
 			LeftContextFrames:    *leftContext,
 			CrossfadeSamples:     *crossfade,
 		}
-		pcm, _, stats, metrics, err := engine.SynthesizeBestOf(ctx, req, *bestOf, masterOpts)
+		preMaster := masterOpts
+		if len(melodyNotes) > 0 {
+			// Apply TD-PSOLA pitch retargeting before final mastering.
+			preMaster.Enabled = false
+		}
+		pcm, _, stats, metrics, err := engine.SynthesizeBestOf(ctx, req, *bestOf, preMaster)
 		if err != nil {
 			return err
+		}
+		if len(melodyNotes) > 0 {
+			pcm, err = qwen3tts.RetargetSingingPCM16(pcm, stats.SampleRate, qwen3tts.SingOptions{
+				Melody:           melodyNotes,
+				BPM:              *singBPM,
+				VibratoSemitones: *singVibrato,
+			})
+			if err != nil {
+				return fmt.Errorf("singing retarget: %w", err)
+			}
+			if masterOpts.Enabled {
+				pcm, metrics = qwen3tts.MasterPCM16(pcm, stats.SampleRate, masterOpts)
+			} else {
+				metrics = qwen3tts.MeasureAudio(pcm, stats.SampleRate)
+			}
+			stats.Samples = len(pcm)
+			if stats.SampleRate > 0 {
+				stats.DurationSeconds = float64(len(pcm)) / float64(stats.SampleRate)
+			}
 		}
 		if err := qwen3tts.WriteWAVPCM16(*outWAV, pcm, stats.SampleRate); err != nil {
 			return err
 		}
-		fmt.Printf("wrote %s: backend=%s frames=%d duration=%.2fs ttfa=%.1fms rtf=%.3f lufs=%.1f peak=%.1fdBFS clips=%d cached_prefix=%d seed=%d eos=%v\n",
-			*outWAV, stats.Backend, stats.Frames, stats.DurationSeconds, stats.TTFAMs, stats.RTF, metrics.ApproxLUFS, metrics.PeakDBFS, metrics.ClippedSamples, stats.CachedPrefixTokens, stats.Seed, stats.ReachedEOS)
+		fmt.Printf("wrote %s: backend=%s frames=%d duration=%.2fs ttfa=%.1fms rtf=%.3f lufs=%.1f peak=%.1fdBFS f0=%.0fHz spk_cos=%.3f clips=%d cached_prefix=%d seed=%d eos=%v\n",
+			*outWAV, stats.Backend, stats.Frames, stats.DurationSeconds, stats.TTFAMs, stats.RTF, metrics.ApproxLUFS, metrics.PeakDBFS, metrics.MedianF0Hz, metrics.SpeakerCosine, metrics.ClippedSamples, stats.CachedPrefixTokens, stats.Seed, stats.ReachedEOS)
 		return nil
 	}
 
