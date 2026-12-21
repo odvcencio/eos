@@ -897,11 +897,12 @@ type Codec12HzWeights struct {
 	DecoderFinalConv Conv1dWeight
 }
 
-// ModelWeights bundles Talker, CodePredictor, and Codec12Hz weights for CPU or GPU backends.
+// ModelWeights bundles Talker, CodePredictor, Codec12Hz, and optional Base SpeakerEncoder weights.
 type ModelWeights struct {
-	Quant  QuantMode
-	Talker TalkerWeights
-	Codec  Codec12HzWeights
+	Quant          QuantMode
+	Talker         TalkerWeights
+	Codec          Codec12HzWeights
+	SpeakerEncoder *SpeakerEncoderWeights
 }
 
 // openSafeTensorShard holds an opened/mapped shard and the byte offset of its tensor payload.
@@ -1083,11 +1084,17 @@ func LoadModelWeights(dir string, cfg *Config, quant QuantMode) (*ModelWeights, 
 	var (
 		talker   TalkerWeights
 		codec    Codec12HzWeights
+		spkEnc   *SpeakerEncoderWeights
 		talkErr  error
 		codecErr error
+		spkErr   error
 		topWG    sync.WaitGroup
 	)
+	hasSpkEnc := mainStore.hasTensor("speaker_encoder.fc.weight")
 	topWG.Add(2)
+	if hasSpkEnc {
+		topWG.Add(1)
+	}
 	go func() {
 		defer topWG.Done()
 		talkErr = loadTalkerWeightsInto(mainStore, cfg, quant, &talker, pool)
@@ -1096,6 +1103,12 @@ func LoadModelWeights(dir string, cfg *Config, quant QuantMode) (*ModelWeights, 
 		defer topWG.Done()
 		codecErr = loadCodec12HzWeightsInto(codecStore, cfg.SpeechTok.DecoderConfig, &codec, pool)
 	}()
+	if hasSpkEnc {
+		go func() {
+			defer topWG.Done()
+			spkEnc, spkErr = loadSpeakerEncoderWeights(mainStore, cfg.SpeakerEncoder)
+		}()
+	}
 	topWG.Wait()
 	poolErr := pool.wait()
 	if talkErr != nil {
@@ -1104,13 +1117,17 @@ func LoadModelWeights(dir string, cfg *Config, quant QuantMode) (*ModelWeights, 
 	if codecErr != nil {
 		return nil, codecErr
 	}
+	if spkErr != nil {
+		return nil, spkErr
+	}
 	if poolErr != nil {
 		return nil, poolErr
 	}
 	return &ModelWeights{
-		Quant:  quant,
-		Talker: talker,
-		Codec:  codec,
+		Quant:          quant,
+		Talker:         talker,
+		Codec:          codec,
+		SpeakerEncoder: spkEnc,
 	}, nil
 }
 

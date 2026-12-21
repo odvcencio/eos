@@ -3757,6 +3757,202 @@ func (c *FastDecoderKVCache) SeqLen(layer int) int {
 	return c.seqLens[layer]
 }
 
+// FastDecoderKVSnapshot holds a compact device-resident copy of active KV slots
+// [0..seqLen) per logical layer, avoiding full maxSeqLen allocations on prefix hits.
+type FastDecoderKVSnapshot struct {
+	mu            sync.Mutex
+	parent        *FastDecoderCUDA
+	kernels       *FastKernels
+	logicalLayers int
+	numKVHeads    int
+	headDim       int
+	kvDim         int
+	maxActive     int
+	seqLens       []int
+	kSnap         uint64
+	vSnap         uint64
+}
+
+// StorageBytes returns total GPU bytes held by the compact snapshot.
+func (s *FastDecoderKVSnapshot) StorageBytes() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.kSnap == 0 || s.vSnap == 0 {
+		return 0
+	}
+	return uint64(s.logicalLayers) * uint64(s.maxActive) * uint64(s.kvDim) * 2 * 4
+}
+
+// Close releases device buffers owned by the compact snapshot.
+func (s *FastDecoderKVSnapshot) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	kPtr, vPtr := s.kSnap, s.vSnap
+	krn := s.kernels
+	s.kSnap = 0
+	s.vSnap = 0
+	s.mu.Unlock()
+	if krn != nil {
+		if kPtr != 0 {
+			krn.Free(kPtr)
+		}
+		if vPtr != 0 {
+			krn.Free(vPtr)
+		}
+	}
+	return nil
+}
+
+// SnapshotCompact allocates compact device buffers sized to max(seqLens) and
+// copies only the active [0..seqLen) KV slots per logical layer.
+func (c *FastDecoderKVCache) SnapshotCompact() (*FastDecoderKVSnapshot, error) {
+	if c == nil {
+		return nil, fmt.Errorf("nil FastDecoderKVCache")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tqEnabled {
+		return nil, fmt.Errorf("FastDecoderKVCache.SnapshotCompact does not support TurboQuant caches")
+	}
+	if c.kCache == 0 || c.vCache == 0 || c.kernels == nil || c.parent == nil || c.parent.rt == nil || c.parent.rt.ptr == nil {
+		return nil, fmt.Errorf("FastDecoderKVCache is closed")
+	}
+	seqLensCopy := make([]int, len(c.seqLens))
+	copy(seqLensCopy, c.seqLens)
+	maxActive := 0
+	for _, sl := range seqLensCopy {
+		if sl > maxActive {
+			maxActive = sl
+		}
+	}
+	if maxActive <= 0 {
+		return &FastDecoderKVSnapshot{
+			parent:        c.parent,
+			kernels:       c.kernels,
+			logicalLayers: c.logicalLayers,
+			numKVHeads:    c.numKVHeads,
+			headDim:       c.headDim,
+			kvDim:         c.kvDim,
+			maxActive:     0,
+			seqLens:       seqLensCopy,
+		}, nil
+	}
+	totalElems := c.logicalLayers * maxActive * c.kvDim
+	kPtr, err := c.kernels.AllocF32(totalElems)
+	if err != nil {
+		return nil, fmt.Errorf("alloc compact snapshot kSnap (%d floats): %w", totalElems, err)
+	}
+	vPtr, err := c.kernels.AllocF32(totalElems)
+	if err != nil {
+		c.kernels.Free(kPtr)
+		return nil, fmt.Errorf("alloc compact snapshot vSnap (%d floats): %w", totalElems, err)
+	}
+	srcLayerBytes := uint64(c.maxSeqLen) * uint64(c.kvDim) * 4
+	dstLayerBytes := uint64(maxActive) * uint64(c.kvDim) * 4
+	for l := 0; l < c.logicalLayers; l++ {
+		active := seqLensCopy[l]
+		if active <= 0 {
+			continue
+		}
+		activeBytes := C.size_t(uint64(active) * uint64(c.kvDim) * 4)
+		srcOff := uint64(l) * srcLayerBytes
+		dstOff := uint64(l) * dstLayerBytes
+		var cErr *C.char
+		if C.eosDecMemcpyDtoD(c.parent.rt.ptr, C.CUdeviceptr(kPtr+dstOff), C.CUdeviceptr(c.kCache+srcOff), activeBytes, &cErr) != 0 {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			c.kernels.Free(kPtr)
+			c.kernels.Free(vPtr)
+			return nil, fmt.Errorf("snapshot kCache layer %d: %s", l, msg)
+		}
+		if C.eosDecMemcpyDtoD(c.parent.rt.ptr, C.CUdeviceptr(vPtr+dstOff), C.CUdeviceptr(c.vCache+srcOff), activeBytes, &cErr) != 0 {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			c.kernels.Free(kPtr)
+			c.kernels.Free(vPtr)
+			return nil, fmt.Errorf("snapshot vCache layer %d: %s", l, msg)
+		}
+	}
+	return &FastDecoderKVSnapshot{
+		parent:        c.parent,
+		kernels:       c.kernels,
+		logicalLayers: c.logicalLayers,
+		numKVHeads:    c.numKVHeads,
+		headDim:       c.headDim,
+		kvDim:         c.kvDim,
+		maxActive:     maxActive,
+		seqLens:       seqLensCopy,
+		kSnap:         kPtr,
+		vSnap:         vPtr,
+	}, nil
+}
+
+// RestoreCompact copies active KV slots from a compact snapshot into this cache
+// in-place with zero GPU allocations.
+func (c *FastDecoderKVCache) RestoreCompact(snap *FastDecoderKVSnapshot) error {
+	if c == nil {
+		return fmt.Errorf("nil FastDecoderKVCache")
+	}
+	if snap == nil {
+		return fmt.Errorf("nil FastDecoderKVSnapshot")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap.mu.Lock()
+	defer snap.mu.Unlock()
+	if c.tqEnabled {
+		return fmt.Errorf("FastDecoderKVCache.RestoreCompact does not support TurboQuant caches")
+	}
+	if c.kCache == 0 || c.vCache == 0 || c.kernels == nil || c.parent == nil || c.parent.rt == nil || c.parent.rt.ptr == nil {
+		return fmt.Errorf("FastDecoderKVCache is closed")
+	}
+	if snap.logicalLayers != c.logicalLayers || snap.kvDim != c.kvDim {
+		return fmt.Errorf("snapshot geometry mismatch (layers=%d kvDim=%d vs cache layers=%d kvDim=%d)",
+			snap.logicalLayers, snap.kvDim, c.logicalLayers, c.kvDim)
+	}
+	if snap.maxActive > c.maxSeqLen {
+		return fmt.Errorf("snapshot maxActive (%d) exceeds cache maxSeqLen (%d)", snap.maxActive, c.maxSeqLen)
+	}
+	if snap.maxActive <= 0 {
+		for i := range c.seqLens {
+			c.seqLens[i] = 0
+		}
+		return nil
+	}
+	if snap.kSnap == 0 || snap.vSnap == 0 {
+		return fmt.Errorf("FastDecoderKVSnapshot is closed")
+	}
+	srcLayerBytes := uint64(snap.maxActive) * uint64(snap.kvDim) * 4
+	dstLayerBytes := uint64(c.maxSeqLen) * uint64(c.kvDim) * 4
+	for l := 0; l < c.logicalLayers; l++ {
+		active := snap.seqLens[l]
+		if active <= 0 {
+			continue
+		}
+		activeBytes := C.size_t(uint64(active) * uint64(c.kvDim) * 4)
+		srcOff := uint64(l) * srcLayerBytes
+		dstOff := uint64(l) * dstLayerBytes
+		var cErr *C.char
+		if C.eosDecMemcpyDtoD(c.parent.rt.ptr, C.CUdeviceptr(c.kCache+dstOff), C.CUdeviceptr(snap.kSnap+srcOff), activeBytes, &cErr) != 0 {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			return fmt.Errorf("restore kCache layer %d: %s", l, msg)
+		}
+		if C.eosDecMemcpyDtoD(c.parent.rt.ptr, C.CUdeviceptr(c.vCache+dstOff), C.CUdeviceptr(snap.vSnap+srcOff), activeBytes, &cErr) != 0 {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			return fmt.Errorf("restore vCache layer %d: %s", l, msg)
+		}
+	}
+	copy(c.seqLens, snap.seqLens)
+	return nil
+}
+
 // Clone allocates a new dense KV cache with the same geometry and copies the
 // active KV slots [0..seqLen) per layer using device-to-device memcpy.
 func (c *FastDecoderKVCache) Clone() (*FastDecoderKVCache, error) {

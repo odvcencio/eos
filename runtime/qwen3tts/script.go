@@ -17,30 +17,40 @@ var safeScriptID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // CastMember defines default voice/language/style parameters for a character.
 type CastMember struct {
-	Speaker     string   `json:"speaker,omitempty"`
-	Language    string   `json:"language,omitempty"`
-	Instruct    string   `json:"instruct,omitempty"`
-	RefText     string   `json:"ref_text,omitempty"`
-	RefAudio    string   `json:"ref_audio,omitempty"`
-	Seed        *uint64  `json:"seed,omitempty"`
-	Temperature *float64 `json:"temperature,omitempty"`
-	TopK        *int     `json:"top_k,omitempty"`
-	TopP        *float64 `json:"top_p,omitempty"`
+	Speaker              string   `json:"speaker,omitempty"`
+	Language             string   `json:"language,omitempty"`
+	Instruct             string   `json:"instruct,omitempty"`
+	RefText              string   `json:"ref_text,omitempty"`
+	RefAudio             string   `json:"ref_audio,omitempty"`
+	Seed                 *uint64  `json:"seed,omitempty"`
+	Temperature          *float64 `json:"temperature,omitempty"`
+	TopK                 *int     `json:"top_k,omitempty"`
+	TopP                 *float64 `json:"top_p,omitempty"`
+	SubtalkerTemperature *float64 `json:"subtalker_temperature,omitempty"`
+	SubtalkerTopK        *int     `json:"subtalker_top_k,omitempty"`
+	SubtalkerTopP        *float64 `json:"subtalker_top_p,omitempty"`
+	RepetitionPenalty    *float64 `json:"repetition_penalty,omitempty"`
 }
 
 // ScriptLine defines one localization cue to render.
 type ScriptLine struct {
-	ID          string   `json:"id"`
-	Character   string   `json:"character,omitempty"`
-	Speaker     string   `json:"speaker,omitempty"`
-	Language    string   `json:"language,omitempty"`
-	Text        string   `json:"text"`
-	Instruct    string   `json:"instruct,omitempty"`
-	Seed        *uint64  `json:"seed,omitempty"`
-	Takes       int      `json:"takes,omitempty"`
-	Temperature *float64 `json:"temperature,omitempty"`
-	TopK        *int     `json:"top_k,omitempty"`
-	TopP        *float64 `json:"top_p,omitempty"`
+	ID                   string   `json:"id"`
+	Character            string   `json:"character,omitempty"`
+	Speaker              string   `json:"speaker,omitempty"`
+	Language             string   `json:"language,omitempty"`
+	Text                 string   `json:"text"`
+	Instruct             string   `json:"instruct,omitempty"`
+	RefAudio             string   `json:"ref_audio,omitempty"`
+	Seed                 *uint64  `json:"seed,omitempty"`
+	Takes                int      `json:"takes,omitempty"`
+	BestOf               int      `json:"best_of,omitempty"`
+	Temperature          *float64 `json:"temperature,omitempty"`
+	TopK                 *int     `json:"top_k,omitempty"`
+	TopP                 *float64 `json:"top_p,omitempty"`
+	SubtalkerTemperature *float64 `json:"subtalker_temperature,omitempty"`
+	SubtalkerTopK        *int     `json:"subtalker_top_k,omitempty"`
+	SubtalkerTopP        *float64 `json:"subtalker_top_p,omitempty"`
+	RepetitionPenalty    *float64 `json:"repetition_penalty,omitempty"`
 }
 
 // Script is a batch localization script JSON with character cast defaults and lines.
@@ -51,32 +61,44 @@ type Script struct {
 
 // RenderOptions supplies defaults for batch script rendering.
 type RenderOptions struct {
-	BaseSeed          uint64
-	MaxNewTokens      int
-	FirstChunkFrames  int
-	ChunkFrames       int
-	LeftContextFrames int
+	BaseSeed             uint64
+	MaxNewTokens         int
+	FirstChunkFrames     int
+	ChunkFrames          int
+	LeftContextFrames    int
+	CrossfadeSamples     int
+	Temperature          *float64
+	TopK                 *int
+	TopP                 *float64
+	SubtalkerTemperature *float64
+	SubtalkerTopK        *int
+	SubtalkerTopP        *float64
+	RepetitionPenalty    *float64
+	BestOf               int
+	Master               MasterOptions
+	ScriptDir            string
 }
 
 // ManifestEntry records metrics and output path for one rendered take.
 type ManifestEntry struct {
-	ID                 string  `json:"id"`
-	Character          string  `json:"character,omitempty"`
-	Speaker            string  `json:"speaker,omitempty"`
-	Language           string  `json:"language,omitempty"`
-	Take               int     `json:"take"`
-	Seed               uint64  `json:"seed"`
-	WAVPath            string  `json:"wav_path"`
-	Frames             int     `json:"frames"`
-	Samples            int     `json:"samples"`
-	SampleRate         int     `json:"sample_rate"`
-	DurationSeconds    float64 `json:"audio_duration_s"`
-	TTFAMs             float64 `json:"ttfa_ms"`
-	TotalMs            float64 `json:"total_ms"`
-	RTF                float64 `json:"rtf"`
-	CachedPrefixTokens int     `json:"cached_prefix_tokens"`
-	ReachedEOS         bool    `json:"reached_eos"`
-	Backend            string  `json:"backend"`
+	ID                 string        `json:"id"`
+	Character          string        `json:"character,omitempty"`
+	Speaker            string        `json:"speaker,omitempty"`
+	Language           string        `json:"language,omitempty"`
+	Take               int           `json:"take"`
+	Seed               uint64        `json:"seed"`
+	WAVPath            string        `json:"wav_path"`
+	Frames             int           `json:"frames"`
+	Samples            int           `json:"samples"`
+	SampleRate         int           `json:"sample_rate"`
+	DurationSeconds    float64       `json:"audio_duration_s"`
+	TTFAMs             float64       `json:"ttfa_ms"`
+	TotalMs            float64       `json:"total_ms"`
+	RTF                float64       `json:"rtf"`
+	CachedPrefixTokens int           `json:"cached_prefix_tokens"`
+	ReachedEOS         bool          `json:"reached_eos"`
+	Backend            string        `json:"backend"`
+	Audio              *AudioMetrics `json:"audio,omitempty"`
 }
 
 // Manifest summarizes a batch script render run written to manifest.json.
@@ -157,9 +179,24 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 		speaker := firstNonEmpty(line.Speaker, cast.Speaker)
 		language := firstNonEmpty(line.Language, cast.Language, "auto")
 		instruct := firstNonEmpty(line.Instruct, cast.Instruct)
-		temp := firstPtr(line.Temperature, cast.Temperature)
-		topK := firstPtr(line.TopK, cast.TopK)
-		topP := firstPtr(line.TopP, cast.TopP)
+		refAudio := firstNonEmpty(line.RefAudio, cast.RefAudio)
+		if refAudio != "" && !filepath.IsAbs(refAudio) && opts.ScriptDir != "" {
+			refAudio = filepath.Join(opts.ScriptDir, refAudio)
+		}
+		temp := firstPtr(line.Temperature, cast.Temperature, opts.Temperature)
+		topK := firstPtr(line.TopK, cast.TopK, opts.TopK)
+		topP := firstPtr(line.TopP, cast.TopP, opts.TopP)
+		subTemp := firstPtr(line.SubtalkerTemperature, cast.SubtalkerTemperature, opts.SubtalkerTemperature)
+		subTopK := firstPtr(line.SubtalkerTopK, cast.SubtalkerTopK, opts.SubtalkerTopK)
+		subTopP := firstPtr(line.SubtalkerTopP, cast.SubtalkerTopP, opts.SubtalkerTopP)
+		repPenalty := firstPtr(line.RepetitionPenalty, cast.RepetitionPenalty, opts.RepetitionPenalty)
+		bestOf := line.BestOf
+		if bestOf <= 0 {
+			bestOf = opts.BestOf
+		}
+		if bestOf <= 0 {
+			bestOf = 1
+		}
 		seedBase := baseSeed
 		if cast.Seed != nil {
 			seedBase = *cast.Seed
@@ -183,23 +220,29 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 		}
 
 		for take := 0; take < takes; take++ {
-			seed := seedBase + uint64(take)
+			seed := seedBase + uint64(take)*uint64(bestOf)
 			req := SynthesisRequest{
-				Text:              line.Text,
-				Language:          language,
-				Speaker:           speaker,
-				Instruct:          instruct,
-				RefText:           cast.RefText,
-				Temperature:       temp,
-				TopK:              topK,
-				TopP:              topP,
-				Seed:              seed,
-				MaxNewTokens:      opts.MaxNewTokens,
-				FirstChunkFrames:  firstChunk,
-				ChunkFrames:       chunkFrames,
-				LeftContextFrames: opts.LeftContextFrames,
+				Text:                 line.Text,
+				Language:             language,
+				Speaker:              speaker,
+				Instruct:             instruct,
+				RefText:              cast.RefText,
+				RefAudio:             refAudio,
+				Temperature:          temp,
+				TopK:                 topK,
+				TopP:                 topP,
+				SubtalkerTemperature: subTemp,
+				SubtalkerTopK:        subTopK,
+				SubtalkerTopP:        subTopP,
+				RepetitionPenalty:    repPenalty,
+				Seed:                 seed,
+				MaxNewTokens:         opts.MaxNewTokens,
+				FirstChunkFrames:     firstChunk,
+				ChunkFrames:          chunkFrames,
+				LeftContextFrames:    opts.LeftContextFrames,
+				CrossfadeSamples:     opts.CrossfadeSamples,
 			}
-			pcm, _, stats, err := engine.Synthesize(ctx, req)
+			pcm, _, stats, metrics, err := engine.SynthesizeBestOf(ctx, req, bestOf, opts.Master)
 			if err != nil {
 				return manifest, fmt.Errorf("render line %q take %d: %w", line.ID, take+1, err)
 			}
@@ -212,6 +255,7 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 			if err := WriteWAVPCM16(wavPath, pcm, stats.SampleRate); err != nil {
 				return manifest, err
 			}
+			metricsCopy := metrics
 
 			entry := ManifestEntry{
 				ID:                 line.ID,
@@ -219,7 +263,7 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 				Speaker:            speaker,
 				Language:           language,
 				Take:               take + 1,
-				Seed:               seed,
+				Seed:               stats.Seed,
 				WAVPath:            fileName,
 				Frames:             stats.Frames,
 				Samples:            stats.Samples,
@@ -231,6 +275,7 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 				CachedPrefixTokens: stats.CachedPrefixTokens,
 				ReachedEOS:         stats.ReachedEOS,
 				Backend:            stats.Backend,
+				Audio:              &metricsCopy,
 			}
 			manifest.Entries = append(manifest.Entries, entry)
 			manifest.TotalTakes++

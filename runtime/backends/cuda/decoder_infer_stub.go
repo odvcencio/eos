@@ -119,6 +119,12 @@ type FastDecoderLoRAAdapter struct {
 	Layers []FastDecoderLoRALayer
 }
 
+// FastDecoderKVSnapshot stub for non-linux/non-cgo builds.
+type FastDecoderKVSnapshot struct{}
+
+func (s *FastDecoderKVSnapshot) StorageBytes() uint64 { return 0 }
+func (s *FastDecoderKVSnapshot) Close() error         { return nil }
+
 // FastDecoderKVCache stub for non-linux/non-cgo builds.
 type FastDecoderKVCache struct{}
 
@@ -126,6 +132,12 @@ func (c *FastDecoderKVCache) Reset()               {}
 func (c *FastDecoderKVCache) Close()               {}
 func (c *FastDecoderKVCache) StorageBytes() uint64 { return 0 }
 func (c *FastDecoderKVCache) SeqLen(layer int) int { return 0 }
+func (c *FastDecoderKVCache) SnapshotCompact() (*FastDecoderKVSnapshot, error) {
+	return nil, fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
+}
+func (c *FastDecoderKVCache) RestoreCompact(snap *FastDecoderKVSnapshot) error {
+	return fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
+}
 func (c *FastDecoderKVCache) Clone() (*FastDecoderKVCache, error) {
 	return nil, fmt.Errorf("FastDecoderCUDA requires linux && cgo with CUDA")
 }

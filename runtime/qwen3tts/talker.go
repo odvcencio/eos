@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +26,7 @@ const (
 	DefaultMaxNewTokens     = 2048
 	DefaultMinNewTokens     = 2
 	DefaultMaxPrefixEntries = 32
+	DefaultCrossfadeSamples = 240 // 10 ms Hann overlap-add at 24 kHz
 )
 
 // SynthesisRequest configures a single TTS generation call.
@@ -34,6 +37,7 @@ type SynthesisRequest struct {
 	Instruct             string
 	NonStreamingMode     *bool // nil uses model default (true for voice_design/custom_voice, false for base)
 	RefText              string
+	RefAudio             string // optional WAV path to extract x-vector via Base speaker_encoder
 	RefCode              []int32
 	RefFrames            int
 	RefSpeakerEmbedding  []float32
@@ -53,6 +57,7 @@ type SynthesisRequest struct {
 	FirstChunkFrames     int
 	ChunkFrames          int
 	LeftContextFrames    int
+	CrossfadeSamples     int // 0 = DefaultCrossfadeSamples (240); < 0 disables
 }
 
 // SynthesisStats reports latency, throughput, and cache diagnostics.
@@ -83,6 +88,21 @@ type cachedPrefixEntry struct {
 	tokens int
 }
 
+type refSpkCacheEntry struct {
+	size    int64
+	modUnix int64
+	embed   []float32
+}
+
+func closePrefixSnapshot(snap any) {
+	if snap == nil {
+		return
+	}
+	if c, ok := snap.(interface{ Close() error }); ok {
+		_ = c.Close()
+	}
+}
+
 // Engine executes Qwen3-TTS 12Hz generation using pluggable Talker, CodePredictor,
 // and Codec12Hz backends (pure-Go CPU by default; CUDA/Metal backends drop straight in).
 type Engine struct {
@@ -99,6 +119,7 @@ type Engine struct {
 	prefixCache     map[prefixCacheKey]cachedPrefixEntry
 	prefixOrder     []prefixCacheKey
 	maxPrefixCached int
+	refSpkCache     map[string]refSpkCacheEntry
 
 	// Reusable scratch buffers (guarded by mu) to avoid per-frame allocations.
 	cpLastIDHidden []float32
@@ -187,6 +208,7 @@ func NewEngineFromParts(cfg *Config, weights *ModelWeights, tok Tokenizer) (*Eng
 		backendName:     "cpu",
 		prefixCache:     make(map[prefixCacheKey]cachedPrefixEntry),
 		maxPrefixCached: DefaultMaxPrefixEntries,
+		refSpkCache:     make(map[string]refSpkCacheEntry),
 	}, nil
 }
 
@@ -214,8 +236,70 @@ func (e *Engine) CachedPrefixEntries() int {
 func (e *Engine) ClearPrefixCache() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	for _, entry := range e.prefixCache {
+		closePrefixSnapshot(entry.snap)
+	}
 	clear(e.prefixCache)
 	e.prefixOrder = e.prefixOrder[:0]
+}
+
+// HasSpeakerEncoder reports whether the loaded model includes ECAPA-TDNN speaker_encoder weights.
+func (e *Engine) HasSpeakerEncoder() bool {
+	return e != nil && e.weights != nil && e.weights.SpeakerEncoder != nil
+}
+
+// ExtractSpeakerEmbeddingFromWAV loads a reference WAV file, resamples to 24 kHz mono,
+// and computes (with path+mtime+size caching) its ECAPA-TDNN speaker embedding.
+func (e *Engine) ExtractSpeakerEmbeddingFromWAV(wavPath string) ([]float32, error) {
+	if e == nil || e.weights == nil || e.weights.SpeakerEncoder == nil {
+		return nil, fmt.Errorf("loaded model does not include speaker_encoder weights (use a *-Base checkpoint for --ref-audio voice cloning)")
+	}
+	absPath, err := filepath.Abs(wavPath)
+	if err != nil {
+		absPath = wavPath
+	}
+	st, err := os.Stat(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat ref audio %s: %w", wavPath, err)
+	}
+	e.mu.Lock()
+	if cached, ok := e.refSpkCache[absPath]; ok && cached.size == st.Size() && cached.modUnix == st.ModTime().UnixNano() {
+		out := make([]float32, len(cached.embed))
+		copy(out, cached.embed)
+		e.mu.Unlock()
+		return out, nil
+	}
+	e.mu.Unlock()
+
+	samples, sr, err := ReadWAVMonoF32(absPath)
+	if err != nil {
+		return nil, err
+	}
+	targetSR := e.cfg.SpeakerEncoder.SampleRate
+	if targetSR <= 0 {
+		targetSR = DefaultSampleRate
+	}
+	if sr != targetSR {
+		samples = ResampleLinear(samples, sr, targetSR)
+	}
+	embed, err := e.weights.SpeakerEncoder.ExtractSpeakerEmbedding(samples)
+	if err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	if e.refSpkCache == nil {
+		e.refSpkCache = make(map[string]refSpkCacheEntry)
+	}
+	stored := make([]float32, len(embed))
+	copy(stored, embed)
+	e.refSpkCache[absPath] = refSpkCacheEntry{
+		size:    st.Size(),
+		modUnix: st.ModTime().UnixNano(),
+		embed:   stored,
+	}
+	e.mu.Unlock()
+	return embed, nil
 }
 
 // SetTalkerBackend replaces the Talker DecoderStepper and clears cached KV snapshots.
@@ -228,6 +312,9 @@ func (e *Engine) SetTalkerBackend(b DecoderStepper, name string) {
 	e.talker = b
 	if strings.TrimSpace(name) != "" {
 		e.backendName = name
+	}
+	for _, entry := range e.prefixCache {
+		closePrefixSnapshot(entry.snap)
 	}
 	clear(e.prefixCache)
 	e.prefixOrder = e.prefixOrder[:0]
@@ -268,6 +355,11 @@ func (e *Engine) SetCodecBackend(c Codec12HzDecoder) {
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	for _, entry := range e.prefixCache {
+		closePrefixSnapshot(entry.snap)
+	}
+	clear(e.prefixCache)
+	e.prefixOrder = e.prefixOrder[:0]
 	var firstErr error
 	for _, closer := range []func() error{
 		func() error {
@@ -318,7 +410,63 @@ func (e *Engine) SynthesizeStream(ctx context.Context, req SynthesisRequest, onP
 	return stats, err
 }
 
+// SynthesizeBestOf generates n candidate takes (seeds seed..seed+n-1), optionally
+// applies mastering, and returns the highest-scoring take using ScoreTake.
+func (e *Engine) SynthesizeBestOf(ctx context.Context, req SynthesisRequest, n int, master MasterOptions) ([]int16, []int32, SynthesisStats, AudioMetrics, error) {
+	if n < 1 {
+		n = 1
+	}
+	baseSeed := req.Seed
+	if baseSeed == 0 {
+		baseSeed = 42
+	}
+	var (
+		bestPCM     []int16
+		bestCodes   []int32
+		bestStats   SynthesisStats
+		bestMetrics AudioMetrics
+		bestScore   float64
+	)
+	for i := 0; i < n; i++ {
+		candReq := req
+		candReq.Seed = baseSeed + uint64(i)
+		pcm, codes, stats, err := e.Synthesize(ctx, candReq)
+		if err != nil {
+			return nil, nil, SynthesisStats{}, AudioMetrics{}, err
+		}
+		var metrics AudioMetrics
+		if master.Enabled {
+			pcm, metrics = MasterPCM16(pcm, stats.SampleRate, master)
+			stats.Samples = len(pcm)
+			if stats.SampleRate > 0 {
+				stats.DurationSeconds = float64(len(pcm)) / float64(stats.SampleRate)
+			}
+		} else {
+			metrics = MeasureAudio(pcm, stats.SampleRate)
+		}
+		if stats.DurationSeconds > 0 {
+			metrics.CharsPerSec = float64(len([]rune(req.Text))) / stats.DurationSeconds
+		}
+		score := ScoreTake(req.Text, stats, metrics)
+		if i == 0 || score > bestScore {
+			bestPCM, bestCodes, bestStats, bestMetrics, bestScore = pcm, codes, stats, metrics, score
+		}
+	}
+	return bestPCM, bestCodes, bestStats, bestMetrics, nil
+}
+
 func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisRequest, onPCM func([]int16) error) ([]int32, SynthesisStats, error) {
+	if len(req.RefSpeakerEmbedding) == 0 && strings.TrimSpace(req.RefAudio) != "" {
+		emb, err := e.ExtractSpeakerEmbeddingFromWAV(req.RefAudio)
+		if err != nil {
+			return nil, SynthesisStats{}, err
+		}
+		req.RefSpeakerEmbedding = emb
+		if len(req.RefCode) == 0 {
+			req.XVectorOnly = true
+		}
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -388,6 +536,12 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		leftCtx = 0
 	} else if leftCtx == 0 && req.FirstChunkFrames == 0 && req.ChunkFrames == 0 {
 		leftCtx = DefaultLeftContext
+	}
+	xfadeMax := req.CrossfadeSamples
+	if xfadeMax == 0 {
+		xfadeMax = DefaultCrossfadeSamples
+	} else if xfadeMax < 0 {
+		xfadeMax = 0
 	}
 
 	seed := req.Seed
@@ -492,9 +646,27 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 	var ttfa time.Duration
 	var totalSamples int
 	firstChunkSent := false
+	emitPCM := func(samples []float32) error {
+		if len(samples) == 0 {
+			return nil
+		}
+		pcm := float32ToPCM16(samples)
+		if !firstChunkSent {
+			ttfa = time.Since(startTime)
+			firstChunkSent = true
+		}
+		totalSamples += len(pcm)
+		if onPCM != nil {
+			if err := onPCM(pcm); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	go func() {
 		defer close(done)
+		var prevTail []float32
 		for job := range jobs {
 			if err := workerCtx.Err(); err != nil {
 				workerErr = err
@@ -512,20 +684,66 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 				trimSamples = len(wav)
 			}
 			newWav := wav[trimSamples:]
-			if len(newWav) > 0 {
-				pcm := float32ToPCM16(newWav)
-				if !firstChunkSent {
-					ttfa = time.Since(startTime)
-					firstChunkSent = true
+			if len(newWav) == 0 {
+				continue
+			}
+			if xfadeMax <= 0 {
+				if err := emitPCM(newWav); err != nil {
+					workerErr = err
+					workerFailed.Store(true)
+					return
 				}
-				totalSamples += len(pcm)
-				if onPCM != nil {
-					if err := onPCM(pcm); err != nil {
+				continue
+			}
+			// Raised-cosine overlap-add crossfade using left-context tail from the new chunk.
+			if len(prevTail) > 0 && trimSamples > 0 {
+				xf := len(prevTail)
+				if trimSamples < xf {
+					xf = trimSamples
+				}
+				overlap := wav[trimSamples-xf : trimSamples]
+				blended := make([]float32, xf)
+				for i := 0; i < xf; i++ {
+					w := float32(0.5 * (1.0 - math.Cos(math.Pi*(float64(i)+0.5)/float64(xf))))
+					blended[i] = prevTail[len(prevTail)-xf+i]*(1-w) + overlap[i]*w
+				}
+				if xf < len(prevTail) {
+					if err := emitPCM(prevTail[:len(prevTail)-xf]); err != nil {
 						workerErr = err
 						workerFailed.Store(true)
 						return
 					}
 				}
+				if err := emitPCM(blended); err != nil {
+					workerErr = err
+					workerFailed.Store(true)
+					return
+				}
+				prevTail = prevTail[:0]
+			}
+			tailLen := xfadeMax
+			if tailLen > len(newWav)/2 {
+				tailLen = len(newWav) / 2
+			}
+			if tailLen > 0 {
+				if err := emitPCM(newWav[:len(newWav)-tailLen]); err != nil {
+					workerErr = err
+					workerFailed.Store(true)
+					return
+				}
+				prevTail = append(prevTail[:0], newWav[len(newWav)-tailLen:]...)
+			} else {
+				if err := emitPCM(newWav); err != nil {
+					workerErr = err
+					workerFailed.Store(true)
+					return
+				}
+			}
+		}
+		if len(prevTail) > 0 && !workerFailed.Load() {
+			if err := emitPCM(prevTail); err != nil {
+				workerErr = err
+				workerFailed.Store(true)
 			}
 		}
 	}()
@@ -812,13 +1030,19 @@ func projectMTP(proj *LinearWeight, dst, src []float32) {
 
 func (e *Engine) storePrefixSnapshot(key prefixCacheKey, snap any, tokens int) {
 	if e.maxPrefixCached <= 0 {
+		closePrefixSnapshot(snap)
 		return
 	}
-	if _, exists := e.prefixCache[key]; !exists {
+	if old, exists := e.prefixCache[key]; exists {
+		closePrefixSnapshot(old.snap)
+	} else {
 		if len(e.prefixOrder) >= e.maxPrefixCached {
 			oldest := e.prefixOrder[0]
 			e.prefixOrder = e.prefixOrder[1:]
-			delete(e.prefixCache, oldest)
+			if evicted, ok := e.prefixCache[oldest]; ok {
+				closePrefixSnapshot(evicted.snap)
+				delete(e.prefixCache, oldest)
+			}
 		}
 		e.prefixOrder = append(e.prefixOrder, key)
 	}
