@@ -4,57 +4,106 @@ package qwen3tts
 
 import (
 	"fmt"
+	"os"
 
 	"m31labs.dev/eos/runtime/backends/cuda"
 )
 
+const cudaMaxBatchSlots = 16
+
 type cudaDecoderStepper struct {
 	dec        *cuda.FastDecoderCUDA
-	cache      *cuda.FastDecoderKVCache
-	cacheAlt   *cuda.FastDecoderKVCache
+	caches     []*cuda.FastDecoderKVCache
 	maxSeq     int
 	activeSlot int
 }
 
-func (s *cudaDecoderStepper) activeCache() *cuda.FastDecoderKVCache {
-	if s.activeSlot == 1 {
-		return s.cacheAlt
+func (s *cudaDecoderStepper) MaxBatchSlots() int {
+	return cudaMaxBatchSlots
+}
+
+func (s *cudaDecoderStepper) EnsureBatchSlots(n int) error {
+	if n < 0 || n > cudaMaxBatchSlots {
+		return fmt.Errorf("invalid cuda batch slots %d (want 0..%d)", n, cudaMaxBatchSlots)
 	}
-	return s.cache
+	if n <= len(s.caches) {
+		for i := 0; i < n; i++ {
+			if s.caches[i] != nil {
+				continue
+			}
+			if s.dec == nil {
+				return fmt.Errorf("cuda decoder not initialized")
+			}
+			maxSeq := s.maxSeq
+			if maxSeq <= 0 {
+				maxSeq = 4096
+			}
+			c, err := s.dec.NewKVCache(maxSeq)
+			if err != nil {
+				return fmt.Errorf("init cuda kv cache slot %d: %w", i, err)
+			}
+			s.caches[i] = c
+		}
+		return nil
+	}
+	if s.dec == nil {
+		return fmt.Errorf("cuda decoder not initialized")
+	}
+	maxSeq := s.maxSeq
+	if maxSeq <= 0 {
+		maxSeq = 4096
+	}
+	next := make([]*cuda.FastDecoderKVCache, n)
+	copy(next, s.caches)
+	for i := 0; i < n; i++ {
+		if next[i] == nil {
+			c, err := s.dec.NewKVCache(maxSeq)
+			if err != nil {
+				for j := len(s.caches); j < i; j++ {
+					if next[j] != nil {
+						next[j].Close()
+					}
+				}
+				return fmt.Errorf("init cuda kv cache slot %d: %w", i, err)
+			}
+			next[i] = c
+		}
+	}
+	s.caches = next
+	return nil
+}
+
+func (s *cudaDecoderStepper) activeCache() *cuda.FastDecoderKVCache {
+	if s.activeSlot >= 0 && s.activeSlot < len(s.caches) {
+		return s.caches[s.activeSlot]
+	}
+	return nil
 }
 
 func (s *cudaDecoderStepper) SetActiveCache(slot int) error {
-	if slot != 0 && slot != 1 {
-		return fmt.Errorf("invalid cuda cache slot %d (want 0 or 1)", slot)
+	if slot < 0 || slot >= cudaMaxBatchSlots {
+		return fmt.Errorf("invalid cuda cache slot %d (want 0..%d)", slot, cudaMaxBatchSlots-1)
 	}
-	if slot == 1 && s.cacheAlt == nil {
-		if s.dec == nil {
-			return fmt.Errorf("cuda decoder not initialized")
-		}
-		maxSeq := s.maxSeq
-		if maxSeq <= 0 {
-			maxSeq = 4096
-		}
-		alt, err := s.dec.NewKVCache(maxSeq)
-		if err != nil {
-			return fmt.Errorf("init secondary cuda kv cache: %w", err)
-		}
-		s.cacheAlt = alt
+	if err := s.EnsureBatchSlots(slot + 1); err != nil {
+		return err
 	}
 	s.activeSlot = slot
 	return nil
 }
 
 func (s *cudaDecoderStepper) ResetCache(slot int) {
-	if slot == 0 && s.cache != nil {
-		s.cache.Reset()
-	} else if slot == 1 && s.cacheAlt != nil {
-		s.cacheAlt.Reset()
+	if slot >= 0 && slot < len(s.caches) && s.caches[slot] != nil {
+		s.caches[slot].Reset()
 	}
 }
 
 type fastDecoderDualEmbeds interface {
 	ForwardEmbeddingsDual(embed0, embed1 []float32, cache0, cache1 *cuda.FastDecoderKVCache, computeLogits bool) ([]float32, []float32, []float32, []float32, error)
+}
+
+type fastDecoderBatchEmbeds interface {
+	ForwardEmbeddingsBatch(embeds []float32, caches []*cuda.FastDecoderKVCache, computeLogits bool) ([]float32, []float32, error)
+	CloseBatchSlots()
 }
 
 func (s *cudaDecoderStepper) ForwardEmbeddings(embeds []float32, computeLogits bool) ([]float32, []float32, error) {
@@ -66,10 +115,53 @@ func (s *cudaDecoderStepper) ForwardEmbeddingsDual(embed0, embed1 []float32, com
 	if !ok {
 		return nil, nil, nil, nil, fmt.Errorf("cuda decoder does not support ForwardEmbeddingsDual in this build")
 	}
-	if s.cache == nil || s.cacheAlt == nil {
+	if len(s.caches) < 2 || s.caches[0] == nil || s.caches[1] == nil {
 		return nil, nil, nil, nil, fmt.Errorf("cuda dual kv cache not initialized")
 	}
-	return dual.ForwardEmbeddingsDual(embed0, embed1, s.cache, s.cacheAlt, computeLogits)
+	return dual.ForwardEmbeddingsDual(embed0, embed1, s.caches[0], s.caches[1], computeLogits)
+}
+
+func (s *cudaDecoderStepper) ForwardEmbeddingsBatch(slots []int, embeds []float32, computeLogits bool) ([]float32, []float32, error) {
+	if len(slots) == 0 {
+		return nil, nil, nil
+	}
+	maxSlot := 0
+	for _, sl := range slots {
+		if sl < 0 || sl >= cudaMaxBatchSlots {
+			return nil, nil, fmt.Errorf("invalid cuda batch slot %d (want 0..%d)", sl, cudaMaxBatchSlots-1)
+		}
+		if sl > maxSlot {
+			maxSlot = sl
+		}
+	}
+	if err := s.EnsureBatchSlots(maxSlot + 1); err != nil {
+		return nil, nil, err
+	}
+	caches := make([]*cuda.FastDecoderKVCache, len(slots))
+	for i, sl := range slots {
+		caches[i] = s.caches[sl]
+	}
+	batch, ok := any(s.dec).(fastDecoderBatchEmbeds)
+	if !ok || os.Getenv("EOS_Q3T_NO_BATCH") == "1" || len(slots) == 1 {
+		hidden := len(embeds) / len(slots)
+		var outLogits, outHiddens []float32
+		outHiddens = make([]float32, len(embeds))
+		for i, c := range caches {
+			l, h, err := s.dec.ForwardEmbeddings(embeds[i*hidden:(i+1)*hidden], c, computeLogits)
+			if err != nil {
+				return nil, nil, err
+			}
+			copy(outHiddens[i*hidden:(i+1)*hidden], h)
+			if computeLogits {
+				if outLogits == nil {
+					outLogits = make([]float32, len(slots)*len(l))
+				}
+				copy(outLogits[i*len(l):(i+1)*len(l)], l)
+			}
+		}
+		return outLogits, outHiddens, nil
+	}
+	return batch.ForwardEmbeddingsBatch(embeds, caches, computeLogits)
 }
 
 func (s *cudaDecoderStepper) Reset() {
@@ -108,11 +200,7 @@ func (s *cudaDecoderStepper) Restore(snap any) error {
 			return err
 		}
 		c.Close()
-		if s.activeSlot == 1 {
-			s.cacheAlt = next
-		} else {
-			s.cache = next
-		}
+		s.caches[s.activeSlot] = next
 		return nil
 	default:
 		return fmt.Errorf("invalid cuda kv snapshot type %T", snap)
@@ -120,14 +208,18 @@ func (s *cudaDecoderStepper) Restore(snap any) error {
 }
 
 func (s *cudaDecoderStepper) Close() error {
-	if s.cacheAlt != nil {
-		s.cacheAlt.Close()
-		s.cacheAlt = nil
+	if s.dec != nil {
+		if batch, ok := any(s.dec).(fastDecoderBatchEmbeds); ok {
+			batch.CloseBatchSlots()
+		}
 	}
-	if s.cache != nil {
-		s.cache.Close()
-		s.cache = nil
+	for i := range s.caches {
+		if s.caches[i] != nil {
+			s.caches[i].Close()
+			s.caches[i] = nil
+		}
 	}
+	s.caches = nil
 	if s.dec != nil {
 		s.dec.Close()
 		s.dec = nil
@@ -516,7 +608,7 @@ func (e *Engine) EnableCUDA(deviceID int) error {
 		return fmt.Errorf("init CUDA Codec12Hz: %w", err)
 	}
 
-	e.SetTalkerBackend(&cudaDecoderStepper{dec: talkerDec, cache: talkerCache, maxSeq: maxTalkerSeq}, "cuda")
+	e.SetTalkerBackend(&cudaDecoderStepper{dec: talkerDec, caches: []*cuda.FastDecoderKVCache{talkerCache}, maxSeq: maxTalkerSeq}, "cuda")
 	e.SetCodePredictorFastPath(cpFast)
 	e.SetCodecBackend(&cudaCodec12Hz{codec: codecCUDA})
 	return nil

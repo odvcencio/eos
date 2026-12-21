@@ -97,6 +97,22 @@ typedef struct {
 } Q3TFusedQKVParams;
 
 typedef struct {
+    int B, numQHeads, numKVHeads, headDim, layerIdx, layerStrideFloats;
+    float eps, invThetaLog;
+    int hasQNorm, hasKNorm;
+} Q3TBSQKNormRoPEKVParams;
+
+typedef struct {
+    int B, numQHeads, numKVHeads, headDim, layerIdx, layerStrideFloats;
+    float scale;
+    int window;
+} Q3TBSAttnParams;
+
+typedef struct {
+    int B, inDim, outDim, hasBias, groupSize;
+} Q3TBSLinearParams;
+
+typedef struct {
     void *device;
     void *queue;
     void *library;
@@ -141,6 +157,14 @@ typedef struct {
     void *psoGemvQKVQ4B2;
     void *psoGemvGateUpQ8B2;
     void *psoGemvGateUpQ4B2;
+    void *psoBSAddRMSNorm;
+    void *psoBSQKNormRoPEKV;
+    void *psoBSAttnDecode;
+    void *psoBSGemmF32[4];
+    void *psoBSGemmQ8[4];
+    void *psoBSGemmQ4[4];
+    void *psoBSGateUpQ8[4];
+    void *psoBSGateUpQ4[4];
     int useMMA;
 } q3t_metal_ctx;
 
@@ -209,6 +233,16 @@ static void q3t_ctx_close(q3t_metal_ctx *ctx) {
     q3t_rel(ctx->psoGemvQKVQ4B2);
     q3t_rel(ctx->psoGemvGateUpQ8B2);
     q3t_rel(ctx->psoGemvGateUpQ4B2);
+    q3t_rel(ctx->psoBSAddRMSNorm);
+    q3t_rel(ctx->psoBSQKNormRoPEKV);
+    q3t_rel(ctx->psoBSAttnDecode);
+    for (int i = 0; i < 4; ++i) {
+        q3t_rel(ctx->psoBSGemmF32[i]);
+        q3t_rel(ctx->psoBSGemmQ8[i]);
+        q3t_rel(ctx->psoBSGemmQ4[i]);
+        q3t_rel(ctx->psoBSGateUpQ8[i]);
+        q3t_rel(ctx->psoBSGateUpQ4[i]);
+    }
     q3t_rel(ctx->dummy);
     q3t_rel(ctx->library);
     q3t_rel(ctx->queue);
@@ -275,6 +309,29 @@ static q3t_metal_ctx *q3t_ctx_create(const char *src, char **err) {
         LOAD(psoGemvQKVQ4B2,  "q3t_m_gemv_qkv_q4_b2")
         LOAD(psoGemvGateUpQ8B2, "q3t_m_gemv_gate_up_swiglu_q8_b2")
         LOAD(psoGemvGateUpQ4B2, "q3t_m_gemv_gate_up_swiglu_q4_b2")
+        LOAD(psoBSAddRMSNorm,   "q3t_m_bs_add_rmsnorm_f32")
+        LOAD(psoBSQKNormRoPEKV, "q3t_m_bs_qknorm_rope_kv_f32")
+        LOAD(psoBSAttnDecode,   "q3t_m_bs_attn_decode_f32")
+        LOAD(psoBSGemmF32[0],   "q3t_m_bs_gemm_f32_b2")
+        LOAD(psoBSGemmF32[1],   "q3t_m_bs_gemm_f32_b4")
+        LOAD(psoBSGemmF32[2],   "q3t_m_bs_gemm_f32_b8")
+        LOAD(psoBSGemmF32[3],   "q3t_m_bs_gemm_f32_b16")
+        LOAD(psoBSGemmQ8[0],    "q3t_m_bs_gemm_q8_b2")
+        LOAD(psoBSGemmQ8[1],    "q3t_m_bs_gemm_q8_b4")
+        LOAD(psoBSGemmQ8[2],    "q3t_m_bs_gemm_q8_b8")
+        LOAD(psoBSGemmQ8[3],    "q3t_m_bs_gemm_q8_b16")
+        LOAD(psoBSGemmQ4[0],    "q3t_m_bs_gemm_q4_b2")
+        LOAD(psoBSGemmQ4[1],    "q3t_m_bs_gemm_q4_b4")
+        LOAD(psoBSGemmQ4[2],    "q3t_m_bs_gemm_q4_b8")
+        LOAD(psoBSGemmQ4[3],    "q3t_m_bs_gemm_q4_b16")
+        LOAD(psoBSGateUpQ8[0],  "q3t_m_bs_gate_up_swiglu_q8_b2")
+        LOAD(psoBSGateUpQ8[1],  "q3t_m_bs_gate_up_swiglu_q8_b4")
+        LOAD(psoBSGateUpQ8[2],  "q3t_m_bs_gate_up_swiglu_q8_b8")
+        LOAD(psoBSGateUpQ8[3],  "q3t_m_bs_gate_up_swiglu_q8_b16")
+        LOAD(psoBSGateUpQ4[0],  "q3t_m_bs_gate_up_swiglu_q4_b2")
+        LOAD(psoBSGateUpQ4[1],  "q3t_m_bs_gate_up_swiglu_q4_b4")
+        LOAD(psoBSGateUpQ4[2],  "q3t_m_bs_gate_up_swiglu_q4_b8")
+        LOAD(psoBSGateUpQ4[3],  "q3t_m_bs_gate_up_swiglu_q4_b16")
         #undef LOAD
         const char *noMMA = getenv("EOS_Q3T_METAL_NO_MMA");
         ctx->useMMA = (noMMA && strcmp(noMMA, "1") == 0) ? 0 : 1;
@@ -898,6 +955,135 @@ static void q3t_enc_swiglu_ex(q3t_metal_ctx *ctx, void *encPtr, void *gate, void
     [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(n < 256 ? n : 256, 1, 1)];
     if (bar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
+
+static unsigned long long q3t_buf_gpu_addr(void *buf) {
+    return buf ? (unsigned long long)[(__bridge id<MTLBuffer>)buf gpuAddress] : 0ULL;
+}
+
+static void q3t_enc_use_rw(void *encPtr, void *buf) {
+    if (!buf) return;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    [enc useResource:(__bridge id<MTLBuffer>)buf usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+}
+
+static void q3t_enc_bs_add_rmsnorm(q3t_metal_ctx *ctx, void *encPtr, void *x, void *delta, void *w, void *out, int B, int C, float eps, int hasW) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TAddNormParams p = {C, eps, hasW};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoBSAddRMSNorm];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)delta offset:0 atIndex:1];
+    [enc setBuffer:q3t_or_dummy(ctx, w) offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [enc setBytes:&p length:sizeof(p) atIndex:4];
+    int tsz = (C <= 128) ? 64 : ((C <= 512) ? 128 : 256);
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(tsz, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_bs_qknorm_rope_kv(
+    q3t_metal_ctx *ctx, void *encPtr,
+    void *Q, void *K, void *V, void *kAddrs, void *vAddrs, void *seqLens,
+    void *qNorm, void *kNorm,
+    int B, int numQHeads, int numKVHeads, int headDim, int layerIdx, int layerStrideFloats,
+    float eps, float invThetaLog
+) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TBSQKNormRoPEKVParams p = {B, numQHeads, numKVHeads, headDim, layerIdx, layerStrideFloats, eps, invThetaLog, qNorm != NULL, kNorm != NULL};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoBSQKNormRoPEKV];
+    [enc setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)kAddrs offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)vAddrs offset:0 atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)seqLens offset:0 atIndex:5];
+    [enc setBuffer:q3t_or_dummy(ctx, qNorm) offset:0 atIndex:6];
+    [enc setBuffer:q3t_or_dummy(ctx, kNorm) offset:0 atIndex:7];
+    [enc setBytes:&p length:sizeof(p) atIndex:8];
+    int gx = (numQHeads + numKVHeads + 3) / 4;
+    [enc dispatchThreadgroups:MTLSizeMake(gx, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_bs_attn_decode(
+    q3t_metal_ctx *ctx, void *encPtr,
+    void *Q, void *kAddrs, void *vAddrs, void *seqLens, void *Out,
+    int B, int numQHeads, int numKVHeads, int headDim, int layerIdx, int layerStrideFloats,
+    float scale, int win
+) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TBSAttnParams p = {B, numQHeads, numKVHeads, headDim, layerIdx, layerStrideFloats, scale, win};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoBSAttnDecode];
+    [enc setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)kAddrs offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)vAddrs offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)seqLens offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)Out offset:0 atIndex:4];
+    [enc setBytes:&p length:sizeof(p) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(numQHeads, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static int q3t_bs_bucket_idx(int B) {
+    if (B <= 2) return 0;
+    if (B <= 4) return 1;
+    if (B <= 8) return 2;
+    return 3;
+}
+
+static void q3t_enc_bs_gemm_f32(q3t_metal_ctx *ctx, void *encPtr, void *x, void *w, void *b, void *out, int B, int inD, int outD, int hasBias, int useMMA) {
+    if (useMMA && B >= 8 && (outD & 15) == 0 && (inD & 15) == 0 && outD >= 16 && inD >= 16) {
+        q3t_enc_linear_f32_ex(ctx, encPtr, x, 0, w, b, out, 0, B, inD, outD, hasBias, 1);
+        return;
+    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TBSLinearParams p = {B, inD, outD, hasBias, 0};
+    int bi = q3t_bs_bucket_idx(B);
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoBSGemmF32[bi]];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+    [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [enc setBytes:&p length:sizeof(p) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((outD + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_bs_gemm_q(q3t_metal_ctx *ctx, void *encPtr, int isQ4, void *x, void *w, void *sc, void *b, void *out, int B, int inD, int outD, int gs, int hasBias, int useMMA) {
+    if (useMMA && B >= 8 && (outD & 15) == 0 && (inD & 15) == 0 && outD >= 16 && inD >= 16) {
+        q3t_enc_linear_q_ex(ctx, encPtr, isQ4, x, 0, w, sc, b, out, 0, B, inD, outD, hasBias, gs, 1);
+        return;
+    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TBSLinearParams p = {B, inD, outD, hasBias, gs};
+    int bi = q3t_bs_bucket_idx(B);
+    void *pso = isQ4 ? ctx->psoBSGemmQ4[bi] : ctx->psoBSGemmQ8[bi];
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sc offset:0 atIndex:2];
+    [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:4];
+    [enc setBytes:&p length:sizeof(p) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((outD + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void q3t_enc_bs_gate_up_q(q3t_metal_ctx *ctx, void *encPtr, int isQ4, void *wG, void *sG, void *wU, void *sU, void *x, void *out, int B, int rows, int cols, int gs) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
+    Q3TFusedMLPParams p = {rows, cols, gs};
+    int bi = q3t_bs_bucket_idx(B);
+    void *pso = isQ4 ? ctx->psoBSGateUpQ4[bi] : ctx->psoBSGateUpQ8[bi];
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)wG offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sG offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)wU offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sU offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:5];
+    [enc setBytes:&p length:sizeof(p) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake((rows + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
 */
 import "C"
 
@@ -905,6 +1091,7 @@ import (
 	_ "embed"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -1113,6 +1300,27 @@ type Qwen3TTSDecoderMetal struct {
 	bDown1     unsafe.Pointer
 	bLastNorm1 unsafe.Pointer
 	bLogits1   unsafe.Pointer
+
+	// Multi-slot KV caches (slots 2..15 lazily allocated; slots 0/1 map to kCache/kCacheAlt).
+	extraK      [16]unsafe.Pointer
+	extraV      [16]unsafe.Pointer
+	extraSeqLen [16]int
+	bsInit      bool
+	bsKAddrs    unsafe.Pointer
+	bsVAddrs    unsafe.Pointer
+	bsSeqLens   unsafe.Pointer
+	bsX         unsafe.Pointer
+	bsXNorm     unsafe.Pointer
+	bsQ         unsafe.Pointer
+	bsK         unsafe.Pointer
+	bsV         unsafe.Pointer
+	bsAttn      unsafe.Pointer
+	bsO         unsafe.Pointer
+	bsGate      unsafe.Pointer
+	bsUp        unsafe.Pointer
+	bsDown      unsafe.Pointer
+	bsLastNorm  unsafe.Pointer
+	bsLogits    unsafe.Pointer
 
 	scratchCap int
 	bX         unsafe.Pointer
@@ -1414,11 +1622,105 @@ func (d *Qwen3TTSDecoderMetal) ensureDualBuffersLocked() {
 	}
 }
 
+// MaxBatchDecoderSlots is the maximum number of concurrent KV slots supported
+// by Qwen3TTSDecoderMetal.ForwardEmbeddingsBatch.
+const MaxBatchDecoderSlots = 16
+
+func (d *Qwen3TTSDecoderMetal) MaxBatchSlots() int { return MaxBatchDecoderSlots }
+
+func (d *Qwen3TTSDecoderMetal) slotPtrsLocked(slot int) (kc, vc unsafe.Pointer, seqLen int) {
+	if d.activeSlot == slot {
+		return d.kCache, d.vCache, d.seqLen
+	}
+	if slot == 0 || slot == 1 {
+		if d.activeSlot == 0 || d.activeSlot == 1 {
+			return d.kCacheAlt, d.vCacheAlt, d.seqLenAlt
+		}
+	}
+	return d.extraK[slot], d.extraV[slot], d.extraSeqLen[slot]
+}
+
+func (d *Qwen3TTSDecoderMetal) setSlotSeqLenLocked(slot int, val int) {
+	if d.activeSlot == slot {
+		d.seqLen = val
+		return
+	}
+	if (slot == 0 || slot == 1) && (d.activeSlot == 0 || d.activeSlot == 1) {
+		d.seqLenAlt = val
+		return
+	}
+	d.extraSeqLen[slot] = val
+}
+
+func (d *Qwen3TTSDecoderMetal) ensureBatchSlotLocked(slot int) error {
+	if slot < 0 || slot >= MaxBatchDecoderSlots {
+		return fmt.Errorf("invalid metal cache slot %d (want 0..%d)", slot, MaxBatchDecoderSlots-1)
+	}
+	if slot == 0 {
+		return nil
+	}
+	if slot == 1 {
+		d.ensureDualBuffersLocked()
+		return nil
+	}
+	if d.activeSlot == slot {
+		return nil
+	}
+	if d.extraK[slot] == nil {
+		kvBytes := d.cfg.NumHiddenLayers * d.cfg.MaxPositionEmbeddings * d.kvDim * 4
+		d.extraK[slot] = q3tAllocEmpty(d.ctx, kvBytes)
+		d.extraV[slot] = q3tAllocEmpty(d.ctx, kvBytes)
+	}
+	return nil
+}
+
+func (d *Qwen3TTSDecoderMetal) EnsureBatchSlots(n int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ctx == nil {
+		return fmt.Errorf("Qwen3TTSDecoderMetal is closed")
+	}
+	if n < 0 || n > MaxBatchDecoderSlots {
+		return fmt.Errorf("invalid metal batch slots %d (want 0..%d)", n, MaxBatchDecoderSlots)
+	}
+	for i := 0; i < n; i++ {
+		if err := d.ensureBatchSlotLocked(i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *Qwen3TTSDecoderMetal) ensureBatchScratchLocked() {
+	if d.bsInit {
+		return
+	}
+	B := MaxBatchDecoderSlots
+	d.bsKAddrs = q3tAllocEmpty(d.ctx, B*8)
+	d.bsVAddrs = q3tAllocEmpty(d.ctx, B*8)
+	d.bsSeqLens = q3tAllocEmpty(d.ctx, B*4)
+	d.bsX = q3tAllocEmpty(d.ctx, B*d.cfg.HiddenSize*4)
+	d.bsXNorm = q3tAllocEmpty(d.ctx, B*d.cfg.HiddenSize*4)
+	d.bsQ = q3tAllocEmpty(d.ctx, B*d.qDim*4)
+	d.bsK = q3tAllocEmpty(d.ctx, B*d.kvDim*4)
+	d.bsV = q3tAllocEmpty(d.ctx, B*d.kvDim*4)
+	d.bsAttn = q3tAllocEmpty(d.ctx, B*d.qDim*4)
+	d.bsO = q3tAllocEmpty(d.ctx, B*d.cfg.HiddenSize*4)
+	d.bsGate = q3tAllocEmpty(d.ctx, B*d.cfg.IntermediateSize*4)
+	d.bsUp = q3tAllocEmpty(d.ctx, B*d.cfg.IntermediateSize*4)
+	d.bsDown = q3tAllocEmpty(d.ctx, B*d.cfg.HiddenSize*4)
+	d.bsLastNorm = q3tAllocEmpty(d.ctx, B*d.cfg.HiddenSize*4)
+	if d.hasLMHead {
+		d.bsLogits = q3tAllocEmpty(d.ctx, B*d.cfg.VocabSize*4)
+	}
+	d.bsInit = true
+}
+
 func (d *Qwen3TTSDecoderMetal) SetActiveCache(slot int) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if slot != 0 && slot != 1 {
-		return fmt.Errorf("invalid metal cache slot %d (want 0 or 1)", slot)
+	if slot < 0 || slot >= MaxBatchDecoderSlots {
+		return fmt.Errorf("invalid metal cache slot %d (want 0..%d)", slot, MaxBatchDecoderSlots-1)
 	}
 	if d.ctx == nil {
 		return fmt.Errorf("Qwen3TTSDecoderMetal is closed")
@@ -1426,12 +1728,36 @@ func (d *Qwen3TTSDecoderMetal) SetActiveCache(slot int) error {
 	if slot == d.activeSlot {
 		return nil
 	}
-	if slot == 1 {
-		d.ensureDualBuffersLocked()
+	if err := d.ensureBatchSlotLocked(slot); err != nil {
+		return err
 	}
-	d.seqLen, d.seqLenAlt = d.seqLenAlt, d.seqLen
-	d.kCache, d.kCacheAlt = d.kCacheAlt, d.kCache
-	d.vCache, d.vCacheAlt = d.vCacheAlt, d.vCache
+	// Preserve fast 0<->1 swap semantics so existing tests and DualCFG stay identical.
+	if (d.activeSlot == 0 && slot == 1) || (d.activeSlot == 1 && slot == 0) {
+		d.seqLen, d.seqLenAlt = d.seqLenAlt, d.seqLen
+		d.kCache, d.kCacheAlt = d.kCacheAlt, d.kCache
+		d.vCache, d.vCacheAlt = d.vCacheAlt, d.vCache
+		d.activeSlot = slot
+		return nil
+	}
+	// General switch involving slot >= 2: stash current active into extra[oldSlot] (or slot0/1) and load target.
+	old := d.activeSlot
+	oldK, oldV, oldS := d.kCache, d.vCache, d.seqLen
+	if old == 0 || old == 1 {
+		d.extraK[old], d.extraV[old], d.extraSeqLen[old] = oldK, oldV, oldS
+		d.extraK[1-old], d.extraV[1-old], d.extraSeqLen[1-old] = d.kCacheAlt, d.vCacheAlt, d.seqLenAlt
+		d.kCacheAlt, d.vCacheAlt, d.seqLenAlt = nil, nil, 0
+	} else {
+		d.extraK[old], d.extraV[old], d.extraSeqLen[old] = oldK, oldV, oldS
+	}
+	if slot == 0 || slot == 1 {
+		d.kCache, d.vCache, d.seqLen = d.extraK[slot], d.extraV[slot], d.extraSeqLen[slot]
+		d.kCacheAlt, d.vCacheAlt, d.seqLenAlt = d.extraK[1-slot], d.extraV[1-slot], d.extraSeqLen[1-slot]
+		d.extraK[0], d.extraV[0], d.extraSeqLen[0] = nil, nil, 0
+		d.extraK[1], d.extraV[1], d.extraSeqLen[1] = nil, nil, 0
+	} else {
+		d.kCache, d.vCache, d.seqLen = d.extraK[slot], d.extraV[slot], d.extraSeqLen[slot]
+		d.extraK[slot], d.extraV[slot], d.extraSeqLen[slot] = nil, nil, 0
+	}
 	d.activeSlot = slot
 	return nil
 }
@@ -1439,11 +1765,223 @@ func (d *Qwen3TTSDecoderMetal) SetActiveCache(slot int) error {
 func (d *Qwen3TTSDecoderMetal) ResetCache(slot int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if slot == d.activeSlot {
-		d.seqLen = 0
-	} else if slot == 0 || slot == 1 {
-		d.seqLenAlt = 0
+	if slot < 0 || slot >= MaxBatchDecoderSlots {
+		return
 	}
+	d.setSlotSeqLenLocked(slot, 0)
+}
+
+func q3tMetalBatchBucket(n int) int {
+	switch {
+	case n <= 2:
+		return 2
+	case n <= 4:
+		return 4
+	case n <= 8:
+		return 8
+	default:
+		return 16
+	}
+}
+
+// ForwardEmbeddingsBatch runs a single 1-command-buffer batched decode step across
+// up to MaxBatchDecoderSlots (16) KV cache slots, sharing weight reads across all
+// utterances in the bucket.
+func (d *Qwen3TTSDecoderMetal) ForwardEmbeddingsBatch(slots []int, embeds []float32, computeLogits bool) (logits, hiddens []float32, err error) {
+	n := len(slots)
+	if n == 0 {
+		return nil, nil, nil
+	}
+	if n > MaxBatchDecoderSlots {
+		return nil, nil, fmt.Errorf("ForwardEmbeddingsBatch: batch size %d exceeds max=%d", n, MaxBatchDecoderSlots)
+	}
+	if n == 1 {
+		if err := d.SetActiveCache(slots[0]); err != nil {
+			return nil, nil, err
+		}
+		return d.ForwardEmbeddings(embeds, computeLogits)
+	}
+	for i := 0; i < n; i++ {
+		if slots[i] < 0 || slots[i] >= MaxBatchDecoderSlots {
+			return nil, nil, fmt.Errorf("ForwardEmbeddingsBatch: invalid slot %d", slots[i])
+		}
+		for j := i + 1; j < n; j++ {
+			if slots[i] == slots[j] {
+				return nil, nil, fmt.Errorf("ForwardEmbeddingsBatch: duplicate slot %d", slots[i])
+			}
+		}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ctx == nil {
+		return nil, nil, fmt.Errorf("Qwen3TTSDecoderMetal is closed")
+	}
+	hidden := d.cfg.HiddenSize
+	if len(embeds) != n*hidden {
+		return nil, nil, fmt.Errorf("ForwardEmbeddingsBatch: embeds len=%d, want %d*%d=%d", len(embeds), n, hidden, n*hidden)
+	}
+	if computeLogits && !d.hasLMHead {
+		return nil, nil, fmt.Errorf("Qwen3TTSDecoderMetal has no LMHead weights")
+	}
+	if d.cfg.HeadDim > 256 {
+		return nil, nil, fmt.Errorf("ForwardEmbeddingsBatch: headDim=%d > 256 unsupported", d.cfg.HeadDim)
+	}
+	for _, sl := range slots {
+		if err := d.ensureBatchSlotLocked(sl); err != nil {
+			return nil, nil, err
+		}
+	}
+	d.ensureBatchScratchLocked()
+
+	bucketB := q3tMetalBatchBucket(n)
+	kAddrSlice := unsafe.Slice((*uint64)(C.q3t_buf_contents(d.bsKAddrs)), bucketB)
+	vAddrSlice := unsafe.Slice((*uint64)(C.q3t_buf_contents(d.bsVAddrs)), bucketB)
+	seqSlice := unsafe.Slice((*int32)(C.q3t_buf_contents(d.bsSeqLens)), bucketB)
+	xSlice := unsafe.Slice((*float32)(C.q3t_buf_contents(d.bsX)), bucketB*hidden)
+
+	kBufs := make([]unsafe.Pointer, n)
+	vBufs := make([]unsafe.Pointer, n)
+	for i, sl := range slots {
+		kc, vc, pos := d.slotPtrsLocked(sl)
+		if kc == nil || vc == nil {
+			return nil, nil, fmt.Errorf("ForwardEmbeddingsBatch: slot %d not initialized", sl)
+		}
+		if pos+1 > d.cfg.MaxPositionEmbeddings {
+			return nil, nil, fmt.Errorf("KV cache overflow slot %d: pos=%d max=%d", sl, pos, d.cfg.MaxPositionEmbeddings)
+		}
+		kBufs[i] = kc
+		vBufs[i] = vc
+		kAddrSlice[i] = uint64(C.q3t_buf_gpu_addr(kc))
+		vAddrSlice[i] = uint64(C.q3t_buf_gpu_addr(vc))
+		seqSlice[i] = int32(pos)
+	}
+	copy(xSlice[:n*hidden], embeds)
+	for i := n; i < bucketB; i++ {
+		kAddrSlice[i] = 0
+		vAddrSlice[i] = 0
+		seqSlice[i] = 0
+		clear(xSlice[i*hidden : (i+1)*hidden])
+	}
+
+	useMMA := C.int(0)
+	if os.Getenv("EOS_Q3T_METAL_BATCH_MMA") == "1" {
+		useMMA = 1
+	}
+	encLinear := func(enc unsafe.Pointer, l *q3tMetalLinear, x, out unsafe.Pointer) {
+		hasBias := C.int(0)
+		if l.bias != nil {
+			hasBias = 1
+		}
+		switch l.format {
+		case "q8":
+			C.q3t_enc_bs_gemm_q(d.ctx, enc, 0, x, l.weight, l.scales, l.bias, out, C.int(bucketB), C.int(l.inDim), C.int(l.outDim), C.int(l.groupSize), hasBias, useMMA)
+		case "q4":
+			C.q3t_enc_bs_gemm_q(d.ctx, enc, 1, x, l.weight, l.scales, l.bias, out, C.int(bucketB), C.int(l.inDim), C.int(l.outDim), C.int(l.groupSize), hasBias, useMMA)
+		default:
+			C.q3t_enc_bs_gemm_f32(d.ctx, enc, x, l.weight, l.bias, out, C.int(bucketB), C.int(l.inDim), C.int(l.outDim), hasBias, useMMA)
+		}
+	}
+
+	cb := C.q3t_cmd_begin(d.ctx)
+	enc := C.q3t_enc_begin(cb)
+	// Declare all active KV cache buffers resident for indirect gpuAddress reads/writes.
+	for i := 0; i < n; i++ {
+		C.q3t_enc_use_rw(enc, kBufs[i])
+		C.q3t_enc_use_rw(enc, vBufs[i])
+	}
+	invThetaLog := C.float(math.Log(d.cfg.RopeTheta))
+	attnScale := C.float(1.0 / math.Sqrt(float64(d.cfg.HeadDim)))
+	layerStrideFloats := C.int(d.cfg.MaxPositionEmbeddings * d.kvDim)
+
+	fusedPrev := false
+	for l := range d.layers {
+		dl := &d.layers[l]
+		hasN1 := C.int(0)
+		if dl.norm1 != nil {
+			hasN1 = 1
+		}
+		if !fusedPrev {
+			C.q3t_enc_rmsnorm(d.ctx, enc, d.bsX, 0, dl.norm1, d.bsXNorm, 0, C.int(bucketB), C.int(hidden), C.float(d.cfg.RMSNormEps), hasN1)
+		}
+		encLinear(enc, &dl.wq, d.bsXNorm, d.bsQ)
+		encLinear(enc, &dl.wk, d.bsXNorm, d.bsK)
+		encLinear(enc, &dl.wv, d.bsXNorm, d.bsV)
+
+		C.q3t_enc_bs_qknorm_rope_kv(d.ctx, enc, d.bsQ, d.bsK, d.bsV, d.bsKAddrs, d.bsVAddrs, d.bsSeqLens,
+			dl.qNorm, dl.kNorm, C.int(bucketB), C.int(d.cfg.NumAttentionHeads), C.int(d.cfg.NumKeyValueHeads),
+			C.int(d.cfg.HeadDim), C.int(l), layerStrideFloats, C.float(d.cfg.RMSNormEps), invThetaLog)
+
+		C.q3t_enc_bs_attn_decode(d.ctx, enc, d.bsQ, d.bsKAddrs, d.bsVAddrs, d.bsSeqLens, d.bsAttn,
+			C.int(bucketB), C.int(d.cfg.NumAttentionHeads), C.int(d.cfg.NumKeyValueHeads),
+			C.int(d.cfg.HeadDim), C.int(l), layerStrideFloats, attnScale, C.int(d.cfg.SlidingWindow))
+
+		encLinear(enc, &dl.wo, d.bsAttn, d.bsO)
+
+		hasN2 := C.int(0)
+		if dl.norm2 != nil {
+			hasN2 = 1
+		}
+		C.q3t_enc_bs_add_rmsnorm(d.ctx, enc, d.bsX, d.bsO, dl.norm2, d.bsXNorm, C.int(bucketB), C.int(hidden), C.float(d.cfg.RMSNormEps), hasN2)
+
+		fusedMLP := false
+		if dl.wGate.bias == nil && dl.wUp.bias == nil &&
+			(dl.wGate.format == "q8" || dl.wGate.format == "q4") &&
+			dl.wGate.format == dl.wUp.format && dl.wGate.groupSize == dl.wUp.groupSize &&
+			((dl.wGate.format == "q8" && (hidden&127) == 0 && (dl.wGate.groupSize&3) == 0) ||
+				(dl.wGate.format == "q4" && (hidden&255) == 0 && (dl.wGate.groupSize&7) == 0)) &&
+			(dl.wGate.groupSize >= hidden || (dl.wGate.groupSize&(dl.wGate.groupSize-1)) == 0) {
+			isQ4 := C.int(0)
+			if dl.wGate.format == "q4" {
+				isQ4 = 1
+			}
+			C.q3t_enc_bs_gate_up_q(d.ctx, enc, isQ4, dl.wGate.weight, dl.wGate.scales, dl.wUp.weight, dl.wUp.scales,
+				d.bsXNorm, d.bsGate, C.int(bucketB), C.int(d.cfg.IntermediateSize), C.int(hidden), C.int(dl.wGate.groupSize))
+			fusedMLP = true
+		}
+		if !fusedMLP {
+			encLinear(enc, &dl.wGate, d.bsXNorm, d.bsGate)
+			encLinear(enc, &dl.wUp, d.bsXNorm, d.bsUp)
+			C.q3t_enc_swiglu(d.ctx, enc, d.bsGate, d.bsUp, C.int(bucketB*d.cfg.IntermediateSize))
+		}
+		encLinear(enc, &dl.wDown, d.bsGate, d.bsDown)
+
+		if l+1 < len(d.layers) {
+			nextW := d.layers[l+1].norm1
+			hasNext := C.int(0)
+			if nextW != nil {
+				hasNext = 1
+			}
+			C.q3t_enc_bs_add_rmsnorm(d.ctx, enc, d.bsX, d.bsDown, nextW, d.bsXNorm, C.int(bucketB), C.int(hidden), C.float(d.cfg.RMSNormEps), hasNext)
+		} else {
+			hasFN := C.int(0)
+			if d.finalNorm != nil {
+				hasFN = 1
+			}
+			C.q3t_enc_bs_add_rmsnorm(d.ctx, enc, d.bsX, d.bsDown, d.finalNorm, d.bsLastNorm, C.int(bucketB), C.int(hidden), C.float(d.cfg.RMSNormEps), hasFN)
+		}
+		fusedPrev = true
+	}
+
+	if computeLogits {
+		encLinear(enc, &d.lmHead, d.bsLastNorm, d.bsLogits)
+	}
+	var failure *C.char
+	if C.q3t_cmd_commit_wait(enc, cb, &failure) != 0 {
+		return nil, nil, q3tMetalErr(failure)
+	}
+
+	for _, sl := range slots {
+		_, _, pos := d.slotPtrsLocked(sl)
+		d.setSlotSeqLenLocked(sl, pos+1)
+	}
+	hiddens = make([]float32, n*hidden)
+	copy(hiddens, unsafe.Slice((*float32)(C.q3t_buf_contents(d.bsLastNorm)), n*hidden))
+	if computeLogits {
+		logits = make([]float32, n*d.cfg.VocabSize)
+		copy(logits, unsafe.Slice((*float32)(C.q3t_buf_contents(d.bsLogits)), n*d.cfg.VocabSize))
+	}
+	return logits, hiddens, nil
 }
 
 func (d *Qwen3TTSDecoderMetal) encodeGemvB2(enc unsafe.Pointer, l *q3tMetalLinear, x0, x1, out0, out1 unsafe.Pointer) {
@@ -1723,6 +2261,19 @@ func (d *Qwen3TTSDecoderMetal) Close() error {
 	C.q3t_rel(d.bLogits)
 	C.q3t_rel(d.kCache)
 	C.q3t_rel(d.vCache)
+	for i := range d.extraK {
+		C.q3t_rel(d.extraK[i])
+		C.q3t_rel(d.extraV[i])
+		d.extraK[i], d.extraV[i] = nil, nil
+	}
+	for _, p := range []unsafe.Pointer{
+		d.bsKAddrs, d.bsVAddrs, d.bsSeqLens,
+		d.bsX, d.bsXNorm, d.bsQ, d.bsK, d.bsV, d.bsAttn, d.bsO,
+		d.bsGate, d.bsUp, d.bsDown, d.bsLastNorm, d.bsLogits,
+	} {
+		C.q3t_rel(p)
+	}
+	d.bsInit = false
 	for _, p := range []unsafe.Pointer{
 		d.kCacheAlt, d.vCacheAlt, d.bX1, d.bXNorm1, d.bQ1, d.bK1, d.bV1,
 		d.bAttn1, d.bO1, d.bGate1, d.bUp1, d.bDown1, d.bLastNorm1, d.bLogits1,
