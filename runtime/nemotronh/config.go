@@ -17,51 +17,82 @@ const (
 	LayerMLP       LayerType = "mlp"
 )
 
+// FlexIntSlice decodes either a single JSON integer (e.g. 11) or a JSON array of ints (e.g. [2, 11]).
+type FlexIntSlice []int
+
+func (f *FlexIntSlice) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || string(data) == "null" {
+		*f = nil
+		return nil
+	}
+	var single int
+	if err := json.Unmarshal(data, &single); err == nil {
+		*f = []int{single}
+		return nil
+	}
+	var arr []int
+	if err := json.Unmarshal(data, &arr); err != nil {
+		return fmt.Errorf("nemotronh: invalid int or []int: %s", string(data))
+	}
+	*f = arr
+	return nil
+}
+
+// QuantizationMeta holds affine quantization metadata from MLX/HF config.json.
+type QuantizationMeta struct {
+	GroupSize int    `json:"group_size"`
+	Bits      int    `json:"bits"`
+	Mode      string `json:"mode"`
+}
+
 // NemotronHConfig matches NVIDIA's NemotronHConfig (including Cascade-3-30B-A3B).
 type NemotronHConfig struct {
-	ModelType                       string      `json:"model_type"`
-	Architectures                   []string    `json:"architectures,omitempty"`
-	HiddenSize                      int         `json:"hidden_size"`
-	NumHiddenLayers                 int         `json:"num_hidden_layers"`
-	HybridOverridePattern           string      `json:"hybrid_override_pattern"`
-	VocabSize                       int         `json:"vocab_size"`
-	MaxPositionEmbeddings           int         `json:"max_position_embeddings"`
-	IntermediateSize                int         `json:"intermediate_size"`
-	MambaNumHeads                   int         `json:"mamba_num_heads"`
-	MambaHeadDim                    int         `json:"mamba_head_dim"`
-	SSMStateSize                    int         `json:"ssm_state_size"`
-	NGroups                         int         `json:"n_groups"`
-	ConvKernel                      int         `json:"conv_kernel"`
-	ChunkSize                       int         `json:"chunk_size"`
-	UseConvBias                     bool        `json:"use_conv_bias"`
-	MambaHiddenAct                  string      `json:"mamba_hidden_act"`
-	MambaProjBias                   bool        `json:"mamba_proj_bias,omitempty"`
-	UseBias                         bool        `json:"use_bias"`
-	TimeStepLimit                   [2]float64  `json:"time_step_limit"`
-	TimeStepMin                     float64     `json:"time_step_min"`
-	TimeStepMax                     float64     `json:"time_step_max"`
-	TimeStepFloor                   float64     `json:"time_step_floor"`
-	NRoutedExperts                  int         `json:"n_routed_experts"`
-	NumExpertsPerTok                int         `json:"num_experts_per_tok"`
-	MoeIntermediateSize             int         `json:"moe_intermediate_size"`
-	MoeSharedExpertIntermediateSize int         `json:"moe_shared_expert_intermediate_size"`
-	NGroup                          int         `json:"n_group"`
-	TopkGroup                       int         `json:"topk_group"`
-	NormTopkProb                    bool        `json:"norm_topk_prob"`
-	RoutedScalingFactor             float64     `json:"routed_scaling_factor"`
-	MLPBias                         bool        `json:"mlp_bias"`
-	MLPHiddenAct                    string      `json:"mlp_hidden_act"`
-	NumAttentionHeads               int         `json:"num_attention_heads"`
-	NumKeyValueHeads                int         `json:"num_key_value_heads"`
-	HeadDim                         int         `json:"head_dim"`
-	AttentionBias                   bool        `json:"attention_bias"`
-	NormEps                         float64     `json:"norm_eps"`
-	LayerNormEpsilon                float64     `json:"layer_norm_epsilon"`
-	ResidualInFP32                  bool        `json:"residual_in_fp32"`
-	TieWordEmbeddings               bool        `json:"tie_word_embeddings"`
-	EOSTokenID                      int         `json:"eos_token_id,omitempty"`
-	BOSTokenID                      int         `json:"bos_token_id,omitempty"`
-	LayersBlockType                 []LayerType `json:"-"`
+	ModelType                       string            `json:"model_type"`
+	Architectures                   []string          `json:"architectures,omitempty"`
+	HiddenSize                      int               `json:"hidden_size"`
+	NumHiddenLayers                 int               `json:"num_hidden_layers"`
+	HybridOverridePattern           string            `json:"hybrid_override_pattern"`
+	VocabSize                       int               `json:"vocab_size"`
+	MaxPositionEmbeddings           int               `json:"max_position_embeddings"`
+	IntermediateSize                int               `json:"intermediate_size"`
+	MambaNumHeads                   int               `json:"mamba_num_heads"`
+	MambaHeadDim                    int               `json:"mamba_head_dim"`
+	SSMStateSize                    int               `json:"ssm_state_size"`
+	NGroups                         int               `json:"n_groups"`
+	ConvKernel                      int               `json:"conv_kernel"`
+	ChunkSize                       int               `json:"chunk_size"`
+	UseConvBias                     bool              `json:"use_conv_bias"`
+	MambaHiddenAct                  string            `json:"mamba_hidden_act"`
+	MambaProjBias                   bool              `json:"mamba_proj_bias,omitempty"`
+	UseBias                         bool              `json:"use_bias"`
+	TimeStepLimit                   [2]float64        `json:"time_step_limit"`
+	TimeStepMin                     float64           `json:"time_step_min"`
+	TimeStepMax                     float64           `json:"time_step_max"`
+	TimeStepFloor                   float64           `json:"time_step_floor"`
+	NRoutedExperts                  int               `json:"n_routed_experts"`
+	NumExpertsPerTok                int               `json:"num_experts_per_tok"`
+	MoeIntermediateSize             int               `json:"moe_intermediate_size"`
+	MoeSharedExpertIntermediateSize int               `json:"moe_shared_expert_intermediate_size"`
+	NGroup                          int               `json:"n_group"`
+	TopkGroup                       int               `json:"topk_group"`
+	NormTopkProb                    bool              `json:"norm_topk_prob"`
+	RoutedScalingFactor             float64           `json:"routed_scaling_factor"`
+	MLPBias                         bool              `json:"mlp_bias"`
+	MLPHiddenAct                    string            `json:"mlp_hidden_act"`
+	NumAttentionHeads               int               `json:"num_attention_heads"`
+	NumKeyValueHeads                int               `json:"num_key_value_heads"`
+	HeadDim                         int               `json:"head_dim"`
+	AttentionBias                   bool              `json:"attention_bias"`
+	NormEps                         float64           `json:"norm_eps"`
+	LayerNormEpsilon                float64           `json:"layer_norm_epsilon"`
+	ResidualInFP32                  bool              `json:"residual_in_fp32"`
+	TieWordEmbeddings               bool              `json:"tie_word_embeddings"`
+	EOSTokenIDRaw                   FlexIntSlice      `json:"eos_token_id,omitempty"`
+	EOSTokenID                      int               `json:"-"`
+	EOSTokenIDs                     []int             `json:"-"`
+	BOSTokenID                      int               `json:"bos_token_id,omitempty"`
+	Quantization                    *QuantizationMeta `json:"quantization,omitempty"`
+	LayersBlockType                 []LayerType       `json:"-"`
 }
 
 // DefaultCascade3Config returns the exact configuration for nvidia/Nemotron-Labs-Cascade-3-30B-A3B.
@@ -352,6 +383,12 @@ func ParseConfigJSON(data []byte) (NemotronHConfig, error) {
 	}
 	if cfg.HeadDim == 0 && cfg.NumAttentionHeads > 0 {
 		cfg.HeadDim = cfg.HiddenSize / cfg.NumAttentionHeads
+	}
+	if len(cfg.EOSTokenIDRaw) > 0 {
+		cfg.EOSTokenIDs = append([]int(nil), cfg.EOSTokenIDRaw...)
+		cfg.EOSTokenID = cfg.EOSTokenIDs[0]
+	} else if cfg.EOSTokenID != 0 {
+		cfg.EOSTokenIDs = []int{cfg.EOSTokenID}
 	}
 	if err := cfg.Validate(); err != nil {
 		return NemotronHConfig{}, err

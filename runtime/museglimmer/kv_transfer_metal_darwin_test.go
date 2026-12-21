@@ -159,3 +159,62 @@ func TestMetalEOSKV1RoundTripParity(t *testing.T) {
 		})
 	}
 }
+
+func TestMetalSlotKVTransferPagedRoundTrip(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skipf("Metal unavailable: %v", err)
+	}
+	dir := metalKVTransferTestCheckpoint(t)
+	// Prompt len 37 spans 3 PagedKV blocks (bs=16) and wraps SlidingWindow (4).
+	prompt := make([]int, 37)
+	for i := range prompt {
+		prompt[i] = 10 + i
+	}
+	for _, bits := range []int{4, 16} {
+		t.Run(fmt.Sprintf("PagedKV%d", bits), func(t *testing.T) {
+			e, err := OpenMetalEngineWithOptions(dir, SM120Options{
+				FullKVBits:    bits,
+				MaxFullSlots:  256,
+				MaxBatchSlots: 2,
+			})
+			if err != nil {
+				t.Fatalf("OpenMetalEngineWithOptions(KV%d): %v", bits, err)
+			}
+			defer func() { _ = e.Close() }()
+			if !e.PagedKVEnabled() {
+				t.Fatalf("expected PagedKVEnabled=true for MaxBatchSlots=2")
+			}
+			firstTok, err := e.PrefillSlot(0, prompt, nil)
+			if err != nil {
+				t.Fatalf("PrefillSlot(0): %v", err)
+			}
+			snap, err := e.ExportSlotKV(0, firstTok)
+			if err != nil {
+				t.Fatalf("ExportSlotKV: %v", err)
+			}
+			var wire bytes.Buffer
+			if err := EncodeSlotKV(&wire, snap); err != nil {
+				t.Fatalf("EncodeSlotKV: %v", err)
+			}
+			dec, err := DecodeSlotKV(bytes.NewReader(wire.Bytes()))
+			if err != nil {
+				t.Fatalf("DecodeSlotKV: %v", err)
+			}
+			if err := e.ImportSlotKV(1, dec); err != nil {
+				t.Fatalf("ImportSlotKV(1): %v", err)
+			}
+			tok0, tok1 := firstTok, dec.FirstToken
+			for step := 0; step < 8; step++ {
+				next, err := e.StepBatchSlots([]int{0, 1}, []int{tok0, tok1})
+				if err != nil {
+					t.Fatalf("StepBatchSlots step %d: %v", step, err)
+				}
+				if next[0] != next[1] {
+					t.Fatalf("paged EOSKV1 mismatch at step %d: slot0=%d slot1=%d", step, next[0], next[1])
+				}
+				tok0, tok1 = next[0], next[1]
+			}
+			t.Logf("Metal Paged EOSKV1 KV%d (seqLen=%d, 3 blocks) PASS wire=%dB", bits, len(prompt), wire.Len())
+		})
+	}
+}

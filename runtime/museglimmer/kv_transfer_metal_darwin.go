@@ -113,32 +113,100 @@ func (e *MetalEngine) ExportSlotKV(slot int, firstTok int) (*SlotKVSnapshot, err
 					return nil, err
 				}
 			} else if isQ4 {
-				cBase := slot * slotCapFull * q4CodeRowBytes
-				sBase := slot * slotCapFull * q4ScaleRowBytes
-				cLen := seqLen * q4CodeRowBytes
-				sLen := seqLen * q4ScaleRowBytes
-				var err error
-				if ls.KCodes, err = readBytes(unsafe.Pointer(l.kCodes), cBase, cLen); err != nil {
-					return nil, err
-				}
-				if ls.KScales, err = readBytes(unsafe.Pointer(l.kScales), sBase, sLen); err != nil {
-					return nil, err
-				}
-				if ls.VCodes, err = readBytes(unsafe.Pointer(l.vCodes), cBase, cLen); err != nil {
-					return nil, err
-				}
-				if ls.VScales, err = readBytes(unsafe.Pointer(l.vScales), sBase, sLen); err != nil {
-					return nil, err
+				if e.radixKV != nil {
+					nBlk := (seqLen + PagedKVBlockSize - 1) / PagedKVBlockSize
+					ls.KCodes = make([]byte, seqLen*q4CodeRowBytes)
+					ls.KScales = make([]byte, seqLen*q4ScaleRowBytes)
+					ls.VCodes = make([]byte, seqLen*q4CodeRowBytes)
+					ls.VScales = make([]byte, seqLen*q4ScaleRowBytes)
+					for lb := 0; lb < nBlk; lb++ {
+						pb, ok := e.radixKV.SlotBlock(slot, lb)
+						if !ok {
+							return nil, fmt.Errorf("ExportSlotKV: slot %d missing paged block %d", slot, lb)
+						}
+						rowStart := lb * PagedKVBlockSize
+						rows := min(PagedKVBlockSize, seqLen-rowStart)
+						physRow := int(pb) * PagedKVBlockSize
+						cOff := physRow * q4CodeRowBytes
+						sOff := physRow * q4ScaleRowBytes
+						cLen := rows * q4CodeRowBytes
+						sLen := rows * q4ScaleRowBytes
+						kc, err := readBytes(unsafe.Pointer(l.kCodes), cOff, cLen)
+						if err != nil {
+							return nil, err
+						}
+						ks, err := readBytes(unsafe.Pointer(l.kScales), sOff, sLen)
+						if err != nil {
+							return nil, err
+						}
+						vc, err := readBytes(unsafe.Pointer(l.vCodes), cOff, cLen)
+						if err != nil {
+							return nil, err
+						}
+						vs, err := readBytes(unsafe.Pointer(l.vScales), sOff, sLen)
+						if err != nil {
+							return nil, err
+						}
+						copy(ls.KCodes[rowStart*q4CodeRowBytes:], kc)
+						copy(ls.KScales[rowStart*q4ScaleRowBytes:], ks)
+						copy(ls.VCodes[rowStart*q4CodeRowBytes:], vc)
+						copy(ls.VScales[rowStart*q4ScaleRowBytes:], vs)
+					}
+				} else {
+					cBase := slot * slotCapFull * q4CodeRowBytes
+					sBase := slot * slotCapFull * q4ScaleRowBytes
+					cLen := seqLen * q4CodeRowBytes
+					sLen := seqLen * q4ScaleRowBytes
+					var err error
+					if ls.KCodes, err = readBytes(unsafe.Pointer(l.kCodes), cBase, cLen); err != nil {
+						return nil, err
+					}
+					if ls.KScales, err = readBytes(unsafe.Pointer(l.kScales), sBase, sLen); err != nil {
+						return nil, err
+					}
+					if ls.VCodes, err = readBytes(unsafe.Pointer(l.vCodes), cBase, cLen); err != nil {
+						return nil, err
+					}
+					if ls.VScales, err = readBytes(unsafe.Pointer(l.vScales), sBase, sLen); err != nil {
+						return nil, err
+					}
 				}
 			} else {
-				base := slot * slotCapFull * fp16RowBytes
-				bLen := seqLen * fp16RowBytes
-				var err error
-				if ls.KCache, err = readBytes(unsafe.Pointer(l.kCache), base, bLen); err != nil {
-					return nil, err
-				}
-				if ls.VCache, err = readBytes(unsafe.Pointer(l.vCache), base, bLen); err != nil {
-					return nil, err
+				if e.radixKV != nil {
+					nBlk := (seqLen + PagedKVBlockSize - 1) / PagedKVBlockSize
+					ls.KCache = make([]byte, seqLen*fp16RowBytes)
+					ls.VCache = make([]byte, seqLen*fp16RowBytes)
+					for lb := 0; lb < nBlk; lb++ {
+						pb, ok := e.radixKV.SlotBlock(slot, lb)
+						if !ok {
+							return nil, fmt.Errorf("ExportSlotKV: slot %d missing paged block %d", slot, lb)
+						}
+						rowStart := lb * PagedKVBlockSize
+						rows := min(PagedKVBlockSize, seqLen-rowStart)
+						physRow := int(pb) * PagedKVBlockSize
+						bOff := physRow * fp16RowBytes
+						bLen := rows * fp16RowBytes
+						kc, err := readBytes(unsafe.Pointer(l.kCache), bOff, bLen)
+						if err != nil {
+							return nil, err
+						}
+						vc, err := readBytes(unsafe.Pointer(l.vCache), bOff, bLen)
+						if err != nil {
+							return nil, err
+						}
+						copy(ls.KCache[rowStart*fp16RowBytes:], kc)
+						copy(ls.VCache[rowStart*fp16RowBytes:], vc)
+					}
+				} else {
+					base := slot * slotCapFull * fp16RowBytes
+					bLen := seqLen * fp16RowBytes
+					var err error
+					if ls.KCache, err = readBytes(unsafe.Pointer(l.kCache), base, bLen); err != nil {
+						return nil, err
+					}
+					if ls.VCache, err = readBytes(unsafe.Pointer(l.vCache), base, bLen); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -197,6 +265,17 @@ func (e *MetalEngine) ImportSlotKV(slot int, snap *SlotKVSnapshot) error {
 		return nil
 	}
 
+	if e.radixKV != nil {
+		e.radixKV.ReleaseSlot(slot)
+		if snap.SeqLen > 0 {
+			if _, err := e.radixKV.EnsureBlocksForWrite(slot, snap.SeqLen); err != nil {
+				e.uploadBlockTableLocked()
+				return fmt.Errorf("ImportSlotKV: alloc paged blocks: %w", err)
+			}
+		}
+		e.uploadBlockTableLocked()
+	}
+
 	for li := 0; li < nLayers; li++ {
 		l := &layers[li]
 		ls := snap.Layers[li]
@@ -226,33 +305,87 @@ func (e *MetalEngine) ImportSlotKV(slot int, snap *SlotKVSnapshot) error {
 				return err
 			}
 		} else if isQ4 {
-			cBase := slot * slotCapFull * q4CodeRowBytes
-			sBase := slot * slotCapFull * q4ScaleRowBytes
-			if err := writeBytes(unsafe.Pointer(l.kCodes), cBase, ls.KCodes); err != nil {
-				return err
-			}
-			if err := writeBytes(unsafe.Pointer(l.kScales), sBase, ls.KScales); err != nil {
-				return err
-			}
-			if err := writeBytes(unsafe.Pointer(l.vCodes), cBase, ls.VCodes); err != nil {
-				return err
-			}
-			if err := writeBytes(unsafe.Pointer(l.vScales), sBase, ls.VScales); err != nil {
-				return err
+			if e.radixKV != nil {
+				nBlk := (snap.SeqLen + PagedKVBlockSize - 1) / PagedKVBlockSize
+				for lb := 0; lb < nBlk; lb++ {
+					pb, ok := e.radixKV.SlotBlock(slot, lb)
+					if !ok {
+						return fmt.Errorf("ImportSlotKV: slot %d missing paged block %d", slot, lb)
+					}
+					rowStart := lb * PagedKVBlockSize
+					rows := min(PagedKVBlockSize, snap.SeqLen-rowStart)
+					physRow := int(pb) * PagedKVBlockSize
+					cOff := physRow * q4CodeRowBytes
+					sOff := physRow * q4ScaleRowBytes
+					cLen := rows * q4CodeRowBytes
+					sLen := rows * q4ScaleRowBytes
+					if err := writeBytes(unsafe.Pointer(l.kCodes), cOff, ls.KCodes[rowStart*q4CodeRowBytes:rowStart*q4CodeRowBytes+cLen]); err != nil {
+						return err
+					}
+					if err := writeBytes(unsafe.Pointer(l.kScales), sOff, ls.KScales[rowStart*q4ScaleRowBytes:rowStart*q4ScaleRowBytes+sLen]); err != nil {
+						return err
+					}
+					if err := writeBytes(unsafe.Pointer(l.vCodes), cOff, ls.VCodes[rowStart*q4CodeRowBytes:rowStart*q4CodeRowBytes+cLen]); err != nil {
+						return err
+					}
+					if err := writeBytes(unsafe.Pointer(l.vScales), sOff, ls.VScales[rowStart*q4ScaleRowBytes:rowStart*q4ScaleRowBytes+sLen]); err != nil {
+						return err
+					}
+				}
+			} else {
+				cBase := slot * slotCapFull * q4CodeRowBytes
+				sBase := slot * slotCapFull * q4ScaleRowBytes
+				if err := writeBytes(unsafe.Pointer(l.kCodes), cBase, ls.KCodes); err != nil {
+					return err
+				}
+				if err := writeBytes(unsafe.Pointer(l.kScales), sBase, ls.KScales); err != nil {
+					return err
+				}
+				if err := writeBytes(unsafe.Pointer(l.vCodes), cBase, ls.VCodes); err != nil {
+					return err
+				}
+				if err := writeBytes(unsafe.Pointer(l.vScales), sBase, ls.VScales); err != nil {
+					return err
+				}
 			}
 		} else {
-			base := slot * slotCapFull * fp16RowBytes
-			if err := writeBytes(unsafe.Pointer(l.kCache), base, ls.KCache); err != nil {
-				return err
-			}
-			if err := writeBytes(unsafe.Pointer(l.vCache), base, ls.VCache); err != nil {
-				return err
+			if e.radixKV != nil {
+				nBlk := (snap.SeqLen + PagedKVBlockSize - 1) / PagedKVBlockSize
+				for lb := 0; lb < nBlk; lb++ {
+					pb, ok := e.radixKV.SlotBlock(slot, lb)
+					if !ok {
+						return fmt.Errorf("ImportSlotKV: slot %d missing paged block %d", slot, lb)
+					}
+					rowStart := lb * PagedKVBlockSize
+					rows := min(PagedKVBlockSize, snap.SeqLen-rowStart)
+					physRow := int(pb) * PagedKVBlockSize
+					bOff := physRow * fp16RowBytes
+					bLen := rows * fp16RowBytes
+					if err := writeBytes(unsafe.Pointer(l.kCache), bOff, ls.KCache[rowStart*fp16RowBytes:rowStart*fp16RowBytes+bLen]); err != nil {
+						return err
+					}
+					if err := writeBytes(unsafe.Pointer(l.vCache), bOff, ls.VCache[rowStart*fp16RowBytes:rowStart*fp16RowBytes+bLen]); err != nil {
+						return err
+					}
+				}
+			} else {
+				base := slot * slotCapFull * fp16RowBytes
+				if err := writeBytes(unsafe.Pointer(l.kCache), base, ls.KCache); err != nil {
+					return err
+				}
+				if err := writeBytes(unsafe.Pointer(l.vCache), base, ls.VCache); err != nil {
+					return err
+				}
 			}
 		}
 	}
 
 	e.clearSingleLocked()
 	e.slotSeqLens[slot] = snap.SeqLen
+	if e.radixKV != nil {
+		e.radixKV.SetSlotLen(slot, snap.SeqLen)
+		e.uploadBlockTableLocked()
+	}
 	if e.msDFlashEnabledLocked() && slot < e.dflashGPU.MaxSlots() {
 		e.dflashGPU.ResetSlotContext(slot)
 	}
