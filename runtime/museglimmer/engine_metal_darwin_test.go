@@ -1242,3 +1242,278 @@ func TestMetalGlimmerB4B8GemvAB(t *testing.T) {
 	}
 	e.setB8Mode(0)
 }
+
+func TestMetalGlimmerMixedBatchAndPrefixBlitParity(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	dir := metalTestCheckpoint(t)
+	prompts := [][]int{
+		{1, 2, 3, 4, 5, 6},
+		{10, 11, 12, 13, 14, 15, 16, 17},
+		{20, 21, 22, 23, 24, 25, 26, 27, 28, 29},
+	}
+
+	for _, bits := range []int{4, 16} {
+		t.Run(fmt.Sprintf("KV%d", bits), func(t *testing.T) {
+			e, err := OpenMetalEngineWithOptions(dir, SM120Options{
+				FullKVBits:    bits,
+				MaxFullSlots:  256,
+				MaxBatchSlots: 4,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+
+			if got := e.MaxMixedBatchTokens(); got != metalMaxPrefill {
+				t.Fatalf("MaxMixedBatchTokens=%d, want %d", got, metalMaxPrefill)
+			}
+
+			// Ground truth via serial PrefillSlotReuse + StepBatchSlots.
+			wantFirst := make([]int, len(prompts))
+			wantNext := make([]int, len(prompts))
+			for s, p := range prompts {
+				tok, err := e.PrefillSlotReuse(s, p, 0, nil)
+				if err != nil {
+					t.Fatalf("PrefillSlotReuse(%d): %v", s, err)
+				}
+				wantFirst[s] = tok
+				nx, err := e.StepBatchSlots([]int{s}, []int{tok})
+				if err != nil {
+					t.Fatalf("StepBatchSlots(%d): %v", s, err)
+				}
+				wantNext[s] = nx[0]
+			}
+
+			// Mixed prefill + decode: slot 0 decodes 1 token (logitRow=0), slot 1 prefills 4 tokens (no logit).
+			e.ResetSlot(0)
+			e.ResetSlot(1)
+			e.ResetSlot(2)
+			ft0, err := e.PrefillSlotReuse(0, prompts[0], 0, nil)
+			if err != nil {
+				t.Fatalf("re-PrefillSlotReuse(0): %v", err)
+			}
+			sA := []int{0, 1, 1, 1, 1}
+			pA := []int{len(prompts[0]), 0, 1, 2, 3}
+			tA := append([]int{ft0}, prompts[1][:4]...)
+			predsA, err := e.StepMixedBatchSlots(sA, pA, tA, []int{0})
+			if err != nil {
+				t.Fatalf("StepMixedBatchSlots A: %v", err)
+			}
+			if len(predsA) != 1 || predsA[0] != wantNext[0] {
+				t.Fatalf("KV%d mixed A got=%v want=[%d]", bits, predsA, wantNext[0])
+			}
+			e.SetSlotSeqLen(0, len(prompts[0])+1)
+			e.SetSlotSeqLen(1, 4)
+
+			// Intermediate L=0 call on slot 2.
+			predsEmpty, err := e.StepMixedBatchSlots([]int{2, 2, 2, 2}, []int{0, 1, 2, 3}, prompts[2][:4], nil)
+			if err != nil || len(predsEmpty) != 0 {
+				t.Fatalf("KV%d L=0 got=%v err=%v", bits, predsEmpty, err)
+			}
+			e.SetSlotSeqLen(2, 4)
+
+			// Final chunk for slot 1 (wrapped sliding) + slot 2 (wrapped sliding) in one mixed pass!
+			sB := []int{1, 1, 1, 1, 2, 2, 2, 2, 2, 2}
+			pB := []int{4, 5, 6, 7, 4, 5, 6, 7, 8, 9}
+			tB := append(append([]int(nil), prompts[1][4:]...), prompts[2][4:]...)
+			predsB, err := e.StepMixedBatchSlots(sB, pB, tB, []int{3, 9})
+			if err != nil {
+				t.Fatalf("StepMixedBatchSlots B: %v", err)
+			}
+			if len(predsB) != 2 || predsB[0] != wantFirst[1] || predsB[1] != wantFirst[2] {
+				t.Fatalf("KV%d mixed B got=%v want=[%d %d]", bits, predsB, wantFirst[1], wantFirst[2])
+			}
+			e.SetSlotSeqLen(1, len(prompts[1]))
+			e.SetSlotSeqLen(2, len(prompts[2]))
+
+			// CopySlotPrefix unwrapped parity + timing.
+			e.ResetSlot(3)
+			tU := time.Now()
+			if err := e.CopySlotPrefix(3, 0, len(prompts[0])); err != nil {
+				t.Fatalf("CopySlotPrefix unwrapped: %v", err)
+			}
+			unwrapUs := float64(time.Since(tU).Nanoseconds()) / 1000.0
+			got3, err := e.StepBatchSlots([]int{3}, []int{ft0})
+			if err != nil {
+				t.Fatalf("StepBatchSlots(3 unwrapped): %v", err)
+			}
+			if got3[0] != wantNext[0] {
+				t.Fatalf("KV%d CopySlotPrefix unwrapped got=%d want=%d", bits, got3[0], wantNext[0])
+			}
+
+			// CopySlotPrefix wrapped parity + timing (slot 2 has len 10 > slidingWindow=3).
+			e.ResetSlot(3)
+			tW := time.Now()
+			if err := e.CopySlotPrefix(3, 2, len(prompts[2])); err != nil {
+				t.Fatalf("CopySlotPrefix wrapped: %v", err)
+			}
+			wrapUs := float64(time.Since(tW).Nanoseconds()) / 1000.0
+			want2Next, err := e.StepBatchSlots([]int{2}, []int{wantFirst[2]})
+			if err != nil {
+				t.Fatalf("StepBatchSlots(2): %v", err)
+			}
+			got3Next, err := e.StepBatchSlots([]int{3}, []int{wantFirst[2]})
+			if err != nil {
+				t.Fatalf("StepBatchSlots(3 wrapped): %v", err)
+			}
+			if !slices.Equal(got3Next, want2Next) {
+				t.Fatalf("KV%d CopySlotPrefix wrapped got=%v want=%v", bits, got3Next, want2Next)
+			}
+
+			// Reject invalid wrapped span on StepMixedBatchSlots.
+			if int(e.eng.slotCapSlide) > 0 && int(e.eng.slidingWindow) > 0 {
+				tooWide := int(e.eng.slotCapSlide) + 1
+				badS := make([]int, tooWide)
+				badP := make([]int, tooWide)
+				badT := make([]int, tooWide)
+				for i := range badS {
+					badS[i] = 3
+					badP[i] = i
+					badT[i] = 1
+				}
+				if _, err := e.StepMixedBatchSlots(badS, badP, badT, nil); err == nil {
+					t.Fatalf("expected error for oversized sliding span")
+				}
+			}
+
+			t.Logf("METAL_MIXED_PARITY KV%d OK | copyUnwrap=%.1fus copyWrap=%.1fus slideCap=%d win=%d",
+				bits, unwrapUs, wrapUs, e.eng.slotCapSlide, e.eng.slidingWindow)
+		})
+	}
+}
+
+func TestMetalGlimmer30BMixedBatchBench(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	const (
+		H       = 6656
+		nQ      = 32
+		nKV     = 2
+		headDim = 128
+		I       = 19968
+		VSlice  = 50512
+		nLayers = 4 // Keep synthetic VRAM bounded; project linearly to 52 layers.
+		nSlots  = 4
+		pLen    = 32 // 4 * 32 = 128 rows fits gmMaxPrefill=128 in ONE command buffer!
+	)
+	e, err := newSyntheticMetalEngine(nLayers, H, I, nQ, nKV, headDim, VSlice, 2026)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.setUseTuned(true)
+	// Configure 4 slots with sufficient ring cap for 64-tok prompts.
+	// Note: newSyntheticMetalEngine allocates KV for maxFullSlots; query actual caps.
+	slotCapFull := int(e.eng.slotCapFull)
+	slotCapSlide := int(e.eng.slotCapSlide)
+	if slotCapFull < 64 {
+		t.Skipf("synthetic slotCapFull=%d < 64", slotCapFull)
+	}
+	t.Logf("Device=%s nLayers=%d slotCapFull=%d slotCapSlide=%d maxBatchSlots=%d",
+		e.info.DeviceName, nLayers, slotCapFull, slotCapSlide, e.eng.maxBatchSlots)
+
+	// Reconfigure synthetic engine to 4 slots? Only if supported.
+	// Use gm_step_slots_mixed directly on 1 layer? Actually test via 4-slot synthetic if maxBatchSlots>=4, else single-slot B=4x32!
+	rows := nSlots * pLen
+	slots := make([]int, rows)
+	pos := make([]int, rows)
+	toks := make([]int, rows)
+	logitRows := make([]int, nSlots)
+	for s := 0; s < nSlots; s++ {
+		slotID := s % int(e.eng.maxBatchSlots)
+		for i := 0; i < pLen; i++ {
+			idx := s*pLen + i
+			slots[idx] = slotID
+			pos[idx] = (s*pLen + i) % slotCapFull
+			toks[idx] = (10 + s*17 + i*3) % 2048
+		}
+		logitRows[s] = (s+1)*pLen - 1
+	}
+
+	// Measure 4x32 serial vs 1x128 mixed (same total token/KV work, sparse logitRows).
+	const warmup = 2
+	const iters = 5
+
+	var serGpu, serWall float64
+	for it := 0; it < warmup+iters; it++ {
+		var gSum, wSum float64
+		for s := 0; s < nSlots; s++ {
+			off := s * pLen
+			g, w, _, err := e.benchStepSlotsMixedTimed(slots[off:off+pLen], pos[off:off+pLen], toks[off:off+pLen], []int{pLen - 1})
+			if err != nil {
+				t.Fatalf("serial 32-tok: %v", err)
+			}
+			gSum += g
+			wSum += w
+		}
+		if it >= warmup {
+			serGpu += gSum
+			serWall += wSum
+		}
+	}
+	serGpu /= iters
+	serWall /= iters
+
+	var mixGpu, mixWall float64
+	for it := 0; it < warmup+iters; it++ {
+		g, w, _, err := e.benchStepSlotsMixedTimed(slots, pos, toks, logitRows)
+		if err != nil {
+			t.Fatalf("mixed 128-tok: %v", err)
+		}
+		if it >= warmup {
+			mixGpu += g
+			mixWall += w
+		}
+	}
+	mixGpu /= iters
+	mixWall /= iters
+
+	// Also measure 4x32 with B=128 vs 4x16=64 (serial 4x16 vs mixed 64).
+	const pLen64 = 16
+	rows64 := nSlots * pLen64
+	slots64 := make([]int, rows64)
+	pos64 := make([]int, rows64)
+	toks64 := make([]int, rows64)
+	lr64 := make([]int, nSlots)
+	for s := 0; s < nSlots; s++ {
+		slotID := s % int(e.eng.maxBatchSlots)
+		for i := 0; i < pLen64; i++ {
+			idx := s*pLen64 + i
+			slots64[idx] = slotID
+			pos64[idx] = (s*pLen64 + i) % slotCapFull
+			toks64[idx] = (10 + s*17 + i*3) % 2048
+		}
+		lr64[s] = (s+1)*pLen64 - 1
+	}
+	var ser64Gpu, mix64Gpu float64
+	for it := 0; it < warmup+iters; it++ {
+		var gSum float64
+		for s := 0; s < nSlots; s++ {
+			off := s * pLen64
+			g, _, _, err := e.benchStepSlotsMixedTimed(slots64[off:off+pLen64], pos64[off:off+pLen64], toks64[off:off+pLen64], []int{pLen64 - 1})
+			if err != nil {
+				t.Fatalf("serial 16-tok: %v", err)
+			}
+			gSum += g
+		}
+		gMix, _, _, err := e.benchStepSlotsMixedTimed(slots64, pos64, toks64, lr64)
+		if err != nil {
+			t.Fatalf("mixed 64-tok: %v", err)
+		}
+		if it >= warmup {
+			ser64Gpu += gSum
+			mix64Gpu += gMix
+		}
+	}
+	ser64Gpu /= iters
+	mix64Gpu /= iters
+
+	scale52 := 52.0 / float64(nLayers)
+	t.Logf("METAL_30B_MIXED_BENCH 4x32=128 (%dL, proj52L) | serialGPU=%.2f ms (proj52=%.1f ms) | mixedGPU=%.2f ms (proj52=%.1f ms) | speedup=%.2fx | wall %.2f->%.2f ms",
+		nLayers, serGpu, serGpu*scale52, mixGpu, mixGpu*scale52, serGpu/mixGpu, serWall, mixWall)
+	t.Logf("METAL_30B_MIXED_BENCH 4x16=64  (%dL, proj52L) | serialGPU=%.2f ms (proj52=%.1f ms) | mixedGPU=%.2f ms (proj52=%.1f ms) | speedup=%.2fx",
+		nLayers, ser64Gpu, ser64Gpu*scale52, mix64Gpu, mix64Gpu*scale52, ser64Gpu/mix64Gpu)
+}

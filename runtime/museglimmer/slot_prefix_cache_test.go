@@ -86,3 +86,70 @@ func TestSlotPrefixCache(t *testing.T) {
 	wg.Wait()
 	_ = math.MaxFloat64
 }
+
+func TestLongestCommonPrefix(t *testing.T) {
+	cases := []struct {
+		name string
+		seqs [][]int
+		want int
+	}{
+		{"empty", nil, 0},
+		{"single", [][]int{{1, 2, 3}}, 3},
+		{"one-empty", [][]int{{1, 2}, {}}, 0},
+		{"exact", [][]int{{1, 2, 3}, {1, 2, 3}}, 3},
+		{"partial", [][]int{{1, 2, 3, 4}, {1, 2, 3, 9}, {1, 2, 8, 9}}, 2},
+		{"disjoint", [][]int{{1, 2}, {3, 4}}, 0},
+	}
+	for _, tc := range cases {
+		if got := LongestCommonPrefix(tc.seqs); got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestFindBestDonorSlot(t *testing.T) {
+	tbl := NewSlotPrefixTable(4, 6, 32)
+	tbl.SetSlidingWindow(4)
+
+	// Record idle slot 0 with 5 tokens (kvLen=5, wrapped with slack=2).
+	tbl.Record(0, []int{1, 2, 3, 4, 5})
+	// Record active slot 1 with full 8-token prompt (still prefilling at kvLen=6 via liveKVLens).
+	tbl.RecordActivePrefix(1, []int{1, 2, 3, 4, 5, 6, 7, 8}, 6)
+	// Slot 2 matches only 2 tokens.
+	tbl.Record(2, []int{1, 2, 99})
+
+	prompt := []int{1, 2, 3, 4, 5, 6, 7, 8}
+
+	// liveKVLens overrides slot 1's kvLen to 7 -> capped at len(prompt)-1 = 7.
+	if s, n := tbl.FindBestDonorSlot(3, prompt, map[int]int{1: 7}, 3); s != 1 || n != 7 {
+		t.Fatalf("live active donor: got (%d, %d), want (1, 7)", s, n)
+	}
+
+	// liveKVLens=4 for slot 1 limits donation from slot 1 to 4, so idle slot 0 (5) wins.
+	if s, n := tbl.FindBestDonorSlot(3, prompt, map[int]int{1: 4}, 3); s != 0 || n != 5 {
+		t.Fatalf("idle beats shorter live: got (%d, %d), want (0, 5)", s, n)
+	}
+
+	// Excluding slot 1 leaves slot 0 (5).
+	if s, n := tbl.FindBestDonorSlot(1, prompt, map[int]int{1: 7}, 3); s != 0 || n != 5 {
+		t.Fatalf("exclude slot 1: got (%d, %d), want (0, 5)", s, n)
+	}
+
+	// minReuse threshold rejects shorter donors.
+	if s, n := tbl.FindBestDonorSlot(3, prompt, map[int]int{1: 6}, 7); s != -1 || n != 0 {
+		t.Fatalf("minReuse=7: got (%d, %d), want (-1, 0)", s, n)
+	}
+
+	// Wrapped sliding rollback violation rejects donor:
+	// slot 1 has live kvLen=12, ringCap=6, slidingWindow=4 -> slack=2 -> max rollback is 3 (min cand=9).
+	// LCP with prompt (len 8) is 7 -> 12-7=5 > 3, rejected!
+	tbl.RecordActivePrefix(1, []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 12)
+	if s, n := tbl.FindBestDonorSlot(3, prompt, map[int]int{1: 12}, 6); s != -1 || n != 0 {
+		t.Fatalf("wrapped rollback rejected: got (%d, %d), want (-1, 0)", s, n)
+	}
+
+	// Short prompt (len 1) never has positive prefixLen (capped at len-1=0).
+	if s, n := tbl.FindBestDonorSlot(3, []int{1}, nil, 0); s != -1 || n != 0 {
+		t.Fatalf("len-1 prompt: got (%d, %d), want (-1, 0)", s, n)
+	}
+}

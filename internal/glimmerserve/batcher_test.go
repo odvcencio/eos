@@ -693,3 +693,390 @@ func TestSpecBatchSlidingHeadroomGuard(t *testing.T) {
 		t.Fatalf("expected sliding headroom guard to skip spec: spec=%d step=%d", eng.specCalls, eng.stepCalls)
 	}
 }
+
+type mockMixedBatchEngine struct {
+	*mockSpecBatchEngine
+	slideWin        int
+	maxMixed        int
+	mixedCalls      int
+	copyCalls       int
+	copyPairs       [][3]int
+	interleavedHits int
+	emptyLogitHits  int
+	maxRowsSeen     int
+	lastLogitCount  int
+	copyErr         error
+	mixedDelay      time.Duration
+}
+
+func newMockMixedBatchEngine(maxSlots, capFull, capSlide, slideWin, maxMixed int, oracle func([]int) int) *mockMixedBatchEngine {
+	return &mockMixedBatchEngine{
+		mockSpecBatchEngine: newMockSpecBatchEngine(maxSlots, capFull, capSlide, oracle),
+		slideWin:            slideWin,
+		maxMixed:            maxMixed,
+	}
+}
+
+func (m *mockMixedBatchEngine) SlotSlidingWindow() int   { return m.slideWin }
+func (m *mockMixedBatchEngine) MaxMixedBatchTokens() int { return m.maxMixed }
+
+func (m *mockMixedBatchEngine) CopySlotPrefix(dstSlot, srcSlot, prefixLen int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.copyErr != nil {
+		return m.copyErr
+	}
+	srcLen := m.seqLens[srcSlot]
+	if okReuse, ok := museglimmer.ComputeLongPrefixReuse(srcLen, m.capSlide, m.slideWin, m.capFull, prefixLen, 0, 0, false); !ok || okReuse != prefixLen {
+		return http.ErrAbortHandler
+	}
+	m.ensureSlot(dstSlot)
+	copy(m.kv[dstSlot][:prefixLen], m.kv[srcSlot][:prefixLen])
+	m.seqLens[dstSlot] = prefixLen
+	m.copyCalls++
+	m.copyPairs = append(m.copyPairs, [3]int{dstSlot, srcSlot, prefixLen})
+	return nil
+}
+
+func (m *mockMixedBatchEngine) StepMixedBatchSlots(slots, positions, tokenIDs, logitRows []int) ([]int, error) {
+	m.mu.Lock()
+	n := len(slots)
+	if n == 0 || n > m.maxMixed || len(positions) != n || len(tokenIDs) != n || len(logitRows) > 16 {
+		m.mu.Unlock()
+		return nil, http.ErrAbortHandler
+	}
+	m.mixedCalls++
+	if n > m.maxRowsSeen {
+		m.maxRowsSeen = n
+	}
+	m.lastLogitCount = len(logitRows)
+	if len(logitRows) == 0 {
+		m.emptyLogitHits++
+	}
+	minPos := map[int]int{}
+	maxPos := map[int]int{}
+	perSlot := map[int]int{}
+	for i := 0; i < n; i++ {
+		s, p := slots[i], positions[i]
+		m.ensureSlot(s)
+		if cur, ok := minPos[s]; !ok || p < cur {
+			minPos[s] = p
+		}
+		if cur, ok := maxPos[s]; !ok || p > cur {
+			maxPos[s] = p
+		}
+		perSlot[s]++
+		m.kv[s][p] = tokenIDs[i]
+	}
+	// Verify wrapped sliding window safety invariant matching real engines.
+	if m.capSlide > 0 && m.slideWin > 0 {
+		for s, mx := range maxPos {
+			span := mx - minPos[s] + 1
+			if mx >= m.slideWin {
+				safeSpan := max(1, m.capSlide-m.slideWin+1)
+				if span > safeSpan {
+					m.mu.Unlock()
+					return nil, http.ErrAbortHandler
+				}
+			}
+		}
+	}
+	// Interleaved hit: at least one slot has 1 row (decode) and another has >= 2 rows (prefill).
+	hasDecode, hasPrefill := false, false
+	for _, c := range perSlot {
+		if c == 1 {
+			hasDecode = true
+		} else if c >= 2 {
+			hasPrefill = true
+		}
+	}
+	if hasDecode && hasPrefill {
+		m.interleavedHits++
+	}
+	out := make([]int, len(logitRows))
+	for i, r := range logitRows {
+		s, p := slots[r], positions[r]
+		out[i] = m.oracle(slices.Clone(m.kv[s][:p+1]))
+	}
+	delay := m.mixedDelay
+	m.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	return out, nil
+}
+
+func makePrompt(seed, length int) []int {
+	p := make([]int, length)
+	for i := range p {
+		p[i] = (seed*17 + i*7 + 3) % 900
+	}
+	return p
+}
+
+func mixedOracle(prefix []int) int {
+	h := 17
+	for _, t := range prefix {
+		h = (h*31 + t + 1) % 997
+	}
+	return 10 + (h % 500)
+}
+
+func TestMixedBatchInterleavingAndParity(t *testing.T) {
+	pDecode := makePrompt(1, 20)
+	pLong := makePrompt(2, 50)
+
+	run := func(chunked string) (batchResult, batchResult, *mockMixedBatchEngine) {
+		t.Setenv("EOS_CHUNKED_PREFILL", chunked)
+		t.Setenv("EOS_MULTISLOT_SPEC", "0")
+		t.Setenv("EOS_PREFILL_CHUNK", "16")
+		eng := newMockMixedBatchEngine(4, 256, 256, 256, 64, mixedOracle)
+		eng.mixedDelay = 3 * time.Millisecond
+		sb := newServeBatcher(eng, 4)
+		defer sb.close()
+
+		aStarted := make(chan struct{})
+		var onceA sync.Once
+		var rA, rB batchResult
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			rA = sb.submit(&batchRequest{
+				promptIDs:   pDecode,
+				maxTokens:   20,
+				temperature: 0,
+				onToken: func(int) {
+					onceA.Do(func() { close(aStarted) })
+					time.Sleep(2 * time.Millisecond)
+				},
+			})
+		}()
+		<-aStarted
+		go func() {
+			defer wg.Done()
+			rB = sb.submit(&batchRequest{promptIDs: pLong, maxTokens: 6, temperature: 0})
+		}()
+		wg.Wait()
+		if rA.err != nil || rB.err != nil {
+			t.Fatalf("chunked=%s errors: %v / %v", chunked, rA.err, rB.err)
+		}
+		return rA, rB, eng
+	}
+
+	sA, sB, serEng := run("0")
+	mA, mB, mixEng := run("1")
+	if !slices.Equal(mA.tokens, sA.tokens) || !slices.Equal(mB.tokens, sB.tokens) {
+		t.Fatalf("token mismatch:\n  mA=%v sA=%v\n  mB=%v sB=%v", mA.tokens, sA.tokens, mB.tokens, sB.tokens)
+	}
+	if serEng.mixedCalls != 0 {
+		t.Fatalf("EOS_CHUNKED_PREFILL=0 called StepMixedBatchSlots %d times", serEng.mixedCalls)
+	}
+	if mixEng.mixedCalls == 0 || mixEng.emptyLogitHits == 0 || mixEng.interleavedHits == 0 {
+		t.Fatalf("expected mixed+emptyLogit+interleaved, got mixed=%d empty=%d interleaved=%d",
+			mixEng.mixedCalls, mixEng.emptyLogitHits, mixEng.interleavedHits)
+	}
+	if mixEng.maxRowsSeen > 16 {
+		t.Fatalf("EOS_PREFILL_CHUNK=16 exceeded: maxRowsSeen=%d", mixEng.maxRowsSeen)
+	}
+}
+
+func TestMixedBatchCrossSlotPrefixBlit(t *testing.T) {
+	shared := makePrompt(5, 60)
+	pA := append(append([]int(nil), shared...), 701, 702, 703)
+	pB := append(append([]int(nil), shared...), 801, 802, 803)
+
+	// Reference cold parity.
+	t.Setenv("EOS_CHUNKED_PREFILL", "0")
+	t.Setenv("EOS_PREFIX_BLIT", "0")
+	t.Setenv("EOS_MULTISLOT_SPEC", "0")
+	refEng := newMockMixedBatchEngine(4, 256, 256, 256, 64, mixedOracle)
+	refSB := newServeBatcher(refEng, 4)
+	refB := refSB.submit(&batchRequest{promptIDs: pB, maxTokens: 5, temperature: 0})
+	refSB.close()
+	if refB.err != nil {
+		t.Fatalf("refB: %v", refB.err)
+	}
+
+	// Active donor blit enabled.
+	t.Setenv("EOS_CHUNKED_PREFILL", "1")
+	t.Setenv("EOS_PREFIX_BLIT", "1")
+	t.Setenv("EOS_PREFILL_CHUNK", "64")
+	eng := newMockMixedBatchEngine(4, 256, 256, 256, 64, mixedOracle)
+	eng.mixedDelay = 4 * time.Millisecond
+	sb := newServeBatcher(eng, 4)
+	defer sb.close()
+
+	// Wait until A has finished prefill and is actively decoding (use a hook/channel via onToken).
+	aStartedDecode := make(chan struct{})
+	var onceA sync.Once
+	var rA, rB batchResult
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rA = sb.submit(&batchRequest{
+			promptIDs:   pA,
+			maxTokens:   40,
+			temperature: 0,
+			onToken: func(int) {
+				onceA.Do(func() { close(aStartedDecode) })
+				time.Sleep(3 * time.Millisecond)
+			},
+		})
+	}()
+	<-aStartedDecode
+	go func() {
+		defer wg.Done()
+		rB = sb.submit(&batchRequest{promptIDs: pB, maxTokens: 5, temperature: 0})
+	}()
+	wg.Wait()
+	if rA.err != nil || rB.err != nil {
+		t.Fatalf("errors: %v / %v", rA.err, rB.err)
+	}
+	if !slices.Equal(rB.tokens, refB.tokens) {
+		t.Fatalf("blit parity mismatch: got %v want %v", rB.tokens, refB.tokens)
+	}
+	if rB.stats.PrefixCachedTokens != len(shared) || eng.copyCalls == 0 {
+		t.Fatalf("expected active-donor blit of %d tokens, got cached=%d copyCalls=%d",
+			len(shared), rB.stats.PrefixCachedTokens, eng.copyCalls)
+	}
+
+	// Kill-switch EOS_PREFIX_BLIT=0 disables CopySlotPrefix.
+	t.Setenv("EOS_PREFIX_BLIT", "0")
+	engNoBlit := newMockMixedBatchEngine(4, 256, 256, 256, 64, mixedOracle)
+	engNoBlit.mixedDelay = 4 * time.Millisecond
+	sbNoBlit := newServeBatcher(engNoBlit, 4)
+	defer sbNoBlit.close()
+	aStarted2 := make(chan struct{})
+	var onceA2 sync.Once
+	var wg2 sync.WaitGroup
+	wg2.Add(2)
+	go func() {
+		defer wg2.Done()
+		rA = sbNoBlit.submit(&batchRequest{
+			promptIDs:   pA,
+			maxTokens:   40,
+			temperature: 0,
+			onToken: func(int) {
+				onceA2.Do(func() { close(aStarted2) })
+				time.Sleep(3 * time.Millisecond)
+			},
+		})
+	}()
+	<-aStarted2
+	go func() {
+		defer wg2.Done()
+		rB = sbNoBlit.submit(&batchRequest{promptIDs: pB, maxTokens: 5, temperature: 0})
+	}()
+	wg2.Wait()
+	if engNoBlit.copyCalls != 0 {
+		t.Fatalf("EOS_PREFIX_BLIT=0 called CopySlotPrefix %d times", engNoBlit.copyCalls)
+	}
+}
+
+func TestMixedBatchBurstSharedPrefixDedupAndCancelFallback(t *testing.T) {
+	shared := makePrompt(9, 80)
+	p0 := append(append([]int(nil), shared...), 11, 12, 13, 14)
+	p1 := append(append([]int(nil), shared...), 21, 22, 23, 24)
+	p2 := append(append([]int(nil), shared...), 31, 32, 33, 34)
+
+	// Reference cold outputs.
+	t.Setenv("EOS_CHUNKED_PREFILL", "0")
+	t.Setenv("EOS_PREFIX_BLIT", "0")
+	t.Setenv("EOS_MULTISLOT_SPEC", "0")
+	refEng := newMockMixedBatchEngine(4, 256, 256, 256, 128, mixedOracle)
+	refSB := newServeBatcher(refEng, 4)
+	ref0 := refSB.submit(&batchRequest{promptIDs: p0, maxTokens: 4, temperature: 0})
+	ref1 := refSB.submit(&batchRequest{promptIDs: p1, maxTokens: 4, temperature: 0})
+	ref2 := refSB.submit(&batchRequest{promptIDs: p2, maxTokens: 4, temperature: 0})
+	refSB.close()
+
+	// Submit all 3 simultaneously into empty batcher queue via single-threaded burst.
+	t.Setenv("EOS_CHUNKED_PREFILL", "1")
+	t.Setenv("EOS_PREFIX_BLIT", "1")
+	t.Setenv("EOS_PREFILL_CHUNK", "128")
+	eng := newMockMixedBatchEngine(4, 256, 256, 256, 128, mixedOracle)
+	sb := newServeBatcher(eng, 4)
+	defer sb.close()
+
+	reqs := []*batchRequest{
+		{promptIDs: p0, maxTokens: 4, temperature: 0, done: make(chan batchResult, 1)},
+		{promptIDs: p1, maxTokens: 4, temperature: 0, done: make(chan batchResult, 1)},
+		{promptIDs: p2, maxTokens: 4, temperature: 0, done: make(chan batchResult, 1)},
+	}
+	for _, r := range reqs {
+		sb.queuedReqs.Add(1)
+		sb.reqCh <- r
+	}
+	r0, r1, r2 := <-reqs[0].done, <-reqs[1].done, <-reqs[2].done
+	if r0.err != nil || r1.err != nil || r2.err != nil {
+		t.Fatalf("burst errors: %v / %v / %v", r0.err, r1.err, r2.err)
+	}
+	if !slices.Equal(r0.tokens, ref0.tokens) || !slices.Equal(r1.tokens, ref1.tokens) || !slices.Equal(r2.tokens, ref2.tokens) {
+		t.Fatalf("burst parity mismatch")
+	}
+	if eng.copyCalls != 2 {
+		t.Fatalf("expected 2 CopySlotPrefix calls for 2 siblings, got %d (%v)", eng.copyCalls, eng.copyPairs)
+	}
+	cachedSum := r0.stats.PrefixCachedTokens + r1.stats.PrefixCachedTokens + r2.stats.PrefixCachedTokens
+	if cachedSum != 2*len(shared) {
+		t.Fatalf("expected total cached=%d, got %d (%d, %d, %d)",
+			2*len(shared), cachedSum, r0.stats.PrefixCachedTokens, r1.stats.PrefixCachedTokens, r2.stats.PrefixCachedTokens)
+	}
+
+	// Cancel donor immediately before reaching shared prefix: sibling must fall back to 0 and finish accurately.
+	t.Setenv("EOS_PREFILL_CHUNK", "16")
+	eng2 := newMockMixedBatchEngine(4, 256, 256, 256, 128, mixedOracle)
+	eng2.mixedDelay = 5 * time.Millisecond
+	sb2 := newServeBatcher(eng2, 4)
+	defer sb2.close()
+
+	cancelDonor := make(chan struct{})
+	dr := &batchRequest{promptIDs: p0, maxTokens: 4, temperature: 0, cancel: cancelDonor, done: make(chan batchResult, 1)}
+	sr := &batchRequest{promptIDs: p1, maxTokens: 4, temperature: 0, done: make(chan batchResult, 1)}
+	sb2.queuedReqs.Add(2)
+	sb2.reqCh <- dr
+	sb2.reqCh <- sr
+	time.Sleep(2 * time.Millisecond)
+	close(cancelDonor)
+	<-dr.done
+	sRes := <-sr.done
+	if sRes.err != nil {
+		t.Fatalf("sibling after donor cancel err: %v", sRes.err)
+	}
+	if !slices.Equal(sRes.tokens, ref1.tokens) {
+		t.Fatalf("sibling after donor cancel mismatch: got %v want %v", sRes.tokens, ref1.tokens)
+	}
+	if sRes.stats.PrefixCachedTokens != 0 {
+		t.Fatalf("expected fallback PrefixCachedTokens=0, got %d", sRes.stats.PrefixCachedTokens)
+	}
+}
+
+func TestMixedBatchSlidingWindowSafeChunk(t *testing.T) {
+	p := makePrompt(3, 24)
+	t.Setenv("EOS_MULTISLOT_SPEC", "0")
+	t.Setenv("EOS_PREFIX_BLIT", "0")
+
+	t.Setenv("EOS_CHUNKED_PREFILL", "0")
+	refEng := newMockMixedBatchEngine(2, 64, 10, 8, 64, mixedOracle)
+	refSB := newServeBatcher(refEng, 2)
+	ref := refSB.submit(&batchRequest{promptIDs: p, maxTokens: 6, temperature: 0})
+	refSB.close()
+	if ref.err != nil {
+		t.Fatalf("ref err: %v", ref.err)
+	}
+
+	t.Setenv("EOS_CHUNKED_PREFILL", "1")
+	t.Setenv("EOS_PREFILL_CHUNK", "64")
+	eng := newMockMixedBatchEngine(2, 64, 10, 8, 64, mixedOracle)
+	sb := newServeBatcher(eng, 2)
+	defer sb.close()
+	got := sb.submit(&batchRequest{promptIDs: p, maxTokens: 6, temperature: 0})
+	if got.err != nil {
+		t.Fatalf("mixed sliding err: %v", got.err)
+	}
+	if !slices.Equal(got.tokens, ref.tokens) {
+		t.Fatalf("sliding parity mismatch: got %v want %v", got.tokens, ref.tokens)
+	}
+}

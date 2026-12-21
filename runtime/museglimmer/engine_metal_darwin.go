@@ -90,12 +90,14 @@ typedef struct {
     void *pQKNormRoPESlots, *pGQADecodeGateSlots, *pQKNormRoPEQ4Slots, *pGQADecodeGateQ4Slots;
     void *pGQADecodeSplitSlots, *pGQADecodeSplitQ4Slots, *pGQADecodeMergeGateSlots;
     void *dSlotMeta;
+    void *dLogitRows;
     int maxBatchSlots, slotCapSlide, slotCapFull;
     int prefillMode; // 0 = hybrid (64x32 sLut GEMM/QKV + 32x64 sLut GU for B>32), 1 = all 64x32
     int explicitBarriers; // EOS_GLIMMER_METAL_BARRIERS kill-switch (default 1)
     int slotSplits; // Split-K partitions for multi-slot decode >= slotSplitMinLen (default 32)
     int slotSplitMinLen; // Min maxActiveLen to engage split-K multi-slot decode (512)
     void *pCopyF32;
+    void *pGatherRowsF32;
     void *dLut256;
     void *dXH;
     void *dActH;
@@ -262,7 +264,9 @@ static void gm_destroy(EosGlimmerMetalEngine *e) {
         gm_release(e->pGQADecodeSplitSlots); gm_release(e->pGQADecodeSplitQ4Slots);
         gm_release(e->pGQADecodeMergeGateSlots);
         gm_release(e->dSlotMeta);
+        gm_release(e->dLogitRows);
         gm_release(e->pCopyF32);
+        gm_release(e->pGatherRowsF32);
         gm_release(e->dLut256); gm_release(e->dXH); gm_release(e->dActH);
 
         gm_release(e->library);
@@ -386,6 +390,7 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             {"glimmer_metal_gqa_decode_split_q4_slots", &e->pGQADecodeSplitQ4Slots},
             {"glimmer_metal_gqa_decode_merge_gate_slots", &e->pGQADecodeMergeGateSlots},
             {"glimmer_metal_copy_f32", &e->pCopyF32},
+            {"glimmer_metal_gather_rows_f32", &e->pGatherRowsF32},
         };
         for (size_t i = 0; i < sizeof(psoSpecs)/sizeof(psoSpecs[0]); ++i) {
             *psoSpecs[i].dst = gm_make_pso(dev, lib, psoSpecs[i].name, err);
@@ -435,7 +440,8 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
         e->dArgmaxBS1Idx = gm_alloc_shared(e, (size_t)gmMaxVerify * bArgGrid * 4, NULL, err);
         e->dBestIDs = gm_alloc_shared(e, (size_t)gmMaxVerify * sizeof(int), NULL, err);
         e->dNullW = gm_alloc_shared(e, 16, NULL, err);
-        e->dSlotMeta = gm_alloc_shared(e, gmMaxVerify * 2 * sizeof(int), NULL, err);
+        e->dSlotMeta = gm_alloc_shared(e, gmMaxPrefill * 2 * sizeof(int), NULL, err);
+        e->dLogitRows = gm_alloc_shared(e, gmMaxVerify * sizeof(int), NULL, err);
         {
             static const float e2m1[16] = {0,0.5f,1,1.5f,2,3,4,6,-0.0f,-0.5f,-1,-1.5f,-2,-3,-4,-6};
             _Float16 lutH[512];
@@ -1487,15 +1493,28 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
 }
 
 // Multi-slot continuous batching decode/speculative step: advances B <= 16 disjoint (slot, pos) pairs
-// in one single Metal 4 command buffer across all layers using simdgroup MMA.
-static int gm_step_slots_impl(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
-                              const int *tokens, int B, int *outBestIDs,
-                              double *outGpuMs, double *outWallMs, char **err) {
+// Advances 1..gmMaxPrefill arbitrary (slot, pos, tokenID) rows in one Metal 4 command buffer,
+// optionally evaluating greedy LM-head argmax only for the row indices in logitRows.
+static int gm_step_slots_mixed_impl(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
+                                    const int *tokens, int B,
+                                    const int *logitRows, int numLogitRows,
+                                    int *outBestIDs,
+                                    double *outGpuMs, double *outWallMs, char **err) {
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-        if (B < 1 || B > gmMaxVerify || (B > 8 && !e->useTuned)) {
-            *err = gm_dup_msg("unsupported Metal continuous batch size");
+        if (B < 1 || B > gmMaxPrefill || (B > 8 && !e->useTuned)) {
+            *err = gm_dup_msg("unsupported Metal mixed batch size");
             return 1;
+        }
+        if (numLogitRows < 0 || numLogitRows > gmMaxVerify) {
+            *err = gm_dup_msg("unsupported Metal logitRows count");
+            return 1;
+        }
+        for (int i = 0; i < numLogitRows; ++i) {
+            if (!logitRows || logitRows[i] < 0 || logitRows[i] >= B) {
+                *err = gm_dup_msg("Metal logitRows index out of range");
+                return 1;
+            }
         }
         int *meta = (int*)[(__bridge id<MTLBuffer>)e->dSlotMeta contents];
         for (int b = 0; b < B; ++b) {
@@ -1513,7 +1532,7 @@ static int gm_step_slots_impl(EosGlimmerMetalEngine *e, const int *slots, const 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (!enc) {
-            *err = gm_dup_msg("computeCommandEncoder(step_slots) failed");
+            *err = gm_dup_msg("computeCommandEncoder(step_slots_mixed) failed");
             return 1;
         }
 
@@ -1630,7 +1649,7 @@ static int gm_step_slots_impl(EosGlimmerMetalEngine *e, const int *slots, const 
                 int act = sLen < cap ? sLen : cap;
                 if (act > maxActiveLen) maxActiveLen = act;
             }
-            const int useSplitK = (maxActiveLen >= e->slotSplitMinLen && e->slotSplits > 1);
+            const int useSplitK = (B <= gmMaxVerify && maxActiveLen >= e->slotSplitMinLen && e->slotSplits > 1);
             const int splits = e->slotSplits > 32 ? 32 : e->slotSplits;
             if (l->isQ4KV) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKNormRoPEQ4Slots];
@@ -1895,77 +1914,110 @@ static int gm_step_slots_impl(EosGlimmerMetalEngine *e, const int *slots, const 
             [enc setBytes:&postEps length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             gm_barrier(enc, e);
+
+            if (e->captureTaps && l->tapIndex) {
+                enc = gm_capture_tap(e, cb, enc, l->tapIndex, e->dBX, B, err);
+                if (!enc) return 1;
+            }
         }
 
-        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->finalNorm offset:0 atIndex:1];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:2];
-        [enc setBytes:&H length:4 atIndex:3];
-        [enc setBytes:&preEps length:4 atIndex:4];
-        [enc setBytes:&one length:4 atIndex:5];
-        [enc setBytes:&zero length:4 atIndex:6];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
-        [enc setBytes:&e->useTuned length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        gm_barrier(enc, e);
+        // Sparse LM-head: skip completely when numLogitRows == 0; gather non-identity rows
+        // into dBOutH so RMSNorm and LM-head run at batch size numLogitRows (not B).
+        if (numLogitRows > 0) {
+            int isIdentity = (numLogitRows == B);
+            if (isIdentity) {
+                for (int i = 0; i < numLogitRows; ++i) {
+                    if (logitRows[i] != i) { isIdentity = 0; break; }
+                }
+            }
+            void *lmSrc = e->dBX;
+            if (!isIdentity) {
+                int *lr = (int*)[(__bridge id<MTLBuffer>)e->dLogitRows contents];
+                memcpy(lr, logitRows, (size_t)numLogitRows * sizeof(int));
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGatherRowsF32];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLogitRows offset:0 atIndex:2];
+                [enc setBytes:&H length:4 atIndex:3];
+                [enc setBytes:&numLogitRows length:4 atIndex:4];
+                NSUInteger gx = ((((NSUInteger)H + 3) / 4) + 63) / 64;
+                [enc dispatchThreadgroups:MTLSizeMake(gx, (NSUInteger)numLogitRows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                gm_barrier(enc, e);
+                lmSrc = e->dBOutH;
+            }
 
-        if (e->useTuned && B <= 8 && lmHeadFused != NULL && (lmHeadFused != e->pLMHeadArgmaxB8MMA || (V % 64 == 0))) {
-            NSUInteger lmThr = (lmHeadFused == e->pLMHeadArgmaxB8MMA) ? 128 : bThreads;
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)lmHeadFused];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
-            [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
-            [enc setBytes:&V length:4 atIndex:4];
-            [enc setBytes:&H length:4 atIndex:5];
-            [enc setBytes:&B length:4 atIndex:6];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Vals offset:0 atIndex:7];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:8];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bArgGrid, 1, 1) threadsPerThreadgroup:MTLSizeMake(lmThr, 1, 1)];
-        } else {
-            if (e->useTuned) {
-                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
+            [enc setBuffer:(__bridge id<MTLBuffer>)lmSrc offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->finalNorm offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:2];
+            [enc setBytes:&H length:4 atIndex:3];
+            [enc setBytes:&preEps length:4 atIndex:4];
+            [enc setBytes:&one length:4 atIndex:5];
+            [enc setBytes:&zero length:4 atIndex:6];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
+            [enc setBytes:&e->useTuned length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)numLogitRows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            gm_barrier(enc, e);
+
+            gm_pick_batch_kernels(e, numLogitRows, &gemm, &qkv, &gateUp, &lmHeadFused, &gemmRowDiv, &qkvRowDiv, &guRowDiv, &gemmTiles, &gateUpTiles, &bThreads);
+
+            if (e->useTuned && numLogitRows <= 8 && lmHeadFused != NULL && (lmHeadFused != e->pLMHeadArgmaxB8MMA || (V % 64 == 0))) {
+                NSUInteger lmThr = (lmHeadFused == e->pLMHeadArgmaxB8MMA) ? 128 : bThreads;
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)lmHeadFused];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
                 [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:4];
-                [enc setBytes:&V length:4 atIndex:5];
-                [enc setBytes:&H length:4 atIndex:6];
-                [enc setBytes:&B length:4 atIndex:7];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)V + gemmRowDiv - 1) / gemmRowDiv, gemmTiles, 1) threadsPerThreadgroup:MTLSizeMake(bThreads, 1, 1)];
+                [enc setBytes:&V length:4 atIndex:4];
+                [enc setBytes:&H length:4 atIndex:5];
+                [enc setBytes:&numLogitRows length:4 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Vals offset:0 atIndex:7];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bArgGrid, 1, 1) threadsPerThreadgroup:MTLSizeMake(lmThr, 1, 1)];
             } else {
-                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
-                [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:3];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:4];
-                [enc setBytes:&V length:4 atIndex:5];
-                [enc setBytes:&H length:4 atIndex:6];
-                [enc setBytes:&B length:4 atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (e->useTuned) {
+                    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
+                    [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:3];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:4];
+                    [enc setBytes:&V length:4 atIndex:5];
+                    [enc setBytes:&H length:4 atIndex:6];
+                    [enc setBytes:&numLogitRows length:4 atIndex:7];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dLut256 offset:0 atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)V + gemmRowDiv - 1) / gemmRowDiv, gemmTiles, 1) threadsPerThreadgroup:MTLSizeMake(bThreads, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMMB8];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.scales offset:0 atIndex:1];
+                    [enc setBytes:&e->lmHead.scale2 length:4 atIndex:2];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:0 atIndex:3];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:4];
+                    [enc setBytes:&V length:4 atIndex:5];
+                    [enc setBytes:&H length:4 atIndex:6];
+                    [enc setBytes:&numLogitRows length:4 atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                gm_barrier(enc, e);
+
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:0];
+                [enc setBytes:&V length:4 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Vals offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bArgGrid, (NSUInteger)numLogitRows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
             gm_barrier(enc, e);
 
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:0];
-            [enc setBytes:&V length:4 atIndex:1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Vals offset:0 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bArgGrid, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Vals offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:1];
+            [enc setBytes:&bArgGrid length:4 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBestIDs offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)numLogitRows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
-        gm_barrier(enc, e);
-
-        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS2];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Vals offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:1];
-        [enc setBytes:&bArgGrid length:4 atIndex:2];
-        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBestIDs offset:0 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)B, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
         [enc endEncoding];
         [cb commit];
@@ -1974,11 +2026,131 @@ static int gm_step_slots_impl(EosGlimmerMetalEngine *e, const int *slots, const 
         if (outGpuMs) *outGpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         if (outWallMs) *outWallMs = (t1 - t0) * 1000.0;
         if (cb.error) {
-            *err = gm_dup_err("Metal step_slots failed", cb.error);
+            *err = gm_dup_err("Metal step_slots_mixed failed", cb.error);
             return 1;
         }
-        if (outBestIDs) {
-            memcpy(outBestIDs, [(__bridge id<MTLBuffer>)e->dBestIDs contents], (size_t)B * sizeof(int));
+        if (numLogitRows > 0 && outBestIDs) {
+            memcpy(outBestIDs, [(__bridge id<MTLBuffer>)e->dBestIDs contents], (size_t)numLogitRows * sizeof(int));
+        }
+        return 0;
+    }
+}
+
+static int gm_step_slots_mixed(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
+                               const int *tokens, int B, const int *logitRows, int numLogitRows,
+                               int *outBestIDs, char **err) {
+    return gm_step_slots_mixed_impl(e, slots, positions, tokens, B, logitRows, numLogitRows, outBestIDs, NULL, NULL, err);
+}
+
+static int gm_step_slots_impl(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
+                              const int *tokens, int B, int *outBestIDs,
+                              double *outGpuMs, double *outWallMs, char **err) {
+    if (B < 1 || B > gmMaxVerify) {
+        *err = gm_dup_msg("unsupported Metal continuous batch size");
+        return 1;
+    }
+    int idRows[gmMaxVerify];
+    for (int i = 0; i < B; ++i) idRows[i] = i;
+    return gm_step_slots_mixed_impl(e, slots, positions, tokens, B, idRows, B, outBestIDs, outGpuMs, outWallMs, err);
+}
+
+// Single command-buffer + single blit-encoder KV prefix copy across all layers
+// (full FP16, full Q4 codes+scales, and sliding-window ring wrap copy).
+static int gm_copy_slot_prefix(EosGlimmerMetalEngine *e, int dstSlot, int srcSlot,
+                               int prefixLen, int srcSeqLen, char **err) {
+    @autoreleasepool {
+        if (dstSlot < 0 || dstSlot >= e->maxBatchSlots || srcSlot < 0 || srcSlot >= e->maxBatchSlots) {
+            *err = gm_dup_msg("invalid Metal slot index for prefix copy");
+            return 1;
+        }
+        if (dstSlot == srcSlot || prefixLen <= 0) {
+            *err = gm_dup_msg("invalid Metal prefix copy args");
+            return 1;
+        }
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)e->queue;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) {
+            *err = gm_dup_msg("blitCommandEncoder(copy_slot_prefix) failed");
+            return 1;
+        }
+        const size_t fp16RowBytes = (size_t)e->kvDim * 2u;
+        const size_t q4CodeRowBytes = (size_t)e->nKV * 64u;
+        const size_t q4ScaleRowBytes = (size_t)e->nKV * 8u * 2u;
+        for (int li = 0; li < e->numLayers; ++li) {
+            EosGlimmerMetalLayer *l = &e->layers[li];
+            const int slotCap = l->isSliding ? e->slotCapSlide : e->slotCapFull;
+            if (slotCap <= 0) {
+                [blit endEncoding];
+                *err = gm_dup_msg("invalid Metal slotCap for prefix copy");
+                return 1;
+            }
+            int segStarts[2] = {0, 0};
+            int segLens[2] = {0, 0};
+            int numSegs = 0;
+            if (l->isSliding) {
+                int maxPos = (srcSeqLen > prefixLen) ? srcSeqLen : prefixLen;
+                int keepStart = maxPos - slotCap;
+                if (keepStart < 0) keepStart = 0;
+                int count = prefixLen - keepStart;
+                if (count > 0) {
+                    int startRing = keepStart % slotCap;
+                    int first = slotCap - startRing;
+                    if (first > count) first = count;
+                    int second = count - first;
+                    segStarts[0] = startRing;
+                    segLens[0] = first;
+                    numSegs = 1;
+                    if (second > 0) {
+                        segStarts[1] = 0;
+                        segLens[1] = second;
+                        numSegs = 2;
+                    }
+                }
+            } else {
+                segStarts[0] = 0;
+                segLens[0] = prefixLen;
+                numSegs = 1;
+            }
+            const size_t srcBase = (size_t)srcSlot * (size_t)slotCap;
+            const size_t dstBase = (size_t)dstSlot * (size_t)slotCap;
+            for (int si = 0; si < numSegs; ++si) {
+                const size_t sRow = srcBase + (size_t)segStarts[si];
+                const size_t dRow = dstBase + (size_t)segStarts[si];
+                const size_t rows = (size_t)segLens[si];
+                if (rows == 0) continue;
+                if (l->isQ4KV) {
+                    const size_t cOffS = sRow * q4CodeRowBytes;
+                    const size_t cOffD = dRow * q4CodeRowBytes;
+                    const size_t cBytes = rows * q4CodeRowBytes;
+                    const size_t scOffS = sRow * q4ScaleRowBytes;
+                    const size_t scOffD = dRow * q4ScaleRowBytes;
+                    const size_t scBytes = rows * q4ScaleRowBytes;
+                    [blit copyFromBuffer:(__bridge id<MTLBuffer>)l->kCodes sourceOffset:cOffS
+                                toBuffer:(__bridge id<MTLBuffer>)l->kCodes destinationOffset:cOffD size:cBytes];
+                    [blit copyFromBuffer:(__bridge id<MTLBuffer>)l->vCodes sourceOffset:cOffS
+                                toBuffer:(__bridge id<MTLBuffer>)l->vCodes destinationOffset:cOffD size:cBytes];
+                    [blit copyFromBuffer:(__bridge id<MTLBuffer>)l->kScales sourceOffset:scOffS
+                                toBuffer:(__bridge id<MTLBuffer>)l->kScales destinationOffset:scOffD size:scBytes];
+                    [blit copyFromBuffer:(__bridge id<MTLBuffer>)l->vScales sourceOffset:scOffS
+                                toBuffer:(__bridge id<MTLBuffer>)l->vScales destinationOffset:scOffD size:scBytes];
+                } else {
+                    const size_t offS = sRow * fp16RowBytes;
+                    const size_t offD = dRow * fp16RowBytes;
+                    const size_t bytes = rows * fp16RowBytes;
+                    [blit copyFromBuffer:(__bridge id<MTLBuffer>)l->kCache sourceOffset:offS
+                                toBuffer:(__bridge id<MTLBuffer>)l->kCache destinationOffset:offD size:bytes];
+                    [blit copyFromBuffer:(__bridge id<MTLBuffer>)l->vCache sourceOffset:offS
+                                toBuffer:(__bridge id<MTLBuffer>)l->vCache destinationOffset:offD size:bytes];
+                }
+            }
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            *err = gm_dup_err("Metal copy_slot_prefix failed", cb.error);
+            return 1;
         }
         return 0;
     }
@@ -4216,6 +4388,161 @@ func (e *MetalEngine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 	return out, nil
 }
 
+// MaxMixedBatchTokens returns the maximum number of (slot, pos, tokenID) rows
+// that StepMixedBatchSlots can evaluate in a single Metal 4 command buffer.
+func (e *MetalEngine) MaxMixedBatchTokens() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.eng == nil {
+		return 0
+	}
+	if e.eng.useTuned == 0 {
+		return 8
+	}
+	return metalMaxPrefill
+}
+
+// StepMixedBatchSlots evaluates 1..MaxMixedBatchTokens() arbitrary (slot, pos, tokenID)
+// rows in one Metal 4 command buffer and computes greedy argmax only for row indices
+// in logitRows (len(logitRows) <= 16). It does NOT mutate slotSeqLens.
+func (e *MetalEngine) StepMixedBatchSlots(slots, positions, tokenIDs, logitRows []int) ([]int, error) {
+	n := len(slots)
+	if n == 0 || n != len(positions) || n != len(tokenIDs) {
+		return nil, fmt.Errorf("invalid StepMixedBatchSlots args")
+	}
+	numL := len(logitRows)
+	if numL > metalMaxBatch {
+		return nil, fmt.Errorf("Metal mixed batch logitRows %d exceeds %d", numL, metalMaxBatch)
+	}
+	for _, r := range logitRows {
+		if r < 0 || r >= n {
+			return nil, fmt.Errorf("Metal mixed batch logitRow %d out of range [0,%d)", r, n)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.eng == nil {
+		return nil, fmt.Errorf("MetalEngine is closed")
+	}
+	maxB := metalMaxPrefill
+	if e.eng.useTuned == 0 {
+		maxB = 8
+	}
+	if n > maxB {
+		return nil, fmt.Errorf("Metal mixed batch %d exceeds %d", n, maxB)
+	}
+	maxSlots := int(e.eng.maxBatchSlots)
+	slotCapFull := int(e.eng.slotCapFull)
+	slotCapSlide := int(e.eng.slotCapSlide)
+	sw := int(e.eng.slidingWindow)
+	type slotPos struct{ slot, pos int }
+	seen := make(map[slotPos]bool, n)
+	minPos := make(map[int]int, maxSlots)
+	maxPos := make(map[int]int, maxSlots)
+	cSlots := make([]C.int, n)
+	cPos := make([]C.int, n)
+	cToks := make([]C.int, n)
+	for i := 0; i < n; i++ {
+		s, p, tok := slots[i], positions[i], tokenIDs[i]
+		if s < 0 || s >= maxSlots {
+			return nil, fmt.Errorf("invalid Metal slot %d", s)
+		}
+		if p < 0 || p >= slotCapFull {
+			return nil, fmt.Errorf("Metal slot %d position %d outside [0,%d)", s, p, slotCapFull)
+		}
+		if tok < 0 || tok >= e.vocab {
+			return nil, fmt.Errorf("Metal token %d outside [0,%d)", tok, e.vocab)
+		}
+		sp := slotPos{slot: s, pos: p}
+		if seen[sp] {
+			return nil, fmt.Errorf("duplicate Metal (slot=%d, pos=%d) in StepMixedBatchSlots", s, p)
+		}
+		seen[sp] = true
+		if cur, ok := minPos[s]; !ok || p < cur {
+			minPos[s] = p
+		}
+		if cur, ok := maxPos[s]; !ok || p > cur {
+			maxPos[s] = p
+		}
+		cSlots[i] = C.int(s)
+		cPos[i] = C.int(p)
+		cToks[i] = C.int(tok)
+	}
+	if slotCapSlide > 0 {
+		for s, mx := range maxPos {
+			mn := minPos[s]
+			span := mx - mn + 1
+			if span > slotCapSlide {
+				return nil, fmt.Errorf("Metal mixed batch slot %d span %d exceeds sliding cap %d", s, span, slotCapSlide)
+			}
+			if sw > 0 && mx >= sw {
+				safeSpan := max(1, slotCapSlide-sw+1)
+				if span > safeSpan {
+					return nil, fmt.Errorf("Metal mixed batch slot %d wrapped span %d exceeds safe sliding span %d (cap=%d win=%d)", s, span, safeSpan, slotCapSlide, sw)
+				}
+			}
+		}
+	}
+	var cLogitPtr *C.int
+	var cPredPtr *C.int
+	var cLogit []C.int
+	var cPreds []C.int
+	if numL > 0 {
+		cLogit = make([]C.int, numL)
+		cPreds = make([]C.int, numL)
+		for i, r := range logitRows {
+			cLogit[i] = C.int(r)
+		}
+		cLogitPtr = &cLogit[0]
+		cPredPtr = &cPreds[0]
+	}
+	e.clearSingleLocked()
+	var cerr *C.char
+	if C.gm_step_slots_mixed(e.eng, &cSlots[0], &cPos[0], &cToks[0], C.int(n), cLogitPtr, C.int(numL), cPredPtr, &cerr) != 0 {
+		return nil, takeCErr(cerr)
+	}
+	if numL == 0 {
+		return nil, nil
+	}
+	out := make([]int, numL)
+	for i := 0; i < numL; i++ {
+		out[i] = int(cPreds[i])
+	}
+	return out, nil
+}
+
+// CopySlotPrefix GPU-blits KV state for [0..prefixLen) from srcSlot to dstSlot
+// in a single MTLBlitCommandEncoder and sets slotSeqLens[dstSlot] = prefixLen.
+func (e *MetalEngine) CopySlotPrefix(dstSlot, srcSlot, prefixLen int) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.eng == nil {
+		return fmt.Errorf("MetalEngine is closed")
+	}
+	maxSlots := int(e.eng.maxBatchSlots)
+	slotCapFull := int(e.eng.slotCapFull)
+	slotCapSlide := int(e.eng.slotCapSlide)
+	sw := int(e.eng.slidingWindow)
+	if dstSlot < 0 || dstSlot >= maxSlots || srcSlot < 0 || srcSlot >= maxSlots {
+		return fmt.Errorf("CopySlotPrefix slot out of range [0,%d): dst=%d src=%d", maxSlots, dstSlot, srcSlot)
+	}
+	if dstSlot == srcSlot {
+		return fmt.Errorf("CopySlotPrefix dstSlot == srcSlot (%d)", dstSlot)
+	}
+	srcLen := e.slotSeqLens[srcSlot]
+	if okReuse, ok := ComputeLongPrefixReuse(srcLen, slotCapSlide, sw, slotCapFull, prefixLen, 0, 0, false); !ok || okReuse != prefixLen {
+		return fmt.Errorf("CopySlotPrefix invalid prefixLen=%d for srcSlot=%d (srcLen=%d slideCap=%d win=%d fullCap=%d)",
+			prefixLen, srcSlot, srcLen, slotCapSlide, sw, slotCapFull)
+	}
+	e.clearSingleLocked()
+	var cerr *C.char
+	if C.gm_copy_slot_prefix(e.eng, C.int(dstSlot), C.int(srcSlot), C.int(prefixLen), C.int(srcLen), &cerr) != 0 {
+		return takeCErr(cerr)
+	}
+	e.slotSeqLens[dstSlot] = prefixLen
+	return nil
+}
+
 // SetDrafter installs the default greedy proposer. A per-request drafter takes precedence.
 func (e *MetalEngine) SetDrafter(d TokenDrafter) {
 	e.mu.Lock()
@@ -5375,4 +5702,39 @@ func (e *MetalEngine) checkFA2Parity(basePos, B, isSliding, slotIdx int, seed in
 		return 0, takeCErr(cerr)
 	}
 	return float32(maxErr), nil
+}
+
+func (e *MetalEngine) benchStepSlotsMixedTimed(slots, positions, tokens, logitRows []int) (gpuMs, wallMs float64, preds []int, err error) {
+	cSlots := make([]C.int, len(slots))
+	cPos := make([]C.int, len(positions))
+	cToks := make([]C.int, len(tokens))
+	for i := range slots {
+		cSlots[i] = C.int(slots[i])
+		cPos[i] = C.int(positions[i])
+		cToks[i] = C.int(tokens[i])
+	}
+	var cLogitPtr, cPredPtr *C.int
+	var cLogit, cPreds []C.int
+	if len(logitRows) > 0 {
+		cLogit = make([]C.int, len(logitRows))
+		cPreds = make([]C.int, len(logitRows))
+		for i, r := range logitRows {
+			cLogit[i] = C.int(r)
+		}
+		cLogitPtr = &cLogit[0]
+		cPredPtr = &cPreds[0]
+	}
+	var cg, cw C.double
+	var cerr *C.char
+	if C.gm_step_slots_mixed_impl(e.eng, &cSlots[0], &cPos[0], &cToks[0], C.int(len(slots)),
+		cLogitPtr, C.int(len(logitRows)), cPredPtr, &cg, &cw, &cerr) != 0 {
+		return 0, 0, nil, takeCErr(cerr)
+	}
+	if len(logitRows) > 0 {
+		preds = make([]int, len(logitRows))
+		for i := range preds {
+			preds[i] = int(cPreds[i])
+		}
+	}
+	return float64(cg), float64(cw), preds, nil
 }

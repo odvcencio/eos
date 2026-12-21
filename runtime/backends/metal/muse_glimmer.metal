@@ -4671,3 +4671,28 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_b8_gemv_h(
         default: glimmer_lmhead_bN_u2_4r_impl<8u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
     }
 }
+
+// Gather arbitrary rows from a [B, cols] FP32 matrix into a contiguous [numRows, cols]
+// buffer so sparse LM-head only normalizes and projects requested logitRows.
+kernel void glimmer_metal_gather_rows_f32(
+    device const float* src          [[buffer(0)]],
+    device float* dst                [[buffer(1)]],
+    device const int* rowIdx         [[buffer(2)]],
+    constant int& cols               [[buffer(3)]],
+    constant int& numRows            [[buffer(4)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    int col4 = int(gid.x) << 2;
+    int r = int(gid.y);
+    if (r >= numRows || col4 >= cols) return;
+    int srcRow = rowIdx[r];
+    device const float* s = src + (ulong)srcRow * (ulong)cols + (ulong)col4;
+    device float* d = dst + (ulong)r * (ulong)cols + (ulong)col4;
+    if ((cols & 3) == 0 && col4 + 3 < cols) {
+        *reinterpret_cast<device float4*>(d) = *reinterpret_cast<device const float4*>(s);
+    } else {
+        for (int j = 0; j < 4 && col4 + j < cols; ++j) {
+            d[j] = s[j];
+        }
+    }
+}

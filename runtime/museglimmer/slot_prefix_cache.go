@@ -79,6 +79,87 @@ func (t *SlotPrefixTable) RecordWithKVLen(slot int, tokens []int, kvLen int) {
 	t.entries[slot] = slotPrefixEntry{tokens: cp, used: t.clock, kvLen: kvLen}
 }
 
+// RecordActivePrefix makes a slot's prompt prefix immediately available to
+// donate KV to other slots as soon as its prefill reaches the shared prefix.
+func (t *SlotPrefixTable) RecordActivePrefix(slot int, tokens []int, kvLen int) {
+	t.RecordWithKVLen(slot, tokens, kvLen)
+}
+
+// FindBestDonorSlot scans all slots s != excludeSlot (active & idle) to find
+// the best KV donor for prompt. For active slots present in liveKVLens, the
+// live KV length overrides the stored entry kvLen. Returned prefixLen is capped
+// at len(prompt)-1, validated via ComputeLongPrefixReuse, and must be >= minReuse
+// (and > 0). Returns (-1, 0) if no suitable donor exists.
+func (t *SlotPrefixTable) FindBestDonorSlot(excludeSlot int, prompt []int, liveKVLens map[int]int, minReuse int) (srcSlot, prefixLen int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(prompt) <= 1 {
+		return -1, 0
+	}
+	bestSlot := -1
+	bestLen := 0
+	var bestUsed uint64
+	for s, e := range t.entries {
+		if s == excludeSlot || len(e.tokens) == 0 {
+			continue
+		}
+		kvLen := e.kvLen
+		if liveLen, ok := liveKVLens[s]; ok {
+			kvLen = liveLen
+		}
+		if kvLen <= 0 {
+			continue
+		}
+		n := len(e.tokens)
+		if len(prompt) < n {
+			n = len(prompt)
+		}
+		lcp := 0
+		for lcp < n && e.tokens[lcp] == prompt[lcp] {
+			lcp++
+		}
+		if lcp >= len(prompt) {
+			lcp = len(prompt) - 1
+		}
+		reused, ok := ComputeLongPrefixReuse(kvLen, t.slide, t.slidingWindow, t.full, lcp, 0, 0, false)
+		if !ok || reused <= 0 || reused < minReuse {
+			continue
+		}
+		if reused > bestLen || (reused == bestLen && (bestSlot < 0 || e.used > bestUsed)) {
+			bestSlot = s
+			bestLen = reused
+			bestUsed = e.used
+		}
+	}
+	return bestSlot, bestLen
+}
+
+// LongestCommonPrefix returns the length of the longest common leading token
+// sequence shared by all slices in seqs.
+func LongestCommonPrefix(seqs [][]int) int {
+	if len(seqs) == 0 {
+		return 0
+	}
+	if len(seqs) == 1 {
+		return len(seqs[0])
+	}
+	minLen := len(seqs[0])
+	for _, s := range seqs[1:] {
+		if len(s) < minLen {
+			minLen = len(s)
+		}
+	}
+	for i := 0; i < minLen; i++ {
+		tok := seqs[0][i]
+		for _, s := range seqs[1:] {
+			if s[i] != tok {
+				return i
+			}
+		}
+	}
+	return minLen
+}
+
 func (t *SlotPrefixTable) Clear(slot int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
