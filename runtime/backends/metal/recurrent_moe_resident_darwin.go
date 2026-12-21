@@ -115,6 +115,11 @@ enum {
     Q4_PIPE_BF16_MM_B8,
     Q4_PIPE_BF16_MM_B16,
     Q4_PIPE_DFLASH_GU_BF16_B8,
+    Q4_PIPE_DELTA_WY_PREP,
+    Q4_PIPE_DELTA_WY_SCAN,
+    Q4_PIPE_DFLASH_MM_NVFP4_B8,
+    Q4_PIPE_DFLASH_MM_NVFP4_B16,
+    Q4_PIPE_DFLASH_GU_NVFP4_B8,
     Q4_PIPE_LOOPED_RMSNORM,
     Q4_PIPE_LOOPED_FIRST = Q4_PIPE_LOOPED_RMSNORM,
     Q4_PIPE_LOOPED_BLOCK_ATTNRES,
@@ -246,6 +251,11 @@ static const char *q4_pipe_names[Q4_PIPE_COUNT] = {
     "eos_rmoe_bf16_mm_b8",
     "eos_rmoe_bf16_mm_b16",
     "eos_rmoe_dflash_gate_up_swiglu_bf16_b8",
+    "eos_rmoe_delta_wy_prep",
+    "eos_rmoe_delta_wy_scan",
+    "eos_rmoe_dflash_nvfp4_mm_b8",
+    "eos_rmoe_dflash_nvfp4_mm_b16",
+    "eos_rmoe_dflash_nvfp4_gu_b8",
     "eos_mtl_looped_rmsnorm",
     "eos_mtl_looped_block_attnres",
     "eos_mtl_looped_q4_matvec_add",
@@ -822,6 +832,12 @@ const (
 	mtlPipeBF16MMB8             = int(C.Q4_PIPE_BF16_MM_B8)
 	mtlPipeBF16MMB16            = int(C.Q4_PIPE_BF16_MM_B16)
 	mtlPipeDFlashGUBF16B8       = int(C.Q4_PIPE_DFLASH_GU_BF16_B8)
+	mtlPipeDeltaRecurCausal     = int(C.Q4_PIPE_DELTA_RECUR_CAUSAL)
+	mtlPipeDeltaWYPrep          = int(C.Q4_PIPE_DELTA_WY_PREP)
+	mtlPipeDeltaWYScan          = int(C.Q4_PIPE_DELTA_WY_SCAN)
+	mtlPipeDFlashMMNVFP4B8      = int(C.Q4_PIPE_DFLASH_MM_NVFP4_B8)
+	mtlPipeDFlashMMNVFP4B16     = int(C.Q4_PIPE_DFLASH_MM_NVFP4_B16)
+	mtlPipeDFlashGUNVFP4B8      = int(C.Q4_PIPE_DFLASH_GU_NVFP4_B8)
 	mtlPipeLoopedRMSNorm        = int(C.Q4_PIPE_LOOPED_RMSNORM)
 	mtlPipeLoopedBlockAttnRes   = int(C.Q4_PIPE_LOOPED_BLOCK_ATTNRES)
 	mtlPipeLoopedQ4MatVecAdd    = int(C.Q4_PIPE_LOOPED_Q4_MATVEC_ADD)
@@ -847,6 +863,39 @@ const (
 	mtlPipeLoopedLoRABwdDX      = int(C.Q4_PIPE_LOOPED_LORA_BWD_DX)
 	mtlPipeLoopedAdamW          = int(C.Q4_PIPE_LOOPED_ADAMW_UPDATE)
 )
+
+func metalDeltaNetWYPrefillEnabled() bool {
+	return os.Getenv("EOS_DELTANET_WY_PREFILL") != "0"
+}
+
+func (m *RecurrentMoEResident) ensureDeltaWYScratchLocked(numChunks, valueHeads int) error {
+	const wyHalfsPerHeadChunk = 17408
+	wantWYBytes := numChunks * valueHeads * wyHalfsPerHeadChunk * 2
+	wantMetaBytes := numChunks * valueHeads * 8
+	if m.deltaWYBuf != nil && m.deltaWYBuf.bytes >= wantWYBytes && m.deltaWYMetaBuf != nil && m.deltaWYMetaBuf.bytes >= wantMetaBytes {
+		return nil
+	}
+	if m.deltaWYBuf != nil {
+		m.freeBufLocked(m.deltaWYBuf)
+		m.deltaWYBuf = nil
+	}
+	if m.deltaWYMetaBuf != nil {
+		m.freeBufLocked(m.deltaWYMetaBuf)
+		m.deltaWYMetaBuf = nil
+	}
+	wyBuf, err := m.allocPrivateLocked(wantWYBytes, nil, false)
+	if err != nil {
+		return err
+	}
+	metaBuf, err := m.allocPrivateLocked(wantMetaBytes, nil, false)
+	if err != nil {
+		m.freeBufLocked(wyBuf)
+		return err
+	}
+	m.deltaWYBuf = wyBuf
+	m.deltaWYMetaBuf = metaBuf
+	return nil
+}
 
 var (
 	_ backend.ResidentExpertExecutor             = (*RecurrentMoEResident)(nil)
@@ -990,6 +1039,8 @@ type RecurrentMoEResident struct {
 	injGateBuf       *mtlBuf // [maxBatch, streams]
 	deltaQKVBuf      *mtlBuf // [maxBatch, qkvRows]
 	deltaConvBuf     *mtlBuf // [maxBatch, qkvRows]
+	deltaWYBuf       *mtlBuf // [maxChunks, valueHeads, 17408] half (lazy)
+	deltaWYMetaBuf   *mtlBuf // [maxChunks, valueHeads] float2 (lazy)
 	deltaDotBuf      *mtlBuf // [maxBatch, keyHeads]
 	deltaABuf        *mtlBuf // [maxBatch, valueHeads]
 	deltaBBuf        *mtlBuf // [maxBatch, valueHeads]
@@ -1114,6 +1165,9 @@ func (b *mtlBuf) i32Slice(n int) []int32 {
 }
 func (b *mtlBuf) u64Slice(n int) []uint64 {
 	return unsafe.Slice((*uint64)(C.eos_mtl_recurrentMoE_contents(b.ptr)), n)
+}
+func (b *mtlBuf) u16Slice(n int) []uint16 {
+	return unsafe.Slice((*uint16)(C.eos_mtl_recurrentMoE_contents(b.ptr)), n)
 }
 
 func (m *RecurrentMoEResident) addUseResLocked(b *mtlBuf, writable bool) {
@@ -3935,10 +3989,22 @@ func (m *RecurrentMoEResident) stepResidentBatchWithGroupsLocked(items []backend
 						m.deltaABuf, m.deltaBBuf, dl.aLog, dl.dtBias, m.deltaDecBuf, m.deltaBetaBuf},
 					[]int{0, deltaConvTblOff(l), 0, 0, 0, 0, 0, 0, 0, 0, 0}, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
 				m.appendBarrierLocked()
-				m.appendOpLocked(C.Q4_PIPE_DELTA_RECUR_CAUSAL, m.deltaShape.valueHeads*2, 1, 256,
-					[]*mtlBuf{m.deltaConvBuf, m.deltaDotBuf, m.deltaDecBuf, m.deltaBetaBuf,
-						m.ptrTablesStage, m.ptrTablesStage, m.deltaGateBuf},
-					[]int{0, 0, 0, 0, deltaRecTblOff(l), deltaRecTblOff(l), 0}, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
+				if batch >= 32 && saveFlag == 0 && m.deltaShape.keyWidth == 128 && m.deltaShape.valueWidth == 128 && metalDeltaNetWYPrefillEnabled() && m.ensureDeltaWYScratchLocked(batch/32, m.deltaShape.valueHeads) == nil {
+					numChunks := batch / 32
+					m.appendOpLocked(mtlPipeDeltaWYPrep, m.deltaShape.valueHeads, numChunks, 128,
+						[]*mtlBuf{m.deltaConvBuf, m.deltaDotBuf, m.deltaDecBuf, m.deltaBetaBuf,
+							m.deltaWYBuf, m.deltaWYMetaBuf}, nil, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
+					m.appendBarrierLocked()
+					m.appendOpLocked(mtlPipeDeltaWYScan, m.deltaShape.valueHeads*4, 1, 128,
+						[]*mtlBuf{m.deltaConvBuf, m.deltaDotBuf, m.deltaDecBuf, m.deltaBetaBuf,
+							m.ptrTablesStage, m.ptrTablesStage, m.deltaGateBuf, m.deltaWYBuf, m.deltaWYMetaBuf},
+						[]int{0, 0, 0, 0, deltaRecTblOff(l), deltaRecTblOff(l), 0, 0, 0}, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
+				} else {
+					m.appendOpLocked(C.Q4_PIPE_DELTA_RECUR_CAUSAL, m.deltaShape.valueHeads*2, 1, 256,
+						[]*mtlBuf{m.deltaConvBuf, m.deltaDotBuf, m.deltaDecBuf, m.deltaBetaBuf,
+							m.ptrTablesStage, m.ptrTablesStage, m.deltaGateBuf},
+						[]int{0, 0, 0, 0, deltaRecTblOff(l), deltaRecTblOff(l), 0}, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
+				}
 				m.appendBarrierLocked()
 			} else {
 				m.appendOpLocked(C.Q4_PIPE_DELTA_CONV, m.deltaShape.keyHeads+m.deltaShape.valueHeads, batch, 128,

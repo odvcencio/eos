@@ -13,9 +13,12 @@ import (
 )
 
 type mtlDFlashMat struct {
-	buf        *mtlBuf
-	rows, cols int
-	isQ4       bool
+	buf         *mtlBuf
+	scalesBuf   *mtlBuf
+	globalScale float32
+	rows, cols  int
+	isQ4        bool
+	isNVFP4     bool
 }
 
 type mtlDFlashLayer struct {
@@ -138,6 +141,16 @@ type mtlVocabPackSubsetParams struct {
 	subRows, fullRows, cols uint32
 }
 
+type mtlNVFP4MMParams struct {
+	rows, cols, tokens uint32
+	scale2             float32
+}
+
+type mtlNVFP4GUParams struct {
+	hidden, width, tokens uint32
+	gateScale2, upScale2  float32
+}
+
 type mtlDFlashSelectGreedyParams struct {
 	anchorToken     int32
 	minCumProb      float32
@@ -153,6 +166,28 @@ type mtlDFlashSelectGreedyParams struct {
 }
 
 func (m *RecurrentMoEResident) uploadDFlashMatLocked(mat backend.RecurrentMoEDFlashMatrix) (mtlDFlashMat, error) {
+	if mat.IsNVFP4() {
+		n := mat.NVFP4
+		if mat.Rows <= 0 || mat.Cols <= 0 || mat.Cols%64 != 0 ||
+			n.Rows != mat.Rows || n.Cols != mat.Cols ||
+			len(n.Codes) != mat.Rows*(mat.Cols/2) ||
+			len(n.Scales) != mat.Rows*(mat.Cols/16) {
+			return mtlDFlashMat{}, fmt.Errorf("invalid Metal NVFP4 DFlash2 matrix shape (%dx%d)", mat.Rows, mat.Cols)
+		}
+		codesBuf, err := m.uploadBytesLocked(n.Codes)
+		if err != nil {
+			return mtlDFlashMat{}, err
+		}
+		scalesBuf, err := m.uploadBytesLocked(n.Scales)
+		if err != nil {
+			m.freeBufLocked(codesBuf)
+			return mtlDFlashMat{}, err
+		}
+		return mtlDFlashMat{
+			buf: codesBuf, scalesBuf: scalesBuf, globalScale: n.GlobalScale,
+			rows: mat.Rows, cols: mat.Cols, isNVFP4: true,
+		}, nil
+	}
 	if mat.IsQ4() {
 		b, err := m.uploadQ4Locked(mat.Q4, mat.Rows, mat.Cols)
 		if err != nil {
@@ -224,7 +259,7 @@ func (m *RecurrentMoEResident) LoadRecurrentMoEDFlash(w backend.RecurrentMoEDFla
 	if d.invFreqBuf, err = m.uploadF32Locked(invFreq); err != nil {
 		return err
 	}
-	if w.SelectorHiddenProj.Rows > 0 && w.SelectorHiddenProj.Cols == cfg.HiddenSize && (len(w.SelectorHiddenProj.BF16) > 0 || w.SelectorHiddenProj.IsQ4()) {
+	if w.SelectorHiddenProj.Rows > 0 && w.SelectorHiddenProj.Cols == cfg.HiddenSize && (len(w.SelectorHiddenProj.BF16) > 0 || w.SelectorHiddenProj.IsQ4() || w.SelectorHiddenProj.IsNVFP4()) {
 		if d.selectorProj, err = m.uploadDFlashMatLocked(w.SelectorHiddenProj); err != nil {
 			return err
 		}
@@ -477,6 +512,26 @@ func (m *RecurrentMoEResident) appendDFlashMatMulOffLocked(mat mtlDFlashMat, inB
 }
 
 func (m *RecurrentMoEResident) appendDFlashMatMulIOOffLocked(mat mtlDFlashMat, inBuf *mtlBuf, inOffBytes int, outBuf *mtlBuf, outOffBytes int, tokens int) {
+	if mat.isNVFP4 {
+		var offs []int
+		if inOffBytes != 0 || outOffBytes != 0 {
+			offs = []int{0, 0, inOffBytes, outOffBytes}
+		}
+		np := mtlNVFP4MMParams{
+			rows:   uint32(mat.rows),
+			cols:   uint32(mat.cols),
+			tokens: uint32(tokens),
+			scale2: mat.globalScale,
+		}
+		if tokens <= 8 {
+			m.appendOpLocked(mtlPipeDFlashMMNVFP4B8, (mat.rows+31)/32, 1, 128,
+				[]*mtlBuf{mat.buf, mat.scalesBuf, inBuf, outBuf}, offs, unsafe.Pointer(&np), unsafe.Sizeof(np))
+		} else {
+			m.appendOpLocked(mtlPipeDFlashMMNVFP4B16, (mat.rows+31)/32, (tokens+15)/16, 128,
+				[]*mtlBuf{mat.buf, mat.scalesBuf, inBuf, outBuf}, offs, unsafe.Pointer(&np), unsafe.Sizeof(np))
+		}
+		return
+	}
 	if mat.isQ4 {
 		m.appendQ4MatVecLocked(mat.buf, inBuf, outBuf, mat.rows, mat.cols, tokens, inOffBytes/4, outOffBytes/4, 0)
 		return
@@ -744,9 +799,18 @@ func (m *RecurrentMoEResident) appendDFlashForwardBlockLocked(s *metalRecurrentM
 			mlpIn = d.convInBuf
 		}
 
-		// 9. SwiGLU MLP: fused 32-row/TG K_TILE=64 simdgroup_half8x8 Gate+Up+SwiGLU for BF16 B=3..8.
+		// 9. SwiGLU MLP: fused 32-row/TG K_TILE=64 simdgroup_half8x8 Gate+Up+SwiGLU for NVFP4 (B<=8) or BF16 (B=3..8).
 		// Q4 keeps concurrent gateProj + upProj (2x threadgroup occupancy, half accumulator regs) which measured faster on M4 Pro.
-		if !lw.gateProj.isQ4 && !lw.upProj.isQ4 && blockSize >= 3 && blockSize <= 8 && (h&63) == 0 {
+		if lw.gateProj.isNVFP4 && lw.upProj.isNVFP4 && blockSize <= 8 && (h&63) == 0 {
+			gup := mtlNVFP4GUParams{
+				hidden: uint32(h), width: uint32(cfg.IntermediateSize), tokens: uint32(blockSize),
+				gateScale2: lw.gateProj.globalScale, upScale2: lw.upProj.globalScale,
+			}
+			m.appendOpLocked(mtlPipeDFlashGUNVFP4B8, (cfg.IntermediateSize+31)/32, 1, 128,
+				[]*mtlBuf{lw.gateProj.buf, lw.gateProj.scalesBuf, lw.upProj.buf, lw.upProj.scalesBuf, mlpIn, d.gateBuf},
+				nil, unsafe.Pointer(&gup), unsafe.Sizeof(gup))
+			m.appendBarrierLocked()
+		} else if !lw.gateProj.isQ4 && !lw.upProj.isQ4 && !lw.gateProj.isNVFP4 && !lw.upProj.isNVFP4 && blockSize >= 3 && blockSize <= 8 && (h&63) == 0 {
 			shp := mtlSharedParams{hidden: uint32(h), width: uint32(cfg.IntermediateSize), tokens: uint32(blockSize)}
 			m.appendOpLocked(mtlPipeDFlashGUBF16B8, (cfg.IntermediateSize+31)/32, 1, 128,
 				[]*mtlBuf{lw.gateProj.buf, lw.upProj.buf, mlpIn, d.gateBuf},

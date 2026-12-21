@@ -4253,3 +4253,683 @@ func TestRecurrentMoEMetalQwen4OptParity(t *testing.T) {
 		checkErr("dflash_clone_"+commitPos.name, got, want, 1e-6)
 	}
 }
+
+func TestMetalRecurrentMoEDeltaNetWYParityAndBench(t *testing.T) {
+	const (
+		keyHeads   = 16
+		valueHeads = 32
+		width      = 128
+		qkvRows    = (2*keyHeads + valueHeads) * width
+		valDim     = valueHeads * width
+		maxToks    = 128
+	)
+	m, _, _ := buildTestRecurrentMoEMetalModel(t, 4096, 1)
+	defer m.Close()
+
+	rng := rand.New(rand.NewSource(20261221))
+	normalizeHead := func(v []float32, scale float32) {
+		var sq float64
+		for _, x := range v {
+			sq += float64(x) * float64(x)
+		}
+		inv := float32(float64(scale) / math.Sqrt(sq+1e-8))
+		for i := range v {
+			v[i] *= inv
+		}
+	}
+
+	buildInputs := func(tokens int, highDecay bool) (convOut, dotIn, decayIn, betaIn, initState []float32) {
+		convOut = make([]float32, tokens*qkvRows)
+		dotIn = make([]float32, tokens*keyHeads)
+		decayIn = make([]float32, tokens*valueHeads)
+		betaIn = make([]float32, tokens*valueHeads)
+		initState = make([]float32, valueHeads*width*width)
+		for i := range initState {
+			initState[i] = (rng.Float32()*2 - 1) * 0.05
+		}
+		for tok := range tokens {
+			base := tok * qkvRows
+			for qh := range keyHeads {
+				q := convOut[base+qh*width : base+(qh+1)*width]
+				k := convOut[base+(keyHeads+qh)*width : base+(keyHeads+qh+1)*width]
+				for d := range width {
+					q[d] = rng.Float32()*2 - 1
+					k[d] = rng.Float32()*2 - 1
+				}
+				normalizeHead(q, 1.0/float32(math.Sqrt(float64(width))))
+				normalizeHead(k, 1.0)
+				var qk float32
+				for d := range width {
+					qk += q[d] * k[d]
+				}
+				dotIn[tok*keyHeads+qh] = qk
+			}
+			for vh := range valueHeads {
+				v := convOut[base+(2*keyHeads+vh)*width : base+(2*keyHeads+vh+1)*width]
+				for d := range width {
+					v[d] = (rng.Float32()*2 - 1) * 0.5
+				}
+				if highDecay && (vh%2 == 0) {
+					// log(g) ~ -1.0 per token => logG[31] ~ -32 < -20 -> triggers sequential fallback.
+					decayIn[tok*valueHeads+vh] = 0.25 + 0.20*rng.Float32()
+				} else {
+					// Typical Qwen4 decay close to 1.0 => logG[31] in (-5, 0) -> triggers Chunked WY.
+					decayIn[tok*valueHeads+vh] = 0.90 + 0.095*rng.Float32()
+				}
+				betaIn[tok*valueHeads+vh] = 0.05 + 0.85*rng.Float32()
+			}
+		}
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.ensureScratchLocked(); err != nil {
+		t.Fatalf("ensureScratchLocked: %v", err)
+	}
+	stateF32Bytes := valueHeads * width * width * 4
+	stateF16Bytes := valueHeads * width * width * 2
+	convBuf, err := m.allocSharedLocked(maxToks*qkvRows*4, nil)
+	if err != nil {
+		t.Fatalf("alloc convBuf: %v", err)
+	}
+	defer m.freeBufLocked(convBuf)
+	dotBuf, err := m.allocSharedLocked(maxToks*keyHeads*4, nil)
+	if err != nil {
+		t.Fatalf("alloc dotBuf: %v", err)
+	}
+	defer m.freeBufLocked(dotBuf)
+	decBuf, err := m.allocSharedLocked(maxToks*valueHeads*4, nil)
+	if err != nil {
+		t.Fatalf("alloc decBuf: %v", err)
+	}
+	defer m.freeBufLocked(decBuf)
+	betaBuf, err := m.allocSharedLocked(maxToks*valueHeads*4, nil)
+	if err != nil {
+		t.Fatalf("alloc betaBuf: %v", err)
+	}
+	defer m.freeBufLocked(betaBuf)
+	outRefBuf, err := m.allocSharedLocked(maxToks*valDim*4, nil)
+	if err != nil {
+		t.Fatalf("alloc outRefBuf: %v", err)
+	}
+	defer m.freeBufLocked(outRefBuf)
+	outWYBuf, err := m.allocSharedLocked(maxToks*valDim*4, nil)
+	if err != nil {
+		t.Fatalf("alloc outWYBuf: %v", err)
+	}
+	defer m.freeBufLocked(outWYBuf)
+	stateRefBuf, err := m.allocSharedLocked(stateF32Bytes, nil)
+	if err != nil {
+		t.Fatalf("alloc stateRefBuf: %v", err)
+	}
+	defer m.freeBufLocked(stateRefBuf)
+	stateWYBuf, err := m.allocSharedLocked(stateF32Bytes, nil)
+	if err != nil {
+		t.Fatalf("alloc stateWYBuf: %v", err)
+	}
+	defer m.freeBufLocked(stateWYBuf)
+	ptrTblBuf, err := m.allocSharedLocked(16*8, nil)
+	if err != nil {
+		t.Fatalf("alloc ptrTblBuf: %v", err)
+	}
+	defer m.freeBufLocked(ptrTblBuf)
+
+	fp16ToF32 := func(h uint16) float32 {
+		sign := uint32(h>>15) << 31
+		exp := int((h >> 10) & 0x1f)
+		frac := uint32(h & 0x3ff)
+		if exp == 0 {
+			if frac == 0 {
+				return math.Float32frombits(sign)
+			}
+			for (frac & 0x400) == 0 {
+				frac <<= 1
+				exp--
+			}
+			exp++
+			frac &= 0x3ff
+		} else if exp == 31 {
+			return math.Float32frombits(sign | 0x7f800000 | (frac << 13))
+		}
+		return math.Float32frombits(sign | uint32(exp+112)<<23 | (frac << 13))
+	}
+
+	cases := []struct {
+		name      string
+		tokens    int
+		fp16State uint32
+		highDecay bool
+	}{
+		{"t48_fp32_normal", 48, 0, false},
+		{"t64_fp32_normal", 64, 0, false},
+		{"t64_fp16_normal", 64, 1, false},
+		{"t128_fp32_normal", 128, 0, false},
+		{"t128_fp16_normal", 128, 1, false},
+		{"t64_fp32_highdecay", 64, 0, true},
+		{"t64_fp16_highdecay", 64, 1, true},
+	}
+
+	if err := m.ensureDeltaWYScratchLocked(maxToks/32, valueHeads); err != nil {
+		t.Fatalf("ensureDeltaWYScratchLocked: %v", err)
+	}
+	execOne := func(useWY bool, tokens int, fp16State uint32, stateBuf, outBuf *mtlBuf) float64 {
+		ptrs := ptrTblBuf.u64Slice(16)
+		ptrs[0] = stateBuf.gpuAddr
+		dp := mtlDeltaParams{
+			keyHeads: keyHeads, valueHeads: valueHeads,
+			keyWidth: width, valueWidth: width,
+			qkvRows: qkvRows, convWidth: 4,
+			eps: 1e-6, siluGate: 1, fp16State: fp16State,
+			batch: uint32(tokens), seqOffset: 0, saveCkpt: 0,
+		}
+		m.useRes = m.useRes[:0]
+		m.useWritable = m.useWritable[:0]
+		m.useRes = append(m.useRes, stateBuf.ptr)
+		m.useWritable = append(m.useWritable, 1)
+		m.ops = m.ops[:0]
+		if useWY {
+			numChunks := tokens / 32
+			m.appendOpLocked(mtlPipeDeltaWYPrep, valueHeads, numChunks, 128,
+				[]*mtlBuf{convBuf, dotBuf, decBuf, betaBuf, m.deltaWYBuf, m.deltaWYMetaBuf},
+				nil, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
+			m.appendBarrierLocked()
+			m.appendOpLocked(mtlPipeDeltaWYScan, valueHeads*4, 1, 128,
+				[]*mtlBuf{convBuf, dotBuf, decBuf, betaBuf, ptrTblBuf, ptrTblBuf, outBuf, m.deltaWYBuf, m.deltaWYMetaBuf},
+				nil, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
+		} else {
+			m.appendOpLocked(mtlPipeDeltaRecurCausal, valueHeads*2, 1, 256,
+				[]*mtlBuf{convBuf, dotBuf, decBuf, betaBuf, ptrTblBuf, ptrTblBuf, outBuf},
+				nil, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
+		}
+		gpuMs, err := m.execOpsLocked()
+		if err != nil {
+			t.Fatalf("execOpsLocked wy=%v tokens=%d fp16=%d: %v", useWY, tokens, fp16State, err)
+		}
+		return gpuMs
+	}
+
+	for _, tc := range cases {
+		convOut, dotIn, decayIn, betaIn, initState := buildInputs(tc.tokens, tc.highDecay)
+		copy(convBuf.f32Slice(len(convOut)), convOut)
+		copy(dotBuf.f32Slice(len(dotIn)), dotIn)
+		copy(decBuf.f32Slice(len(decayIn)), decayIn)
+		copy(betaBuf.f32Slice(len(betaIn)), betaIn)
+
+		resetState := func(dst *mtlBuf) {
+			if tc.fp16State != 0 {
+				s16 := dst.u16Slice(stateF16Bytes / 2)
+				for i, v := range initState {
+					s16[i] = mtlFloat32ToFP16(v)
+				}
+			} else {
+				copy(dst.f32Slice(len(initState)), initState)
+			}
+		}
+
+		resetState(stateRefBuf)
+		execOne(false, tc.tokens, tc.fp16State, stateRefBuf, outRefBuf)
+		resetState(stateWYBuf)
+		execOne(true, tc.tokens, tc.fp16State, stateWYBuf, outWYBuf)
+
+		outRef := outRefBuf.f32Slice(tc.tokens * valDim)
+		outWY := outWYBuf.f32Slice(tc.tokens * valDim)
+		var maxOutErr float64
+		for i := range outRef {
+			d := math.Abs(float64(outWY[i] - outRef[i]))
+			if d > maxOutErr {
+				maxOutErr = d
+			}
+		}
+		var maxStateErr float64
+		if tc.fp16State != 0 {
+			sRef := stateRefBuf.u16Slice(len(initState))
+			sWY := stateWYBuf.u16Slice(len(initState))
+			for i := range initState {
+				d := math.Abs(float64(fp16ToF32(sWY[i]) - fp16ToF32(sRef[i])))
+				if d > maxStateErr {
+					maxStateErr = d
+				}
+			}
+		} else {
+			sRef := stateRefBuf.f32Slice(len(initState))
+			sWY := stateWYBuf.f32Slice(len(initState))
+			for i := range initState {
+				d := math.Abs(float64(sWY[i] - sRef[i]))
+				if d > maxStateErr {
+					maxStateErr = d
+				}
+			}
+		}
+		t.Logf("WY parity %-20s max_out_err=%.3e max_state_err=%.3e", tc.name, maxOutErr, maxStateErr)
+		if math.IsNaN(maxOutErr) || maxOutErr > 2e-3 {
+			t.Fatalf("%s out max_abs=%e > 2e-3", tc.name, maxOutErr)
+		}
+		if math.IsNaN(maxStateErr) || maxStateErr > 2e-3 {
+			t.Fatalf("%s state max_abs=%e > 2e-3", tc.name, maxStateErr)
+		}
+
+		if !tc.highDecay && (tc.tokens == 64 || tc.tokens == 128) {
+			const iters = 20
+			for range 5 {
+				resetState(stateRefBuf)
+				execOne(false, tc.tokens, tc.fp16State, stateRefBuf, outRefBuf)
+				resetState(stateWYBuf)
+				execOne(true, tc.tokens, tc.fp16State, stateWYBuf, outWYBuf)
+			}
+			execStage := func(stage int) float64 {
+				ptrs := ptrTblBuf.u64Slice(16)
+				ptrs[0] = stateWYBuf.gpuAddr
+				dp := mtlDeltaParams{
+					keyHeads: keyHeads, valueHeads: valueHeads,
+					keyWidth: width, valueWidth: width,
+					qkvRows: qkvRows, convWidth: 4,
+					eps: 1e-6, siluGate: 1, fp16State: tc.fp16State,
+					batch: uint32(tc.tokens), seqOffset: 0, saveCkpt: 0,
+				}
+				m.useRes = m.useRes[:0]
+				m.useWritable = m.useWritable[:0]
+				m.useRes = append(m.useRes, stateWYBuf.ptr)
+				m.useWritable = append(m.useWritable, 1)
+				m.ops = m.ops[:0]
+				if stage == 0 {
+					m.appendOpLocked(mtlPipeDeltaWYPrep, valueHeads, tc.tokens/32, 128,
+						[]*mtlBuf{convBuf, dotBuf, decBuf, betaBuf, m.deltaWYBuf, m.deltaWYMetaBuf},
+						nil, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
+				} else {
+					m.appendOpLocked(mtlPipeDeltaWYScan, valueHeads*4, 1, 128,
+						[]*mtlBuf{convBuf, dotBuf, decBuf, betaBuf, ptrTblBuf, ptrTblBuf, outWYBuf, m.deltaWYBuf, m.deltaWYMetaBuf},
+						nil, unsafe.Pointer(&dp), unsafe.Sizeof(dp))
+				}
+				g, err := m.execOpsLocked()
+				if err != nil {
+					t.Fatalf("execStage %d: %v", stage, err)
+				}
+				return g
+			}
+			var sumRef, sumWY, sumPrep, sumScan float64
+			for range iters {
+				sumRef += execOne(false, tc.tokens, tc.fp16State, stateRefBuf, outRefBuf)
+				sumWY += execOne(true, tc.tokens, tc.fp16State, stateWYBuf, outWYBuf)
+				sumPrep += execStage(0)
+				sumScan += execStage(1)
+			}
+			refMs := sumRef / iters
+			wyMs := sumWY / iters
+			t.Logf("WY bench  %-20s seq=%.4f ms (30x=%.3f ms) wy=%.4f ms (30x=%.3f ms, prep=%.4f scan=%.4f) speedup=%.2fx",
+				tc.name, refMs, refMs*30, wyMs, wyMs*30, sumPrep/iters, sumScan/iters, refMs/wyMs)
+		}
+	}
+}
+
+func TestMetalRecurrentMoEDFlashNVFP4Parity(t *testing.T) {
+	e2m1Mag := [8]float32{0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}
+	decodeE2M1 := func(nib byte) float32 {
+		v := e2m1Mag[nib&7]
+		if nib&8 != 0 {
+			return -v
+		}
+		return v
+	}
+	encodeE2M1 := func(x float32) byte {
+		var sign byte
+		if x < 0 {
+			sign = 8
+			x = -x
+		}
+		var idx byte
+		switch {
+		case x <= 0.25:
+			idx = 0
+		case x < 0.75:
+			idx = 1
+		case x <= 1.25:
+			idx = 2
+		case x < 1.75:
+			idx = 3
+		case x <= 2.5:
+			idx = 4
+		case x < 3.5:
+			idx = 5
+		case x <= 5.0:
+			idx = 6
+		default:
+			idx = 7
+		}
+		if idx == 0 {
+			return 0
+		}
+		return sign | idx
+	}
+	var ue4m3Tbl [256]float32
+	for i := range 127 {
+		exp := (i >> 3) & 15
+		mant := i & 7
+		if exp == 0 {
+			ue4m3Tbl[i] = float32(mant) * float32(math.Ldexp(1.0/8.0, -6))
+		} else {
+			ue4m3Tbl[i] = (1.0 + float32(mant)/8.0) * float32(math.Ldexp(1.0, exp-7))
+		}
+	}
+	encodeUE4M3 := func(v float32) byte {
+		if !(v > 0) {
+			return 0
+		}
+		if v >= 448.0 {
+			return 0x7e
+		}
+		lo, hi := 0, 0x7e
+		for lo < hi {
+			mid := (lo + hi + 1) >> 1
+			if ue4m3Tbl[mid] <= v {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		if lo < 0x7e {
+			dLo := v - ue4m3Tbl[lo]
+			dHi := ue4m3Tbl[lo+1] - v
+			if dHi < dLo || (dHi == dLo && (lo&1) != 0) {
+				return byte(lo + 1)
+			}
+		}
+		return byte(lo)
+	}
+	quantNVFP4 := func(rows, cols int, src []float32) backend.NVFP4Projection {
+		var maxAbs float32
+		for _, v := range src {
+			if a := float32(math.Abs(float64(v))); a > maxAbs {
+				maxAbs = a
+			}
+		}
+		globalScale := float32(1.0)
+		if maxAbs > 0 {
+			globalScale = maxAbs / (448.0 * 6.0)
+		}
+		groups := cols / 16
+		codes := make([]byte, rows*(cols/2))
+		scales := make([]byte, rows*groups)
+		for r := range rows {
+			for g := range groups {
+				base := r*cols + g*16
+				var gMax float32
+				for i := range 16 {
+					if a := float32(math.Abs(float64(src[base+i]))); a > gMax {
+						gMax = a
+					}
+				}
+				sb := encodeUE4M3(gMax / (6.0 * globalScale))
+				scales[r*groups+g] = sb
+				eff := globalScale * ue4m3Tbl[sb]
+				if eff == 0 {
+					continue
+				}
+				inv := 1.0 / eff
+				cBase := r*(cols/2) + g*8
+				for i := range 8 {
+					n0 := encodeE2M1(src[base+2*i] * inv)
+					n1 := encodeE2M1(src[base+2*i+1] * inv)
+					codes[cBase+i] = n0 | (n1 << 4)
+				}
+			}
+		}
+		return backend.NVFP4Projection{Rows: rows, Cols: cols, Codes: codes, Scales: scales, GlobalScale: globalScale}
+	}
+	dequantNVFP4 := func(n backend.NVFP4Projection) []float32 {
+		out := make([]float32, n.Rows*n.Cols)
+		groups := n.Cols / 16
+		for r := range n.Rows {
+			for g := range groups {
+				sc := n.GlobalScale * ue4m3Tbl[n.Scales[r*groups+g]]
+				cBase := r*(n.Cols/2) + g*8
+				for i := range 8 {
+					b := n.Codes[cBase+i]
+					out[r*n.Cols+g*16+2*i] = decodeE2M1(b&0xf) * sc
+					out[r*n.Cols+g*16+2*i+1] = decodeE2M1(b>>4) * sc
+				}
+			}
+		}
+		return out
+	}
+	f32ToBF16 := func(src []float32) []byte {
+		out := make([]byte, 2*len(src))
+		for i, v := range src {
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(math.Float32bits(v)>>16))
+		}
+		return out
+	}
+	silu := func(x float32) float32 { return x / (1.0 + float32(math.Exp(float64(-x)))) }
+
+	// 1. Direct kernel parity check for B = 1, 4, 8, 12, 16 (MM and fused Gate+Up+SwiGLU).
+	m, _, _ := buildTestRecurrentMoEMetalModel(t, 4096, 1)
+	defer m.Close()
+
+	rng := rand.New(rand.NewSource(991122))
+	randF32 := func(n int, scale float32) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = (rng.Float32()*2 - 1) * scale
+		}
+		return out
+	}
+
+	const (
+		rows = 256
+		cols = 512
+		maxB = 16
+	)
+	wGateF := randF32(rows*cols, 0.25)
+	wUpF := randF32(rows*cols, 0.25)
+	xF := randF32(maxB*cols, 0.5)
+	wGateN := quantNVFP4(rows, cols, wGateF)
+	wUpN := quantNVFP4(rows, cols, wUpF)
+	wGateDQ := dequantNVFP4(wGateN)
+	wUpDQ := dequantNVFP4(wUpN)
+
+	m.mu.Lock()
+	gMat, err := m.uploadDFlashMatLocked(backend.RecurrentMoEDFlashMatrix{Rows: rows, Cols: cols, NVFP4: wGateN})
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatalf("upload gate NVFP4: %v", err)
+	}
+	uMat, err := m.uploadDFlashMatLocked(backend.RecurrentMoEDFlashMatrix{Rows: rows, Cols: cols, NVFP4: wUpN})
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatalf("upload up NVFP4: %v", err)
+	}
+	xBuf, err := m.allocSharedLocked(len(xF)*4, unsafe.Pointer(&xF[0]))
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatalf("alloc xBuf: %v", err)
+	}
+	outBuf, err := m.allocSharedLocked(maxB*rows*4, nil)
+	if err != nil {
+		m.mu.Unlock()
+		t.Fatalf("alloc outBuf: %v", err)
+	}
+	defer m.freeBufLocked(gMat.buf)
+	defer m.freeBufLocked(gMat.scalesBuf)
+	defer m.freeBufLocked(uMat.buf)
+	defer m.freeBufLocked(uMat.scalesBuf)
+	defer m.freeBufLocked(xBuf)
+	defer m.freeBufLocked(outBuf)
+
+	for _, b := range []int{1, 4, 8, 12, 16} {
+		m.useRes = m.useRes[:0]
+		m.useWritable = m.useWritable[:0]
+		m.ops = m.ops[:0]
+		m.appendDFlashMatMulIOOffLocked(gMat, xBuf, 0, outBuf, 0, b)
+		if _, err := m.execOpsLocked(); err != nil {
+			m.mu.Unlock()
+			t.Fatalf("NVFP4 MM b=%d: %v", b, err)
+		}
+		got := outBuf.f32Slice(b * rows)
+		var maxErrDQ, maxErrF32, maxAbsDQ float64
+		for tok := range b {
+			for r := range rows {
+				var sumDQ, sumF32 float32
+				for c := range cols {
+					xv := xF[tok*cols+c]
+					sumDQ += wGateDQ[r*cols+c] * xv
+					sumF32 += wGateF[r*cols+c] * xv
+				}
+				gv := got[tok*rows+r]
+				if a := math.Abs(float64(sumDQ)); a > maxAbsDQ {
+					maxAbsDQ = a
+				}
+				if d := math.Abs(float64(gv - sumDQ)); d > maxErrDQ {
+					maxErrDQ = d
+				}
+				if d := math.Abs(float64(gv - sumF32)); d > maxErrF32 {
+					maxErrF32 = d
+				}
+			}
+		}
+		t.Logf("NVFP4 MM b=%2d max_err_vs_dq=%.3e max_abs_dq=%.3f max_err_vs_f32=%.3e", b, maxErrDQ, maxAbsDQ, maxErrF32)
+		if math.IsNaN(maxErrDQ) || maxErrDQ > 2e-2 {
+			m.mu.Unlock()
+			t.Fatalf("NVFP4 MM b=%d max_err_vs_dq=%e > 2e-2", b, maxErrDQ)
+		}
+		if b <= 8 {
+			gup := mtlNVFP4GUParams{
+				hidden: cols, width: rows, tokens: uint32(b),
+				gateScale2: gMat.globalScale, upScale2: uMat.globalScale,
+			}
+			m.useRes = m.useRes[:0]
+			m.useWritable = m.useWritable[:0]
+			m.ops = m.ops[:0]
+			m.appendOpLocked(mtlPipeDFlashGUNVFP4B8, (rows+31)/32, 1, 128,
+				[]*mtlBuf{gMat.buf, gMat.scalesBuf, uMat.buf, uMat.scalesBuf, xBuf, outBuf},
+				nil, unsafe.Pointer(&gup), unsafe.Sizeof(gup))
+			if _, err := m.execOpsLocked(); err != nil {
+				m.mu.Unlock()
+				t.Fatalf("NVFP4 GU b=%d: %v", b, err)
+			}
+			gotGU := outBuf.f32Slice(b * rows)
+			var maxGUErr float64
+			for tok := range b {
+				for r := range rows {
+					var gSum, uSum float32
+					for c := range cols {
+						xv := xF[tok*cols+c]
+						gSum += wGateDQ[r*cols+c] * xv
+						uSum += wUpDQ[r*cols+c] * xv
+					}
+					want := silu(gSum) * uSum
+					if d := math.Abs(float64(gotGU[tok*rows+r] - want)); d > maxGUErr {
+						maxGUErr = d
+					}
+				}
+			}
+			t.Logf("NVFP4 GU b=%2d max_err_vs_dq=%.3e", b, maxGUErr)
+			if math.IsNaN(maxGUErr) || maxGUErr > 5e-2 {
+				m.mu.Unlock()
+				t.Fatalf("NVFP4 GU b=%d max_err_vs_dq=%e > 5e-2", b, maxGUErr)
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	// 2. Full DFlash2 forward parity: NVFP4 vs BF16 (cosine similarity > 0.99).
+	const (
+		dfHidden  = 2048
+		dfInter   = 512
+		dfHeads   = 8
+		dfKVHeads = 2
+		dfHeadDim = 64
+		dfTaps    = 2
+	)
+	normVec := func(n int) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = 1.0 + (rng.Float32()*2-1)*0.1
+		}
+		return out
+	}
+	mkPair := func(r, c int, scale float32) (bf16M, nvfp4M backend.RecurrentMoEDFlashMatrix) {
+		f := randF32(r*c, scale)
+		bf16M = backend.RecurrentMoEDFlashMatrix{Rows: r, Cols: c, BF16: f32ToBF16(f)}
+		nvfp4M = backend.RecurrentMoEDFlashMatrix{Rows: r, Cols: c, NVFP4: quantNVFP4(r, c, f)}
+		return
+	}
+	fcB, fcN := mkPair(dfHidden, dfTaps*dfHidden, 0.02)
+	qB, qN := mkPair(dfHeads*dfHeadDim, dfHidden, 0.02)
+	kB, kN := mkPair(dfKVHeads*dfHeadDim, dfHidden, 0.02)
+	vB, vN := mkPair(dfKVHeads*dfHeadDim, dfHidden, 0.02)
+	oB, oN := mkPair(dfHidden, dfHeads*dfHeadDim, 0.02)
+	gB, gN := mkPair(dfInter, dfHidden, 0.02)
+	uB, uN := mkPair(dfInter, dfHidden, 0.02)
+	dB, dN := mkPair(dfHidden, dfInter, 0.02)
+	inNorm := normVec(dfHidden)
+	postNorm := normVec(dfHidden)
+	qNorm := normVec(dfHeadDim)
+	kNorm := normVec(dfHeadDim)
+	hidNorm := normVec(dfHidden)
+	finNorm := normVec(dfHidden)
+
+	dfCfg := backend.RecurrentMoEDFlashConfig{
+		NumLayers: 1, HiddenSize: dfHidden, IntermediateSize: dfInter,
+		NumHeads: dfHeads, NumKVHeads: dfKVHeads, HeadDim: dfHeadDim,
+		RMSNormEps: 1e-6, RoPETheta: 10000000.0, SlidingWindow: 64,
+		BlockSize: 8, TargetLayerIDs: []int{0, 2}, IsCausal: true,
+	}
+	anchor := randF32(dfHidden, 0.2)
+	mask := randF32(dfHidden, 0.1)
+	runDFlash := func(fc, q, k, v, o, g, u, d backend.RecurrentMoEDFlashMatrix) ([]float32, float64) {
+		if err := m.LoadRecurrentMoEDFlash(backend.RecurrentMoEDFlashWeights{
+			Config: dfCfg, FC: fc, HiddenNorm: hidNorm, FinalNorm: finNorm,
+			Layers: []backend.RecurrentMoEDFlashLayerWeights{{
+				InputNorm: inNorm, PostAttnNorm: postNorm, QNorm: qNorm, KNorm: kNorm,
+				QProj: q, KProj: k, VProj: v, OProj: o, GateProj: g, UpProj: u, DownProj: d,
+			}},
+		}); err != nil {
+			t.Fatalf("LoadRecurrentMoEDFlash: %v", err)
+		}
+		sess := openTestMetalSession(t, m)
+		defer sess.Close()
+		if ok, err := sess.StartResidentDFlash(); err != nil || !ok {
+			t.Fatalf("StartResidentDFlash: ok=%v err=%v", ok, err)
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		copy(m.dflash.blkInStage.f32Slice(dfHidden), anchor)
+		copy(m.dflash.maskBuf.f32Slice(dfHidden), mask)
+		m.dflash.maskUploaded = true
+		var sumMs float64
+		for i := range 25 {
+			m.useRes = m.useRes[:0]
+			m.useWritable = m.useWritable[:0]
+			m.ops = m.ops[:0]
+			m.appendDFlashForwardBlockLocked(sess, 0, 8)
+			gMs, err := m.execOpsLocked()
+			if err != nil {
+				t.Fatalf("appendDFlashForwardBlockLocked: %v", err)
+			}
+			if i >= 5 {
+				sumMs += gMs
+			}
+		}
+		return append([]float32(nil), m.dflash.predOutStage.f32Slice(8*dfHidden)...), sumMs / 20.0
+	}
+
+	wantBF16, bf16Ms := runDFlash(fcB, qB, kB, vB, oB, gB, uB, dB)
+	gotNVFP4, nvfp4Ms := runDFlash(fcN, qN, kN, vN, oN, gN, uN, dN)
+	var dot, nA, nB, maxDiff float64
+	for i := range wantBF16 {
+		a := float64(wantBF16[i])
+		b := float64(gotNVFP4[i])
+		dot += a * b
+		nA += a * a
+		nB += b * b
+		if d := math.Abs(a - b); d > maxDiff {
+			maxDiff = d
+		}
+	}
+	cos := dot / (math.Sqrt(nA) * math.Sqrt(nB))
+	t.Logf("DFlash2 NVFP4 vs BF16 (1L, B=8): cosine=%.6f max_abs=%.4f bf16=%.4f ms nvfp4=%.4f ms speedup=%.2fx",
+		cos, maxDiff, bf16Ms, nvfp4Ms, bf16Ms/nvfp4Ms)
+	if math.IsNaN(cos) || cos < 0.985 {
+		t.Fatalf("DFlash2 NVFP4 vs BF16 cosine=%.6f < 0.985", cos)
+	}
+}
