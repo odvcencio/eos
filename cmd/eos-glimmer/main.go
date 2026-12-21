@@ -166,6 +166,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdGenerate(args[1:], stdout, stderr)
 	case "serve":
 		return cmdServe(args[1:], stdout, stderr)
+	case "audit-logits":
+		return cmdAuditLogits(args[1:], stdout, stderr)
 	case "demo":
 		return cmdDemo(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
@@ -186,6 +188,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  eos-glimmer bench-sm120 [--hidden 6656] [--inter 19968] [--tokens 1] [--iters 20] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer generate --model <dir> (--prompt <text> | --prompt-file <path>) [--max-tokens 64] [--max-ctx 32768] [--prefill-batch 64] [--image <png|jpg>] [--dflash <dir>] [--vram-gb 0] [--pin-spill-mib 0] [--kv-bits 4] [--temp 0] [--chat=true] [--json]")
 	fmt.Fprintln(w, "  eos-glimmer serve --model <dir> [--addr 127.0.0.1:8080] [--max-batch 4] [--slot-prefill] [--max-ctx 32768] [--prefill-batch 64] [--vram-gb 0] [--pin-spill-mib 0] [--kv-bits 4]")
+	fmt.Fprintln(w, "  eos-glimmer audit-logits --model <dir> (--tokens <ids> | --tokens-file <path> | --batch <manifest.json>) [--out <logits.bin>] [--kv-bits 4|16] [--vram-gb 0] [--max-ctx 4096] [--eval-start 0] [--eval-tail 0]")
 	fmt.Fprintln(w, "  eos-glimmer demo [--json]")
 }
 
