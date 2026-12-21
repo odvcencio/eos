@@ -37,11 +37,12 @@ type SynthesisRequest struct {
 	Instruct             string
 	NonStreamingMode     *bool // nil uses model default (true for voice_design/custom_voice, false for base)
 	RefText              string
-	RefAudio             string // optional WAV path to extract x-vector via Base speaker_encoder
+	RefAudio             string // optional WAV path to extract x-vector (+ 12Hz ICL codes if RefText is set)
 	RefCode              []int32
 	RefFrames            int
 	RefSpeakerEmbedding  []float32
 	XVectorOnly          bool
+	TargetGender         string // "", "auto", "male", "female", or "none"
 	MaxNewTokens         int
 	MinNewTokens         int
 	DoSample             *bool
@@ -94,6 +95,13 @@ type refSpkCacheEntry struct {
 	embed   []float32
 }
 
+type refCodeCacheEntry struct {
+	size    int64
+	modUnix int64
+	codes   []int32
+	frames  int
+}
+
 func closePrefixSnapshot(snap any) {
 	if snap == nil {
 		return
@@ -120,6 +128,7 @@ type Engine struct {
 	prefixOrder     []prefixCacheKey
 	maxPrefixCached int
 	refSpkCache     map[string]refSpkCacheEntry
+	refCodeCache    map[string]refCodeCacheEntry
 
 	// Reusable scratch buffers (guarded by mu) to avoid per-frame allocations.
 	cpLastIDHidden []float32
@@ -209,6 +218,7 @@ func NewEngineFromParts(cfg *Config, weights *ModelWeights, tok Tokenizer) (*Eng
 		prefixCache:     make(map[prefixCacheKey]cachedPrefixEntry),
 		maxPrefixCached: DefaultMaxPrefixEntries,
 		refSpkCache:     make(map[string]refSpkCacheEntry),
+		refCodeCache:    make(map[string]refCodeCacheEntry),
 	}, nil
 }
 
@@ -246,6 +256,66 @@ func (e *Engine) ClearPrefixCache() {
 // HasSpeakerEncoder reports whether the loaded model includes ECAPA-TDNN speaker_encoder weights.
 func (e *Engine) HasSpeakerEncoder() bool {
 	return e != nil && e.weights != nil && e.weights.SpeakerEncoder != nil
+}
+
+// HasCodecEncoder reports whether the loaded model includes the 12Hz Mimi speech_tokenizer encoder.
+func (e *Engine) HasCodecEncoder() bool {
+	return e != nil && e.weights != nil && e.weights.CodecEncoder != nil
+}
+
+// ExtractRefCodesFromWAV loads a reference WAV file, resamples to 24 kHz mono,
+// and encodes (with path+mtime+size caching) its discrete 12Hz RVQ codes for full ICL cloning.
+func (e *Engine) ExtractRefCodesFromWAV(wavPath string) ([]int32, int, error) {
+	if e == nil || e.weights == nil || e.weights.CodecEncoder == nil {
+		return nil, 0, fmt.Errorf("loaded model does not include speech_tokenizer encoder weights")
+	}
+	absPath, err := filepath.Abs(wavPath)
+	if err != nil {
+		absPath = wavPath
+	}
+	st, err := os.Stat(absPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("stat ref audio %s: %w", wavPath, err)
+	}
+	e.mu.Lock()
+	if cached, ok := e.refCodeCache[absPath]; ok && cached.size == st.Size() && cached.modUnix == st.ModTime().UnixNano() {
+		out := make([]int32, len(cached.codes))
+		copy(out, cached.codes)
+		frames := cached.frames
+		e.mu.Unlock()
+		return out, frames, nil
+	}
+	e.mu.Unlock()
+
+	samples, sr, err := ReadWAVMonoF32(absPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	targetSR := e.cfg.SpeechTok.InputSampleRate
+	if targetSR <= 0 {
+		targetSR = DefaultSampleRate
+	}
+	if sr != targetSR {
+		samples = ResampleLinear(samples, sr, targetSR)
+	}
+	codes, frames, err := e.weights.CodecEncoder.Encode(samples)
+	if err != nil {
+		return nil, 0, err
+	}
+	e.mu.Lock()
+	if e.refCodeCache == nil {
+		e.refCodeCache = make(map[string]refCodeCacheEntry)
+	}
+	stored := make([]int32, len(codes))
+	copy(stored, codes)
+	e.refCodeCache[absPath] = refCodeCacheEntry{
+		size:    st.Size(),
+		modUnix: st.ModTime().UnixNano(),
+		codes:   stored,
+		frames:  frames,
+	}
+	e.mu.Unlock()
+	return codes, frames, nil
 }
 
 // ExtractSpeakerEmbeddingFromWAV loads a reference WAV file, resamples to 24 kHz mono,
@@ -411,7 +481,7 @@ func (e *Engine) SynthesizeStream(ctx context.Context, req SynthesisRequest, onP
 }
 
 // SynthesizeBestOf generates n candidate takes (seeds seed..seed+n-1), optionally
-// applies mastering, and returns the highest-scoring take using ScoreTake.
+// applies mastering, and returns the highest-scoring take using F0 gender + ECAPA speaker-cosine gating.
 func (e *Engine) SynthesizeBestOf(ctx context.Context, req SynthesisRequest, n int, master MasterOptions) ([]int16, []int32, SynthesisStats, AudioMetrics, error) {
 	if n < 1 {
 		n = 1
@@ -420,6 +490,24 @@ func (e *Engine) SynthesizeBestOf(ctx context.Context, req SynthesisRequest, n i
 	if baseSeed == 0 {
 		baseSeed = 42
 	}
+	targetGender := strings.ToLower(strings.TrimSpace(req.TargetGender))
+	if targetGender == "none" {
+		targetGender = ""
+	} else if targetGender == "" || targetGender == "auto" {
+		targetGender = InferTargetGender(req.Instruct)
+	}
+
+	// Pre-extract target speaker embedding once when speaker-cosine scoring is available.
+	var targetSpk []float32
+	if len(req.RefSpeakerEmbedding) > 0 {
+		targetSpk = req.RefSpeakerEmbedding
+	} else if n > 1 && strings.TrimSpace(req.RefAudio) != "" && e.HasSpeakerEncoder() {
+		if emb, err := e.ExtractSpeakerEmbeddingFromWAV(req.RefAudio); err == nil {
+			targetSpk = emb
+			req.RefSpeakerEmbedding = emb
+		}
+	}
+
 	var (
 		bestPCM     []int16
 		bestCodes   []int32
@@ -447,7 +535,24 @@ func (e *Engine) SynthesizeBestOf(ctx context.Context, req SynthesisRequest, n i
 		if stats.DurationSeconds > 0 {
 			metrics.CharsPerSec = float64(len([]rune(req.Text))) / stats.DurationSeconds
 		}
-		score := ScoreTake(req.Text, stats, metrics)
+		var candSpk []float32
+		if n > 1 && len(targetSpk) > 0 && e.HasSpeakerEncoder() && len(pcm) >= 1024 {
+			f32 := make([]float32, len(pcm))
+			for j, s := range pcm {
+				f32[j] = float32(s) / 32768.0
+			}
+			if stats.SampleRate > 0 && stats.SampleRate != e.cfg.SpeakerEncoder.SampleRate {
+				f32 = ResampleLinear(f32, stats.SampleRate, e.cfg.SpeakerEncoder.SampleRate)
+			}
+			if emb, err := e.weights.SpeakerEncoder.ExtractSpeakerEmbedding(f32); err == nil {
+				candSpk = emb
+			}
+		}
+		score := ScoreTakeWithOptions(req.Text, stats, &metrics, TakeScoreOptions{
+			TargetGender:          targetGender,
+			TargetSpeakerEmbed:    targetSpk,
+			CandidateSpeakerEmbed: candSpk,
+		})
 		if i == 0 || score > bestScore {
 			bestPCM, bestCodes, bestStats, bestMetrics, bestScore = pcm, codes, stats, metrics, score
 		}
@@ -456,13 +561,22 @@ func (e *Engine) SynthesizeBestOf(ctx context.Context, req SynthesisRequest, n i
 }
 
 func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisRequest, onPCM func([]int16) error) ([]int32, SynthesisStats, error) {
-	if len(req.RefSpeakerEmbedding) == 0 && strings.TrimSpace(req.RefAudio) != "" {
-		emb, err := e.ExtractSpeakerEmbeddingFromWAV(req.RefAudio)
-		if err != nil {
-			return nil, SynthesisStats{}, err
+	if strings.TrimSpace(req.RefAudio) != "" {
+		if len(req.RefSpeakerEmbedding) == 0 {
+			emb, err := e.ExtractSpeakerEmbeddingFromWAV(req.RefAudio)
+			if err != nil {
+				return nil, SynthesisStats{}, err
+			}
+			req.RefSpeakerEmbedding = emb
 		}
-		req.RefSpeakerEmbedding = emb
-		if len(req.RefCode) == 0 {
+		if req.RefText != "" && !req.XVectorOnly && len(req.RefCode) == 0 && e.HasCodecEncoder() {
+			codes, frames, err := e.ExtractRefCodesFromWAV(req.RefAudio)
+			if err != nil {
+				return nil, SynthesisStats{}, err
+			}
+			req.RefCode = codes
+			req.RefFrames = frames
+		} else if len(req.RefCode) == 0 {
 			req.XVectorOnly = true
 		}
 	}

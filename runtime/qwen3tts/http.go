@@ -19,6 +19,8 @@ type SpeechHTTPRequest struct {
 	Speaker              string   `json:"speaker,omitempty"`
 	Language             string   `json:"language,omitempty"`
 	Instruct             string   `json:"instruct,omitempty"`
+	RefText              string   `json:"ref_text,omitempty"`
+	XVectorOnly          bool     `json:"x_vector_only,omitempty"`
 	ResponseFormat       string   `json:"response_format,omitempty"`
 	Seed                 uint64   `json:"seed,omitempty"`
 	Temperature          *float64 `json:"temperature,omitempty"`
@@ -89,6 +91,8 @@ func HTTPHandler(engine *Engine) http.Handler {
 			Language:             body.Language,
 			Speaker:              speaker,
 			Instruct:             body.Instruct,
+			RefText:              body.RefText,
+			XVectorOnly:          body.XVectorOnly,
 			NonStreamingMode:     body.NonStreamingMode,
 			Seed:                 body.Seed,
 			Temperature:          body.Temperature,

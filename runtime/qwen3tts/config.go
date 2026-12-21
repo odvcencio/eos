@@ -165,6 +165,34 @@ func (d SpeechTokenizerDecoderConfig) TotalUpsample() int {
 	return total
 }
 
+// SpeechTokenizerEncoderConfig mirrors the Mimi encoder config inside speech_tokenizer/config.json.
+type SpeechTokenizerEncoderConfig struct {
+	AudioChannels         int     `json:"audio_channels"`
+	NumFilters            int     `json:"num_filters"`
+	HiddenSize            int     `json:"hidden_size"`
+	IntermediateSize      int     `json:"intermediate_size"`
+	NumHiddenLayers       int     `json:"num_hidden_layers"`
+	NumAttentionHeads     int     `json:"num_attention_heads"`
+	NumKeyValueHeads      int     `json:"num_key_value_heads"`
+	HeadDim               int     `json:"head_dim"`
+	KernelSize            int     `json:"kernel_size"`
+	LastKernelSize        int     `json:"last_kernel_size"`
+	ResidualKernelSize    int     `json:"residual_kernel_size"`
+	Compress              int     `json:"compress"`
+	DilationGrowthRate    int     `json:"dilation_growth_rate"`
+	NormEps               float64 `json:"norm_eps"`
+	RopeTheta             float64 `json:"rope_theta"`
+	SlidingWindow         int     `json:"sliding_window"`
+	UpsamplingRatios      []int   `json:"upsampling_ratios"`
+	CodebookDim           int     `json:"codebook_dim"`
+	CodebookSize          int     `json:"codebook_size"`
+	NumQuantizers         int     `json:"num_quantizers"`
+	NumSemanticQuantizers int     `json:"num_semantic_quantizers"`
+	UseCausalConv         bool    `json:"use_causal_conv"`
+	PadMode               string  `json:"pad_mode"`
+	SamplingRate          int     `json:"sampling_rate"`
+}
+
 // SpeechTokenizerConfig mirrors speech_tokenizer/config.json.
 type SpeechTokenizerConfig struct {
 	ModelType           string                       `json:"model_type"`
@@ -173,6 +201,7 @@ type SpeechTokenizerConfig struct {
 	DecodeUpsampleRate  int                          `json:"decode_upsample_rate"`
 	EncodeDownsample    int                          `json:"encode_downsample_rate"`
 	DecoderConfig       SpeechTokenizerDecoderConfig `json:"decoder_config"`
+	EncoderConfig       SpeechTokenizerEncoderConfig `json:"encoder_config"`
 	EncoderValidNumCode int                          `json:"encoder_valid_num_quantizers"`
 }
 
@@ -489,6 +518,85 @@ func (c *Config) applyDefaults() {
 	}
 	if st.DecodeUpsampleRate == 0 {
 		st.DecodeUpsampleRate = dc.TotalUpsample()
+	}
+	if st.InputSampleRate == 0 {
+		st.InputSampleRate = DefaultSampleRate
+	}
+	if st.EncodeDownsample == 0 {
+		st.EncodeDownsample = 1920
+	}
+	if st.EncoderValidNumCode == 0 {
+		st.EncoderValidNumCode = 16
+	}
+	ec := &st.EncoderConfig
+	if ec.AudioChannels == 0 {
+		ec.AudioChannels = 1
+	}
+	if ec.NumFilters == 0 {
+		ec.NumFilters = 64
+	}
+	if ec.HiddenSize == 0 {
+		ec.HiddenSize = 512
+	}
+	if ec.IntermediateSize == 0 {
+		ec.IntermediateSize = 2048
+	}
+	if ec.NumHiddenLayers == 0 {
+		ec.NumHiddenLayers = 8
+	}
+	if ec.NumAttentionHeads == 0 {
+		ec.NumAttentionHeads = 8
+	}
+	if ec.NumKeyValueHeads == 0 {
+		ec.NumKeyValueHeads = ec.NumAttentionHeads
+	}
+	if ec.HeadDim == 0 {
+		ec.HeadDim = 64
+	}
+	if ec.KernelSize == 0 {
+		ec.KernelSize = 7
+	}
+	if ec.LastKernelSize == 0 {
+		ec.LastKernelSize = 3
+	}
+	if ec.ResidualKernelSize == 0 {
+		ec.ResidualKernelSize = 3
+	}
+	if ec.Compress == 0 {
+		ec.Compress = 2
+	}
+	if ec.DilationGrowthRate == 0 {
+		ec.DilationGrowthRate = 2
+	}
+	if ec.NormEps == 0 {
+		ec.NormEps = 1e-5
+	}
+	if ec.RopeTheta == 0 {
+		ec.RopeTheta = 10000.0
+	}
+	if ec.SlidingWindow == 0 {
+		ec.SlidingWindow = 250
+	}
+	if len(ec.UpsamplingRatios) == 0 {
+		ec.UpsamplingRatios = []int{8, 6, 5, 4}
+	}
+	if ec.CodebookDim == 0 {
+		ec.CodebookDim = 256
+	}
+	if ec.CodebookSize == 0 {
+		ec.CodebookSize = 2048
+	}
+	if ec.NumQuantizers == 0 {
+		ec.NumQuantizers = 32
+	}
+	if ec.NumSemanticQuantizers == 0 {
+		ec.NumSemanticQuantizers = 1
+	}
+	if ec.PadMode == "" {
+		ec.PadMode = "constant"
+	}
+	if ec.SamplingRate == 0 {
+		ec.SamplingRate = DefaultSampleRate
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"strings"
 )
 
 // AudioMetrics holds objective acoustic quality & loudness diagnostics for a waveform.
@@ -18,7 +19,16 @@ type AudioMetrics struct {
 	LeadingSilenceMs  float64 `json:"leading_silence_ms"`
 	TrailingSilenceMs float64 `json:"trailing_silence_ms"`
 	SpeechRatio       float64 `json:"speech_ratio"`
+	MedianF0Hz        float64 `json:"median_f0_hz,omitempty"`
+	SpeakerCosine     float64 `json:"speaker_cosine,omitempty"`
 	CharsPerSec       float64 `json:"chars_per_sec,omitempty"`
+}
+
+// TakeScoreOptions configures gender and ECAPA speaker-cosine gating for Best-of-N selection.
+type TakeScoreOptions struct {
+	TargetGender          string    // "male", "female", or ""
+	TargetSpeakerEmbed    []float32 // optional reference ECAPA embedding
+	CandidateSpeakerEmbed []float32 // optional candidate ECAPA embedding
 }
 
 // MasterOptions configures optional game-dialogue mastering post-processing.
@@ -389,6 +399,7 @@ func MeasureAudio(pcm []int16, sampleRate int) AudioMetrics {
 	if lastActive >= 0 {
 		trailMs = float64(len(pcm)-1-lastActive) * 1000.0 / float64(sampleRate)
 	}
+	medF0, _ := EstimateMedianF0Hz(pcm, sampleRate)
 	return AudioMetrics{
 		PeakDBFS:          linToDB(peak),
 		RMSDBFS:           linToDB(rms),
@@ -398,6 +409,7 @@ func MeasureAudio(pcm []int16, sampleRate int) AudioMetrics {
 		LeadingSilenceMs:  leadMs,
 		TrailingSilenceMs: trailMs,
 		SpeechRatio:       float64(active) / float64(len(pcm)),
+		MedianF0Hz:        medF0,
 	}
 }
 
@@ -525,9 +537,56 @@ func MasterPCM16(pcm []int16, sampleRate int, opts MasterOptions) ([]int16, Audi
 	return out, MeasureAudio(out, sampleRate)
 }
 
+// InferTargetGender detects explicit English/Spanish voice gender cues from an instruct prompt.
+func InferTargetGender(instruct string) string {
+	s := " " + strings.ToLower(instruct) + " "
+	maleHits := 0
+	femaleHits := 0
+	for _, tok := range []string{" male ", "baritone", "barítono", "baritono", " bass ", "tenor", " man ", "hombre", "masculina", "masculino", "trovador", " boy ", "gentleman"} {
+		if strings.Contains(s, tok) {
+			maleHits++
+		}
+	}
+	for _, tok := range []string{"female", "woman", "soprano", "mezzo", "contralto", "femenina", "femenino", "mujer", "lady", " girl "} {
+		if strings.Contains(s, tok) {
+			femaleHits++
+		}
+	}
+	if maleHits > 0 && femaleHits == 0 {
+		return "male"
+	}
+	if femaleHits > 0 && maleHits == 0 {
+		return "female"
+	}
+	return ""
+}
+
+func cosineSimilarityF32(a, b []float32) float64 {
+	if len(a) == 0 || len(a) != len(b) {
+		return 0
+	}
+	var dot, na, nb float64
+	for i := range a {
+		fa := float64(a[i])
+		fb := float64(b[i])
+		dot += fa * fb
+		na += fa * fa
+		nb += fb * fb
+	}
+	if na <= 1e-12 || nb <= 1e-12 {
+		return 0
+	}
+	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+}
+
 // ScoreTake ranks candidate TTS takes higher when EOS is reached cleanly,
 // audio is unclipped, silence is balanced, and speaking rate is natural.
 func ScoreTake(text string, stats SynthesisStats, metrics AudioMetrics) float64 {
+	return ScoreTakeWithOptions(text, stats, &metrics, TakeScoreOptions{})
+}
+
+// ScoreTakeWithOptions extends ScoreTake with median-F0 gender gating and ECAPA speaker-cosine scoring.
+func ScoreTakeWithOptions(text string, stats SynthesisStats, metrics *AudioMetrics, opts TakeScoreOptions) float64 {
 	score := 100.0
 	if !stats.ReachedEOS {
 		score -= 40.0
@@ -553,6 +612,28 @@ func ScoreTake(text string, stats SynthesisStats, metrics AudioMetrics) float64 
 			score -= (6.0 - cps) * 6.0
 		} else if cps > 25.0 {
 			score -= (cps - 25.0) * 4.0
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(opts.TargetGender)) {
+	case "male":
+		if metrics.MedianF0Hz > 175.0 {
+			score -= 55.0
+		} else if metrics.MedianF0Hz > 160.0 {
+			score -= 15.0
+		}
+	case "female":
+		if metrics.MedianF0Hz > 0 && metrics.MedianF0Hz < 155.0 {
+			score -= 55.0
+		} else if metrics.MedianF0Hz >= 155.0 && metrics.MedianF0Hz < 168.0 {
+			score -= 15.0
+		}
+	}
+	if len(opts.TargetSpeakerEmbed) > 0 && len(opts.TargetSpeakerEmbed) == len(opts.CandidateSpeakerEmbed) {
+		cos := cosineSimilarityF32(opts.TargetSpeakerEmbed, opts.CandidateSpeakerEmbed)
+		metrics.SpeakerCosine = cos
+		score += 45.0 * cos
+		if cos < 0.65 {
+			score -= 35.0
 		}
 	}
 	return score

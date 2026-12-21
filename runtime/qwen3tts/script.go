@@ -22,6 +22,8 @@ type CastMember struct {
 	Instruct             string   `json:"instruct,omitempty"`
 	RefText              string   `json:"ref_text,omitempty"`
 	RefAudio             string   `json:"ref_audio,omitempty"`
+	XVectorOnly          bool     `json:"x_vector_only,omitempty"`
+	TargetGender         string   `json:"target_gender,omitempty"`
 	Seed                 *uint64  `json:"seed,omitempty"`
 	Temperature          *float64 `json:"temperature,omitempty"`
 	TopK                 *int     `json:"top_k,omitempty"`
@@ -41,6 +43,9 @@ type ScriptLine struct {
 	Text                 string   `json:"text"`
 	Instruct             string   `json:"instruct,omitempty"`
 	RefAudio             string   `json:"ref_audio,omitempty"`
+	RefText              string   `json:"ref_text,omitempty"`
+	XVectorOnly          bool     `json:"x_vector_only,omitempty"`
+	TargetGender         string   `json:"target_gender,omitempty"`
 	Seed                 *uint64  `json:"seed,omitempty"`
 	Takes                int      `json:"takes,omitempty"`
 	BestOf               int      `json:"best_of,omitempty"`
@@ -180,6 +185,9 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 		language := firstNonEmpty(line.Language, cast.Language, "auto")
 		instruct := firstNonEmpty(line.Instruct, cast.Instruct)
 		refAudio := firstNonEmpty(line.RefAudio, cast.RefAudio)
+		refText := firstNonEmpty(line.RefText, cast.RefText)
+		xVecOnly := line.XVectorOnly || cast.XVectorOnly
+		targetGender := firstNonEmpty(line.TargetGender, cast.TargetGender)
 		if refAudio != "" && !filepath.IsAbs(refAudio) && opts.ScriptDir != "" {
 			refAudio = filepath.Join(opts.ScriptDir, refAudio)
 		}
@@ -226,8 +234,10 @@ func RenderScript(ctx context.Context, engine *Engine, script Script, outDir str
 				Language:             language,
 				Speaker:              speaker,
 				Instruct:             instruct,
-				RefText:              cast.RefText,
+				RefText:              refText,
 				RefAudio:             refAudio,
+				XVectorOnly:          xVecOnly,
+				TargetGender:         targetGender,
 				Temperature:          temp,
 				TopK:                 topK,
 				TopP:                 topP,
