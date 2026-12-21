@@ -92,6 +92,7 @@ struct vkq4_ctx {
 #define DECL(name) PFN_vk##name name;
     VKQ4_FUNCS(DECL)
 #undef DECL
+    PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -497,6 +498,7 @@ int vkq4_open(const uint32_t *lin_spv, size_t lin_bytes,
     if (!ctx->name) { vkq4_close(ctx); return vkq4_fail(err, "missing vk" #name, VK_ERROR_INITIALIZATION_FAILED); }
     VKQ4_FUNCS(LOAD)
 #undef LOAD
+    ctx->GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)vkq4_sym(ctx->lib, "vkGetPhysicalDeviceProperties2");
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -644,6 +646,28 @@ int vkq4_open(const uint32_t *lin_spv, size_t lin_bytes,
         info->max_groups[0] = bestProps.limits.maxComputeWorkGroupCount[0];
         info->max_groups[1] = bestProps.limits.maxComputeWorkGroupCount[1];
         info->max_groups[2] = bestProps.limits.maxComputeWorkGroupCount[2];
+        info->subgroup_size = 0;
+        info->subgroup_supported_stages = 0;
+        info->subgroup_supported_ops = 0;
+        info->has_subgroup_arith = 0;
+        if (ctx->GetPhysicalDeviceProperties2) {
+            VkPhysicalDeviceSubgroupProperties sg = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+                .pNext = NULL
+            };
+            VkPhysicalDeviceProperties2 p2 = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                .pNext = &sg
+            };
+            ctx->GetPhysicalDeviceProperties2(bestDev, &p2);
+            info->subgroup_size = sg.subgroupSize;
+            info->subgroup_supported_stages = (uint32_t)sg.supportedStages;
+            info->subgroup_supported_ops = (uint32_t)sg.supportedOperations;
+            if ((sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                (sg.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)) {
+                info->has_subgroup_arith = 1;
+            }
+        }
     }
     *out = ctx;
     return 0;

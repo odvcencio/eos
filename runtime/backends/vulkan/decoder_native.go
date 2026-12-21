@@ -11,6 +11,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"unsafe"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
@@ -19,8 +20,12 @@ import (
 )
 
 //go:generate glslangValidator -V --target-env vulkan1.1 -Os -o decoder.spv decoder.comp
+//go:generate glslangValidator -V --target-env vulkan1.1 -Os -o decoder_subgroup.spv decoder_subgroup.comp
 //go:embed decoder.spv
 var decoderSPIRV []byte
+
+//go:embed decoder_subgroup.spv
+var decoderSubgroupSPIRV []byte
 
 type decoderDevice struct {
 	native *C.vkmm_device
@@ -49,14 +54,31 @@ func newDecoder(cfg backend.FastDecoderConfig, embed backend.FastDecoderLinearWe
 		d.Close()
 		return nil, fmt.Errorf("Vulkan decoder requires a hardware GPU")
 	}
-	code := make([]uint32, len(decoderSPIRV)/4)
-	if _, err := binary.Decode(decoderSPIRV, binary.LittleEndian, code); err != nil {
+	spv := decoderSPIRV
+	if d.limits.has_subgroup_arith != 0 && os.Getenv("EOS_VULKAN_NO_SUBGROUPS") != "1" && len(decoderSubgroupSPIRV) >= 20 {
+		spv = decoderSubgroupSPIRV
+	}
+	code := make([]uint32, len(spv)/4)
+	if _, err := binary.Decode(spv, binary.LittleEndian, code); err != nil {
 		d.Close()
 		return nil, fmt.Errorf("invalid Vulkan decoder shader: %w", err)
 	}
-	if C.vkmm_enable_decoder(d.native, (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(code))), C.size_t(len(decoderSPIRV)), &failure) != 0 {
-		d.Close()
-		return nil, vkError(&failure)
+	if C.vkmm_enable_decoder(d.native, (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(code))), C.size_t(len(spv)), &failure) != 0 {
+		if spv != nil && len(spv) == len(decoderSubgroupSPIRV) && len(decoderSPIRV) >= 20 {
+			// Fallback to baseline decoder SPIR-V if driver rejects subgroup module.
+			baseCode := make([]uint32, len(decoderSPIRV)/4)
+			if _, err := binary.Decode(decoderSPIRV, binary.LittleEndian, baseCode); err != nil {
+				d.Close()
+				return nil, fmt.Errorf("invalid Vulkan decoder shader: %w", err)
+			}
+			if C.vkmm_enable_decoder(d.native, (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(baseCode))), C.size_t(len(decoderSPIRV)), &failure) != 0 {
+				d.Close()
+				return nil, vkError(&failure)
+			}
+		} else {
+			d.Close()
+			return nil, vkError(&failure)
+		}
 	}
 	return portable.New(d, cfg, embed, layers, norm, head)
 }

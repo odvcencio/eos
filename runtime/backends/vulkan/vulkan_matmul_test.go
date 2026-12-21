@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+	"time"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
 	"m31labs.dev/eos/runtime/backend"
@@ -215,4 +216,76 @@ func TestVulkanMatMul(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestVulkanMatMulTiledSpeedup(t *testing.T) {
+	accel, err := NewMatMulAccelerator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accel == nil {
+		if !MatMulCompiled {
+			t.Skip("native Vulkan requires Linux or Windows with cgo")
+		}
+		t.Skip("no Vulkan 1.1 compute device available")
+	}
+	t.Cleanup(accel.Close)
+
+	type tiledBencher interface {
+		DeviceName() string
+		benchMatMulKernel(left, right []float32, m, k, n, iters int, tiled bool) ([]float32, time.Duration, error)
+	}
+	tb, ok := accel.(tiledBencher)
+	if !ok {
+		t.Skip("tiled benchmark requires native Vulkan accelerator")
+	}
+	t.Logf("device: %s", tb.DeviceName())
+
+	for _, tc := range []struct {
+		name         string
+		m, k, n      int
+		baseIters    int
+		tiledIters   int
+	}{
+		{"1024x1024x1024", 1024, 1024, 1024, 3, 10},
+		{"256x4096x4096", 256, 4096, 4096, 2, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(42))
+			left := make([]float32, tc.m*tc.k)
+			right := make([]float32, tc.k*tc.n)
+			for i := range left {
+				left[i] = (rng.Float32()*2 - 1) * 0.25
+			}
+			for i := range right {
+				right[i] = (rng.Float32()*2 - 1) * 0.25
+			}
+			baseOut, baseDur, err := tb.benchMatMulKernel(left, right, tc.m, tc.k, tc.n, tc.baseIters, false)
+			if err != nil {
+				t.Fatalf("baseline 8x8 failed: %v", err)
+			}
+			tiledOut, tiledDur, err := tb.benchMatMulKernel(left, right, tc.m, tc.k, tc.n, tc.tiledIters, true)
+			if err != nil {
+				t.Fatalf("tiled 64x64 failed: %v", err)
+			}
+			var maxAbs float64
+			for i := range baseOut {
+				d := math.Abs(float64(tiledOut[i] - baseOut[i]))
+				if d > maxAbs {
+					maxAbs = d
+				}
+			}
+			flops := 2.0 * float64(tc.m) * float64(tc.k) * float64(tc.n)
+			baseMS := float64(baseDur.Nanoseconds()) / 1e6
+			tiledMS := float64(tiledDur.Nanoseconds()) / 1e6
+			baseGFLOPS := flops / baseDur.Seconds() / 1e9
+			tiledGFLOPS := flops / tiledDur.Seconds() / 1e9
+			speedup := baseMS / tiledMS
+			t.Logf("%s: 8x8=%.3f ms (%.1f GFLOPS) | 64x64=%.3f ms (%.1f GFLOPS) | speedup=%.2fx | max_abs=%.3e",
+				tc.name, baseMS, baseGFLOPS, tiledMS, tiledGFLOPS, speedup, maxAbs)
+			if !(maxAbs < 1e-4) {
+				t.Fatalf("max_abs mismatch %g >= 1e-4", maxAbs)
+			}
+		})
+	}
 }

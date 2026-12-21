@@ -7,12 +7,19 @@ import (
 )
 
 //go:generate glslangValidator -V --target-env vulkan1.1 -Os -o looped_moe.spv looped_moe.comp
+//go:generate glslangValidator -V --target-env vulkan1.1 -Os -o looped_moe_subgroup.spv looped_moe_subgroup.comp
 
 //go:embed looped_moe.spv
 var loopedMoESPIRV []byte
 
+//go:embed looped_moe_subgroup.spv
+var loopedMoESubgroupSPIRV []byte
+
 // Returns embedded looped SPIR-V bytes.
 func LoopedMoESPIRVBytes() []byte { return loopedMoESPIRV }
+
+// LoopedMoESubgroupSPIRVBytes returns the GL_KHR_shader_subgroup_arithmetic SPIR-V module.
+func LoopedMoESubgroupSPIRVBytes() []byte { return loopedMoESubgroupSPIRV }
 
 func vkLoopedFinite(x float32) bool {
 	return !math.IsNaN(float64(x)) && !math.IsInf(float64(x), 0)

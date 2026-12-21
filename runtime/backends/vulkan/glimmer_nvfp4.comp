@@ -1,0 +1,344 @@
+#version 450
+
+// Portable Vulkan 1.1 NVFP4 (E2M1 + UE4M3 + scale2) + Symmetric Q4 KV GQA Attention Shader.
+// Pure core Vulkan 1.1 (no vendor extensions, 8 SSBO bindings, 64-byte push constants).
+//
+// Bindings:
+//   op=0 (NVFP4 GEMV, B=1..N): b0=wCodes, b1=wScales, b2=x, b4=out
+//   op=1 (NVFP4 Tiled GEMM, B=4/8/64..): b0=wCodes, b1=wScales, b2=x, b4=out
+//   op=2 (Q4 KV GQA online-softmax decode, EOSKV1): b0=kCodes, b1=kScales, b2=vCodes, b3=vScales, b4=out, b5=q
+//
+// Push constants:
+//   op=0,1: a=rows, b=cols (multiple of 16), c=batch, d=scale2Bits
+//   op=2:   a=nQ, b=nKV, c=headDim (multiple of 16, <=256), d=maxSlots, e=ringStart, f=seqLen,
+//           g=scaleBits (0 => 1/sqrt(headDim)), h=qBatchStride (0 => nQ*headDim), i=kvBatchSlotStride (0 => shared)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer Buf0 { uint b0[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer Buf1 { uint b1[]; };
+layout(set = 0, binding = 2, std430) readonly  buffer Buf2 { uint b2[]; };
+layout(set = 0, binding = 3, std430) readonly  buffer Buf3 { uint b3[]; };
+layout(set = 0, binding = 4, std430) coherent  buffer Buf4 { uint b4[]; };
+layout(set = 0, binding = 5, std430) readonly  buffer Buf5 { uint b5[]; };
+layout(set = 0, binding = 6, std430) readonly  buffer Buf6 { uint b6[]; };
+layout(set = 0, binding = 7, std430) coherent  buffer Buf7 { uint b7[]; };
+
+layout(push_constant) uniform Params {
+    uint op;
+    uint a, b, c, d, e, f, g;
+    uint h, i, j, k, l, m, n, o;
+} p;
+
+const float E2M1_LUT[16] = float[16](
+    0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+   -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+);
+
+// Exact branchless NVIDIA FP8 E4M3FN decode (matches glimmer_decode_ue4m3 in CUDA/Metal,
+// including subnormal e==0 -> raw * pow2(-9) = raw * (1.0 / 512.0)).
+float glimmer_decode_ue4m3(uint raw) {
+    uint b = raw & 0x7fu;
+    if (b == 0x7fu) return 0.0;
+    uint e = b >> 3u;
+    if (e == 0u) return float(b) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | ((b & 7u) << 20u));
+}
+
+float load_ue4m3_scale(uint byteIdx) {
+    uint word = b1[byteIdx >> 2u];
+    uint raw = (word >> ((byteIdx & 3u) * 8u)) & 0xffu;
+    return glimmer_decode_ue4m3(raw);
+}
+
+float f2(uint idx) { return uintBitsToFloat(b2[idx]); }
+float f5(uint idx) { return uintBitsToFloat(b5[idx]); }
+void wf4(uint idx, float v) { b4[idx] = floatBitsToUint(v); }
+
+shared float shRed[128];
+shared float shX[8][129];      // Tiled GEMM activation tile: 8 tokens x 128 cols (+1 padding)
+shared float shQ[256];         // GQA query vector
+shared float shWarpM[4];
+shared float shWarpL[4];
+shared float shWarpAcc[4][256];
+
+float reduce_sum_32(float v, uint tid) {
+    uint base = tid & ~31u;
+    uint lane = tid & 31u;
+    shRed[tid] = v;
+    barrier();
+    if (lane < 16u) shRed[tid] += shRed[tid + 16u];
+    barrier();
+    if (lane < 8u)  shRed[tid] += shRed[tid + 8u];
+    barrier();
+    if (lane < 4u)  shRed[tid] += shRed[tid + 4u];
+    barrier();
+    if (lane < 2u)  shRed[tid] += shRed[tid + 2u];
+    barrier();
+    if (lane == 0u) shRed[tid] += shRed[tid + 1u];
+    barrier();
+    return shRed[base];
+}
+
+float e2m1_dot8(uint w, uint xOff) {
+    float s = 0.0;
+    s = fma(E2M1_LUT[(w >>  0u) & 0xfu], f2(xOff + 0u), s);
+    s = fma(E2M1_LUT[(w >>  4u) & 0xfu], f2(xOff + 1u), s);
+    s = fma(E2M1_LUT[(w >>  8u) & 0xfu], f2(xOff + 2u), s);
+    s = fma(E2M1_LUT[(w >> 12u) & 0xfu], f2(xOff + 3u), s);
+    s = fma(E2M1_LUT[(w >> 16u) & 0xfu], f2(xOff + 4u), s);
+    s = fma(E2M1_LUT[(w >> 20u) & 0xfu], f2(xOff + 5u), s);
+    s = fma(E2M1_LUT[(w >> 24u) & 0xfu], f2(xOff + 6u), s);
+    s = fma(E2M1_LUT[(w >> 28u) & 0xfu], f2(xOff + 7u), s);
+    return s;
+}
+
+float e2m1_dot4_sh(uint halfWord, uint t, uint shOff) {
+    float s = 0.0;
+    s = fma(E2M1_LUT[(halfWord >>  0u) & 0xfu], shX[t][shOff + 0u], s);
+    s = fma(E2M1_LUT[(halfWord >>  4u) & 0xfu], shX[t][shOff + 1u], s);
+    s = fma(E2M1_LUT[(halfWord >>  8u) & 0xfu], shX[t][shOff + 2u], s);
+    s = fma(E2M1_LUT[(halfWord >> 12u) & 0xfu], shX[t][shOff + 3u], s);
+    return s;
+}
+
+// Symmetric EOSKV1 Q4 decode (group=16, IEEE FP16 LE scale m/7.0, nibbles q+8).
+float decode_kv_q4_k(uint slot, uint kvHead, uint nKV, uint headDim, uint elem) {
+    uint nGroups = headDim >> 4u;
+    uint byteIdx = (slot * nKV + kvHead) * (headDim >> 1u) + (elem >> 1u);
+    uint word = b0[byteIdx >> 2u];
+    uint bv = (word >> ((byteIdx & 3u) * 8u)) & 0xffu;
+    uint nib = ((elem & 1u) == 0u) ? (bv & 0xfu) : (bv >> 4u);
+    uint halfIdx = (slot * nKV + kvHead) * nGroups + (elem >> 4u);
+    vec2 hs = unpackHalf2x16(b1[halfIdx >> 1u]);
+    float sc = ((halfIdx & 1u) == 0u) ? hs.x : hs.y;
+    return float(int(nib) - 8) * sc;
+}
+
+float decode_kv_q4_v(uint slot, uint kvHead, uint nKV, uint headDim, uint elem) {
+    uint nGroups = headDim >> 4u;
+    uint byteIdx = (slot * nKV + kvHead) * (headDim >> 1u) + (elem >> 1u);
+    uint word = b2[byteIdx >> 2u];
+    uint bv = (word >> ((byteIdx & 3u) * 8u)) & 0xffu;
+    uint nib = ((elem & 1u) == 0u) ? (bv & 0xfu) : (bv >> 4u);
+    uint halfIdx = (slot * nKV + kvHead) * nGroups + (elem >> 4u);
+    vec2 hs = unpackHalf2x16(b3[halfIdx >> 1u]);
+    float sc = ((halfIdx & 1u) == 0u) ? hs.x : hs.y;
+    return float(int(nib) - 8) * sc;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gx = gl_WorkGroupID.x;
+    uint gy = gl_WorkGroupID.y;
+
+    // op=0: NVFP4 GEMV (4 rows/WG, 32 lanes/row). Grid = (ceil(rows/4), batch, 1).
+    if (p.op == 0u) {
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+        uint row = gx * 4u + warp;
+        uint tok = gy;
+        uint rows = p.a;
+        uint cols = p.b;
+        uint batch = p.c;
+        float scale2 = uintBitsToFloat(p.d);
+        uint groups = cols >> 4u;
+        bool isActive = (row < rows) && (tok < batch);
+        uint rowCodeWords = cols >> 3u;
+        uint codeBase = row * rowCodeWords;
+        uint scaleBase = row * groups;
+        uint xBase = tok * cols;
+        float acc = 0.0;
+        if (isActive) {
+            for (uint g = lane; g < groups; g += 32u) {
+                uint c0 = b0[codeBase + (g << 1u)];
+                uint c1 = b0[codeBase + (g << 1u) + 1u];
+                float sc = load_ue4m3_scale(scaleBase + g);
+                uint xOff = xBase + (g << 4u);
+                float d = e2m1_dot8(c0, xOff) + e2m1_dot8(c1, xOff + 8u);
+                acc = fma(d, sc, acc);
+            }
+        }
+        float sum = reduce_sum_32(acc, tid);
+        if (isActive && lane == 0u) {
+            wf4(tok * rows + row, sum * scale2);
+        }
+        return;
+    }
+
+    // op=1: NVFP4 Tiled GEMM (16 rows/WG = 4 rows/warp, 8 tokens/WG tile, 128-col K-tile in shX).
+    // Grid = (ceil(rows/16), ceil(batch/8), 1).
+    if (p.op == 1u) {
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+        uint rows = p.a;
+        uint cols = p.b;
+        uint batch = p.c;
+        float scale2 = uintBitsToFloat(p.d);
+        uint groups = cols >> 4u;
+        uint rowCodeWords = cols >> 3u;
+        uint tokBase = gy * 8u;
+        uint validTok = (tokBase < batch) ? min(8u, batch - tokBase) : 0u;
+        uint rowBase = gx * 16u + warp * 4u;
+
+        // 32 lanes = 8 groups/tile x 4 sub-lanes (4 nibbles/sub-lane)
+        uint gLocal = lane >> 2u;    // 0..7
+        uint sub = lane & 3u;        // 0..3
+        uint wordInGrp = sub >> 1u;  // 0 or 1
+        uint halfShift = (sub & 1u) * 16u;
+        uint shOff = gLocal * 16u + sub * 4u;
+
+        // Accumulators for 4 rows x 8 tokens (register-blocked)
+        float acc0[8]; float acc1[8]; float acc2[8]; float acc3[8];
+        for (uint t = 0u; t < 8u; ++t) {
+            acc0[t] = 0.0; acc1[t] = 0.0; acc2[t] = 0.0; acc3[t] = 0.0;
+        }
+
+        for (uint gBase = 0u; gBase < groups; gBase += 8u) {
+            uint kBase = gBase << 4u;
+            // Cooperatively load up to 8 tokens x 128 cols into shX[8][129]
+            for (uint t = 0u; t < 8u; ++t) {
+                uint c = kBase + tid;
+                shX[t][tid] = (t < validTok && c < cols) ? f2((tokBase + t) * cols + c) : 0.0;
+            }
+            barrier();
+
+            uint grp = gBase + gLocal;
+            if (grp < groups) {
+                for (uint rOff = 0u; rOff < 4u; ++rOff) {
+                    uint row = rowBase + rOff;
+                    if (row >= rows) continue;
+                    uint wWord = b0[row * rowCodeWords + (grp << 1u) + wordInGrp];
+                    uint hw = (wWord >> halfShift) & 0xffffu;
+                    float sc = load_ue4m3_scale(row * groups + grp);
+                    float w0 = E2M1_LUT[(hw >>  0u) & 0xfu] * sc;
+                    float w1 = E2M1_LUT[(hw >>  4u) & 0xfu] * sc;
+                    float w2 = E2M1_LUT[(hw >>  8u) & 0xfu] * sc;
+                    float w3 = E2M1_LUT[(hw >> 12u) & 0xfu] * sc;
+                    for (uint t = 0u; t < validTok; ++t) {
+                        float d = fma(w0, shX[t][shOff + 0u],
+                                  fma(w1, shX[t][shOff + 1u],
+                                  fma(w2, shX[t][shOff + 2u],
+                                      w3 * shX[t][shOff + 3u])));
+                        if (rOff == 0u) acc0[t] += d;
+                        else if (rOff == 1u) acc1[t] += d;
+                        else if (rOff == 2u) acc2[t] += d;
+                        else acc3[t] += d;
+                    }
+                }
+            }
+            barrier();
+        }
+
+        for (uint t = 0u; t < validTok; ++t) {
+            float s0 = reduce_sum_32(acc0[t], tid);
+            float s1 = reduce_sum_32(acc1[t], tid);
+            float s2 = reduce_sum_32(acc2[t], tid);
+            float s3 = reduce_sum_32(acc3[t], tid);
+            if (lane == 0u) {
+                uint outBase = (tokBase + t) * rows;
+                if (rowBase + 0u < rows) wf4(outBase + rowBase + 0u, s0 * scale2);
+                if (rowBase + 1u < rows) wf4(outBase + rowBase + 1u, s1 * scale2);
+                if (rowBase + 2u < rows) wf4(outBase + rowBase + 2u, s2 * scale2);
+                if (rowBase + 3u < rows) wf4(outBase + rowBase + 3u, s3 * scale2);
+            }
+        }
+        return;
+    }
+
+    // op=2: Symmetric EOSKV1 Q4 KV GQA Online-Softmax Flash-Decode.
+    // Grid = (nQ, batch, 1). Supports headDim multiple of 16, <= 256.
+    if (p.op == 2u) {
+        uint qHead = gx;
+        uint batch = gy;
+        uint nQ = p.a;
+        uint nKV = p.b;
+        uint headDim = p.c;
+        uint maxSlots = p.d;
+        uint ringStart = p.e;
+        uint seqLen = p.f;
+        float scale = uintBitsToFloat(p.g);
+        if (scale == 0.0) scale = inversesqrt(float(headDim));
+        uint qBatchStride = (p.h != 0u) ? p.h : (nQ * headDim);
+        uint kvSlotBase = batch * p.i;
+
+        uint groupRatio = max(1u, nQ / max(1u, nKV));
+        uint kvHead = qHead / groupRatio;
+
+        // Load query head into shQ
+        uint qOff = batch * qBatchStride + qHead * headDim;
+        for (uint d = tid; d < headDim; d += 128u) {
+            shQ[d] = f5(qOff + d);
+        }
+        barrier();
+
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+
+        // Each lane holds up to 8 output elements (headDim <= 256, 32 lanes)
+        float m = uintBitsToFloat(0xff800000u); // -inf
+        float l = 0.0;
+        float acc[8];
+        for (uint e = 0u; e < 8u; ++e) acc[e] = 0.0;
+
+        for (uint posBase = 0u; posBase < seqLen; posBase += 4u) {
+            uint pos = posBase + warp;
+            bool valid = pos < seqLen;
+            uint slot = 0u;
+            float dot = 0.0;
+            if (valid) {
+                slot = kvSlotBase + ((ringStart + pos) % maxSlots);
+                for (uint d = lane; d < headDim; d += 32u) {
+                    dot = fma(shQ[d], decode_kv_q4_k(slot, kvHead, nKV, headDim, d), dot);
+                }
+            }
+            float score = reduce_sum_32(dot, tid) * scale;
+            if (valid) {
+                float newM = max(m, score);
+                float alpha = (l == 0.0) ? 0.0 : exp(m - newM);
+                float beta = exp(score - newM);
+                l = l * alpha + beta;
+                m = newM;
+                uint e = 0u;
+                for (uint d = lane; d < headDim; d += 32u) {
+                    float vv = decode_kv_q4_v(slot, kvHead, nKV, headDim, d);
+                    acc[e] = fma(acc[e], alpha, beta * vv);
+                    e++;
+                }
+            }
+        }
+        if (lane == 0u) {
+            shWarpM[warp] = m;
+            shWarpL[warp] = l;
+        }
+        uint e = 0u;
+        for (uint d = lane; d < headDim; d += 32u) {
+            shWarpAcc[warp][d] = acc[e];
+            e++;
+        }
+        barrier();
+
+        if (warp == 0u) {
+            float gM = uintBitsToFloat(0xff800000u);
+            for (uint w = 0u; w < 4u; ++w) {
+                if (shWarpL[w] > 0.0) gM = max(gM, shWarpM[w]);
+            }
+            float gL = 0.0;
+            float wScale[4];
+            for (uint w = 0u; w < 4u; ++w) {
+                if (shWarpL[w] > 0.0) {
+                    wScale[w] = exp(shWarpM[w] - gM);
+                    gL += shWarpL[w] * wScale[w];
+                } else {
+                    wScale[w] = 0.0;
+                }
+            }
+            float invL = (gL > 0.0) ? (1.0 / gL) : 0.0;
+            uint outOff = batch * qBatchStride + qHead * headDim;
+            for (uint d = lane; d < headDim; d += 32u) {
+                float total = 0.0;
+                for (uint w = 0u; w < 4u; ++w) total += shWarpAcc[w][d] * wScale[w];
+                wf4(outOff + d, total * invL);
+            }
+        }
+    }
+}
