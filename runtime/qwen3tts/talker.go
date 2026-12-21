@@ -687,10 +687,12 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		negPrompt    *BuiltPrompt
 		negLogits    []float32
 		nextEmbedNeg []float32
-		dualStepper  DualCacheStepper
-		hasDual      bool
-		posSnap      any
-		negSnap      any
+		dualStepper      DualCacheStepper
+		hasDual          bool
+		dualBatchStepper DualBatchStepper
+		hasDualBatch     bool
+		posSnap          any
+		negSnap          any
 	)
 	if useCFG {
 		negPrompt, err = BuildPrompt(cfg, &e.weights.Talker, e.tokenizer, PromptRequest{
@@ -710,6 +712,9 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 		}
 		dualStepper, hasDual = e.talker.(DualCacheStepper)
 		if hasDual {
+			if os.Getenv("EOS_Q3T_NO_DUAL_CFG") != "1" {
+				dualBatchStepper, hasDualBatch = e.talker.(DualBatchStepper)
+			}
 			defer func() {
 				_ = dualStepper.SetActiveCache(0)
 			}()
@@ -1184,11 +1189,6 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 			}
 		}
 
-		logits, pastHidden, err = e.talker.ForwardEmbeddings(nextEmbed, true)
-		if err != nil {
-			_ = finishWorker(true)
-			return allCodes, SynthesisStats{}, fmt.Errorf("talker step %d: %w", step, err)
-		}
 		if useCFG {
 			if step < negPrompt.TrailingLen {
 				tRow := negPrompt.TrailingText[step*H : (step+1)*H]
@@ -1200,45 +1200,61 @@ func (e *Engine) synthesizeStreamWithCodes(ctx context.Context, req SynthesisReq
 					nextEmbedNeg[d] += negPrompt.TTSPadEmbed[d]
 				}
 			}
-			if hasDual {
-				if err := dualStepper.SetActiveCache(1); err != nil {
-					_ = finishWorker(true)
-					return allCodes, SynthesisStats{}, err
-				}
-				negLogits, _, err = e.talker.ForwardEmbeddings(nextEmbedNeg, true)
-				if err != nil {
-					_ = finishWorker(true)
-					return allCodes, SynthesisStats{}, fmt.Errorf("talker cfg negative step %d: %w", step, err)
-				}
-				if err := dualStepper.SetActiveCache(0); err != nil {
-					_ = finishWorker(true)
-					return allCodes, SynthesisStats{}, err
-				}
-			} else {
-				closePrefixSnapshot(posSnap)
-				posSnap, err = e.talker.Snapshot()
-				if err != nil {
-					_ = finishWorker(true)
-					return allCodes, SynthesisStats{}, err
-				}
-				if err := e.talker.Restore(negSnap); err != nil {
-					_ = finishWorker(true)
-					return allCodes, SynthesisStats{}, err
-				}
-				negLogits, _, err = e.talker.ForwardEmbeddings(nextEmbedNeg, true)
-				if err != nil {
-					_ = finishWorker(true)
-					return allCodes, SynthesisStats{}, fmt.Errorf("talker cfg negative step %d: %w", step, err)
-				}
-				closePrefixSnapshot(negSnap)
-				negSnap, err = e.talker.Snapshot()
-				if err != nil {
-					_ = finishWorker(true)
-					return allCodes, SynthesisStats{}, err
-				}
-				if err := e.talker.Restore(posSnap); err != nil {
-					_ = finishWorker(true)
-					return allCodes, SynthesisStats{}, err
+		}
+
+		if useCFG && hasDualBatch {
+			logits, pastHidden, negLogits, _, err = dualBatchStepper.ForwardEmbeddingsDual(nextEmbed, nextEmbedNeg, true)
+			if err != nil {
+				_ = finishWorker(true)
+				return allCodes, SynthesisStats{}, fmt.Errorf("talker dual cfg step %d: %w", step, err)
+			}
+		} else {
+			logits, pastHidden, err = e.talker.ForwardEmbeddings(nextEmbed, true)
+			if err != nil {
+				_ = finishWorker(true)
+				return allCodes, SynthesisStats{}, fmt.Errorf("talker step %d: %w", step, err)
+			}
+			if useCFG {
+				if hasDual {
+					if err := dualStepper.SetActiveCache(1); err != nil {
+						_ = finishWorker(true)
+						return allCodes, SynthesisStats{}, err
+					}
+					negLogits, _, err = e.talker.ForwardEmbeddings(nextEmbedNeg, true)
+					if err != nil {
+						_ = finishWorker(true)
+						return allCodes, SynthesisStats{}, fmt.Errorf("talker cfg negative step %d: %w", step, err)
+					}
+					if err := dualStepper.SetActiveCache(0); err != nil {
+						_ = finishWorker(true)
+						return allCodes, SynthesisStats{}, err
+					}
+				} else {
+					closePrefixSnapshot(posSnap)
+					posSnap, err = e.talker.Snapshot()
+					if err != nil {
+						_ = finishWorker(true)
+						return allCodes, SynthesisStats{}, err
+					}
+					if err := e.talker.Restore(negSnap); err != nil {
+						_ = finishWorker(true)
+						return allCodes, SynthesisStats{}, err
+					}
+					negLogits, _, err = e.talker.ForwardEmbeddings(nextEmbedNeg, true)
+					if err != nil {
+						_ = finishWorker(true)
+						return allCodes, SynthesisStats{}, fmt.Errorf("talker cfg negative step %d: %w", step, err)
+					}
+					closePrefixSnapshot(negSnap)
+					negSnap, err = e.talker.Snapshot()
+					if err != nil {
+						_ = finishWorker(true)
+						return allCodes, SynthesisStats{}, err
+					}
+					if err := e.talker.Restore(posSnap); err != nil {
+						_ = finishWorker(true)
+						return allCodes, SynthesisStats{}, err
+					}
 				}
 			}
 		}

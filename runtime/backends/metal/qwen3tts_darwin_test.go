@@ -1639,3 +1639,288 @@ func TestQwen3TTSMetalMMAParityAndBench(t *testing.T) {
 		benchConv("CausalConv1d(384x384,k=7,d=1,T=9600)", 384, 384, 9600, 7, 1, false)
 	})
 }
+
+func TestQwen3TTSDecoderMetalDualCFGParityAndBench(t *testing.T) {
+	mkLin := func(rng *rand.Rand, rows, cols int, format string, gs int) Qwen3TTSDecoderLinear {
+		f32 := q3tMRand(rng, rows*cols, float32(1.0/math.Sqrt(float64(cols))))
+		switch format {
+		case "f32":
+			return Qwen3TTSDecoderLinear{Rows: rows, Cols: cols, Format: "f32", F32: f32}
+		case "q8":
+			gpr := (cols + gs - 1) / gs
+			q8 := make([]int8, rows*cols)
+			sc := make([]float32, rows*gpr)
+			for r := 0; r < rows; r++ {
+				for g := 0; g < gpr; g++ {
+					s0 := g * gs
+					s1 := min(s0+gs, cols)
+					var mx float32
+					for c := s0; c < s1; c++ {
+						if v := float32(math.Abs(float64(f32[r*cols+c]))); v > mx {
+							mx = v
+						}
+					}
+					scale := mx / 127.0
+					sc[r*gpr+g] = scale
+					inv := float32(0)
+					if scale > 0 {
+						inv = 1 / scale
+					}
+					for c := s0; c < s1; c++ {
+						q := int(math.Round(float64(f32[r*cols+c] * inv)))
+						if q > 127 {
+							q = 127
+						} else if q < -127 {
+							q = -127
+						}
+						q8[r*cols+c] = int8(q)
+					}
+				}
+			}
+			return Qwen3TTSDecoderLinear{Rows: rows, Cols: cols, Format: "q8", GroupSize: gs, Q8: q8, Scales: sc}
+		case "q4":
+			bpr := (cols + 1) >> 1
+			gpr := (cols + gs - 1) / gs
+			q4 := make([]byte, rows*bpr)
+			sc := make([]float32, rows*gpr)
+			for r := 0; r < rows; r++ {
+				for g := 0; g < gpr; g++ {
+					s0 := g * gs
+					s1 := min(s0+gs, cols)
+					var mx float32
+					for c := s0; c < s1; c++ {
+						if v := float32(math.Abs(float64(f32[r*cols+c]))); v > mx {
+							mx = v
+						}
+					}
+					scale := mx / 7.0
+					sc[r*gpr+g] = scale
+					inv := float32(0)
+					if scale > 0 {
+						inv = 1 / scale
+					}
+					for c := s0; c < s1; c++ {
+						q := int(math.Round(float64(f32[r*cols+c] * inv)))
+						if q > 7 {
+							q = 7
+						} else if q < -8 {
+							q = -8
+						}
+						nib := byte(q + 8)
+						bi := r*bpr + (c >> 1)
+						if (c & 1) == 0 {
+							q4[bi] = (q4[bi] & 0xF0) | (nib & 0x0F)
+						} else {
+							q4[bi] = (q4[bi] & 0x0F) | ((nib & 0x0F) << 4)
+						}
+					}
+				}
+			}
+			return Qwen3TTSDecoderLinear{Rows: rows, Cols: cols, Format: "q4", GroupSize: gs, Q4: q4, Scales: sc}
+		default:
+			t.Fatalf("unknown format %q", format)
+			return Qwen3TTSDecoderLinear{}
+		}
+	}
+
+	buildDec := func(cfg Qwen3TTSDecoderConfig, format string, gs int, seed int64) *Qwen3TTSDecoderMetal {
+		rng := rand.New(rand.NewSource(seed))
+		qDim := cfg.NumAttentionHeads * cfg.HeadDim
+		kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+		ones := func(n int) []float32 {
+			out := make([]float32, n)
+			for i := range out {
+				out[i] = 0.8 + 0.4*rng.Float32()
+			}
+			return out
+		}
+		layers := make([]Qwen3TTSDecoderLayerWeights, cfg.NumHiddenLayers)
+		for i := range layers {
+			layers[i] = Qwen3TTSDecoderLayerWeights{
+				InputLayernorm:         ones(cfg.HiddenSize),
+				QProj:                  mkLin(rng, qDim, cfg.HiddenSize, format, gs),
+				KProj:                  mkLin(rng, kvDim, cfg.HiddenSize, format, gs),
+				VProj:                  mkLin(rng, kvDim, cfg.HiddenSize, format, gs),
+				OProj:                  mkLin(rng, cfg.HiddenSize, qDim, format, gs),
+				QNorm:                  ones(cfg.HeadDim),
+				KNorm:                  ones(cfg.HeadDim),
+				PostAttentionLayernorm: ones(cfg.HiddenSize),
+				GateProj:               mkLin(rng, cfg.IntermediateSize, cfg.HiddenSize, format, gs),
+				UpProj:                 mkLin(rng, cfg.IntermediateSize, cfg.HiddenSize, format, gs),
+				DownProj:               mkLin(rng, cfg.HiddenSize, cfg.IntermediateSize, format, gs),
+			}
+		}
+		w := Qwen3TTSDecoderWeights{
+			Layers:    layers,
+			FinalNorm: ones(cfg.HiddenSize),
+			LMHead:    mkLin(rng, cfg.VocabSize, cfg.HiddenSize, format, gs),
+		}
+		dec, err := NewQwen3TTSDecoderMetal(cfg, w)
+		if err != nil {
+			t.Fatalf("NewQwen3TTSDecoderMetal(%s): %v", format, err)
+		}
+		return dec
+	}
+
+	// 1. Parity checks across q4, q8, f32 with asymmetric prefix lengths (pos0=19, pos1=11).
+	for _, fm := range []string{"f32", "q8", "q4"} {
+		t.Run("parity_"+fm, func(t *testing.T) {
+			cfg := Qwen3TTSDecoderConfig{
+				VocabSize:             1024,
+				HiddenSize:            512,
+				IntermediateSize:      1536,
+				NumHiddenLayers:       2,
+				NumAttentionHeads:     8,
+				NumKeyValueHeads:      4,
+				HeadDim:               64,
+				MaxPositionEmbeddings: 256,
+				RMSNormEps:            1e-6,
+				RopeTheta:             1e6,
+			}
+			dec := buildDec(cfg, fm, 64, 42)
+			defer dec.Close()
+
+			rng := rand.New(rand.NewSource(7))
+			pref0 := q3tMRand(rng, 19*cfg.HiddenSize, 0.15)
+			pref1 := q3tMRand(rng, 11*cfg.HiddenSize, 0.15)
+			e0 := q3tMRand(rng, cfg.HiddenSize, 0.15)
+			e1 := q3tMRand(rng, cfg.HiddenSize, 0.15)
+
+			// Serial reference.
+			if err := dec.SetActiveCache(0); err != nil {
+				t.Fatal(err)
+			}
+			dec.ResetCache(0)
+			if _, _, err := dec.ForwardEmbeddings(pref0, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := dec.SetActiveCache(1); err != nil {
+				t.Fatal(err)
+			}
+			dec.ResetCache(1)
+			if _, _, err := dec.ForwardEmbeddings(pref1, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := dec.SetActiveCache(0); err != nil {
+				t.Fatal(err)
+			}
+			rl0, rh0, err := dec.ForwardEmbeddings(e0, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := dec.SetActiveCache(1); err != nil {
+				t.Fatal(err)
+			}
+			rl1, rh1, err := dec.ForwardEmbeddings(e1, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Fused B=2 dual step.
+			dec.ResetCache(0)
+			dec.ResetCache(1)
+			if err := dec.SetActiveCache(0); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := dec.ForwardEmbeddings(pref0, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := dec.SetActiveCache(1); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := dec.ForwardEmbeddings(pref1, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := dec.SetActiveCache(0); err != nil {
+				t.Fatal(err)
+			}
+			dl0, dh0, dl1, dh1, err := dec.ForwardEmbeddingsDual(e0, e1, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			dL0, dH0 := q3tMMaxDiff(rl0, dl0), q3tMMaxDiff(rh0, dh0)
+			dL1, dH1 := q3tMMaxDiff(rl1, dl1), q3tMMaxDiff(rh1, dh1)
+			t.Logf("Metal Dual CFG parity [%s]: max_abs logits0=%.3e hidden0=%.3e logits1=%.3e hidden1=%.3e", fm, dL0, dH0, dL1, dH1)
+			if dL0 > 1e-4 || dH0 > 1e-4 || dL1 > 1e-4 || dH1 > 1e-4 {
+				t.Fatalf("Metal Dual CFG parity exceeded 1e-4: L0=%.3e H0=%.3e L1=%.3e H1=%.3e", dL0, dH0, dL1, dH1)
+			}
+		})
+	}
+
+	// 2. M4 Pro 28L Talker shape benchmark across q4, q8, f32.
+	for _, fm := range []string{"q4", "q8", "f32"} {
+		t.Run("bench28L_"+fm, func(t *testing.T) {
+			cfg := Qwen3TTSDecoderConfig{
+				VocabSize:             3072,
+				HiddenSize:            1024,
+				IntermediateSize:      3072,
+				NumHiddenLayers:       28,
+				NumAttentionHeads:     16,
+				NumKeyValueHeads:      8,
+				HeadDim:               128,
+				MaxPositionEmbeddings: 256,
+				RMSNormEps:            1e-6,
+				RopeTheta:             1e6,
+			}
+			dec := buildDec(cfg, fm, 64, 99)
+			defer dec.Close()
+			rng := rand.New(rand.NewSource(11))
+			pref := q3tMRand(rng, 32*cfg.HiddenSize, 0.1)
+			e0 := q3tMRand(rng, cfg.HiddenSize, 0.1)
+			e1 := q3tMRand(rng, cfg.HiddenSize, 0.1)
+
+			_ = dec.SetActiveCache(0)
+			dec.ResetCache(0)
+			_, _, _ = dec.ForwardEmbeddings(pref, false)
+			_ = dec.SetActiveCache(1)
+			dec.ResetCache(1)
+			_, _, _ = dec.ForwardEmbeddings(pref, false)
+
+			// Warmup
+			for i := 0; i < 3; i++ {
+				dec.mu.Lock()
+				dec.seqLen, dec.seqLenAlt = 32, 32
+				dec.mu.Unlock()
+				_ = dec.SetActiveCache(0)
+				_, _, _ = dec.ForwardEmbeddings(e0, true)
+				_ = dec.SetActiveCache(1)
+				_, _, _ = dec.ForwardEmbeddings(e1, true)
+				dec.mu.Lock()
+				dec.seqLen, dec.seqLenAlt = 32, 32
+				dec.mu.Unlock()
+				_, _, _, _, _ = dec.ForwardEmbeddingsDual(e0, e1, true)
+			}
+
+			const iters = 20
+			t0 := time.Now()
+			for i := 0; i < iters; i++ {
+				dec.mu.Lock()
+				dec.seqLen, dec.seqLenAlt = 32, 32
+				dec.mu.Unlock()
+				_ = dec.SetActiveCache(0)
+				if _, _, err := dec.ForwardEmbeddings(e0, true); err != nil {
+					t.Fatal(err)
+				}
+				_ = dec.SetActiveCache(1)
+				if _, _, err := dec.ForwardEmbeddings(e1, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			serialMs := float64(time.Since(t0).Microseconds()) / 1000.0 / float64(iters)
+
+			t1 := time.Now()
+			for i := 0; i < iters; i++ {
+				dec.mu.Lock()
+				dec.seqLen, dec.seqLenAlt = 32, 32
+				dec.mu.Unlock()
+				if _, _, _, _, err := dec.ForwardEmbeddingsDual(e0, e1, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dualMs := float64(time.Since(t1).Microseconds()) / 1000.0 / float64(iters)
+			t.Logf("[Metal 28L B=2 CFG] %s: 2x serial=%.3f ms, 1x fused_b2=%.3f ms, speedup=%.2fx",
+				fm, serialMs, dualMs, serialMs/dualMs)
+		})
+	}
+}
