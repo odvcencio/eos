@@ -442,6 +442,9 @@ func formatChatMessagesFull(msgs []chatMessage, reasoning string, tools []openAI
 			b.WriteString("<|eot|>")
 		case "user":
 			b.WriteString("<|start|>user<|message|>")
+			for range m.ImageURLs {
+				b.WriteString("<|image_start|><|patch|><|image_end|>")
+			}
 			b.WriteString(chatEscape.Replace(m.Content))
 			b.WriteString("<|eot|>")
 		case "tool":
@@ -495,6 +498,9 @@ func formatChatMessagesFull(msgs []chatMessage, reasoning string, tools []openAI
 			b.WriteString("<|start|>")
 			b.WriteString(roleEscape.Replace(chatEscape.Replace(role)))
 			b.WriteString("<|message|>")
+			for range m.ImageURLs {
+				b.WriteString("<|image_start|><|patch|><|image_end|>")
+			}
 			b.WriteString(chatEscape.Replace(m.Content))
 			b.WriteString("<|eot|>")
 		}
@@ -736,7 +742,9 @@ func newServeMuxAndBatcher(modelID string, eng GlimmerEngine, tok *eosruntime.HF
 			req.MaxTokens = 2048
 		}
 		var overrides map[int][]float32
-		var imgIDs []int
+		var imageEmbeds [][][]float32
+		imgTok := 200092
+		totalImgToks := 0
 		for _, m := range req.Messages {
 			for _, u := range m.ImageURLs {
 				vt, err := loadVision()
@@ -759,26 +767,38 @@ func newServeMuxAndBatcher(modelID string, eng GlimmerEngine, tok *eosruntime.HF
 					http.Error(w, "encode image: "+err.Error(), http.StatusInternalServerError)
 					return
 				}
-				if overrides == nil {
-					overrides = make(map[int][]float32, len(embeds))
+				if vt.Config.ImageTokenID > 0 {
+					imgTok = vt.Config.ImageTokenID
 				}
-				imgTok := vt.Config.ImageTokenID
-				if imgTok <= 0 {
-					imgTok = 200092
-				}
-				for _, emb := range embeds {
-					overrides[1+len(imgIDs)] = emb
-					imgIDs = append(imgIDs, imgTok)
-				}
+				imageEmbeds = append(imageEmbeds, embeds)
+				totalImgToks += len(embeds)
 			}
 		}
 		text := formatChatMessagesFull(req.Messages, effort, req.Tools, tc, req.ResponseFormat)
 		enc := tok.Encode(text)
-		promptIDs := make([]int, 0, len(enc)+1+len(imgIDs))
+		promptIDs := make([]int, 0, len(enc)+1+totalImgToks)
 		promptIDs = append(promptIDs, glimmerBOS)
-		promptIDs = append(promptIDs, imgIDs...)
+		if len(imageEmbeds) > 0 {
+			overrides = make(map[int][]float32, totalImgToks)
+		}
+		nextImg := 0
 		for _, id := range enc {
+			if int(id) == imgTok && nextImg < len(imageEmbeds) {
+				for _, emb := range imageEmbeds[nextImg] {
+					overrides[len(promptIDs)] = emb
+					promptIDs = append(promptIDs, imgTok)
+				}
+				nextImg++
+				continue
+			}
 			promptIDs = append(promptIDs, int(id))
+		}
+		for nextImg < len(imageEmbeds) {
+			for _, emb := range imageEmbeds[nextImg] {
+				overrides[len(promptIDs)] = emb
+				promptIDs = append(promptIDs, imgTok)
+			}
+			nextImg++
 		}
 		created := time.Now().Unix()
 		reqCtx, cancelReq := context.WithCancel(r.Context())

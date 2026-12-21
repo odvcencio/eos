@@ -93,6 +93,44 @@ func TestChatMessageMultimodalUnmarshal(t *testing.T) {
 	}
 }
 
+func TestFormatChatMessagesFullPlacesImageTokensInUserTurn(t *testing.T) {
+	msgs := []chatMessage{
+		{Role: "system", Content: "Be concise."},
+		{Role: "user", Content: "What is this?", ImageURLs: []string{"data:image/png;base64,AA==", "data:image/png;base64,BB=="}},
+	}
+	rendered := formatChatMessagesFull(msgs, "off", nil, toolChoiceSpec{mode: "none"}, nil)
+	want := "<|start|>user<|message|><|image_start|><|patch|><|image_end|><|image_start|><|patch|><|image_end|>What is this?<|eot|>"
+	if !strings.Contains(rendered, want) {
+		t.Fatalf("rendered prompt missing image wrapper:\nwant substring: %s\ngot: %s", want, rendered)
+	}
+	if strings.Index(rendered, "Be concise.") > strings.Index(rendered, "<|image_start|>") {
+		t.Fatalf("system prefix must precede image tokens: %s", rendered)
+	}
+}
+
+func TestBatcherSkipsSingleSpecWhenOverridesPresent(t *testing.T) {
+	eng := &mockBatchEngine{maxSlots: 2}
+	b := newServeBatcherWithDrafter(eng, 2, mockDrafter{})
+	defer b.close()
+	res := b.submit(&batchRequest{
+		promptIDs:   []int{1, 200092, 2},
+		overrides:   map[int][]float32{1: {0.1, 0.2}},
+		maxTokens:   2,
+		temperature: 0,
+	})
+	if res.err != nil {
+		t.Fatalf("submit failed: %v", res.err)
+	}
+	if len(res.tokens) == 0 {
+		t.Fatalf("expected generated tokens")
+	}
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if eng.genCall != 0 || eng.stepCall == 0 {
+		t.Fatalf("expected multimodal request with overrides to bypass single-spec Generate; got genCall=%d stepCall=%d", eng.genCall, eng.stepCall)
+	}
+}
+
 func TestServeContinuousBatchingConcurrent(t *testing.T) {
 	eng := &mockBatchEngine{maxSlots: 4}
 	// Minimal mock tokenizer built via test helper or empty vocab? Load real dir if present else skip.

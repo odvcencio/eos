@@ -4900,6 +4900,42 @@ func (e *MetalEngine) CommitMultiSlotDraft(slot, newSeqLen int) {
 	flush()
 }
 
+func (e *MetalEngine) preloadOverridesLocked(toks []int, baseOff int, overrides map[int][]float32) (bool, error) {
+	if len(overrides) == 0 {
+		return false, nil
+	}
+	hasOv := false
+	for i := range toks {
+		if _, ok := overrides[baseOff+i]; ok {
+			hasOv = true
+			break
+		}
+	}
+	if !hasOv {
+		return false, nil
+	}
+	h := e.cfg.TextConfig.HiddenSize
+	xHost := make([]float32, len(toks)*h)
+	for i, tid := range toks {
+		if ov, ok := overrides[baseOff+i]; ok {
+			if len(ov) != h {
+				return false, fmt.Errorf("Metal embedding override at %d has len %d != %d", baseOff+i, len(ov), h)
+			}
+			copy(xHost[i*h:(i+1)*h], ov)
+		} else {
+			codes := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.codes), tid*(h/2))), h/2)
+			scales := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.scales), tid*(h/16))), h/16)
+			row, derr := DequantNVFP4(codes, scales, float32(e.eng.embed.scale2), 1, h)
+			if derr != nil {
+				return false, derr
+			}
+			copy(xHost[i*h:(i+1)*h], row)
+		}
+	}
+	C.gm_preload_bx(e.eng, (*C.float)(&xHost[0]), C.int(len(toks)))
+	return true, nil
+}
+
 // PrefillSlotReuse prefills promptIDs into disjoint KV partition `slot`, skipping
 // the first `reuse` tokens when they are safely resident in the slot's KV cache.
 func (e *MetalEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, overrides map[int][]float32) (int, error) {
@@ -4967,36 +5003,8 @@ func (e *MetalEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, ove
 		for i := 0; i < batchLen; i++ {
 			cTokens[i] = C.int(promptIDs[off+i])
 		}
-		if len(overrides) > 0 {
-			hasOv := false
-			for i := 0; i < batchLen; i++ {
-				if _, ok := overrides[off+i]; ok {
-					hasOv = true
-					break
-				}
-			}
-			if hasOv {
-				h := e.cfg.TextConfig.HiddenSize
-				xHost := make([]float32, batchLen*h)
-				for i := 0; i < batchLen; i++ {
-					if ov, ok := overrides[off+i]; ok {
-						if len(ov) != h {
-							return 0, fmt.Errorf("Metal embedding override at %d has len %d != %d", off+i, len(ov), h)
-						}
-						copy(xHost[i*h:(i+1)*h], ov)
-					} else {
-						tid := promptIDs[off+i]
-						codes := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.codes), tid*(h/2))), h/2)
-						scales := unsafe.Slice((*byte)(unsafe.Add(C.gm_contents(e.eng.embed.scales), tid*(h/16))), h/16)
-						row, derr := DequantNVFP4(codes, scales, float32(e.eng.embed.scale2), 1, h)
-						if derr != nil {
-							return 0, derr
-						}
-						copy(xHost[i*h:(i+1)*h], row)
-					}
-				}
-				C.gm_preload_bx(e.eng, (*C.float)(&xHost[0]), C.int(batchLen))
-			}
+		if _, err := e.preloadOverridesLocked(promptIDs[off:off+batchLen], off, overrides); err != nil {
+			return 0, err
 		}
 		hl := C.int(0)
 		if isLast {
@@ -5923,7 +5931,11 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		} else {
 			e.eng.captureTaps = 0
 		}
-		if batchLen == 1 && isLast {
+		hasOv, err := e.preloadOverridesLocked(promptIDs[off:off+batchLen], off, opts.EmbeddingOverrides)
+		if err != nil {
+			return nil, e.stats, err
+		}
+		if batchLen == 1 && isLast && !hasOv {
 			for i := 0; i < batchLen; i++ {
 				tok, err := stepOne(promptIDs[off+i])
 				if err != nil {

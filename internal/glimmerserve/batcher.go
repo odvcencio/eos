@@ -586,7 +586,7 @@ func (s *serveBatcher) loop() {
 		// and no concurrent slots are active, route through speculative Generate
 		// while it fits within the engine's single-sequence ring cap; longer prompts
 		// use a warm serving slot so ring slack preserves multi-turn prefix reuse.
-		useSingleSpec := len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0 && pending[0].constraint == nil
+		useSingleSpec := len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0 && pending[0].constraint == nil && len(pending[0].overrides) == 0
 		if useSingleSpec && s.slotPrefixes != nil && len(pending[0].overrides) == 0 && len(freeSlots) > 0 {
 			syncCaps()
 			if best, reuse := s.slotPrefixes.AcquireBestSlot(freeSlots, pending[0].promptIDs); best >= 0 && reuse >= 64 {
