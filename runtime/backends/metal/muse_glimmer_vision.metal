@@ -42,8 +42,12 @@ inline float vis_decode_e2m1(uint n) {
 }
 
 inline float vis_gelu(float x) {
-    float a = clamp(0.7978845608028654f * (x + 0.044715f * x * x * x), -20.0f, 20.0f);
-    return 0.5f * x * (1.0f + precise::tanh(a));
+    float z = x * 0.7071067811865475f;
+    float az = fabs(z);
+    float t = 1.0f / (1.0f + 0.3275911f * az);
+    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t) * exp(-az * az);
+    float e = (z >= 0.0f) ? y : -y;
+    return 0.5f * x * (1.0f + e);
 }
 
 kernel void vision_add_pos_f32(
@@ -57,14 +61,99 @@ kernel void vision_add_pos_f32(
 {
     int gridH = dims.x, gridW = dims.y, peH = dims.z, peW = dims.w;
     int p = int(tg);
-    int gy = p / gridW;
-    int gx = p - gy * gridW;
-    int sy = (gy * peH) / gridH;
-    int sx = (gx * peW) / gridW;
-    device const float* src = posTable + ulong(sy * peW + sx) * ulong(H);
+    int row = p / gridH;
+    int col = p % gridH;
+    float srcY = (float(row) + 0.5f) * float(peH) / float(gridW) - 0.5f;
+    float srcX = (float(col) + 0.5f) * float(peW) / float(gridH) - 0.5f;
+    float fy = floor(srcY);
+    float fx = floor(srcX);
+    float wy1 = srcY - fy;
+    float wy0 = 1.0f - wy1;
+    float wx1 = srcX - fx;
+    float wx0 = 1.0f - wx1;
+    int iy0 = int(fy);
+    int ix0 = int(fx);
     device float* dst = x + ulong(p) * ulong(H);
     for (int d = int(tid); d < H; d += int(nthreads)) {
-        dst[d] += src[d];
+        float acc = 0.0f;
+        for (int dy = 0; dy < 2; ++dy) {
+            int iy = iy0 + dy;
+            if (iy < 0 || iy >= peH) continue;
+            float wy = (dy == 0) ? wy0 : wy1;
+            for (int dx = 0; dx < 2; ++dx) {
+                int ix = ix0 + dx;
+                if (ix < 0 || ix >= peW) continue;
+                float wx = (dx == 0) ? wx0 : wx1;
+                acc = fma(posTable[ulong(iy * peW + ix) * ulong(H) + ulong(d)], wy * wx, acc);
+            }
+        }
+        dst[d] += acc;
+    }
+}
+
+kernel void vision_rope_2d_f32(
+    device float* q [[buffer(0)]],
+    device float* k [[buffer(1)]],
+    constant int4& dims [[buffer(2)]], // gridH, gridW, nHeads, headDim
+    constant float& theta [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    int gridW = dims.y, nHeads = dims.z, headDim = dims.w;
+    int halfHD = headDim >> 1;
+    int i = int(tid);
+    if (i >= halfHD) return;
+    int qtrHD = headDim >> 2;
+    int p = int(tg.x);
+    int h = int(tg.y);
+    int gy = p / gridW;
+    int gx = p - gy * gridW;
+    float pos = (i < qtrHD) ? float(gx + 1) : float(gy + 1);
+    int fi = (i < qtrHD) ? i : (i - qtrHD);
+    float invF = 1.0f / pow(theta, float(2 * fi) / float(halfHD));
+    float angle = pos * invF;
+    float c = cos(angle);
+    float s = sin(angle);
+    ulong base = (ulong(p) * ulong(nHeads) + ulong(h)) * ulong(headDim);
+    float q0 = q[base + ulong(i)], q1 = q[base + ulong(i + halfHD)];
+    q[base + ulong(i)] = q0 * c - q1 * s;
+    q[base + ulong(i + halfHD)] = q1 * c + q0 * s;
+    float k0 = k[base + ulong(i)], k1 = k[base + ulong(i + halfHD)];
+    k[base + ulong(i)] = k0 * c - k1 * s;
+    k[base + ulong(i + halfHD)] = k1 * c + k0 * s;
+}
+
+kernel void vision_rmsnorm_unit_f32(
+    device float* x [[buffer(0)]],
+    constant int& H [[buffer(1)]],
+    constant float& eps [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint nthreads [[threads_per_threadgroup]])
+{
+    threadgroup float sWarp[8];
+    threadgroup float sInv;
+    device float* xr = x + ulong(tg) * ulong(H);
+    float sum = 0.0f;
+    for (int i = int(tid); i < H; i += int(nthreads)) {
+        float v = xr[i];
+        sum = fma(v, v, sum);
+    }
+    sum = simd_sum(sum);
+    if (simd_lane == 0) sWarp[simd_id] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0) {
+        uint nWarps = nthreads >> 5;
+        float v = (simd_lane < nWarps) ? sWarp[simd_lane] : 0.0f;
+        v = simd_sum(v);
+        if (simd_lane == 0) sInv = rsqrt(v / float(H) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sInv;
+    for (int i = int(tid); i < H; i += int(nthreads)) {
+        xr[i] *= inv;
     }
 }
 
@@ -146,16 +235,16 @@ kernel void vision_merge_2d_f32(
     int mergedIdx = int(tg);
     int my = mergedIdx / mW;
     int mx = mergedIdx - my * mW;
-    int mergeDim = ms * ms * H;
+    int mergeFactor = ms * ms;
+    int mergeDim = mergeFactor * H;
     device float* dst = out + ulong(mergedIdx) * ulong(mergeDim);
-    int idx = 0;
     for (int dy = 0; dy < ms; ++dy) {
         for (int dx = 0; dx < ms; ++dx) {
+            int sub = dy * ms + dx;
             device const float* src = x + ulong((my * ms + dy) * gridW + (mx * ms + dx)) * ulong(H);
             for (int d = int(tid); d < H; d += int(nthreads)) {
-                dst[idx + d] = src[d];
+                dst[ulong(d) * ulong(mergeFactor) + ulong(sub)] = src[d];
             }
-            idx += H;
         }
     }
 }

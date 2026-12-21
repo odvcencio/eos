@@ -252,6 +252,8 @@ type RealVisionTower struct {
 	headDim     int
 	outHidden   int
 	layerNormEp float32
+	ropeTheta   float32
+	rmsNormEps  float32
 	accel       visionAccelerator
 }
 
@@ -276,6 +278,14 @@ func LoadVisionTowerFromDir(modelDir string) (*RealVisionTower, error) {
 	if eps <= 0 {
 		eps = 1e-5
 	}
+	ropeTheta := float32(vc.RopeParameters.RopeTheta)
+	if ropeTheta <= 0 {
+		ropeTheta = 10000.0
+	}
+	rmsNormEps := float32(cfg.TextConfig.RMSNormEps)
+	if rmsNormEps <= 0 {
+		rmsNormEps = 1e-5
+	}
 	vt := &RealVisionTower{
 		Config:      cfg,
 		hidden:      vc.HiddenSize,
@@ -284,6 +294,8 @@ func LoadVisionTowerFromDir(modelDir string) (*RealVisionTower, error) {
 		headDim:     vc.HiddenSize / vc.NumAttentionHeads,
 		outHidden:   cfg.TextConfig.HiddenSize,
 		layerNormEp: eps,
+		ropeTheta:   ropeTheta,
+		rmsNormEps:  rmsNormEps,
 		layers:      make([]realVisionLayer, vc.NumHiddenLayers),
 	}
 	if vt.patchW, err = readRealLinear(store, "model.vision_tower.patch_embedder.patch_embedding", false); err != nil {
@@ -451,9 +463,10 @@ func PreprocessImageBytes(data []byte, vc VisionConfig, maxDim int) (patches []f
 					bf32 := float32(b)/32767.5 - 1.0
 					spatial := py*ps + px
 					for t := 0; t < pt; t++ {
-						patches[pBase+(0*pt+t)*ps*ps+spatial] = rf32
-						patches[pBase+(1*pt+t)*ps*ps+spatial] = gf32
-						patches[pBase+(2*pt+t)*ps*ps+spatial] = bf32
+						// HF MuseGlimmerImageProcessor patchifies as (temporal, channel, ps, ps).
+						patches[pBase+(t*3+0)*ps*ps+spatial] = rf32
+						patches[pBase+(t*3+1)*ps*ps+spatial] = gf32
+						patches[pBase+(t*3+2)*ps*ps+spatial] = bf32
 					}
 				}
 			}
@@ -481,8 +494,7 @@ func layerNormRow(x, w, b, out []float32, eps float32) {
 }
 
 func geluApprox(x float32) float32 {
-	xf := float64(x)
-	return float32(0.5 * xf * (1.0 + math.Tanh(math.Sqrt(2.0/math.Pi)*(xf+0.044715*xf*xf*xf))))
+	return float32(0.5 * float64(x) * (1.0 + math.Erf(float64(x)*0.7071067811865475)))
 }
 
 // EncodeImage runs the real 50-layer Muse Glimmer vision tower + 2x2 merge +
@@ -515,21 +527,48 @@ func (v *RealVisionTower) EncodeImageCPU(patches []float32, gridH, gridW int) ([
 	x := make([]float32, nP*H)
 	v.patchW.matmul(patches, nP, x)
 
-	// Add 2D position embedding (bilinearly sampled from pos_emb_height x pos_emb_width table).
+	// Add 2D position embedding (bilinear align_corners=False, padding="zeros", matching HF grid_thw[:, [0, 2, 1]]).
 	peH := v.Config.VisionConfig.PosEmbHeight
 	peW := v.Config.VisionConfig.PosEmbWidth
 	if peH <= 0 || peW <= 0 || len(v.posTable) != peH*peW*H {
 		peH, peW = 32, 32
 	}
 	if len(v.posTable) == peH*peW*H {
-		for gy := 0; gy < gridH; gy++ {
-			sy := (gy * peH) / gridH
-			for gx := 0; gx < gridW; gx++ {
-				sx := (gx * peW) / gridW
-				pOff := (gy*gridW + gx) * H
-				tOff := (sy*peW + sx) * H
-				for d := 0; d < H; d++ {
-					x[pOff+d] += v.posTable[tOff+d]
+		for p := 0; p < nP; p++ {
+			row := p / gridH
+			col := p % gridH
+			srcY := (float64(row)+0.5)*float64(peH)/float64(gridW) - 0.5
+			srcX := (float64(col)+0.5)*float64(peW)/float64(gridH) - 0.5
+			fy := math.Floor(srcY)
+			fx := math.Floor(srcX)
+			wy1 := srcY - fy
+			wy0 := 1.0 - wy1
+			wx1 := srcX - fx
+			wx0 := 1.0 - wx1
+			pOff := p * H
+			for dy := 0; dy < 2; dy++ {
+				iy := int(fy) + dy
+				if iy < 0 || iy >= peH {
+					continue
+				}
+				wy := wy0
+				if dy == 1 {
+					wy = wy1
+				}
+				for dx := 0; dx < 2; dx++ {
+					ix := int(fx) + dx
+					if ix < 0 || ix >= peW {
+						continue
+					}
+					wx := wx0
+					if dx == 1 {
+						wx = wx1
+					}
+					w := float32(wy * wx)
+					tOff := (iy*peW + ix) * H
+					for d := 0; d < H; d++ {
+						x[pOff+d] += v.posTable[tOff+d] * w
+					}
 				}
 			}
 		}
@@ -549,6 +588,18 @@ func (v *RealVisionTower) EncodeImageCPU(patches []float32, gridH, gridW int) ([
 	scores := make([]float32, nP)
 	scale := float32(1.0 / math.Sqrt(float64(v.headDim)))
 
+	// Precompute 2D axial RoPE inverse frequencies (spatial_dim = headDim/2, position_ids = (gx+1, gy+1)).
+	halfHD := v.headDim / 2
+	qtrHD := v.headDim / 4
+	theta := float64(v.ropeTheta)
+	if theta <= 0 {
+		theta = 10000.0
+	}
+	invFreq := make([]float64, qtrHD)
+	for k := 0; k < qtrHD; k++ {
+		invFreq[k] = 1.0 / math.Pow(theta, float64(2*k)/float64(halfHD))
+	}
+
 	for li := range v.layers {
 		ly := &v.layers[li]
 		for p := 0; p < nP; p++ {
@@ -557,6 +608,33 @@ func (v *RealVisionTower) EncodeImageCPU(patches []float32, gridH, gridW int) ([
 		ly.q.matmul(norm, nP, q)
 		ly.k.matmul(norm, nP, k)
 		ly.v.matmul(norm, nP, val)
+
+		// Apply 2D axial RoPE to Q and K.
+		for p := 0; p < nP; p++ {
+			gy := p / gridW
+			gx := p - gy*gridW
+			posX := float64(gx + 1)
+			posY := float64(gy + 1)
+			for h := 0; h < v.nHeads; h++ {
+				base := p*H + h*v.headDim
+				for i := 0; i < halfHD; i++ {
+					var angle float64
+					if i < qtrHD {
+						angle = posX * invFreq[i]
+					} else {
+						angle = posY * invFreq[i-qtrHD]
+					}
+					c := float32(math.Cos(angle))
+					s := float32(math.Sin(angle))
+					q0, q1 := q[base+i], q[base+i+halfHD]
+					q[base+i] = q0*c - q1*s
+					q[base+i+halfHD] = q1*c + q0*s
+					k0, k1 := k[base+i], k[base+i+halfHD]
+					k[base+i] = k0*c - k1*s
+					k[base+i+halfHD] = k1*c + k0*s
+				}
+			}
+		}
 
 		for h := 0; h < v.nHeads; h++ {
 			hOff := h * v.headDim
@@ -613,27 +691,29 @@ func (v *RealVisionTower) EncodeImageCPU(patches []float32, gridH, gridW int) ([
 		layerNormRow(x[p*H:(p+1)*H], v.lnPostW, v.lnPostB, x[p*H:(p+1)*H], v.layerNormEp)
 	}
 
-	// 2x2 spatial patch merge -> [nMerged, ms*ms*H].
+	// 2x2 spatial pixel_shuffle merge -> [nMerged, H*ms*ms] (channel-major).
 	mH := gridH / ms
 	mW := gridW / ms
 	nMerged := mH * mW
-	mergeDim := ms * ms * H
+	mergeFactor := ms * ms
+	mergeDim := mergeFactor * H
 	merged := make([]float32, nMerged*mergeDim)
 	for my := 0; my < mH; my++ {
 		for mx := 0; mx < mW; mx++ {
 			dst := merged[(my*mW+mx)*mergeDim:]
-			idx := 0
 			for dy := 0; dy < ms; dy++ {
 				for dx := 0; dx < ms; dx++ {
+					sub := dy*ms + dx
 					src := x[((my*ms+dy)*gridW+(mx*ms+dx))*H:]
-					copy(dst[idx:idx+H], src[:H])
-					idx += H
+					for d := 0; d < H; d++ {
+						dst[d*mergeFactor+sub] = src[d]
+					}
 				}
 			}
 		}
 	}
 
-	// vision_adapter.fc1 -> GELU -> vision_adapter.fc2 -> vision_projection.
+	// vision_adapter.fc1 -> GELU -> vision_adapter.fc2 -> vision_projection -> perception_emb_norm.
 	a1 := make([]float32, nMerged*v.adapterFC1.rows)
 	v.adapterFC1.matmul(merged, nMerged, a1)
 	for i := range a1 {
@@ -646,6 +726,23 @@ func (v *RealVisionTower) EncodeImageCPU(patches []float32, gridH, gridW int) ([
 	}
 	proj := make([]float32, nMerged*v.projection.rows)
 	v.projection.matmul(a2, nMerged, proj)
+	outRows := v.projection.rows
+	rmsEps := v.rmsNormEps
+	if rmsEps <= 0 {
+		rmsEps = 1e-5
+	}
+	for r := 0; r < nMerged; r++ {
+		row := proj[r*outRows : (r+1)*outRows]
+		var sumSq float64
+		for _, val := range row {
+			vf := float64(val)
+			sumSq += vf * vf
+		}
+		inv := float32(math.Pow(sumSq/float64(outRows)+float64(rmsEps), -0.5))
+		for d := range row {
+			row[d] *= inv
+		}
+	}
 
 	out := make([][]float32, nMerged)
 	for i := 0; i < nMerged; i++ {

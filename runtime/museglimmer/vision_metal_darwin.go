@@ -41,7 +41,7 @@ typedef struct {
 typedef struct {
     void* dev;
     void* queue;
-    void *pAddPos, *pLN, *pAdd, *pMerge, *pMHA;
+    void *pAddPos, *pRoPE2D, *pLN, *pRMSNormUnit, *pAdd, *pMerge, *pMHA;
     void *pBF16MMA, *pMXFP8MMA, *pNVFP4MMA;
     void *pBF16MMAF32, *pMXFP8MMAF32, *pNVFP4MMAF32;
     void *pBF16F32, *pMXFP8F32, *pNVFP4F32;
@@ -50,7 +50,7 @@ typedef struct {
     void *posTable, *lnPreW, *lnPreB, *lnPostW, *lnPostB;
     mv_layer* layers;
     int32_t nLayers, hidden, inter, nHeads, headDim, peH, peW;
-    float eps;
+    float eps, ropeTheta, rmsNormEps;
     int32_t useMMA;
 
     int32_t capNP, capMerged;
@@ -137,7 +137,7 @@ static void mv_destroy(mv_ctx* c) {
             }
             free(c->layers);
         }
-        mv_rel(c->pAddPos); mv_rel(c->pLN); mv_rel(c->pAdd); mv_rel(c->pMerge); mv_rel(c->pMHA);
+        mv_rel(c->pAddPos); mv_rel(c->pRoPE2D); mv_rel(c->pLN); mv_rel(c->pRMSNormUnit); mv_rel(c->pAdd); mv_rel(c->pMerge); mv_rel(c->pMHA);
         mv_rel(c->pBF16MMA); mv_rel(c->pMXFP8MMA); mv_rel(c->pNVFP4MMA);
         mv_rel(c->pBF16MMAF32); mv_rel(c->pMXFP8MMAF32); mv_rel(c->pNVFP4MMAF32);
         mv_rel(c->pBF16F32); mv_rel(c->pMXFP8F32); mv_rel(c->pNVFP4F32);
@@ -149,7 +149,7 @@ static void mv_destroy(mv_ctx* c) {
 
 static mv_ctx* mv_create(const char* mslSrc, int32_t nLayers, int32_t hidden, int32_t inter,
                          int32_t nHeads, int32_t headDim, int32_t peH, int32_t peW,
-                         float eps, int32_t useMMA, char** errOut) {
+                         float eps, float ropeTheta, float rmsNormEps, int32_t useMMA, char** errOut) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
@@ -179,11 +179,15 @@ static mv_ctx* mv_create(const char* mslSrc, int32_t nLayers, int32_t hidden, in
         c->peH = peH;
         c->peW = peW;
         c->eps = eps;
+        c->ropeTheta = (ropeTheta > 0.0f) ? ropeTheta : 10000.0f;
+        c->rmsNormEps = (rmsNormEps > 0.0f) ? rmsNormEps : 1e-5f;
         c->useMMA = useMMA;
         c->layers = (mv_layer*)calloc((size_t)nLayers, sizeof(mv_layer));
 
-        if (!(c->pAddPos   = mv_make_pipe(dev, lib, "vision_add_pos_f32", errOut)) ||
-            !(c->pLN       = mv_make_pipe(dev, lib, "vision_layernorm_f32", errOut)) ||
+        if (!(c->pAddPos      = mv_make_pipe(dev, lib, "vision_add_pos_f32", errOut)) ||
+            !(c->pRoPE2D      = mv_make_pipe(dev, lib, "vision_rope_2d_f32", errOut)) ||
+            !(c->pLN          = mv_make_pipe(dev, lib, "vision_layernorm_f32", errOut)) ||
+            !(c->pRMSNormUnit = mv_make_pipe(dev, lib, "vision_rmsnorm_unit_f32", errOut)) ||
             !(c->pAdd      = mv_make_pipe(dev, lib, "vision_add_f32", errOut)) ||
             !(c->pMerge    = mv_make_pipe(dev, lib, "vision_merge_2d_f32", errOut)) ||
             !(c->pMHA      = mv_make_pipe(dev, lib, "vision_mha_f32", errOut)) ||
@@ -368,6 +372,16 @@ static int mv_encode(mv_ctx* c, const float* patches, int32_t gridH, int32_t gri
             mv_enc_ln(enc, c, c->dX, ly->norm1W, ly->norm1B, c->dNorm, nP);
             mv_enc_linear(enc, c, &ly->q, c->dNorm, c->dQ, nP, 0);
             mv_enc_linear(enc, c, &ly->k, c->dNorm, c->dK, nP, 0);
+            {
+                int32_t rDims[4] = {gridH, gridW, c->nHeads, c->headDim};
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pRoPE2D];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dQ offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dK offset:0 atIndex:1];
+                [enc setBytes:rDims length:sizeof(rDims) atIndex:2];
+                [enc setBytes:&c->ropeTheta length:sizeof(float) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nP, (NSUInteger)c->nHeads, 1)
+                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(c->headDim / 2), 1, 1)];
+            }
             mv_enc_linear(enc, c, &ly->v, c->dNorm, c->dV, nP, 0);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pMHA];
@@ -400,6 +414,14 @@ static int mv_encode(mv_ctx* c, const float* patches, int32_t gridH, int32_t gri
         mv_enc_linear(enc, c, &c->adapterFC1, c->dMerged, c->dA1, nMerged, 1);
         mv_enc_linear(enc, c, &c->adapterFC2, c->dA1, c->dA2, nMerged, 1);
         mv_enc_linear(enc, c, &c->projection, c->dA2, c->dOut, nMerged, 0);
+        {
+            int32_t outH = c->projection.rows;
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pRMSNormUnit];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dOut offset:0 atIndex:0];
+            [enc setBytes:&outH length:sizeof(int32_t) atIndex:1];
+            [enc setBytes:&c->rmsNormEps length:sizeof(float) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nMerged, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         [enc endEncoding];
         [cb commit];
@@ -510,7 +532,7 @@ func newVisionMetalAccel(v *RealVisionTower, mmaMode int) (*visionMetalAccel, er
 	var cErr *C.char
 	ctx := C.mv_create(cSrc, C.int32_t(len(v.layers)), C.int32_t(v.hidden), C.int32_t(v.inter),
 		C.int32_t(v.nHeads), C.int32_t(v.headDim), C.int32_t(peH), C.int32_t(peW),
-		C.float(v.layerNormEp), mmaFlag, &cErr)
+		C.float(v.layerNormEp), C.float(v.ropeTheta), C.float(v.rmsNormEps), mmaFlag, &cErr)
 	if ctx == nil {
 		msg := "unknown error"
 		if cErr != nil {

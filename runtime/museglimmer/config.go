@@ -53,6 +53,10 @@ type VisionConfig struct {
 	PosEmbWidth           int      `json:"pos_emb_width"`
 	UseIJPosEncoding      bool     `json:"use_ij_pos_encoding"`
 	VideoCompressionRatio int      `json:"video_compression_ratio"`
+	RopeParameters        struct {
+		RopeTheta float64 `json:"rope_theta"`
+		RopeType  string  `json:"rope_type"`
+	} `json:"rope_parameters,omitempty"`
 }
 type QuantizationConfig struct {
 	QuantMethod     string                      `json:"quant_method"`

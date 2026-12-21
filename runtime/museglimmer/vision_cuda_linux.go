@@ -59,7 +59,7 @@ __device__ __forceinline__ float vis_decode_e2m1(unsigned int n) {
 }
 
 __device__ __forceinline__ float vis_gelu(float x) {
-    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
 }
 
 extern "C" __global__ void vision_add_pos_f32(
@@ -68,15 +68,92 @@ extern "C" __global__ void vision_add_pos_f32(
     int gridH, int gridW, int peH, int peW, int H)
 {
     int p = blockIdx.x;
-    int gy = p / gridW;
-    int gx = p - gy * gridW;
-    int sy = (gy * peH) / gridH;
-    int sx = (gx * peW) / gridW;
-    const float* src = posTable + (size_t)(sy * peW + sx) * H;
+    int row = p / gridH;
+    int col = p % gridH;
+    float srcY = (float(row) + 0.5f) * float(peH) / float(gridW) - 0.5f;
+    float srcX = (float(col) + 0.5f) * float(peW) / float(gridH) - 0.5f;
+    float fy = floorf(srcY);
+    float fx = floorf(srcX);
+    float wy1 = srcY - fy;
+    float wy0 = 1.0f - wy1;
+    float wx1 = srcX - fx;
+    float wx0 = 1.0f - wx1;
+    int iy0 = (int)fy;
+    int ix0 = (int)fx;
     float* dst = x + (size_t)p * H;
     for (int d = threadIdx.x; d < H; d += blockDim.x) {
-        dst[d] += src[d];
+        float acc = 0.0f;
+        for (int dy = 0; dy < 2; ++dy) {
+            int iy = iy0 + dy;
+            if (iy < 0 || iy >= peH) continue;
+            float wy = (dy == 0) ? wy0 : wy1;
+            for (int dx = 0; dx < 2; ++dx) {
+                int ix = ix0 + dx;
+                if (ix < 0 || ix >= peW) continue;
+                float wx = (dx == 0) ? wx0 : wx1;
+                acc = fmaf(posTable[(size_t)(iy * peW + ix) * H + d], wy * wx, acc);
+            }
+        }
+        dst[d] += acc;
     }
+}
+
+extern "C" __global__ void vision_rope_2d_f32(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    int gridH, int gridW, int nHeads, int headDim, float theta)
+{
+    int p = blockIdx.x;
+    int h = blockIdx.y;
+    int i = threadIdx.x;
+    int halfHD = headDim >> 1;
+    if (i >= halfHD) return;
+    int qtrHD = headDim >> 2;
+    int gy = p / gridW;
+    int gx = p - gy * gridW;
+    float pos = (i < qtrHD) ? float(gx + 1) : float(gy + 1);
+    int fi = (i < qtrHD) ? i : (i - qtrHD);
+    float invF = 1.0f / powf(theta, float(2 * fi) / float(halfHD));
+    float angle = pos * invF;
+    float c = cosf(angle);
+    float s = sinf(angle);
+    size_t base = ((size_t)p * nHeads + h) * headDim;
+    float q0 = q[base + i], q1 = q[base + i + halfHD];
+    q[base + i] = q0 * c - q1 * s;
+    q[base + i + halfHD] = q1 * c + q0 * s;
+    float k0 = k[base + i], k1 = k[base + i + halfHD];
+    k[base + i] = k0 * c - k1 * s;
+    k[base + i + halfHD] = k1 * c + k0 * s;
+}
+
+extern "C" __global__ void vision_rmsnorm_unit_f32(
+    float* __restrict__ x,
+    int H, float eps)
+{
+    __shared__ float sWarp[8];
+    __shared__ float sInv;
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    float* xr = x + (size_t)row * H;
+
+    float sum = 0.0f;
+    for (int i = tid; i < H; i += blockDim.x) {
+        float v = xr[i];
+        sum = fmaf(v, v, sum);
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    if (lane == 0) sWarp[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? sWarp[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        if (lane == 0) sInv = rsqrtf(v / (float)H + eps);
+    }
+    __syncthreads();
+    float inv = sInv;
+    for (int i = tid; i < H; i += blockDim.x) xr[i] *= inv;
 }
 
 extern "C" __global__ void vision_layernorm_f32(
@@ -144,16 +221,16 @@ extern "C" __global__ void vision_merge_2d_f32(
     int mergedIdx = blockIdx.x;
     int my = mergedIdx / mW;
     int mx = mergedIdx - my * mW;
-    int mergeDim = ms * ms * H;
+    int mergeFactor = ms * ms;
+    int mergeDim = mergeFactor * H;
     float* dst = out + (size_t)mergedIdx * mergeDim;
-    int idx = 0;
     for (int dy = 0; dy < ms; ++dy) {
         for (int dx = 0; dx < ms; ++dx) {
+            int sub = dy * ms + dx;
             const float* src = x + (size_t)((my * ms + dy) * gridW + (mx * ms + dx)) * H;
             for (int d = threadIdx.x; d < H; d += blockDim.x) {
-                dst[idx + d] = src[d];
+                dst[d * mergeFactor + sub] = src[d];
             }
-            idx += H;
         }
     }
 }
@@ -563,9 +640,11 @@ type visionCUDAAccel struct {
 	dev     int32
 	module  uintptr
 	info    CUDAHardwareInfo
-	kAddPos uintptr
-	kLN     uintptr
-	kAdd    uintptr
+	kAddPos      uintptr
+	kRoPE2D      uintptr
+	kLN          uintptr
+	kRMSNormUnit uintptr
+	kAdd         uintptr
 	kMerge  uintptr
 	kBF16   uintptr
 	kMXFP8  uintptr
@@ -822,7 +901,13 @@ func newVisionCUDAAccel(v *RealVisionTower, forceStream bool) (*visionCUDAAccel,
 	if a.kAddPos, err = loadFn("vision_add_pos_f32"); err != nil {
 		return nil, err
 	}
+	if a.kRoPE2D, err = loadFn("vision_rope_2d_f32"); err != nil {
+		return nil, err
+	}
 	if a.kLN, err = loadFn("vision_layernorm_f32"); err != nil {
+		return nil, err
+	}
+	if a.kRMSNormUnit, err = loadFn("vision_rmsnorm_unit_f32"); err != nil {
 		return nil, err
 	}
 	if a.kAdd, err = loadFn("vision_add_f32"); err != nil {
@@ -1164,6 +1249,17 @@ func (a *visionCUDAAccel) encodeImage(patches []float32, gridH, gridW int) ([][]
 		if err := a.launchLinear(&ly.k, a.dNorm, a.dK, nP, false); err != nil {
 			return nil, err
 		}
+		gh32R, gw32R := int32(gridH), int32(gridW)
+		ropeTheta := a.v.ropeTheta
+		if ropeTheta <= 0 {
+			ropeTheta = 10000.0
+		}
+		if err := a.launch(a.kRoPE2D, uint32(nP), uint32(a.v.nHeads), 1, uint32(a.v.headDim/2), 1, 1, 0,
+			unsafe.Pointer(&a.dQ), unsafe.Pointer(&a.dK),
+			unsafe.Pointer(&gh32R), unsafe.Pointer(&gw32R),
+			unsafe.Pointer(&nHeads32), unsafe.Pointer(&hd32), unsafe.Pointer(&ropeTheta)); err != nil {
+			return nil, err
+		}
 		if err := a.launchLinear(&ly.v, a.dNorm, a.dV, nP, false); err != nil {
 			return nil, err
 		}
@@ -1220,6 +1316,15 @@ func (a *visionCUDAAccel) encodeImage(patches []float32, gridH, gridW int) ([][]
 		return nil, err
 	}
 	if err := a.launchLinear(&a.projection, a.dA2, a.dOut, nMerged, false); err != nil {
+		return nil, err
+	}
+	outH32 := int32(a.v.projection.rows)
+	rmsEps := a.v.rmsNormEps
+	if rmsEps <= 0 {
+		rmsEps = 1e-5
+	}
+	if err := a.launch(a.kRMSNormUnit, uint32(nMerged), 1, 1, 256, 1, 1, 0,
+		unsafe.Pointer(&a.dOut), unsafe.Pointer(&outH32), unsafe.Pointer(&rmsEps)); err != nil {
 		return nil, err
 	}
 
