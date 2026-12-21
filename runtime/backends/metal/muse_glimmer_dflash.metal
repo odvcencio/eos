@@ -2384,3 +2384,322 @@ kernel void dflash_metal_nvfp4_gemm_b32_mma(
         if (bi < 3u) simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// ============================================================================
+// Wave 3 Track 2: Multi-Slot DFlash-2 Kernels (strictly isolated per slot)
+// ============================================================================
+
+// Appends nNew context rows into arbitrary (slotIdx, ctxPos) pairs using
+// ctxMeta[2*row] = slotIdx, ctxMeta[2*row + 1] = ctxPos.
+// grid = (nKV, nNew, 1), thr = (128, 1, 1).
+kernel void dflash_metal_k_norm_rope_cache_f16_slots(
+    device const float* kIn [[buffer(0)]],
+    device const float* vIn [[buffer(1)]],
+    device const float* kNorm [[buffer(2)]],
+    device half* kCache [[buffer(3)]],
+    device half* vCache [[buffer(4)]],
+    device const uint* ctxMeta [[buffer(5)]],
+    constant uint& nKV [[buffer(6)]],
+    constant uint& headDim [[buffer(7)]],
+    constant float& eps [[buffer(8)]],
+    constant float& ropeTheta [[buffer(9)]],
+    constant uint& nNew [[buffer(10)]],
+    constant uint& window [[buffer(11)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]])
+{
+    uint kvh = tg.x;
+    uint row = tg.y;
+    uint tid = tid3.x;
+    if (kvh >= nKV || row >= nNew || headDim == 0u || headDim > 256u || window == 0u) return;
+
+    uint slotIdx = ctxMeta[2u * row];
+    uint pos = ctxMeta[2u * row + 1u];
+    uint ringSlot = pos % window;
+    uint halfDim = headDim >> 1;
+    ulong inOff = (ulong(row) * nKV + kvh) * headDim;
+    ulong outOff = ((ulong(slotIdx) * window + ringSlot) * nKV + kvh) * headDim;
+    device const float* kSrc = kIn + inOff;
+    device const float* vSrc = vIn + inOff;
+    device half* kDst = kCache + outOff;
+    device half* vDst = vCache + outOff;
+
+    threadgroup float smK[256];
+    threadgroup float smRed[128];
+
+    float sq = 0.0f;
+    for (uint i = tid; i < headDim; i += 128u) {
+        float val = kSrc[i];
+        sq = fma(val, val, sq);
+    }
+    smRed[tid] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) smRed[tid] += smRed[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(smRed[0] / float(headDim) + eps);
+    for (uint i = tid; i < headDim; i += 128u) smK[i] = kSrc[i] * inv * kNorm[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < halfDim; i += 128u) {
+        float ang = float(pos) * pow(ropeTheta, -float(i) / float(halfDim));
+        float cs = cos(ang), sn = sin(ang);
+        float u = smK[i], w = smK[i + halfDim];
+        kDst[i] = half(cs * u - sn * w);
+        kDst[i + halfDim] = half(sn * u + cs * w);
+    }
+    for (uint i = tid; i < headDim; i += 128u) vDst[i] = half(vSrc[i]);
+}
+
+// Normalizes + applies split-half RoPE in-place to S blocks of size blk using each
+// slot's own pos = draftMeta[2*s + 1] + localRow.
+// grid = (nKV, S * blk, 1), thr = (128, 1, 1).
+kernel void dflash_metal_k_norm_rope_blk_slots_f32(
+    device float* kBlk [[buffer(0)]],
+    device const float* kNorm [[buffer(1)]],
+    device const uint* draftMeta [[buffer(2)]],
+    constant uint& nKV [[buffer(3)]],
+    constant uint& headDim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    constant float& ropeTheta [[buffer(6)]],
+    constant uint& blk [[buffer(7)]],
+    constant uint& totalBatch [[buffer(8)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]])
+{
+    uint kvh = tg.x;
+    uint row = tg.y;
+    uint tid = tid3.x;
+    if (kvh >= nKV || row >= totalBatch || blk == 0u || headDim == 0u || headDim > 256u) return;
+
+    uint s = row / blk;
+    uint localRow = row - s * blk;
+    uint totalCtx = draftMeta[2u * s + 1u];
+    uint pos = totalCtx + localRow;
+    uint halfDim = headDim >> 1;
+    device float* kp = kBlk + (ulong(row) * nKV + kvh) * headDim;
+
+    threadgroup float smK[256];
+    threadgroup float smRed[128];
+
+    float sq = 0.0f;
+    for (uint i = tid; i < headDim; i += 128u) {
+        float val = kp[i];
+        sq = fma(val, val, sq);
+    }
+    smRed[tid] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 64u; st > 0u; st >>= 1) {
+        if (tid < st) smRed[tid] += smRed[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(smRed[0] / float(headDim) + eps);
+    for (uint i = tid; i < headDim; i += 128u) smK[i] = kp[i] * inv * kNorm[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < halfDim; i += 128u) {
+        float ang = float(pos) * pow(ropeTheta, -float(i) / float(halfDim));
+        float cs = cos(ang), sn = sin(ang);
+        float u = smK[i], w = smK[i + halfDim];
+        kp[i] = cs * u - sn * w;
+        kp[i + halfDim] = sn * u + cs * w;
+    }
+}
+
+// Multi-slot online-softmax non-causal GQA: runs S blocks of size blk (B = S*blk <= 16)
+// in ONE dispatch. Each block strictly attends only to its own slot's KV ring slice and
+// its own block slice [s*blk .. (s+1)*blk - 1].
+// grid = (nQ, S * blk, 1), thr = (128, 1, 1).
+kernel void dflash_metal_noncausal_gqa_ctx_slots_f32(
+    device const float* q [[buffer(0)]],
+    device const half* kCache [[buffer(1)]],
+    device const half* vCache [[buffer(2)]],
+    device const float* kBlk [[buffer(3)]],
+    device const float* vBlk [[buffer(4)]],
+    device const float* qNorm [[buffer(5)]],
+    device const uint* draftMeta [[buffer(6)]],
+    device float* out [[buffer(7)]],
+    constant uint& nQ [[buffer(8)]],
+    constant uint& nKV [[buffer(9)]],
+    constant uint& headDim [[buffer(10)]],
+    constant float& eps [[buffer(11)]],
+    constant float& ropeTheta [[buffer(12)]],
+    constant uint& window [[buffer(13)]],
+    constant uint& blk [[buffer(14)]],
+    constant uint& totalBatch [[buffer(15)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x;
+    uint qRow = tg.y;
+    uint tid = tid3.x;
+    if (head >= nQ || qRow >= totalBatch || totalBatch == 0u || totalBatch > 16u || blk == 0u || blk > 16u || headDim == 0u || headDim > 256u || window == 0u) return;
+
+    uint s = qRow / blk;
+    uint localRow = qRow - s * blk;
+    uint slotIdx = draftMeta[2u * s];
+    uint totalCtx = draftMeta[2u * s + 1u];
+
+    uint group = nQ / nKV;
+    uint kvHead = head / group;
+    uint halfDim = headDim >> 1;
+    uint qPos = totalCtx + localRow;
+    float scale = rsqrt(float(headDim));
+
+    threadgroup float smQ[256];
+    threadgroup float smRed[4];
+
+    device const float* qSrc = q + (ulong(qRow) * nQ + head) * headDim;
+    float qSq = 0.0f;
+    for (uint i = tid; i < headDim; i += 128u) {
+        float val = qSrc[i];
+        qSq = fma(val, val, qSq);
+    }
+    qSq = simd_sum(qSq);
+    if (lane == 0u) smRed[sg] = qSq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) smRed[0] = rsqrt((smRed[0] + smRed[1] + smRed[2] + smRed[3]) / float(headDim) + eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float qInv = smRed[0];
+    for (uint i = tid; i < headDim; i += 128u) smQ[i] = qSrc[i] * qInv * qNorm[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < halfDim; i += 128u) {
+        float ang = float(qPos) * pow(ropeTheta, -float(i) / float(halfDim));
+        float cs = cos(ang), sn = sin(ang);
+        float u = smQ[i], w = smQ[i + halfDim];
+        smQ[i] = cs * u - sn * w;
+        smQ[i + halfDim] = sn * u + cs * w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m = -3.402823466e+38f;
+    float l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    bool has0 = (tid < headDim);
+    bool has1 = (tid + 128u < headDim);
+
+    uint activeCtx = min(totalCtx, window);
+    uint startPos = totalCtx - activeCtx;
+    ulong slotBase = ulong(slotIdx) * window;
+    for (uint p = startPos; p < totalCtx; p++) {
+        if (qPos - p >= window) continue;
+        uint ringSlot = p % window;
+        ulong kvOff = ((slotBase + ringSlot) * nKV + kvHead) * headDim;
+        float dot = 0.0f;
+        if (has0) dot = fma(smQ[tid], float(kCache[kvOff + tid]), dot);
+        if (has1) dot = fma(smQ[tid + 128u], float(kCache[kvOff + tid + 128u]), dot);
+        dot = simd_sum(dot);
+        if (lane == 0u) smRed[sg] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc = (smRed[0] + smRed[1] + smRed[2] + smRed[3]) * scale;
+        float newM = max(m, sc);
+        float alpha = exp(m - newM);
+        float beta = exp(sc - newM);
+        l = l * alpha + beta;
+        if (has0) acc0 = fma(acc0, alpha, beta * float(vCache[kvOff + tid]));
+        if (has1) acc1 = fma(acc1, alpha, beta * float(vCache[kvOff + tid + 128u]));
+        m = newM;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint blkStart = s * blk;
+    for (uint kb = 0u; kb < blk; kb++) {
+        ulong kvOff = (ulong(blkStart + kb) * nKV + kvHead) * headDim;
+        float dot = 0.0f;
+        if (has0) dot = fma(smQ[tid], kBlk[kvOff + tid], dot);
+        if (has1) dot = fma(smQ[tid + 128u], kBlk[kvOff + tid + 128u], dot);
+        dot = simd_sum(dot);
+        if (lane == 0u) smRed[sg] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc = (smRed[0] + smRed[1] + smRed[2] + smRed[3]) * scale;
+        float newM = max(m, sc);
+        float alpha = exp(m - newM);
+        float beta = exp(sc - newM);
+        l = l * alpha + beta;
+        if (has0) acc0 = fma(acc0, alpha, beta * vBlk[kvOff + tid]);
+        if (has1) acc1 = fma(acc1, alpha, beta * vBlk[kvOff + tid + 128u]);
+        m = newM;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    device float* dst = out + (ulong(qRow) * nQ + head) * headDim;
+    if (has0) dst[tid] = acc0 * invL;
+    if (has1) dst[tid + 128u] = acc1 * invL;
+}
+
+// Multi-slot dynamic grouped conv with fused optional half output.
+// Strictly clamps tap indices inside [slotStart .. slotStart + blkSize - 1].
+kernel void dflash_metal_dynamic_conv_f32_h_slots(
+    device const float* x [[buffer(0)]],
+    device const float* base [[buffer(1)]],
+    device const float* delta [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    device half* outH [[buffer(4)]],
+    constant uint& batch [[buffer(5)]],
+    constant uint& h [[buffer(6)]],
+    constant uint& groupSize [[buffer(7)]],
+    constant uint& k [[buffer(8)]],
+    constant uint& side [[buffer(9)]],
+    constant uint& writeH [[buffer(10)]],
+    constant uint& blkSize [[buffer(11)]],
+    uint i [[thread_position_in_grid]])
+{
+    uint total = batch * h;
+    if (i >= total || blkSize == 0u) return;
+    uint pos = i / h;
+    uint ch = i - pos * h;
+    uint localPos = pos % blkSize;
+    uint nGroups = h / groupSize;
+    uint dStride = 2u * k * nGroups;
+    uint grp = ch / groupSize;
+    float acc = 0.0f;
+    for (uint lag = 0u; lag < k && lag <= localPos; lag++) {
+        uint tap = side * k + lag;
+        float coeff = base[ulong(tap) * h + ch] + delta[ulong(pos) * dStride + tap * nGroups + grp];
+        acc = fma(x[ulong(pos - lag) * h + ch], coeff, acc);
+    }
+    out[i] = acc;
+    if (writeH != 0u) outH[i] = half(acc);
+}
+
+// Prepares dBlockX [S * blk, hidden] from contiguous anchors [S, hidden] and mask [hidden].
+kernel void dflash_metal_prepare_block_multi_f32(
+    device const float* anchors [[buffer(0)]],
+    device const float* mask [[buffer(1)]],
+    device float* blockX [[buffer(2)]],
+    constant uint& hidden [[buffer(3)]],
+    constant uint& numSlots [[buffer(4)]],
+    constant uint& blk [[buffer(5)]],
+    uint i [[thread_position_in_grid]])
+{
+    uint total = numSlots * blk * hidden;
+    if (i >= total || blk == 0u) return;
+    uint row = i / hidden;
+    uint c = i - row * hidden;
+    uint s = row / blk;
+    uint localRow = row - s * blk;
+    blockX[i] = (localRow == 0u) ? anchors[ulong(s) * hidden + c] : mask[c];
+}
+
+// Compacts draft-only rows (skipping row 0 anchor of each slot block) from [S*blk, h]
+// into contiguous [S*count, h] for final norm / hiddenProj / LM-head top-K.
+kernel void dflash_metal_gather_draft_rows_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint& hidden [[buffer(2)]],
+    constant uint& numSlots [[buffer(3)]],
+    constant uint& count [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    uint totalDraft = numSlots * count;
+    uint total = totalDraft * hidden;
+    if (i >= total || count == 0u) return;
+    uint outRow = i / hidden;
+    uint c = i - outRow * hidden;
+    uint s = outRow / count;
+    uint d = outRow - s * count;
+    uint inRow = s * (count + 1u) + 1u + d;
+    dst[i] = src[ulong(inRow) * hidden + c];
+}

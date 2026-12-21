@@ -578,3 +578,279 @@ func TestDFlash2MetalRealCheckpointBench(t *testing.T) {
 			nNew, vocab, ms, ms/7.0, last)
 	}
 }
+
+func TestDFlash2MetalMultiSlotParityAndBench(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	rng := rand.New(rand.NewSource(4041))
+	df, lmC, lmS, lmS2 := gmdtMakeSmallRealDFlash2(t, rng)
+	df.Config.SlidingWindow = 64
+
+	dev := gmdTestDefaultDevice()
+	if dev == nil {
+		t.Fatal("nil Metal device")
+	}
+	defer gmdTestRelease(dev)
+	queue := gmdTestNewQueue(dev)
+	if queue == nil {
+		t.Fatal("nil Metal queue")
+	}
+	defer gmdTestRelease(queue)
+
+	dLmC := gmdTestAllocShared(dev, lmC)
+	dLmS := gmdTestAllocShared(dev, lmS)
+	defer gmdTestRelease(dLmC)
+	defer gmdTestRelease(dLmS)
+
+	// Kill-switch check.
+	t.Setenv("EOS_DFLASH2_NO_MULTISLOT", "1")
+	eng, err := newDFlash2MetalEngine(dev, queue, dLmC, dLmS, lmS2, df)
+	if err != nil {
+		t.Fatalf("newDFlash2MetalEngine: %v", err)
+	}
+	defer eng.Close()
+	if err := eng.EnableMultiSlot(4); err == nil {
+		t.Fatal("expected EnableMultiSlot to fail when EOS_DFLASH2_NO_MULTISLOT=1")
+	}
+
+	t.Setenv("EOS_DFLASH2_NO_MULTISLOT", "0")
+	if err := eng.EnableMultiSlot(4); err != nil {
+		t.Fatalf("EnableMultiSlot(4): %v", err)
+	}
+	if eng.MaxSlots() != 4 {
+		t.Fatalf("MaxSlots=%d want 4", eng.MaxSlots())
+	}
+
+	h := df.Config.HiddenSize
+	nTaps := len(df.targetIDs)
+	randVec := func(n int) []float32 {
+		v := make([]float32, n)
+		for i := range v {
+			v[i] = float32(rng.NormFloat64() * 0.3)
+		}
+		return v
+	}
+	mkRows := func(n int) [][][]float32 {
+		rows := make([][][]float32, n)
+		for r := range rows {
+			rows[r] = make([][]float32, nTaps)
+			for ti := range rows[r] {
+				rows[r][ti] = randVec(h)
+			}
+		}
+		return rows
+	}
+
+	ctxLens := []int{19, 0, 73, 64}
+	slotRows := make([][][][]float32, 4)
+	anchors := make([][]float32, 4)
+	prevToks := []int{11, 29, 47, 83}
+	mask := randVec(h)
+	const count = 3
+	const mult, softcap = float32(1.0), float32(30.0)
+
+	eng.SetMask(mask)
+	for s := 0; s < 4; s++ {
+		slotRows[s] = mkRows(ctxLens[s])
+		anchors[s] = randVec(h)
+		if err := eng.IngestSlotContext(s, slotRows[s]); err != nil {
+			t.Fatalf("IngestSlotContext(%d): %v", s, err)
+		}
+	}
+
+	ref, err := newDFlash2MetalEngine(dev, queue, dLmC, dLmS, lmS2, df)
+	if err != nil {
+		t.Fatalf("ref engine: %v", err)
+	}
+	defer ref.Close()
+	refDrafts := make([][]int, 4)
+	refTopV := make([][]float32, 4)
+	refTopI := make([][]int32, 4)
+	topK := eng.topK
+	for s := 0; s < 4; s++ {
+		ref.ResetContext()
+		if err := ref.IngestContext(slotRows[s]); err != nil {
+			t.Fatalf("ref IngestContext(%d): %v", s, err)
+		}
+		got, err := ref.DraftBatchWithContext(anchors[s], mask, nil, prevToks[s], count, mult, softcap)
+		if err != nil {
+			t.Fatalf("ref DraftBatchWithContext(%d): %v", s, err)
+		}
+		refDrafts[s] = got
+		refTopV[s] = append([]float32(nil), ref.topVHost[:count*topK]...)
+		refTopI[s] = append([]int32(nil), ref.topIHost[:count*topK]...)
+	}
+
+	order := []int{3, 0, 2, 1}
+	ordAnchors := make([][]float32, 4)
+	ordPrevs := make([]int, 4)
+	for i, s := range order {
+		ordAnchors[i] = anchors[s]
+		ordPrevs[i] = prevToks[s]
+	}
+	gotMS, err := eng.DraftBatchMultiSlotHost(order, ordAnchors, ordPrevs, count, mult, softcap)
+	if err != nil {
+		t.Fatalf("DraftBatchMultiSlotHost: %v", err)
+	}
+
+	var maxLogitDiff float64
+	tokenMatch, totalTok := 0, 0
+	for i, s := range order {
+		for j := range refDrafts[s] {
+			totalTok++
+			if j < len(gotMS[i]) && gotMS[i][j] == refDrafts[s][j] {
+				tokenMatch++
+			} else {
+				t.Errorf("slot %d tok[%d] mismatch: got=%v want=%v", s, j, gotMS[i], refDrafts[s])
+			}
+		}
+		for j := 0; j < count*topK; j++ {
+			d := math.Abs(float64(eng.topVHost[i*count*topK+j] - refTopV[s][j]))
+			if d > maxLogitDiff {
+				maxLogitDiff = d
+			}
+		}
+	}
+	t.Logf("METAL MULTISLOT HOST PARITY (S=4, count=3, order=%v, ctxLens=%v): tokMatch=%d/%d maxLogitDiff=%.3e",
+		order, ctxLens, tokenMatch, totalTok, maxLogitDiff)
+	if maxLogitDiff > 1e-4 {
+		t.Fatalf("Metal multi-slot maxLogitDiff=%.3e > 1e-4", maxLogitDiff)
+	}
+
+	// CopySlotContext parity (unwrapped & wrapped).
+	if err := eng.CopySlotContext(1, 0, 19); err != nil {
+		t.Fatalf("CopySlotContext unwrapped: %v", err)
+	}
+	gotCopyU, err := eng.DraftBatchMultiSlotHost([]int{1}, [][]float32{anchors[0]}, []int{prevToks[0]}, count, mult, softcap)
+	if err != nil {
+		t.Fatalf("draft copy unwrapped: %v", err)
+	}
+	for j := range refDrafts[0] {
+		if gotCopyU[0][j] != refDrafts[0][j] {
+			t.Fatalf("CopySlotContext unwrapped mismatch at %d: got=%d want=%d", j, gotCopyU[0][j], refDrafts[0][j])
+		}
+	}
+	if err := eng.CopySlotContext(1, 2, 73); err != nil {
+		t.Fatalf("CopySlotContext wrapped: %v", err)
+	}
+	gotCopyW, err := eng.DraftBatchMultiSlotHost([]int{1}, [][]float32{anchors[2]}, []int{prevToks[2]}, count, mult, softcap)
+	if err != nil {
+		t.Fatalf("draft copy wrapped: %v", err)
+	}
+	for j := range refDrafts[2] {
+		if gotCopyW[0][j] != refDrafts[2][j] {
+			t.Fatalf("CopySlotContext wrapped mismatch at %d: got=%d want=%d", j, gotCopyW[0][j], refDrafts[2][j])
+		}
+	}
+	if err := eng.CopySlotContext(1, 2, 65); err == nil {
+		t.Fatal("expected eviction guard error for CopySlotContext(1, 2, 65)")
+	}
+
+	// Test IngestSlotsContextMeta (dflash_metal_k_norm_rope_cache_f16_slots).
+	eng.ResetSlotContext(1)
+	var metaSlots, metaPos []int
+	var metaRows [][][]float32
+	for r := 0; r < 19; r++ {
+		metaSlots = append(metaSlots, 1)
+		metaPos = append(metaPos, r)
+		metaRows = append(metaRows, slotRows[0][r])
+	}
+	if err := eng.IngestSlotsContextMeta(metaSlots, metaPos, metaRows); err != nil {
+		t.Fatalf("IngestSlotsContextMeta: %v", err)
+	}
+	gotMeta, err := eng.DraftBatchMultiSlotHost([]int{1}, [][]float32{anchors[0]}, []int{prevToks[0]}, count, mult, softcap)
+	if err != nil {
+		t.Fatalf("draft meta: %v", err)
+	}
+	for j := range refDrafts[0] {
+		if gotMeta[0][j] != refDrafts[0][j] {
+			t.Fatalf("IngestSlotsContextMeta mismatch at %d: got=%d want=%d", j, gotMeta[0][j], refDrafts[0][j])
+		}
+	}
+	t.Log("PASS Metal CopySlotContext (unwrapped & wrapped) + IngestSlotsContextMeta")
+
+	// Benchmark on real checkpoint if EOS_GLIMMER_DFLASH_DIR is set.
+	dir := os.Getenv("EOS_GLIMMER_DFLASH_DIR")
+	if dir == "" {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(dir, "model.safetensors")); err != nil {
+		return
+	}
+	realDF, err := LoadDFlash2Assistant(dir)
+	if err != nil {
+		t.Fatalf("LoadDFlash2Assistant: %v", err)
+	}
+	rh, rvocab := realDF.Config.HiddenSize, realDF.Config.VocabSize
+	rLMC, rLMS, rLMS2 := gmdtPackNVFP4(rng, rvocab, rh)
+	dRLMC := gmdTestAllocShared(dev, rLMC)
+	dRLMS := gmdTestAllocShared(dev, rLMS)
+	defer gmdTestRelease(dRLMC)
+	defer gmdTestRelease(dRLMS)
+	rEng, err := newDFlash2MetalEngine(dev, queue, dRLMC, dRLMS, rLMS2, realDF)
+	if err != nil {
+		t.Fatalf("real multi-slot engine: %v", err)
+	}
+	defer rEng.Close()
+	if err := rEng.EnableMultiSlot(4); err != nil {
+		t.Fatalf("real EnableMultiSlot(4): %v", err)
+	}
+	rMask := randVec(rh)
+	rEng.SetMask(rMask)
+	rAnchors := [][]float32{randVec(rh), randVec(rh), randVec(rh), randVec(rh)}
+	rFlat := make([]float32, 4*rh)
+	for s := 0; s < 4; s++ {
+		copy(rFlat[s*rh:(s+1)*rh], rAnchors[s])
+	}
+	dRAnchors := gmdTestAllocShared(dev, unsafe.Slice((*byte)(unsafe.Pointer(&rFlat[0])), len(rFlat)*4))
+	defer gmdTestRelease(dRAnchors)
+	rCtx := make([][][]float32, 64)
+	for r := range rCtx {
+		rCtx[r] = make([][]float32, len(realDF.targetIDs))
+		for ti := range rCtx[r] {
+			rCtx[r][ti] = randVec(rh)
+		}
+	}
+	for s := 0; s < 4; s++ {
+		if err := rEng.IngestSlotContext(s, rCtx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rPrevs := []int{7, 13, 19, 23}
+	multR := realDF.Config.DFlashConfig.EffectiveOutputMultiplier()
+	softR := realDF.Config.DFlashConfig.EffectiveFinalLogitSoftcapping()
+	for _, S := range []int{2, 4} {
+		slots := []int{0, 1, 2, 3}[:S]
+		prevs := rPrevs[:S]
+		for i := 0; i < 3; i++ {
+			for s := 0; s < S; s++ {
+				if _, err := rEng.DraftBatchMultiSlotHost([]int{slots[s]}, [][]float32{rAnchors[s]}, []int{prevs[s]}, count, multR, softR); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := rEng.DraftBatchMultiSlot(slots, dRAnchors, prevs, count, multR, softR); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const iters = 15
+		t0 := time.Now()
+		for i := 0; i < iters; i++ {
+			for s := 0; s < S; s++ {
+				if _, err := rEng.DraftBatchMultiSlotHost([]int{slots[s]}, [][]float32{rAnchors[s]}, []int{prevs[s]}, count, multR, softR); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		dSerial := time.Since(t0) / iters
+		t1 := time.Now()
+		for i := 0; i < iters; i++ {
+			if _, err := rEng.DraftBatchMultiSlot(slots, dRAnchors, prevs, count, multR, softR); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dBatch := time.Since(t1) / iters
+		t.Logf("BENCH METAL DFlash-2 REAL (H=%d, V=%d, ctx=64, count=%d, S=%d): serial=%v batch=%v speedup=%.2fx",
+			rh, rvocab, count, S, dSerial, dBatch, float64(dSerial)/float64(dBatch))
+	}
+}
