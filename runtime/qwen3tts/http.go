@@ -14,21 +14,24 @@ import (
 
 // SpeechHTTPRequest is the JSON request body for POST /v1/audio/speech.
 type SpeechHTTPRequest struct {
-	Input             string   `json:"input"`
-	Voice             string   `json:"voice,omitempty"`
-	Speaker           string   `json:"speaker,omitempty"`
-	Language          string   `json:"language,omitempty"`
-	Instruct          string   `json:"instruct,omitempty"`
-	ResponseFormat    string   `json:"response_format,omitempty"`
-	Seed              uint64   `json:"seed,omitempty"`
-	Temperature       *float64 `json:"temperature,omitempty"`
-	TopK              *int     `json:"top_k,omitempty"`
-	TopP              *float64 `json:"top_p,omitempty"`
-	RepetitionPenalty *float64 `json:"repetition_penalty,omitempty"`
-	MaxTokens         int      `json:"max_tokens,omitempty"`
-	NonStreamingMode  *bool    `json:"non_streaming_mode,omitempty"`
-	FirstChunkFrames  int      `json:"first_chunk_frames,omitempty"`
-	ChunkFrames       int      `json:"chunk_frames,omitempty"`
+	Input                string   `json:"input"`
+	Voice                string   `json:"voice,omitempty"`
+	Speaker              string   `json:"speaker,omitempty"`
+	Language             string   `json:"language,omitempty"`
+	Instruct             string   `json:"instruct,omitempty"`
+	ResponseFormat       string   `json:"response_format,omitempty"`
+	Seed                 uint64   `json:"seed,omitempty"`
+	Temperature          *float64 `json:"temperature,omitempty"`
+	TopK                 *int     `json:"top_k,omitempty"`
+	TopP                 *float64 `json:"top_p,omitempty"`
+	SubtalkerTemperature *float64 `json:"subtalker_temperature,omitempty"`
+	RepetitionPenalty    *float64 `json:"repetition_penalty,omitempty"`
+	MaxTokens            int      `json:"max_tokens,omitempty"`
+	NonStreamingMode     *bool    `json:"non_streaming_mode,omitempty"`
+	FirstChunkFrames     int      `json:"first_chunk_frames,omitempty"`
+	ChunkFrames          int      `json:"chunk_frames,omitempty"`
+	Master               bool     `json:"master,omitempty"`
+	TargetLUFS           *float64 `json:"target_lufs,omitempty"`
 }
 
 // HTTPHandler serves GET /healthz and POST /v1/audio/speech for Qwen3-TTS 12Hz.
@@ -82,19 +85,20 @@ func HTTPHandler(engine *Engine) http.Handler {
 
 		speaker := firstNonEmpty(body.Speaker, body.Voice)
 		req := SynthesisRequest{
-			Text:              body.Input,
-			Language:          body.Language,
-			Speaker:           speaker,
-			Instruct:          body.Instruct,
-			NonStreamingMode:  body.NonStreamingMode,
-			Seed:              body.Seed,
-			Temperature:       body.Temperature,
-			TopK:              body.TopK,
-			TopP:              body.TopP,
-			RepetitionPenalty: body.RepetitionPenalty,
-			MaxNewTokens:      body.MaxTokens,
-			FirstChunkFrames:  body.FirstChunkFrames,
-			ChunkFrames:       body.ChunkFrames,
+			Text:                 body.Input,
+			Language:             body.Language,
+			Speaker:              speaker,
+			Instruct:             body.Instruct,
+			NonStreamingMode:     body.NonStreamingMode,
+			Seed:                 body.Seed,
+			Temperature:          body.Temperature,
+			TopK:                 body.TopK,
+			TopP:                 body.TopP,
+			SubtalkerTemperature: body.SubtalkerTemperature,
+			RepetitionPenalty:    body.RepetitionPenalty,
+			MaxNewTokens:         body.MaxTokens,
+			FirstChunkFrames:     body.FirstChunkFrames,
+			ChunkFrames:          body.ChunkFrames,
 		}
 
 		if format == "wav" {
@@ -105,6 +109,13 @@ func HTTPHandler(engine *Engine) http.Handler {
 				}
 				http.Error(w, fmt.Sprintf("speech synthesis failed: %v", err), http.StatusInternalServerError)
 				return
+			}
+			if body.Master {
+				mo := DefaultMasterOptions()
+				if body.TargetLUFS != nil {
+					mo.TargetLUFS = *body.TargetLUFS
+				}
+				pcm, _ = MasterPCM16(pcm, stats.SampleRate, mo)
 			}
 			wav := EncodeWAVPCM16(pcm, stats.SampleRate)
 			h := w.Header()

@@ -100,9 +100,15 @@ type TalkerConfig struct {
 
 // SpeakerEncoderConfig mirrors Qwen3TTSSpeakerEncoderConfig.
 type SpeakerEncoderConfig struct {
-	SampleRate int `json:"sample_rate"`
-	EncDim     int `json:"enc_dim"`
-	MelDim     int `json:"mel_dim"`
+	SampleRate           int   `json:"sample_rate"`
+	EncDim               int   `json:"enc_dim"`
+	MelDim               int   `json:"mel_dim"`
+	EncChannels          []int `json:"enc_channels,omitempty"`
+	EncKernelSizes       []int `json:"enc_kernel_sizes,omitempty"`
+	EncDilations         []int `json:"enc_dilations,omitempty"`
+	EncAttentionChannels int   `json:"enc_attention_channels,omitempty"`
+	EncRes2NetScale      int   `json:"enc_res2net_scale,omitempty"`
+	EncSEChannels        int   `json:"enc_se_channels,omitempty"`
 }
 
 // GenerationConfig holds optional defaults from generation_config.json.
@@ -396,6 +402,30 @@ func (c *Config) applyDefaults() {
 
 	if c.SpeakerEncoder.SampleRate == 0 {
 		c.SpeakerEncoder.SampleRate = DefaultSampleRate
+	}
+	if c.SpeakerEncoder.EncDim == 0 {
+		c.SpeakerEncoder.EncDim = 1024
+	}
+	if c.SpeakerEncoder.MelDim == 0 {
+		c.SpeakerEncoder.MelDim = 128
+	}
+	if len(c.SpeakerEncoder.EncChannels) == 0 {
+		c.SpeakerEncoder.EncChannels = []int{512, 512, 512, 512, 1536}
+	}
+	if len(c.SpeakerEncoder.EncKernelSizes) == 0 {
+		c.SpeakerEncoder.EncKernelSizes = []int{5, 3, 3, 3, 1}
+	}
+	if len(c.SpeakerEncoder.EncDilations) == 0 {
+		c.SpeakerEncoder.EncDilations = []int{1, 2, 3, 4, 1}
+	}
+	if c.SpeakerEncoder.EncAttentionChannels == 0 {
+		c.SpeakerEncoder.EncAttentionChannels = 128
+	}
+	if c.SpeakerEncoder.EncRes2NetScale == 0 {
+		c.SpeakerEncoder.EncRes2NetScale = 8
+	}
+	if c.SpeakerEncoder.EncSEChannels == 0 {
+		c.SpeakerEncoder.EncSEChannels = 128
 	}
 
 	st := &c.SpeechTok

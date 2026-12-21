@@ -34,24 +34,28 @@ func (s *cudaDecoderStepper) Snapshot() (any, error) {
 	if s.cache == nil {
 		return nil, fmt.Errorf("cuda kv cache not initialized")
 	}
-	return s.cache.Clone()
+	return s.cache.SnapshotCompact()
 }
 
 func (s *cudaDecoderStepper) Restore(snap any) error {
-	cloned, ok := snap.(*cuda.FastDecoderKVCache)
-	if !ok || cloned == nil {
+	if s.cache == nil {
+		return fmt.Errorf("cuda kv cache not initialized")
+	}
+	switch v := snap.(type) {
+	case *cuda.FastDecoderKVSnapshot:
+		return s.cache.RestoreCompact(v)
+	case *cuda.FastDecoderKVCache:
+		// Fallback for legacy full-cache snapshots.
+		next, err := v.Clone()
+		if err != nil {
+			return err
+		}
+		s.cache.Close()
+		s.cache = next
+		return nil
+	default:
 		return fmt.Errorf("invalid cuda kv snapshot type %T", snap)
 	}
-	// Clone the snapshot so repeated restores leave the cached snapshot intact.
-	next, err := cloned.Clone()
-	if err != nil {
-		return err
-	}
-	if s.cache != nil {
-		s.cache.Close()
-	}
-	s.cache = next
-	return nil
 }
 
 func (s *cudaDecoderStepper) Close() error {
