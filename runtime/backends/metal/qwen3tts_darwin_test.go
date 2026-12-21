@@ -1924,3 +1924,316 @@ func TestQwen3TTSDecoderMetalDualCFGParityAndBench(t *testing.T) {
 		})
 	}
 }
+
+func TestQwen3TTSDecoderMetalBatchSlotsParityAndBench(t *testing.T) {
+	mkLin := func(rng *rand.Rand, rows, cols int, format string, gs int) Qwen3TTSDecoderLinear {
+		f32 := q3tMRand(rng, rows*cols, float32(1.0/math.Sqrt(float64(cols))))
+		switch format {
+		case "f32":
+			return Qwen3TTSDecoderLinear{Rows: rows, Cols: cols, Format: "f32", F32: f32}
+		case "q8":
+			gpr := (cols + gs - 1) / gs
+			q8 := make([]int8, rows*cols)
+			sc := make([]float32, rows*gpr)
+			for r := 0; r < rows; r++ {
+				for g := 0; g < gpr; g++ {
+					s0 := g * gs
+					s1 := min(s0+gs, cols)
+					var mx float32
+					for c := s0; c < s1; c++ {
+						if v := float32(math.Abs(float64(f32[r*cols+c]))); v > mx {
+							mx = v
+						}
+					}
+					scale := mx / 127.0
+					sc[r*gpr+g] = scale
+					inv := float32(0)
+					if scale > 0 {
+						inv = 1 / scale
+					}
+					for c := s0; c < s1; c++ {
+						q := int(math.Round(float64(f32[r*cols+c] * inv)))
+						if q > 127 {
+							q = 127
+						} else if q < -127 {
+							q = -127
+						}
+						q8[r*cols+c] = int8(q)
+					}
+				}
+			}
+			return Qwen3TTSDecoderLinear{Rows: rows, Cols: cols, Format: "q8", GroupSize: gs, Q8: q8, Scales: sc}
+		case "q4":
+			bpr := (cols + 1) >> 1
+			gpr := (cols + gs - 1) / gs
+			q4 := make([]byte, rows*bpr)
+			sc := make([]float32, rows*gpr)
+			for r := 0; r < rows; r++ {
+				for g := 0; g < gpr; g++ {
+					s0 := g * gs
+					s1 := min(s0+gs, cols)
+					var mx float32
+					for c := s0; c < s1; c++ {
+						if v := float32(math.Abs(float64(f32[r*cols+c]))); v > mx {
+							mx = v
+						}
+					}
+					scale := mx / 7.0
+					sc[r*gpr+g] = scale
+					inv := float32(0)
+					if scale > 0 {
+						inv = 1 / scale
+					}
+					for c := s0; c < s1; c++ {
+						q := int(math.Round(float64(f32[r*cols+c] * inv)))
+						if q > 7 {
+							q = 7
+						} else if q < -8 {
+							q = -8
+						}
+						nib := byte(q + 8)
+						bi := r*bpr + (c >> 1)
+						if (c & 1) == 0 {
+							q4[bi] = (q4[bi] & 0xF0) | (nib & 0x0F)
+						} else {
+							q4[bi] = (q4[bi] & 0x0F) | ((nib & 0x0F) << 4)
+						}
+					}
+				}
+			}
+			return Qwen3TTSDecoderLinear{Rows: rows, Cols: cols, Format: "q4", GroupSize: gs, Q4: q4, Scales: sc}
+		default:
+			t.Fatalf("unknown format %q", format)
+			return Qwen3TTSDecoderLinear{}
+		}
+	}
+
+	buildDec := func(cfg Qwen3TTSDecoderConfig, format string, gs int, seed int64) *Qwen3TTSDecoderMetal {
+		rng := rand.New(rand.NewSource(seed))
+		qDim := cfg.NumAttentionHeads * cfg.HeadDim
+		kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+		ones := func(n int) []float32 {
+			out := make([]float32, n)
+			for i := range out {
+				out[i] = 0.8 + 0.4*rng.Float32()
+			}
+			return out
+		}
+		layers := make([]Qwen3TTSDecoderLayerWeights, cfg.NumHiddenLayers)
+		for i := range layers {
+			layers[i] = Qwen3TTSDecoderLayerWeights{
+				InputLayernorm:         ones(cfg.HiddenSize),
+				QProj:                  mkLin(rng, qDim, cfg.HiddenSize, format, gs),
+				KProj:                  mkLin(rng, kvDim, cfg.HiddenSize, format, gs),
+				VProj:                  mkLin(rng, kvDim, cfg.HiddenSize, format, gs),
+				OProj:                  mkLin(rng, cfg.HiddenSize, qDim, format, gs),
+				QNorm:                  ones(cfg.HeadDim),
+				KNorm:                  ones(cfg.HeadDim),
+				PostAttentionLayernorm: ones(cfg.HiddenSize),
+				GateProj:               mkLin(rng, cfg.IntermediateSize, cfg.HiddenSize, format, gs),
+				UpProj:                 mkLin(rng, cfg.IntermediateSize, cfg.HiddenSize, format, gs),
+				DownProj:               mkLin(rng, cfg.HiddenSize, cfg.IntermediateSize, format, gs),
+			}
+		}
+		w := Qwen3TTSDecoderWeights{
+			Layers:    layers,
+			FinalNorm: ones(cfg.HiddenSize),
+			LMHead:    mkLin(rng, cfg.VocabSize, cfg.HiddenSize, format, gs),
+		}
+		dec, err := NewQwen3TTSDecoderMetal(cfg, w)
+		if err != nil {
+			t.Fatalf("NewQwen3TTSDecoderMetal(%s): %v", format, err)
+		}
+		return dec
+	}
+
+	// 1. Parity across formats (f32, q8, q4) and B=2, 3, 4, 8, 16 with asymmetric seqLens.
+	for _, fm := range []string{"f32", "q8", "q4"} {
+		for _, B := range []int{2, 3, 4, 8, 16} {
+			name := fm + "_B" + string(rune('0'+B/10)) + string(rune('0'+B%10))
+			t.Run("parity_"+name, func(t *testing.T) {
+				cfg := Qwen3TTSDecoderConfig{
+					VocabSize:             1024,
+					HiddenSize:            512,
+					IntermediateSize:      1536,
+					NumHiddenLayers:       2,
+					NumAttentionHeads:     8,
+					NumKeyValueHeads:      4,
+					HeadDim:               64,
+					MaxPositionEmbeddings: 128,
+					RMSNormEps:            1e-6,
+					RopeTheta:             1e6,
+				}
+				dec := buildDec(cfg, fm, 64, 42)
+				defer dec.Close()
+				if err := dec.EnsureBatchSlots(B); err != nil {
+					t.Fatal(err)
+				}
+				rng := rand.New(rand.NewSource(int64(200 + B)))
+				prefs := make([][]float32, B)
+				slots := make([]int, B)
+				for i := 0; i < B; i++ {
+					slots[i] = i
+					pLen := 5 + (i*7)%19
+					prefs[i] = q3tMRand(rng, pLen*cfg.HiddenSize, 0.15)
+				}
+				embeds := q3tMRand(rng, B*cfg.HiddenSize, 0.15)
+
+				// Sequential reference.
+				refLogits := make([]float32, B*cfg.VocabSize)
+				refHiddens := make([]float32, B*cfg.HiddenSize)
+				for i := 0; i < B; i++ {
+					if err := dec.SetActiveCache(i); err != nil {
+						t.Fatal(err)
+					}
+					dec.ResetCache(i)
+					if _, _, err := dec.ForwardEmbeddings(prefs[i], false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := 0; i < B; i++ {
+					if err := dec.SetActiveCache(i); err != nil {
+						t.Fatal(err)
+					}
+					l, h, err := dec.ForwardEmbeddings(embeds[i*cfg.HiddenSize:(i+1)*cfg.HiddenSize], true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					copy(refLogits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], l)
+					copy(refHiddens[i*cfg.HiddenSize:(i+1)*cfg.HiddenSize], h)
+				}
+
+				// Batched 1-CB multi-slot step.
+				for i := 0; i < B; i++ {
+					if err := dec.SetActiveCache(i); err != nil {
+						t.Fatal(err)
+					}
+					dec.ResetCache(i)
+					if _, _, err := dec.ForwardEmbeddings(prefs[i], false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				batLogits, batHiddens, err := dec.ForwardEmbeddingsBatch(slots, embeds, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dL := q3tMMaxDiff(refLogits, batLogits)
+				dH := q3tMMaxDiff(refHiddens, batHiddens)
+				t.Logf("Metal BatchSlots [%s B=%d]: max_abs logits=%.3e hidden=%.3e", fm, B, dL, dH)
+				if dL > 1e-4 || dH > 1e-4 {
+					t.Fatalf("Metal BatchSlots parity exceeded 1e-4: logits=%.3e hidden=%.3e", dL, dH)
+				}
+				// Step 2 check.
+				embeds2 := q3tMRand(rng, B*cfg.HiddenSize, 0.15)
+				for i := 0; i < B; i++ {
+					if err := dec.SetActiveCache(i); err != nil {
+						t.Fatal(err)
+					}
+					l, h, err := dec.ForwardEmbeddings(embeds2[i*cfg.HiddenSize:(i+1)*cfg.HiddenSize], true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					copy(refLogits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], l)
+					copy(refHiddens[i*cfg.HiddenSize:(i+1)*cfg.HiddenSize], h)
+				}
+				// Re-align batched seqLens back by 1? Already incremented by 1 in sequential loop — reset both to step 2.
+				// Re-run cleanly from prefix for step 2.
+				for i := 0; i < B; i++ {
+					dec.mu.Lock()
+					dec.setSlotSeqLenLocked(i, len(prefs[i])/cfg.HiddenSize+1)
+					dec.mu.Unlock()
+				}
+				batLogits2, batHiddens2, err := dec.ForwardEmbeddingsBatch(slots, embeds2, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dL2 := q3tMMaxDiff(refLogits, batLogits2)
+				dH2 := q3tMMaxDiff(refHiddens, batHiddens2)
+				if dL2 > 1e-4 || dH2 > 1e-4 {
+					t.Fatalf("Metal BatchSlots step2 parity exceeded 1e-4: logits=%.3e hidden=%.3e", dL2, dH2)
+				}
+			})
+		}
+	}
+
+	// 2. Benchmark 28L Talker shape on M4 Pro at B=4, 8 across q4, q8, f32.
+	for _, fm := range []string{"q4", "q8", "f32"} {
+		t.Run("bench28L_"+fm, func(t *testing.T) {
+			cfg := Qwen3TTSDecoderConfig{
+				VocabSize:             3072,
+				HiddenSize:            1024,
+				IntermediateSize:      3072,
+				NumHiddenLayers:       28,
+				NumAttentionHeads:     16,
+				NumKeyValueHeads:      8,
+				HeadDim:               128,
+				MaxPositionEmbeddings: 256,
+				RMSNormEps:            1e-6,
+				RopeTheta:             1e6,
+			}
+			dec := buildDec(cfg, fm, 64, 99)
+			defer dec.Close()
+			if err := dec.EnsureBatchSlots(8); err != nil {
+				t.Fatal(err)
+			}
+			rng := rand.New(rand.NewSource(11))
+			pref := q3tMRand(rng, 32*cfg.HiddenSize, 0.1)
+			for i := 0; i < 8; i++ {
+				if err := dec.SetActiveCache(i); err != nil {
+					t.Fatal(err)
+				}
+				dec.ResetCache(i)
+				if _, _, err := dec.ForwardEmbeddings(pref, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			resetLens := func(n int) {
+				dec.mu.Lock()
+				for i := 0; i < n; i++ {
+					dec.setSlotSeqLenLocked(i, 32)
+				}
+				dec.mu.Unlock()
+			}
+			for _, B := range []int{4, 8} {
+				slots := make([]int, B)
+				for i := 0; i < B; i++ {
+					slots[i] = i
+				}
+				embeds := q3tMRand(rng, B*cfg.HiddenSize, 0.1)
+				for w := 0; w < 3; w++ {
+					resetLens(B)
+					for i := 0; i < B; i++ {
+						_ = dec.SetActiveCache(i)
+						if _, _, err := dec.ForwardEmbeddings(embeds[i*cfg.HiddenSize:(i+1)*cfg.HiddenSize], true); err != nil {
+							t.Fatal(err)
+						}
+					}
+					resetLens(B)
+					if _, _, err := dec.ForwardEmbeddingsBatch(slots, embeds, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				const iters = 15
+				t0 := time.Now()
+				for it := 0; it < iters; it++ {
+					resetLens(B)
+					for i := 0; i < B; i++ {
+						_ = dec.SetActiveCache(i)
+						_, _, _ = dec.ForwardEmbeddings(embeds[i*cfg.HiddenSize:(i+1)*cfg.HiddenSize], true)
+					}
+				}
+				seqMs := float64(time.Since(t0).Microseconds()) / 1000.0 / float64(iters)
+
+				t1 := time.Now()
+				for it := 0; it < iters; it++ {
+					resetLens(B)
+					_, _, _ = dec.ForwardEmbeddingsBatch(slots, embeds, true)
+				}
+				batMs := float64(time.Since(t1).Microseconds()) / 1000.0 / float64(iters)
+
+				t.Logf("[Metal 28L B=%d] %s: seq=%.3f ms, batch=%.3f ms, speedup=%.2fx (per_utt=%.3f ms)",
+					B, fm, seqMs, batMs, seqMs/batMs, batMs/float64(B))
+			}
+		})
+	}
+}

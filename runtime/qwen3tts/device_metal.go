@@ -4,12 +4,56 @@ package qwen3tts
 
 import (
 	"fmt"
+	"os"
 
 	"m31labs.dev/eos/runtime/backends/metal"
 )
 
 type metalDecoderStepper struct {
 	dec *metal.Qwen3TTSDecoderMetal
+}
+
+func (s *metalDecoderStepper) MaxBatchSlots() int {
+	return metal.MaxBatchDecoderSlots
+}
+
+func (s *metalDecoderStepper) EnsureBatchSlots(n int) error {
+	if s.dec == nil {
+		return fmt.Errorf("metal decoder closed")
+	}
+	return s.dec.EnsureBatchSlots(n)
+}
+
+func (s *metalDecoderStepper) ForwardEmbeddingsBatch(slots []int, embeds []float32, computeLogits bool) ([]float32, []float32, error) {
+	if s.dec == nil {
+		return nil, nil, fmt.Errorf("metal decoder closed")
+	}
+	if len(slots) == 0 {
+		return nil, nil, nil
+	}
+	if os.Getenv("EOS_Q3T_NO_BATCH") == "1" || len(slots) == 1 {
+		hidden := len(embeds) / len(slots)
+		var outLogits []float32
+		outHiddens := make([]float32, len(embeds))
+		for i, sl := range slots {
+			if err := s.dec.SetActiveCache(sl); err != nil {
+				return nil, nil, err
+			}
+			l, h, err := s.dec.ForwardEmbeddings(embeds[i*hidden:(i+1)*hidden], computeLogits)
+			if err != nil {
+				return nil, nil, err
+			}
+			copy(outHiddens[i*hidden:(i+1)*hidden], h)
+			if computeLogits {
+				if outLogits == nil {
+					outLogits = make([]float32, len(slots)*len(l))
+				}
+				copy(outLogits[i*len(l):(i+1)*len(l)], l)
+			}
+		}
+		return outLogits, outHiddens, nil
+	}
+	return s.dec.ForwardEmbeddingsBatch(slots, embeds, computeLogits)
 }
 
 func (s *metalDecoderStepper) SetActiveCache(slot int) error {

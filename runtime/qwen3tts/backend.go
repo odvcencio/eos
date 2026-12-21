@@ -35,6 +35,21 @@ type DualBatchStepper interface {
 	ForwardEmbeddingsDual(embed0, embed1 []float32, computeLogits bool) (logits0, hidden0, logits1, hidden1 []float32, err error)
 }
 
+// MultiBatchStepper is optionally implemented by DecoderStepper backends to run
+// up to MaxBatchSlots() concurrent decode sequences in a single fused pass sharing
+// weight reads across all active slots.
+//
+// embeds is flattened row-major [len(slots) * hidden].
+// When computeLogits is true, logits holds flattened [len(slots) * vocab].
+// hiddens always holds flattened [len(slots) * hidden].
+type MultiBatchStepper interface {
+	MaxBatchSlots() int
+	EnsureBatchSlots(n int) error
+	ResetCache(slot int)
+	SetActiveCache(slot int) error
+	ForwardEmbeddingsBatch(slots []int, embeds []float32, computeLogits bool) (logits []float32, hiddens []float32, err error)
+}
+
 // Codec12HzDecoder decodes discrete 12Hz RVQ codes (flattened [frames, numQuantizers])
 // into mono 24 kHz float32 audio samples clamped to [-1, 1].
 type Codec12HzDecoder interface {
