@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,11 +71,19 @@ type specBatchEngine interface {
 	SetSlotSeqLen(slot, seqLen int)
 }
 
+type seqLenSetter interface {
+	SetSlotSeqLen(slot, seqLen int)
+}
+
 type serveBatcher struct {
 	eng          GlimmerEngine
 	batchEng     museglimmer.BatchEngine
 	reuseEng     slotReusePrefiller
 	specEng      specBatchEngine
+	seqSetter    seqLenSetter
+	mixedEng     museglimmer.MixedBatchEngine
+	copier       museglimmer.SlotPrefixCopier
+	prefillChunk int
 	slotPrefixes *museglimmer.SlotPrefixTable
 	drafter      museglimmer.TokenDrafter
 	maxBatch     int
@@ -95,6 +104,10 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 	var be museglimmer.BatchEngine
 	var re slotReusePrefiller
 	var se specBatchEngine
+	var ss seqLenSetter
+	var me museglimmer.MixedBatchEngine
+	var cp museglimmer.SlotPrefixCopier
+	var prefillChunk int
 	var sp *museglimmer.SlotPrefixTable
 	if b, ok := eng.(museglimmer.BatchEngine); ok && b.MaxBatchSlots() > 0 {
 		be = b
@@ -104,8 +117,29 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 		if sbe, ok := eng.(specBatchEngine); ok {
 			se = sbe
 		}
+		if sset, ok := eng.(seqLenSetter); ok {
+			ss = sset
+		}
+		if m, ok := eng.(museglimmer.MixedBatchEngine); ok && ss != nil && os.Getenv("EOS_CHUNKED_PREFILL") != "0" && m.MaxMixedBatchTokens() > 0 {
+			me = m
+			prefillChunk = min(m.MaxMixedBatchTokens(), 128)
+			if raw := os.Getenv("EOS_PREFILL_CHUNK"); raw != "" {
+				if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
+					prefillChunk = min(n, m.MaxMixedBatchTokens())
+				}
+			}
+		}
+		if c, ok := eng.(museglimmer.SlotPrefixCopier); ok && os.Getenv("EOS_PREFIX_BLIT") != "0" {
+			cp = c
+		}
 		if r, ok := eng.(slotReusePrefiller); ok {
 			re = r
+			slideCap := 0
+			if sc, ok := eng.(interface{ SlotSlidingCap() int }); ok {
+				slideCap = sc.SlotSlidingCap()
+			}
+			sp = museglimmer.NewSlotPrefixTable(maxBatch, slideCap, b.SlotContextCap())
+		} else if me != nil || cp != nil {
 			slideCap := 0
 			if sc, ok := eng.(interface{ SlotSlidingCap() int }); ok {
 				slideCap = sc.SlotSlidingCap()
@@ -120,11 +154,15 @@ func newServeBatcherWithDrafter(eng GlimmerEngine, maxBatch int, drafter musegli
 		batchEng:     be,
 		reuseEng:     re,
 		specEng:      se,
+		seqSetter:    ss,
+		mixedEng:     me,
+		copier:       cp,
+		prefillChunk: prefillChunk,
 		slotPrefixes: sp,
 		drafter:      drafter,
-		maxBatch: maxBatch,
-		reqCh:    make(chan *batchRequest, 64),
-		stopCh:   make(chan struct{}),
+		maxBatch:     maxBatch,
+		reqCh:        make(chan *batchRequest, 64),
+		stopCh:       make(chan struct{}),
 	}
 	sb.wg.Add(1)
 	go sb.loop()
@@ -145,6 +183,8 @@ func (s *serveBatcher) stats() map[string]any {
 		"queued_requests":     s.queuedReqs.Load(),
 		"total_batched_steps": s.batchedSteps.Load(),
 		"continuous_batching": s.batchEng != nil,
+		"chunked_prefill":     s.mixedEng != nil,
+		"prefix_blit":         s.copier != nil,
 		"dflash_attached":     s.drafter != nil,
 	}
 }
@@ -177,6 +217,11 @@ type activeSlotState struct {
 	gen          []int
 	stopSet      map[int]bool
 	start, first time.Time
+
+	prefilling      bool
+	prefillOff      int
+	waitingForDonor *activeSlotState
+	sharedPrefixLen int
 }
 
 // Measure each request from admission. The first token comes from prefill.
@@ -237,20 +282,130 @@ func (s *serveBatcher) loop() {
 	active := make([]*activeSlotState, 0, s.maxBatch)
 	pending := make([]*batchRequest, 0, 16)
 
-	admit := func(req *batchRequest) {
-		syncCaps := func() {
-			if s.slotPrefixes == nil {
-				return
-			}
-			slideCap, _ := s.slotCaps()
-			slideWin := 0
-			if sw, ok := s.eng.(interface{ SlotSlidingWindow() int }); ok {
-				slideWin = sw.SlotSlidingWindow()
-			}
-			if slideCap > 0 || slideWin > 0 {
-				s.slotPrefixes.SetSlidingCaps(slideCap, slideWin)
+	syncCaps := func() {
+		if s.slotPrefixes == nil {
+			return
+		}
+		slideCap, _ := s.slotCaps()
+		slideWin := 0
+		if sw, ok := s.eng.(interface{ SlotSlidingWindow() int }); ok {
+			slideWin = sw.SlotSlidingWindow()
+		}
+		if slideCap > 0 || slideWin > 0 {
+			s.slotPrefixes.SetSlidingCaps(slideCap, slideWin)
+		}
+	}
+
+	makeStopSet := func(stopIDs []int) map[int]bool {
+		stopSet := make(map[int]bool, len(stopIDs)+2)
+		stopSet[glimmerEOS] = true
+		stopSet[glimmerEOT] = true
+		for _, id := range stopIDs {
+			stopSet[id] = true
+		}
+		return stopSet
+	}
+
+	fallbackWaiters := func(donor *activeSlotState) {
+		for _, sib := range active {
+			if sib.waitingForDonor == donor {
+				sib.waitingForDonor = nil
+				sib.sharedPrefixLen = 0
+				sib.prefillOff = 0
+				sib.seqLen = 0
+				sib.prefixCached = 0
 			}
 		}
+	}
+
+	releaseSlot := func(a *activeSlotState, recordPrefix bool) {
+		fallbackWaiters(a)
+		s.activeSlots.Add(-1)
+		if recordPrefix && s.slotPrefixes != nil && len(a.req.overrides) == 0 && len(a.gen) > 0 {
+			full := make([]int, 0, len(a.req.promptIDs)+len(a.gen)-1)
+			full = append(full, a.req.promptIDs...)
+			full = append(full, a.gen[:len(a.gen)-1]...)
+			s.slotPrefixes.Record(a.slot, full)
+		} else {
+			s.batchEng.ResetSlot(a.slot)
+			if s.slotPrefixes != nil {
+				s.slotPrefixes.Clear(a.slot)
+			}
+		}
+		freeSlots = append(freeSlots, a.slot)
+	}
+
+	admitMixed := func(req *batchRequest, waitDonor *activeSlotState, waitPrefixLen int) *activeSlotState {
+		slotIdx := len(freeSlots) - 1
+		reuse := 0
+		if waitDonor == nil && s.slotPrefixes != nil && len(req.overrides) == 0 {
+			syncCaps()
+			best, n := s.slotPrefixes.AcquireBestSlot(freeSlots, req.promptIDs)
+			if best >= 0 {
+				for i, fs := range freeSlots {
+					if fs == best {
+						slotIdx = i
+						reuse = n
+						break
+					}
+				}
+			}
+		}
+		slot := freeSlots[slotIdx]
+		freeSlots[slotIdx] = freeSlots[len(freeSlots)-1]
+		freeSlots = freeSlots[:len(freeSlots)-1]
+		s.activeSlots.Add(1)
+
+		start := time.Now()
+		if waitDonor == nil && s.copier != nil && s.slotPrefixes != nil && len(req.overrides) == 0 && len(req.promptIDs) > 1 {
+			syncCaps()
+			liveKVLens := make(map[int]int, len(active))
+			for _, a := range active {
+				if !a.prefilling || a.waitingForDonor == nil {
+					liveKVLens[a.slot] = a.seqLen
+				}
+			}
+			donorSlot, donorLen := s.slotPrefixes.FindBestDonorSlot(slot, req.promptIDs, liveKVLens, reuse+32)
+			if donorSlot >= 0 && donorLen > reuse {
+				if err := s.copier.CopySlotPrefix(slot, donorSlot, donorLen); err == nil {
+					reuse = donorLen
+				} else {
+					s.batchEng.ResetSlot(slot)
+					reuse = 0
+				}
+			}
+		}
+
+		if reuse > 0 {
+			s.seqSetter.SetSlotSeqLen(slot, reuse)
+			if s.slotPrefixes != nil {
+				s.slotPrefixes.RecordActivePrefix(slot, req.promptIDs[:reuse], reuse)
+			}
+		} else {
+			s.batchEng.ResetSlot(slot)
+			if s.slotPrefixes != nil {
+				s.slotPrefixes.Clear(slot)
+			}
+		}
+
+		st := &activeSlotState{
+			start:           start,
+			slot:            slot,
+			req:             req,
+			prefixCached:    reuse,
+			seqLen:          reuse,
+			gen:             make([]int, 0, req.maxTokens),
+			stopSet:         makeStopSet(req.stopIDs),
+			prefilling:      true,
+			prefillOff:      reuse,
+			waitingForDonor: waitDonor,
+			sharedPrefixLen: waitPrefixLen,
+		}
+		active = append(active, st)
+		return st
+	}
+
+	admit := func(req *batchRequest) {
 		slotIdx := len(freeSlots) - 1
 		reuse := 0
 		if s.slotPrefixes != nil && len(req.overrides) == 0 {
@@ -270,12 +425,7 @@ func (s *serveBatcher) loop() {
 		freeSlots[slotIdx] = freeSlots[len(freeSlots)-1]
 		freeSlots = freeSlots[:len(freeSlots)-1]
 		s.activeSlots.Add(1)
-		stopSet := make(map[int]bool, len(req.stopIDs)+2)
-		stopSet[glimmerEOS] = true
-		stopSet[glimmerEOT] = true
-		for _, id := range req.stopIDs {
-			stopSet[id] = true
-		}
+		stopSet := makeStopSet(req.stopIDs)
 		start := time.Now()
 		var firstTok int
 		var err error
@@ -456,17 +606,365 @@ func (s *serveBatcher) loop() {
 			continue
 		}
 		// Admit as many pending requests as we have free KV slots (holding back constrained requests).
-		for len(pending) > 0 && len(freeSlots) > 0 && pending[0].constraint == nil {
-			req := pending[0]
-			pending = pending[1:]
-			if req.cancelled() {
+		if s.mixedEng != nil {
+			for len(pending) > 0 && pending[0].constraint == nil && pending[0].cancelled() {
+				req := pending[0]
+				pending = pending[1:]
 				req.done <- batchResult{}
-				continue
 			}
-			admit(req)
+			for len(pending) > 0 && len(freeSlots) > 0 && pending[0].constraint == nil {
+				req := pending[0]
+				pending = pending[1:]
+				if req.cancelled() {
+					req.done <- batchResult{}
+					continue
+				}
+				if len(req.promptIDs) == 0 {
+					req.done <- batchResult{err: fmt.Errorf("promptIDs is empty")}
+					continue
+				}
+				if len(req.overrides) > 0 {
+					admit(req)
+					continue
+				}
+				var matched []int
+				if s.copier != nil && s.slotPrefixes != nil && len(freeSlots) >= 2 && len(req.promptIDs) > 64 {
+					seqs := [][]int{req.promptIDs}
+					minLen := len(req.promptIDs)
+					for idx := 0; idx < len(pending) && len(matched) < len(freeSlots)-1; idx++ {
+						cand := pending[idx]
+						if cand.constraint != nil {
+							break
+						}
+						if cand.cancelled() || len(cand.overrides) > 0 || len(cand.promptIDs) <= 64 {
+							continue
+						}
+						if museglimmer.LongestCommonPrefix([][]int{req.promptIDs, cand.promptIDs}) >= 64 {
+							matched = append(matched, idx)
+							seqs = append(seqs, cand.promptIDs)
+							if len(cand.promptIDs) < minLen {
+								minLen = len(cand.promptIDs)
+							}
+						}
+					}
+					if len(matched) > 0 {
+						lcp := museglimmer.LongestCommonPrefix(seqs)
+						if lcp > minLen-1 {
+							lcp = minLen - 1
+						}
+						if lcp >= 64 {
+							donor := admitMixed(req, nil, 0)
+							isMatched := make(map[int]bool, len(matched))
+							for _, idx := range matched {
+								isMatched[idx] = true
+								sibReq := pending[idx]
+								if donor.prefillOff >= lcp {
+									admitMixed(sibReq, nil, 0)
+								} else {
+									admitMixed(sibReq, donor, lcp)
+								}
+							}
+							nextPending := pending[:0]
+							for idx, p := range pending {
+								if !isMatched[idx] {
+									nextPending = append(nextPending, p)
+								}
+							}
+							pending = nextPending
+							continue
+						}
+					}
+				}
+				admitMixed(req, nil, 0)
+			}
+		} else {
+			for len(pending) > 0 && len(freeSlots) > 0 && pending[0].constraint == nil {
+				req := pending[0]
+				pending = pending[1:]
+				if req.cancelled() {
+					req.done <- batchResult{}
+					continue
+				}
+				admit(req)
+			}
 		}
 		if len(active) == 0 {
 			continue
+		}
+
+		// Mixed chunked prefill + decode interleaving step whenever any active slot is prefilling.
+		if s.mixedEng != nil {
+			live := active[:0]
+			for _, a := range active {
+				if a.prefilling && a.req.cancelled() {
+					releaseSlot(a, false)
+					a.req.done <- batchResult{tokens: a.gen}
+					continue
+				}
+				live = append(live, a)
+			}
+			active = live
+			if len(active) == 0 {
+				continue
+			}
+
+			hasPref := false
+			for _, a := range active {
+				if a.prefilling {
+					hasPref = true
+					break
+				}
+			}
+			if hasPref {
+				syncCaps()
+				slideCap, _ := s.slotCaps()
+				slideWin := 0
+				if sw, ok := s.eng.(interface{ SlotSlidingWindow() int }); ok {
+					slideWin = sw.SlotSlidingWindow()
+				}
+				safeSlideChunk := 0
+				if slideCap > 0 && slideWin > 0 {
+					safeSlideChunk = max(1, slideCap-slideWin+1)
+				}
+				budget := s.prefillChunk
+				if budget <= 0 {
+					budget = min(s.mixedEng.MaxMixedBatchTokens(), 128)
+				}
+
+				type rowAction struct {
+					state  *activeSlotState
+					isPref bool
+					newOff int
+					logitI int
+				}
+				var rowSlots, rowPositions, rowTokens, logitRows []int
+				var actions []rowAction
+
+				// 1) Pack ALL decoding slots first (with logitRows).
+				for _, a := range active {
+					if a.prefilling {
+						continue
+					}
+					if len(logitRows) >= 16 || len(rowSlots) >= budget {
+						break
+					}
+					logitI := len(logitRows)
+					logitRows = append(logitRows, len(rowSlots))
+					rowSlots = append(rowSlots, a.slot)
+					rowPositions = append(rowPositions, a.seqLen)
+					rowTokens = append(rowTokens, a.lastTok)
+					actions = append(actions, rowAction{
+						state:  a,
+						isPref: false,
+						newOff: a.seqLen + 1,
+						logitI: logitI,
+					})
+				}
+
+				// 2) Distribute remaining budget across ready prefilling slots.
+				remBudget := budget - len(rowSlots)
+				type prefCand struct {
+					a        *activeSlotState
+					maxChunk int
+					alloc    int
+				}
+				var cands []prefCand
+				for _, a := range active {
+					if !a.prefilling || a.waitingForDonor != nil {
+						continue
+					}
+					need := len(a.req.promptIDs) - a.prefillOff
+					// Cap chunk at earliest waiting sibling's sharedPrefixLen so blit stays ring-safe.
+					for _, sib := range active {
+						if sib.waitingForDonor == a && sib.sharedPrefixLen > a.prefillOff && sib.sharedPrefixLen-a.prefillOff < need {
+							need = sib.sharedPrefixLen - a.prefillOff
+						}
+					}
+					if safeSlideChunk > 0 && need > 0 && a.prefillOff+need-1 >= slideWin {
+						if a.prefillOff < slideWin {
+							toBoundary := slideWin - a.prefillOff
+							limit := max(toBoundary, safeSlideChunk)
+							if need > limit {
+								need = limit
+							}
+						} else if need > safeSlideChunk {
+							need = safeSlideChunk
+						}
+					}
+					if need > 0 {
+						cands = append(cands, prefCand{a: a, maxChunk: need})
+					}
+				}
+				if remBudget > 0 && len(cands) > 0 {
+					left := remBudget
+					share := max(1, remBudget/len(cands))
+					for i := range cands {
+						if left <= 0 {
+							break
+						}
+						take := min(cands[i].maxChunk, share, left)
+						cands[i].alloc = take
+						left -= take
+					}
+					for i := range cands {
+						if left <= 0 {
+							break
+						}
+						room := cands[i].maxChunk - cands[i].alloc
+						if room > 0 {
+							take := min(room, left)
+							cands[i].alloc += take
+							left -= take
+						}
+					}
+					for _, c := range cands {
+						a := c.a
+						n := c.alloc
+						if n <= 0 {
+							continue
+						}
+						finishes := (a.prefillOff + n == len(a.req.promptIDs))
+						if finishes && len(logitRows) == 16 {
+							n--
+							finishes = false
+							if n <= 0 {
+								continue
+							}
+						}
+						for k := 0; k < n; k++ {
+							rowSlots = append(rowSlots, a.slot)
+							rowPositions = append(rowPositions, a.prefillOff+k)
+							rowTokens = append(rowTokens, a.req.promptIDs[a.prefillOff+k])
+						}
+						logitI := -1
+						if finishes {
+							logitI = len(logitRows)
+							logitRows = append(logitRows, len(rowSlots)-1)
+						}
+						actions = append(actions, rowAction{
+							state:  a,
+							isPref: true,
+							newOff: a.prefillOff + n,
+							logitI: logitI,
+						})
+					}
+				}
+
+				if len(rowSlots) == 0 {
+					for _, a := range active {
+						if a.waitingForDonor != nil {
+							a.waitingForDonor = nil
+							a.sharedPrefixLen = 0
+						}
+					}
+					continue
+				}
+
+				preds, err := s.mixedEng.StepMixedBatchSlots(rowSlots, rowPositions, rowTokens, logitRows)
+				end := time.Now()
+				s.batchedSteps.Add(1)
+				if err == nil && len(preds) != len(logitRows) {
+					err = fmt.Errorf("StepMixedBatchSlots returned %d predictions for %d logitRows", len(preds), len(logitRows))
+				}
+				if err != nil {
+					for _, a := range active {
+						releaseSlot(a, false)
+						a.req.done <- batchResult{tokens: a.gen, err: err}
+					}
+					active = active[:0]
+					continue
+				}
+
+				// Pass 1: commit seqLens, record active prefixes, and unblock waiting siblings
+				// BEFORE releasing any finished slot back to freeSlots.
+				for _, act := range actions {
+					a := act.state
+					if act.isPref {
+						a.prefillOff = act.newOff
+						a.seqLen = act.newOff
+					} else {
+						a.seqLen = act.newOff
+					}
+					s.seqSetter.SetSlotSeqLen(a.slot, a.seqLen)
+					if act.isPref && s.slotPrefixes != nil && len(a.req.overrides) == 0 {
+						needRecord := act.logitI >= 0
+						if !needRecord {
+							for _, sib := range active {
+								if sib.waitingForDonor == a && a.prefillOff >= sib.sharedPrefixLen {
+									needRecord = true
+									break
+								}
+							}
+						}
+						if needRecord {
+							s.slotPrefixes.RecordActivePrefix(a.slot, a.req.promptIDs[:a.prefillOff], a.prefillOff)
+						}
+					}
+					if act.isPref {
+						for _, sib := range active {
+							if sib.waitingForDonor == a && a.prefillOff >= sib.sharedPrefixLen {
+								if s.copier != nil && s.copier.CopySlotPrefix(sib.slot, a.slot, sib.sharedPrefixLen) == nil {
+									sib.prefixCached = sib.sharedPrefixLen
+									sib.prefillOff = sib.sharedPrefixLen
+									sib.seqLen = sib.sharedPrefixLen
+									if s.slotPrefixes != nil {
+										s.slotPrefixes.RecordActivePrefix(sib.slot, sib.req.promptIDs[:sib.prefillOff], sib.prefillOff)
+									}
+								} else {
+									s.batchEng.ResetSlot(sib.slot)
+									sib.prefixCached = 0
+									sib.prefillOff = 0
+									sib.seqLen = 0
+								}
+								sib.waitingForDonor = nil
+							}
+						}
+					}
+				}
+
+				// Pass 2: emit tokens and transition/finish slots.
+				finished := make(map[*activeSlotState]bool)
+				baseStats := s.eng.Stats()
+				for _, act := range actions {
+					if act.logitI < 0 {
+						continue
+					}
+					a := act.state
+					tok := preds[act.logitI]
+					if act.isPref {
+						a.first = end
+						a.prefilling = false
+						a.lastTok = tok
+						history := make([]int, len(a.req.promptIDs)+1)
+						copy(history, a.req.promptIDs)
+						history[len(a.req.promptIDs)] = tok
+						a.history = history
+						a.gen = append(a.gen, tok)
+					} else {
+						a.lastTok = tok
+						a.gen = append(a.gen, tok)
+						a.history = append(a.history, tok)
+					}
+					if a.req.onToken != nil {
+						a.req.onToken(tok)
+					}
+					if a.stopSet[tok] || len(a.gen) >= a.req.maxTokens || a.req.cancelled() {
+						finished[a] = true
+						releaseSlot(a, true)
+						a.req.done <- batchResult{tokens: a.gen, stats: a.stats(baseStats, end)}
+					}
+				}
+				if len(finished) > 0 {
+					keep := active[:0]
+					for _, a := range active {
+						if !finished[a] {
+							keep = append(keep, a)
+						}
+					}
+					active = keep
+				}
+				continue
+			}
 		}
 
 		if s.specEng != nil && os.Getenv("EOS_MULTISLOT_SPEC") != "0" {

@@ -36,6 +36,22 @@ type BatchEngine interface {
 	StepBatchSlots(slots []int, tokenIDs []int) (nextTokens []int, err error)
 }
 
+// MixedBatchEngine is optionally implemented by GPU engines that can evaluate
+// 1..MaxMixedBatchTokens() arbitrary (slot, pos, tokenID) rows in one GPU pass
+// (interleaving chunked prefill and decode) and compute greedy argmax only for
+// the row indices in logitRows (len(logitRows) <= 16). It does not mutate
+// slotSeqLens; callers commit each slot's length via SetSlotSeqLen.
+type MixedBatchEngine interface {
+	MaxMixedBatchTokens() int
+	StepMixedBatchSlots(slots, positions, tokenIDs, logitRows []int) ([]int, error)
+}
+
+// SlotPrefixCopier is optionally implemented by GPU engines that can GPU-copy
+// KV state for [0..prefixLen) from srcSlot to dstSlot and set slotSeqLens[dstSlot] = prefixLen.
+type SlotPrefixCopier interface {
+	CopySlotPrefix(dstSlot, srcSlot, prefixLen int) error
+}
+
 // DraftTruncater lets a stateful TokenDrafter discard an uncommitted suffix.
 // After a partial match, accepted is the number of tokens to keep from the
 // most recent proposal. It excludes the target's anchor and correction.
