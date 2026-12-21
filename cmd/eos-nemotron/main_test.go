@@ -12,7 +12,7 @@ import (
 
 func TestServeEndpointsAndEOSKV2Prefill(t *testing.T) {
 	cfg := nemotronh.DefaultCascade3Config()
-	mux := newServeMux(cfg)
+	mux := newServeMux(cfg, nil)
 
 	// /healthz
 	rr := httptest.NewRecorder()

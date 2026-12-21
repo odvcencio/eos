@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	eosruntime "m31labs.dev/eos/runtime"
 	"m31labs.dev/eos/runtime/nemotronh"
 )
 
@@ -215,7 +216,6 @@ func cmdBench(args []string) error {
 		return out
 	}
 
-	// EOSKV2 encode/decode microbenchmark on full Cascade-3 state (23M FP16 + 6* Q4, seq=16).
 	cache, err := nemotronh.NewHybridStateCache(cfg, true)
 	if err != nil {
 		return err
@@ -253,7 +253,6 @@ func cmdBench(args []string) error {
 		"backend":          "cpu",
 	}
 
-	// Optional GPU bench via platform helper.
 	x := mkRand(*seqLen*inter, 0.25)
 	B := mkRand(*seqLen*cfg.NGroups*cfg.SSMStateSize, 0.15)
 	C := mkRand(*seqLen*cfg.NGroups*cfg.SSMStateSize, 0.15)
@@ -284,20 +283,172 @@ func cmdBench(args []string) error {
 	return enc.Encode(res)
 }
 
-func newServeMux(cfg nemotronh.NemotronHConfig) *http.ServeMux {
+type chatMessage struct {
+	Role             string `json:"role"`
+	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+}
+
+func formatChatML(messages []chatMessage, enableThinking bool) string {
+	var b strings.Builder
+	loop := messages
+	sysMsg := ""
+	if len(messages) > 0 && messages[0].Role == "system" {
+		sysMsg = messages[0].Content
+		loop = messages[1:]
+	}
+	b.WriteString("<|im_start|>system\n")
+	b.WriteString(sysMsg)
+	b.WriteString("<|im_end|>\n")
+	for _, m := range loop {
+		switch m.Role {
+		case "assistant":
+			content := m.Content
+			if strings.TrimSpace(m.ReasoningContent) != "" {
+				content = "<think>" + strings.TrimSpace(m.ReasoningContent) + "</think>" + strings.TrimSpace(m.Content)
+			} else if !strings.Contains(content, "<think>") && !strings.Contains(content, "</think>") {
+				content = "<think></think>" + content
+			}
+			b.WriteString("<|im_start|>assistant\n")
+			b.WriteString(strings.TrimSpace(content))
+			b.WriteString("<|im_end|>\n")
+		case "user", "system":
+			b.WriteString("<|im_start|>")
+			b.WriteString(m.Role)
+			b.WriteByte('\n')
+			b.WriteString(m.Content)
+			b.WriteString("<|im_end|>\n")
+		default:
+			b.WriteString("<|im_start|>")
+			b.WriteString(m.Role)
+			b.WriteByte('\n')
+			b.WriteString(m.Content)
+			b.WriteString("<|im_end|>\n")
+		}
+	}
+	if enableThinking {
+		b.WriteString("<|im_start|>assistant\n<think>")
+	} else {
+		b.WriteString("<|im_start|>assistant\n<think></think>")
+	}
+	return b.String()
+}
+
+func sampleTemperature(logits []float32, temp float64, rng *rand.Rand) int {
+	if temp <= 0 || len(logits) == 0 {
+		best := 0
+		bv := logits[0]
+		for i := 1; i < len(logits); i++ {
+			if logits[i] > bv {
+				bv = logits[i]
+				best = i
+			}
+		}
+		return best
+	}
+	invT := 1.0 / temp
+	maxL := float64(logits[0]) * invT
+	for i := 1; i < len(logits); i++ {
+		v := float64(logits[i]) * invT
+		if v > maxL {
+			maxL = v
+		}
+	}
+	sum := 0.0
+	probs := make([]float64, len(logits))
+	for i, l := range logits {
+		p := math.Exp(float64(l)*invT - maxL)
+		probs[i] = p
+		sum += p
+	}
+	target := rng.Float64() * sum
+	run := 0.0
+	for i, p := range probs {
+		run += p
+		if run >= target {
+			return i
+		}
+	}
+	return len(logits) - 1
+}
+
+func splitThinkContent(raw string, startedInThink bool) (reasoning, content string) {
+	if startedInThink {
+		raw = "<think>" + raw
+	}
+	if idx := strings.Index(raw, "</think>"); idx >= 0 {
+		left := raw[:idx]
+		left = strings.TrimPrefix(left, "<think>")
+		return strings.TrimSpace(left), strings.TrimSpace(raw[idx+len("</think>"):])
+	}
+	if strings.HasPrefix(raw, "<think>") {
+		return strings.TrimSpace(strings.TrimPrefix(raw, "<think>")), ""
+	}
+	return "", raw
+}
+
+type realServeEngine struct {
+	mu              sync.Mutex
+	model           *nemotronh.ResidentMetalModel
+	tok             *eosruntime.HFBPETokenizer
+	eosSet          map[int]bool
+	defaultThinking bool
+	maxCtx          int
+	modelName       string
+}
+
+func newRealServeEngine(modelDir string, maxCtx int, defaultThinking bool) (*realServeEngine, error) {
+	tok, err := eosruntime.LoadHFBPETokenizerFromDir(modelDir)
+	if err != nil {
+		return nil, fmt.Errorf("load tokenizer: %w", err)
+	}
+	model, err := nemotronh.OpenResidentMLX4Metal(modelDir, maxCtx)
+	if err != nil {
+		return nil, err
+	}
+	cfg := model.Config()
+	eosSet := make(map[int]bool, len(cfg.EOSTokenIDs)+2)
+	for _, id := range cfg.EOSTokenIDs {
+		eosSet[id] = true
+	}
+	if len(eosSet) == 0 {
+		eosSet[2] = true
+		eosSet[11] = true
+	}
+	return &realServeEngine{
+		model:           model,
+		tok:             tok,
+		eosSet:          eosSet,
+		defaultThinking: defaultThinking,
+		maxCtx:          maxCtx,
+		modelName:       "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+	}, nil
+}
+
+func newServeMux(cfg nemotronh.NemotronHConfig, eng *realServeEngine) *http.ServeMux {
 	mux := http.NewServeMux()
 	var mu sync.Mutex
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		pc, _ := cfg.CountLayers()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		resp := map[string]any{
+			"ok":          true,
 			"status":      "ok",
 			"model":       "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
 			"layers":      cfg.NumHiddenLayers,
 			"counts":      pc,
 			"state_codec": "EOSKV2",
-		})
+			"mode":        "synthetic",
+		}
+		if eng != nil {
+			resp["mode"] = "real"
+			resp["backend"] = "metal4-mlx4"
+			resp["max_ctx"] = eng.maxCtx
+			resp["used_bytes"] = eng.model.UsedBytes()
+			resp["default_thinking"] = eng.defaultThinking
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	mux.HandleFunc("/v1/internal/prefill_kv", func(w http.ResponseWriter, r *http.Request) {
@@ -335,7 +486,6 @@ func newServeMux(cfg nemotronh.NemotronHConfig) *http.ServeMux {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		// Seed deterministic hybrid state from prompt IDs (weights not loaded in skeleton mode).
 		kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
 		kRow := make([]float32, kvDim)
 		vRow := make([]float32, kvDim)
@@ -387,14 +537,18 @@ func newServeMux(cfg nemotronh.NemotronHConfig) *http.ServeMux {
 			return
 		}
 		var req struct {
-			Model    string `json:"model"`
-			Messages []struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
-			} `json:"messages"`
-			Stream bool `json:"stream,omitempty"`
+			Model              string        `json:"model"`
+			Messages           []chatMessage `json:"messages"`
+			MaxTokens          int           `json:"max_tokens,omitempty"`
+			Temperature        *float64      `json:"temperature,omitempty"`
+			Stream             bool          `json:"stream,omitempty"`
+			EnableThinking     *bool         `json:"enable_thinking,omitempty"`
+			ReasoningEffort    string        `json:"reasoning_effort,omitempty"`
+			ChatTemplateKwargs struct {
+				EnableThinking *bool `json:"enable_thinking,omitempty"`
+			} `json:"chat_template_kwargs,omitempty"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&req); err != nil {
 			http.Error(w, fmt.Sprintf("invalid json: %v", err), http.StatusBadRequest)
 			return
 		}
@@ -402,47 +556,225 @@ func newServeMux(cfg nemotronh.NemotronHConfig) *http.ServeMux {
 		if model == "" {
 			model = "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
 		}
-		lastMsg := ""
-		if len(req.Messages) > 0 {
-			lastMsg = req.Messages[len(req.Messages)-1].Content
-		}
-		reply := fmt.Sprintf("[eos-nemotron dry-run] Cascade-3 (52L: 23M/23E/6*) received %d chars: %s",
-			len(lastMsg), strings.TrimSpace(lastMsg))
 		created := time.Now().Unix()
 
+		if eng == nil {
+			lastMsg := ""
+			if len(req.Messages) > 0 {
+				lastMsg = req.Messages[len(req.Messages)-1].Content
+			}
+			reply := fmt.Sprintf("[eos-nemotron dry-run] Cascade-3 (52L: 23M/23E/6*) received %d chars: %s",
+				len(lastMsg), strings.TrimSpace(lastMsg))
+			if req.Stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				chunk := map[string]any{
+					"id": "chatcmpl-nemotronh-0", "object": "chat.completion.chunk",
+					"created": created, "model": model,
+					"choices": []map[string]any{{
+						"index": 0, "delta": map[string]string{"role": "assistant", "content": reply},
+						"finish_reason": "stop",
+					}},
+				}
+				b, _ := json.Marshal(chunk)
+				fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "chatcmpl-nemotronh-0", "object": "chat.completion",
+				"created": created, "model": model,
+				"choices": []map[string]any{{
+					"index": 0, "message": map[string]string{"role": "assistant", "content": reply},
+					"finish_reason": "stop",
+				}},
+				"usage": map[string]int{
+					"prompt_tokens": len(lastMsg), "completion_tokens": len(reply),
+					"total_tokens": len(lastMsg) + len(reply),
+				},
+			})
+			return
+		}
+
+		// Real Cascade-3 MLX-4bit Metal 4 inference path.
+		enableThinking := eng.defaultThinking
+		if req.EnableThinking != nil {
+			enableThinking = *req.EnableThinking
+		} else if req.ChatTemplateKwargs.EnableThinking != nil {
+			enableThinking = *req.ChatTemplateKwargs.EnableThinking
+		} else if req.ReasoningEffort != "" {
+			re := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+			enableThinking = re != "none" && re != "off" && re != "direct"
+		}
+		maxTokens := req.MaxTokens
+		if maxTokens <= 0 {
+			maxTokens = 512
+		}
+		temp := 0.0
+		if req.Temperature != nil {
+			temp = *req.Temperature
+		}
+
+		promptText := formatChatML(req.Messages, enableThinking)
+		promptIDs := eng.tok.Encode(promptText)
+		if len(promptIDs) == 0 {
+			http.Error(w, "empty encoded prompt", http.StatusBadRequest)
+			return
+		}
+		if len(promptIDs)+1 >= eng.maxCtx {
+			http.Error(w, fmt.Sprintf("prompt length %d exceeds max_ctx %d", len(promptIDs), eng.maxCtx), http.StatusBadRequest)
+			return
+		}
+
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		eng.model.Reset()
+
+		wantLogits := temp > 0
+		tPrefill := time.Now()
+		var nextTok int
+		var logits []float32
+		var err error
+		for i, id := range promptIDs {
+			needLogits := wantLogits && i == len(promptIDs)-1
+			nextTok, logits, err = eng.model.StepToken(int(id), needLogits)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("prefill step %d: %v", i, err), http.StatusInternalServerError)
+				return
+			}
+		}
+		prefillMS := float64(time.Since(tPrefill).Microseconds()) / 1000.0
+		rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+		if wantLogits {
+			nextTok = sampleTemperature(logits, temp, rng)
+		}
+
+		var flusher http.Flusher
 		if req.Stream {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Accel-Buffering", "no")
+			flusher, _ = w.(http.Flusher)
+		}
+
+		emitChunk := func(delta map[string]string, finish any) {
 			chunk := map[string]any{
-				"id":      "chatcmpl-nemotronh-0",
-				"object":  "chat.completion.chunk",
-				"created": created,
-				"model":   model,
+				"id": "chatcmpl-cascade3", "object": "chat.completion.chunk",
+				"created": created, "model": model,
 				"choices": []map[string]any{{
-					"index":         0,
-					"delta":         map[string]string{"role": "assistant", "content": reply},
-					"finish_reason": "stop",
+					"index": 0, "delta": delta, "finish_reason": finish,
 				}},
 			}
 			b, _ := json.Marshal(chunk)
-			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+
+		tDecode := time.Now()
+		genIDs := make([]int32, 0, maxTokens)
+		finishReason := "length"
+		prevText := ""
+		inThink := enableThinking
+		for step := 0; step < maxTokens; step++ {
+			if eng.eosSet[nextTok] {
+				finishReason = "stop"
+				break
+			}
+			genIDs = append(genIDs, int32(nextTok))
+			if req.Stream {
+				curText := eng.tok.DecodeWithOptions(genIDs, true)
+				if len(curText) > len(prevText) {
+					diff := curText[len(prevText):]
+					prevText = curText
+					if inThink {
+						if idx := strings.Index(diff, "</think>"); idx >= 0 {
+							if idx > 0 {
+								emitChunk(map[string]string{"reasoning_content": diff[:idx]}, nil)
+							}
+							inThink = false
+							after := diff[idx+len("</think>"):]
+							if after != "" {
+								emitChunk(map[string]string{"content": after}, nil)
+							}
+						} else {
+							emitChunk(map[string]string{"reasoning_content": diff}, nil)
+						}
+					} else {
+						emitChunk(map[string]string{"content": diff}, nil)
+					}
+				}
+			}
+			if step == maxTokens-1 || eng.model.SeqLen() >= eng.maxCtx {
+				break
+			}
+			nextTok, logits, err = eng.model.StepToken(nextTok, wantLogits)
+			if err != nil {
+				if req.Stream {
+					fmt.Fprintf(w, "data: [DONE]\n\n")
+					if flusher != nil {
+						flusher.Flush()
+					}
+					return
+				}
+				http.Error(w, fmt.Sprintf("decode step %d: %v", step, err), http.StatusInternalServerError)
+				return
+			}
+			if wantLogits {
+				nextTok = sampleTemperature(logits, temp, rng)
+			}
+		}
+		decodeMS := float64(time.Since(tDecode).Microseconds()) / 1000.0
+		prefillTPS := 0.0
+		if prefillMS > 0 {
+			prefillTPS = float64(len(promptIDs)) * 1000.0 / prefillMS
+		}
+		decodeTPS := 0.0
+		if decodeMS > 0 && len(genIDs) > 0 {
+			decodeTPS = float64(len(genIDs)) * 1000.0 / decodeMS
+		}
+
+		if req.Stream {
+			emitChunk(map[string]string{}, finishReason)
+			fmt.Fprintf(w, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
 			return
+		}
+
+		fullText := eng.tok.DecodeWithOptions(genIDs, true)
+		reasoning, content := splitThinkContent(fullText, enableThinking)
+		msg := map[string]any{"role": "assistant", "content": content}
+		if reasoning != "" {
+			msg["reasoning_content"] = reasoning
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":      "chatcmpl-nemotronh-0",
-			"object":  "chat.completion",
-			"created": created,
-			"model":   model,
+			"id": "chatcmpl-cascade3", "object": "chat.completion",
+			"created": created, "model": model,
 			"choices": []map[string]any{{
-				"index":         0,
-				"message":       map[string]string{"role": "assistant", "content": reply},
-				"finish_reason": "stop",
+				"index": 0, "message": msg, "finish_reason": finishReason,
 			}},
-			"usage": map[string]int{
-				"prompt_tokens":     len(lastMsg),
-				"completion_tokens": len(reply),
-				"total_tokens":      len(lastMsg) + len(reply),
+			"usage": map[string]any{
+				"prompt_tokens":     len(promptIDs),
+				"completion_tokens": len(genIDs),
+				"total_tokens":      len(promptIDs) + len(genIDs),
+				"prompt_tokens_details": map[string]any{
+					"cached_tokens": 0,
+				},
+			},
+			"eos_stats": map[string]any{
+				"prefill_ms":          prefillMS,
+				"decode_ms":           decodeMS,
+				"prefill_tok_per_sec": prefillTPS,
+				"decode_tok_per_sec":  decodeTPS,
+				"prompt_tokens":       len(promptIDs),
+				"generated_tokens":    len(genIDs),
+				"used_bytes":          eng.model.UsedBytes(),
+				"backend":             "metal4-mlx4",
+				"thinking_enabled":    enableThinking,
 			},
 		})
 	})
@@ -454,6 +786,9 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("addr", ":8080", "HTTP listen address")
 	cfgPath := fs.String("config", "", "optional config.json path")
+	modelDir := fs.String("model", "", "optional MLX-4bit Cascade-3 model directory for real Metal 4 serving")
+	maxCtx := fs.Int("max-ctx", 32768, "maximum context length (KV cache allocated for 6 NoPE GQA layers)")
+	defaultThinking := fs.Bool("default-thinking", false, "enable <think> mode by default when request omits enable_thinking")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -465,11 +800,30 @@ func cmdServe(args []string) error {
 			return err
 		}
 	}
+	var eng *realServeEngine
+	if *modelDir != "" {
+		t0 := time.Now()
+		var err error
+		eng, err = newRealServeEngine(*modelDir, *maxCtx, *defaultThinking)
+		if err != nil {
+			return err
+		}
+		defer eng.model.Close()
+		cfg = eng.model.Config()
+		fmt.Printf("loaded real Cascade-3 MLX-4bit model from %s in %.1fms (used=%.2f GiB, max_ctx=%d)\n",
+			*modelDir, float64(time.Since(t0).Microseconds())/1000.0,
+			float64(eng.model.UsedBytes())/(1024.0*1024.0*1024.0), *maxCtx)
+	}
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newServeMux(cfg),
+		Handler:           newServeMux(cfg, eng),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	fmt.Printf("eos-nemotron listening on %s (EOSKV2 enabled)\n", *addr)
+	fmt.Printf("eos-nemotron listening on %s (EOSKV2 enabled, mode=%s)\n", *addr, func() string {
+		if eng != nil {
+			return "real"
+		}
+		return "synthetic"
+	}())
 	return srv.ListenAndServe()
 }
