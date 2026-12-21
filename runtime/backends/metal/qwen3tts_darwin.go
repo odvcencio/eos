@@ -129,6 +129,12 @@ typedef struct {
     void *psoGemvGateUpQ4;
     void *psoGemvQKVQ8;
     void *psoGemvQKVQ4;
+    void *psoLinearF32MMA;
+    void *psoLinearQ8MMA;
+    void *psoLinearQ4MMA;
+    void *psoConvK1MMA;
+    void *psoConv1dMMA;
+    int useMMA;
 } q3t_metal_ctx;
 
 static char *q3t_ns_err(NSError *err, const char *fallback) {
@@ -184,6 +190,11 @@ static void q3t_ctx_close(q3t_metal_ctx *ctx) {
     q3t_rel(ctx->psoGemvGateUpQ4);
     q3t_rel(ctx->psoGemvQKVQ8);
     q3t_rel(ctx->psoGemvQKVQ4);
+    q3t_rel(ctx->psoLinearF32MMA);
+    q3t_rel(ctx->psoLinearQ8MMA);
+    q3t_rel(ctx->psoLinearQ4MMA);
+    q3t_rel(ctx->psoConvK1MMA);
+    q3t_rel(ctx->psoConv1dMMA);
     q3t_rel(ctx->dummy);
     q3t_rel(ctx->library);
     q3t_rel(ctx->queue);
@@ -238,7 +249,14 @@ static q3t_metal_ctx *q3t_ctx_create(const char *src, char **err) {
         LOAD(psoGemvGateUpQ4, "q3t_m_gemv_gate_up_swiglu_q4")
         LOAD(psoGemvQKVQ8,    "q3t_m_gemv_qkv_q8")
         LOAD(psoGemvQKVQ4,    "q3t_m_gemv_qkv_q4")
+        LOAD(psoLinearF32MMA, "q3t_m_linear_f32_mma")
+        LOAD(psoLinearQ8MMA,  "q3t_m_linear_q8_mma")
+        LOAD(psoLinearQ4MMA,  "q3t_m_linear_q4_mma")
+        LOAD(psoConvK1MMA,    "q3t_m_conv1d_k1_mma")
+        LOAD(psoConv1dMMA,    "q3t_m_causal_conv1d_mma")
         #undef LOAD
+        const char *noMMA = getenv("EOS_Q3T_METAL_NO_MMA");
+        ctx->useMMA = (noMMA && strcmp(noMMA, "1") == 0) ? 0 : 1;
         return ctx;
     }
 }
@@ -304,6 +322,15 @@ static void q3t_enc_linear_f32_ex(q3t_metal_ctx *ctx, void *encPtr, void *x, siz
         [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((outD + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (ctx->useMMA && T >= 8 && (outD & 15) == 0 && (inD & 15) == 0 && outD >= 16 && inD >= 16) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoLinearF32MMA];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+        [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        MTLSize tg = MTLSizeMake((outD + 63) / 64, (T + 63) / 64, 1);
+        [enc dispatchThreadgroups:tg threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoLinearF32];
         [enc setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
@@ -324,16 +351,29 @@ static void q3t_enc_linear_f32(q3t_metal_ctx *ctx, void *encPtr, void *x, size_t
 static void q3t_enc_linear_q_ex(q3t_metal_ctx *ctx, void *encPtr, int isQ4, void *x, size_t xOff, void *w, void *sc, void *b, void *out, size_t oOff, int T, int inD, int outD, int hasBias, int gs, int bar) {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
     Q3TLinearParams p = {T, inD, outD, hasBias, gs};
-    void *pso = isQ4 ? ctx->psoLinearQ4 : ctx->psoLinearQ8;
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
-    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
-    [enc setBuffer:(__bridge id<MTLBuffer>)sc offset:0 atIndex:2];
-    [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:3];
-    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:4];
-    [enc setBytes:&p length:sizeof(p) atIndex:5];
-    MTLSize tg = MTLSizeMake((outD + 7) / 8, (T + 3) / 4, 1);
-    [enc dispatchThreadgroups:tg threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (ctx->useMMA && T >= 8 && (outD & 15) == 0 && (inD & 15) == 0 && outD >= 16 && inD >= 16) {
+        void *pso = isQ4 ? ctx->psoLinearQ4MMA : ctx->psoLinearQ8MMA;
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)sc offset:0 atIndex:2];
+        [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:4];
+        [enc setBytes:&p length:sizeof(p) atIndex:5];
+        MTLSize tg = MTLSizeMake((outD + 63) / 64, (T + 63) / 64, 1);
+        [enc dispatchThreadgroups:tg threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        void *pso = isQ4 ? ctx->psoLinearQ4 : ctx->psoLinearQ8;
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)sc offset:0 atIndex:2];
+        [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out offset:oOff atIndex:4];
+        [enc setBytes:&p length:sizeof(p) atIndex:5];
+        MTLSize tg = MTLSizeMake((outD + 7) / 8, (T + 3) / 4, 1);
+        [enc dispatchThreadgroups:tg threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
     if (bar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
@@ -458,26 +498,46 @@ static void q3t_enc_rvq_gather(q3t_metal_ctx *ctx, void *encPtr, void *codes, vo
 static void q3t_enc_conv_k1(q3t_metal_ctx *ctx, void *encPtr, void *x, void *w, void *b, void *out, int inCh, int outCh, int T, int accum) {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
     Q3TConvK1Params p = {inCh, outCh, T, b != NULL, accum};
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoConvK1];
-    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
-    [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
-    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
-    [enc setBytes:&p length:sizeof(p) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake((T + 31) / 32, (outCh + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    if (ctx->useMMA && T >= 16 && (outCh & 15) == 0 && (inCh & 15) == 0 && outCh >= 16 && inCh >= 16) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoConvK1MMA];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+        [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((T + 63) / 64, (outCh + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoConvK1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+        [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((T + 31) / 32, (outCh + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    }
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 static void q3t_enc_conv1d(q3t_metal_ctx *ctx, void *encPtr, void *x, void *w, void *b, void *out, int inCh, int outCh, int T, int k, int dil, int addRes, int clampOut) {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encPtr;
     Q3TConv1dParams p = {inCh, outCh, T, k, dil, b != NULL, addRes, clampOut};
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoConv1d];
-    [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
-    [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
-    [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
-    [enc setBytes:&p length:sizeof(p) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake((T + 31) / 32, (outCh + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    if (ctx->useMMA && T >= 16 && outCh >= 32 && inCh >= 32 && (outCh & 15) == 0 && (inCh & 15) == 0) {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoConv1dMMA];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+        [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((T + 63) / 64, (outCh + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->psoConv1d];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w offset:0 atIndex:1];
+        [enc setBuffer:q3t_or_dummy(ctx, b) offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((T + 31) / 32, (outCh + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    }
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
@@ -675,6 +735,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -706,6 +767,51 @@ func q3tAllocF32(ctx *C.q3t_metal_ctx, data []float32) unsafe.Pointer {
 
 func q3tAllocEmpty(ctx *C.q3t_metal_ctx, bytes int) unsafe.Pointer {
 	return C.q3t_buf_alloc(ctx, C.size_t(bytes), nil)
+}
+
+func benchQ3TMetalConv(x, w, bias []float32, inCh, outCh, T, k, dil int, isK1 bool, iters int) ([]float32, float64, error) {
+	ctx, err := q3tNewCtx()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer C.q3t_ctx_close(ctx)
+	bx := q3tAllocF32(ctx, x)
+	bw := q3tAllocF32(ctx, w)
+	bb := q3tAllocF32(ctx, bias)
+	bo := q3tAllocEmpty(ctx, outCh*T*4)
+	defer func() {
+		C.q3t_rel(bx)
+		C.q3t_rel(bw)
+		C.q3t_rel(bb)
+		C.q3t_rel(bo)
+	}()
+	runOnce := func() error {
+		cb := C.q3t_cmd_begin(ctx)
+		enc := C.q3t_enc_begin(cb)
+		if isK1 {
+			C.q3t_enc_conv_k1(ctx, enc, bx, bw, bb, bo, C.int(inCh), C.int(outCh), C.int(T), 0)
+		} else {
+			C.q3t_enc_conv1d(ctx, enc, bx, bw, bb, bo, C.int(inCh), C.int(outCh), C.int(T), C.int(k), C.int(dil), 0, 0)
+		}
+		var failure *C.char
+		if C.q3t_cmd_commit_wait(enc, cb, &failure) != 0 {
+			return q3tMetalErr(failure)
+		}
+		return nil
+	}
+	if err := runOnce(); err != nil {
+		return nil, 0, err
+	}
+	t0 := time.Now()
+	for i := 0; i < iters; i++ {
+		if err := runOnce(); err != nil {
+			return nil, 0, err
+		}
+	}
+	ms := float64(time.Since(t0).Microseconds()) / float64(iters) / 1000.0
+	out := make([]float32, outCh*T)
+	copy(out, unsafe.Slice((*float32)(C.q3t_buf_contents(bo)), len(out)))
+	return out, ms, nil
 }
 
 type q3tMetalLinear struct {

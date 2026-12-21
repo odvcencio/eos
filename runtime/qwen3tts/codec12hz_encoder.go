@@ -1,10 +1,16 @@
 package qwen3tts
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
+	"unsafe"
 )
 
 type mimiConv1d struct {
@@ -48,6 +54,79 @@ type mimiCodebook struct {
 	Embed []float32 // [Size, Dim] pre-normalized embed_sum / max(cluster_usage, 1e-5)
 }
 
+// MimiEncoderAccelerator is an optional backend hook (e.g. CUDA/Metal) for
+// accelerating Mimi 12Hz voice-clone encoding. Implementations return flattened
+// [frames, ValidQuantizers] RVQ codes and the frame count.
+type MimiEncoderAccelerator interface {
+	EncodeMimi24k(audio24k []float32, enc *Codec12HzEncoderWeights) (codes []int32, frames int, err error)
+}
+
+type mimiCacheEntry struct {
+	codes    []int32
+	frames   int
+	lastUsed uint64
+}
+
+type mimiCodeCache struct {
+	mu      sync.Mutex
+	clock   uint64
+	maxSize int
+	entries map[string]mimiCacheEntry
+}
+
+var defaultMimiCodeCache = &mimiCodeCache{
+	maxSize: 128,
+	entries: make(map[string]mimiCacheEntry),
+}
+
+func (c *mimiCodeCache) get(key string) ([]int32, int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[key]
+	if !ok {
+		return nil, 0, false
+	}
+	c.clock++
+	e.lastUsed = c.clock
+	c.entries[key] = e
+	out := make([]int32, len(e.codes))
+	copy(out, e.codes)
+	return out, e.frames, true
+}
+
+func (c *mimiCodeCache) put(key string, codes []int32, frames int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]mimiCacheEntry)
+	}
+	if c.maxSize <= 0 {
+		c.maxSize = 128
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxSize {
+		var oldestKey string
+		oldestTick := uint64(math.MaxUint64)
+		for k, v := range c.entries {
+			if v.lastUsed < oldestTick {
+				oldestTick = v.lastUsed
+				oldestKey = k
+			}
+		}
+		delete(c.entries, oldestKey)
+	}
+	c.clock++
+	cp := make([]int32, len(codes))
+	copy(cp, codes)
+	c.entries[key] = mimiCacheEntry{codes: cp, frames: frames, lastUsed: c.clock}
+}
+
+func (c *mimiCodeCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = make(map[string]mimiCacheEntry)
+	c.clock = 0
+}
+
 // Codec12HzEncoderWeights holds the Mimi-based 12Hz speech_tokenizer encoder weights
 // used for native full-ICL voice cloning.
 type Codec12HzEncoderWeights struct {
@@ -63,6 +142,120 @@ type Codec12HzEncoderWeights struct {
 	SemCodebooks    []mimiCodebook
 	AcInputProj     mimiConv1d
 	AcCodebooks     []mimiCodebook
+
+	// Optional acceleration hook and cache configuration.
+	Accelerator MimiEncoderAccelerator
+	CacheDir    string
+	DisableCache bool
+}
+
+// ResetMimiCodeCache clears the in-memory content-addressed Mimi reference code cache.
+func ResetMimiCodeCache() {
+	defaultMimiCodeCache.clear()
+}
+
+func (enc *Codec12HzEncoderWeights) cacheKey(audio24k []float32) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("eos-mimi12hz-v1\x00"))
+	var hdr [16]byte
+	writeI64 := func(v int) {
+		binary.LittleEndian.PutUint64(hdr[:8], uint64(v))
+		_, _ = h.Write(hdr[:8])
+	}
+	writeI64(enc.DownsampleRate)
+	writeI64(enc.ValidQuantizers)
+	writeI64(enc.Cfg.HiddenSize)
+	writeI64(enc.Cfg.IntermediateSize)
+	writeI64(enc.Cfg.NumHiddenLayers)
+	writeI64(enc.Cfg.NumAttentionHeads)
+	writeI64(enc.Cfg.NumKeyValueHeads)
+	writeI64(enc.Cfg.HeadDim)
+	writeI64(enc.Cfg.SlidingWindow)
+	writeI64(len(enc.SemCodebooks))
+	for i := range enc.SemCodebooks {
+		writeI64(enc.SemCodebooks[i].Size)
+		writeI64(enc.SemCodebooks[i].Dim)
+	}
+	writeI64(len(enc.AcCodebooks))
+	for i := range enc.AcCodebooks {
+		writeI64(enc.AcCodebooks[i].Size)
+		writeI64(enc.AcCodebooks[i].Dim)
+	}
+	// Hash raw IEEE-754 float32 PCM samples + length.
+	writeI64(len(audio24k))
+	if len(audio24k) > 0 {
+		raw := unsafe.Slice((*byte)(unsafe.Pointer(&audio24k[0])), len(audio24k)*4)
+		_, _ = h.Write(raw)
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:])
+}
+
+func (enc *Codec12HzEncoderWeights) resolvedCacheDir() string {
+	if enc.CacheDir != "" {
+		return enc.CacheDir
+	}
+	return os.Getenv("EOS_Q3T_MIMI_CACHE_DIR")
+}
+
+func loadMimiDiskCache(dir, key string) ([]int32, int, bool) {
+	if dir == "" {
+		return nil, 0, false
+	}
+	path := filepath.Join(dir, key+".mimic")
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) < 16 {
+		return nil, 0, false
+	}
+	if string(data[:4]) != "MIMI" || binary.LittleEndian.Uint32(data[4:8]) != 1 {
+		return nil, 0, false
+	}
+	frames := int(int32(binary.LittleEndian.Uint32(data[8:12])))
+	n := int(int32(binary.LittleEndian.Uint32(data[12:16])))
+	if frames < 0 || n < 0 || len(data) != 16+n*4 {
+		return nil, 0, false
+	}
+	codes := make([]int32, n)
+	for i := 0; i < n; i++ {
+		codes[i] = int32(binary.LittleEndian.Uint32(data[16+i*4 : 20+i*4]))
+	}
+	return codes, frames, true
+}
+
+func saveMimiDiskCache(dir, key string, codes []int32, frames int) {
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	buf := make([]byte, 16+len(codes)*4)
+	copy(buf[:4], "MIMI")
+	binary.LittleEndian.PutUint32(buf[4:8], 1)
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(int32(frames)))
+	binary.LittleEndian.PutUint32(buf[12:16], uint32(int32(len(codes))))
+	for i, v := range codes {
+		binary.LittleEndian.PutUint32(buf[16+i*4:20+i*4], uint32(v))
+	}
+	dst := filepath.Join(dir, key+".mimic")
+	tmp, err := os.CreateTemp(dir, key+".tmp.*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(buf); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+	}
 }
 
 func loadMimiConv1d(store *safetensorsStore, prefix string, stride int, padMode string) (mimiConv1d, error) {
@@ -329,6 +522,14 @@ func mimiLayerNorm(dst, src, w, b []float32, frames, dim int, eps float64) {
 // mimiCausalConv1d runs causal Conv1d matching MimiConv1d.forward exactly.
 // x is [InCh, inFrames], returns [OutCh, outFrames] and outFrames.
 func mimiCausalConv1d(c *mimiConv1d, x []float32, inFrames int) ([]float32, int) {
+	return mimiCausalConv1dMode(c, x, inFrames, true)
+}
+
+func mimiCausalConv1dSeq(c *mimiConv1d, x []float32, inFrames int) ([]float32, int) {
+	return mimiCausalConv1dMode(c, x, inFrames, false)
+}
+
+func mimiCausalConv1dMode(c *mimiConv1d, x []float32, inFrames int, parallel bool) ([]float32, int) {
 	padTotal := c.Kernel - c.Stride
 	nFrames := int(math.Ceil(float64(inFrames-c.Kernel+padTotal)/float64(c.Stride)+1.0)) - 1
 	if nFrames < 0 {
@@ -346,14 +547,18 @@ func mimiCausalConv1d(c *mimiConv1d, x []float32, inFrames int) ([]float32, int)
 	inCh, outCh, k, stride := c.InCh, c.OutCh, c.Kernel, c.Stride
 	replicate := c.PadMode == "replicate"
 
-	workers := runtime.GOMAXPROCS(0)
-	if workers > outCh {
-		workers = outCh
-	}
-	if workers < 1 || outCh*inCh*outFrames < 131072 {
-		workers = 1
+	workers := 1
+	if parallel {
+		workers = runtime.GOMAXPROCS(0)
+		if workers > outCh {
+			workers = outCh
+		}
+		if workers < 1 || outCh*inCh*outFrames < 65536 {
+			workers = 1
+		}
 	}
 
+	const tTile = 128
 	runRange := func(o0, o1 int) {
 		for o := o0; o < o1; o++ {
 			var b float32
@@ -365,23 +570,107 @@ func mimiCausalConv1d(c *mimiConv1d, x []float32, inFrames int) ([]float32, int)
 				oRow[t] = b
 			}
 			wBase := o * inCh * k
-			for i := 0; i < inCh; i++ {
-				xRow := x[i*inFrames : (i+1)*inFrames]
-				wi := wBase + i*k
-				for ki := 0; ki < k; ki++ {
-					w := c.Weight[wi+ki]
-					for t := 0; t < outFrames; t++ {
-						srcIdx := t*stride + ki - padTotal
-						if srcIdx < 0 {
-							if replicate {
-								oRow[t] += w * xRow[0]
+			for t0 := 0; t0 < outFrames; t0 += tTile {
+				t1 := t0 + tTile
+				if t1 > outFrames {
+					t1 = outFrames
+				}
+				oSub := oRow[t0:t1]
+				tileLen := t1 - t0
+				if stride == 1 && !replicate {
+					for i := 0; i < inCh; i++ {
+						xRow := x[i*inFrames : (i+1)*inFrames]
+						wi := wBase + i*k
+						for ki := 0; ki < k; ki++ {
+							w := c.Weight[wi+ki]
+							shift := ki - padTotal
+							start := 0
+							if t0+shift < 0 {
+								start = -(t0 + shift)
 							}
-						} else if srcIdx >= inFrames {
-							if replicate {
-								oRow[t] += w * xRow[inFrames-1]
+							end := tileLen
+							if t0+end+shift > inFrames {
+								end = inFrames - (t0 + shift)
 							}
-						} else {
-							oRow[t] += w * xRow[srcIdx]
+							if start >= end {
+								continue
+							}
+							xSub := xRow[t0+start+shift : t0+end+shift]
+							oDst := oSub[start:end]
+							j := 0
+							for ; j+3 < len(oDst); j += 4 {
+								oDst[j] += w * xSub[j]
+								oDst[j+1] += w * xSub[j+1]
+								oDst[j+2] += w * xSub[j+2]
+								oDst[j+3] += w * xSub[j+3]
+							}
+							for ; j < len(oDst); j++ {
+								oDst[j] += w * xSub[j]
+							}
+						}
+					}
+					continue
+				}
+				for i := 0; i < inCh; i++ {
+					xRow := x[i*inFrames : (i+1)*inFrames]
+					wi := wBase + i*k
+					for ki := 0; ki < k; ki++ {
+						w := c.Weight[wi+ki]
+						if !parallel {
+							for t := t0; t < t1; t++ {
+								srcIdx := t*stride + ki - padTotal
+								if srcIdx < 0 {
+									if replicate {
+										oRow[t] += w * xRow[0]
+									}
+								} else if srcIdx >= inFrames {
+									if replicate {
+										oRow[t] += w * xRow[inFrames-1]
+									}
+								} else {
+									oRow[t] += w * xRow[srcIdx]
+								}
+							}
+							continue
+						}
+						off := ki - padTotal
+						// Compute exact interior [s, e) where 0 <= (t0+t)*stride+off < inFrames.
+						s := 0
+						if base := t0*stride + off; base < 0 {
+							s = (-base + stride - 1) / stride
+						}
+						if s > tileLen {
+							s = tileLen
+						}
+						for s < tileLen && (t0+s)*stride+off < 0 {
+							s++
+						}
+						e := tileLen
+						if rem := inFrames - 1 - (t0*stride + off); rem < 0 {
+							e = 0
+						} else if maxT := rem/stride + 1; maxT < e {
+							e = maxT
+						}
+						for e > s && (t0+e-1)*stride+off >= inFrames {
+							e--
+						}
+						if e < s {
+							e = s
+						}
+						if replicate {
+							xv0 := xRow[0]
+							for t := 0; t < s; t++ {
+								oSub[t] += w * xv0
+							}
+						}
+						for t := s; t < e; t++ {
+							oSub[t] += w * xRow[(t0+t)*stride+off]
+						}
+						if replicate && e < tileLen {
+							xvl := xRow[inFrames-1]
+							for t := e; t < tileLen; t++ {
+								oSub[t] += w * xvl
+							}
 						}
 					}
 				}
@@ -415,18 +704,107 @@ func mimiCausalConv1d(c *mimiConv1d, x []float32, inFrames int) ([]float32, int)
 }
 
 func linearBatchF32(dst, x, weight []float32, frames, inDim, outDim int) {
-	workers := runtime.GOMAXPROCS(0)
-	if workers > outDim {
-		workers = outDim
-	}
-	if workers < 1 || outDim*inDim*frames < 131072 {
-		workers = 1
+	linearBatchF32Mode(dst, x, weight, frames, inDim, outDim, true)
+}
+
+func linearBatchF32Seq(dst, x, weight []float32, frames, inDim, outDim int) {
+	linearBatchF32Mode(dst, x, weight, frames, inDim, outDim, false)
+}
+
+func linearBatchF32Mode(dst, x, weight []float32, frames, inDim, outDim int, parallel bool) {
+	workers := 1
+	if parallel {
+		workers = runtime.GOMAXPROCS(0)
+		if workers > outDim {
+			workers = outDim
+		}
+		if workers < 1 || outDim*inDim*frames < 65536 {
+			workers = 1
+		}
 	}
 	runRange := func(o0, o1 int) {
-		for t := 0; t < frames; t++ {
+		if !parallel {
+			for t := 0; t < frames; t++ {
+				xRow := x[t*inDim : (t+1)*inDim]
+				dRow := dst[t*outDim : (t+1)*outDim]
+				for o := o0; o < o1; o++ {
+					wRow := weight[o*inDim : (o+1)*inDim]
+					var sum float32
+					for i := 0; i < inDim; i++ {
+						sum += wRow[i] * xRow[i]
+					}
+					dRow[o] = sum
+				}
+			}
+			return
+		}
+		// 4x4 register-tiled matmul: 4 tokens x 4 output channels per inner loop.
+		t := 0
+		for ; t+3 < frames; t += 4 {
+			x0 := x[(t+0)*inDim : (t+1)*inDim]
+			x1 := x[(t+1)*inDim : (t+2)*inDim]
+			x2 := x[(t+2)*inDim : (t+3)*inDim]
+			x3 := x[(t+3)*inDim : (t+4)*inDim]
+			d0 := dst[(t+0)*outDim : (t+1)*outDim]
+			d1 := dst[(t+1)*outDim : (t+2)*outDim]
+			d2 := dst[(t+2)*outDim : (t+3)*outDim]
+			d3 := dst[(t+3)*outDim : (t+4)*outDim]
+			o := o0
+			for ; o+3 < o1; o += 4 {
+				w0 := weight[(o+0)*inDim : (o+1)*inDim]
+				w1 := weight[(o+1)*inDim : (o+2)*inDim]
+				w2 := weight[(o+2)*inDim : (o+3)*inDim]
+				w3 := weight[(o+3)*inDim : (o+4)*inDim]
+				var s00, s01, s02, s03 float32
+				var s10, s11, s12, s13 float32
+				var s20, s21, s22, s23 float32
+				var s30, s31, s32, s33 float32
+				for i := 0; i < inDim; i++ {
+					a0, a1, a2, a3 := x0[i], x1[i], x2[i], x3[i]
+					b0, b1, b2, b3 := w0[i], w1[i], w2[i], w3[i]
+					s00 += a0 * b0; s01 += a0 * b1; s02 += a0 * b2; s03 += a0 * b3
+					s10 += a1 * b0; s11 += a1 * b1; s12 += a1 * b2; s13 += a1 * b3
+					s20 += a2 * b0; s21 += a2 * b1; s22 += a2 * b2; s23 += a2 * b3
+					s30 += a3 * b0; s31 += a3 * b1; s32 += a3 * b2; s33 += a3 * b3
+				}
+				d0[o], d0[o+1], d0[o+2], d0[o+3] = s00, s01, s02, s03
+				d1[o], d1[o+1], d1[o+2], d1[o+3] = s10, s11, s12, s13
+				d2[o], d2[o+1], d2[o+2], d2[o+3] = s20, s21, s22, s23
+				d3[o], d3[o+1], d3[o+2], d3[o+3] = s30, s31, s32, s33
+			}
+			for ; o < o1; o++ {
+				w0 := weight[o*inDim : (o+1)*inDim]
+				var s0, s1, s2, s3 float32
+				for i := 0; i < inDim; i++ {
+					wv := w0[i]
+					s0 += x0[i] * wv
+					s1 += x1[i] * wv
+					s2 += x2[i] * wv
+					s3 += x3[i] * wv
+				}
+				d0[o], d1[o], d2[o], d3[o] = s0, s1, s2, s3
+			}
+		}
+		for ; t < frames; t++ {
 			xRow := x[t*inDim : (t+1)*inDim]
 			dRow := dst[t*outDim : (t+1)*outDim]
-			for o := o0; o < o1; o++ {
+			o := o0
+			for ; o+3 < o1; o += 4 {
+				w0 := weight[(o+0)*inDim : (o+1)*inDim]
+				w1 := weight[(o+1)*inDim : (o+2)*inDim]
+				w2 := weight[(o+2)*inDim : (o+3)*inDim]
+				w3 := weight[(o+3)*inDim : (o+4)*inDim]
+				var s0, s1, s2, s3 float32
+				for i := 0; i < inDim; i++ {
+					xv := xRow[i]
+					s0 += w0[i] * xv
+					s1 += w1[i] * xv
+					s2 += w2[i] * xv
+					s3 += w3[i] * xv
+				}
+				dRow[o], dRow[o+1], dRow[o+2], dRow[o+3] = s0, s1, s2, s3
+			}
+			for ; o < o1; o++ {
 				wRow := weight[o*inDim : (o+1)*inDim]
 				var sum float32
 				for i := 0; i < inDim; i++ {
@@ -479,7 +857,7 @@ func applyMimiRoPE(vec []float32, frames, numHeads, headDim int, invFreq []float
 	}
 }
 
-func nearestCentroid(vec []float32, cb *mimiCodebook) int32 {
+func nearestCentroidSeq(vec []float32, cb *mimiCodebook) int32 {
 	bestIdx := 0
 	bestDist := float32(math.MaxFloat32)
 	dim := cb.Dim
@@ -498,6 +876,84 @@ func nearestCentroid(vec []float32, cb *mimiCodebook) int32 {
 	return int32(bestIdx)
 }
 
+func nearestCentroidRange(vec []float32, cb *mimiCodebook, start, end int) (int, float32) {
+	bestIdx := start
+	bestDist := float32(math.MaxFloat32)
+	dim := cb.Dim
+	for i := start; i < end; i++ {
+		row := cb.Embed[i*dim : (i+1)*dim]
+		var d0, d1, d2, d3 float32
+		d := 0
+		for ; d+3 < dim; d += 4 {
+			x0 := vec[d] - row[d]
+			x1 := vec[d+1] - row[d+1]
+			x2 := vec[d+2] - row[d+2]
+			x3 := vec[d+3] - row[d+3]
+			d0 += x0 * x0
+			d1 += x1 * x1
+			d2 += x2 * x2
+			d3 += x3 * x3
+		}
+		dist := (d0 + d1) + (d2 + d3)
+		for ; d < dim; d++ {
+			diff := vec[d] - row[d]
+			dist += diff * diff
+		}
+		if dist < bestDist {
+			bestDist = dist
+			bestIdx = i
+		}
+	}
+	return bestIdx, bestDist
+}
+
+func nearestCentroid(vec []float32, cb *mimiCodebook) int32 {
+	workers := runtime.GOMAXPROCS(0)
+	if workers > cb.Size {
+		workers = cb.Size
+	}
+	if workers <= 1 || cb.Size*cb.Dim < 131072 {
+		idx, _ := nearestCentroidRange(vec, cb, 0, cb.Size)
+		return int32(idx)
+	}
+	type partial struct {
+		idx  int
+		dist float32
+	}
+	res := make([]partial, workers)
+	chunk := (cb.Size + workers - 1) / workers
+	var wg sync.WaitGroup
+	nRun := 0
+	for w := 0; w < workers; w++ {
+		s := w * chunk
+		if s >= cb.Size {
+			break
+		}
+		e := s + chunk
+		if e > cb.Size {
+			e = cb.Size
+		}
+		slot := nRun
+		nRun++
+		wg.Add(1)
+		go func(slot, s, e int) {
+			defer wg.Done()
+			idx, dist := nearestCentroidRange(vec, cb, s, e)
+			res[slot] = partial{idx: idx, dist: dist}
+		}(slot, s, e)
+	}
+	wg.Wait()
+	bestIdx := res[0].idx
+	bestDist := res[0].dist
+	for i := 1; i < nRun; i++ {
+		if res[i].dist < bestDist || (res[i].dist == bestDist && res[i].idx < bestIdx) {
+			bestDist = res[i].dist
+			bestIdx = res[i].idx
+		}
+	}
+	return int32(bestIdx)
+}
+
 // Encode converts mono 24 kHz float32 audio into discrete 12Hz RVQ codes
 // flattened [frames, ValidQuantizers] matching Qwen3TTSTokenizerV2Model.encode.
 func (enc *Codec12HzEncoderWeights) Encode(audio24k []float32) ([]int32, int, error) {
@@ -507,6 +963,43 @@ func (enc *Codec12HzEncoderWeights) Encode(audio24k []float32) ([]int32, int, er
 	if len(audio24k) == 0 {
 		return nil, 0, fmt.Errorf("audio is empty")
 	}
+
+	var key, cacheDir string
+	if !enc.DisableCache {
+		key = enc.cacheKey(audio24k)
+		if codes, frames, ok := defaultMimiCodeCache.get(key); ok {
+			return codes, frames, nil
+		}
+		cacheDir = enc.resolvedCacheDir()
+		if codes, frames, ok := loadMimiDiskCache(cacheDir, key); ok {
+			defaultMimiCodeCache.put(key, codes, frames)
+			return codes, frames, nil
+		}
+	}
+
+	var codes []int32
+	var targetFrames int
+	var err error
+	if enc.Accelerator != nil {
+		codes, targetFrames, err = enc.Accelerator.EncodeMimi24k(audio24k, enc)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else {
+		codes, targetFrames, err = enc.encodeCPU(audio24k)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+
+	if !enc.DisableCache && key != "" {
+		defaultMimiCodeCache.put(key, codes, targetFrames)
+		saveMimiDiskCache(cacheDir, key, codes, targetFrames)
+	}
+	return codes, targetFrames, nil
+}
+
+func (enc *Codec12HzEncoderWeights) encodeCPU(audio24k []float32) ([]int32, int, error) {
 
 	// 1. SEANet causal conv encoder: [1, L] -> [512, T_25hz].
 	h, frames := mimiCausalConv1d(&enc.Initial, audio24k, len(audio24k))
@@ -660,35 +1153,65 @@ func (enc *Codec12HzEncoderWeights) Encode(audio24k []float32) ([]int32, int, er
 
 	semDim := enc.SemInputProj.OutCh
 	acDim := enc.AcInputProj.OutCh
-	semVec := make([]float32, semDim)
-	acVec := make([]float32, acDim)
 
-	for t := 0; t < targetFrames; t++ {
-		for d := 0; d < semDim; d++ {
-			semVec[d] = semLat[d*dsFrames+t]
-		}
-		for q := 0; q < nSem; q++ {
-			cb := &enc.SemCodebooks[q]
-			idx := nearestCentroid(semVec, cb)
-			codes[t*nQ+q] = idx
-			row := cb.Embed[int(idx)*cb.Dim : (int(idx)+1)*cb.Dim]
-			for d := 0; d < cb.Dim; d++ {
-				semVec[d] -= row[d]
+	quantWorkers := runtime.GOMAXPROCS(0)
+	if quantWorkers > targetFrames {
+		quantWorkers = targetFrames
+	}
+	if quantWorkers < 1 {
+		quantWorkers = 1
+	}
+	quantRange := func(t0, t1 int) {
+		semVec := make([]float32, semDim)
+		acVec := make([]float32, acDim)
+		for t := t0; t < t1; t++ {
+			for d := 0; d < semDim; d++ {
+				semVec[d] = semLat[d*dsFrames+t]
+			}
+			for q := 0; q < nSem; q++ {
+				cb := &enc.SemCodebooks[q]
+				idx, _ := nearestCentroidRange(semVec, cb, 0, cb.Size)
+				codes[t*nQ+q] = int32(idx)
+				row := cb.Embed[idx*cb.Dim : (idx+1)*cb.Dim]
+				for d := 0; d < cb.Dim; d++ {
+					semVec[d] -= row[d]
+				}
+			}
+			for d := 0; d < acDim; d++ {
+				acVec[d] = acLat[d*dsFrames+t]
+			}
+			for q := 0; q < nAc; q++ {
+				cb := &enc.AcCodebooks[q]
+				idx, _ := nearestCentroidRange(acVec, cb, 0, cb.Size)
+				codes[t*nQ+nSem+q] = int32(idx)
+				row := cb.Embed[idx*cb.Dim : (idx+1)*cb.Dim]
+				for d := 0; d < cb.Dim; d++ {
+					acVec[d] -= row[d]
+				}
 			}
 		}
-
-		for d := 0; d < acDim; d++ {
-			acVec[d] = acLat[d*dsFrames+t]
-		}
-		for q := 0; q < nAc; q++ {
-			cb := &enc.AcCodebooks[q]
-			idx := nearestCentroid(acVec, cb)
-			codes[t*nQ+nSem+q] = idx
-			row := cb.Embed[int(idx)*cb.Dim : (int(idx)+1)*cb.Dim]
-			for d := 0; d < cb.Dim; d++ {
-				acVec[d] -= row[d]
+	}
+	if quantWorkers == 1 {
+		quantRange(0, targetFrames)
+	} else {
+		var wg sync.WaitGroup
+		chunk := (targetFrames + quantWorkers - 1) / quantWorkers
+		for w := 0; w < quantWorkers; w++ {
+			t0 := w * chunk
+			if t0 >= targetFrames {
+				break
 			}
+			t1 := t0 + chunk
+			if t1 > targetFrames {
+				t1 = targetFrames
+			}
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				quantRange(start, end)
+			}(t0, t1)
 		}
+		wg.Wait()
 	}
 	return codes, targetFrames, nil
 }
