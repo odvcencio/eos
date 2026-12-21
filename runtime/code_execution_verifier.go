@@ -36,6 +36,7 @@ type ExecutionResult struct {
 	TestsTotal   int
 	RegressionOK bool
 	TimedOut     bool
+	InfraErr     bool
 	BehaviorHash [32]byte
 	Diagnostics  string
 	PatchBytes   int
@@ -77,6 +78,7 @@ func (SubprocessExecutionVerifier) Verify(ctx context.Context, task ExecutionTas
 
 	dir, err := os.MkdirTemp("", "eos-exec-*")
 	if err != nil {
+		res.InfraErr = true
 		return res, fmt.Errorf("create execution temp dir: %w", err)
 	}
 	defer os.RemoveAll(dir)
@@ -132,6 +134,7 @@ func (b *limitedBuffer) String() string { return b.buf.String() }
 
 func runExecutionCommand(ctx context.Context, dir, stdin, name string, args ...string) execRunOutcome {
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureExecutionCmdGroup(cmd)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdoutBuf, stderrBuf limitedBuffer
@@ -240,6 +243,9 @@ func applyExecutionRunOutcome(res *ExecutionResult, task ExecutionTask, out exec
 		return
 	}
 	if out.runErr != nil {
+		if out.exitCode < 0 || errors.Is(out.runErr, exec.ErrNotFound) {
+			res.InfraErr = true
+		}
 		res.RegressionOK = false
 		if hasTests || hasExpected {
 			res.TestsTotal = 1
@@ -352,12 +358,14 @@ func writeExecutionFile(path, content string) error {
 func verifyPythonExecution(ctx context.Context, dir string, task ExecutionTask, code string, timeout time.Duration, res ExecutionResult) (ExecutionResult, error) {
 	interp, err := lookupInterpreter("python3", "python")
 	if err != nil {
+		res.InfraErr = true
 		res.Diagnostics = err.Error()
 		res.BehaviorHash = computeExecutionBehaviorHash("start_error", "", err.Error(), dir)
 		return res, err
 	}
 	srcPath := filepath.Join(dir, "solution.py")
 	if werr := writeExecutionFile(srcPath, code); werr != nil {
+		res.InfraErr = true
 		return res, fmt.Errorf("write python source: %w", werr)
 	}
 
@@ -374,6 +382,9 @@ func verifyPythonExecution(ctx context.Context, dir string, task ExecutionTask, 
 		return res, nil
 	}
 	if compOut.runErr != nil {
+		if compOut.exitCode < 0 || errors.Is(compOut.runErr, exec.ErrNotFound) {
+			res.InfraErr = true
+		}
 		res.ParseOK = false
 		res.CompileOK = false
 		res.Diagnostics = combineExecutionDiagnostics(compOut.stdout, compOut.stderr)
@@ -413,6 +424,7 @@ func verifyShellExecution(ctx context.Context, dir string, task ExecutionTask, c
 		}
 		interp, err = lookupInterpreter(alt)
 		if err != nil {
+			res.InfraErr = true
 			res.Diagnostics = err.Error()
 			res.BehaviorHash = computeExecutionBehaviorHash("start_error", "", err.Error(), dir)
 			return res, err
@@ -434,6 +446,9 @@ func verifyShellExecution(ctx context.Context, dir string, task ExecutionTask, c
 		return res, nil
 	}
 	if synOut.runErr != nil {
+		if synOut.exitCode < 0 || errors.Is(synOut.runErr, exec.ErrNotFound) {
+			res.InfraErr = true
+		}
 		res.ParseOK = false
 		res.CompileOK = false
 		res.Diagnostics = combineExecutionDiagnostics(synOut.stdout, synOut.stderr)
@@ -543,6 +558,9 @@ func verifyGoExecution(ctx context.Context, dir string, task ExecutionTask, code
 		return res, nil
 	}
 	if buildOut.runErr != nil {
+		if buildOut.exitCode < 0 || errors.Is(buildOut.runErr, exec.ErrNotFound) {
+			res.InfraErr = true
+		}
 		res.CompileOK = false
 		res.Diagnostics = combineExecutionDiagnostics(buildOut.stdout, buildOut.stderr)
 		if res.Diagnostics == "" {

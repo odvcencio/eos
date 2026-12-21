@@ -209,6 +209,14 @@ func (e *executor) dispatchStep(_ context.Context, step eosartifact.Step, output
 		}
 		result, err := e.device.runMatMulWithBuffers(inputs, outputType, false, false, nil, nil, scale)
 		return result, true, err
+	case eosartifact.StepBERTEmbedder:
+		if e.device == nil {
+			return backend.StepDispatchResult{}, false, nil
+		}
+		if result, handled, err := e.runFastBERTMetal(step, outputType, inputs); handled || err != nil {
+			return result, handled, err
+		}
+		return backend.StepDispatchResult{}, false, nil
 	default:
 		return backend.StepDispatchResult{}, false, nil
 	}

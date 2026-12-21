@@ -452,3 +452,131 @@ func TestResidentDraftBatch(t *testing.T) {
 		})
 	}
 }
+
+func TestResidentDraftShadowBankMultiSession(t *testing.T) {
+	for _, fp16Delta := range []bool{false, true} {
+		mode := "fp32"
+		if fp16Delta {
+			mode = "fp16"
+		}
+		t.Run(mode, func(t *testing.T) {
+			tm := newDraftBatchTestModel(t, fp16Delta, 901)
+			defer func() { _ = tm.m.Close() }()
+
+			exec := any(tm.m).(backend.RecurrentMoEDraftBatchExecutor)
+			const G = 3
+			prefixLens := [G]int{3, 6, 9}
+			draftSizes := [G]int{1, 3, 2} // mix of n=2 ping-pong and n>=3 shadow verify
+
+			sessions := make([]*deltaNetDecodeSession, G)
+			probes := make([]*deltaNetDecodeSession, G)
+			batSessions := make([]*deltaNetDecodeSession, G)
+			for gi := range G {
+				pSeed := int64(200 + gi*37)
+				sessions[gi] = tm.startSessionWithPrefix(t, prefixLens[gi], pSeed)
+				probes[gi] = tm.startSessionWithPrefix(t, prefixLens[gi], pSeed)
+				batSessions[gi] = tm.startSessionWithPrefix(t, prefixLens[gi], pSeed)
+				defer func(s *deltaNetDecodeSession) { _ = s.Close() }(sessions[gi])
+				defer func(s *deltaNetDecodeSession) { _ = s.Close() }(probes[gi])
+				defer func(s *deltaNetDecodeSession) { _ = s.Close() }(batSessions[gi])
+			}
+
+			// Run two interleaved rounds of serial VerifyResidentDraft across sessions
+			// AND a batched VerifyResidentDraftBatch round, checking exact token & position parity
+			// against independent 1-by-1 decode probes.
+			for round := range 2 {
+				items := make([]backend.RecurrentMoEDraftBatchItem, G)
+				inputs := make([][]float32, G)
+				rotaries := make([][]float32, G)
+				ples := make([][][]float32, G)
+				drafts := make([][]int32, G)
+				serReplies := make([][]int32, G)
+
+				for gi := range G {
+					n := draftSizes[gi] + 1
+					in, rot, ple := makeDraftBatchInputs(tm, n, int64(1000+round*100+gi*29))
+					inputs[gi], rotaries[gi], ples[gi] = in, rot, ple
+					d := make([]int32, draftSizes[gi])
+					// Force all-accept on round 0 for session 0 (flips pingPongBank 0 -> 1!).
+					if round == 0 && gi == 0 {
+						probe0 := tm.startSessionWithPrefix(t, prefixLens[gi], int64(200+gi*37))
+						subPLE := make([][]float32, len(ple))
+						for p, e := range ple {
+							subPLE[p] = e[:tm.pleEmbed]
+						}
+						d[0] = tm.followUpToken(t, probe0, in[:tm.hidden], rot[:tm.rotaryWords], subPLE)
+						_ = probe0.Close()
+					} else {
+						for j := range d {
+							d[j] = int32(50 + round*17 + gi*7 + j)
+						}
+					}
+					drafts[gi] = d
+
+					acc, err := sessions[gi].VerifyResidentDraft(in, rot, ple, d)
+					if err != nil {
+						t.Fatalf("round %d serial VerifyResidentDraft[%d]: %v", round, gi, err)
+					}
+					serReplies[gi] = acc
+					items[gi] = backend.RecurrentMoEDraftBatchItem{
+						Session: batSessions[gi], Input: in, Rotary: rot, Embeddings: ple, Draft: d,
+					}
+				}
+
+				// Confirm only at most one session owns aliased prefill scratch.
+				aliasedCount := 0
+				for gi := range G {
+					if sessions[gi].draft != nil && sessions[gi].draft.aliasedScratch {
+						aliasedCount++
+					}
+				}
+				if aliasedCount > 1 {
+					t.Fatalf("round %d: expected <= 1 aliased shadow owner, got %d", round, aliasedCount)
+				}
+
+				batReplies, err := exec.VerifyResidentDraftBatch(items)
+				if err != nil {
+					t.Fatalf("round %d VerifyResidentDraftBatch: %v", round, err)
+				}
+				for gi := range G {
+					if !slices.Equal(serReplies[gi], batReplies[gi]) {
+						t.Errorf("round %d group %d serial=%v != batch=%v", round, gi, serReplies[gi], batReplies[gi])
+					}
+				}
+
+				// Advance independent 1-by-1 probes by committed tokens and compare follow-up token
+				// across ALL sessions AFTER all sessions in this round have executed.
+				for gi := range G {
+					committed := len(serReplies[gi])
+					for step := range committed {
+						subPLE := make([][]float32, len(ples[gi]))
+						for p, e := range ples[gi] {
+							subPLE[p] = e[step*tm.pleEmbed : (step+1)*tm.pleEmbed]
+						}
+						_ = tm.followUpToken(t, probes[gi],
+							inputs[gi][step*tm.hidden:(step+1)*tm.hidden],
+							rotaries[gi][step*tm.rotaryWords:(step+1)*tm.rotaryWords],
+							subPLE)
+					}
+					fIn, fRot, fPLE := makeDraftBatchInputs(tm, 1, int64(2000+round*100+gi*13))
+					serTok := tm.followUpToken(t, sessions[gi], fIn, fRot, fPLE)
+					batTok := tm.followUpToken(t, batSessions[gi], fIn, fRot, fPLE)
+					probeTok := tm.followUpToken(t, probes[gi], fIn, fRot, fPLE)
+					if serTok != probeTok || batTok != probeTok {
+						t.Errorf("round %d group %d post-interleave follow-up mismatch (committed=%d, pingPongBank=%d, aliased=%v): serial=%d batch=%d probe=%d",
+							round, gi, committed, sessions[gi].draft.pingPongBank, sessions[gi].draft.aliasedScratch, serTok, batTok, probeTok)
+					}
+				}
+			}
+
+			// Verify closing owner clears activeShadowOwners cleanly.
+			_ = sessions[0].Close()
+			activeShadowMu.Lock()
+			stillOwner := activeShadowOwners[tm.m] == sessions[0]
+			activeShadowMu.Unlock()
+			if stillOwner {
+				t.Errorf("activeShadowOwners still holds closed session 0")
+			}
+		})
+	}
+}

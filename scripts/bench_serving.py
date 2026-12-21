@@ -3,11 +3,134 @@
 
 import argparse
 import json
+import math
+import random
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+
+
+def percentile(values: list[float], p: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    if len(s) == 1:
+        return s[0]
+    rank = (p / 100.0) * (len(s) - 1)
+    lo = int(math.floor(rank))
+    hi = min(len(s) - 1, lo + 1)
+    frac = rank - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def run_open_loop(chat_url: str, model_id: str, args) -> dict:
+    rng = random.Random(args.seed)
+    prompts = [
+        "List three differences between TCP and UDP in concise bullet points.",
+        "Write a concise Go function that checks whether a string is a palindrome.",
+        "Summarize why KV cache quantization unlocks longer LLM context windows.",
+        "Explain how RoPE positional encoding represents relative token distance.",
+    ]
+    rate = max(1e-6, float(args.arrival_rate))
+    duration = max(0.01, float(args.duration))
+    lock = threading.Lock()
+    records = []
+    errors = []
+    threads = []
+
+    t_start = time.perf_counter()
+    t_end = t_start + duration
+    next_send = t_start
+    idx = 0
+
+    def send_one(req_idx: int, scheduled_t: float):
+        prompt = prompts[req_idx % len(prompts)]
+        try:
+            res = http_post_sse(chat_url, {
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+                "max_tokens": args.max_tokens,
+            })
+            es = res["eos_stats"] or {}
+            gen_toks = int(es.get("generated_tokens") or res["chunks"] or 0)
+            ttft_ms = float(res["ttft_ms"])
+            e2e_ms = float(res["total_ms"])
+            tpot_ms = (e2e_ms - ttft_ms) / max(1, gen_toks - 1) if gen_toks > 1 else 0.0
+            with lock:
+                records.append({
+                    "idx": req_idx,
+                    "scheduled_s": round(scheduled_t - t_start, 4),
+                    "ttft_ms": ttft_ms,
+                    "tpot_ms": tpot_ms,
+                    "e2e_ms": e2e_ms,
+                    "generated_tokens": gen_toks,
+                })
+        except Exception as exc:
+            with lock:
+                errors.append({"idx": req_idx, "error": str(exc)})
+
+    while next_send < t_end:
+        now = time.perf_counter()
+        if next_send > now:
+            time.sleep(next_send - now)
+        th = threading.Thread(target=send_one, args=(idx, next_send), daemon=False)
+        th.start()
+        threads.append(th)
+        idx += 1
+        next_send += rng.expovariate(rate)
+
+    for th in threads:
+        th.join()
+    wall_s = max(1e-6, time.perf_counter() - t_start)
+
+    ttfts = [r["ttft_ms"] for r in records]
+    tpots = [r["tpot_ms"] for r in records if r["generated_tokens"] > 1]
+    e2es = [r["e2e_ms"] for r in records]
+    total_toks = sum(r["generated_tokens"] for r in records)
+    ok_count = len(records)
+
+    summary = {
+        "mode": "open-loop",
+        "url": chat_url,
+        "model": model_id,
+        "target_arrival_rate_rps": rate,
+        "duration_s": duration,
+        "wall_s": round(wall_s, 3),
+        "dispatched": idx,
+        "completed": ok_count,
+        "errors": len(errors),
+        "achieved_rps": round(ok_count / wall_s, 3),
+        "agg_tok_s": round(total_toks / wall_s, 2),
+        "total_tokens": total_toks,
+        "ttft_ms": {
+            "p50": round(percentile(ttfts, 50), 2),
+            "p95": round(percentile(ttfts, 95), 2),
+            "p99": round(percentile(ttfts, 99), 2),
+        },
+        "tpot_ms": {
+            "p50": round(percentile(tpots, 50), 2),
+            "p95": round(percentile(tpots, 95), 2),
+            "p99": round(percentile(tpots, 99), 2),
+        },
+        "e2e_ms": {
+            "p50": round(percentile(e2es, 50), 2),
+            "p95": round(percentile(e2es, 95), 2),
+            "p99": round(percentile(e2es, 99), 2),
+        },
+        "error_details": errors[:20],
+    }
+    print(f"### Eos Open-Loop Serving Benchmark — `{model_id}` ({chat_url})\n")
+    print("| Metric | Value |")
+    print("| --- | --- |")
+    print(f"| Target / Achieved req/s | `{rate:.2f}` / **{summary['achieved_rps']:.3f} req/s** ({ok_count}/{idx} ok, {len(errors)} errs) |")
+    print(f"| Aggregate throughput | **{summary['agg_tok_s']:.2f} tok/s** ({total_toks} tok in {wall_s:.2f}s) |")
+    print(f"| TTFT p50 / p95 / p99 | `{summary['ttft_ms']['p50']} / {summary['ttft_ms']['p95']} / {summary['ttft_ms']['p99']} ms` |")
+    print(f"| TPOT p50 / p95 / p99 | `{summary['tpot_ms']['p50']} / {summary['tpot_ms']['p95']} / {summary['tpot_ms']['p99']} ms` |")
+    print(f"| E2E p50 / p95 / p99 | `{summary['e2e_ms']['p50']} / {summary['e2e_ms']['p95']} / {summary['e2e_ms']['p99']} ms` |")
+    return summary
 
 
 def base_root(url: str) -> str:
@@ -149,6 +272,10 @@ def main() -> int:
     ap.add_argument("--model", default="", help="Model ID (auto-detected from /v1/models if empty)")
     ap.add_argument("--concurrency", type=int, default=4, help="Concurrent requests for batching test")
     ap.add_argument("--max-tokens", type=int, default=96, help="Max tokens per generation")
+    ap.add_argument("--mode", choices=["closed-loop", "open-loop"], default="closed-loop", help="Benchmark mode")
+    ap.add_argument("--arrival-rate", type=float, default=1.0, help="Poisson arrival rate in req/s for open-loop mode")
+    ap.add_argument("--duration", type=float, default=30.0, help="Dispatch duration in seconds for open-loop mode")
+    ap.add_argument("--seed", type=int, default=42, help="RNG seed for open-loop inter-arrival schedule")
     ap.add_argument("--json-out", default="", help="Optional path to write full JSON results")
     args = ap.parse_args()
 
@@ -157,6 +284,21 @@ def main() -> int:
         v1 = v1 + "/v1"
     root = base_root(v1)
     chat_url = v1 + "/chat/completions"
+
+    if args.mode == "open-loop":
+        models = http_get_json(v1 + "/models")
+        model_id = args.model
+        if not model_id:
+            data = models.get("data") or []
+            if not data:
+                print("error: /v1/models returned no models", file=sys.stderr)
+                return 1
+            model_id = data[0]["id"]
+        results = run_open_loop(chat_url, model_id, args)
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as f:
+                json.dump(results, f, indent=2)
+        return 0
 
     results = {"url": v1, "concurrency": args.concurrency, "max_tokens": args.max_tokens}
 

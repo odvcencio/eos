@@ -3506,6 +3506,113 @@ func TestRecurrentMoEMetalDFlashBatchVerifyParity(t *testing.T) {
 	t.Logf("Metal 4 batched multi-seq DFlash2 verify parity PASS (3 seqs, B=12, 2 rounds + rollback + DFlash commit)")
 }
 
+func TestRecurrentMoEResidentDraftBatchSpeedup(t *testing.T) {
+	m, _, _ := buildTestRecurrentMoEMetalModel(t, 4096, 1)
+	defer m.Close()
+
+	exec, ok := any(m).(backend.RecurrentMoEDraftBatchExecutor)
+	if !ok {
+		t.Fatalf("*RecurrentMoEResident does not implement backend.RecurrentMoEDraftBatchExecutor")
+	}
+	if maxTok := exec.MaxDraftBatchTokens(); maxTok != 16 {
+		t.Fatalf("MaxDraftBatchTokens=%d, want 16", maxTok)
+	}
+
+	const (
+		hidden   = 2048
+		rotWords = 64
+		G        = 4 // 4 sessions * (3 draft + 1 anchor) = 16 total tokens!
+		dLen     = 3
+		n        = dLen + 1
+	)
+	rng := rand.New(rand.NewSource(2026))
+	randVec := func(sz int, scale float32) []float32 {
+		v := make([]float32, sz)
+		for i := range v {
+			v[i] = (rng.Float32()*2 - 1) * scale
+		}
+		return v
+	}
+	refSess := make([]*metalRecurrentMoESession, G)
+	batSess := make([]*metalRecurrentMoESession, G)
+	inputs := make([][]float32, G)
+	rotaries := make([][]float32, G)
+	ples := make([][][]float32, G)
+	drafts := make([][]int32, G)
+	for gi := range G {
+		refSess[gi] = openTestMetalSession(t, m)
+		defer refSess[gi].Close()
+		batSess[gi] = openTestMetalSession(t, m)
+		defer batSess[gi].Close()
+		seed := randVec(hidden, 0.2)
+		rot := randVec(rotWords, 0.5)
+		ple := randVec(hidden, 0.2)
+		for _, s := range []*metalRecurrentMoESession{refSess[gi], batSess[gi]} {
+			if _, err := m.StepResidentBatch([]backend.RecurrentMoEBatchStepItem{{
+				Session: s, Input: seed, Rotary: rot, Embeddings: [][]float32{ple}, SkipReadout: true,
+			}}); err != nil {
+				t.Fatalf("seed gi=%d: %v", gi, err)
+			}
+		}
+		inputs[gi] = randVec(n*hidden, 0.2)
+		rotaries[gi] = randVec(n*rotWords, 0.5)
+		ples[gi] = [][]float32{randVec(n*hidden, 0.2)}
+		drafts[gi] = []int32{1, 2, 3}
+	}
+
+	// Warmup
+	for gi := range G {
+		if _, err := refSess[gi].VerifyResidentDraft(inputs[gi], rotaries[gi], ples[gi], drafts[gi]); err != nil {
+			t.Fatalf("warmup serial gi=%d: %v", gi, err)
+		}
+	}
+	batItems := make([]backend.RecurrentMoEDraftBatchItem, G)
+	for gi := range G {
+		batItems[gi] = backend.RecurrentMoEDraftBatchItem{
+			Session: batSess[gi], Input: inputs[gi], Rotary: rotaries[gi], Embeddings: ples[gi], Draft: drafts[gi],
+		}
+	}
+	if _, err := exec.VerifyResidentDraftBatch(batItems); err != nil {
+		t.Fatalf("warmup batch: %v", err)
+	}
+
+	const iters = 10
+	var serSum, batSum time.Duration
+	for range iters {
+		t0 := time.Now()
+		refOut := make([][]int32, G)
+		for gi := range G {
+			var err error
+			refOut[gi], err = refSess[gi].VerifyResidentDraft(inputs[gi], rotaries[gi], ples[gi], drafts[gi])
+			if err != nil {
+				t.Fatalf("serial gi=%d: %v", gi, err)
+			}
+		}
+		serSum += time.Since(t0)
+
+		t1 := time.Now()
+		batOut, err := exec.VerifyResidentDraftBatch(batItems)
+		batSum += time.Since(t1)
+		if err != nil {
+			t.Fatalf("batch: %v", err)
+		}
+		for gi := range G {
+			if len(batOut[gi]) != len(refOut[gi]) {
+				t.Fatalf("gi=%d len mismatch: bat=%v ref=%v", gi, batOut[gi], refOut[gi])
+			}
+			for j := range refOut[gi] {
+				if batOut[gi][j] != refOut[gi][j] {
+					t.Fatalf("gi=%d tok[%d] mismatch: bat=%d ref=%d", gi, j, batOut[gi][j], refOut[gi][j])
+				}
+			}
+		}
+	}
+	serMs := float64(serSum.Microseconds()) / float64(iters) / 1000.0
+	batMs := float64(batSum.Microseconds()) / float64(iters) / 1000.0
+	t.Logf("BENCH Qwen4 Metal DraftBatch (4 seqs, 16 tok): serial=%.3f ms  batch=%.3f ms  speedup=%.2fx  parity=EXACT",
+		serMs, batMs, serMs/max(1e-6, batMs))
+}
+
 func TestRecurrentMoEMetalQwen4PerfBench(t *testing.T) {
 	const (
 		hidden      = 2048
