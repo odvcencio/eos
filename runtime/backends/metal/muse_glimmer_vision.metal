@@ -97,11 +97,11 @@ kernel void vision_rope_2d_f32(
     constant int4& dims [[buffer(2)]], // gridH, gridW, nHeads, headDim
     constant float& theta [[buffer(3)]],
     uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint2 tid [[thread_position_in_threadgroup]])
 {
     int gridW = dims.y, nHeads = dims.z, headDim = dims.w;
     int halfHD = headDim >> 1;
-    int i = int(tid);
+    int i = int(tid.x);
     if (i >= halfHD) return;
     int qtrHD = headDim >> 2;
     int p = int(tg.x);
