@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -89,23 +90,45 @@ type q3tDecBlockDev struct {
 	resUnits  [3]q3tResUnitDev
 }
 
+const q3tCodecMaxGraphCache = 8
+
+type q3tCodecGraphEntry struct {
+	frames   int
+	exec     uintptr
+	outBuf   uint64
+	lastUsed uint64
+}
+
 // Qwen3TTSCodec12HzCUDA runs the Qwen3-TTS 12Hz (TokenizerV2) waveform decoder
 // on CUDA using embedded PTX and purego (no CGO or cuBLAS dependency).
 type Qwen3TTSCodec12HzCUDA struct {
-	mu      sync.Mutex
-	d       routedQ4Driver
-	lib     uintptr
-	ctx     uintptr
-	module  uintptr
-	device  int32
-	devName string
+	mu       sync.Mutex
+	d        routedQ4Driver
+	gd       q3cpGraphDriver
+	lib      uintptr
+	ctx      uintptr
+	module   uintptr
+	tcModule uintptr
+	stream   uintptr
+	device   int32
+	devName  string
+	smMajor  int32
+	smMinor  int32
+	hasTC    bool
+	hasGraph bool
+
+	graphCache []q3tCodecGraphEntry
+	graphClock uint64
 
 	rvqGatherFn uintptr
 	convK1Fn    uintptr
+	convK1TCFn  uintptr
 	conv1dFn    uintptr
-	dwconv1dFn  uintptr
-	convTransFn uintptr
-	snakeBetaFn uintptr
+	conv1dTCFn  uintptr
+	dwconv1dFn     uintptr
+	convTransFn    uintptr
+	convTransTCFn  uintptr
+	snakeBetaFn    uintptr
 	transposeFn uintptr
 	layerNormFn uintptr
 	geluFn      uintptr
@@ -217,7 +240,7 @@ func NewQwen3TTSCodec12HzCUDA(deviceID int, w Qwen3TTSCodec12HzWeights) (_ *Qwen
 		name string
 		fn   any
 	}{
-		{"cuInit", &c.d.init}, {"cuDeviceGet", &c.d.device}, {"cuDeviceGetName", &c.d.name},
+		{"cuInit", &c.d.init}, {"cuDeviceGet", &c.d.device}, {"cuDeviceGetAttribute", &c.d.devAttr}, {"cuDeviceGetName", &c.d.name},
 		{"cuDevicePrimaryCtxRetain", &c.d.retain}, {"cuDevicePrimaryCtxRelease_v2", &c.d.release},
 		{"cuCtxPushCurrent_v2", &c.d.push}, {"cuCtxPopCurrent_v2", &c.d.pop},
 		{"cuMemAlloc_v2", &c.d.alloc}, {"cuMemFree_v2", &c.d.free},
@@ -231,12 +254,45 @@ func NewQwen3TTSCodec12HzCUDA(deviceID int, w Qwen3TTSCodec12HzWeights) (_ *Qwen
 		}
 		registerCUDAFunc(s.fn, addr)
 	}
+	if os.Getenv("EOS_Q3T_CODEC_NO_GRAPH") != "1" {
+		graphOK := true
+		for _, s := range []struct {
+			name string
+			fn   any
+		}{
+			{"cuStreamCreate", &c.d.streamCreate},
+			{"cuStreamDestroy_v2", &c.d.streamDestroy},
+			{"cuStreamSynchronize", &c.d.streamSync},
+			{"cuMemcpyHtoDAsync_v2", &c.d.uploadAsync},
+			{"cuMemcpyDtoHAsync_v2", &c.d.downloadAsync},
+			{"cuStreamBeginCapture_v2", &c.gd.beginCapture},
+			{"cuStreamEndCapture", &c.gd.endCapture},
+			{"cuGraphInstantiateWithFlags", &c.gd.instantiate},
+			{"cuGraphDestroy", &c.gd.destroyGraph},
+			{"cuGraphLaunch", &c.gd.launch},
+			{"cuGraphExecDestroy", &c.gd.destroyExec},
+		} {
+			addr, err := lookupCUDASym(lib, s.name)
+			if err != nil {
+				graphOK = false
+				break
+			}
+			registerCUDAFunc(s.fn, addr)
+		}
+		c.hasGraph = graphOK
+	}
 	if err := routedCUDAError("cuInit", c.d.init(0)); err != nil {
 		return nil, err
 	}
 	if err := routedCUDAError("cuDeviceGet", c.d.device(&c.device, int32(deviceID))); err != nil {
 		return nil, err
 	}
+	const (
+		q3tCuAttrComputeCapMajor = 75
+		q3tCuAttrComputeCapMinor = 76
+	)
+	_ = c.d.devAttr(&c.smMajor, q3tCuAttrComputeCapMajor, c.device)
+	_ = c.d.devAttr(&c.smMinor, q3tCuAttrComputeCapMinor, c.device)
 	var name [256]byte
 	if err := routedCUDAError("cuDeviceGetName", c.d.name(&name[0], int32(len(name)), c.device)); err != nil {
 		return nil, err
@@ -493,6 +549,28 @@ func NewQwen3TTSCodec12HzCUDA(deviceID int, w Qwen3TTSCodec12HzWeights) (_ *Qwen
 				return err
 			}
 		}
+		if c.hasGraph {
+			if err := routedCUDAError("create Qwen3TTS codec stream", c.d.streamCreate(&c.stream, 0)); err != nil {
+				c.hasGraph = false
+				c.stream = 0
+			}
+		}
+		if os.Getenv("EOS_Q3T_CODEC_NO_TC") != "1" && c.smMajor >= 8 {
+			if mod, err := compileQ3TCodecTCModule(c.d.load, c.smMajor, c.smMinor); err == nil {
+				var k1Fn, c1Fn, ctFn uintptr
+				if c.d.function(&k1Fn, mod, "q3t_conv1d_k1_tc") == 0 &&
+					c.d.function(&c1Fn, mod, "q3t_causal_conv1d_tc") == 0 &&
+					c.d.function(&ctFn, mod, "q3t_causal_conv_transpose1d_tc") == 0 {
+					c.tcModule = mod
+					c.convK1TCFn = k1Fn
+					c.conv1dTCFn = c1Fn
+					c.convTransTCFn = ctFn
+					c.hasTC = true
+				} else {
+					_ = c.d.unload(mod)
+				}
+			}
+		}
 		if err := routedCUDAError("allocate Qwen3TTS codec weights", c.d.alloc(&c.weightsAlloc, uintptr(weightBytes))); err != nil {
 			return err
 		}
@@ -531,14 +609,28 @@ func (c *Qwen3TTSCodec12HzCUDA) withContext(fn func() error) (err error) {
 
 func (c *Qwen3TTSCodec12HzCUDA) launch3D(fn uintptr, gx, gy, gz, bx, by int, args ...unsafe.Pointer) error {
 	return routedCUDAError("cuLaunchKernel", c.d.launch(
-		fn, uint32(gx), uint32(gy), uint32(gz), uint32(bx), uint32(by), 1, 0, 0,
+		fn, uint32(gx), uint32(gy), uint32(gz), uint32(bx), uint32(by), 1, 0, c.stream,
 		unsafe.Pointer(&args[0]), nil,
 	))
+}
+
+func (c *Qwen3TTSCodec12HzCUDA) clearGraphCacheLocked() error {
+	var err error
+	for _, e := range c.graphCache {
+		if e.exec != 0 {
+			err = errors.Join(err, routedCUDAError("destroy codec graph exec", c.gd.destroyExec(e.exec)))
+		}
+	}
+	c.graphCache = c.graphCache[:0]
+	return err
 }
 
 func (c *Qwen3TTSCodec12HzCUDA) ensureScratchLocked(frames int) error {
 	if frames <= c.scratchCapFrames && c.scratchAlloc != 0 {
 		return nil
+	}
+	if err := c.clearGraphCacheLocked(); err != nil {
+		return err
 	}
 	if c.scratchAlloc != 0 {
 		if err := routedCUDAError("free Qwen3TTS scratch", c.d.free(c.scratchAlloc)); err != nil {
@@ -620,6 +712,11 @@ func (c *Qwen3TTSCodec12HzCUDA) ensureScratchLocked(frames int) error {
 
 func (c *Qwen3TTSCodec12HzCUDA) launchConvK1(x, w, bias, out uint64, inCh, outCh, T, accum int) error {
 	ic, oc, t32, acc32 := int32(inCh), int32(outCh), int32(T), int32(accum)
+	if c.hasTC && T >= 16 && outCh >= 16 && inCh >= 8 {
+		return c.launch3D(c.convK1TCFn, (T+63)/64, (outCh+63)/64, 1, 128, 1,
+			unsafe.Pointer(&x), unsafe.Pointer(&w), unsafe.Pointer(&bias), unsafe.Pointer(&out),
+			unsafe.Pointer(&ic), unsafe.Pointer(&oc), unsafe.Pointer(&t32), unsafe.Pointer(&acc32))
+	}
 	return c.launch3D(c.convK1Fn, (T+31)/32, (outCh+31)/32, 1, 16, 16,
 		unsafe.Pointer(&x), unsafe.Pointer(&w), unsafe.Pointer(&bias), unsafe.Pointer(&out),
 		unsafe.Pointer(&ic), unsafe.Pointer(&oc), unsafe.Pointer(&t32), unsafe.Pointer(&acc32))
@@ -638,6 +735,12 @@ func (c *Qwen3TTSCodec12HzCUDA) launchConv1d(d q3tConv1dDev, x, out uint64, T, a
 	}
 	ic, oc, t32, k32, dil32 := int32(d.inCh), int32(d.outCh), int32(T), int32(d.kernelSize), int32(d.dilation)
 	res32, clp32 := int32(addResidual), int32(clampOut)
+	if c.hasTC && d.groups == 1 && T >= 16 && d.outCh >= 32 && d.inCh >= 32 {
+		return c.launch3D(c.conv1dTCFn, (T+63)/64, (d.outCh+63)/64, 1, 128, 1,
+			unsafe.Pointer(&x), unsafe.Pointer(&d.weight), unsafe.Pointer(&d.bias), unsafe.Pointer(&out),
+			unsafe.Pointer(&ic), unsafe.Pointer(&oc), unsafe.Pointer(&t32), unsafe.Pointer(&k32),
+			unsafe.Pointer(&dil32), unsafe.Pointer(&res32), unsafe.Pointer(&clp32))
+	}
 	return c.launch3D(c.conv1dFn, (T+31)/32, (d.outCh+31)/32, 1, 16, 16,
 		unsafe.Pointer(&x), unsafe.Pointer(&d.weight), unsafe.Pointer(&d.bias), unsafe.Pointer(&out),
 		unsafe.Pointer(&ic), unsafe.Pointer(&oc), unsafe.Pointer(&t32), unsafe.Pointer(&k32),
@@ -646,6 +749,11 @@ func (c *Qwen3TTSCodec12HzCUDA) launchConv1d(d q3tConv1dDev, x, out uint64, T, a
 
 func (c *Qwen3TTSCodec12HzCUDA) launchConvTrans(d q3tConvTransDev, x, out uint64, inT int) error {
 	ic, oc, t32, k32, s32 := int32(d.inCh), int32(d.outCh), int32(inT), int32(d.kernelSize), int32(d.stride)
+	if c.hasTC && inT >= 16 && d.outCh >= 32 && d.inCh >= 32 {
+		return c.launch3D(c.convTransTCFn, (inT+63)/64, (d.outCh+63)/64, d.stride, 128, 1,
+			unsafe.Pointer(&x), unsafe.Pointer(&d.weight), unsafe.Pointer(&d.bias), unsafe.Pointer(&out),
+			unsafe.Pointer(&ic), unsafe.Pointer(&oc), unsafe.Pointer(&t32), unsafe.Pointer(&k32), unsafe.Pointer(&s32))
+	}
 	return c.launch3D(c.convTransFn, (inT+31)/32, (d.outCh+31)/32, d.stride, 16, 16,
 		unsafe.Pointer(&x), unsafe.Pointer(&d.weight), unsafe.Pointer(&d.bias), unsafe.Pointer(&out),
 		unsafe.Pointer(&ic), unsafe.Pointer(&oc), unsafe.Pointer(&t32), unsafe.Pointer(&k32), unsafe.Pointer(&s32))
@@ -704,9 +812,94 @@ func (c *Qwen3TTSCodec12HzCUDA) Decode(codes []int32, frames int) ([]float32, er
 		if err := c.ensureScratchLocked(frames); err != nil {
 			return err
 		}
+		if c.hasGraph && c.stream != 0 {
+			c.graphClock++
+			if err := routedCUDAError("upload Qwen3TTS codes async", c.d.uploadAsync(c.codesBuf, unsafe.Pointer(&codes[0]), uintptr(4*len(codes)), c.stream)); err != nil {
+				return err
+			}
+			var entry *q3tCodecGraphEntry
+			for i := range c.graphCache {
+				if c.graphCache[i].frames == frames {
+					entry = &c.graphCache[i]
+					break
+				}
+			}
+			if entry == nil {
+				exec, outBuf, err := c.captureDecodeGraphLocked(frames, outLen, vqDim, qDim, kvDim)
+				if err != nil {
+					return err
+				}
+				if len(c.graphCache) >= q3tCodecMaxGraphCache {
+					evictIdx := 0
+					for i := 1; i < len(c.graphCache); i++ {
+						if c.graphCache[i].lastUsed < c.graphCache[evictIdx].lastUsed {
+							evictIdx = i
+						}
+					}
+					if c.graphCache[evictIdx].exec != 0 {
+						_ = c.gd.destroyExec(c.graphCache[evictIdx].exec)
+					}
+					c.graphCache[evictIdx] = q3tCodecGraphEntry{frames: frames, exec: exec, outBuf: outBuf, lastUsed: c.graphClock}
+					entry = &c.graphCache[evictIdx]
+				} else {
+					c.graphCache = append(c.graphCache, q3tCodecGraphEntry{frames: frames, exec: exec, outBuf: outBuf, lastUsed: c.graphClock})
+					entry = &c.graphCache[len(c.graphCache)-1]
+				}
+			}
+			entry.lastUsed = c.graphClock
+			if err := routedCUDAError("launch Qwen3TTS codec graph", c.gd.launch(entry.exec, c.stream)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("download Qwen3TTS waveform async", c.d.downloadAsync(unsafe.Pointer(&out[0]), entry.outBuf, uintptr(4*outLen), c.stream)); err != nil {
+				return err
+			}
+			return routedCUDAError("sync Qwen3TTS codec stream", c.d.streamSync(c.stream))
+		}
 		if err := routedCUDAError("upload Qwen3TTS codes", c.d.upload(c.codesBuf, unsafe.Pointer(&codes[0]), uintptr(4*len(codes)))); err != nil {
 			return err
 		}
+		curBuf, err := c.launchDecodeLocked(frames, outLen, vqDim, qDim, kvDim)
+		if err != nil {
+			return err
+		}
+		return routedCUDAError("download Qwen3TTS waveform", c.d.download(unsafe.Pointer(&out[0]), curBuf, uintptr(4*outLen)))
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Qwen3TTSCodec12HzCUDA) captureDecodeGraphLocked(frames, outLen, vqDim, qDim, kvDim int) (exec uintptr, outBuf uint64, err error) {
+	const threadLocalCapture = 1
+	if err := routedCUDAError("begin codec graph capture", c.gd.beginCapture(c.stream, threadLocalCapture)); err != nil {
+		return 0, 0, err
+	}
+	var graph uintptr
+	captured := true
+	defer func() {
+		if captured {
+			_ = c.gd.endCapture(c.stream, &graph)
+		}
+		if graph != 0 {
+			err = errors.Join(err, routedCUDAError("destroy codec graph", c.gd.destroyGraph(graph)))
+		}
+	}()
+	curBuf, launchErr := c.launchDecodeLocked(frames, outLen, vqDim, qDim, kvDim)
+	captured = false
+	endErr := routedCUDAError("end codec graph capture", c.gd.endCapture(c.stream, &graph))
+	if err := errors.Join(launchErr, endErr); err != nil {
+		return 0, 0, err
+	}
+	if err := routedCUDAError("instantiate codec graph", c.gd.instantiate(&exec, graph, 0)); err != nil {
+		return 0, 0, err
+	}
+	return exec, curBuf, nil
+}
+
+func (c *Qwen3TTSCodec12HzCUDA) launchDecodeLocked(frames, outLen, vqDim, qDim, kvDim int) (uint64, error) {
+	cfg := c.cfg
+	{
 
 		// Stage 1: SplitResidualVectorQuantizer decode -> bufA [CodebookDim, frames]
 		f32 := int32(frames)
@@ -721,33 +914,33 @@ func (c *Qwen3TTSCodec12HzCUDA) Decode(codes []int32, frames int) ([]float32, er
 			unsafe.Pointer(&c.codesBuf), unsafe.Pointer(&c.firstCB), unsafe.Pointer(&c.bufB),
 			unsafe.Pointer(&f32), unsafe.Pointer(&nq32), unsafe.Pointer(&qStart0), unsafe.Pointer(&qCnt0),
 			unsafe.Pointer(&cbSize32), unsafe.Pointer(&vqDim32)); err != nil {
-			return err
+			return 0, err
 		}
 		if err := c.launchConvK1(c.bufB, c.firstOutProj, zero, c.bufA, vqDim, cfg.CodebookDim, frames, 0); err != nil {
-			return err
+			return 0, err
 		}
 		qStart1, qCnt1 := int32(1), int32(cfg.NumQuantizers-1)
 		if err := c.launch3D(c.rvqGatherFn, (vqTotal+255)/256, 1, 1, 256, 1,
 			unsafe.Pointer(&c.codesBuf), unsafe.Pointer(&c.restCB), unsafe.Pointer(&c.bufB),
 			unsafe.Pointer(&f32), unsafe.Pointer(&nq32), unsafe.Pointer(&qStart1), unsafe.Pointer(&qCnt1),
 			unsafe.Pointer(&cbSize32), unsafe.Pointer(&vqDim32)); err != nil {
-			return err
+			return 0, err
 		}
 		if err := c.launchConvK1(c.bufB, c.restOutProj, zero, c.bufA, vqDim, cfg.CodebookDim, frames, 1); err != nil {
-			return err
+			return 0, err
 		}
 
 		// Stage 2: pre_conv -> bufB [LatentDim, frames], transpose -> bufD [frames, LatentDim]
 		if err := c.launchConv1d(c.preConv, c.bufA, c.bufB, frames, 0, 0); err != nil {
-			return err
+			return 0, err
 		}
 		if err := c.launchTranspose(c.bufB, c.bufD, cfg.LatentDim, frames); err != nil {
-			return err
+			return 0, err
 		}
 
 		// Stage 3: PreTransformer (bufD -> bufA [frames, Hidden] -> ... -> bufH [frames, LatentDim])
 		if err := c.launchLinear(c.preInProj, c.bufD, c.bufA, frames); err != nil {
-			return err
+			return 0, err
 		}
 		invThetaLog := float32(math.Log(cfg.RopeTheta))
 		attnScale := float32(1.0 / math.Sqrt(float64(cfg.HeadDim)))
@@ -755,92 +948,91 @@ func (c *Qwen3TTSCodec12HzCUDA) Decode(codes []int32, frames int) ([]float32, er
 		half := cfg.HeadDim / 2
 		for _, dl := range c.preLayers {
 			if err := c.launchRMSNorm(c.bufA, dl.norm1, c.bufD, frames, cfg.HiddenSize, cfg.RMSNormEps); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchLinear(dl.qProj, c.bufD, c.bufE, frames); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchLinear(dl.kProj, c.bufD, c.bufF, frames); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchLinear(dl.vProj, c.bufD, c.bufG, frames); err != nil {
-				return err
+				return 0, err
 			}
 			qRopeN := frames * cfg.NumAttentionHeads * half
 			if err := c.launch3D(c.ropeFn, (qRopeN+255)/256, 1, 1, 256, 1,
 				unsafe.Pointer(&c.bufE), unsafe.Pointer(&f32), unsafe.Pointer(&qh32), unsafe.Pointer(&hd32), unsafe.Pointer(&invThetaLog)); err != nil {
-				return err
+				return 0, err
 			}
 			kRopeN := frames * cfg.NumKeyValueHeads * half
 			if err := c.launch3D(c.ropeFn, (kRopeN+255)/256, 1, 1, 256, 1,
 				unsafe.Pointer(&c.bufF), unsafe.Pointer(&f32), unsafe.Pointer(&kvh32), unsafe.Pointer(&hd32), unsafe.Pointer(&invThetaLog)); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launch3D(c.attnFn, frames*cfg.NumAttentionHeads, 1, 1, 128, 1,
 				unsafe.Pointer(&c.bufE), unsafe.Pointer(&c.bufF), unsafe.Pointer(&c.bufG), unsafe.Pointer(&c.bufH),
 				unsafe.Pointer(&f32), unsafe.Pointer(&qh32), unsafe.Pointer(&kvh32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&attnScale), unsafe.Pointer(&win32)); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchLinear(dl.oProj, c.bufH, c.bufB, frames); err != nil {
-				return err
+				return 0, err
 			}
 			h32 := int32(cfg.HiddenSize)
 			totH := frames * cfg.HiddenSize
 			if err := c.launch3D(c.scaledResFn, (totH+255)/256, 1, 1, 256, 1,
 				unsafe.Pointer(&c.bufA), unsafe.Pointer(&c.bufB), unsafe.Pointer(&dl.attnLS),
 				unsafe.Pointer(&f32), unsafe.Pointer(&h32)); err != nil {
-				return err
+				return 0, err
 			}
 
 			// MLP
 			if err := c.launchRMSNorm(c.bufA, dl.norm2, c.bufD, frames, cfg.HiddenSize, cfg.RMSNormEps); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchLinear(dl.gate, c.bufD, c.bufE, frames); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchLinear(dl.up, c.bufD, c.bufF, frames); err != nil {
-				return err
+				return 0, err
 			}
 			totI := int32(frames * cfg.IntermediateSize)
 			if err := c.launch3D(c.swigluFn, (int(totI)+255)/256, 1, 1, 256, 1,
 				unsafe.Pointer(&c.bufE), unsafe.Pointer(&c.bufF), unsafe.Pointer(&totI)); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchLinear(dl.down, c.bufE, c.bufB, frames); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launch3D(c.scaledResFn, (totH+255)/256, 1, 1, 256, 1,
 				unsafe.Pointer(&c.bufA), unsafe.Pointer(&c.bufB), unsafe.Pointer(&dl.mlpLS),
 				unsafe.Pointer(&f32), unsafe.Pointer(&h32)); err != nil {
-				return err
+				return 0, err
 			}
 		}
 		if err := c.launchRMSNorm(c.bufA, c.preNorm, c.bufD, frames, cfg.HiddenSize, cfg.RMSNormEps); err != nil {
-			return err
+			return 0, err
 		}
 		if err := c.launchLinear(c.preOutProj, c.bufD, c.bufH, frames); err != nil {
-			return err
+			return 0, err
 		}
 		if err := c.launchTranspose(c.bufH, c.bufA, frames, cfg.LatentDim); err != nil {
-			return err
+			return 0, err
 		}
 
 		// Stage 4: upsample blocks (CausalTransConv1d + ConvNeXtBlock)
 		curT := frames
 		for i, st := range c.upsample {
 			if err := c.launchConvTrans(st.transConv, c.bufA, c.bufB, curT); err != nil {
-				return err
+				return 0, err
 			}
 			curT *= cfg.UpsamplingRatios[i]
-			// bufB holds residual [LatentDim, curT]
 			cn := st.convNeXt
 			if err := c.launchConv1d(cn.dwconv, c.bufB, c.bufA, curT, 0, 0); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchTranspose(c.bufA, c.bufC, cfg.LatentDim, curT); err != nil {
-				return err
+				return 0, err
 			}
 			t32 := int32(curT)
 			lat32 := int32(cfg.LatentDim)
@@ -848,85 +1040,79 @@ func (c *Qwen3TTSCodec12HzCUDA) Decode(codes []int32, frames int) ([]float32, er
 			if err := c.launch3D(c.layerNormFn, curT, 1, 1, 256, 1,
 				unsafe.Pointer(&c.bufC), unsafe.Pointer(&cn.normW), unsafe.Pointer(&cn.normB), unsafe.Pointer(&c.bufA),
 				unsafe.Pointer(&t32), unsafe.Pointer(&lat32), unsafe.Pointer(&epsLN)); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchLinear(cn.pwconv1, c.bufA, c.bufC, curT); err != nil {
-				return err
+				return 0, err
 			}
 			nWide := int32(curT * 4 * cfg.LatentDim)
 			if err := c.launch3D(c.geluFn, (int(nWide)+255)/256, 1, 1, 256, 1,
 				unsafe.Pointer(&c.bufC), unsafe.Pointer(&nWide)); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchLinear(cn.pwconv2, c.bufC, c.bufA, curT); err != nil {
-				return err
+				return 0, err
 			}
-			// Transpose residual bufB -> bufC [curT, LatentDim], scaled residual add -> bufC, transpose back -> bufA [LatentDim, curT]
 			if err := c.launchTranspose(c.bufB, c.bufC, cfg.LatentDim, curT); err != nil {
-				return err
+				return 0, err
 			}
 			totLat := curT * cfg.LatentDim
 			if err := c.launch3D(c.scaledResFn, (totLat+255)/256, 1, 1, 256, 1,
 				unsafe.Pointer(&c.bufC), unsafe.Pointer(&c.bufA), unsafe.Pointer(&cn.gamma),
 				unsafe.Pointer(&t32), unsafe.Pointer(&lat32)); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchTranspose(c.bufC, c.bufA, curT, cfg.LatentDim); err != nil {
-				return err
+				return 0, err
 			}
 		}
 
 		// Stage 5: decoder blocks
 		if err := c.launchConv1d(c.decInConv, c.bufA, c.bufB, curT, 0, 0); err != nil {
-			return err
+			return 0, err
 		}
-		// Copy pointer role: curBuf holds bufB
 		curBuf, tmp1, tmp2 := c.bufB, c.bufA, c.bufC
 		for i, blk := range c.decBlocks {
 			inDim := cfg.DecoderDim >> i
 			outDim := cfg.DecoderDim >> (i + 1)
 			if err := c.launchSnake(blk.act, curBuf, tmp1, inDim, curT); err != nil {
-				return err
+				return 0, err
 			}
 			if err := c.launchConvTrans(blk.transConv, tmp1, curBuf, curT); err != nil {
-				return err
+				return 0, err
 			}
 			curT *= cfg.UpsampleRates[i]
 			for rIdx := range blk.resUnits {
 				ru := blk.resUnits[rIdx]
 				if err := c.launchSnake(ru.act1, curBuf, tmp1, outDim, curT); err != nil {
-					return err
+					return 0, err
 				}
 				if err := c.launchConv1d(ru.conv1, tmp1, tmp2, curT, 0, 0); err != nil {
-					return err
+					return 0, err
 				}
 				if err := c.launchSnake(ru.act2, tmp2, tmp1, outDim, curT); err != nil {
-					return err
+					return 0, err
 				}
 				if err := c.launchConv1d(ru.conv2, tmp1, curBuf, curT, 1, 0); err != nil {
-					return err
+					return 0, err
 				}
 			}
 		}
 		outCh := cfg.DecoderDim >> len(cfg.UpsampleRates)
 		if err := c.launchSnake(c.decAct, curBuf, tmp1, outCh, curT); err != nil {
-			return err
+			return 0, err
 		}
 		if err := c.launchConv1d(c.decOutConv, tmp1, curBuf, curT, 0, 1); err != nil {
-			return err
+			return 0, err
 		}
 
 		if curT != outLen {
-			return fmt.Errorf("qwen3tts codec: internal length mismatch curT=%d outLen=%d", curT, outLen)
+			return 0, fmt.Errorf("qwen3tts codec: internal length mismatch curT=%d outLen=%d", curT, outLen)
 		}
 		_ = qDim
 		_ = kvDim
-		return routedCUDAError("download Qwen3TTS waveform", c.d.download(unsafe.Pointer(&out[0]), curBuf, uintptr(4*outLen)))
-	})
-	if err != nil {
-		return nil, err
+		return curBuf, nil
 	}
-	return out, nil
 }
 
 func (c *Qwen3TTSCodec12HzCUDA) Close() error {
@@ -939,6 +1125,11 @@ func (c *Qwen3TTSCodec12HzCUDA) Close() error {
 	if c.ctx != 0 {
 		err = errors.Join(err, c.withContext(func() error {
 			var inner error
+			inner = errors.Join(inner, c.clearGraphCacheLocked())
+			if c.stream != 0 {
+				inner = errors.Join(inner, routedCUDAError("destroy Qwen3TTS codec stream", c.d.streamDestroy(c.stream)))
+				c.stream = 0
+			}
 			if c.scratchAlloc != 0 {
 				inner = errors.Join(inner, routedCUDAError("free Qwen3TTS scratch", c.d.free(c.scratchAlloc)))
 				c.scratchAlloc = 0
@@ -949,6 +1140,11 @@ func (c *Qwen3TTSCodec12HzCUDA) Close() error {
 				inner = errors.Join(inner, routedCUDAError("free Qwen3TTS weights", c.d.free(c.weightsAlloc)))
 				c.weightsAlloc = 0
 				c.weightsBytes = 0
+			}
+			if c.tcModule != 0 {
+				inner = errors.Join(inner, routedCUDAError("unload Qwen3TTS TC module", c.d.unload(c.tcModule)))
+				c.tcModule = 0
+				c.hasTC = false
 			}
 			if c.module != 0 {
 				inner = errors.Join(inner, routedCUDAError("unload Qwen3TTS module", c.d.unload(c.module)))

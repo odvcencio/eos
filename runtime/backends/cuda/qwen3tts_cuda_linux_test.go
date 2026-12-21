@@ -1986,3 +1986,244 @@ func TestQwen3TTSQ8DP4AParity(t *testing.T) {
 		t.Logf("CodePredictor Q8 DP4A (gs=64, H=1024, HD=128) greedy parity OK: sub=%v", gotSub)
 	})
 }
+
+func TestQwen3TTSCodec12HzTCAndGraphParityAndBench(t *testing.T) {
+	rng := rand.New(rand.NewSource(202612))
+
+	// 1. Parity test (aligned shapes exercising TC Conv1dK1, TC CausalConv1d, and CUDA Graph capture).
+	t.Run("parity_tc_and_graph", func(t *testing.T) {
+		cfg := Qwen3TTSCodec12HzConfig{
+			NumQuantizers:     16,
+			CodebookSize:      32,
+			CodebookDim:       64,
+			LatentDim:         64,
+			DecoderDim:        128,
+			UpsamplingRatios:  []int{2, 2},
+			UpsampleRates:     []int{8, 5, 4, 3},
+			HiddenSize:        64,
+			IntermediateSize:  128,
+			NumHiddenLayers:   2,
+			NumAttentionHeads: 4,
+			NumKeyValueHeads:  2,
+			HeadDim:           16,
+			RMSNormEps:        1e-5,
+			RopeTheta:         10000.0,
+			SlidingWindow:     12,
+		}
+		w := makeSyntheticCodecWeights(rng, cfg)
+		frames := 24
+		codes := make([]int32, frames*cfg.NumQuantizers)
+		for i := range codes {
+			codes[i] = int32(rng.Intn(cfg.CodebookSize))
+		}
+
+		// Mode A: Baseline FP32 scalar eager
+		t.Setenv("EOS_Q3T_CODEC_NO_TC", "1")
+		t.Setenv("EOS_Q3T_CODEC_NO_GRAPH", "1")
+		cBase, err := NewQwen3TTSCodec12HzCUDA(0, w)
+		if err != nil {
+			t.Fatalf("base codec: %v", err)
+		}
+		defer cBase.Close()
+		outBase, err := cBase.Decode(codes, frames)
+		if err != nil {
+			t.Fatalf("base decode: %v", err)
+		}
+
+		// Mode B: TC eager
+		t.Setenv("EOS_Q3T_CODEC_NO_TC", "0")
+		t.Setenv("EOS_Q3T_CODEC_NO_GRAPH", "1")
+		cTC, err := NewQwen3TTSCodec12HzCUDA(0, w)
+		if err != nil {
+			t.Fatalf("tc codec: %v", err)
+		}
+		defer cTC.Close()
+		if !cTC.hasTC {
+			t.Fatalf("expected TF32 Tensor Core module to compile on sm_%d%d", cTC.smMajor, cTC.smMinor)
+		}
+		outTC, err := cTC.Decode(codes, frames)
+		if err != nil {
+			t.Fatalf("tc decode: %v", err)
+		}
+
+		// Mode C: TC + CUDA Graph
+		t.Setenv("EOS_Q3T_CODEC_NO_TC", "0")
+		t.Setenv("EOS_Q3T_CODEC_NO_GRAPH", "0")
+		cGraph, err := NewQwen3TTSCodec12HzCUDA(0, w)
+		if err != nil {
+			t.Fatalf("graph codec: %v", err)
+		}
+		defer cGraph.Close()
+		if !cGraph.hasGraph {
+			t.Fatalf("expected CUDA Graph support to be enabled")
+		}
+		outGraph1, err := cGraph.Decode(codes, frames)
+		if err != nil {
+			t.Fatalf("graph decode 1: %v", err)
+		}
+		// Second call hits cached graph.
+		outGraph2, err := cGraph.Decode(codes, frames)
+		if err != nil {
+			t.Fatalf("graph decode 2: %v", err)
+		}
+
+		tcErr := q3tMaxAbsDiff(outBase, outTC)
+		graphErr := q3tMaxAbsDiff(outTC, outGraph1)
+		graphErr2 := q3tMaxAbsDiff(outTC, outGraph2)
+		t.Logf("Codec TC vs scalar (sm_%d%d, frames=%d): maxAbsErr=%e | Graph1 vs TC: %e | Graph2 vs TC: %e",
+			cTC.smMajor, cTC.smMinor, frames, tcErr, graphErr, graphErr2)
+		if tcErr > 2e-3 {
+			t.Fatalf("TC vs scalar parity failed: %g > 2e-3", tcErr)
+		}
+		if graphErr != 0.0 || graphErr2 != 0.0 {
+			t.Fatalf("Graph vs eager not bit-exact: err1=%g err2=%g", graphErr, graphErr2)
+		}
+
+		// Exercise LRU eviction (>8 distinct frames buckets <= scratchCapFrames=24) + scratch growth safety.
+		for _, f := range []int{4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20} {
+			cs := make([]int32, f*cfg.NumQuantizers)
+			for i := range cs {
+				cs[i] = int32((i + f) % cfg.CodebookSize)
+			}
+			out, err := cGraph.Decode(cs, f)
+			if err != nil {
+				t.Fatalf("graph bucket frames=%d: %v", f, err)
+			}
+			if len(out) != f*cfg.TotalUpsample() {
+				t.Fatalf("frames=%d out len=%d", f, len(out))
+			}
+			if len(cGraph.graphCache) > q3tCodecMaxGraphCache {
+				t.Fatalf("graphCache grew to %d > %d", len(cGraph.graphCache), q3tCodecMaxGraphCache)
+			}
+		}
+		if len(cGraph.graphCache) != q3tCodecMaxGraphCache {
+			t.Fatalf("expected full LRU cache len=%d, got %d", q3tCodecMaxGraphCache, len(cGraph.graphCache))
+		}
+		t.Logf("LRU graph cache verified: len=%d (cap=%d)", len(cGraph.graphCache), q3tCodecMaxGraphCache)
+	})
+
+	// 2. Full upstream 12Hz codec benchmark on RTX 5070 Ti (frames = 24, 60, 120).
+	t.Run("bench_full_12hz", func(t *testing.T) {
+		cfg := DefaultQwen3TTSCodec12HzConfig()
+		// Use Xavier-scaled weights so activations remain O(1) like trained weights (avoiding sin(1e8) chaos in SnakeBeta).
+		w := makeSyntheticCodecWeights(rng, cfg)
+		scaleSlice := func(s []float32, factor float32) {
+			for i := range s {
+				s[i] *= factor
+			}
+		}
+		scaleConv := func(c *Qwen3TTSConv1dWeight) {
+			groups := c.Groups
+			if groups <= 0 { groups = 1 }
+			k := c.KernelSize
+			if k <= 0 { k = 1 }
+			fanIn := (c.InCh / groups) * k
+			if fanIn > 0 {
+				// makeSyntheticCodecWeights uses scale ~0.08..0.15; rescale to ~0.3/sqrt(fanIn)
+				scaleSlice(c.Weight, float32(1.0/math.Sqrt(float64(fanIn))))
+				scaleSlice(c.Bias, 0.1)
+			}
+		}
+		scaleTrans := func(c *Qwen3TTSConvTranspose1dWeight) {
+			fanIn := c.InCh * c.KernelSize
+			if fanIn > 0 {
+				scaleSlice(c.Weight, float32(1.0/math.Sqrt(float64(fanIn))))
+				scaleSlice(c.Bias, 0.1)
+			}
+		}
+		scaleLin := func(l *Qwen3TTSLinearWeight, inD int) {
+			if inD > 0 {
+				scaleSlice(l.Weight, float32(1.0/math.Sqrt(float64(inD))))
+				scaleSlice(l.Bias, 0.1)
+			}
+		}
+		scaleConv(&w.PreConv)
+		scaleLin(&w.PreTransformer.InputProj, cfg.LatentDim)
+		scaleLin(&w.PreTransformer.OutputProj, cfg.HiddenSize)
+		for i := range w.PreTransformer.Layers {
+			l := &w.PreTransformer.Layers[i]
+			scaleLin(&l.QProj, cfg.HiddenSize)
+			scaleLin(&l.KProj, cfg.HiddenSize)
+			scaleLin(&l.VProj, cfg.HiddenSize)
+			scaleLin(&l.OProj, cfg.NumAttentionHeads*cfg.HeadDim)
+			scaleLin(&l.GateProj, cfg.HiddenSize)
+			scaleLin(&l.UpProj, cfg.HiddenSize)
+			scaleLin(&l.DownProj, cfg.IntermediateSize)
+		}
+		for i := range w.Upsample {
+			scaleTrans(&w.Upsample[i].TransConv)
+			scaleConv(&w.Upsample[i].ConvNeXt.DWConv)
+			scaleLin(&w.Upsample[i].ConvNeXt.PWConv1, cfg.LatentDim)
+			scaleLin(&w.Upsample[i].ConvNeXt.PWConv2, 4*cfg.LatentDim)
+		}
+		scaleConv(&w.DecoderInConv)
+		for i := range w.DecoderBlocks {
+			scaleTrans(&w.DecoderBlocks[i].TransConv)
+			for r := range w.DecoderBlocks[i].ResUnits {
+				scaleConv(&w.DecoderBlocks[i].ResUnits[r].Conv1)
+				scaleConv(&w.DecoderBlocks[i].ResUnits[r].Conv2)
+			}
+		}
+		scaleConv(&w.DecoderOutConv)
+		frameCounts := []int{24, 60, 120}
+
+		runMode := func(label, noTC, noGraph string) (map[int]float64, map[int][]float32) {
+			t.Setenv("EOS_Q3T_CODEC_NO_TC", noTC)
+			t.Setenv("EOS_Q3T_CODEC_NO_GRAPH", noGraph)
+			codec, err := NewQwen3TTSCodec12HzCUDA(0, w)
+			if err != nil {
+				t.Fatalf("codec %s: %v", label, err)
+			}
+			defer codec.Close()
+			if noTC == "0" && !codec.hasTC {
+				t.Fatalf("mode %s expected hasTC=true", label)
+			}
+			times := make(map[int]float64, len(frameCounts))
+			outs := make(map[int][]float32, len(frameCounts))
+			for _, f := range frameCounts {
+				codes := make([]int32, f*cfg.NumQuantizers)
+				for i := range codes {
+					codes[i] = int32((i*37 + f*13) % cfg.CodebookSize)
+				}
+				// Warmup (also captures graph on first call).
+				out, err := codec.Decode(codes, f)
+				if err != nil {
+					t.Fatalf("%s warmup f=%d: %v", label, f, err)
+				}
+				outs[f] = out
+				const iters = 5
+				t0 := time.Now()
+				for i := 0; i < iters; i++ {
+					if _, err := codec.Decode(codes, f); err != nil {
+						t.Fatalf("%s bench f=%d: %v", label, f, err)
+					}
+				}
+				times[f] = float64(time.Since(t0).Microseconds()) / float64(iters) / 1000.0
+			}
+			return times, outs
+		}
+
+		tBase, oBase := runMode("baseline", "1", "1")
+		tTC, oTC := runMode("tc_only", "0", "1")
+		tGraph, oGraph := runMode("tc_graph", "0", "0")
+
+		for _, f := range frameCounts {
+			tcDiff := q3tMaxAbsDiff(oBase[f], oTC[f])
+			grDiff := q3tMaxAbsDiff(oTC[f], oGraph[f])
+			var maxAmp float64
+			for _, v := range oBase[f] {
+				if a := math.Abs(float64(v)); a > maxAmp {
+					maxAmp = a
+				}
+			}
+			t.Logf("BENCH Full12Hz frames=%3d (%.1fs audio, maxAmp=%.3e): base=%.3f ms | tc=%.3f ms (%.2fx) | tc+graph=%.3f ms (%.2fx) | tcErr=%e graphErr=%e",
+				f, float64(f)/12.5, maxAmp, tBase[f], tTC[f], tBase[f]/tTC[f], tGraph[f], tBase[f]/tGraph[f], tcDiff, grDiff)
+			if tcDiff > 2e-3 {
+				t.Fatalf("frames=%d tcDiff=%g > 2e-3", f, tcDiff)
+			}
+			if grDiff != 0.0 {
+				t.Fatalf("frames=%d grDiff=%g != 0", f, grDiff)
+			}
+		}
+	})
+}

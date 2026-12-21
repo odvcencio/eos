@@ -1926,3 +1926,567 @@ kernel void q3t_m_gemv_qkv_q4(
         if (hasR1) out[r1] = acc1 + (hasB ? bias[r1] : 0.0f);
     }
 }
+
+// ---------- Metal 4 simdgroup_half8x8 MMA Kernels (64x64 tile, K=32, 8 sg / 256 thr) ----------
+// Each simdgroup owns a 16x32 subtile (2x4 simdgroup_float8x8 accumulators).
+// 64x64 tile halves weight loads (critical for Q8/Q4 prefill and stride-K CausalConv1d).
+
+static inline void q3t_mma_store_tile_rowmajor_f32(
+    threadgroup float* sO,
+    thread simdgroup_float8x8* acc0,
+    thread simdgroup_float8x8* acc1,
+    device const float* bias,
+    device const float* rowScale,
+    device float* out,
+    int rowBase,
+    int colBase,
+    int outDim,
+    int T,
+    int sgR,
+    int sgC,
+    int hasBias,
+    int hasRowScale,
+    uint lane
+) {
+    for (int j = 0; j < 4; ++j) {
+        simdgroup_store(acc0[j], sO, 8);
+        simdgroup_store(acc1[j], sO + 64u, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < 128u; i += 32u) {
+            int r = rowBase + sgR + int(i >> 3);
+            int t = colBase + sgC + j * 8 + int(i & 7u);
+            if (r < outDim && t < T) {
+                float v = sO[i];
+                if (hasRowScale != 0) v *= rowScale[r];
+                if (hasBias != 0) v += bias[r];
+                out[size_t(t) * size_t(outDim) + size_t(r)] = v;
+            }
+        }
+        if (j + 1 < 4) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Linear FP32 MMA: x[T, inDim], w[outDim, inDim], out[T, outDim].
+// 64x64 output tile, BK=32, 8 sg (256 thr), FP16 operands + FP32 accumulate.
+kernel void q3t_m_linear_f32_mma(
+    device const float* x       [[buffer(0)]],
+    device const float* w       [[buffer(1)]],
+    device const float* bias    [[buffer(2)]],
+    device float* out           [[buffer(3)]],
+    constant Q3TLinearParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup half As[64][32];
+    threadgroup half sX[64][32];
+
+    int rowBase = int(tgid.x) * 64; // outDim
+    int colBase = int(tgid.y) * 64; // T
+    int sgR = int(sgid >> 1) * 16;  // 0, 16, 32, 48
+    int sgC = int(sgid & 1u) * 32;  // 0, 32
+
+    simdgroup_float8x8 acc0[4], acc1[4];
+    for (int j = 0; j < 4; ++j) {
+        acc0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint lRow = tid >> 3;       // 0..31
+    uint lCol = (tid & 7u) * 4; // 0,4,..,28
+    bool aligned4 = ((p.inDim & 3) == 0);
+
+    for (int k0 = 0; k0 < p.inDim; k0 += 32) {
+        // Load As[64][32] from w[outDim, inDim] (2 passes of 32 rows x 32 cols)
+        for (int pass = 0; pass < 2; ++pass) {
+            int ar = pass * 32 + int(lRow);
+            int gr = rowBase + ar;
+            int gk = k0 + int(lCol);
+            if (aligned4 && gr < p.outDim && gk + 3 < p.inDim) {
+                float4 fv = *reinterpret_cast<device const float4*>(w + size_t(gr) * size_t(p.inDim) + size_t(gk));
+                *reinterpret_cast<threadgroup half4*>(&As[ar][lCol]) = half4(fv);
+            } else {
+                for (int e = 0; e < 4; ++e) {
+                    int kk = gk + e;
+                    As[ar][lCol + e] = (gr < p.outDim && kk < p.inDim)
+                        ? half(w[size_t(gr) * size_t(p.inDim) + size_t(kk)]) : 0.0h;
+                }
+            }
+        }
+        // Load sX[64][32] from x[T, inDim]
+        for (int pass = 0; pass < 2; ++pass) {
+            int xr = pass * 32 + int(lRow);
+            int gt = colBase + xr;
+            int gk = k0 + int(lCol);
+            if (aligned4 && gt < p.T && gk + 3 < p.inDim) {
+                float4 fv = *reinterpret_cast<device const float4*>(x + size_t(gt) * size_t(p.inDim) + size_t(gk));
+                *reinterpret_cast<threadgroup half4*>(&sX[xr][lCol]) = half4(fv);
+            } else {
+                for (int e = 0; e < 4; ++e) {
+                    int kk = gk + e;
+                    sX[xr][lCol + e] = (gt < p.T && kk < p.inDim)
+                        ? half(x[size_t(gt) * size_t(p.inDim) + size_t(kk)]) : 0.0h;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 mA0, mA1, mB[4];
+            simdgroup_load(mA0, &As[sgR][kk], 32);
+            simdgroup_load(mA1, &As[sgR + 8][kk], 32);
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_load(mB[j], &sX[sgC + j * 8][kk], 32, 0, true);
+            }
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_multiply_accumulate(acc0[j], mA0, mB[j], acc0[j]);
+                simdgroup_multiply_accumulate(acc1[j], mA1, mB[j], acc1[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&As[0][0]) + sgid * 128u;
+    q3t_mma_store_tile_rowmajor_f32(sO, acc0, acc1, bias, nullptr, out, rowBase, colBase, p.outDim, p.T, sgR, sgC, p.hasBias, 0, lane);
+}
+
+// Linear Q8 MMA: x[T, inDim], w[outDim, inDim] (int8), scales[outDim, groupsPerRow], out[T, outDim].
+// Vectorized char4 loads + 64x64 tile (halves weight reads vs 64x32).
+kernel void q3t_m_linear_q8_mma(
+    device const float* x       [[buffer(0)]],
+    device const char* w        [[buffer(1)]],
+    device const float* scales  [[buffer(2)]],
+    device const float* bias    [[buffer(3)]],
+    device float* out           [[buffer(4)]],
+    constant Q3TLinearParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup half As[64][32];
+    threadgroup half sX[64][32];
+
+    int rowBase = int(tgid.x) * 64;
+    int colBase = int(tgid.y) * 64;
+    int sgR = int(sgid >> 1) * 16;
+    int sgC = int(sgid & 1u) * 32;
+
+    int groupsPerRow = (p.inDim + p.groupSize - 1) / p.groupSize;
+    bool perRowScale = (groupsPerRow == 1);
+    bool aligned4 = ((p.inDim & 3) == 0);
+    bool fastGrp4 = (!perRowScale && aligned4 && (p.groupSize & 3) == 0 && p.groupSize > 0);
+    bool pow2GS = (fastGrp4 && ((p.groupSize & (p.groupSize - 1)) == 0));
+    uint gShift = pow2GS ? ctz(uint(p.groupSize)) : 0u;
+
+    simdgroup_float8x8 acc0[4], acc1[4];
+    for (int j = 0; j < 4; ++j) {
+        acc0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint lRow = tid >> 3;
+    uint lCol = (tid & 7u) * 4;
+
+    for (int k0 = 0; k0 < p.inDim; k0 += 32) {
+        for (int pass = 0; pass < 2; ++pass) {
+            int ar = pass * 32 + int(lRow);
+            int gr = rowBase + ar;
+            int gk = k0 + int(lCol);
+            if (aligned4 && gr < p.outDim && gk + 3 < p.inDim) {
+                char4 q4 = *reinterpret_cast<device const char4*>(w + size_t(gr) * size_t(p.inDim) + size_t(gk));
+                if (perRowScale) {
+                    *reinterpret_cast<threadgroup half4*>(&As[ar][lCol]) = half4(q4);
+                } else if (fastGrp4) {
+                    int g = pow2GS ? (gk >> gShift) : (gk / p.groupSize);
+                    float sc = scales[size_t(gr) * size_t(groupsPerRow) + size_t(g)];
+                    *reinterpret_cast<threadgroup half4*>(&As[ar][lCol]) = half4(float4(q4) * sc);
+                } else {
+                    device const float* scRow = scales + size_t(gr) * size_t(groupsPerRow);
+                    half4 hv;
+                    hv.x = half(float(q4.x) * scRow[(gk + 0) / p.groupSize]);
+                    hv.y = half(float(q4.y) * scRow[(gk + 1) / p.groupSize]);
+                    hv.z = half(float(q4.z) * scRow[(gk + 2) / p.groupSize]);
+                    hv.w = half(float(q4.w) * scRow[(gk + 3) / p.groupSize]);
+                    *reinterpret_cast<threadgroup half4*>(&As[ar][lCol]) = hv;
+                }
+            } else if (gr < p.outDim) {
+                device const char* wRow = w + size_t(gr) * size_t(p.inDim);
+                device const float* scRow = scales + size_t(gr) * size_t(groupsPerRow);
+                for (int e = 0; e < 4; ++e) {
+                    int kk = gk + e;
+                    if (kk < p.inDim) {
+                        float qv = float(wRow[kk]);
+                        if (!perRowScale) qv *= scRow[kk / p.groupSize];
+                        As[ar][lCol + e] = half(qv);
+                    } else {
+                        As[ar][lCol + e] = 0.0h;
+                    }
+                }
+            } else {
+                *reinterpret_cast<threadgroup half4*>(&As[ar][lCol]) = half4(0.0h);
+            }
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            int xr = pass * 32 + int(lRow);
+            int gt = colBase + xr;
+            int gk = k0 + int(lCol);
+            if (aligned4 && gt < p.T && gk + 3 < p.inDim) {
+                float4 fv = *reinterpret_cast<device const float4*>(x + size_t(gt) * size_t(p.inDim) + size_t(gk));
+                *reinterpret_cast<threadgroup half4*>(&sX[xr][lCol]) = half4(fv);
+            } else {
+                for (int e = 0; e < 4; ++e) {
+                    int kk = gk + e;
+                    sX[xr][lCol + e] = (gt < p.T && kk < p.inDim)
+                        ? half(x[size_t(gt) * size_t(p.inDim) + size_t(kk)]) : 0.0h;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 mA0, mA1, mB[4];
+            simdgroup_load(mA0, &As[sgR][kk], 32);
+            simdgroup_load(mA1, &As[sgR + 8][kk], 32);
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_load(mB[j], &sX[sgC + j * 8][kk], 32, 0, true);
+            }
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_multiply_accumulate(acc0[j], mA0, mB[j], acc0[j]);
+                simdgroup_multiply_accumulate(acc1[j], mA1, mB[j], acc1[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&As[0][0]) + sgid * 128u;
+    q3t_mma_store_tile_rowmajor_f32(sO, acc0, acc1, bias, scales, out, rowBase, colBase, p.outDim, p.T, sgR, sgC, p.hasBias, perRowScale ? 1 : 0, lane);
+}
+
+// Linear Q4 MMA: x[T, inDim], w[outDim, (inDim+1)/2] (packed u4-8), scales[outDim, groupsPerRow], out[T, outDim].
+// Vectorized uchar2 loads + 64x64 tile (halves weight reads vs 64x32).
+kernel void q3t_m_linear_q4_mma(
+    device const float* x       [[buffer(0)]],
+    device const uchar* w       [[buffer(1)]],
+    device const float* scales  [[buffer(2)]],
+    device const float* bias    [[buffer(3)]],
+    device float* out           [[buffer(4)]],
+    constant Q3TLinearParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup half As[64][32];
+    threadgroup half sX[64][32];
+
+    int rowBase = int(tgid.x) * 64;
+    int colBase = int(tgid.y) * 64;
+    int sgR = int(sgid >> 1) * 16;
+    int sgC = int(sgid & 1u) * 32;
+
+    int bytesPerRow = (p.inDim + 1) >> 1;
+    int groupsPerRow = (p.inDim + p.groupSize - 1) / p.groupSize;
+    bool perRowScale = (groupsPerRow == 1);
+    bool aligned4 = ((p.inDim & 3) == 0);
+    bool fastGrp4 = (!perRowScale && aligned4 && (p.groupSize & 3) == 0 && p.groupSize > 0);
+    bool pow2GS = (fastGrp4 && ((p.groupSize & (p.groupSize - 1)) == 0));
+    uint gShift = pow2GS ? ctz(uint(p.groupSize)) : 0u;
+
+    simdgroup_float8x8 acc0[4], acc1[4];
+    for (int j = 0; j < 4; ++j) {
+        acc0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint lRow = tid >> 3;
+    uint lCol = (tid & 7u) * 4;
+
+    for (int k0 = 0; k0 < p.inDim; k0 += 32) {
+        for (int pass = 0; pass < 2; ++pass) {
+            int ar = pass * 32 + int(lRow);
+            int gr = rowBase + ar;
+            int gk = k0 + int(lCol);
+            if (aligned4 && gr < p.outDim && gk + 3 < p.inDim) {
+                uchar2 pk = *reinterpret_cast<device const uchar2*>(w + size_t(gr) * size_t(bytesPerRow) + size_t(gk >> 1));
+                float4 fv = float4(int(pk.x & 0x0F) - 8, int(pk.x >> 4) - 8, int(pk.y & 0x0F) - 8, int(pk.y >> 4) - 8);
+                if (perRowScale) {
+                    *reinterpret_cast<threadgroup half4*>(&As[ar][lCol]) = half4(fv);
+                } else if (fastGrp4) {
+                    int g = pow2GS ? (gk >> gShift) : (gk / p.groupSize);
+                    float sc = scales[size_t(gr) * size_t(groupsPerRow) + size_t(g)];
+                    *reinterpret_cast<threadgroup half4*>(&As[ar][lCol]) = half4(fv * sc);
+                } else {
+                    device const float* scRow = scales + size_t(gr) * size_t(groupsPerRow);
+                    fv.x *= scRow[(gk + 0) / p.groupSize];
+                    fv.y *= scRow[(gk + 1) / p.groupSize];
+                    fv.z *= scRow[(gk + 2) / p.groupSize];
+                    fv.w *= scRow[(gk + 3) / p.groupSize];
+                    *reinterpret_cast<threadgroup half4*>(&As[ar][lCol]) = half4(fv);
+                }
+            } else if (gr < p.outDim) {
+                device const uchar* wRow = w + size_t(gr) * size_t(bytesPerRow);
+                device const float* scRow = scales + size_t(gr) * size_t(groupsPerRow);
+                for (int e = 0; e < 4; ++e) {
+                    int kk = gk + e;
+                    if (kk < p.inDim) {
+                        uchar bw = wRow[kk >> 1];
+                        int nib = ((kk & 1) == 0) ? int(bw & 0x0F) : int(bw >> 4);
+                        float qv = float(nib - 8);
+                        if (!perRowScale) qv *= scRow[kk / p.groupSize];
+                        As[ar][lCol + e] = half(qv);
+                    } else {
+                        As[ar][lCol + e] = 0.0h;
+                    }
+                }
+            } else {
+                *reinterpret_cast<threadgroup half4*>(&As[ar][lCol]) = half4(0.0h);
+            }
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            int xr = pass * 32 + int(lRow);
+            int gt = colBase + xr;
+            int gk = k0 + int(lCol);
+            if (aligned4 && gt < p.T && gk + 3 < p.inDim) {
+                float4 fv = *reinterpret_cast<device const float4*>(x + size_t(gt) * size_t(p.inDim) + size_t(gk));
+                *reinterpret_cast<threadgroup half4*>(&sX[xr][lCol]) = half4(fv);
+            } else {
+                for (int e = 0; e < 4; ++e) {
+                    int kk = gk + e;
+                    sX[xr][lCol + e] = (gt < p.T && kk < p.inDim)
+                        ? half(x[size_t(gt) * size_t(p.inDim) + size_t(kk)]) : 0.0h;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 mA0, mA1, mB[4];
+            simdgroup_load(mA0, &As[sgR][kk], 32);
+            simdgroup_load(mA1, &As[sgR + 8][kk], 32);
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_load(mB[j], &sX[sgC + j * 8][kk], 32, 0, true);
+            }
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_multiply_accumulate(acc0[j], mA0, mB[j], acc0[j]);
+                simdgroup_multiply_accumulate(acc1[j], mA1, mB[j], acc1[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&As[0][0]) + sgid * 128u;
+    q3t_mma_store_tile_rowmajor_f32(sO, acc0, acc1, bias, scales, out, rowBase, colBase, p.outDim, p.T, sgR, sgC, p.hasBias, perRowScale ? 1 : 0, lane);
+}
+
+// Pointwise 1x1 Conv1d MMA: out[oc, t] = (accum ? out[oc, t] : 0) + bias[oc] + sum_ic w[oc, ic] * x[ic, t].
+// 64x64 output tile, BK=32, 8 sg (256 thr), FP16 TG operands + FP32 accumulate.
+kernel void q3t_m_conv1d_k1_mma(
+    device const float* x       [[buffer(0)]],
+    device const float* w       [[buffer(1)]],
+    device const float* bias    [[buffer(2)]],
+    device float* out           [[buffer(3)]],
+    constant Q3TConvK1Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup half As[64][32];
+    threadgroup half Bs[32][64];
+
+    int rowBase = int(tgid.y) * 64; // outCh
+    int colBase = int(tgid.x) * 64; // T
+    int sgR = int(sgid >> 1) * 16;  // 0, 16, 32, 48
+    int sgC = int(sgid & 1u) * 32;  // 0, 32
+
+    simdgroup_float8x8 acc0[4], acc1[4];
+    for (int j = 0; j < 4; ++j) {
+        acc0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint aRow = tid >> 3;        // 0..31
+    uint aCol = (tid & 7u) * 4;  // 0,4,..,28
+    uint bRow = tid >> 4;        // 0..15
+    uint bCol = (tid & 15u) * 4; // 0,4,..,60
+    bool inCh4 = ((p.inCh & 3) == 0);
+    bool t4 = ((p.T & 3) == 0);
+
+    for (int k0 = 0; k0 < p.inCh; k0 += 32) {
+        for (int pass = 0; pass < 2; ++pass) {
+            int ar = pass * 32 + int(aRow);
+            int gr = rowBase + ar;
+            int gk = k0 + int(aCol);
+            if (inCh4 && gr < p.outCh && gk + 3 < p.inCh) {
+                float4 fv = *reinterpret_cast<device const float4*>(w + size_t(gr) * size_t(p.inCh) + size_t(gk));
+                *reinterpret_cast<threadgroup half4*>(&As[ar][aCol]) = half4(fv);
+            } else {
+                for (int e = 0; e < 4; ++e) {
+                    int kk = gk + e;
+                    As[ar][aCol + e] = (gr < p.outCh && kk < p.inCh)
+                        ? half(w[size_t(gr) * size_t(p.inCh) + size_t(kk)]) : 0.0h;
+                }
+            }
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            int br = pass * 16 + int(bRow);
+            int gk = k0 + br;
+            int gt = colBase + int(bCol);
+            if (t4 && gk < p.inCh && gt + 3 < p.T) {
+                float4 fv = *reinterpret_cast<device const float4*>(x + size_t(gk) * size_t(p.T) + size_t(gt));
+                *reinterpret_cast<threadgroup half4*>(&Bs[br][bCol]) = half4(fv);
+            } else {
+                for (int e = 0; e < 4; ++e) {
+                    int tt = gt + e;
+                    Bs[br][bCol + e] = (gk < p.inCh && tt < p.T)
+                        ? half(x[size_t(gk) * size_t(p.T) + size_t(tt)]) : 0.0h;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 mA0, mA1, mB[4];
+            simdgroup_load(mA0, &As[sgR][kk], 32);
+            simdgroup_load(mA1, &As[sgR + 8][kk], 32);
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_load(mB[j], &Bs[kk][sgC + j * 8], 64);
+            }
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_multiply_accumulate(acc0[j], mA0, mB[j], acc0[j]);
+                simdgroup_multiply_accumulate(acc1[j], mA1, mB[j], acc1[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&As[0][0]) + sgid * 128u;
+    for (int j = 0; j < 4; ++j) {
+        simdgroup_store(acc0[j], sO, 8);
+        simdgroup_store(acc1[j], sO + 64u, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < 128u; i += 32u) {
+            int r = rowBase + sgR + int(i >> 3);
+            int t = colBase + sgC + j * 8 + int(i & 7u);
+            if (r < p.outCh && t < p.T) {
+                size_t idx = size_t(r) * size_t(p.T) + size_t(t);
+                float b = (p.hasBias != 0) ? bias[r] : 0.0f;
+                out[idx] = (p.accum ? out[idx] : 0.0f) + sO[i] + b;
+            }
+        }
+        if (j + 1 < 4) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Implicit-GEMM Causal Conv1d MMA: w[outCh, inCh, K], x[inCh, T], out[outCh, T].
+// 64x64 output tile, BK=32 per kernel tap, 8 sg (256 thr), FP16 TG operands + FP32 accumulate.
+kernel void q3t_m_causal_conv1d_mma(
+    device const float* x       [[buffer(0)]],
+    device const float* w       [[buffer(1)]],
+    device const float* bias    [[buffer(2)]],
+    device float* out           [[buffer(3)]],
+    constant Q3TConv1dParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup half As[64][32];
+    threadgroup half Bs[32][64];
+
+    int rowBase = int(tgid.y) * 64; // outCh
+    int colBase = int(tgid.x) * 64; // T
+    int sgR = int(sgid >> 1) * 16;  // 0, 16, 32, 48
+    int sgC = int(sgid & 1u) * 32;  // 0, 32
+    int padLeft = (p.kernelSize - 1) * p.dilation;
+
+    simdgroup_float8x8 acc0[4], acc1[4];
+    for (int j = 0; j < 4; ++j) {
+        acc0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint aRow = tid >> 3;        // 0..31
+    uint aCol = (tid & 7u) * 4;  // 0,4,..,28
+    uint bRow = tid >> 4;        // 0..15
+    uint bCol = (tid & 15u) * 4; // 0,4,..,60
+
+    for (int tap = 0; tap < p.kernelSize; ++tap) {
+        int shift = tap * p.dilation - padLeft;
+        bool interiorT = (colBase + shift >= 0) && (colBase + 64 + shift <= p.T);
+        for (int ic0 = 0; ic0 < p.inCh; ic0 += 32) {
+            for (int pass = 0; pass < 2; ++pass) {
+                int ar = pass * 32 + int(aRow);
+                int gr = rowBase + ar;
+                int gk = ic0 + int(aCol);
+                if (gr < p.outCh && gk + 3 < p.inCh) {
+                    size_t wBase = (size_t(gr) * size_t(p.inCh) + size_t(gk)) * size_t(p.kernelSize) + size_t(tap);
+                    half4 hv;
+                    hv.x = half(w[wBase + size_t(0 * p.kernelSize)]);
+                    hv.y = half(w[wBase + size_t(1 * p.kernelSize)]);
+                    hv.z = half(w[wBase + size_t(2 * p.kernelSize)]);
+                    hv.w = half(w[wBase + size_t(3 * p.kernelSize)]);
+                    *reinterpret_cast<threadgroup half4*>(&As[ar][aCol]) = hv;
+                } else if (gr < p.outCh) {
+                    size_t wBase = size_t(gr) * size_t(p.inCh);
+                    for (int e = 0; e < 4; ++e) {
+                        int ic = gk + e;
+                        As[ar][aCol + e] = (ic < p.inCh)
+                            ? half(w[(wBase + size_t(ic)) * size_t(p.kernelSize) + size_t(tap)]) : 0.0h;
+                    }
+                } else {
+                    *reinterpret_cast<threadgroup half4*>(&As[ar][aCol]) = half4(0.0h);
+                }
+            }
+            for (int pass = 0; pass < 2; ++pass) {
+                int br = pass * 16 + int(bRow);
+                int ic = ic0 + br;
+                int gt = colBase + int(bCol) + shift;
+                if (ic < p.inCh) {
+                    device const float* xRow = x + size_t(ic) * size_t(p.T) + size_t(gt);
+                    if (interiorT) {
+                        half4 hv = half4(float4(xRow[0], xRow[1], xRow[2], xRow[3]));
+                        *reinterpret_cast<threadgroup half4*>(&Bs[br][bCol]) = hv;
+                    } else {
+                        for (int e = 0; e < 4; ++e) {
+                            int it = gt + e;
+                            Bs[br][bCol + e] = (it >= 0 && it < p.T) ? half(xRow[e]) : 0.0h;
+                        }
+                    }
+                } else {
+                    *reinterpret_cast<threadgroup half4*>(&Bs[br][bCol]) = half4(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_half8x8 mA0, mA1, mB[4];
+                simdgroup_load(mA0, &As[sgR][kk], 32);
+                simdgroup_load(mA1, &As[sgR + 8][kk], 32);
+                for (int j = 0; j < 4; ++j) {
+                    simdgroup_load(mB[j], &Bs[kk][sgC + j * 8], 64);
+                }
+                for (int j = 0; j < 4; ++j) {
+                    simdgroup_multiply_accumulate(acc0[j], mA0, mB[j], acc0[j]);
+                    simdgroup_multiply_accumulate(acc1[j], mA1, mB[j], acc1[j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    threadgroup float* sO = reinterpret_cast<threadgroup float*>(&As[0][0]) + sgid * 128u;
+    for (int j = 0; j < 4; ++j) {
+        simdgroup_store(acc0[j], sO, 8);
+        simdgroup_store(acc1[j], sO + 64u, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < 128u; i += 32u) {
+            int r = rowBase + sgR + int(i >> 3);
+            int t = colBase + sgC + j * 8 + int(i & 7u);
+            if (r < p.outCh && t < p.T) {
+                size_t idx = size_t(r) * size_t(p.T) + size_t(t);
+                float b = (p.hasBias != 0) ? bias[r] : 0.0f;
+                float v = sO[i] + b + (p.addResidual ? out[idx] : 0.0f);
+                out[idx] = p.clampOut ? clamp(v, -1.0f, 1.0f) : v;
+            }
+        }
+        if (j + 1 < 4) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

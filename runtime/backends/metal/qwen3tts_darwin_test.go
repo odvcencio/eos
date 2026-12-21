@@ -1364,3 +1364,278 @@ func q3tMCPURefDecode(w Qwen3TTSCodec12HzWeights, codes []int32, frames int) []f
 	}
 	return h
 }
+
+func TestQwen3TTSMetalMMAParityAndBench(t *testing.T) {
+	// 1. Parity: Linear prefill (T=24) for f32, q8_perrow, q8_g32, q4_perrow, q4_g32 vs scalar (EOS_Q3T_METAL_NO_MMA=1).
+	for _, tc := range []struct {
+		name      string
+		format    string
+		groupSize int
+	}{
+		{"f32", "f32", 0},
+		{"q8_perrow", "q8", 0},
+		{"q8_g32", "q8", 32},
+		{"q4_perrow", "q4", 0},
+		{"q4_g32", "q4", 32},
+	} {
+		t.Run("linear_"+tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(2026))
+			cfg := Qwen3TTSDecoderConfig{
+				VocabSize:             128,
+				HiddenSize:            128,
+				IntermediateSize:      256,
+				NumHiddenLayers:       2,
+				NumAttentionHeads:     4,
+				NumKeyValueHeads:      2,
+				HeadDim:               32,
+				MaxPositionEmbeddings: 128,
+				RMSNormEps:            1e-6,
+				RopeTheta:             10000.0,
+			}
+			qDim := cfg.NumAttentionHeads * cfg.HeadDim
+			kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+			mkL := func(rows, cols int, scale float32) Qwen3TTSDecoderLinear {
+				ql, _ := q3tMMakeQuantLinear(q3tMRand(rng, rows*cols, scale), rows, cols, tc.format, tc.groupSize)
+				ql.Bias = q3tMRand(rng, rows, 0.05)
+				return ql
+			}
+			layers := make([]Qwen3TTSDecoderLayerWeights, cfg.NumHiddenLayers)
+			for i := range layers {
+				n1, n2 := q3tMRand(rng, cfg.HiddenSize, 0.1), q3tMRand(rng, cfg.HiddenSize, 0.1)
+				qn, kn := q3tMRand(rng, cfg.HeadDim, 0.1), q3tMRand(rng, cfg.HeadDim, 0.1)
+				for j := range n1 { n1[j] += 1; n2[j] += 1 }
+				for j := range qn { qn[j] += 1; kn[j] += 1 }
+				layers[i] = Qwen3TTSDecoderLayerWeights{
+					InputLayernorm: n1, QProj: mkL(qDim, cfg.HiddenSize, 0.08), KProj: mkL(kvDim, cfg.HiddenSize, 0.08),
+					VProj: mkL(kvDim, cfg.HiddenSize, 0.08), OProj: mkL(cfg.HiddenSize, qDim, 0.08),
+					QNorm: qn, KNorm: kn, PostAttentionLayernorm: n2,
+					GateProj: mkL(cfg.IntermediateSize, cfg.HiddenSize, 0.08), UpProj: mkL(cfg.IntermediateSize, cfg.HiddenSize, 0.08),
+					DownProj: mkL(cfg.HiddenSize, cfg.IntermediateSize, 0.08),
+				}
+			}
+			fn := q3tMRand(rng, cfg.HiddenSize, 0.1)
+			for j := range fn { fn[j] += 1 }
+			w := Qwen3TTSDecoderWeights{Layers: layers, FinalNorm: fn, LMHead: mkL(cfg.VocabSize, cfg.HiddenSize, 0.1)}
+			emb := q3tMRand(rng, 24*cfg.HiddenSize, 0.25)
+
+			t.Setenv("EOS_Q3T_METAL_NO_MMA", "1")
+			decScalar, err := NewQwen3TTSDecoderMetal(cfg, w)
+			if err != nil { t.Fatalf("scalar decoder: %v", err) }
+			defer decScalar.Close()
+			t.Setenv("EOS_Q3T_METAL_NO_MMA", "0")
+			decMMA, err := NewQwen3TTSDecoderMetal(cfg, w)
+			if err != nil { t.Fatalf("mma decoder: %v", err) }
+			defer decMMA.Close()
+
+			refL, refH, err := decScalar.ForwardEmbeddings(emb, true)
+			if err != nil { t.Fatalf("scalar fwd: %v", err) }
+			gotL, gotH, err := decMMA.ForwardEmbeddings(emb, true)
+			if err != nil { t.Fatalf("mma fwd: %v", err) }
+			lErr, hErr := q3tMMaxDiff(refL, gotL), q3tMMaxDiff(refH, gotH)
+			t.Logf("linear_%s T=24 MMA vs scalar: logitsMaxAbs=%e hiddenMaxAbs=%e", tc.name, lErr, hErr)
+			if lErr > 2e-3 || hErr > 2e-3 {
+				t.Fatalf("linear_%s parity failed: logits=%g hidden=%g > 2e-3", tc.name, lErr, hErr)
+			}
+		})
+	}
+
+	// 2. Parity: Codec12Hz aligned shapes (exercises q3t_m_conv1d_k1_mma, q3t_m_causal_conv1d_mma, q3t_m_linear_f32_mma).
+	t.Run("codec12hz_mma", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(4321))
+		cfg := Qwen3TTSCodec12HzConfig{
+			NumQuantizers:     16,
+			CodebookSize:      32,
+			CodebookDim:       64,
+			LatentDim:         64,
+			DecoderDim:        128,
+			UpsamplingRatios:  []int{2, 2},
+			UpsampleRates:     []int{8, 5, 4, 3},
+			HiddenSize:        64,
+			IntermediateSize:  128,
+			NumHiddenLayers:   2,
+			NumAttentionHeads: 4,
+			NumKeyValueHeads:  2,
+			HeadDim:           16,
+			RMSNormEps:        1e-5,
+			RopeTheta:         10000.0,
+			SlidingWindow:     12,
+		}
+		vqDim := cfg.CodebookDim / 2
+		mkLin := func(inD, outD int, bias bool, scale float32) Qwen3TTSLinearWeight {
+			l := Qwen3TTSLinearWeight{Weight: q3tMRand(rng, outD*inD, scale)}
+			if bias { l.Bias = q3tMRand(rng, outD, scale) }
+			return l
+		}
+		mkConv := func(inC, outC, k, dil, g int, scale float32) Qwen3TTSConv1dWeight {
+			return Qwen3TTSConv1dWeight{Weight: q3tMRand(rng, outC*(inC/g)*k, scale), Bias: q3tMRand(rng, outC, scale), InCh: inC, OutCh: outC, KernelSize: k, Dilation: dil, Groups: g}
+		}
+		mkTrans := func(inC, outC, k, st int, scale float32) Qwen3TTSConvTranspose1dWeight {
+			return Qwen3TTSConvTranspose1dWeight{Weight: q3tMRand(rng, inC*outC*k, scale), Bias: q3tMRand(rng, outC, scale), InCh: inC, OutCh: outC, KernelSize: k, Stride: st}
+		}
+		mkSnake := func(c int) Qwen3TTSSnakeBetaWeights {
+			return Qwen3TTSSnakeBetaWeights{Alpha: q3tMRand(rng, c, 0.5), Beta: q3tMRand(rng, c, 0.5)}
+		}
+		restCBs := make([][]float32, cfg.NumQuantizers-1)
+		for i := range restCBs { restCBs[i] = q3tMRand(rng, cfg.CodebookSize*vqDim, 0.25) }
+		qDim := cfg.NumAttentionHeads * cfg.HeadDim
+		kvDim := cfg.NumKeyValueHeads * cfg.HeadDim
+		layers := make([]Qwen3TTSPreTransformerLayerWeights, cfg.NumHiddenLayers)
+		for i := range layers {
+			n1, n2 := q3tMRand(rng, cfg.HiddenSize, 0.1), q3tMRand(rng, cfg.HiddenSize, 0.1)
+			for j := range n1 { n1[j] += 1; n2[j] += 1 }
+			layers[i] = Qwen3TTSPreTransformerLayerWeights{
+				InputLayernorm: n1, QProj: mkLin(cfg.HiddenSize, qDim, false, 0.1), KProj: mkLin(cfg.HiddenSize, kvDim, false, 0.1),
+				VProj: mkLin(cfg.HiddenSize, kvDim, false, 0.1), OProj: mkLin(qDim, cfg.HiddenSize, false, 0.1),
+				SelfAttnLayerScale: q3tMRand(rng, cfg.HiddenSize, 0.15), PostAttentionLayernorm: n2,
+				GateProj: mkLin(cfg.HiddenSize, cfg.IntermediateSize, false, 0.1), UpProj: mkLin(cfg.HiddenSize, cfg.IntermediateSize, false, 0.1),
+				DownProj: mkLin(cfg.IntermediateSize, cfg.HiddenSize, false, 0.1), MLPLayerScale: q3tMRand(rng, cfg.HiddenSize, 0.15),
+			}
+		}
+		preNorm := q3tMRand(rng, cfg.HiddenSize, 0.1)
+		for j := range preNorm { preNorm[j] += 1 }
+		upsample := make([]Qwen3TTSUpsampleStageWeights, len(cfg.UpsamplingRatios))
+		for i, r := range cfg.UpsamplingRatios {
+			nw := q3tMRand(rng, cfg.LatentDim, 0.1)
+			for j := range nw { nw[j] += 1 }
+			upsample[i] = Qwen3TTSUpsampleStageWeights{
+				TransConv: mkTrans(cfg.LatentDim, cfg.LatentDim, r, r, 0.1),
+				ConvNeXt: Qwen3TTSConvNeXtWeights{
+					DWConv: mkConv(cfg.LatentDim, cfg.LatentDim, 7, 1, cfg.LatentDim, 0.1),
+					NormW: nw, NormB: q3tMRand(rng, cfg.LatentDim, 0.05),
+					PWConv1: mkLin(cfg.LatentDim, 4*cfg.LatentDim, true, 0.08), PWConv2: mkLin(4*cfg.LatentDim, cfg.LatentDim, true, 0.08),
+					Gamma: q3tMRand(rng, cfg.LatentDim, 0.15),
+				},
+			}
+		}
+		decBlocks := make([]Qwen3TTSDecoderBlockWeights, len(cfg.UpsampleRates))
+		dils := [3]int{1, 3, 9}
+		for i, rate := range cfg.UpsampleRates {
+			inD, outD := cfg.DecoderDim>>i, cfg.DecoderDim>>(i+1)
+			var rus [3]Qwen3TTSResidualUnitWeights
+			for rIdx, dil := range dils {
+				rus[rIdx] = Qwen3TTSResidualUnitWeights{Act1: mkSnake(outD), Conv1: mkConv(outD, outD, 7, dil, 1, 0.05), Act2: mkSnake(outD), Conv2: mkConv(outD, outD, 1, 1, 1, 0.05)}
+			}
+			decBlocks[i] = Qwen3TTSDecoderBlockWeights{Act: mkSnake(inD), TransConv: mkTrans(inD, outD, 2*rate, rate, 0.05), ResUnits: rus}
+		}
+		w := Qwen3TTSCodec12HzWeights{
+			Config: cfg,
+			RVQFirst: Qwen3TTSRVQWeights{Codebooks: [][]float32{q3tMRand(rng, cfg.CodebookSize*vqDim, 0.25)}, OutputProj: q3tMRand(rng, cfg.CodebookDim*vqDim, 0.1)},
+			RVQRest:  Qwen3TTSRVQWeights{Codebooks: restCBs, OutputProj: q3tMRand(rng, cfg.CodebookDim*vqDim, 0.1)},
+			PreConv:  mkConv(cfg.CodebookDim, cfg.LatentDim, 3, 1, 1, 0.08),
+			PreTransformer: Qwen3TTSPreTransformerWeights{
+				InputProj: mkLin(cfg.LatentDim, cfg.HiddenSize, false, 0.1),
+				Layers: layers, Norm: preNorm, OutputProj: mkLin(cfg.HiddenSize, cfg.LatentDim, false, 0.1),
+			},
+			Upsample: upsample,
+			DecoderInConv: mkConv(cfg.LatentDim, cfg.DecoderDim, 7, 1, 1, 0.05),
+			DecoderBlocks: decBlocks,
+			DecoderAct:    mkSnake(cfg.DecoderDim >> len(cfg.UpsampleRates)),
+			DecoderOutConv: mkConv(cfg.DecoderDim>>len(cfg.UpsampleRates), 1, 7, 1, 1, 0.05),
+		}
+		frames := 24
+		codes := make([]int32, frames*cfg.NumQuantizers)
+		for i := range codes { codes[i] = int32(rng.Intn(cfg.CodebookSize)) }
+
+		t.Setenv("EOS_Q3T_METAL_NO_MMA", "1")
+		cScalar, err := NewQwen3TTSCodec12HzMetal(w)
+		if err != nil { t.Fatalf("scalar codec: %v", err) }
+		defer cScalar.Close()
+		t.Setenv("EOS_Q3T_METAL_NO_MMA", "0")
+		cMMA, err := NewQwen3TTSCodec12HzMetal(w)
+		if err != nil { t.Fatalf("mma codec: %v", err) }
+		defer cMMA.Close()
+
+		ref, err := cScalar.Decode(codes, frames)
+		if err != nil { t.Fatalf("scalar decode: %v", err) }
+		got, err := cMMA.Decode(codes, frames)
+		if err != nil { t.Fatalf("mma decode: %v", err) }
+		diff := q3tMMaxDiff(ref, got)
+		t.Logf("codec12hz_mma frames=%d MMA vs scalar: maxAbsErr=%e", frames, diff)
+		if diff > 2e-3 {
+			t.Fatalf("codec12hz_mma parity failed: maxAbsErr=%g > 2e-3", diff)
+		}
+	})
+
+	// 3. Benchmarks on M4 Pro: Talker prefill (T=64, H=1024, I=3072, 4L) & realistic Conv1d/ConvK1 shapes.
+	t.Run("bench", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(99))
+		for _, tc := range []struct {
+			format    string
+			groupSize int
+		}{
+			{"f32", 0},
+			{"q8", 0},
+			{"q4", 128},
+		} {
+			cfg := Qwen3TTSDecoderConfig{
+				VocabSize: 3072, HiddenSize: 1024, IntermediateSize: 3072,
+				NumHiddenLayers: 4, NumAttentionHeads: 16, NumKeyValueHeads: 8, HeadDim: 128,
+				MaxPositionEmbeddings: 128, RMSNormEps: 1e-6, RopeTheta: 1000000.0,
+			}
+			qDim, kvDim := cfg.NumAttentionHeads*cfg.HeadDim, cfg.NumKeyValueHeads*cfg.HeadDim
+			mkL := func(rows, cols int) Qwen3TTSDecoderLinear {
+				ql, _ := q3tMMakeQuantLinear(q3tMRand(rng, rows*cols, 0.05), rows, cols, tc.format, tc.groupSize)
+				return ql
+			}
+			layers := make([]Qwen3TTSDecoderLayerWeights, cfg.NumHiddenLayers)
+			onesH, onesD := make([]float32, cfg.HiddenSize), make([]float32, cfg.HeadDim)
+			for j := range onesH { onesH[j] = 1 }
+			for j := range onesD { onesD[j] = 1 }
+			for i := range layers {
+				layers[i] = Qwen3TTSDecoderLayerWeights{
+					InputLayernorm: onesH, QProj: mkL(qDim, cfg.HiddenSize), KProj: mkL(kvDim, cfg.HiddenSize),
+					VProj: mkL(kvDim, cfg.HiddenSize), OProj: mkL(cfg.HiddenSize, qDim),
+					QNorm: onesD, KNorm: onesD, PostAttentionLayernorm: onesH,
+					GateProj: mkL(cfg.IntermediateSize, cfg.HiddenSize), UpProj: mkL(cfg.IntermediateSize, cfg.HiddenSize),
+					DownProj: mkL(cfg.HiddenSize, cfg.IntermediateSize),
+				}
+			}
+			w := Qwen3TTSDecoderWeights{Layers: layers, FinalNorm: onesH, LMHead: mkL(cfg.VocabSize, cfg.HiddenSize)}
+			emb := q3tMRand(rng, 64*cfg.HiddenSize, 0.2)
+
+			benchDec := func(noMMA string) float64 {
+				t.Setenv("EOS_Q3T_METAL_NO_MMA", noMMA)
+				dec, err := NewQwen3TTSDecoderMetal(cfg, w)
+				if err != nil { t.Fatalf("bench dec: %v", err) }
+				defer dec.Close()
+				dec.Reset()
+				if _, _, err := dec.ForwardEmbeddings(emb, true); err != nil { t.Fatalf("warmup: %v", err) }
+				const iters = 10
+				t0 := time.Now()
+				for i := 0; i < iters; i++ {
+					dec.Reset()
+					if _, _, err := dec.ForwardEmbeddings(emb, true); err != nil { t.Fatalf("fwd: %v", err) }
+				}
+				return float64(time.Since(t0).Microseconds()) / float64(iters) / 1000.0
+			}
+			msScalar := benchDec("1")
+			msMMA := benchDec("0")
+			t.Logf("BENCH Prefill 4L (T=64,H=1024,I=3072) %s g=%d: scalar=%.3f ms, mma=%.3f ms, speedup=%.2fx",
+				tc.format, tc.groupSize, msScalar, msMMA, msScalar/msMMA)
+		}
+
+		// Codec 12Hz conv benchmarks (full-channel realistic shapes: k1 768->768 T=1920, k7 d=3 768->768 T=1920, k7 d=1 384->384 T=9600).
+		benchConv := func(label string, inC, outC, T, k, dil int, isK1 bool) {
+			x := q3tMRand(rng, inC*T, 0.2)
+			wt := q3tMRand(rng, outC*inC*k, 0.05)
+			bias := q3tMRand(rng, outC, 0.05)
+			run := func(noMMA string) ([]float32, float64) {
+				t.Setenv("EOS_Q3T_METAL_NO_MMA", noMMA)
+				out, ms, err := benchQ3TMetalConv(x, wt, bias, inC, outC, T, k, dil, isK1, 10)
+				if err != nil { t.Fatalf("benchConv %s (noMMA=%s): %v", label, noMMA, err) }
+				return out, ms
+			}
+			ref, msS := run("1")
+			got, msM := run("0")
+			err := q3tMMaxDiff(ref, got)
+			t.Logf("BENCH %s: scalar=%.3f ms, mma=%.3f ms, speedup=%.2fx, maxAbsErr=%e", label, msS, msM, msS/msM, err)
+			if err > 2e-3 {
+				t.Fatalf("%s parity err=%g > 2e-3", label, err)
+			}
+		}
+		benchConv("Conv1dK1(768x768,T=1920)", 768, 768, 1920, 1, 1, true)
+		benchConv("Conv1dK1(512x1024,T=960)", 512, 1024, 960, 1, 1, true)
+		benchConv("CausalConv1d(768x768,k=7,d=3,T=1920)", 768, 768, 1920, 7, 3, false)
+		benchConv("CausalConv1d(384x384,k=7,d=1,T=9600)", 384, 384, 9600, 7, 1, false)
+	})
+}
