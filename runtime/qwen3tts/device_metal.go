@@ -12,8 +12,28 @@ type metalDecoderStepper struct {
 	dec *metal.Qwen3TTSDecoderMetal
 }
 
+func (s *metalDecoderStepper) SetActiveCache(slot int) error {
+	if s.dec == nil {
+		return fmt.Errorf("metal decoder closed")
+	}
+	return s.dec.SetActiveCache(slot)
+}
+
+func (s *metalDecoderStepper) ResetCache(slot int) {
+	if s.dec != nil {
+		s.dec.ResetCache(slot)
+	}
+}
+
 func (s *metalDecoderStepper) ForwardEmbeddings(embeds []float32, computeLogits bool) ([]float32, []float32, error) {
 	return s.dec.ForwardEmbeddings(embeds, computeLogits)
+}
+
+func (s *metalDecoderStepper) ForwardEmbeddingsDual(embed0, embed1 []float32, computeLogits bool) ([]float32, []float32, []float32, []float32, error) {
+	if s.dec == nil {
+		return nil, nil, nil, nil, fmt.Errorf("metal decoder closed")
+	}
+	return s.dec.ForwardEmbeddingsDual(embed0, embed1, computeLogits)
 }
 
 func (s *metalDecoderStepper) Reset() {

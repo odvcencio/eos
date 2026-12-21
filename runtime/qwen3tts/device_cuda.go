@@ -53,8 +53,23 @@ func (s *cudaDecoderStepper) ResetCache(slot int) {
 	}
 }
 
+type fastDecoderDualEmbeds interface {
+	ForwardEmbeddingsDual(embed0, embed1 []float32, cache0, cache1 *cuda.FastDecoderKVCache, computeLogits bool) ([]float32, []float32, []float32, []float32, error)
+}
+
 func (s *cudaDecoderStepper) ForwardEmbeddings(embeds []float32, computeLogits bool) ([]float32, []float32, error) {
 	return s.dec.ForwardEmbeddings(embeds, s.activeCache(), computeLogits)
+}
+
+func (s *cudaDecoderStepper) ForwardEmbeddingsDual(embed0, embed1 []float32, computeLogits bool) ([]float32, []float32, []float32, []float32, error) {
+	dual, ok := any(s.dec).(fastDecoderDualEmbeds)
+	if !ok {
+		return nil, nil, nil, nil, fmt.Errorf("cuda decoder does not support ForwardEmbeddingsDual in this build")
+	}
+	if s.cache == nil || s.cacheAlt == nil {
+		return nil, nil, nil, nil, fmt.Errorf("cuda dual kv cache not initialized")
+	}
+	return dual.ForwardEmbeddingsDual(embed0, embed1, s.cache, s.cacheAlt, computeLogits)
 }
 
 func (s *cudaDecoderStepper) Reset() {

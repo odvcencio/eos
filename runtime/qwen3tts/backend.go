@@ -29,6 +29,12 @@ type DualCacheStepper interface {
 	ResetCache(slot int)
 }
 
+// DualBatchStepper is optionally implemented by DecoderStepper backends to run
+// both CFG branches (slot 0 and slot 1) in a single fused pass sharing weight reads.
+type DualBatchStepper interface {
+	ForwardEmbeddingsDual(embed0, embed1 []float32, computeLogits bool) (logits0, hidden0, logits1, hidden1 []float32, err error)
+}
+
 // Codec12HzDecoder decodes discrete 12Hz RVQ codes (flattened [frames, numQuantizers])
 // into mono 24 kHz float32 audio samples clamped to [-1, 1].
 type Codec12HzDecoder interface {

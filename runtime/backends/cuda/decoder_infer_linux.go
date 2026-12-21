@@ -4601,6 +4601,8 @@ type FastDecoderCUDA struct {
 	maxActiveRank int
 	dLoRATmp      uint64
 	dLoRATmpElems int
+
+	b2tc *decB2TCState
 }
 
 func uploadRawBytesCUDA(rt *deviceRuntime, src unsafe.Pointer, numBytes int) (uint64, error) {
@@ -4996,6 +4998,7 @@ func (d *FastDecoderCUDA) Close() {
 	free(&d.sinTable)
 	d.freeScratchLocked()
 	d.freeActiveLoRALocked()
+	d.closeB2TCLocked()
 	free(&d.dLoRATmp)
 	d.dLoRATmpElems = 0
 	free(&d.dWScratch)
@@ -5286,6 +5289,10 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 		default:
 			return fmt.Errorf("unsupported weight format %q", w.format)
 		}
+	}
+
+	if handled, err := d.tryTCPrefill(stream, x, w, bias, out, t, outDim, inDim); handled {
+		return err
 	}
 
 	wF32Ptr := w.dataPtr
