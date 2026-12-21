@@ -7,10 +7,17 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
+	"sync"
 	"time"
 	"unsafe"
 
 	"m31labs.dev/eos/runtime/backend"
+)
+
+var (
+	activeShadowMu     sync.Mutex
+	activeShadowOwners = make(map[*ResidentExperts]*deltaNetDecodeSession)
 )
 
 const residentVerifyLimit = backend.RecurrentMoEMaxDraftTokens + 1
@@ -32,6 +39,7 @@ type residentDraftState struct {
 	recurrentStateBytes     int
 	pingPongEnabled         bool
 	pingPongBank            int
+	aliasedScratch          bool
 	useBatchReadout         bool
 	hostStaging             []float32
 	bytes               int
@@ -686,7 +694,19 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 	r := m.r
 	_, _, _, _, stagingWords := m.draftStagingLayout(residentVerifyLimit)
 	stagingBytes := 4 * stagingWords
-	windows := m.draftScratchWindows()
+	activeShadowMu.Lock()
+	owner := activeShadowOwners[m]
+	if owner != nil && (owner.model != m || owner.draft == nil || owner.allocation == 0 || !owner.draft.aliasedScratch || !slices.Contains(r.allocations, owner.draft.allocation)) {
+		owner = nil
+		delete(activeShadowOwners, m)
+	}
+	allowAlias := owner == nil || owner == s
+	activeShadowMu.Unlock()
+	var windows []draftScratchWindow
+	if allowAlias {
+		windows = m.draftScratchWindows()
+	}
+	usedAlias := false
 	convStateBytes, recurrentStateBytes := 0, 0
 	if m.delta != nil {
 		convStateBytes = 4 * m.delta.shape.historySize()
@@ -729,6 +749,7 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 		consume := min(aligned, windows[best].bytes)
 		windows[best].addr += uint64(consume)
 		windows[best].bytes -= consume
+		usedAlias = true
 		return addr
 	}
 	work := m.newResidentDraftWork(s.state)
@@ -799,6 +820,7 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 					off += take
 					windows[i].addr += uint64(take)
 					windows[i].bytes -= take
+					usedAlias = true
 					placed = true
 					break
 				}
@@ -815,6 +837,7 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 	}
 	v := &residentDraftState{work: work, shadowConv: shadowConv, shadowRecurrent: shadowRecurrent,
 		convStateBytes: convStateBytes, recurrentStateBytes: recurrentStateBytes,
+		aliasedScratch:  usedAlias,
 		useBatchReadout: useBatchReadout, hostStaging: make([]float32, stagingWords), bytes: stateBytes + stagingBytes}
 	if partialBytes != 0 && aliasedPartials == 0 {
 		v.bytes += logitBytes + partialBytes
@@ -891,6 +914,11 @@ func (s *deltaNetDecodeSession) allocateResidentDraft() error {
 	r.allocations = append(r.allocations, v.allocation)
 	r.stats.TotalDeviceBufferBytes += uint64(v.bytes)
 	s.draft = v
+	if v.aliasedScratch {
+		activeShadowMu.Lock()
+		activeShadowOwners[m] = s
+		activeShadowMu.Unlock()
+	}
 	return nil
 }
 
@@ -1190,6 +1218,13 @@ func (s *deltaNetDecodeSession) closeResidentDraft() error {
 	if err == nil {
 		err = r.freePrefillBuffer(v.allocation, v.bytes)
 		if err == nil {
+			if v.aliasedScratch {
+				activeShadowMu.Lock()
+				if activeShadowOwners[s.model] == s {
+					delete(activeShadowOwners, s.model)
+				}
+				activeShadowMu.Unlock()
+			}
 			s.draft = nil
 		}
 	}

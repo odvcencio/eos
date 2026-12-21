@@ -8,8 +8,153 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"unsafe"
 )
+
+type slotGraphKey struct {
+	dBX, dSlotMeta, dBLMOut uint64
+	kvPtr0                  uint64
+	slotCapFull             int
+	slotCapSlide            int
+	slotPrefill             bool
+	isSpec                  bool
+	batch                   int
+}
+
+type slotGraphEntry struct {
+	exec     uintptr
+	disabled bool
+}
+
+var (
+	slotGraphsMu sync.Mutex
+	slotGraphs   = make(map[*SM120Engine]map[slotGraphKey]*slotGraphEntry)
+)
+
+func (e *SM120Engine) canUseSlotGraph(B int, isSpec bool) bool {
+	if !e.d.hasGraphs || e.stream == 0 || e.cpuLayers > 0 || !e.lmOnGPU || e.spillPipe.isActive() {
+		return false
+	}
+	if os.Getenv("EOS_GLIMMER_NO_SLOT_GRAPH") == "1" {
+		return false
+	}
+	if e.dBX == 0 || e.dSlotMeta == 0 {
+		return false
+	}
+	if !isSpec {
+		if B != 2 && B != 4 && B != 8 {
+			return false
+		}
+		if e.dBLMOut == 0 || e.dArgmaxBS1Vals == 0 || e.dArgmaxBS1Idx == 0 || e.dBestIDs == 0 {
+			return false
+		}
+	}
+	for li := range e.layers {
+		if !e.devLayers[li].onGPU {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *SM120Engine) slotGraphKeyFor(B int, isSpec bool) slotGraphKey {
+	var kv0 uint64
+	if len(e.devLayers) > 0 {
+		if e.devLayers[0].isQ4KV {
+			kv0 = e.devLayers[0].kCodes
+		} else {
+			kv0 = e.devLayers[0].kCache
+		}
+	}
+	return slotGraphKey{
+		dBX:          e.dBX,
+		dSlotMeta:    e.dSlotMeta,
+		dBLMOut:      e.dBLMOut,
+		kvPtr0:       kv0,
+		slotCapFull:  e.slotCapFull,
+		slotCapSlide: e.slotCapSlide,
+		slotPrefill:  e.slotPrefill,
+		isSpec:       isSpec,
+		batch:        B,
+	}
+}
+
+func (e *SM120Engine) ensureSlotGraph(B int, isSpec bool, record func() error) uintptr {
+	key := e.slotGraphKeyFor(B, isSpec)
+	slotGraphsMu.Lock()
+	em := slotGraphs[e]
+	if em != nil {
+		if entry, ok := em[key]; ok {
+			slotGraphsMu.Unlock()
+			if entry.disabled {
+				return 0
+			}
+			return entry.exec
+		}
+		// Evict stale entries for the same (isSpec, batch) whose device pointers changed.
+		for k, entry := range em {
+			if k.isSpec == isSpec && k.batch == B {
+				if entry.exec != 0 {
+					_ = e.d.graphExecDest(entry.exec)
+				}
+				delete(em, k)
+			}
+		}
+	}
+	slotGraphsMu.Unlock()
+
+	label := fmt.Sprintf("slot_b%d", B)
+	if isSpec {
+		label = fmt.Sprintf("spec_slot_b%d", B)
+	}
+	if err := cudaErr("cuStreamBeginCapture_v2("+label+")", e.d.beginCapture(e.stream, cuStreamCaptureThread)); err != nil {
+		slotGraphsMu.Lock()
+		if slotGraphs[e] == nil {
+			slotGraphs[e] = make(map[slotGraphKey]*slotGraphEntry)
+		}
+		slotGraphs[e][key] = &slotGraphEntry{disabled: true}
+		slotGraphsMu.Unlock()
+		return 0
+	}
+	stepErr := record()
+	var graph uintptr
+	endErr := cudaErr("cuStreamEndCapture("+label+")", e.d.endCapture(e.stream, &graph))
+	if stepErr != nil || endErr != nil || graph == 0 {
+		if graph != 0 {
+			_ = e.d.graphDestroy(graph)
+		}
+		slotGraphsMu.Lock()
+		if slotGraphs[e] == nil {
+			slotGraphs[e] = make(map[slotGraphKey]*slotGraphEntry)
+		}
+		slotGraphs[e][key] = &slotGraphEntry{disabled: true}
+		slotGraphsMu.Unlock()
+		return 0
+	}
+	var exec uintptr
+	instErr := cudaErr("cuGraphInstantiateWithFlags("+label+")", e.d.graphInst(&exec, graph, 0))
+	_ = e.d.graphDestroy(graph)
+	if instErr != nil || exec == 0 {
+		if exec != 0 {
+			_ = e.d.graphExecDest(exec)
+		}
+		slotGraphsMu.Lock()
+		if slotGraphs[e] == nil {
+			slotGraphs[e] = make(map[slotGraphKey]*slotGraphEntry)
+		}
+		slotGraphs[e][key] = &slotGraphEntry{disabled: true}
+		slotGraphsMu.Unlock()
+		return 0
+	}
+	slotGraphsMu.Lock()
+	if slotGraphs[e] == nil {
+		slotGraphs[e] = make(map[slotGraphKey]*slotGraphEntry)
+	}
+	slotGraphs[e][key] = &slotGraphEntry{exec: exec}
+	slotGraphsMu.Unlock()
+	return exec
+}
 
 // ensurePrefillBuffers lazily allocates the B=64/128 prefill tile arena on first
 // prompt > 8 tokens, halving automatically if free VRAM is tight.
@@ -718,7 +863,7 @@ func (e *SM120Engine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, ove
 	}
 	// The sliding ring has space for a full tile. When the full-attention
 	// cache wraps, switch to the one-token path to avoid overwriting history.
-	if e.slotPrefill && len(promptIDs)-off > glimmerMaxBatch {
+	if e.slotPrefill && len(promptIDs)-off >= 2 {
 		if tile := e.ensurePrefillBuffers(); tile > glimmerMaxBatch {
 			limit := min(len(promptIDs), e.slotTileLimit(tile))
 			for off < limit {
@@ -792,12 +937,6 @@ func (e *SM120Engine) StepBatchSlots(slots []int, tokenIDs []int) ([]int, error)
 }
 
 func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHead bool, overrides map[int][]float32) ([]int, error) {
-	// Use identical projection arithmetic as requests enter and leave
-	// a continuous batch. Otherwise a one-row GEMV can round differently.
-	project := e.projectAttention
-	if e.slotPrefill {
-		project = e.projectGEMV
-	}
 	B := len(slots)
 	for b := 0; b < B; b++ {
 		if ov, ok := overrides[b]; ok && len(ov) == e.hidden {
@@ -806,10 +945,91 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 			return nil, err
 		}
 	}
+
+	// Upload both address tables once per decode step. Switching between
+	// sliding and full attention then only changes a kernel argument.
+	slideMeta, fullMeta := e.slotMetaH[:2*B], e.slotMetaH[2*B:4*B]
+	for b, s := range slots {
+		pos := int32(e.slotSeqLens[s])
+		slideMeta[2*b], slideMeta[2*b+1] = int32(s*e.slotCapSlide), pos
+		fullMeta[2*b], fullMeta[2*b+1] = int32(s*e.slotCapFull), pos
+	}
+
+	if runLMHead && e.canUseSlotGraph(B, false) {
+		if g := e.ensureSlotGraph(B, false, func() error {
+			return e.stepBatchSlotsBodyOnStream(e.stream, B, true)
+		}); g != 0 {
+			if err := e.htoDStream(e.stream, e.dBX, unsafe.Pointer(&e.bxBuf[0]), uintptr(B*e.hidden*4)); err != nil {
+				return nil, err
+			}
+			if err := e.htoDStream(e.stream, e.dSlotMeta, unsafe.Pointer(&e.slotMetaH[0]), uintptr(4*B*4)); err != nil {
+				return nil, err
+			}
+			if err := cudaErr("cuGraphLaunch(slot)", e.d.graphLaunch(g, e.stream)); err != nil {
+				return nil, err
+			}
+			if err := e.dtoHStream(e.stream, unsafe.Pointer(&e.bestIDBuf[0]), e.dBestIDs, uintptr(B*4)); err != nil {
+				return nil, err
+			}
+			for b := 0; b < B; b++ {
+				e.slotSeqLens[slots[b]]++
+			}
+			runtime.KeepAlive(slideMeta)
+			runtime.KeepAlive(fullMeta)
+			out := make([]int, B)
+			for b := 0; b < B; b++ {
+				out[b] = int(e.bestIDBuf[b])
+			}
+			return out, nil
+		}
+	}
+
 	if err := e.htoDStream(0, e.dBX, unsafe.Pointer(&e.bxBuf[0]), uintptr(B*e.hidden*4)); err != nil {
 		return nil, err
 	}
+	activeStream := e.spillPipe.computeStreamHandle()
+	if activeStream != 0 {
+		if err := e.spillPipe.beginPass(&e.d, e.layers); err != nil {
+			return nil, err
+		}
+		defer func() { _ = e.spillPipe.syncPass(&e.d) }()
+	}
+	if err := e.htoDStream(activeStream, e.dSlotMeta, unsafe.Pointer(&e.slotMetaH[0]), uintptr(4*B*4)); err != nil {
+		return nil, err
+	}
+	if err := e.stepBatchSlotsBodyOnStream(activeStream, B, runLMHead); err != nil {
+		return nil, err
+	}
+	for b := 0; b < B; b++ {
+		e.slotSeqLens[slots[b]]++
+	}
+	if !runLMHead {
+		return nil, nil
+	}
+	if activeStream != 0 {
+		if err := e.spillPipe.syncPass(&e.d); err != nil {
+			return nil, err
+		}
+	}
+	if err := cudaErr("download slot bestIDs", e.d.dtoH(unsafe.Pointer(&e.bestIDBuf[0]), e.dBestIDs, uintptr(B*4))); err != nil {
+		return nil, err
+	}
+	runtime.KeepAlive(slideMeta)
+	runtime.KeepAlive(fullMeta)
+	out := make([]int, B)
+	for b := 0; b < B; b++ {
+		out[b] = int(e.bestIDBuf[b])
+	}
+	return out, nil
+}
 
+func (e *SM120Engine) stepBatchSlotsBodyOnStream(activeStream uintptr, B int, runLMHead bool) error {
+	// Use identical projection arithmetic as requests enter and leave
+	// a continuous batch. Otherwise a one-row GEMV can round differently.
+	project := e.projectAttention
+	if e.slotPrefill {
+		project = e.projectGEMV
+	}
 	h32, q32, kv32, i32, v32 := int32(e.hidden), int32(e.qDim), int32(e.kvDim), int32(e.inter), int32(e.vocab)
 	one32, zero32, b32 := int32(1), int32(0), int32(B)
 	nQ32, nKV32, hd32 := int32(e.nQ), int32(e.nKV), int32(e.headDim)
@@ -826,28 +1046,10 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
 	var nullPtr uint64
 
-	// Upload both address tables once per decode step. Switching between
-	// sliding and full attention then only changes a kernel argument.
-	slideMeta, fullMeta := e.slotMetaH[:2*B], e.slotMetaH[2*B:4*B]
-	for b, s := range slots {
-		pos := int32(e.slotSeqLens[s])
-		slideMeta[2*b], slideMeta[2*b+1] = int32(s*e.slotCapSlide), pos
-		fullMeta[2*b], fullMeta[2*b+1] = int32(s*e.slotCapFull), pos
-	}
-	activeStream := e.spillPipe.computeStreamHandle()
-	if activeStream != 0 {
-		if err := e.spillPipe.beginPass(&e.d, e.layers); err != nil {
-			return nil, err
-		}
-		defer func() { _ = e.spillPipe.syncPass(&e.d) }()
-	}
-	if err := e.htoDStream(activeStream, e.dSlotMeta, unsafe.Pointer(&e.slotMetaH[0]), uintptr(4*B*4)); err != nil {
-		return nil, err
-	}
 	if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(B), 256,
 		unsafe.Pointer(&e.dBX), unsafe.Pointer(&nullPtr), unsafe.Pointer(&e.dBX),
 		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
-		return nil, err
+		return err
 	}
 
 	hBlocks := uint32((e.hidden + 15) / 16)
@@ -864,7 +1066,7 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				dl, serr = e.stageSpillWeights(&e.layers[li], dl)
 			}
 			if serr != nil {
-				return nil, serr
+				return serr
 			}
 		}
 		meta := e.dSlotMeta
@@ -877,10 +1079,10 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 		if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBX), unsafe.Pointer(&dl.inputNorm), unsafe.Pointer(&e.dBNorm),
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := projectQKVGate(project, activeStream, dl, e.dBNorm, e.dBOutQ, e.dBOutK, e.dBOutV, e.dBOutGate, q32, kv32, h32, b32); err != nil {
-			return nil, err
+			return err
 		}
 
 		if dl.isQ4KV {
@@ -892,7 +1094,7 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&meta), unsafe.Pointer(&cap32),
 				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
-				return nil, err
+				return err
 			}
 			if err := e.launchOn(activeStream, e.ops.kGQADecodeQ4Multislot, uint32(e.nQ), uint32(B), 32,
 				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
@@ -901,7 +1103,7 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&meta), unsafe.Pointer(&cap32),
 				unsafe.Pointer(&attnScale)); err != nil {
-				return nil, err
+				return err
 			}
 			runtime.KeepAlive(cap32)
 		} else {
@@ -921,7 +1123,7 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&meta), unsafe.Pointer(&cap32),
 				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
-				return nil, err
+				return err
 			}
 			if err := e.launchOn(activeStream, e.ops.kGQADecodeMultislot, uint32(e.nQ), uint32(B), 32,
 				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
@@ -929,54 +1131,54 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&meta), unsafe.Pointer(&cap32), unsafe.Pointer(&window32),
 				unsafe.Pointer(&attnScale)); err != nil {
-				return nil, err
+				return err
 			}
 			runtime.KeepAlive(cap32)
 		}
 
 		if err := project(activeStream, dl.o, e.dBAttn, e.dBOutH, h32, q32, b32); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.ops.kPostAddBatch, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&dl.postAttnNorm), unsafe.Pointer(&e.dBX),
 			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBX), unsafe.Pointer(&dl.preFFNNorm), unsafe.Pointer(&e.dBNorm),
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBNorm), unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG), unsafe.Pointer(&h32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.kGateUp, iBlocks, 1, 128,
 			unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
 			unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
 			unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG),
 			unsafe.Pointer(&e.dBAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBAct), unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG), unsafe.Pointer(&i32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.kDown, hBlocks, 1, 128,
 			unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
 			unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG),
 			unsafe.Pointer(&e.dBCoeff), unsafe.Pointer(&e.dBOutH),
 			unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.ops.kPostAddBatch, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&dl.postFFNNorm), unsafe.Pointer(&e.dBX),
 			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
-			return nil, err
+			return err
 		}
 		if spillSlot >= 0 {
 			if err := e.spillPipe.release(&e.d, spillSlot); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		runtime.KeepAlive(mgs)
@@ -985,40 +1187,27 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 		runtime.KeepAlive(ropeT)
 	}
 
-	for b := 0; b < B; b++ {
-		e.slotSeqLens[slots[b]]++
-	}
 	if !runLMHead {
-		return nil, nil
+		return nil
 	}
 
 	if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(B), 256,
 		unsafe.Pointer(&e.dBX), unsafe.Pointer(&e.dFinalNorm), unsafe.Pointer(&e.dBNorm),
 		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&zero32)); err != nil {
-		return nil, err
+		return err
 	}
 	if err := project(activeStream, e.lmDev, e.dBNorm, e.dBLMOut, v32, h32, b32); err != nil {
-		return nil, err
+		return err
 	}
 	argGrid32 := int32(glimmerVerifyArgGrid)
 	if err := e.launchOn(activeStream, e.ops.kArgmaxBatchS1, uint32(glimmerVerifyArgGrid), uint32(B), 256,
 		unsafe.Pointer(&e.dBLMOut), unsafe.Pointer(&v32), unsafe.Pointer(&e.dArgmaxBS1Vals), unsafe.Pointer(&e.dArgmaxBS1Idx)); err != nil {
-		return nil, err
+		return err
 	}
 	if err := e.launchOn(activeStream, e.ops.kArgmaxBatchS2, 1, uint32(B), 64,
 		unsafe.Pointer(&e.dArgmaxBS1Vals), unsafe.Pointer(&e.dArgmaxBS1Idx), unsafe.Pointer(&argGrid32), unsafe.Pointer(&e.dBestIDs)); err != nil {
-		return nil, err
+		return err
 	}
-	if activeStream != 0 {
-		if err := e.spillPipe.syncPass(&e.d); err != nil {
-			return nil, err
-		}
-	}
-	if err := cudaErr("download slot bestIDs", e.d.dtoH(unsafe.Pointer(&e.bestIDBuf[0]), e.dBestIDs, uintptr(B*4))); err != nil {
-		return nil, err
-	}
-	runtime.KeepAlive(slideMeta)
-	runtime.KeepAlive(fullMeta)
 	runtime.KeepAlive(argGrid32)
 	runtime.KeepAlive(h32)
 	runtime.KeepAlive(q32)
@@ -1037,10 +1226,5 @@ func (e *SM120Engine) stepBatchSlotsLocked(slots []int, tokenIDs []int, runLMHea
 	runtime.KeepAlive(qkScale)
 	runtime.KeepAlive(attnScale)
 	runtime.KeepAlive(nullPtr)
-
-	out := make([]int, B)
-	for b := 0; b < B; b++ {
-		out[b] = int(e.bestIDBuf[b])
-	}
-	return out, nil
+	return nil
 }

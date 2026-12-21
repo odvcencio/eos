@@ -4,8 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -451,5 +455,99 @@ func TestLoopedMoEVerifierFuncSingleCandidate(t *testing.T) {
 	}
 	if !strings.Contains(res.Text, "return 1") {
 		t.Fatalf("Text=%q, want it to contain %q", res.Text, "return 1")
+	}
+}
+
+func TestSubprocessExecutionVerifierKillsChildOnTimeout(t *testing.T) {
+	requirePythonInterpreter(t)
+	tmp := t.TempDir()
+	pidFile := filepath.Join(tmp, "child.pid")
+	verifier := SubprocessExecutionVerifier{}
+	candidate := "import subprocess, sys, time\n" +
+		"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n" +
+		"open(" + strconv.Quote(pidFile) + ", 'w').write(str(p.pid))\n" +
+		"time.sleep(30)\n"
+	start := time.Now()
+	res, err := verifier.Verify(context.Background(), ExecutionTask{
+		Language: "python",
+		Timeout:  350 * time.Millisecond,
+	}, candidate)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if !res.TimedOut {
+		t.Fatalf("TimedOut=false, want true (diagnostics=%q)", res.Diagnostics)
+	}
+	if res.InfraErr {
+		t.Fatalf("InfraErr=true on candidate timeout, want false")
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("Verify took %v, want prompt termination after timeout", elapsed)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid child pid %q: %v", string(raw), err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Kill(pid, 0)
+		if err == syscall.ESRCH {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("background child pid %d survived timeout (kill(0) err=%v)", pid, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestSubprocessExecutionVerifierMissingInterpreterInfraErr(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	verifier := SubprocessExecutionVerifier{}
+	res, err := verifier.Verify(context.Background(), ExecutionTask{
+		Language: "python",
+		Timeout:  2 * time.Second,
+	}, "print('hi')\n")
+	if err == nil {
+		t.Fatal("expected error when python interpreter is missing")
+	}
+	if !res.InfraErr {
+		t.Fatalf("InfraErr=false, want true when interpreter is missing (diagnostics=%q)", res.Diagnostics)
+	}
+}
+
+func TestSubprocessExecutionVerifierCandidateErrorsNotInfra(t *testing.T) {
+	requirePythonInterpreter(t)
+	verifier := SubprocessExecutionVerifier{}
+	cases := []struct {
+		name      string
+		candidate string
+		testCode  string
+		timeout   time.Duration
+	}{
+		{"syntax", "def broken(:\n    pass\n", "", 2 * time.Second},
+		{"runtime", "raise ValueError('boom')\n", "", 2 * time.Second},
+		{"assertion", "def f(): return 1\n", "assert f() == 2\n", 2 * time.Second},
+		{"timeout", "import time; time.sleep(10)\n", "", 200 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := verifier.Verify(context.Background(), ExecutionTask{
+				Language: "python",
+				TestCode: tc.testCode,
+				Timeout:  tc.timeout,
+			}, tc.candidate)
+			if err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+			if res.InfraErr {
+				t.Fatalf("InfraErr=true for candidate %s error, want false (diagnostics=%q)", tc.name, res.Diagnostics)
+			}
+		})
 	}
 }

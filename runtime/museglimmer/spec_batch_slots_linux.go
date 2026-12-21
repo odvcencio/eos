@@ -146,11 +146,77 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 		}
 	}
 
+	slideMeta, fullMeta := e.slotMetaH[:2*B], e.slotMetaH[2*B:4*B]
+	for b, s := range slots {
+		pos := int32(positions[b])
+		slideMeta[2*b], slideMeta[2*b+1] = int32(s*e.slotCapSlide), pos
+		fullMeta[2*b], fullMeta[2*b+1] = int32(s*e.slotCapFull), pos
+	}
+
+	usedGraph := false
+	if e.canUseSlotGraph(B, true) {
+		if g := e.ensureSlotGraph(B, true, func() error {
+			return e.specBatchSlotsBodyOnStream(e.stream, B)
+		}); g != 0 {
+			if err := e.htoDStream(e.stream, e.dBX, unsafe.Pointer(&e.bxBuf[0]), uintptr(B*e.hidden*4)); err != nil {
+				return nil, err
+			}
+			if err := e.htoDStream(e.stream, e.dSlotMeta, unsafe.Pointer(&e.slotMetaH[0]), uintptr(4*B*4)); err != nil {
+				return nil, err
+			}
+			if err := cudaErr("cuGraphLaunch(specSlots)", e.d.graphLaunch(g, e.stream)); err != nil {
+				return nil, err
+			}
+			if err := cudaErr("cuStreamSynchronize(specSlots)", e.d.streamSync(e.stream)); err != nil {
+				return nil, err
+			}
+			usedGraph = true
+		}
+	}
+
+	if !usedGraph {
+		activeStream := e.spillPipe.computeStreamHandle()
+		if activeStream != 0 {
+			if err := e.spillPipe.beginPass(&e.d, e.layers); err != nil {
+				return nil, err
+			}
+			defer func() { _ = e.spillPipe.syncPass(&e.d) }()
+		}
+		if err := e.htoDStream(activeStream, e.dBX, unsafe.Pointer(&e.bxBuf[0]), uintptr(B*e.hidden*4)); err != nil {
+			return nil, err
+		}
+		if err := e.htoDStream(activeStream, e.dSlotMeta, unsafe.Pointer(&e.slotMetaH[0]), uintptr(4*B*4)); err != nil {
+			return nil, err
+		}
+		if err := e.specBatchSlotsBodyOnStream(activeStream, B); err != nil {
+			return nil, err
+		}
+		if activeStream != 0 {
+			if err := e.spillPipe.syncPass(&e.d); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	out := make([]int, B)
+	for b := 0; b < B; b++ {
+		tok, err := e.runLMHeadFromRow(e.dBX+uint64(b*e.hidden*4), true, false)
+		if err != nil {
+			return nil, err
+		}
+		out[b] = tok
+	}
+
+	runtime.KeepAlive(slideMeta)
+	runtime.KeepAlive(fullMeta)
+	return out, nil
+}
+
+func (e *SM120Engine) specBatchSlotsBodyOnStream(activeStream uintptr, B int) error {
 	project := e.projectAttention
 	if e.slotPrefill {
 		project = e.projectGEMV
 	}
-
 	h32, q32, kv32, i32 := int32(e.hidden), int32(e.qDim), int32(e.kvDim), int32(e.inter)
 	one32, zero32, b32 := int32(1), int32(0), int32(B)
 	nQ32, nKV32, hd32 := int32(e.nQ), int32(e.nKV), int32(e.headDim)
@@ -167,30 +233,10 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 	attnScale := float32(1.0 / math.Sqrt(float64(e.headDim)))
 	var nullPtr uint64
 
-	slideMeta, fullMeta := e.slotMetaH[:2*B], e.slotMetaH[2*B:4*B]
-	for b, s := range slots {
-		pos := int32(positions[b])
-		slideMeta[2*b], slideMeta[2*b+1] = int32(s*e.slotCapSlide), pos
-		fullMeta[2*b], fullMeta[2*b+1] = int32(s*e.slotCapFull), pos
-	}
-
-	activeStream := e.spillPipe.computeStreamHandle()
-	if activeStream != 0 {
-		if err := e.spillPipe.beginPass(&e.d, e.layers); err != nil {
-			return nil, err
-		}
-		defer func() { _ = e.spillPipe.syncPass(&e.d) }()
-	}
-	if err := e.htoDStream(activeStream, e.dBX, unsafe.Pointer(&e.bxBuf[0]), uintptr(B*e.hidden*4)); err != nil {
-		return nil, err
-	}
-	if err := e.htoDStream(activeStream, e.dSlotMeta, unsafe.Pointer(&e.slotMetaH[0]), uintptr(4*B*4)); err != nil {
-		return nil, err
-	}
 	if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(B), 256,
 		unsafe.Pointer(&e.dBX), unsafe.Pointer(&nullPtr), unsafe.Pointer(&e.dBX),
 		unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&zero32), unsafe.Pointer(&zero32)); err != nil {
-		return nil, err
+		return err
 	}
 
 	hBlocks := uint32((e.hidden + 15) / 16)
@@ -208,7 +254,7 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 				dl, serr = e.stageSpillWeights(&e.layers[li], dl)
 			}
 			if serr != nil {
-				return nil, serr
+				return serr
 			}
 		}
 		meta := e.dSlotMeta
@@ -221,10 +267,10 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 		if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBX), unsafe.Pointer(&dl.inputNorm), unsafe.Pointer(&e.dBNorm),
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := projectQKVGate(project, activeStream, dl, e.dBNorm, e.dBOutQ, e.dBOutK, e.dBOutV, e.dBOutGate, q32, kv32, h32, b32); err != nil {
-			return nil, err
+			return err
 		}
 
 		if dl.isQ4KV {
@@ -236,7 +282,7 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&meta), unsafe.Pointer(&cap32),
 				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
-				return nil, err
+				return err
 			}
 			if err := e.launchOn(activeStream, e.ops.kGQADecodeQ4Multislot, uint32(e.nQ), uint32(B), 32,
 				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
@@ -245,7 +291,7 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&meta), unsafe.Pointer(&cap32),
 				unsafe.Pointer(&attnScale)); err != nil {
-				return nil, err
+				return err
 			}
 			runtime.KeepAlive(cap32)
 		} else {
@@ -265,7 +311,7 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&meta), unsafe.Pointer(&cap32),
 				unsafe.Pointer(&ropeT), unsafe.Pointer(&qkScale), unsafe.Pointer(&preEps)); err != nil {
-				return nil, err
+				return err
 			}
 			if err := e.launchOn(activeStream, e.ops.kGQADecodeMultislot, uint32(e.nQ), uint32(B), 32,
 				unsafe.Pointer(&e.dBOutQ), unsafe.Pointer(&e.dBOutGate),
@@ -273,54 +319,54 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 				unsafe.Pointer(&nQ32), unsafe.Pointer(&nKV32), unsafe.Pointer(&hd32),
 				unsafe.Pointer(&meta), unsafe.Pointer(&cap32), unsafe.Pointer(&window32),
 				unsafe.Pointer(&attnScale)); err != nil {
-				return nil, err
+				return err
 			}
 			runtime.KeepAlive(cap32)
 		}
 
 		if err := project(activeStream, dl.o, e.dBAttn, e.dBOutH, h32, q32, b32); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.ops.kPostAddBatch, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&dl.postAttnNorm), unsafe.Pointer(&e.dBX),
 			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.ops.kRMSNormBatch, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBX), unsafe.Pointer(&dl.preFFNNorm), unsafe.Pointer(&e.dBNorm),
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBNorm), unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG), unsafe.Pointer(&h32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.kGateUp, iBlocks, gy8, 128,
 			unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
 			unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
 			unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG),
 			unsafe.Pointer(&e.dBAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBAct), unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG), unsafe.Pointer(&i32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.kDown, hBlocks, gy8, 128,
 			unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
 			unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG),
 			unsafe.Pointer(&e.dBCoeff), unsafe.Pointer(&e.dBOutH),
 			unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := e.launchOn(activeStream, e.ops.kPostAddBatch, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&dl.postFFNNorm), unsafe.Pointer(&e.dBX),
 			unsafe.Pointer(&h32), unsafe.Pointer(&postEps)); err != nil {
-			return nil, err
+			return err
 		}
 		if spillSlot >= 0 {
 			if err := e.spillPipe.release(&e.d, spillSlot); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		runtime.KeepAlive(mgs)
@@ -328,24 +374,6 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 		runtime.KeepAlive(mds)
 		runtime.KeepAlive(ropeT)
 	}
-
-	if activeStream != 0 {
-		if err := e.spillPipe.syncPass(&e.d); err != nil {
-			return nil, err
-		}
-	}
-
-	out := make([]int, B)
-	for b := 0; b < B; b++ {
-		tok, err := e.runLMHeadFromRow(e.dBX+uint64(b*e.hidden*4), true, false)
-		if err != nil {
-			return nil, err
-		}
-		out[b] = tok
-	}
-
-	runtime.KeepAlive(slideMeta)
-	runtime.KeepAlive(fullMeta)
 	runtime.KeepAlive(h32)
 	runtime.KeepAlive(q32)
 	runtime.KeepAlive(kv32)
@@ -362,5 +390,5 @@ func (e *SM120Engine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 	runtime.KeepAlive(qkScale)
 	runtime.KeepAlive(attnScale)
 	runtime.KeepAlive(nullPtr)
-	return out, nil
+	return nil
 }

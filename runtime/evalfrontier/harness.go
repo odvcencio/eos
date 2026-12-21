@@ -1023,6 +1023,7 @@ func astValid(ctx context.Context, cfg EvalConfig, task FrontierTask, code strin
 		cctx, cancel := context.WithTimeout(ctx, cfg.verifyTimeout())
 		defer cancel()
 		cmd := exec.CommandContext(cctx, interp, "-c", "import ast,sys; ast.parse(sys.stdin.read())")
+		configureEvalCmdGroup(cmd)
 		cmd.Stdin = strings.NewReader(code)
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard
@@ -1168,6 +1169,7 @@ func runVerification(ctx context.Context, cfg EvalConfig, task FrontierTask, cod
 		cmd = exec.CommandContext(cctx, name, args...)
 	}
 	cmd.Dir = dir
+	configureEvalCmdGroup(cmd)
 	if task.Stdin != "" {
 		cmd.Stdin = strings.NewReader(task.Stdin)
 	}
