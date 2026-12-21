@@ -10,7 +10,7 @@ package museglimmer
 #include <stdlib.h>
 #include <string.h>
 
-enum { gmMaxPrefill = 64, gmMaxVerify = 16, gmMaxTaps = 5 };
+enum { gmMaxPrefill = 128, gmMaxVerify = 16, gmMaxTaps = 5 };
 
 typedef struct {
     int available;
@@ -80,11 +80,17 @@ typedef struct {
     void *pGateUpSwiGLUB8MMA;
     void *pLMHeadArgmaxB8MMA;
     void *pGEMMB64MMA, *pQKVGateB64MMA, *pGateUpSwiGLUB64MMA;
+    void *pGateUpSwiGLUB128SLUT;
     void *pQKNormRoPEQ4, *pGQASplitQ4Dev, *pQKNormRoPEQ4BatchDev, *pGQAPrefillQ4BatchDev;
     void *pGQAPrefillFA2BatchDev, *pGQAPrefillFA2Q4BatchDev;
     void *pQKNormRoPESlots, *pGQADecodeGateSlots, *pQKNormRoPEQ4Slots, *pGQADecodeGateQ4Slots;
+    void *pGQADecodeSplitSlots, *pGQADecodeSplitQ4Slots, *pGQADecodeMergeGateSlots;
     void *dSlotMeta;
     int maxBatchSlots, slotCapSlide, slotCapFull;
+    int prefillMode; // 0 = hybrid (64x32 sLut GEMM/QKV + 32x64 sLut GU for B>32), 1 = all 64x32
+    int explicitBarriers; // EOS_GLIMMER_METAL_BARRIERS kill-switch (default 1)
+    int slotSplits; // Split-K partitions for multi-slot decode >= slotSplitMinLen (default 32)
+    int slotSplitMinLen; // Min maxActiveLen to engage split-K multi-slot decode (512)
     void *pCopyF32;
     void *dLut256;
     void *dXH;
@@ -241,11 +247,14 @@ static void gm_destroy(EosGlimmerMetalEngine *e) {
         gm_release(e->pGEMMB8MMA); gm_release(e->pQKVGateB8MMA); gm_release(e->pGateUpSwiGLUB8MMA);
         gm_release(e->pLMHeadArgmaxB8MMA);
         gm_release(e->pGEMMB64MMA); gm_release(e->pQKVGateB64MMA); gm_release(e->pGateUpSwiGLUB64MMA);
+        gm_release(e->pGateUpSwiGLUB128SLUT);
         gm_release(e->pQKNormRoPEQ4); gm_release(e->pGQASplitQ4Dev);
         gm_release(e->pQKNormRoPEQ4BatchDev); gm_release(e->pGQAPrefillQ4BatchDev);
         gm_release(e->pGQAPrefillFA2BatchDev); gm_release(e->pGQAPrefillFA2Q4BatchDev);
         gm_release(e->pQKNormRoPESlots); gm_release(e->pGQADecodeGateSlots);
         gm_release(e->pQKNormRoPEQ4Slots); gm_release(e->pGQADecodeGateQ4Slots);
+        gm_release(e->pGQADecodeSplitSlots); gm_release(e->pGQADecodeSplitQ4Slots);
+        gm_release(e->pGQADecodeMergeGateSlots);
         gm_release(e->dSlotMeta);
         gm_release(e->pCopyF32);
         gm_release(e->dLut256); gm_release(e->dXH); gm_release(e->dActH);
@@ -348,6 +357,7 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             {"glimmer_metal_nvfp4_gemm_b64_mma", &e->pGEMMB64MMA},
             {"glimmer_metal_nvfp4_qkv_gate_b64_mma", &e->pQKVGateB64MMA},
             {"glimmer_metal_nvfp4_gate_up_swiglu_b64_mma", &e->pGateUpSwiGLUB64MMA},
+            {"glimmer_metal_nvfp4_gate_up_swiglu_b128_32x64_slut", &e->pGateUpSwiGLUB128SLUT},
             {"glimmer_metal_qk_norm_rope_kv_append_q4", &e->pQKNormRoPEQ4},
             {"glimmer_metal_gqa_decode_split_q4_dev", &e->pGQASplitQ4Dev},
             {"glimmer_metal_qk_norm_rope_kv_append_q4_batch_dev", &e->pQKNormRoPEQ4BatchDev},
@@ -358,6 +368,9 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             {"glimmer_metal_gqa_decode_gate_slots", &e->pGQADecodeGateSlots},
             {"glimmer_metal_qk_norm_rope_kv_append_q4_slots", &e->pQKNormRoPEQ4Slots},
             {"glimmer_metal_gqa_decode_gate_q4_slots", &e->pGQADecodeGateQ4Slots},
+            {"glimmer_metal_gqa_decode_split_slots", &e->pGQADecodeSplitSlots},
+            {"glimmer_metal_gqa_decode_split_q4_slots", &e->pGQADecodeSplitQ4Slots},
+            {"glimmer_metal_gqa_decode_merge_gate_slots", &e->pGQADecodeMergeGateSlots},
             {"glimmer_metal_copy_f32", &e->pCopyF32},
         };
         for (size_t i = 0; i < sizeof(psoSpecs)/sizeof(psoSpecs[0]); ++i) {
@@ -383,9 +396,9 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
         e->dAttn = gm_alloc_shared(e, (size_t)e->qDim * 4, NULL, err);
         e->dAct = gm_alloc_shared(e, (size_t)inter * 4, NULL, err);
         e->dState = gm_alloc_shared(e, 3 * sizeof(int), NULL, err);
-        e->dSplitM = gm_alloc_shared(e, (size_t)nQ * splits * 4, NULL, err);
-        e->dSplitL = gm_alloc_shared(e, (size_t)nQ * splits * 4, NULL, err);
-        e->dSplitO = gm_alloc_shared(e, (size_t)nQ * splits * headDim * 4, NULL, err);
+        e->dSplitM = gm_alloc_shared(e, (size_t)gmMaxVerify * (size_t)nQ * splits * 4, NULL, err);
+        e->dSplitL = gm_alloc_shared(e, (size_t)gmMaxVerify * (size_t)nQ * splits * 4, NULL, err);
+        e->dSplitO = gm_alloc_shared(e, (size_t)gmMaxVerify * (size_t)nQ * splits * headDim * 4, NULL, err);
         e->dArgmaxVals = gm_alloc_shared(e, (size_t)lmGrid * 4, NULL, err);
         e->dArgmaxIdx = gm_alloc_shared(e, (size_t)lmGrid * 4, NULL, err);
         e->dBestID = gm_alloc_shared(e, 4, NULL, err);
@@ -423,6 +436,11 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             e->dXH = gm_alloc_shared(e, (size_t)maxB * (size_t)maxDim * 2, NULL, err);
             e->dActH = gm_alloc_shared(e, (size_t)maxB * (size_t)inter * 2, NULL, err);
             e->gemvWarps = 8;
+            e->prefillMode = 0;
+            e->slotSplits = 32;
+            e->slotSplitMinLen = 512;
+            const char *barEnv = getenv("EOS_GLIMMER_METAL_BARRIERS");
+            e->explicitBarriers = (barEnv && strcmp(barEnv, "0") == 0) ? 0 : 1;
             e->useTuned = ((hidden % 64 == 0) && (inter % 64 == 0) && (e->qDim % 64 == 0) && (e->kvDim % 64 == 0)) ? 1 : 0;
             const char *fa2Env = getenv("EOS_GLIMMER_METAL_FA2");
             e->useFA2 = (fa2Env && strcmp(fa2Env, "0") == 0) ? 0 : 1;
@@ -487,6 +505,45 @@ static void *gm_contents(void *buffer) {
     return [(__bridge id<MTLBuffer>)buffer contents];
 }
 
+static inline void gm_barrier(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalEngine *e) {
+    if (e->explicitBarriers) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+}
+
+static inline void gm_pick_batch_kernels(EosGlimmerMetalEngine *e, int B,
+                                         void **outGemm, void **outQKV, void **outGU,
+                                         NSUInteger *outGemmRowDiv, NSUInteger *outQKVRowDiv, NSUInteger *outGURowDiv,
+                                         NSUInteger *outGemmTiles, NSUInteger *outGUTiles) {
+    const NSUInteger tiles8 = (NSUInteger)((B + 7) / 8);
+    if (B <= 8) {
+        *outGemm = e->pGEMMB8MMA;
+        *outQKV = e->pQKVGateB8MMA;
+        *outGU = e->pGateUpSwiGLUB8MMA;
+        *outGemmRowDiv = 64;
+        *outQKVRowDiv = 64;
+        *outGURowDiv = 32;
+        *outGemmTiles = tiles8;
+        *outGUTiles = tiles8;
+        return;
+    }
+    const NSUInteger tiles32 = (NSUInteger)((B + 31) / 32);
+    *outGemm = e->pGEMMB64MMA;
+    *outQKV = e->pQKVGateB64MMA;
+    *outGemmRowDiv = 64;
+    *outQKVRowDiv = 64;
+    *outGemmTiles = tiles32;
+    if (B > 32 && e->prefillMode == 0) {
+        *outGU = e->pGateUpSwiGLUB128SLUT;
+        *outGURowDiv = 32;
+        *outGUTiles = (NSUInteger)((B + 63) / 64);
+    } else {
+        *outGU = e->pGateUpSwiGLUB64MMA;
+        *outGURowDiv = 64;
+        *outGUTiles = tiles32;
+    }
+}
+
 // Save every verification row inside the active compute encoder (no blit split!)
 // so a rejected suffix never becomes the next proposal's context.
 static id<MTLComputeCommandEncoder> gm_capture_tap(EosGlimmerMetalEngine *e,
@@ -501,7 +558,7 @@ static id<MTLComputeCommandEncoder> gm_capture_tap(EosGlimmerMetalEngine *e,
     [enc setBuffer:(__bridge id<MTLBuffer>)e->dTaps offset:dstOff atIndex:1];
     [enc setBytes:&count length:4 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((n4 + 255u) / 256u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    gm_barrier(enc, e);
     return enc;
 }
 
@@ -513,7 +570,7 @@ static void gm_f32_to_f16(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalEngin
     [enc setBytes:&count length:4 atIndex:2];
     NSUInteger n4 = (NSUInteger)((count + 3) / 4);
     [enc dispatchThreadgroups:MTLSizeMake((n4 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    gm_barrier(enc, e);
 }
 
 // The single-token and batch append kernels use the same bindings. The
@@ -559,7 +616,7 @@ static void gm_append_kv_slot(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalE
     [enc setBytes:&e->preEps length:4 atIndex:16];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->nQ + e->nKV), batched ? batch : 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    gm_barrier(enc, e);
 }
 
 static void gm_append_kv(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalEngine *e,
@@ -688,7 +745,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
         [enc setBytes:&H length:4 atIndex:5];
         NSUInteger groups = (NSUInteger)(H >> 4);
         [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         const int gw = (e->gemvWarps == 8) ? 8 : 4;
         const NSUInteger gThr = (NSUInteger)(gw * 32);
@@ -704,7 +761,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:5];
         [enc setBytes:&e->useTuned length:4 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         for (int li = 0; li < e->numLayers; ++li) {
             EosGlimmerMetalLayer *l = &e->layers[li];
@@ -759,7 +816,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
                 [enc setBytes:&H length:4 atIndex:19];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             gm_append_kv(enc, e, l, 0);
 
@@ -789,7 +846,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             [enc setBytes:&maxSlots length:4 atIndex:11+extra];
             [enc setBytes:&attnScale length:4 atIndex:14];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)splits, (NSUInteger)((nQ + 3) / 4), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             // Split-KV merge + sigmoid output gate (+ fused half dXH)
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQAMergeGateDev];
@@ -803,7 +860,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, 1, 1) threadsPerThreadgroup:MTLSizeMake((NSUInteger)hd, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             // o_proj GEMV (zero-TG dual-row, dXH populated by merge_gate!)
             if (e->useTuned) {
@@ -828,7 +885,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
                 [enc setBytes:&Q length:4 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             // postAttnNorm + residual + preFFNNorm (+ fused half dXH)
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddPrenorm];
@@ -844,7 +901,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:9];
             [enc setBytes:&e->useTuned length:4 atIndex:10];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             // Fused Gate+Up+SwiGLU GEMV (zero-TG dual-row, emits half dActH!)
             if (e->useTuned) {
@@ -877,7 +934,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
                 [enc setBytes:&H length:4 atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             // mlpDown GEMV (reads dActH directly — zero race, zero f32_to_f16!)
             if (e->useTuned) {
@@ -902,7 +959,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
                 [enc setBytes:&I length:4 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             // postFFNNorm + residual + next inputNorm (or finalNorm with addOne=0) (+ fused half dXH)
             void *nextW = (li + 1 < e->numLayers) ? e->layers[li + 1].inNorm : e->finalNorm;
@@ -920,7 +977,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:9];
             [enc setBytes:&e->useTuned length:4 atIndex:10];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->captureTaps && l->tapIndex) {
                 enc = gm_capture_tap(e, cb, enc, l->tapIndex, e->dX, 1, err);
                 if (!enc) return 1;
@@ -952,7 +1009,7 @@ static int gm_decode_step(EosGlimmerMetalEngine *e, int pos, int tokenID, int gr
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxIdx offset:0 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)lmGrid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pLMHeadS2];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxVals offset:0 atIndex:0];
@@ -1017,15 +1074,9 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
         const float preEps = e->preEps, postEps = e->postEps, attnScale = e->attnScale;
         const int effSlot = (slotIdx >= 0) ? slotIdx : 0;
 
-        const NSUInteger tiles = (NSUInteger)((B + 7) / 8);
-        const NSUInteger gemmTiles = B > 8 ? (NSUInteger)((B + 31) / 32) : tiles;
-        const NSUInteger gateUpTiles = B > 8 ? (NSUInteger)((B + 31) / 32) : tiles;
-        const NSUInteger qkvRowDiv = 64;
-        const NSUInteger gemmRowDiv = 64;
-        const NSUInteger guRowDiv = B > 8 ? 64 : 32;
-        void *gemm = B > 8 ? e->pGEMMB64MMA : e->pGEMMB8MMA;
-        void *qkv = B > 8 ? e->pQKVGateB64MMA : e->pQKVGateB8MMA;
-        void *gateUp = B > 8 ? e->pGateUpSwiGLUB64MMA : e->pGateUpSwiGLUB8MMA;
+        NSUInteger gemmTiles, gateUpTiles, qkvRowDiv, gemmRowDiv, guRowDiv;
+        void *gemm, *qkv, *gateUp;
+        gm_pick_batch_kernels(e, B, &gemm, &qkv, &gateUp, &gemmRowDiv, &qkvRowDiv, &guRowDiv, &gemmTiles, &gateUpTiles);
 
         // Direct GPU batched embed lookup.
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedDequantBatch];
@@ -1038,7 +1089,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
         [enc setBytes:&B length:4 atIndex:6];
         NSUInteger groups = (NSUInteger)(H >> 4);
         [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         // Weightless embed RMSNorm.
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
@@ -1052,7 +1103,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
         [enc setBytes:&zero length:4 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         for (int li = 0; li < e->numLayers; ++li) {
             EosGlimmerMetalLayer *l = &e->layers[li];
@@ -1070,7 +1121,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)qkv];
@@ -1122,7 +1173,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
                 [enc setBytes:&B length:4 atIndex:20];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             gm_append_kv_slot(enc, e, l, B, slotIdx);
 
@@ -1163,7 +1214,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
             } else {
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
@@ -1189,7 +1240,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:0];
@@ -1198,7 +1249,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
             [enc setBytes:&H length:4 atIndex:3];
             [enc setBytes:&postEps length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:0];
@@ -1211,7 +1262,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gateUp];
@@ -1245,7 +1296,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
                 [enc setBytes:&B length:4 atIndex:10];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
@@ -1271,7 +1322,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:0];
@@ -1280,7 +1331,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
             [enc setBytes:&H length:4 atIndex:3];
             [enc setBytes:&postEps length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->captureTaps && l->tapIndex) {
                 enc = gm_capture_tap(e, cb, enc, l->tapIndex, e->dBX, B, err);
                 if (!enc) return 1;
@@ -1299,7 +1350,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             if (e->useTuned && B <= 8 && (V % 64 == 0)) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pLMHeadArgmaxB8MMA];
@@ -1339,7 +1390,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
                     [enc setBytes:&B length:4 atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                gm_barrier(enc, e);
 
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS1];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:0];
@@ -1348,7 +1399,7 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bArgGrid, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS2];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Vals offset:0 atIndex:0];
@@ -1379,9 +1430,11 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
 
 // Multi-slot continuous batching decode/speculative step: advances B <= 16 disjoint (slot, pos) pairs
 // in one single Metal 4 command buffer across all layers using simdgroup MMA.
-static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
-                         const int *tokens, int B, int *outBestIDs, char **err) {
+static int gm_step_slots_impl(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
+                              const int *tokens, int B, int *outBestIDs,
+                              double *outGpuMs, double *outWallMs, char **err) {
     @autoreleasepool {
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         if (B < 1 || B > gmMaxVerify || (B > 8 && !e->useTuned)) {
             *err = gm_dup_msg("unsupported Metal continuous batch size");
             return 1;
@@ -1430,7 +1483,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
         [enc setBytes:&B length:4 atIndex:6];
         NSUInteger groups = (NSUInteger)(H >> 4);
         [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         // Weightless embed RMSNorm.
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
@@ -1444,7 +1497,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
         [enc setBytes:&zero length:4 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         for (int li = 0; li < e->numLayers; ++li) {
             EosGlimmerMetalLayer *l = &e->layers[li];
@@ -1461,7 +1514,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)qkv];
@@ -1513,9 +1566,18 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
                 [enc setBytes:&B length:4 atIndex:20];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             // Slot-indexed QK-norm + RoPE + KV append + GQA decode with sigmoid gate.
+            int maxActiveLen = 0;
+            for (int b = 0; b < B; ++b) {
+                int sLen = positions[b] + 1;
+                int cap = l->isSliding ? (sw < slotCap ? sw : slotCap) : slotCap;
+                int act = sLen < cap ? sLen : cap;
+                if (act > maxActiveLen) maxActiveLen = act;
+            }
+            const int useSplitK = (maxActiveLen >= e->slotSplitMinLen && e->slotSplits > 1);
+            const int splits = e->slotSplits > 32 ? 32 : e->slotSplits;
             if (l->isQ4KV) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKNormRoPEQ4Slots];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
@@ -1536,25 +1598,59 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
                 [enc setBytes:&e->qkScale length:4 atIndex:15];
                 [enc setBytes:&preEps length:4 atIndex:16];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nQ + nKV), (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                gm_barrier(enc, e);
 
-                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeGateQ4Slots];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:1];
-                [enc setBuffer:(__bridge id<MTLBuffer>)l->kCodes offset:0 atIndex:2];
-                [enc setBuffer:(__bridge id<MTLBuffer>)l->kScales offset:0 atIndex:3];
-                [enc setBuffer:(__bridge id<MTLBuffer>)l->vCodes offset:0 atIndex:4];
-                [enc setBuffer:(__bridge id<MTLBuffer>)l->vScales offset:0 atIndex:5];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:6];
-                [enc setBytes:&nQ length:4 atIndex:7];
-                [enc setBytes:&nKV length:4 atIndex:8];
-                [enc setBytes:&hd length:4 atIndex:9];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:10];
-                [enc setBytes:&slotCap length:4 atIndex:11];
-                [enc setBytes:&attnScale length:4 atIndex:12];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:13];
-                [enc setBytes:&e->useTuned length:4 atIndex:14];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (useSplitK) {
+                    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeSplitQ4Slots];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->kCodes offset:0 atIndex:1];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->kScales offset:0 atIndex:2];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->vCodes offset:0 atIndex:3];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->vScales offset:0 atIndex:4];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:5];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:6];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitO offset:0 atIndex:7];
+                    [enc setBytes:&nQ length:4 atIndex:8];
+                    [enc setBytes:&nKV length:4 atIndex:9];
+                    [enc setBytes:&hd length:4 atIndex:10];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:11];
+                    [enc setBytes:&splits length:4 atIndex:12];
+                    [enc setBytes:&slotCap length:4 atIndex:13];
+                    [enc setBytes:&attnScale length:4 atIndex:14];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)splits, (NSUInteger)((nQ + 3) / 4), (NSUInteger)B) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    gm_barrier(enc, e);
+
+                    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeMergeGateSlots];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:1];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitO offset:0 atIndex:2];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:3];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
+                    [enc setBytes:&nQ length:4 atIndex:5];
+                    [enc setBytes:&hd length:4 atIndex:6];
+                    [enc setBytes:&splits length:4 atIndex:7];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:8];
+                    [enc setBytes:&e->useTuned length:4 atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake((NSUInteger)hd, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeGateQ4Slots];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:1];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->kCodes offset:0 atIndex:2];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->kScales offset:0 atIndex:3];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->vCodes offset:0 atIndex:4];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->vScales offset:0 atIndex:5];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:6];
+                    [enc setBytes:&nQ length:4 atIndex:7];
+                    [enc setBytes:&nKV length:4 atIndex:8];
+                    [enc setBytes:&hd length:4 atIndex:9];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:10];
+                    [enc setBytes:&slotCap length:4 atIndex:11];
+                    [enc setBytes:&attnScale length:4 atIndex:12];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:13];
+                    [enc setBytes:&e->useTuned length:4 atIndex:14];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
             } else {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pQKNormRoPESlots];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
@@ -1573,27 +1669,61 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
                 [enc setBytes:&e->qkScale length:4 atIndex:13];
                 [enc setBytes:&preEps length:4 atIndex:14];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nQ + nKV), (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                gm_barrier(enc, e);
 
-                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeGateSlots];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:1];
-                [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:2];
-                [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:3];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
-                [enc setBytes:&nQ length:4 atIndex:5];
-                [enc setBytes:&nKV length:4 atIndex:6];
-                [enc setBytes:&hd length:4 atIndex:7];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:8];
-                [enc setBytes:&slotCap length:4 atIndex:9];
-                [enc setBytes:&l->isSliding length:4 atIndex:10];
-                [enc setBytes:&sw length:4 atIndex:11];
-                [enc setBytes:&attnScale length:4 atIndex:12];
-                [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:13];
-                [enc setBytes:&e->useTuned length:4 atIndex:14];
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (useSplitK) {
+                    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeSplitSlots];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:1];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:2];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:3];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:4];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitO offset:0 atIndex:5];
+                    [enc setBytes:&nQ length:4 atIndex:6];
+                    [enc setBytes:&nKV length:4 atIndex:7];
+                    [enc setBytes:&hd length:4 atIndex:8];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:9];
+                    [enc setBytes:&splits length:4 atIndex:10];
+                    [enc setBytes:&slotCap length:4 atIndex:11];
+                    [enc setBytes:&l->isSliding length:4 atIndex:12];
+                    [enc setBytes:&sw length:4 atIndex:13];
+                    [enc setBytes:&attnScale length:4 atIndex:14];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)splits, (NSUInteger)((nQ + 3) / 4), (NSUInteger)B) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    gm_barrier(enc, e);
+
+                    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeMergeGateSlots];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:1];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitO offset:0 atIndex:2];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:3];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
+                    [enc setBytes:&nQ length:4 atIndex:5];
+                    [enc setBytes:&hd length:4 atIndex:6];
+                    [enc setBytes:&splits length:4 atIndex:7];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:8];
+                    [enc setBytes:&e->useTuned length:4 atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake((NSUInteger)hd, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeGateSlots];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:1];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:2];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:3];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
+                    [enc setBytes:&nQ length:4 atIndex:5];
+                    [enc setBytes:&nKV length:4 atIndex:6];
+                    [enc setBytes:&hd length:4 atIndex:7];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:8];
+                    [enc setBytes:&slotCap length:4 atIndex:9];
+                    [enc setBytes:&l->isSliding length:4 atIndex:10];
+                    [enc setBytes:&sw length:4 atIndex:11];
+                    [enc setBytes:&attnScale length:4 atIndex:12];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:13];
+                    [enc setBytes:&e->useTuned length:4 atIndex:14];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
@@ -1619,7 +1749,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:0];
@@ -1628,7 +1758,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
             [enc setBytes:&H length:4 atIndex:3];
             [enc setBytes:&postEps length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:0];
@@ -1641,7 +1771,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gateUp];
@@ -1675,7 +1805,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
                 [enc setBytes:&B length:4 atIndex:10];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
@@ -1701,7 +1831,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:0];
@@ -1710,7 +1840,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
             [enc setBytes:&H length:4 atIndex:3];
             [enc setBytes:&postEps length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
         }
 
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
@@ -1724,7 +1854,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
         [enc setBytes:&e->useTuned length:4 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         if (e->useTuned && B <= 8 && (V % 64 == 0)) {
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pLMHeadArgmaxB8MMA];
@@ -1764,7 +1894,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
 
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS1];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:0];
@@ -1773,7 +1903,7 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bArgGrid, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS2];
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Vals offset:0 atIndex:0];
@@ -1785,6 +1915,9 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
+        if (outGpuMs) *outGpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        if (outWallMs) *outWallMs = (t1 - t0) * 1000.0;
         if (cb.error) {
             *err = gm_dup_err("Metal step_slots failed", cb.error);
             return 1;
@@ -1792,6 +1925,136 @@ static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *
         if (outBestIDs) {
             memcpy(outBestIDs, [(__bridge id<MTLBuffer>)e->dBestIDs contents], (size_t)B * sizeof(int));
         }
+        return 0;
+    }
+}
+
+static int gm_step_slots(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
+                         const int *tokens, int B, int *outBestIDs, char **err) {
+    return gm_step_slots_impl(e, slots, positions, tokens, B, outBestIDs, NULL, NULL, err);
+}
+
+static int gm_step_slots_timed(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
+                               const int *tokens, int B, int *outBestIDs,
+                               double *outGpuMs, double *outWallMs, char **err) {
+    return gm_step_slots_impl(e, slots, positions, tokens, B, outBestIDs, outGpuMs, outWallMs, err);
+}
+
+static double gm_time_single_enc(id<MTLCommandQueue> queue, void (^encode)(id<MTLComputeCommandEncoder> enc), double *outWallMs);
+
+// Direct parity + timing comparison of 1-pass vs split-K multi-slot GQA decode (FP16 or Q4).
+static int gm_bench_slot_attn(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
+                              int B, int splits, int useSplit, int warmup, int iters,
+                              double *outGpuMs, float *outBuf, char **err) {
+    @autoreleasepool {
+        EosGlimmerMetalLayer *l = &e->layers[0];
+        const int nQ = e->nQ, nKV = e->nKV, hd = e->headDim, sw = e->slidingWindow;
+        const int slotCap = l->isSliding ? e->slotCapSlide : e->slotCapFull;
+        const float attnScale = e->attnScale;
+        const int one = 1;
+        int *meta = (int*)gm_contents(e->dSlotMeta);
+        for (int b = 0; b < B; ++b) {
+            meta[b * 2 + 0] = slots[b];
+            meta[b * 2 + 1] = positions[b];
+        }
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)e->queue;
+        double sum = 0.0;
+        for (int i = 0; i < warmup + iters; ++i) {
+            double g = gm_time_single_enc(queue, ^(id<MTLComputeCommandEncoder> enc) {
+                if (useSplit) {
+                    if (l->isQ4KV) {
+                        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeSplitQ4Slots];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->kCodes offset:0 atIndex:1];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->kScales offset:0 atIndex:2];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->vCodes offset:0 atIndex:3];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->vScales offset:0 atIndex:4];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:5];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:6];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitO offset:0 atIndex:7];
+                        [enc setBytes:&nQ length:4 atIndex:8];
+                        [enc setBytes:&nKV length:4 atIndex:9];
+                        [enc setBytes:&hd length:4 atIndex:10];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:11];
+                        [enc setBytes:&splits length:4 atIndex:12];
+                        [enc setBytes:&slotCap length:4 atIndex:13];
+                        [enc setBytes:&attnScale length:4 atIndex:14];
+                    } else {
+                        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeSplitSlots];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:1];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:2];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:3];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:4];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitO offset:0 atIndex:5];
+                        [enc setBytes:&nQ length:4 atIndex:6];
+                        [enc setBytes:&nKV length:4 atIndex:7];
+                        [enc setBytes:&hd length:4 atIndex:8];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:9];
+                        [enc setBytes:&splits length:4 atIndex:10];
+                        [enc setBytes:&slotCap length:4 atIndex:11];
+                        [enc setBytes:&l->isSliding length:4 atIndex:12];
+                        [enc setBytes:&sw length:4 atIndex:13];
+                        [enc setBytes:&attnScale length:4 atIndex:14];
+                    }
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)splits, (NSUInteger)((nQ + 3) / 4), (NSUInteger)B) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeMergeGateSlots];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:1];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitO offset:0 atIndex:2];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:3];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
+                    [enc setBytes:&nQ length:4 atIndex:5];
+                    [enc setBytes:&hd length:4 atIndex:6];
+                    [enc setBytes:&splits length:4 atIndex:7];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:8];
+                    [enc setBytes:&one length:4 atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake((NSUInteger)hd, 1, 1)];
+                } else {
+                    if (l->isQ4KV) {
+                        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeGateQ4Slots];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:1];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->kCodes offset:0 atIndex:2];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->kScales offset:0 atIndex:3];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->vCodes offset:0 atIndex:4];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->vScales offset:0 atIndex:5];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:6];
+                        [enc setBytes:&nQ length:4 atIndex:7];
+                        [enc setBytes:&nKV length:4 atIndex:8];
+                        [enc setBytes:&hd length:4 atIndex:9];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:10];
+                        [enc setBytes:&slotCap length:4 atIndex:11];
+                        [enc setBytes:&attnScale length:4 atIndex:12];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:13];
+                        [enc setBytes:&one length:4 atIndex:14];
+                    } else {
+                        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeGateSlots];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:1];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->kCache offset:0 atIndex:2];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)l->vCache offset:0 atIndex:3];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
+                        [enc setBytes:&nQ length:4 atIndex:5];
+                        [enc setBytes:&nKV length:4 atIndex:6];
+                        [enc setBytes:&hd length:4 atIndex:7];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:8];
+                        [enc setBytes:&slotCap length:4 atIndex:9];
+                        [enc setBytes:&l->isSliding length:4 atIndex:10];
+                        [enc setBytes:&sw length:4 atIndex:11];
+                        [enc setBytes:&attnScale length:4 atIndex:12];
+                        [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:13];
+                        [enc setBytes:&one length:4 atIndex:14];
+                    }
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+            }, NULL);
+            if (i >= warmup) sum += g;
+        }
+        if (outGpuMs) *outGpuMs = sum / (iters > 0 ? iters : 1);
+        if (outBuf) memcpy(outBuf, gm_contents(e->dBAttn), (size_t)B * nQ * hd * sizeof(float));
+        (void)err;
         return 0;
     }
 }
@@ -1860,7 +2123,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
         [enc setBytes:&H length:4 atIndex:5];
         NSUInteger groups = (NSUInteger)(H >> 4);
         [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedNormPrenorm];
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dX offset:0 atIndex:0];
@@ -1871,7 +2134,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:5];
         [enc setBytes:&e->useTuned length:4 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
 
         for (int li = 0; li < e->numLayers; ++li) {
             EosGlimmerMetalLayer *l = &e->layers[li];
@@ -1924,7 +2187,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
                 [enc setBytes:&H length:4 atIndex:19];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             gm_append_kv(enc, e, l, 0);
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)(l->isQ4KV ? e->pGQASplitQ4Dev : e->pGQASplitDev)];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutQ offset:0 atIndex:0];
@@ -1951,7 +2214,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
             [enc setBytes:&maxSlots length:4 atIndex:11+extra];
             [enc setBytes:&attnScale length:4 atIndex:14];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)splits, (NSUInteger)((nQ + 3) / 4), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQAMergeGateDev];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitM offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dSplitL offset:0 atIndex:1];
@@ -1963,7 +2226,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, 1, 1) threadsPerThreadgroup:MTLSizeMake((NSUInteger)hd, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMVH];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
@@ -1986,7 +2249,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
                 [enc setBytes:&Q length:4 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddPrenorm];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dOutH offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)l->postAttnNorm offset:0 atIndex:1];
@@ -2000,7 +2263,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:9];
             [enc setBytes:&e->useTuned length:4 atIndex:10];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGateUpSwiGLUGEMVH];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
@@ -2031,7 +2294,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
                 [enc setBytes:&H length:4 atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGEMVH];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
@@ -2054,7 +2317,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
                 [enc setBytes:&I length:4 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             void *nextW = (li + 1 < e->numLayers) ? e->layers[li + 1].inNorm : e->finalNorm;
             int nextAddOne = (li + 1 < e->numLayers) ? one : zero;
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddPrenorm];
@@ -2070,7 +2333,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:9];
             [enc setBytes:&e->useTuned length:4 atIndex:10];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
         }
         if (greedy == 1) {
             if (e->useTuned) {
@@ -2097,7 +2360,7 @@ static int gm_bench_decode_step_timed(EosGlimmerMetalEngine *e, int pos, int tok
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxIdx offset:0 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)lmGrid, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pLMHeadS2];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxVals offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxIdx offset:0 atIndex:1];
@@ -2134,12 +2397,9 @@ static int gm_bench_layer_kernels(EosGlimmerMetalEngine *e, int B, int warmup, i
         const float outMult = e->outMult, softcap = e->softcap;
         const int one = 1, zero = 0;
         const float preEps = e->preEps, postEps = e->postEps;
-        const NSUInteger tiles = (NSUInteger)((B + 7) / 8);
-        const NSUInteger gemmTiles = B > 8 ? (NSUInteger)((B + 31) / 32) : tiles;
-        const NSUInteger gateUpTiles = B > 8 ? (NSUInteger)((B + 31) / 32) : tiles;
-        const NSUInteger qkvRowDiv = 64;
-        const NSUInteger gemmRowDiv = 64;
-        const NSUInteger guRowDiv = B > 8 ? 64 : 32;
+        NSUInteger gemmTiles, gateUpTiles, qkvRowDiv, gemmRowDiv, guRowDiv;
+        void *gemm, *qkv, *gateUp;
+        gm_pick_batch_kernels(e, B, &gemm, &qkv, &gateUp, &gemmRowDiv, &qkvRowDiv, &guRowDiv, &gemmTiles, &gateUpTiles);
         const int gw = (e->gemvWarps == 8) ? 8 : 4;
         const NSUInteger gThr = (NSUInteger)(gw * 32);
         const NSUInteger gRows = (NSUInteger)(gw * 2);
@@ -2265,9 +2525,9 @@ static int gm_bench_layer_kernels(EosGlimmerMetalEngine *e, int B, int warmup, i
                 if (i >= warmup) out->normMs += g;
             }
         } else {
-            void *gemm = B > 8 ? e->pGEMMB64MMA : e->pGEMMB8MMA;
-            void *qkv = B > 8 ? e->pQKVGateB64MMA : e->pQKVGateB8MMA;
-            void *gateUp = B > 8 ? e->pGateUpSwiGLUB64MMA : e->pGateUpSwiGLUB8MMA;
+            NSUInteger gemmTiles, gateUpTiles, qkvRowDiv, gemmRowDiv, guRowDiv;
+            void *gemm, *qkv, *gateUp;
+            gm_pick_batch_kernels(e, B, &gemm, &qkv, &gateUp, &gemmRowDiv, &qkvRowDiv, &guRowDiv, &gemmTiles, &gateUpTiles);
             for (int i = 0; i < warmup + iters; ++i) {
                 double w = 0, g = 0;
                 g = gm_time_single_enc(queue, ^(id<MTLComputeCommandEncoder> enc) {
@@ -2438,15 +2698,9 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
         const int nQ = e->nQ, nKV = e->nKV, hd = e->headDim;
         const int one = 1, zero = 0, bArgGrid = 1024, sw = e->slidingWindow;
         const float preEps = e->preEps, postEps = e->postEps, attnScale = e->attnScale;
-        const NSUInteger tiles = (NSUInteger)((B + 7) / 8);
-        const NSUInteger gemmTiles = B > 8 ? (NSUInteger)((B + 31) / 32) : tiles;
-        const NSUInteger gateUpTiles = B > 8 ? (NSUInteger)((B + 31) / 32) : tiles;
-        const NSUInteger qkvRowDiv = 64;
-        const NSUInteger gemmRowDiv = 64;
-        const NSUInteger guRowDiv = B > 8 ? 64 : 32;
-        void *gemm = B > 8 ? e->pGEMMB64MMA : e->pGEMMB8MMA;
-        void *qkv = B > 8 ? e->pQKVGateB64MMA : e->pQKVGateB8MMA;
-        void *gateUp = B > 8 ? e->pGateUpSwiGLUB64MMA : e->pGateUpSwiGLUB8MMA;
+        NSUInteger gemmTiles, gateUpTiles, qkvRowDiv, gemmRowDiv, guRowDiv;
+        void *gemm, *qkv, *gateUp;
+        gm_pick_batch_kernels(e, B, &gemm, &qkv, &gateUp, &gemmRowDiv, &qkvRowDiv, &guRowDiv, &gemmTiles, &gateUpTiles);
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pEmbedDequantBatch];
         [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.codes offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)e->embed.scales offset:0 atIndex:1];
@@ -2457,7 +2711,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
         [enc setBytes:&B length:4 atIndex:6];
         NSUInteger groups = (NSUInteger)(H >> 4);
         [enc dispatchThreadgroups:MTLSizeMake((groups + 63) / 64, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dNullW offset:0 atIndex:1];
@@ -2469,7 +2723,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
         [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
         [enc setBytes:&zero length:4 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        gm_barrier(enc, e);
         for (int li = 0; li < e->numLayers; ++li) {
             EosGlimmerMetalLayer *l = &e->layers[li];
             const int maxSlots = l->isSliding ? e->slotCapSlide : l->slots;
@@ -2484,7 +2738,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)qkv];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->q.codes offset:0 atIndex:0];
@@ -2535,7 +2789,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
                 [enc setBytes:&B length:4 atIndex:20];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((2 * Q + 2 * KV + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             gm_append_kv(enc, e, l, B);
             const int useFA2 = (e->useFA2 && B >= 8);
             void *attnPSO = useFA2
@@ -2571,7 +2825,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
             } else {
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nQ, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
@@ -2596,7 +2850,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)l->postAttnNorm offset:0 atIndex:1];
@@ -2604,7 +2858,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
             [enc setBytes:&H length:4 atIndex:3];
             [enc setBytes:&postEps length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)l->preFFNNorm offset:0 atIndex:1];
@@ -2616,7 +2870,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gateUp];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpGate.codes offset:0 atIndex:0];
@@ -2649,7 +2903,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
                 [enc setBytes:&B length:4 atIndex:10];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->useTuned) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)gemm];
                 [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.codes offset:0 atIndex:0];
@@ -2674,7 +2928,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
                 [enc setBytes:&B length:4 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pPostAddBatch];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)l->postFFNNorm offset:0 atIndex:1];
@@ -2682,7 +2936,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
             [enc setBytes:&H length:4 atIndex:3];
             [enc setBytes:&postEps length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
         }
         if (runLMHead) {
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pRMSNormBatch];
@@ -2696,7 +2950,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:7];
             [enc setBytes:&e->useTuned length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             if (e->useTuned && B <= 8 && (V % 64 == 0)) {
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pLMHeadArgmaxB8MMA];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->lmHead.codes offset:0 atIndex:0];
@@ -2735,7 +2989,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
                     [enc setBytes:&B length:4 atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((V + 3) / 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                gm_barrier(enc, e);
                 [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS1];
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dBLMOut offset:0 atIndex:0];
                 [enc setBytes:&V length:4 atIndex:1];
@@ -2743,7 +2997,7 @@ static int gm_bench_verify_batch_timed(EosGlimmerMetalEngine *e, int basePos, co
                 [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bArgGrid, (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            gm_barrier(enc, e);
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pArgmaxBatchS2];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Vals offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dArgmaxBS1Idx offset:0 atIndex:1];
@@ -2767,16 +3021,10 @@ static int gm_run_gemm_parity_one(EosGlimmerMetalEngine *e, int B, float *outMax
     @autoreleasepool {
         EosGlimmerMetalLayer *l = &e->layers[0];
         const int H = e->hidden, Q = e->qDim, KV = e->kvDim, I = e->inter;
-        const NSUInteger tiles = (NSUInteger)((B + 7) / 8);
-        const NSUInteger gemmTiles = B > 8 ? (NSUInteger)((B + 31) / 32) : tiles;
-        const NSUInteger gateUpTiles = B > 8 ? (NSUInteger)((B + 31) / 32) : tiles;
-        const NSUInteger qkvRowDiv = 64;
-        const NSUInteger gemmRowDiv = 64;
-        const NSUInteger guRowDiv = B > 8 ? 64 : 32;
+        NSUInteger gemmTiles, gateUpTiles, qkvRowDiv, gemmRowDiv, guRowDiv;
+        void *gemm, *qkv, *gateUp;
+        gm_pick_batch_kernels(e, B, &gemm, &qkv, &gateUp, &gemmRowDiv, &qkvRowDiv, &guRowDiv, &gemmTiles, &gateUpTiles);
         const int one = 1;
-        void *gemm = B > 8 ? e->pGEMMB64MMA : e->pGEMMB8MMA;
-        void *qkv = B > 8 ? e->pQKVGateB64MMA : e->pQKVGateB8MMA;
-        void *gateUp = B > 8 ? e->pGateUpSwiGLUB64MMA : e->pGateUpSwiGLUB8MMA;
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)e->queue;
 
         // Input is already filled in dBNorm (B*H floats).
@@ -2821,7 +3069,7 @@ static int gm_run_gemm_parity_one(EosGlimmerMetalEngine *e, int B, float *outMax
             [enc setBuffer:(__bridge id<MTLBuffer>)l->o.codes offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)l->o.scales offset:0 atIndex:1];
             [enc setBytes:&l->o.scale2 length:4 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:(NSUInteger)b0 * H * 4 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBNorm offset:(NSUInteger)b0 * Q * 4 atIndex:3];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutH offset:0 atIndex:4];
             [enc setBytes:&H length:4 atIndex:5];
             [enc setBytes:&Q length:4 atIndex:6];
@@ -2847,7 +3095,7 @@ static int gm_run_gemm_parity_one(EosGlimmerMetalEngine *e, int B, float *outMax
             [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.scales offset:0 atIndex:1];
             [enc setBytes:&l->mlpDown.scale2 length:4 atIndex:2];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAct offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:4];
             [enc setBytes:&H length:4 atIndex:5];
             [enc setBytes:&I length:4 atIndex:6];
             [enc setBytes:&subB length:4 atIndex:7];
@@ -2866,7 +3114,7 @@ static int gm_run_gemm_parity_one(EosGlimmerMetalEngine *e, int B, float *outMax
             memcpy(refG + (size_t)b0 * Q, gm_contents(e->dBOutGate), (size_t)subB * Q * 4);
             memcpy(refO + (size_t)b0 * H, gm_contents(e->dBOutH), (size_t)subB * H * 4);
             memcpy(refGU + (size_t)b0 * I, gm_contents(e->dBAct), (size_t)subB * I * 4);
-            memcpy(refD + (size_t)b0 * H, gm_contents(e->dBAttn), (size_t)subB * H * 4);
+            memcpy(refD + (size_t)b0 * H, gm_contents(e->dBX), (size_t)subB * H * 4);
         }
 
         // Now run tuned MMA kernels for full B.
@@ -2876,7 +3124,7 @@ static int gm_run_gemm_parity_one(EosGlimmerMetalEngine *e, int B, float *outMax
         memset(gm_contents(e->dBOutGate), 0x7f, (size_t)B * Q * 4);
         memset(gm_contents(e->dBOutH), 0x7f, (size_t)B * H * 4);
         memset(gm_contents(e->dBAct), 0x7f, (size_t)B * I * 4);
-        memset(gm_contents(e->dBAttn), 0x7f, (size_t)B * H * 4);
+        memset(gm_contents(e->dBX), 0x7f, (size_t)B * H * 4);
         {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -2940,7 +3188,7 @@ static int gm_run_gemm_parity_one(EosGlimmerMetalEngine *e, int B, float *outMax
             [enc setBuffer:(__bridge id<MTLBuffer>)l->mlpDown.scales offset:0 atIndex:1];
             [enc setBytes:&l->mlpDown.scale2 length:4 atIndex:2];
             [enc setBuffer:(__bridge id<MTLBuffer>)e->dActH offset:0 atIndex:3];
-            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)e->dBX offset:0 atIndex:4];
             [enc setBytes:&H length:4 atIndex:5];
             [enc setBytes:&I length:4 atIndex:6];
             [enc setBytes:&B length:4 atIndex:7];
@@ -2964,7 +3212,7 @@ static int gm_run_gemm_parity_one(EosGlimmerMetalEngine *e, int B, float *outMax
             (float*)gm_contents(e->dBOutGate),
             (float*)gm_contents(e->dBOutH),
             (float*)gm_contents(e->dBAct),
-            (float*)gm_contents(e->dBAttn),
+            (float*)gm_contents(e->dBX),
         };
         float *refs[7] = { refQ, refK, refV, refG, refO, refGU, refD };
         size_t lens[7] = { (size_t)B * Q, (size_t)B * KV, (size_t)B * KV, (size_t)B * Q, (size_t)B * H, (size_t)B * I, (size_t)B * H };
@@ -4375,7 +4623,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 				nextTok = tok
 			}
 			if e.eng.captureTaps != 0 && e.dflashGPU != nil && off >= ctxStartPos {
-				if err := e.dflashGPU.IngestContextDevice(e.eng.dTaps, metalMaxPrefill, 0, 1); err != nil {
+				if err := e.dflashGPU.StageContextDeviceAsync(e.eng.dTaps, metalMaxPrefill, 0, 1); err != nil {
 					return nil, e.stats, err
 				}
 				e.dflashCtxEnd++
@@ -4395,7 +4643,7 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		if e.eng.captureTaps != 0 && e.dflashGPU != nil && off+batchLen > ctxStartPos {
 			startInTile := max(0, ctxStartPos-off)
 			nIngest := batchLen - startInTile
-			if err := e.dflashGPU.IngestContextDevice(e.eng.dTaps, metalMaxPrefill, startInTile, nIngest); err != nil {
+			if err := e.dflashGPU.StageContextDeviceAsync(e.eng.dTaps, metalMaxPrefill, startInTile, nIngest); err != nil {
 				return nil, e.stats, err
 			}
 			e.dflashCtxEnd += nIngest
@@ -4411,6 +4659,11 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 			}
 		}
 		off += batchLen
+	}
+	if wantTaps && e.dflashGPU != nil {
+		if err := e.dflashGPU.FlushPendingIngest(); err != nil {
+			return nil, e.stats, err
+		}
 	}
 	if wantTaps {
 		e.eng.captureTaps = 1
@@ -4773,6 +5026,99 @@ func (e *MetalEngine) setUseTuned(on bool) {
 
 func (e *MetalEngine) setGemvWarps(w int) {
 	e.eng.gemvWarps = C.int(w)
+}
+
+func (e *MetalEngine) setPrefillMode(mode int) {
+	e.eng.prefillMode = C.int(mode)
+}
+
+func (e *MetalEngine) setExplicitBarriers(on int) {
+	e.eng.explicitBarriers = C.int(on)
+}
+
+func (e *MetalEngine) setSlotSplits(splits int) {
+	e.eng.slotSplits = C.int(splits)
+}
+
+func (e *MetalEngine) stepSlotsTimed(slots, positions, tokens []int) (gpuMs, wallMs float64, preds []int, err error) {
+	B := len(slots)
+	cSlots := make([]C.int, B)
+	cPos := make([]C.int, B)
+	cToks := make([]C.int, B)
+	cPreds := make([]C.int, B)
+	for i := range B {
+		cSlots[i] = C.int(slots[i])
+		cPos[i] = C.int(positions[i])
+		cToks[i] = C.int(tokens[i])
+	}
+	var cGpu, cWall C.double
+	var cerr *C.char
+	if C.gm_step_slots_timed(e.eng, &cSlots[0], &cPos[0], &cToks[0], C.int(B), &cPreds[0], &cGpu, &cWall, &cerr) != 0 {
+		return 0, 0, nil, takeCErr(cerr)
+	}
+	preds = make([]int, B)
+	for i := range B {
+		preds[i] = int(cPreds[i])
+	}
+	return float64(cGpu), float64(cWall), preds, nil
+}
+
+func (e *MetalEngine) checkAndBenchSlotAttnSplit(slots, positions []int, splits, warmup, iters int, seed int64) (onePassMs, splitMs float64, maxErr float32, err error) {
+	B := len(slots)
+	nQ := int(e.eng.nQ)
+	nKV := int(e.eng.nKV)
+	hd := int(e.eng.headDim)
+	rng := rand.New(rand.NewSource(seed))
+	// Populate each slot's full KV ring up to positions[b]+1 in chunks of metalMaxPrefill.
+	qBuf := unsafe.Slice((*float32)(C.gm_contents(e.eng.dBOutQ)), metalMaxPrefill*nQ*hd)
+	gBuf := unsafe.Slice((*float32)(C.gm_contents(e.eng.dBOutGate)), metalMaxPrefill*nQ*hd)
+	kBuf := unsafe.Slice((*float32)(C.gm_contents(e.eng.dBOutK)), metalMaxPrefill*nKV*hd)
+	vBuf := unsafe.Slice((*float32)(C.gm_contents(e.eng.dBOutV)), metalMaxPrefill*nKV*hd)
+	isSliding := int(unsafe.Slice(e.eng.layers, 1)[0].isSliding)
+	for b := range B {
+		total := positions[b] + 1
+		for off := 0; off < total; off += metalMaxPrefill {
+			chunk := min(metalMaxPrefill, total-off)
+			for i := 0; i < chunk*nKV*hd; i++ {
+				kBuf[i] = float32(rng.NormFloat64() * 0.5)
+				vBuf[i] = float32(rng.NormFloat64() * 0.5)
+			}
+			vs := unsafe.Slice((*C.int)(C.gm_contents(e.eng.dVerifyState)), 2)
+			vs[0] = C.int(off)
+			vs[1] = C.int(chunk)
+			var cerr *C.char
+			if C.gm_append_kv_test(e.eng, C.int(chunk), C.int(slots[b]), C.int(isSliding), &cerr) != 0 {
+				return 0, 0, 0, takeCErr(cerr)
+			}
+		}
+	}
+	for i := 0; i < B*nQ*hd; i++ {
+		qBuf[i] = float32(rng.NormFloat64() * 0.5)
+		gBuf[i] = float32(rng.NormFloat64() * 1.0)
+	}
+	cSlots := make([]C.int, B)
+	cPos := make([]C.int, B)
+	for i := range B {
+		cSlots[i] = C.int(slots[i])
+		cPos[i] = C.int(positions[i])
+	}
+	ref := make([]float32, B*nQ*hd)
+	got := make([]float32, B*nQ*hd)
+	var cOne, cSplit C.double
+	var cerr *C.char
+	if C.gm_bench_slot_attn(e.eng, &cSlots[0], &cPos[0], C.int(B), C.int(splits), 0, C.int(warmup), C.int(iters), &cOne, (*C.float)(&ref[0]), &cerr) != 0 {
+		return 0, 0, 0, takeCErr(cerr)
+	}
+	if C.gm_bench_slot_attn(e.eng, &cSlots[0], &cPos[0], C.int(B), C.int(splits), 1, C.int(warmup), C.int(iters), &cSplit, (*C.float)(&got[0]), &cerr) != 0 {
+		return 0, 0, 0, takeCErr(cerr)
+	}
+	for i := range ref {
+		d := float32(math.Abs(float64(ref[i] - got[i])))
+		if !(d <= maxErr) {
+			maxErr = d
+		}
+	}
+	return float64(cOne), float64(cSplit), maxErr, nil
 }
 
 func (e *MetalEngine) benchDecodeTimed(pos, tokenID, greedy int) (gpuMs, wallMs float64, bestID int, logits []float32, err error) {
