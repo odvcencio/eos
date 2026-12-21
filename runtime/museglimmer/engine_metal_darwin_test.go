@@ -344,9 +344,9 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 		t.Errorf("B=1 maxLogitErr=%.5f too large", maxLogitErr)
 	}
 
-	// 2) Parity: B=8, 16, 19, 37, 64, 128 GEMM/QKVGate/GateUpSwiGLU MMA vs scalar b8 reference.
+	// 2) Parity: B=2, 3, 4, 6, 7, 8, 16, 19, 37, 64, 128 GEMM/QKVGate/GateUpSwiGLU vs scalar b8 reference.
 	names := []string{"Q", "K", "V", "Gate", "O", "GateUpSwiGLU", "MLPDown"}
-	for _, B := range []int{8, 16, 19, 37, 64, 128} {
+	for _, B := range []int{2, 3, 4, 6, 7, 8, 16, 19, 37, 64, 128} {
 		errs, err := e.checkBatchParity(B, int64(2000+B))
 		if err != nil {
 			t.Fatalf("parity B=%d: %v", B, err)
@@ -356,8 +356,12 @@ func TestMetalGlimmer30BRealShapeBenchAndParity(t *testing.T) {
 			if v > worst {
 				worst = v
 			}
-			if v > 0.25 {
-				t.Errorf("PARITY B=%d %s maxAbsErr=%.5f > 0.25", B, names[i], v)
+			limit := float32(0.25)
+			if B <= 8 {
+				limit = 0.15
+			}
+			if v > limit {
+				t.Errorf("PARITY B=%d %s maxAbsErr=%.5f > %.2f", B, names[i], v, limit)
 			}
 		}
 		t.Logf("PARITY B=%d: Q=%.4f K=%.4f V=%.4f Gate=%.4f O=%.4f GU=%.4f Down=%.4f (worst=%.4f)",
@@ -646,16 +650,21 @@ func TestMetalGlimmerLMHeadArgmaxB8Parity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	for _, B := range []int{1, 3, 7, 8} {
-		matches, err := e.checkLMHeadArgmaxB8Parity(B, 100+int64(B))
-		if err != nil {
-			t.Fatalf("B=%d: %v", B, err)
-		}
-		t.Logf("LMHEAD_ARGMAX_B8 B=%d: %d/%d exact matches", B, matches, B)
-		if matches != B {
-			t.Fatalf("LMHEAD_ARGMAX_B8 B=%d mismatch: %d/%d", B, matches, B)
+	for _, mode := range []int{0, 1, 2} {
+		modeName := []string{"auto", "gemv", "mma"}[mode]
+		e.setB8Mode(mode)
+		for _, B := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
+			matches, err := e.checkLMHeadArgmaxB8Parity(B, 100+int64(mode*10+B))
+			if err != nil {
+				t.Fatalf("mode=%s B=%d: %v", modeName, B, err)
+			}
+			t.Logf("LMHEAD_ARGMAX_B8 mode=%s B=%d: %d/%d exact matches", modeName, B, matches, B)
+			if matches != B {
+				t.Fatalf("LMHEAD_ARGMAX_B8 mode=%s B=%d mismatch: %d/%d", modeName, B, matches, B)
+			}
 		}
 	}
+	e.setB8Mode(0)
 }
 
 func TestMetalGlimmerB64WeightReuseParity(t *testing.T) {
@@ -731,7 +740,27 @@ func TestMetalGlimmerStepSpecBatchSlotsParity(t *testing.T) {
 				ft[s] = tok
 			}
 
-			// B=6: 2 tokens per slot (first matches want[s][0], second is bogus draft).
+			// B=4: exercises b4_gemv_h + lmhead_argmax_b8_gemv_h.
+			slots4 := []int{0, 0, 1, 1}
+			pos4 := []int{len(prompts[0]), len(prompts[0]) + 1, len(prompts[1]), len(prompts[1]) + 1}
+			toks4 := []int{ft[0], want[0][1], ft[1], want[1][1]}
+			preds4, err := e.StepSpecBatchSlots(slots4, pos4, toks4)
+			if err != nil {
+				t.Fatalf("StepSpecBatchSlots(4): %v", err)
+			}
+			for s := 0; s < 2; s++ {
+				if preds4[s*2] != want[s][1] || preds4[s*2+1] != want[s][2] {
+					t.Fatalf("KV%d B=4 slot %d got=[%d %d] want=[%d %d]", bits, s, preds4[s*2], preds4[s*2+1], want[s][1], want[s][2])
+				}
+			}
+			// Re-prefill slot 0 and 1 cleanly before B=6/8/16 checks.
+			for s := 0; s < 2; s++ {
+				if _, err := e.PrefillSlot(s, prompts[s], nil); err != nil {
+					t.Fatalf("re-PrefillSlot(%d): %v", s, err)
+				}
+			}
+
+			// B=6: exercises b8_gemv_h (4-row/sg) + lmhead_argmax_b8_gemv_h.
 			slots6 := []int{0, 0, 1, 1, 2, 2}
 			pos6 := []int{len(prompts[0]), len(prompts[0]) + 1, len(prompts[1]), len(prompts[1]) + 1, len(prompts[2]), len(prompts[2]) + 1}
 			toks6 := []int{ft[0], want[0][1], ft[1], want[1][1], ft[2], want[2][1]}
@@ -745,6 +774,29 @@ func TestMetalGlimmerStepSpecBatchSlotsParity(t *testing.T) {
 				}
 				e.SetSlotSeqLen(s, len(prompts[s])+2)
 			}
+
+			// B=8: verify both auto (b8_mma) and forced gemv (b8_gemv_h).
+			for _, m := range []int{0, 1} {
+				e.setB8Mode(m)
+				slots8 := []int{0, 0, 0, 1, 1, 1, 2, 2}
+				pos8 := []int{len(prompts[0]) + 2, len(prompts[0]) + 3, len(prompts[0]) + 4,
+					len(prompts[1]) + 2, len(prompts[1]) + 3, len(prompts[1]) + 4,
+					len(prompts[2]) + 2, len(prompts[2]) + 3}
+				toks8 := []int{want[0][2], want[0][3], want[0][4],
+					want[1][2], want[1][3], want[1][4],
+					want[2][2], want[2][3]}
+				want8 := []int{want[0][3], want[0][4], want[0][5],
+					want[1][3], want[1][4], want[1][5],
+					want[2][3], want[2][4]}
+				preds8, err := e.StepSpecBatchSlots(slots8, pos8, toks8)
+				if err != nil {
+					t.Fatalf("StepSpecBatchSlots(8, mode=%d): %v", m, err)
+				}
+				if !slices.Equal(preds8, want8) {
+					t.Fatalf("KV%d B=8 mode=%d mismatch: got=%v want=%v", bits, m, preds8, want8)
+				}
+			}
+			e.setB8Mode(0)
 
 			// B=16: slot 0 gets 6 tokens, slot 1 gets 5 tokens, slot 2 gets 5 tokens (total 16 -> exercises b64_mma!).
 			var slots16, pos16, toks16, want16 []int
@@ -1098,4 +1150,95 @@ func TestMetalGlimmerDFlash2AsyncIngestParityAndBench(t *testing.T) {
 	if !slices.Equal(draftSync, draftAsync) {
 		t.Fatalf("DFlash-2 async ingest draft mismatch: sync=%v async=%v", draftSync, draftAsync)
 	}
+}
+
+func TestMetalGlimmerB4B8GemvAB(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	const (
+		H       = 6656
+		nQ      = 32
+		nKV     = 2
+		headDim = 128
+		I       = 19968
+		VSlice  = 50512
+		vScale  = 4.0
+		nLayers = 52
+		warmup  = 5
+		iters   = 20
+	)
+	e, err := newSyntheticMetalEngine(1, H, I, nQ, nKV, headDim, VSlice, 1337)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.setUseTuned(true)
+	t.Logf("Device=%s GPUUsedMiB=%.1f", e.info.DeviceName, e.stats.GPUUsedMiB)
+
+	type cfgSpec struct {
+		name string
+		mode int
+	}
+	cfgs := []cfgSpec{
+		{"mma", 2},
+		{"auto", 0},
+		{"gemv", 1},
+	}
+
+	const layerBytes = 272.203776 // MB (decimal) = (8704*3744 + 6656*2304 + 2*19968*3744 + 6656*11232) / 1e6
+	for _, B := range []int{2, 3, 4, 5, 6, 7, 8} {
+		toks := make([]int, B)
+		for i := range toks {
+			toks[i] = 10 + i
+		}
+		for _, c := range cfgs {
+			e.setB8Mode(c.mode)
+			kb, err := e.benchKernels(B, warmup, iters)
+			if err != nil {
+				t.Fatalf("benchKernels B=%d %s: %v", B, c.name, err)
+			}
+			var gpuNoLM, wallNoLM float64
+			for i := 0; i < warmup+iters; i++ {
+				g, w, _, err := e.benchVerifyTimed(128, toks, false)
+				if err != nil {
+					t.Fatalf("benchVerifyTimed B=%d %s: %v", B, c.name, err)
+				}
+				if i >= warmup {
+					gpuNoLM += g
+					wallNoLM += w
+				}
+			}
+			gpuNoLM /= iters
+			wallNoLM /= iters
+			proj52 := float64(nLayers) * gpuNoLM
+			gbps := layerBytes / gpuNoLM
+			t.Logf("AB B=%d %-4s | qkv=%.4f o=%.4f gu=%.4f down=%.4f lm50=%.4f norm=%.4f | e2e1L=%.4f wall=%.4f proj52=%.2f ms (%.1f tok/s) %.1f GB/s",
+				B, c.name, kb.qkvMs, kb.oMs, kb.mlpGateUpMs, kb.mlpDownMs, kb.lmHeadMs, kb.normMs,
+				gpuNoLM, wallNoLM, proj52, float64(B)*1000.0/proj52, gbps)
+		}
+	}
+	e.setB8Mode(0)
+
+	// Parity check with gemv forced across B=2, 3, 4, 6, 7, 8 (maxAbsErr <= 0.15 vs scalar ref).
+	names := []string{"Q", "K", "V", "Gate", "O", "GateUpSwiGLU", "MLPDown"}
+	e.setB8Mode(1)
+	for _, B := range []int{2, 3, 4, 6, 7, 8} {
+		errs, err := e.checkBatchParity(B, int64(5000+B))
+		if err != nil {
+			t.Fatalf("gemv parity B=%d: %v", B, err)
+		}
+		var worst float32
+		for i, v := range errs {
+			if v > worst {
+				worst = v
+			}
+			if v > 0.15 {
+				t.Errorf("GEMV_PARITY B=%d %s maxAbsErr=%.5f > 0.15", B, names[i], v)
+			}
+		}
+		t.Logf("GEMV_PARITY B=%d: Q=%.4f K=%.4f V=%.4f Gate=%.4f O=%.4f GU=%.4f Down=%.4f (worst=%.4f)",
+			B, errs[0], errs[1], errs[2], errs[3], errs[4], errs[5], errs[6], worst)
+	}
+	e.setB8Mode(0)
 }

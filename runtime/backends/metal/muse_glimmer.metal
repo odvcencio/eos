@@ -3895,3 +3895,779 @@ kernel void glimmer_metal_gqa_decode_merge_gate_slots(
     out[qOff] = res;
     if (writeH != 0) outH[qOff] = half(res);
 }
+
+// =============================================================================
+// Zero-sW, zero-loop-barrier register-tiled SIMD NVFP4 GEMV kernels for B=2..8.
+// Uses packed uint2 weights + 16B uint4 (half8) activation loads + FP32 acc.
+// Only TG memory is sLut[256] (1 KiB) loaded once before the K-loop.
+// =============================================================================
+
+template <uint EXACT_B>
+inline void glimmer_nvfp4_gemv_bN_u2_1row_h(
+    device const uchar* wCodes, device const uchar* wScales, float wGlobalScale,
+    device const half* x, threadgroup const half2* sLut,
+    uint row, uint cols, uint lane, thread float* outB
+) {
+    uint groups = cols >> 4;
+    uint cols8 = cols >> 3;
+    device const uchar* rowC = wCodes + (ulong)row * (cols >> 1);
+    device const uchar* rowS = wScales + (ulong)row * groups;
+    device const uint4* x8 = reinterpret_cast<device const uint4*>(x);
+
+    float acc[EXACT_B];
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) acc[b] = 0.0f;
+    for (uint g = lane; g < groups; g += 32u) {
+        uint2 c = *reinterpret_cast<device const uint2*>(rowC + (g << 3));
+        half sc = glimmer_decode_ue4m3_h(rowS[g]);
+        uint b8 = g << 1;
+        {
+            half4 a0 = half4(sLut[c.x & 255u], sLut[(c.x >> 8) & 255u]);
+            half4 a1 = half4(sLut[(c.x >> 16) & 255u], sLut[c.x >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8];
+                acc[b] += float((dot(a0, as_type<half4>(v.xy)) + dot(a1, as_type<half4>(v.zw))) * sc);
+            }
+        }
+        {
+            half4 a2 = half4(sLut[c.y & 255u], sLut[(c.y >> 8) & 255u]);
+            half4 a3 = half4(sLut[(c.y >> 16) & 255u], sLut[c.y >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8 + 1u];
+                acc[b] += float((dot(a2, as_type<half4>(v.xy)) + dot(a3, as_type<half4>(v.zw))) * sc);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) outB[b] = simd_sum(acc[b]) * wGlobalScale;
+}
+
+template <uint EXACT_B>
+inline void glimmer_nvfp4_gemv_bN_u2_2row_h(
+    device const uchar* wCodes, device const uchar* wScales, float wGlobalScale,
+    device const half* x, threadgroup const half2* sLut,
+    uint row0, uint row1, uint cols, uint lane,
+    thread float* outB0, thread float* outB1
+) {
+    uint groups = cols >> 4;
+    uint cs = cols >> 1;
+    uint cols8 = cols >> 3;
+    device const uchar* rC0 = wCodes + (ulong)row0 * cs;
+    device const uchar* rS0 = wScales + (ulong)row0 * groups;
+    device const uchar* rC1 = wCodes + (ulong)row1 * cs;
+    device const uchar* rS1 = wScales + (ulong)row1 * groups;
+    device const uint4* x8 = reinterpret_cast<device const uint4*>(x);
+
+    float f0[EXACT_B], f1[EXACT_B];
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) { f0[b] = 0.0f; f1[b] = 0.0f; }
+    for (uint g = lane; g < groups; g += 32u) {
+        uint2 c0 = *reinterpret_cast<device const uint2*>(rC0 + (g << 3));
+        uint2 c1 = *reinterpret_cast<device const uint2*>(rC1 + (g << 3));
+        half sc0 = glimmer_decode_ue4m3_h(rS0[g]);
+        half sc1 = glimmer_decode_ue4m3_h(rS1[g]);
+        uint b8 = g << 1;
+        {
+            half4 a00 = half4(sLut[c0.x & 255u], sLut[(c0.x >> 8) & 255u]);
+            half4 a01 = half4(sLut[(c0.x >> 16) & 255u], sLut[c0.x >> 24]);
+            half4 a10 = half4(sLut[c1.x & 255u], sLut[(c1.x >> 8) & 255u]);
+            half4 a11 = half4(sLut[(c1.x >> 16) & 255u], sLut[c1.x >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8];
+                half4 x0 = as_type<half4>(v.xy);
+                half4 x1 = as_type<half4>(v.zw);
+                f0[b] += float((dot(a00, x0) + dot(a01, x1)) * sc0);
+                f1[b] += float((dot(a10, x0) + dot(a11, x1)) * sc1);
+            }
+        }
+        {
+            half4 a02 = half4(sLut[c0.y & 255u], sLut[(c0.y >> 8) & 255u]);
+            half4 a03 = half4(sLut[(c0.y >> 16) & 255u], sLut[c0.y >> 24]);
+            half4 a12 = half4(sLut[c1.y & 255u], sLut[(c1.y >> 8) & 255u]);
+            half4 a13 = half4(sLut[(c1.y >> 16) & 255u], sLut[c1.y >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8 + 1u];
+                half4 x2 = as_type<half4>(v.xy);
+                half4 x3 = as_type<half4>(v.zw);
+                f0[b] += float((dot(a02, x2) + dot(a03, x3)) * sc0);
+                f1[b] += float((dot(a12, x2) + dot(a13, x3)) * sc1);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) {
+        outB0[b] = simd_sum(f0[b]) * wGlobalScale;
+        outB1[b] = simd_sum(f1[b]) * wGlobalScale;
+    }
+}
+
+template <uint EXACT_B>
+inline void glimmer_nvfp4_gemv_bN_u2_4row_h(
+    device const uchar* wCodes, device const uchar* wScales, float wGlobalScale,
+    device const half* x, threadgroup const half2* sLut,
+    uint row0, uint cols, uint lane,
+    thread float* outB0, thread float* outB1, thread float* outB2, thread float* outB3
+) {
+    uint groups = cols >> 4;
+    uint cs = cols >> 1;
+    uint cols8 = cols >> 3;
+    device const uchar* rC0 = wCodes + (ulong)row0 * cs;
+    device const uchar* rS0 = wScales + (ulong)row0 * groups;
+    device const uchar* rC1 = rC0 + cs; device const uchar* rS1 = rS0 + groups;
+    device const uchar* rC2 = rC1 + cs; device const uchar* rS2 = rS1 + groups;
+    device const uchar* rC3 = rC2 + cs; device const uchar* rS3 = rS2 + groups;
+    device const uint4* x8 = reinterpret_cast<device const uint4*>(x);
+
+    float f0[EXACT_B], f1[EXACT_B], f2[EXACT_B], f3[EXACT_B];
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) { f0[b] = 0.0f; f1[b] = 0.0f; f2[b] = 0.0f; f3[b] = 0.0f; }
+    for (uint g = lane; g < groups; g += 32u) {
+        uint2 c0 = *reinterpret_cast<device const uint2*>(rC0 + (g << 3));
+        uint2 c1 = *reinterpret_cast<device const uint2*>(rC1 + (g << 3));
+        uint2 c2 = *reinterpret_cast<device const uint2*>(rC2 + (g << 3));
+        uint2 c3 = *reinterpret_cast<device const uint2*>(rC3 + (g << 3));
+        half sc0 = glimmer_decode_ue4m3_h(rS0[g]);
+        half sc1 = glimmer_decode_ue4m3_h(rS1[g]);
+        half sc2 = glimmer_decode_ue4m3_h(rS2[g]);
+        half sc3 = glimmer_decode_ue4m3_h(rS3[g]);
+        uint b8 = g << 1;
+        {
+            half4 a00 = half4(sLut[c0.x & 255u], sLut[(c0.x >> 8) & 255u]);
+            half4 a01 = half4(sLut[(c0.x >> 16) & 255u], sLut[c0.x >> 24]);
+            half4 a10 = half4(sLut[c1.x & 255u], sLut[(c1.x >> 8) & 255u]);
+            half4 a11 = half4(sLut[(c1.x >> 16) & 255u], sLut[c1.x >> 24]);
+            half4 a20 = half4(sLut[c2.x & 255u], sLut[(c2.x >> 8) & 255u]);
+            half4 a21 = half4(sLut[(c2.x >> 16) & 255u], sLut[c2.x >> 24]);
+            half4 a30 = half4(sLut[c3.x & 255u], sLut[(c3.x >> 8) & 255u]);
+            half4 a31 = half4(sLut[(c3.x >> 16) & 255u], sLut[c3.x >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8];
+                half4 x0 = as_type<half4>(v.xy);
+                half4 x1 = as_type<half4>(v.zw);
+                f0[b] += float((dot(a00, x0) + dot(a01, x1)) * sc0);
+                f1[b] += float((dot(a10, x0) + dot(a11, x1)) * sc1);
+                f2[b] += float((dot(a20, x0) + dot(a21, x1)) * sc2);
+                f3[b] += float((dot(a30, x0) + dot(a31, x1)) * sc3);
+            }
+        }
+        {
+            half4 a02 = half4(sLut[c0.y & 255u], sLut[(c0.y >> 8) & 255u]);
+            half4 a03 = half4(sLut[(c0.y >> 16) & 255u], sLut[c0.y >> 24]);
+            half4 a12 = half4(sLut[c1.y & 255u], sLut[(c1.y >> 8) & 255u]);
+            half4 a13 = half4(sLut[(c1.y >> 16) & 255u], sLut[c1.y >> 24]);
+            half4 a22 = half4(sLut[c2.y & 255u], sLut[(c2.y >> 8) & 255u]);
+            half4 a23 = half4(sLut[(c2.y >> 16) & 255u], sLut[c2.y >> 24]);
+            half4 a32 = half4(sLut[c3.y & 255u], sLut[(c3.y >> 8) & 255u]);
+            half4 a33 = half4(sLut[(c3.y >> 16) & 255u], sLut[c3.y >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8 + 1u];
+                half4 x2 = as_type<half4>(v.xy);
+                half4 x3 = as_type<half4>(v.zw);
+                f0[b] += float((dot(a02, x2) + dot(a03, x3)) * sc0);
+                f1[b] += float((dot(a12, x2) + dot(a13, x3)) * sc1);
+                f2[b] += float((dot(a22, x2) + dot(a23, x3)) * sc2);
+                f3[b] += float((dot(a32, x2) + dot(a33, x3)) * sc3);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) {
+        outB0[b] = simd_sum(f0[b]) * wGlobalScale;
+        outB1[b] = simd_sum(f1[b]) * wGlobalScale;
+        outB2[b] = simd_sum(f2[b]) * wGlobalScale;
+        outB3[b] = simd_sum(f3[b]) * wGlobalScale;
+    }
+}
+
+template <uint EXACT_B>
+inline void glimmer_nvfp4_gu_bN_u2_1row_h(
+    device const uchar* gC, device const uchar* gS, float gScale,
+    device const uchar* uC, device const uchar* uS, float uScale,
+    device const half* x, device float* out, device half* outH, int writeH,
+    threadgroup const half2* sLut, uint row, uint inter, uint cols, uint lane
+) {
+    uint groups = cols >> 4;
+    uint cols8 = cols >> 3;
+    ulong cOff = (ulong)row * (cols >> 1), sOff = (ulong)row * groups;
+    device const uchar* grC = gC + cOff; device const uchar* grS = gS + sOff;
+    device const uchar* urC = uC + cOff; device const uchar* urS = uS + sOff;
+    device const uint4* x8 = reinterpret_cast<device const uint4*>(x);
+
+    float fg[EXACT_B], fu[EXACT_B];
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) { fg[b] = 0.0f; fu[b] = 0.0f; }
+    for (uint g = lane; g < groups; g += 32u) {
+        uint2 cg = *reinterpret_cast<device const uint2*>(grC + (g << 3));
+        uint2 cu = *reinterpret_cast<device const uint2*>(urC + (g << 3));
+        half sg = glimmer_decode_ue4m3_h(grS[g]);
+        half su = glimmer_decode_ue4m3_h(urS[g]);
+        uint b8 = g << 1;
+        {
+            half4 g0 = half4(sLut[cg.x & 255u], sLut[(cg.x >> 8) & 255u]);
+            half4 g1 = half4(sLut[(cg.x >> 16) & 255u], sLut[cg.x >> 24]);
+            half4 u0 = half4(sLut[cu.x & 255u], sLut[(cu.x >> 8) & 255u]);
+            half4 u1 = half4(sLut[(cu.x >> 16) & 255u], sLut[cu.x >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8];
+                half4 x0 = as_type<half4>(v.xy);
+                half4 x1 = as_type<half4>(v.zw);
+                fg[b] += float((dot(g0, x0) + dot(g1, x1)) * sg);
+                fu[b] += float((dot(u0, x0) + dot(u1, x1)) * su);
+            }
+        }
+        {
+            half4 g2 = half4(sLut[cg.y & 255u], sLut[(cg.y >> 8) & 255u]);
+            half4 g3 = half4(sLut[(cg.y >> 16) & 255u], sLut[cg.y >> 24]);
+            half4 u2 = half4(sLut[cu.y & 255u], sLut[(cu.y >> 8) & 255u]);
+            half4 u3 = half4(sLut[(cu.y >> 16) & 255u], sLut[cu.y >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8 + 1u];
+                half4 x2 = as_type<half4>(v.xy);
+                half4 x3 = as_type<half4>(v.zw);
+                fg[b] += float((dot(g2, x2) + dot(g3, x3)) * sg);
+                fu[b] += float((dot(u2, x2) + dot(u3, x3)) * su);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) {
+        float gs = simd_sum(fg[b]) * gScale;
+        float us = simd_sum(fu[b]) * uScale;
+        if (lane == 0u) {
+            float o = (gs / (1.0f + exp(-gs))) * us;
+            ulong idx = (ulong)b * inter + row;
+            out[idx] = o;
+            if (writeH != 0) outH[idx] = half(o);
+        }
+    }
+}
+
+template <uint EXACT_B>
+inline void glimmer_nvfp4_gu_bN_u2_2row_h(
+    device const uchar* gC, device const uchar* gS, float gScale,
+    device const uchar* uC, device const uchar* uS, float uScale,
+    device const half* x, device float* out, device half* outH, int writeH,
+    threadgroup const half2* sLut, uint row0, uint row1, uint inter, uint cols, uint lane
+) {
+    uint groups = cols >> 4;
+    uint cs = cols >> 1;
+    uint cols8 = cols >> 3;
+    ulong cOff0 = (ulong)row0 * cs, sOff0 = (ulong)row0 * groups;
+    ulong cOff1 = (ulong)row1 * cs, sOff1 = (ulong)row1 * groups;
+    device const uchar* grC0 = gC + cOff0; device const uchar* grS0 = gS + sOff0;
+    device const uchar* urC0 = uC + cOff0; device const uchar* urS0 = uS + sOff0;
+    device const uchar* grC1 = gC + cOff1; device const uchar* grS1 = gS + sOff1;
+    device const uchar* urC1 = uC + cOff1; device const uchar* urS1 = uS + sOff1;
+    device const uint4* x8 = reinterpret_cast<device const uint4*>(x);
+
+    float fg0[EXACT_B], fu0[EXACT_B], fg1[EXACT_B], fu1[EXACT_B];
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) { fg0[b] = 0.0f; fu0[b] = 0.0f; fg1[b] = 0.0f; fu1[b] = 0.0f; }
+    for (uint g = lane; g < groups; g += 32u) {
+        uint2 cg0 = *reinterpret_cast<device const uint2*>(grC0 + (g << 3));
+        uint2 cu0 = *reinterpret_cast<device const uint2*>(urC0 + (g << 3));
+        uint2 cg1 = *reinterpret_cast<device const uint2*>(grC1 + (g << 3));
+        uint2 cu1 = *reinterpret_cast<device const uint2*>(urC1 + (g << 3));
+        half sg0 = glimmer_decode_ue4m3_h(grS0[g]);
+        half su0 = glimmer_decode_ue4m3_h(urS0[g]);
+        half sg1 = glimmer_decode_ue4m3_h(grS1[g]);
+        half su1 = glimmer_decode_ue4m3_h(urS1[g]);
+        uint b8 = g << 1;
+        {
+            half4 g00 = half4(sLut[cg0.x & 255u], sLut[(cg0.x >> 8) & 255u]);
+            half4 g01 = half4(sLut[(cg0.x >> 16) & 255u], sLut[cg0.x >> 24]);
+            half4 u00 = half4(sLut[cu0.x & 255u], sLut[(cu0.x >> 8) & 255u]);
+            half4 u01 = half4(sLut[(cu0.x >> 16) & 255u], sLut[cu0.x >> 24]);
+            half4 g10 = half4(sLut[cg1.x & 255u], sLut[(cg1.x >> 8) & 255u]);
+            half4 g11 = half4(sLut[(cg1.x >> 16) & 255u], sLut[cg1.x >> 24]);
+            half4 u10 = half4(sLut[cu1.x & 255u], sLut[(cu1.x >> 8) & 255u]);
+            half4 u11 = half4(sLut[(cu1.x >> 16) & 255u], sLut[cu1.x >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8];
+                half4 x0 = as_type<half4>(v.xy);
+                half4 x1 = as_type<half4>(v.zw);
+                fg0[b] += float((dot(g00, x0) + dot(g01, x1)) * sg0);
+                fu0[b] += float((dot(u00, x0) + dot(u01, x1)) * su0);
+                fg1[b] += float((dot(g10, x0) + dot(g11, x1)) * sg1);
+                fu1[b] += float((dot(u10, x0) + dot(u11, x1)) * su1);
+            }
+        }
+        {
+            half4 g02 = half4(sLut[cg0.y & 255u], sLut[(cg0.y >> 8) & 255u]);
+            half4 g03 = half4(sLut[(cg0.y >> 16) & 255u], sLut[cg0.y >> 24]);
+            half4 u02 = half4(sLut[cu0.y & 255u], sLut[(cu0.y >> 8) & 255u]);
+            half4 u03 = half4(sLut[(cu0.y >> 16) & 255u], sLut[cu0.y >> 24]);
+            half4 g12 = half4(sLut[cg1.y & 255u], sLut[(cg1.y >> 8) & 255u]);
+            half4 g13 = half4(sLut[(cg1.y >> 16) & 255u], sLut[cg1.y >> 24]);
+            half4 u12 = half4(sLut[cu1.y & 255u], sLut[(cu1.y >> 8) & 255u]);
+            half4 u13 = half4(sLut[(cu1.y >> 16) & 255u], sLut[cu1.y >> 24]);
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                uint4 v = x8[(ulong)b * cols8 + b8 + 1u];
+                half4 x2 = as_type<half4>(v.xy);
+                half4 x3 = as_type<half4>(v.zw);
+                fg0[b] += float((dot(g02, x2) + dot(g03, x3)) * sg0);
+                fu0[b] += float((dot(u02, x2) + dot(u03, x3)) * su0);
+                fg1[b] += float((dot(g12, x2) + dot(g13, x3)) * sg1);
+                fu1[b] += float((dot(u12, x2) + dot(u13, x3)) * su1);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) {
+        float gs0 = simd_sum(fg0[b]) * gScale;
+        float us0 = simd_sum(fu0[b]) * uScale;
+        float gs1 = simd_sum(fg1[b]) * gScale;
+        float us1 = simd_sum(fu1[b]) * uScale;
+        if (lane == 0u) {
+            float o0 = (gs0 / (1.0f + exp(-gs0))) * us0;
+            float o1 = (gs1 / (1.0f + exp(-gs1))) * us1;
+            ulong idx0 = (ulong)b * inter + row0;
+            ulong idx1 = (ulong)b * inter + row1;
+            out[idx0] = o0; out[idx1] = o1;
+            if (writeH != 0) { outH[idx0] = half(o0); outH[idx1] = half(o1); }
+        }
+    }
+}
+
+template <uint EXACT_B>
+inline void glimmer_gemm_bN_u2_2r_impl(
+    device const uchar* wCodes, device const uchar* wScales, float wGlobalScale,
+    device const half* x, device float* out, uint ru, uint cols,
+    threadgroup const half2* sLut, uint tg, uint sg, uint nSG, uint lane
+) {
+    uint r0 = (tg * nSG + sg) << 1;
+    if (r0 >= ru) return;
+    if (r0 + 1u < ru) {
+        float o0[EXACT_B], o1[EXACT_B];
+        glimmer_nvfp4_gemv_bN_u2_2row_h<EXACT_B>(wCodes, wScales, wGlobalScale, x, sLut, r0, r0 + 1u, cols, lane, o0, o1);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) { out[(ulong)b * ru + r0] = o0[b]; out[(ulong)b * ru + r0 + 1u] = o1[b]; }
+        }
+    } else {
+        float o0[EXACT_B];
+        glimmer_nvfp4_gemv_bN_u2_1row_h<EXACT_B>(wCodes, wScales, wGlobalScale, x, sLut, r0, cols, lane, o0);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) out[(ulong)b * ru + r0] = o0[b];
+        }
+    }
+}
+
+template <uint EXACT_B>
+inline void glimmer_gemm_bN_u2_4r_impl(
+    device const uchar* wCodes, device const uchar* wScales, float wGlobalScale,
+    device const half* x, device float* out, uint ru, uint cols,
+    threadgroup const half2* sLut, uint tg, uint sg, uint nSG, uint lane
+) {
+    uint r0 = (tg * nSG + sg) << 2;
+    if (r0 >= ru) return;
+    if (r0 + 3u < ru) {
+        float o0[EXACT_B], o1[EXACT_B], o2[EXACT_B], o3[EXACT_B];
+        glimmer_nvfp4_gemv_bN_u2_4row_h<EXACT_B>(wCodes, wScales, wGlobalScale, x, sLut, r0, cols, lane, o0, o1, o2, o3);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                ulong off = (ulong)b * ru + r0;
+                out[off] = o0[b]; out[off + 1u] = o1[b]; out[off + 2u] = o2[b]; out[off + 3u] = o3[b];
+            }
+        }
+        return;
+    }
+    for (uint rr = r0; rr < ru && rr < r0 + 4u; ++rr) {
+        float o0[EXACT_B];
+        glimmer_nvfp4_gemv_bN_u2_1row_h<EXACT_B>(wCodes, wScales, wGlobalScale, x, sLut, rr, cols, lane, o0);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) out[(ulong)b * ru + rr] = o0[b];
+        }
+    }
+}
+
+template <uint EXACT_B>
+inline void glimmer_qkv_bN_u2_2r_impl(
+    device const uchar* qC, device const uchar* qS, float qScale,
+    device const uchar* kC, device const uchar* kS, float kScale,
+    device const uchar* vC, device const uchar* vS, float vScale,
+    device const uchar* gC, device const uchar* gS, float gScale,
+    device const half* x,
+    device float* outQ, device float* outK, device float* outV, device float* outGate,
+    uint qd, uint kvd, uint cols,
+    threadgroup const half2* sLut, uint tg, uint sg, uint nSG, uint lane
+) {
+    uint total = 2u * qd + 2u * kvd;
+    uint gid0 = (tg * nSG + sg) << 1;
+    if (gid0 >= total) return;
+    device const uchar* wC0; device const uchar* wS0; float ws0; device float* dst0; uint row0, limit0;
+    if (gid0 < qd) { wC0 = qC; wS0 = qS; ws0 = qScale; dst0 = outQ; row0 = gid0; limit0 = qd; }
+    else if (gid0 < qd + kvd) { wC0 = kC; wS0 = kS; ws0 = kScale; dst0 = outK; row0 = gid0 - qd; limit0 = kvd; }
+    else if (gid0 < qd + 2u * kvd) { wC0 = vC; wS0 = vS; ws0 = vScale; dst0 = outV; row0 = gid0 - (qd + kvd); limit0 = kvd; }
+    else { wC0 = gC; wS0 = gS; ws0 = gScale; dst0 = outGate; row0 = gid0 - (qd + 2u * kvd); limit0 = qd; }
+    if (row0 + 1u < limit0) {
+        float o0[EXACT_B], o1[EXACT_B];
+        glimmer_nvfp4_gemv_bN_u2_2row_h<EXACT_B>(wC0, wS0, ws0, x, sLut, row0, row0 + 1u, cols, lane, o0, o1);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) { dst0[(ulong)b * limit0 + row0] = o0[b]; dst0[(ulong)b * limit0 + row0 + 1u] = o1[b]; }
+        }
+        return;
+    }
+    float o0[EXACT_B];
+    glimmer_nvfp4_gemv_bN_u2_1row_h<EXACT_B>(wC0, wS0, ws0, x, sLut, row0, cols, lane, o0);
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint b = 0u; b < EXACT_B; ++b) dst0[(ulong)b * limit0 + row0] = o0[b];
+    }
+    uint gid1 = gid0 + 1u;
+    if (gid1 < total) {
+        device const uchar* wC1; device const uchar* wS1; float ws1; device float* dst1; uint row1, limit1;
+        if (gid1 < qd) { wC1 = qC; wS1 = qS; ws1 = qScale; dst1 = outQ; row1 = gid1; limit1 = qd; }
+        else if (gid1 < qd + kvd) { wC1 = kC; wS1 = kS; ws1 = kScale; dst1 = outK; row1 = gid1 - qd; limit1 = kvd; }
+        else if (gid1 < qd + 2u * kvd) { wC1 = vC; wS1 = vS; ws1 = vScale; dst1 = outV; row1 = gid1 - (qd + kvd); limit1 = kvd; }
+        else { wC1 = gC; wS1 = gS; ws1 = gScale; dst1 = outGate; row1 = gid1 - (qd + 2u * kvd); limit1 = qd; }
+        float o1[EXACT_B];
+        glimmer_nvfp4_gemv_bN_u2_1row_h<EXACT_B>(wC1, wS1, ws1, x, sLut, row1, cols, lane, o1);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) dst1[(ulong)b * limit1 + row1] = o1[b];
+        }
+    }
+}
+
+template <uint EXACT_B>
+inline void glimmer_qkv_bN_u2_4r_impl(
+    device const uchar* qC, device const uchar* qS, float qScale,
+    device const uchar* kC, device const uchar* kS, float kScale,
+    device const uchar* vC, device const uchar* vS, float vScale,
+    device const uchar* gC, device const uchar* gS, float gScale,
+    device const half* x,
+    device float* outQ, device float* outK, device float* outV, device float* outGate,
+    uint qd, uint kvd, uint cols,
+    threadgroup const half2* sLut, uint tg, uint sg, uint nSG, uint lane
+) {
+    uint total = 2u * qd + 2u * kvd;
+    uint gid0 = (tg * nSG + sg) << 2;
+    if (gid0 >= total) return;
+    device const uchar* wC0; device const uchar* wS0; float ws0; device float* dst0; uint row0, limit0;
+    if (gid0 < qd) { wC0 = qC; wS0 = qS; ws0 = qScale; dst0 = outQ; row0 = gid0; limit0 = qd; }
+    else if (gid0 < qd + kvd) { wC0 = kC; wS0 = kS; ws0 = kScale; dst0 = outK; row0 = gid0 - qd; limit0 = kvd; }
+    else if (gid0 < qd + 2u * kvd) { wC0 = vC; wS0 = vS; ws0 = vScale; dst0 = outV; row0 = gid0 - (qd + kvd); limit0 = kvd; }
+    else { wC0 = gC; wS0 = gS; ws0 = gScale; dst0 = outGate; row0 = gid0 - (qd + 2u * kvd); limit0 = qd; }
+    if (row0 + 3u < limit0) {
+        float o0[EXACT_B], o1[EXACT_B], o2[EXACT_B], o3[EXACT_B];
+        glimmer_nvfp4_gemv_bN_u2_4row_h<EXACT_B>(wC0, wS0, ws0, x, sLut, row0, cols, lane, o0, o1, o2, o3);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) {
+                ulong off = (ulong)b * limit0 + row0;
+                dst0[off] = o0[b]; dst0[off + 1u] = o1[b]; dst0[off + 2u] = o2[b]; dst0[off + 3u] = o3[b];
+            }
+        }
+        return;
+    }
+    for (uint k = 0u; k < 4u; ++k) {
+        uint gid = gid0 + k;
+        if (gid >= total) break;
+        device const uchar* wC; device const uchar* wS; float ws; device float* dst; uint row, limit;
+        if (gid < qd) { wC = qC; wS = qS; ws = qScale; dst = outQ; row = gid; limit = qd; }
+        else if (gid < qd + kvd) { wC = kC; wS = kS; ws = kScale; dst = outK; row = gid - qd; limit = kvd; }
+        else if (gid < qd + 2u * kvd) { wC = vC; wS = vS; ws = vScale; dst = outV; row = gid - (qd + kvd); limit = kvd; }
+        else { wC = gC; wS = gS; ws = gScale; dst = outGate; row = gid - (qd + 2u * kvd); limit = qd; }
+        float o0[EXACT_B];
+        glimmer_nvfp4_gemv_bN_u2_1row_h<EXACT_B>(wC, wS, ws, x, sLut, row, cols, lane, o0);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint b = 0u; b < EXACT_B; ++b) dst[(ulong)b * limit + row] = o0[b];
+        }
+    }
+}
+
+template <uint EXACT_B>
+inline void glimmer_gu_bN_u2_2r_impl(
+    device const uchar* gC, device const uchar* gS, float gScale,
+    device const uchar* uC, device const uchar* uS, float uScale,
+    device const half* x, device float* out, device half* outH, int writeH,
+    uint iu, uint cols, threadgroup const half2* sLut, uint tg, uint sg, uint nSG, uint lane
+) {
+    uint r0 = (tg * nSG + sg) << 1;
+    if (r0 >= iu) return;
+    if (r0 + 1u < iu) glimmer_nvfp4_gu_bN_u2_2row_h<EXACT_B>(gC, gS, gScale, uC, uS, uScale, x, out, outH, writeH, sLut, r0, r0 + 1u, iu, cols, lane);
+    else glimmer_nvfp4_gu_bN_u2_1row_h<EXACT_B>(gC, gS, gScale, uC, uS, uScale, x, out, outH, writeH, sLut, r0, iu, cols, lane);
+}
+
+template <uint EXACT_B>
+inline void glimmer_lmhead_bN_u2_2r_impl(
+    device const uchar* wCodes, device const uchar* wScales, float wGlobalScale,
+    device const half* x, uint vu, uint cols,
+    device float* blockBestVal, device int* blockBestIdx,
+    threadgroup const half2* sLut, threadgroup float sBestV[8][8], threadgroup int sBestI[8][8],
+    uint tg, uint ntg, uint sg, uint nSG, uint lane
+) {
+    float bv[EXACT_B]; int bi[EXACT_B];
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) { bv[b] = -1e30f; bi[b] = 0x7fffffff; }
+    uint stride = (ntg * nSG) << 1;
+    for (uint r0 = (tg * nSG + sg) << 1; r0 < vu; r0 += stride) {
+        if (r0 + 1u < vu) {
+            float o0[EXACT_B], o1[EXACT_B];
+            glimmer_nvfp4_gemv_bN_u2_2row_h<EXACT_B>(wCodes, wScales, wGlobalScale, x, sLut, r0, r0 + 1u, cols, lane, o0, o1);
+            if (lane == 0u) {
+                #pragma unroll
+                for (uint b = 0u; b < EXACT_B; ++b) {
+                    if (o0[b] > bv[b] || (o0[b] == bv[b] && int(r0) < bi[b])) { bv[b] = o0[b]; bi[b] = int(r0); }
+                    if (o1[b] > bv[b] || (o1[b] == bv[b] && int(r0 + 1u) < bi[b])) { bv[b] = o1[b]; bi[b] = int(r0 + 1u); }
+                }
+            }
+        } else {
+            float o0[EXACT_B];
+            glimmer_nvfp4_gemv_bN_u2_1row_h<EXACT_B>(wCodes, wScales, wGlobalScale, x, sLut, r0, cols, lane, o0);
+            if (lane == 0u) {
+                #pragma unroll
+                for (uint b = 0u; b < EXACT_B; ++b) {
+                    if (o0[b] > bv[b] || (o0[b] == bv[b] && int(r0) < bi[b])) { bv[b] = o0[b]; bi[b] = int(r0); }
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint b = 0u; b < EXACT_B; ++b) { sBestV[sg][b] = bv[b]; sBestI[sg][b] = bi[b]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < EXACT_B) {
+        float fv = sBestV[0][lane]; int fi = sBestI[0][lane];
+        for (uint s = 1u; s < nSG; ++s) {
+            float rv = sBestV[s][lane]; int ri = sBestI[s][lane];
+            if (rv > fv || (rv == fv && ri < fi)) { fv = rv; fi = ri; }
+        }
+        ulong outOff = (ulong)lane * ntg + tg;
+        blockBestVal[outOff] = fv;
+        blockBestIdx[outOff] = fi;
+    }
+}
+
+template <uint EXACT_B>
+inline void glimmer_lmhead_bN_u2_4r_impl(
+    device const uchar* wCodes, device const uchar* wScales, float wGlobalScale,
+    device const half* x, uint vu, uint cols,
+    device float* blockBestVal, device int* blockBestIdx,
+    threadgroup const half2* sLut, threadgroup float sBestV[8][8], threadgroup int sBestI[8][8],
+    uint tg, uint ntg, uint sg, uint nSG, uint lane
+) {
+    float bv[EXACT_B]; int bi[EXACT_B];
+    #pragma unroll
+    for (uint b = 0u; b < EXACT_B; ++b) { bv[b] = -1e30f; bi[b] = 0x7fffffff; }
+    uint stride = (ntg * nSG) << 2;
+    for (uint r0 = (tg * nSG + sg) << 2; r0 < vu; r0 += stride) {
+        if (r0 + 3u < vu) {
+            float o0[EXACT_B], o1[EXACT_B], o2[EXACT_B], o3[EXACT_B];
+            glimmer_nvfp4_gemv_bN_u2_4row_h<EXACT_B>(wCodes, wScales, wGlobalScale, x, sLut, r0, cols, lane, o0, o1, o2, o3);
+            if (lane == 0u) {
+                #pragma unroll
+                for (uint b = 0u; b < EXACT_B; ++b) {
+                    if (o0[b] > bv[b] || (o0[b] == bv[b] && int(r0) < bi[b])) { bv[b] = o0[b]; bi[b] = int(r0); }
+                    if (o1[b] > bv[b] || (o1[b] == bv[b] && int(r0 + 1u) < bi[b])) { bv[b] = o1[b]; bi[b] = int(r0 + 1u); }
+                    if (o2[b] > bv[b] || (o2[b] == bv[b] && int(r0 + 2u) < bi[b])) { bv[b] = o2[b]; bi[b] = int(r0 + 2u); }
+                    if (o3[b] > bv[b] || (o3[b] == bv[b] && int(r0 + 3u) < bi[b])) { bv[b] = o3[b]; bi[b] = int(r0 + 3u); }
+                }
+            }
+        } else {
+            for (uint rr = r0; rr < vu; ++rr) {
+                float o0[EXACT_B];
+                glimmer_nvfp4_gemv_bN_u2_1row_h<EXACT_B>(wCodes, wScales, wGlobalScale, x, sLut, rr, cols, lane, o0);
+                if (lane == 0u) {
+                    #pragma unroll
+                    for (uint b = 0u; b < EXACT_B; ++b) {
+                        if (o0[b] > bv[b] || (o0[b] == bv[b] && int(rr) < bi[b])) { bv[b] = o0[b]; bi[b] = int(rr); }
+                    }
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint b = 0u; b < EXACT_B; ++b) { sBestV[sg][b] = bv[b]; sBestI[sg][b] = bi[b]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < EXACT_B) {
+        float fv = sBestV[0][lane]; int fi = sBestI[0][lane];
+        for (uint s = 1u; s < nSG; ++s) {
+            float rv = sBestV[s][lane]; int ri = sBestI[s][lane];
+            if (rv > fv || (rv == fv && ri < fi)) { fv = rv; fi = ri; }
+        }
+        ulong outOff = (ulong)lane * ntg + tg;
+        blockBestVal[outOff] = fv;
+        blockBestIdx[outOff] = fi;
+    }
+}
+
+// B=1..5 register-tiled 2-row/sg (16 rows/TG @ 8 warps).
+kernel void glimmer_metal_nvfp4_gemm_b4_gemv_h(
+    device const uchar* wCodes [[buffer(0)]], device const uchar* wScales [[buffer(1)]], constant float& wGlobalScale [[buffer(2)]],
+    device const half* x [[buffer(3)]], device float* out [[buffer(4)]],
+    constant int& rows [[buffer(5)]], constant int& cols [[buffer(6)]], constant int& B [[buffer(7)]], constant half2* lut256 [[buffer(8)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint nSG [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], uint tsize [[threads_per_threadgroup]]
+) {
+    threadgroup half2 sLut[256]; for (uint i = tid; i < 256u; i += tsize) sLut[i] = lut256[i]; threadgroup_barrier(mem_flags::mem_threadgroup);
+    switch (uint(B)) {
+        case 1u: glimmer_gemm_bN_u2_2r_impl<1u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 2u: glimmer_gemm_bN_u2_2r_impl<2u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 3u: glimmer_gemm_bN_u2_2r_impl<3u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 4u: glimmer_gemm_bN_u2_2r_impl<4u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        default: glimmer_gemm_bN_u2_2r_impl<5u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+    }
+}
+
+kernel void glimmer_metal_nvfp4_qkv_gate_b4_gemv_h(
+    device const uchar* qC [[buffer(0)]], device const uchar* qS [[buffer(1)]], constant float& qScale [[buffer(2)]],
+    device const uchar* kC [[buffer(3)]], device const uchar* kS [[buffer(4)]], constant float& kScale [[buffer(5)]],
+    device const uchar* vC [[buffer(6)]], device const uchar* vS [[buffer(7)]], constant float& vScale [[buffer(8)]],
+    device const uchar* gC [[buffer(9)]], device const uchar* gS [[buffer(10)]], constant float& gScale [[buffer(11)]],
+    device const half* x [[buffer(12)]], device float* outQ [[buffer(13)]], device float* outK [[buffer(14)]], device float* outV [[buffer(15)]], device float* outGate [[buffer(16)]],
+    constant int& qDim [[buffer(17)]], constant int& kvDim [[buffer(18)]], constant int& cols [[buffer(19)]], constant int& B [[buffer(20)]], constant half2* lut256 [[buffer(21)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint nSG [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], uint tsize [[threads_per_threadgroup]]
+) {
+    threadgroup half2 sLut[256]; for (uint i = tid; i < 256u; i += tsize) sLut[i] = lut256[i]; threadgroup_barrier(mem_flags::mem_threadgroup);
+    switch (uint(B)) {
+        case 1u: glimmer_qkv_bN_u2_2r_impl<1u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 2u: glimmer_qkv_bN_u2_2r_impl<2u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 3u: glimmer_qkv_bN_u2_2r_impl<3u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 4u: glimmer_qkv_bN_u2_2r_impl<4u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        default: glimmer_qkv_bN_u2_2r_impl<5u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+    }
+}
+
+kernel void glimmer_metal_nvfp4_gate_up_swiglu_b4_gemv_h(
+    device const uchar* gC [[buffer(0)]], device const uchar* gS [[buffer(1)]], constant float& gScale [[buffer(2)]],
+    device const uchar* uC [[buffer(3)]], device const uchar* uS [[buffer(4)]], constant float& uScale [[buffer(5)]],
+    device const half* x [[buffer(6)]], device float* out [[buffer(7)]],
+    constant int& inter [[buffer(8)]], constant int& cols [[buffer(9)]], constant int& B [[buffer(10)]],
+    constant half2* lut256 [[buffer(11)]], device half* outH [[buffer(12)]], constant int& writeH [[buffer(13)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint nSG [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], uint tsize [[threads_per_threadgroup]]
+) {
+    threadgroup half2 sLut[256]; for (uint i = tid; i < 256u; i += tsize) sLut[i] = lut256[i]; threadgroup_barrier(mem_flags::mem_threadgroup);
+    switch (uint(B)) {
+        case 1u: glimmer_gu_bN_u2_2r_impl<1u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 2u: glimmer_gu_bN_u2_2r_impl<2u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 3u: glimmer_gu_bN_u2_2r_impl<3u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 4u: glimmer_gu_bN_u2_2r_impl<4u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        default: glimmer_gu_bN_u2_2r_impl<5u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+    }
+}
+
+kernel void glimmer_metal_nvfp4_lmhead_argmax_b4_gemv_h(
+    device const uchar* wCodes [[buffer(0)]], device const uchar* wScales [[buffer(1)]], constant float& wGlobalScale [[buffer(2)]],
+    device const half* x [[buffer(3)]], constant int& vocab [[buffer(4)]], constant int& cols [[buffer(5)]], constant int& B [[buffer(6)]],
+    device float* blockBestVal [[buffer(7)]], device int* blockBestIdx [[buffer(8)]], constant half2* lut256 [[buffer(9)]],
+    uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint nSG [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], uint tsize [[threads_per_threadgroup]]
+) {
+    threadgroup half2 sLut[256]; threadgroup float sBestV[8][8]; threadgroup int sBestI[8][8];
+    for (uint i = tid; i < 256u; i += tsize) sLut[i] = lut256[i]; threadgroup_barrier(mem_flags::mem_threadgroup);
+    switch (uint(B)) {
+        case 1u: glimmer_lmhead_bN_u2_2r_impl<1u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        case 2u: glimmer_lmhead_bN_u2_2r_impl<2u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        case 3u: glimmer_lmhead_bN_u2_2r_impl<3u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        default: glimmer_lmhead_bN_u2_2r_impl<4u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+    }
+}
+
+// B=1..8 register-tiled 4-row/sg (32 rows/TG @ 8 warps) for GEMM/QKV/LMHead, 2-row/sg (4 matrices/sg) for GU.
+kernel void glimmer_metal_nvfp4_gemm_b8_gemv_h(
+    device const uchar* wCodes [[buffer(0)]], device const uchar* wScales [[buffer(1)]], constant float& wGlobalScale [[buffer(2)]],
+    device const half* x [[buffer(3)]], device float* out [[buffer(4)]],
+    constant int& rows [[buffer(5)]], constant int& cols [[buffer(6)]], constant int& B [[buffer(7)]], constant half2* lut256 [[buffer(8)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint nSG [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], uint tsize [[threads_per_threadgroup]]
+) {
+    threadgroup half2 sLut[256]; for (uint i = tid; i < 256u; i += tsize) sLut[i] = lut256[i]; threadgroup_barrier(mem_flags::mem_threadgroup);
+    switch (uint(B)) {
+        case 1u: glimmer_gemm_bN_u2_4r_impl<1u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 2u: glimmer_gemm_bN_u2_4r_impl<2u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 3u: glimmer_gemm_bN_u2_4r_impl<3u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 4u: glimmer_gemm_bN_u2_4r_impl<4u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 5u: glimmer_gemm_bN_u2_4r_impl<5u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 6u: glimmer_gemm_bN_u2_4r_impl<6u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 7u: glimmer_gemm_bN_u2_4r_impl<7u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+        default: glimmer_gemm_bN_u2_4r_impl<8u>(wCodes,wScales,wGlobalScale,x,out,uint(rows),uint(cols),sLut,tg,sg,nSG,lane); break;
+    }
+}
+
+kernel void glimmer_metal_nvfp4_qkv_gate_b8_gemv_h(
+    device const uchar* qC [[buffer(0)]], device const uchar* qS [[buffer(1)]], constant float& qScale [[buffer(2)]],
+    device const uchar* kC [[buffer(3)]], device const uchar* kS [[buffer(4)]], constant float& kScale [[buffer(5)]],
+    device const uchar* vC [[buffer(6)]], device const uchar* vS [[buffer(7)]], constant float& vScale [[buffer(8)]],
+    device const uchar* gC [[buffer(9)]], device const uchar* gS [[buffer(10)]], constant float& gScale [[buffer(11)]],
+    device const half* x [[buffer(12)]], device float* outQ [[buffer(13)]], device float* outK [[buffer(14)]], device float* outV [[buffer(15)]], device float* outGate [[buffer(16)]],
+    constant int& qDim [[buffer(17)]], constant int& kvDim [[buffer(18)]], constant int& cols [[buffer(19)]], constant int& B [[buffer(20)]], constant half2* lut256 [[buffer(21)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint nSG [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], uint tsize [[threads_per_threadgroup]]
+) {
+    threadgroup half2 sLut[256]; for (uint i = tid; i < 256u; i += tsize) sLut[i] = lut256[i]; threadgroup_barrier(mem_flags::mem_threadgroup);
+    switch (uint(B)) {
+        case 1u: glimmer_qkv_bN_u2_4r_impl<1u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 2u: glimmer_qkv_bN_u2_4r_impl<2u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 3u: glimmer_qkv_bN_u2_4r_impl<3u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 4u: glimmer_qkv_bN_u2_4r_impl<4u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 5u: glimmer_qkv_bN_u2_4r_impl<5u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 6u: glimmer_qkv_bN_u2_4r_impl<6u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 7u: glimmer_qkv_bN_u2_4r_impl<7u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+        default: glimmer_qkv_bN_u2_4r_impl<8u>(qC,qS,qScale,kC,kS,kScale,vC,vS,vScale,gC,gS,gScale,x,outQ,outK,outV,outGate,uint(qDim),uint(kvDim),uint(cols),sLut,tg,sg,nSG,lane); break;
+    }
+}
+
+kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_gemv_h(
+    device const uchar* gC [[buffer(0)]], device const uchar* gS [[buffer(1)]], constant float& gScale [[buffer(2)]],
+    device const uchar* uC [[buffer(3)]], device const uchar* uS [[buffer(4)]], constant float& uScale [[buffer(5)]],
+    device const half* x [[buffer(6)]], device float* out [[buffer(7)]],
+    constant int& inter [[buffer(8)]], constant int& cols [[buffer(9)]], constant int& B [[buffer(10)]],
+    constant half2* lut256 [[buffer(11)]], device half* outH [[buffer(12)]], constant int& writeH [[buffer(13)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint nSG [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], uint tsize [[threads_per_threadgroup]]
+) {
+    threadgroup half2 sLut[256]; for (uint i = tid; i < 256u; i += tsize) sLut[i] = lut256[i]; threadgroup_barrier(mem_flags::mem_threadgroup);
+    switch (uint(B)) {
+        case 1u: glimmer_gu_bN_u2_2r_impl<1u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 2u: glimmer_gu_bN_u2_2r_impl<2u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 3u: glimmer_gu_bN_u2_2r_impl<3u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 4u: glimmer_gu_bN_u2_2r_impl<4u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 5u: glimmer_gu_bN_u2_2r_impl<5u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 6u: glimmer_gu_bN_u2_2r_impl<6u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        case 7u: glimmer_gu_bN_u2_2r_impl<7u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+        default: glimmer_gu_bN_u2_2r_impl<8u>(gC,gS,gScale,uC,uS,uScale,x,out,outH,writeH,uint(inter),uint(cols),sLut,tg,sg,nSG,lane); break;
+    }
+}
+
+kernel void glimmer_metal_nvfp4_lmhead_argmax_b8_gemv_h(
+    device const uchar* wCodes [[buffer(0)]], device const uchar* wScales [[buffer(1)]], constant float& wGlobalScale [[buffer(2)]],
+    device const half* x [[buffer(3)]], constant int& vocab [[buffer(4)]], constant int& cols [[buffer(5)]], constant int& B [[buffer(6)]],
+    device float* blockBestVal [[buffer(7)]], device int* blockBestIdx [[buffer(8)]], constant half2* lut256 [[buffer(9)]],
+    uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint nSG [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], uint tsize [[threads_per_threadgroup]]
+) {
+    threadgroup half2 sLut[256]; threadgroup float sBestV[8][8]; threadgroup int sBestI[8][8];
+    for (uint i = tid; i < 256u; i += tsize) sLut[i] = lut256[i]; threadgroup_barrier(mem_flags::mem_threadgroup);
+    switch (uint(B)) {
+        case 1u: glimmer_lmhead_bN_u2_4r_impl<1u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        case 2u: glimmer_lmhead_bN_u2_4r_impl<2u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        case 3u: glimmer_lmhead_bN_u2_4r_impl<3u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        case 4u: glimmer_lmhead_bN_u2_4r_impl<4u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        case 5u: glimmer_lmhead_bN_u2_4r_impl<5u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        case 6u: glimmer_lmhead_bN_u2_4r_impl<6u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        case 7u: glimmer_lmhead_bN_u2_4r_impl<7u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+        default: glimmer_lmhead_bN_u2_4r_impl<8u>(wCodes,wScales,wGlobalScale,x,uint(vocab),uint(cols),blockBestVal,blockBestIdx,sLut,sBestV,sBestI,tg,ntg,sg,nSG,lane); break;
+    }
+}
