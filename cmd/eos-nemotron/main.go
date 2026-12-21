@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -387,24 +388,81 @@ func splitThinkContent(raw string, startedInThink bool) (reasoning, content stri
 	return "", raw
 }
 
+type cascadeEngine interface {
+	Config() nemotronh.NemotronHConfig
+	SeqLen() int
+	UsedBytes() uint64
+	Reset()
+	Close() error
+	StepToken(tokID int, wantLogits bool) (int, []float32, error)
+	PrefillTokens(tokIDs []int, wantLogits bool) (int, []float32, error)
+}
+
 type realServeEngine struct {
 	mu              sync.Mutex
-	model           *nemotronh.ResidentMetalModel
+	model           cascadeEngine
+	cudaModel       *nemotronh.ResidentCUDAModel
 	tok             *eosruntime.HFBPETokenizer
 	eosSet          map[int]bool
 	defaultThinking bool
 	maxCtx          int
+	backendName     string
 	modelName       string
 }
 
-func newRealServeEngine(modelDir string, maxCtx int, defaultThinking bool) (*realServeEngine, error) {
-	tok, err := eosruntime.LoadHFBPETokenizerFromDir(modelDir)
+type realServeOpts struct {
+	modelDir        string
+	maxCtx          int
+	defaultThinking bool
+	backend         string
+	vramGB          float64
+	hostRAMGB       float64
+	kvBits          int
+	expertQuant     string
+	tq3Cache        string
+}
+
+func newRealServeEngine(opts realServeOpts) (*realServeEngine, error) {
+	tok, err := eosruntime.LoadHFBPETokenizerFromDir(opts.modelDir)
 	if err != nil {
 		return nil, fmt.Errorf("load tokenizer: %w", err)
 	}
-	model, err := nemotronh.OpenResidentMLX4Metal(modelDir, maxCtx)
-	if err != nil {
-		return nil, err
+	backend := strings.ToLower(strings.TrimSpace(opts.backend))
+	if backend == "" || backend == "auto" {
+		if runtime.GOOS == "darwin" {
+			backend = "metal"
+		} else {
+			backend = "cuda"
+		}
+	}
+	var model cascadeEngine
+	var cudaModel *nemotronh.ResidentCUDAModel
+	var bName string
+	switch backend {
+	case "metal":
+		mm, merr := nemotronh.OpenResidentMLX4Metal(opts.modelDir, opts.maxCtx)
+		if merr != nil {
+			return nil, merr
+		}
+		model = mm
+		bName = "metal4-mlx4"
+	case "cuda":
+		cm, cerr := nemotronh.OpenResidentMLX4CUDA(opts.modelDir, nemotronh.ResidentCUDAOptions{
+			VRAMCapGiB:    opts.vramGB,
+			HostRAMCapGiB: opts.hostRAMGB,
+			MaxCtx:        opts.maxCtx,
+			KVBits:        opts.kvBits,
+			ExpertQuant:   opts.expertQuant,
+			TQ3Cache:      opts.tq3Cache,
+		})
+		if cerr != nil {
+			return nil, cerr
+		}
+		model = cm
+		cudaModel = cm
+		bName = fmt.Sprintf("cuda-%s-kv%d", opts.expertQuant, opts.kvBits)
+	default:
+		return nil, fmt.Errorf("unsupported backend %q (want auto|metal|cuda)", opts.backend)
 	}
 	cfg := model.Config()
 	eosSet := make(map[int]bool, len(cfg.EOSTokenIDs)+2)
@@ -417,10 +475,12 @@ func newRealServeEngine(modelDir string, maxCtx int, defaultThinking bool) (*rea
 	}
 	return &realServeEngine{
 		model:           model,
+		cudaModel:       cudaModel,
 		tok:             tok,
 		eosSet:          eosSet,
-		defaultThinking: defaultThinking,
-		maxCtx:          maxCtx,
+		defaultThinking: opts.defaultThinking,
+		maxCtx:          opts.maxCtx,
+		backendName:     bName,
 		modelName:       "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
 	}, nil
 }
@@ -442,10 +502,13 @@ func newServeMux(cfg nemotronh.NemotronHConfig, eng *realServeEngine) *http.Serv
 		}
 		if eng != nil {
 			resp["mode"] = "real"
-			resp["backend"] = "metal4-mlx4"
+			resp["backend"] = eng.backendName
 			resp["max_ctx"] = eng.maxCtx
 			resp["used_bytes"] = eng.model.UsedBytes()
 			resp["default_thinking"] = eng.defaultThinking
+			if eng.cudaModel != nil {
+				resp["cuda_stats"] = eng.cudaModel.Stats()
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
@@ -748,6 +811,20 @@ func newServeMux(cfg nemotronh.NemotronHConfig, eng *realServeEngine) *http.Serv
 		if reasoning != "" {
 			msg["reasoning_content"] = reasoning
 		}
+		statsMap := map[string]any{
+			"prefill_ms":          prefillMS,
+			"decode_ms":           decodeMS,
+			"prefill_tok_per_sec": prefillTPS,
+			"decode_tok_per_sec":  decodeTPS,
+			"prompt_tokens":       len(promptIDs),
+			"generated_tokens":    len(genIDs),
+			"used_bytes":          eng.model.UsedBytes(),
+			"backend":             eng.backendName,
+			"thinking_enabled":    enableThinking,
+		}
+		if eng.cudaModel != nil {
+			statsMap["cuda_stats"] = eng.cudaModel.Stats()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": "chatcmpl-cascade3", "object": "chat.completion",
@@ -763,17 +840,7 @@ func newServeMux(cfg nemotronh.NemotronHConfig, eng *realServeEngine) *http.Serv
 					"cached_tokens": 0,
 				},
 			},
-			"eos_stats": map[string]any{
-				"prefill_ms":          prefillMS,
-				"decode_ms":           decodeMS,
-				"prefill_tok_per_sec": prefillTPS,
-				"decode_tok_per_sec":  decodeTPS,
-				"prompt_tokens":       len(promptIDs),
-				"generated_tokens":    len(genIDs),
-				"used_bytes":          eng.model.UsedBytes(),
-				"backend":             "metal4-mlx4",
-				"thinking_enabled":    enableThinking,
-			},
+			"eos_stats": statsMap,
 		})
 	})
 
@@ -784,9 +851,15 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("addr", ":8080", "HTTP listen address")
 	cfgPath := fs.String("config", "", "optional config.json path")
-	modelDir := fs.String("model", "", "optional MLX-4bit Cascade-3 model directory for real Metal 4 serving")
+	modelDir := fs.String("model", "", "optional MLX-4bit Cascade-3 model directory for real GPU serving")
 	maxCtx := fs.Int("max-ctx", 32768, "maximum context length (KV cache allocated for 6 NoPE GQA layers)")
 	defaultThinking := fs.Bool("default-thinking", false, "enable <think> mode by default when request omits enable_thinking")
+	backend := fs.String("backend", "auto", "inference backend: auto|metal|cuda")
+	vramGB := fs.Float64("vram-gb", 0, "CUDA VRAM budget in GiB (0 uses live free VRAM minus 1 GiB headroom)")
+	hostRAMGB := fs.Float64("host-ram-gb", 4.0, "CUDA max host RAM GiB for cold-expert LRU cache (streams from disk when exceeded)")
+	kvBits := fs.Int("kv-bits", 4, "CUDA NoPE GQA KV cache precision: 4 or 16")
+	expertQuant := fs.String("expert-quant", "mlx4", "CUDA routed expert mode: mlx4 (exact 4-bit LRU cache) or tq3 (100% resident 3-bit Hadamard)")
+	tq3Cache := fs.String("tq3-cache", "", "optional path to cache/load packed TQ3 experts on disk")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -802,15 +875,30 @@ func cmdServe(args []string) error {
 	if *modelDir != "" {
 		t0 := time.Now()
 		var err error
-		eng, err = newRealServeEngine(*modelDir, *maxCtx, *defaultThinking)
+		eng, err = newRealServeEngine(realServeOpts{
+			modelDir:        *modelDir,
+			maxCtx:          *maxCtx,
+			defaultThinking: *defaultThinking,
+			backend:         *backend,
+			vramGB:          *vramGB,
+			hostRAMGB:       *hostRAMGB,
+			kvBits:          *kvBits,
+			expertQuant:     *expertQuant,
+			tq3Cache:        *tq3Cache,
+		})
 		if err != nil {
 			return err
 		}
 		defer eng.model.Close()
 		cfg = eng.model.Config()
-		fmt.Printf("loaded real Cascade-3 MLX-4bit model from %s in %.1fms (used=%.2f GiB, max_ctx=%d)\n",
-			*modelDir, float64(time.Since(t0).Microseconds())/1000.0,
-			float64(eng.model.UsedBytes())/(1024.0*1024.0*1024.0), *maxCtx)
+		extra := ""
+		if eng.cudaModel != nil {
+			cs := eng.cudaModel.Stats()
+			extra = fmt.Sprintf(", slots=%d/%d, all_res=%v, disk_lru=%v, dev=%q", cs.SlotsPerLayer, cs.TotalExperts, cs.ExpertsAllResident, cs.DiskBackedLRU, cs.DeviceName)
+		}
+		fmt.Printf("loaded real Cascade-3 MLX-4bit model from %s (%s) in %.1fms (used=%.2f GiB, max_ctx=%d%s)\n",
+			*modelDir, eng.backendName, float64(time.Since(t0).Microseconds())/1000.0,
+			float64(eng.model.UsedBytes())/(1024.0*1024.0*1024.0), *maxCtx, extra)
 	}
 	srv := &http.Server{
 		Addr:              *addr,

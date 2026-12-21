@@ -9,6 +9,7 @@ type SM120Options struct {
 	MaxFullSlots  int    // 0 = auto (32768 for Q4 KV, 2048 for FP16 KV)
 	PrefillBatch  int    // 0 = auto (64, up to 128)
 	MaxBatchSlots int    // 0 = auto (4, up to 8 concurrent serve slots)
+	TQ3Fit        bool   // CUDA only. Compress minimum middle-layer MLPs to TQ3 Hadamard to fit 52L zero-spill.
 }
 
 // TokenConstraint enforces grammar-constrained greedy token selection on full

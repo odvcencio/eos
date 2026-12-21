@@ -104,6 +104,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	maxBatch := fs.Int("max-batch", 4, "maximum concurrent continuous batching slots (1..8)")
 	dflashDir := fs.String("dflash", "", "optional DFlash-2 assistant directory for speculative drafting")
 	dflashMode := fs.String("dflash-mode", "auto", "DFlash-2 execution mode: auto|gpu|staged|cpu")
+	tq3Fit := fs.Bool("tq3-fit", false, "CUDA: compress minimum middle-layer MLPs to TQ3 Hadamard to fit 52L zero-spill")
 	prefillNode := fs.String("prefill-node", os.Getenv("EOS_PREFILL_NODE"), "optional remote prefill node URL for disaggregated serving")
 	if err := fs.Parse(reorderArgs(args, map[string]bool{
 		"model": true, "addr": true, "vram-gb": true, "pin-spill-mib": true, "kv-bits": true,
@@ -131,6 +132,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		MaxBatch:     *maxBatch,
 		DFlashDir:    *dflashDir,
 		DFlashMode:   *dflashMode,
+		TQ3Fit:       *tq3Fit,
 		PrefillNode:  *prefillNode,
 		Stderr:       stderr,
 	}); err != nil {
@@ -225,6 +227,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 	imageMaxDim := fs.Int("image-max-dim", 224, "max resized image edge before patchify (multiple of 28)")
 	dflashDir := fs.String("dflash", "", "optional DFlash-2 assistant directory for speculative drafting")
 	dflashMode := fs.String("dflash-mode", "auto", "DFlash-2 execution mode: auto|gpu|staged|cpu")
+	tq3Fit := fs.Bool("tq3-fit", false, "CUDA: compress minimum middle-layer MLPs to TQ3 Hadamard to fit 52L zero-spill")
 	temp := fs.Float64("temp", 0, "sampling temperature (0 = greedy)")
 	topP := fs.Float64("top-p", 0.95, "top-p nucleus cutoff")
 	chat := fs.Bool("chat", true, "wrap prompt in Muse Glimmer 1.5 chat template")
@@ -325,6 +328,7 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 		FullKVBits:   *kvBits,
 		MaxFullSlots: *maxCtx,
 		PrefillBatch: *prefillBatch,
+		TQ3Fit:       *tq3Fit,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "eos-glimmer: open engine: %v\n", err)
@@ -338,8 +342,8 @@ func cmdGenerate(args []string, stdout, stderr io.Writer) int {
 
 	st0 := eng.Stats()
 	if !*asJSON {
-		fmt.Fprintf(stderr, "loaded %s: gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d dflash=%s gpu_used=%.1fMiB load=%.1fms\n",
-			st0.DeviceName, st0.GPULayers, st0.CPULayers, st0.LMHeadOnGPU, st0.FullKVBits, st0.MaxFullSlots, st0.PrefillBatch, st0.DFlashMode, st0.GPUUsedMiB, st0.LoadMS)
+		fmt.Fprintf(stderr, "loaded %s: gpu_layers=%d tq3_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d dflash=%s gpu_used=%.1fMiB load=%.1fms\n",
+			st0.DeviceName, st0.GPULayers, st0.TQ3Layers, st0.CPULayers, st0.LMHeadOnGPU, st0.FullKVBits, st0.MaxFullSlots, st0.PrefillBatch, st0.DFlashMode, st0.GPUUsedMiB, st0.LoadMS)
 	}
 	reply := glimmerserve.NewChatReply(*chat, *reasoning, tok.Decode)
 	opts := museglimmer.GenerateOptions{

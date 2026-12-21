@@ -34,7 +34,9 @@ typedef struct {
 typedef struct {
     void *dev, *queue;
     void *pEmbed, *pRMS, *pAdd, *pGEMV, *pConv, *pMamba, *pGatedNorm;
-    void *pRouter, *pMoEFC1, *pMoEFC2, *pKVAppend, *pGQADec, *pLMS1, *pArgS2;
+    void *pRouter, *pMoEFC1, *pMoEFC2, *pKVAppend, *pGQADec, *pGQASplit, *pGQACombine, *pLMS1, *pArgS2;
+    void *pEmbedB, *pRMSB, *pGEMMB, *pConvB, *pMambaB, *pGatedNormB;
+    void *pRouterB, *pMoEBuild, *pMoEFC1G, *pMoEFC2G, *pMoERed, *pKVAppendB, *pGQAPrefillB;
 
     nhx_lin embed, lmHead;
     void *normFW;
@@ -48,8 +50,13 @@ typedef struct {
     void *dTokID, *dX, *dNorm, *dTmp, *dInProj, *dConvOut, *dMambaY, *dMambaOut;
     void *dTopIdx, *dTopW, *dMoEAct, *dShAct;
     void *dQ, *dK, *dV, *dAttnOut;
+    void *dSplitM, *dSplitL, *dSplitO;
+    void *dTokIDsB, *dXB, *dNormB, *dInProjB, *dConvOutB, *dMambaYB, *dMambaOutB;
+    void *dTopIdxB, *dTopWB, *dGrpOff, *dGrpLen, *dGrpTok, *dGrpSlot, *dGrpW;
+    void *dMoEActB, *dMoEPartialB, *dShActB;
+    void *dQB, *dKB, *dVB, *dAttnOutB;
     void *dLogits, *dArgVals, *dArgIdx, *dOutTok;
-    int32_t lmTGs;
+    int32_t lmTGs, maxPrefillB, maxSplits;
     uint64_t usedBytes;
 } nhx_ctx;
 
@@ -59,8 +66,15 @@ typedef struct { int32_t numHeads, headDim, stateSize, nGroups, inter, convDim; 
 typedef struct { int32_t inter, groupSize; float eps; } nhx_gnorm_p;
 typedef struct { int32_t numExperts, hidden, topK, normTopk; float routedScale; } nhx_router_p;
 typedef struct { int32_t hidden, inter, topK, gs; } nhx_moe_p;
-typedef struct { int32_t pos, numQHeads, numKVHeads, headDim; float scale; } nhx_gqa_p;
+typedef struct { int32_t pos, numQHeads, numKVHeads, headDim; float scale; int32_t numSplits, batch; } nhx_gqa_p;
 typedef struct { int32_t vocab, cols, gs, writeLogits; } nhx_lm_p;
+typedef struct { int32_t rows, cols, gs, batch, flags; } nhx_batch_p;
+typedef struct { int32_t n, batch; float eps; } nhx_rmsb_p;
+typedef struct { int32_t convDim, kSize, inProjOff, inProjStride, batch; } nhx_convb_p;
+typedef struct { int32_t numHeads, headDim, stateSize, nGroups, inter, convDim, inProjStride, batch; float dtMin, dtMax; } nhx_mambab_p;
+typedef struct { int32_t inter, groupSize, inProjStride, batch; float eps; } nhx_gnormb_p;
+typedef struct { int32_t numExperts, hidden, topK, normTopk, batch; float routedScale; } nhx_routerb_p;
+typedef struct { int32_t hidden, inter, numExperts, topK, batch, gs; } nhx_moeb_p;
 
 static void nhx_rel(void *p) { if (p) (void)(__bridge_transfer id)p; }
 static char* nhx_dup(NSString *s) { return strdup(s ? s.UTF8String : "Metal error"); }
@@ -116,11 +130,22 @@ static void nhx_destroy(nhx_ctx *c) {
         nhx_rel(c->dInProj); nhx_rel(c->dConvOut); nhx_rel(c->dMambaY); nhx_rel(c->dMambaOut);
         nhx_rel(c->dTopIdx); nhx_rel(c->dTopW); nhx_rel(c->dMoEAct); nhx_rel(c->dShAct);
         nhx_rel(c->dQ); nhx_rel(c->dK); nhx_rel(c->dV); nhx_rel(c->dAttnOut);
+        nhx_rel(c->dSplitM); nhx_rel(c->dSplitL); nhx_rel(c->dSplitO);
+        nhx_rel(c->dTokIDsB); nhx_rel(c->dXB); nhx_rel(c->dNormB);
+        nhx_rel(c->dInProjB); nhx_rel(c->dConvOutB); nhx_rel(c->dMambaYB); nhx_rel(c->dMambaOutB);
+        nhx_rel(c->dTopIdxB); nhx_rel(c->dTopWB);
+        nhx_rel(c->dGrpOff); nhx_rel(c->dGrpLen); nhx_rel(c->dGrpTok); nhx_rel(c->dGrpSlot); nhx_rel(c->dGrpW);
+        nhx_rel(c->dMoEActB); nhx_rel(c->dMoEPartialB); nhx_rel(c->dShActB);
+        nhx_rel(c->dQB); nhx_rel(c->dKB); nhx_rel(c->dVB); nhx_rel(c->dAttnOutB);
         nhx_rel(c->dLogits); nhx_rel(c->dArgVals); nhx_rel(c->dArgIdx); nhx_rel(c->dOutTok);
         nhx_rel(c->pEmbed); nhx_rel(c->pRMS); nhx_rel(c->pAdd); nhx_rel(c->pGEMV);
         nhx_rel(c->pConv); nhx_rel(c->pMamba); nhx_rel(c->pGatedNorm);
         nhx_rel(c->pRouter); nhx_rel(c->pMoEFC1); nhx_rel(c->pMoEFC2);
-        nhx_rel(c->pKVAppend); nhx_rel(c->pGQADec); nhx_rel(c->pLMS1); nhx_rel(c->pArgS2);
+        nhx_rel(c->pKVAppend); nhx_rel(c->pGQADec); nhx_rel(c->pGQASplit); nhx_rel(c->pGQACombine);
+        nhx_rel(c->pLMS1); nhx_rel(c->pArgS2);
+        nhx_rel(c->pEmbedB); nhx_rel(c->pRMSB); nhx_rel(c->pGEMMB); nhx_rel(c->pConvB); nhx_rel(c->pMambaB); nhx_rel(c->pGatedNormB);
+        nhx_rel(c->pRouterB); nhx_rel(c->pMoEBuild); nhx_rel(c->pMoEFC1G); nhx_rel(c->pMoEFC2G); nhx_rel(c->pMoERed);
+        nhx_rel(c->pKVAppendB); nhx_rel(c->pGQAPrefillB);
         nhx_rel(c->queue); nhx_rel(c->dev);
         free(c);
     }
@@ -157,6 +182,8 @@ static nhx_ctx* nhx_create(const char *mslSrc, int32_t nLayers, int32_t hidden, 
         c->nQHeads = nQHeads; c->nKVHeads = nKVHeads; c->headDim = headDim;
         c->attnScale = (headDim > 0) ? (1.0f / sqrtf((float)headDim)) : 1.0f;
         c->lmTGs = 512;
+        c->maxPrefillB = 32;
+        c->maxSplits = 32;
         c->layers = (nhx_layer*)calloc((size_t)nLayers, sizeof(nhx_layer));
 
         if (!(c->pEmbed = nhx_mk_pipe(dev, lib, "nh_mlx4_embed_lookup", errOut)) ||
@@ -171,13 +198,32 @@ static nhx_ctx* nhx_create(const char *mslSrc, int32_t nLayers, int32_t hidden, 
             !(c->pMoEFC2 = nhx_mk_pipe(dev, lib, "nh_mlx4_moe_fc2_sparse_accum", errOut)) ||
             !(c->pKVAppend = nhx_mk_pipe(dev, lib, "nh_kv_append_fp16", errOut)) ||
             !(c->pGQADec = nhx_mk_pipe(dev, lib, "nh_nope_gqa_decode_fp16", errOut)) ||
+            !(c->pGQASplit = nhx_mk_pipe(dev, lib, "nh_nope_gqa_split_fp16", errOut)) ||
+            !(c->pGQACombine = nhx_mk_pipe(dev, lib, "nh_nope_gqa_split_combine", errOut)) ||
             !(c->pLMS1 = nhx_mk_pipe(dev, lib, "nh_mlx4_lmhead_s1", errOut)) ||
-            !(c->pArgS2 = nhx_mk_pipe(dev, lib, "nh_argmax_s2", errOut))) {
+            !(c->pArgS2 = nhx_mk_pipe(dev, lib, "nh_argmax_s2", errOut)) ||
+            !(c->pEmbedB = nhx_mk_pipe(dev, lib, "nh_mlx4_embed_batch", errOut)) ||
+            !(c->pRMSB = nhx_mk_pipe(dev, lib, "nh_rmsnorm_batch", errOut)) ||
+            !(c->pGEMMB = nhx_mk_pipe(dev, lib, "nh_mlx4_gemm_batch", errOut)) ||
+            !(c->pConvB = nhx_mk_pipe(dev, lib, "nh_conv1d_batch_silu", errOut)) ||
+            !(c->pMambaB = nhx_mk_pipe(dev, lib, "nh_mamba2_batch_f32", errOut)) ||
+            !(c->pGatedNormB = nhx_mk_pipe(dev, lib, "nh_mamba_rmsnorm_gated_batch", errOut)) ||
+            !(c->pRouterB = nhx_mk_pipe(dev, lib, "nh_router_topk_batch_f32", errOut)) ||
+            !(c->pMoEBuild = nhx_mk_pipe(dev, lib, "nh_moe_build_groups", errOut)) ||
+            !(c->pMoEFC1G = nhx_mk_pipe(dev, lib, "nh_mlx4_moe_fc1_grouped_relu2", errOut)) ||
+            !(c->pMoEFC2G = nhx_mk_pipe(dev, lib, "nh_mlx4_moe_fc2_grouped_sparse", errOut)) ||
+            !(c->pMoERed = nhx_mk_pipe(dev, lib, "nh_moe_reduce_batch", errOut)) ||
+            !(c->pKVAppendB = nhx_mk_pipe(dev, lib, "nh_kv_append_batch_fp16", errOut)) ||
+            !(c->pGQAPrefillB = nhx_mk_pipe(dev, lib, "nh_nope_gqa_prefill_batch_fp16", errOut))) {
             nhx_destroy(c);
             return NULL;
         }
 
         int32_t inProjDim = c->mInter + c->mConvDim + mHeads;
+        int32_t qDim = nQHeads * headDim;
+        int32_t kvDim = nKVHeads * headDim;
+        size_t MB = (size_t)c->maxPrefillB;
+        size_t btK = MB * (size_t)(topK > 0 ? topK : 1);
         c->dTokID = nhx_alloc(c, 4, NULL);
         c->dX = nhx_alloc(c, (size_t)hidden * 4, NULL);
         c->dNorm = nhx_alloc(c, (size_t)hidden * 4, NULL);
@@ -190,10 +236,34 @@ static nhx_ctx* nhx_create(const char *mslSrc, int32_t nLayers, int32_t hidden, 
         c->dTopW = nhx_alloc(c, (size_t)(topK > 0 ? topK : 4) * 4, NULL);
         c->dMoEAct = nhx_alloc(c, (size_t)(topK * moeInter > 0 ? topK * moeInter : 4) * 4, NULL);
         c->dShAct = nhx_alloc(c, (size_t)(shInter > 0 ? shInter : 4) * 4, NULL);
-        c->dQ = nhx_alloc(c, (size_t)(nQHeads * headDim > 0 ? nQHeads * headDim : 4) * 4, NULL);
-        c->dK = nhx_alloc(c, (size_t)(nKVHeads * headDim > 0 ? nKVHeads * headDim : 4) * 4, NULL);
-        c->dV = nhx_alloc(c, (size_t)(nKVHeads * headDim > 0 ? nKVHeads * headDim : 4) * 4, NULL);
-        c->dAttnOut = nhx_alloc(c, (size_t)(nQHeads * headDim > 0 ? nQHeads * headDim : 4) * 4, NULL);
+        c->dQ = nhx_alloc(c, (size_t)(qDim > 0 ? qDim : 4) * 4, NULL);
+        c->dK = nhx_alloc(c, (size_t)(kvDim > 0 ? kvDim : 4) * 4, NULL);
+        c->dV = nhx_alloc(c, (size_t)(kvDim > 0 ? kvDim : 4) * 4, NULL);
+        c->dAttnOut = nhx_alloc(c, (size_t)(qDim > 0 ? qDim : 4) * 4, NULL);
+        c->dSplitM = nhx_alloc(c, (size_t)(nQHeads > 0 ? nQHeads * c->maxSplits : 4) * 4, NULL);
+        c->dSplitL = nhx_alloc(c, (size_t)(nQHeads > 0 ? nQHeads * c->maxSplits : 4) * 4, NULL);
+        c->dSplitO = nhx_alloc(c, (size_t)(qDim > 0 ? qDim * c->maxSplits : 4) * 4, NULL);
+        c->dTokIDsB = nhx_alloc(c, MB * 4, NULL);
+        c->dXB = nhx_alloc(c, MB * (size_t)hidden * 4, NULL);
+        c->dNormB = nhx_alloc(c, MB * (size_t)hidden * 4, NULL);
+        c->dInProjB = nhx_alloc(c, MB * (size_t)(inProjDim > 0 ? inProjDim : 1) * 4, NULL);
+        c->dConvOutB = nhx_alloc(c, MB * (size_t)(c->mConvDim > 0 ? c->mConvDim : 1) * 4, NULL);
+        c->dMambaYB = nhx_alloc(c, MB * (size_t)(c->mInter > 0 ? c->mInter : 1) * 4, NULL);
+        c->dMambaOutB = nhx_alloc(c, MB * (size_t)(c->mInter > 0 ? c->mInter : 1) * 4, NULL);
+        c->dTopIdxB = nhx_alloc(c, btK * 4, NULL);
+        c->dTopWB = nhx_alloc(c, btK * 4, NULL);
+        c->dGrpOff = nhx_alloc(c, (size_t)(nExperts > 0 ? nExperts : 1) * 4, NULL);
+        c->dGrpLen = nhx_alloc(c, (size_t)(nExperts > 0 ? nExperts : 1) * 4, NULL);
+        c->dGrpTok = nhx_alloc(c, btK * 4, NULL);
+        c->dGrpSlot = nhx_alloc(c, btK * 4, NULL);
+        c->dGrpW = nhx_alloc(c, btK * 4, NULL);
+        c->dMoEActB = nhx_alloc(c, btK * (size_t)(moeInter > 0 ? moeInter : 1) * 4, NULL);
+        c->dMoEPartialB = nhx_alloc(c, btK * (size_t)hidden * 4, NULL);
+        c->dShActB = nhx_alloc(c, MB * (size_t)(shInter > 0 ? shInter : 1) * 4, NULL);
+        c->dQB = nhx_alloc(c, MB * (size_t)(qDim > 0 ? qDim : 1) * 4, NULL);
+        c->dKB = nhx_alloc(c, MB * (size_t)(kvDim > 0 ? kvDim : 1) * 4, NULL);
+        c->dVB = nhx_alloc(c, MB * (size_t)(kvDim > 0 ? kvDim : 1) * 4, NULL);
+        c->dAttnOutB = nhx_alloc(c, MB * (size_t)(qDim > 0 ? qDim : 1) * 4, NULL);
         c->dLogits = nhx_alloc(c, (size_t)vocab * 4, NULL);
         c->dArgVals = nhx_alloc(c, (size_t)c->lmTGs * 4, NULL);
         c->dArgIdx = nhx_alloc(c, (size_t)c->lmTGs * 4, NULL);
@@ -339,15 +409,21 @@ static void nhx_encode_token(id<MTLComputeCommandEncoder> enc, nhx_ctx *c,
 
             if (ly->shUp.w && ly->shDown.w) {
                 nhx_enc_gemv(enc, c, &ly->shUp, c->dNorm, c->dShAct, 1); // bit0=relu2
-                nhx_enc_gemv(enc, c, &ly->shDown, c->dShAct, c->dX, 2);  // bit1=add_to_out
+                nhx_enc_gemv(enc, c, &ly->shDown, c->dShAct, c->dX, 6);  // bit1=add_to_out | bit2=sparse_x
             }
         } else {
-            // NoPE GQA attention layer
+            // NoPE GQA attention layer (barrier-free short path + FlashDecoding Split-KV for seqLen >= 128)
             nhx_enc_gemv(enc, c, &ly->qProj, c->dNorm, c->dQ, 0);
             nhx_enc_gemv(enc, c, &ly->kProj, c->dNorm, c->dK, 0);
             nhx_enc_gemv(enc, c, &ly->vProj, c->dNorm, c->dV, 0);
 
-            nhx_gqa_p ap = {pos, c->nQHeads, c->nKVHeads, c->headDim, c->attnScale};
+            int32_t seqLen = pos + 1;
+            int32_t nSplits = 1;
+            if (seqLen >= 128) {
+                nSplits = (seqLen + 63) / 64;
+                if (nSplits > c->maxSplits) nSplits = c->maxSplits;
+            }
+            nhx_gqa_p ap = {pos, c->nQHeads, c->nKVHeads, c->headDim, c->attnScale, nSplits, 1};
             int32_t kvDim = c->nKVHeads * c->headDim;
             [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pKVAppend];
             [enc setBuffer:(__bridge id<MTLBuffer>)c->dK offset:0 atIndex:0];
@@ -358,14 +434,36 @@ static void nhx_encode_token(id<MTLComputeCommandEncoder> enc, nhx_ctx *c,
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((kvDim + 127) / 128), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pGQADec];
-            [enc setBuffer:(__bridge id<MTLBuffer>)c->dQ offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)ly->kCache offset:0 atIndex:1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)ly->vCache offset:0 atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)c->dAttnOut offset:0 atIndex:3];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)c->nQHeads, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (nSplits > 1) {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pGQASplit];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dQ offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->kCache offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->vCache offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dSplitM offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dSplitL offset:0 atIndex:4];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dSplitO offset:0 atIndex:5];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((c->nQHeads + 3) / 4), (NSUInteger)nSplits, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pGQACombine];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dSplitM offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dSplitL offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dSplitO offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dAttnOut offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)c->nQHeads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pGQADec];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dQ offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->kCache offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->vCache offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dAttnOut offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)c->nQHeads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
 
             nhx_enc_gemv(enc, c, &ly->oProj, c->dAttnOut, c->dX, 2);
         }
@@ -424,6 +522,237 @@ static int nhx_prefill_chunk(nhx_ctx *c, const int32_t *tokIDs, int32_t count, i
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {
             if (errOut) *errOut = nhx_dup(cb.error ? cb.error.localizedDescription : @"command buffer failed");
+            return -1;
+        }
+        if (runFinalHead != 0 && outTok) {
+            *outTok = *(int32_t*)[(__bridge id<MTLBuffer>)c->dOutTok contents];
+        }
+        if (runFinalHead != 0 && wantLogits != 0 && outLogits) {
+            memcpy(outLogits, [(__bridge id<MTLBuffer>)c->dLogits contents], (size_t)c->vocab * 4);
+        }
+        return 0;
+    }
+}
+
+static void nhx_enc_gemm_b(id<MTLComputeCommandEncoder> enc, nhx_ctx *c, nhx_lin *l,
+                           void *xBuf, void *outBuf, int32_t B, int32_t flags) {
+    nhx_batch_p bp = {l->rows, l->cols, l->gs, B, flags};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pGEMMB];
+    [enc setBuffer:(__bridge id<MTLBuffer>)l->w offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)l->s offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)l->b offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)xBuf offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)outBuf offset:0 atIndex:4];
+    [enc setBytes:&bp length:sizeof(bp) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((l->rows + 3) / 4), (NSUInteger)((B + 15) / 16), 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static int nhx_prefill_batch32(nhx_ctx *c, const int32_t *tokIDs, int32_t B, int32_t startPos,
+                               int32_t runFinalHead, int32_t wantLogits,
+                               int32_t *outTok, float *outLogits, char **errOut) {
+    @autoreleasepool {
+        memcpy([(__bridge id<MTLBuffer>)c->dTokIDsB contents], tokIDs, (size_t)B * 4);
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)c->queue;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        int32_t H = c->hidden;
+        float eps = c->eps;
+        int32_t inProjDim = c->mInter + c->mConvDim + c->mHeads;
+
+        // 1. Batched embedding lookup
+        nhx_batch_p ep = {H, H, c->gs, B, 0};
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pEmbedB];
+        [enc setBuffer:(__bridge id<MTLBuffer>)c->embed.w offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)c->embed.s offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)c->embed.b offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)c->dTokIDsB offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)c->dXB offset:0 atIndex:4];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)H, (NSUInteger)B, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // 2. All 52 hybrid layers batched across B tokens!
+        for (int li = 0; li < c->nLayers; ++li) {
+            nhx_layer *ly = &c->layers[li];
+
+            nhx_rmsb_p rp = {H, B, eps};
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pRMSB];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dXB offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)ly->normW offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dNormB offset:0 atIndex:2];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)B, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            if (ly->kind == 0) {
+                nhx_enc_gemm_b(enc, c, &ly->inProj, c->dNormB, c->dInProjB, B, 0);
+
+                nhx_convb_p cp = {c->mConvDim, c->mConvK, c->mInter, inProjDim, B};
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pConvB];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->convState offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dInProjB offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->convW offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->convB offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dConvOutB offset:0 atIndex:4];
+                [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((c->mConvDim + 127) / 128), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                nhx_mambab_p mp = {c->mHeads, c->mHeadDim, c->mState, c->mGroups, c->mInter, c->mConvDim, inProjDim, B, c->dtMin, c->dtMax};
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pMambaB];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->ssmState offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dConvOutB offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dInProjB offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->dtBias offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->aLog offset:0 atIndex:4];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->D offset:0 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dMambaYB offset:0 atIndex:6];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)c->mHeads, (NSUInteger)((c->mHeadDim + 3) / 4), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                int32_t gSz = c->mInter / c->mGroups;
+                nhx_gnormb_p gp = {c->mInter, gSz, inProjDim, B, eps};
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pGatedNormB];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dMambaYB offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dInProjB offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->mNormW offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dMambaOutB offset:0 atIndex:3];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)c->mGroups, (NSUInteger)B, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                nhx_enc_gemm_b(enc, c, &ly->outProj, c->dMambaOutB, c->dXB, B, 2);
+            } else if (ly->kind == 1) {
+                nhx_routerb_p rbp = {c->nExperts, H, c->topK, c->normTopk, B, c->routedScale};
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pRouterB];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->gateWBF16 offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->eBias offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dNormB offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dTopIdxB offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dTopWB offset:0 atIndex:4];
+                [enc setBytes:&rbp length:sizeof(rbp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)B, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                nhx_moeb_p mbp = {H, c->moeInter, c->nExperts, c->topK, B, c->gs};
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pMoEBuild];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dTopIdxB offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dTopWB offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpOff offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpLen offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpTok offset:0 atIndex:4];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpSlot offset:0 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpW offset:0 atIndex:6];
+                [enc setBytes:&mbp length:sizeof(mbp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pMoEFC1G];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->fc1.w offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->fc1.s offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->fc1.b offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dNormB offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpOff offset:0 atIndex:4];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpLen offset:0 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpTok offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpSlot offset:0 atIndex:7];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dMoEActB offset:0 atIndex:8];
+                [enc setBytes:&mbp length:sizeof(mbp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((c->moeInter + 3) / 4), (NSUInteger)c->nExperts, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pMoEFC2G];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->fc2.w offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->fc2.s offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->fc2.b offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dMoEActB offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpOff offset:0 atIndex:4];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpLen offset:0 atIndex:5];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpSlot offset:0 atIndex:6];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dGrpW offset:0 atIndex:7];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dMoEPartialB offset:0 atIndex:8];
+                [enc setBytes:&mbp length:sizeof(mbp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 3) / 4), (NSUInteger)c->nExperts, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pMoERed];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dMoEPartialB offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dXB offset:0 atIndex:1];
+                [enc setBytes:&mbp length:sizeof(mbp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake((NSUInteger)H, (NSUInteger)B, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                if (ly->shUp.w && ly->shDown.w) {
+                    nhx_enc_gemm_b(enc, c, &ly->shUp, c->dNormB, c->dShActB, B, 1);
+                    nhx_enc_gemm_b(enc, c, &ly->shDown, c->dShActB, c->dXB, B, 2);
+                }
+            } else {
+                nhx_enc_gemm_b(enc, c, &ly->qProj, c->dNormB, c->dQB, B, 0);
+                nhx_enc_gemm_b(enc, c, &ly->kProj, c->dNormB, c->dKB, B, 0);
+                nhx_enc_gemm_b(enc, c, &ly->vProj, c->dNormB, c->dVB, B, 0);
+
+                nhx_gqa_p ap = {startPos, c->nQHeads, c->nKVHeads, c->headDim, c->attnScale, 1, B};
+                int32_t kvDim = c->nKVHeads * c->headDim;
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pKVAppendB];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dKB offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dVB offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->kCache offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->vCache offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake((NSUInteger)kvDim, (NSUInteger)B, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pGQAPrefillB];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dQB offset:0 atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->kCache offset:0 atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)ly->vCache offset:0 atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)c->dAttnOutB offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((c->nQHeads + 3) / 4), (NSUInteger)B, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                nhx_enc_gemm_b(enc, c, &ly->oProj, c->dAttnOutB, c->dXB, B, 2);
+            }
+        }
+
+        if (runFinalHead != 0) {
+            NSUInteger lastOff = (NSUInteger)(B - 1) * (NSUInteger)H * 4;
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pRMS];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dXB offset:lastOff atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->normFW offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dNorm offset:0 atIndex:2];
+            [enc setBytes:&H length:4 atIndex:3];
+            [enc setBytes:&eps length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            nhx_lm_p lp = {c->vocab, H, c->gs, wantLogits};
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pLMS1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->lmHead.w offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->lmHead.s offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->lmHead.b offset:0 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dNorm offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dLogits offset:0 atIndex:4];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dArgVals offset:0 atIndex:5];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dArgIdx offset:0 atIndex:6];
+            [enc setBytes:&lp length:sizeof(lp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)c->lmTGs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c->pArgS2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dArgVals offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dArgIdx offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c->dOutTok offset:0 atIndex:2];
+            [enc setBytes:&c->lmTGs length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (errOut) *errOut = nhx_dup(cb.error ? cb.error.localizedDescription : @"batch command buffer failed");
             return -1;
         }
         if (runFinalHead != 0 && outTok) {
@@ -884,7 +1213,12 @@ func (m *ResidentMetalModel) PrefillTokens(tokIDs []int, wantLogits bool) (int, 
 			chunkWL = wl
 		}
 		var cErr *C.char
-		rc := C.nhx_prefill_chunk(m.ctx, &cIDs[off], C.int32_t(end-off), C.int32_t(startPos+off), runHead, chunkWL, &outTok, lPtr, &cErr)
+		var rc C.int
+		if end-off >= 4 {
+			rc = C.nhx_prefill_batch32(m.ctx, &cIDs[off], C.int32_t(end-off), C.int32_t(startPos+off), runHead, chunkWL, &outTok, lPtr, &cErr)
+		} else {
+			rc = C.nhx_prefill_chunk(m.ctx, &cIDs[off], C.int32_t(end-off), C.int32_t(startPos+off), runHead, chunkWL, &outTok, lPtr, &cErr)
+		}
 		if rc != 0 {
 			msg := "prefill failed"
 			if cErr != nil {

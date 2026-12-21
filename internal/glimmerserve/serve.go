@@ -68,6 +68,7 @@ type Config struct {
 	DFlashDir    string
 	DFlashMode   string
 	PrefillNode  string
+	TQ3Fit       bool
 	Stderr       io.Writer
 }
 
@@ -173,6 +174,7 @@ func Serve(ctx context.Context, cfg Config) error {
 		PrefillBatch:  cfg.PrefillBatch,
 		MaxBatchSlots: cfg.MaxBatch,
 		SlotPrefill:   cfg.SlotPrefill,
+		TQ3Fit:        cfg.TQ3Fit,
 	})
 	if err != nil {
 		return fmt.Errorf("open engine: %w", err)
@@ -188,8 +190,8 @@ func Serve(ctx context.Context, cfg Config) error {
 		drafter = AttachDFlashDrafter(eng, df, cfg.DFlashMode, stderr, false)
 	}
 	st := eng.Stats()
-	fmt.Fprintf(stderr, "serving Muse-Glimmer-1.5-30B-NVFP4 on http://%s (gpu_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d max_batch=%d gpu_used=%.1fMiB pinned_spill=%.1fMiB async_spill=%v dflash=%s load=%.1fms)\n",
-		cfg.Addr, st.GPULayers, st.CPULayers, st.LMHeadOnGPU, st.FullKVBits, st.MaxFullSlots, st.PrefillBatch, st.MaxBatchSlots, st.GPUUsedMiB, st.PinnedSpillMiB, st.AsyncSpill, st.DFlashMode, st.LoadMS)
+	fmt.Fprintf(stderr, "serving Muse-Glimmer-1.5-30B-NVFP4 on http://%s (gpu_layers=%d tq3_layers=%d cpu_layers=%d lm_head_gpu=%v kv=Q%d ctx=%d prefill_b=%d max_batch=%d gpu_used=%.1fMiB pinned_spill=%.1fMiB async_spill=%v dflash=%s load=%.1fms)\n",
+		cfg.Addr, st.GPULayers, st.TQ3Layers, st.CPULayers, st.LMHeadOnGPU, st.FullKVBits, st.MaxFullSlots, st.PrefillBatch, st.MaxBatchSlots, st.GPUUsedMiB, st.PinnedSpillMiB, st.AsyncSpill, st.DFlashMode, st.LoadMS)
 
 	mux, batcher := newServeMuxAndBatcher(cfg.ModelID, eng, tok, cfg.MaxBatch, cfg.ModelDir, drafter)
 	if cfg.PrefillNode != "" {

@@ -23,6 +23,7 @@ type GenerateOptions struct {
 type GenerateStats struct {
 	DeviceName          string  `json:"device_name"`
 	GPULayers           int     `json:"gpu_layers"`
+	TQ3Layers           int     `json:"tq3_layers,omitempty"`
 	CPULayers           int     `json:"cpu_layers"`
 	SpillMiB            float64 `json:"spill_mib,omitempty"`
 	PinnedSpillMiB      float64 `json:"pinned_spill_mib,omitempty"`

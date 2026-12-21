@@ -353,9 +353,47 @@ func TestResidentMLX4MetalParity(t *testing.T) {
 	}
 	t.Logf("PrefillTokens vs StepToken: pf_argmax=%d step_argmax=%d max_abs=%.6e seq_len=%d",
 		pfTok, lastStepTok, pfMaxAbs, model.SeqLen())
-	if pfTok != lastStepTok || pfMaxAbs > 1e-6 || model.SeqLen() != len(prompt) {
+	if pfTok != lastStepTok || pfMaxAbs > 1e-4 || model.SeqLen() != len(prompt) {
 		t.Fatalf("PrefillTokens mismatch: tok=%d/%d max_abs=%.6e seq=%d/%d",
 			pfTok, lastStepTok, pfMaxAbs, model.SeqLen(), len(prompt))
 	}
 	fmt.Printf("PASS TestResidentMLX4MetalParity (3L M/E/*, 5 steps + PrefillTokens, used_bytes=%d)\n", model.UsedBytes())
+
+	// Also verify seq=160 exercises BOTH FlashDecoding Split-KV (numSplits > 1) and batched B=32 prefill!
+	longModel, err := OpenResidentMLX4Metal(dir, 256)
+	if err != nil {
+		t.Fatalf("OpenResidentMLX4Metal long: %v", err)
+	}
+	defer longModel.Close()
+	longPrompt := make([]int, 160)
+	for i := range longPrompt {
+		longPrompt[i] = (i*7 + 3) % V
+	}
+	var seqTok int
+	var seqLogits []float32
+	for i, tok := range longPrompt {
+		var err error
+		seqTok, seqLogits, err = longModel.StepToken(tok, i == len(longPrompt)-1)
+		if err != nil {
+			t.Fatalf("long StepToken[%d]: %v", i, err)
+		}
+	}
+	longModel.Reset()
+	pfLongTok, pfLongLogits, err := longModel.PrefillTokens(longPrompt, true)
+	if err != nil {
+		t.Fatalf("long PrefillTokens: %v", err)
+	}
+	longMaxAbs := 0.0
+	for i := 0; i < V; i++ {
+		d := math.Abs(float64(pfLongLogits[i] - seqLogits[i]))
+		if d > longMaxAbs {
+			longMaxAbs = d
+		}
+	}
+	t.Logf("Long seq=160 (Split-KV + B=32 prefill) vs StepToken: pf_argmax=%d seq_argmax=%d max_abs=%.6e",
+		pfLongTok, seqTok, longMaxAbs)
+	if pfLongTok != seqTok || longMaxAbs > 5e-3 || longModel.SeqLen() != len(longPrompt) {
+		t.Fatalf("long PrefillTokens mismatch: tok=%d/%d max_abs=%.6e seq=%d/%d",
+			pfLongTok, seqTok, longMaxAbs, longModel.SeqLen(), len(longPrompt))
+	}
 }

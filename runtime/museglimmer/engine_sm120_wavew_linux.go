@@ -444,47 +444,53 @@ func (e *SM120Engine) runPrefillTile(tokens []int, basePos int, overrides map[in
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
 			return err
 		}
-		if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
-			unsafe.Pointer(&e.dPNorm), unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG), unsafe.Pointer(&h32)); err != nil {
-			return err
-		}
-		if useTile64 {
-			if err := e.launchOn(activeStream, kGateUpPrefill, iBlocks32, gy64, 256,
-				unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
-				unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
-				unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG),
-				unsafe.Pointer(&e.dPAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
-				return err
-			}
-			if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
-				unsafe.Pointer(&e.dPAct), unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG), unsafe.Pointer(&i32)); err != nil {
-				return err
-			}
-			if err := e.launchOn(activeStream, kDownPrefill, hBlocks64, gy64, 256,
-				unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
-				unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG),
-				unsafe.Pointer(&e.dPCoeff), unsafe.Pointer(&e.dPOutH),
-				unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
+		if dl.mlpTQ3 {
+			if err := e.launchTQ3MLP(activeStream, dl, e.dPNorm, e.dPAct, e.dPOutH, B); err != nil {
 				return err
 			}
 		} else {
-			if err := e.launchOn(activeStream, e.kGateUp, iBlocks, gy, 128,
-				unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
-				unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
-				unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG),
-				unsafe.Pointer(&e.dPAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
-				return err
-			}
 			if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
-				unsafe.Pointer(&e.dPAct), unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG), unsafe.Pointer(&i32)); err != nil {
+				unsafe.Pointer(&e.dPNorm), unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG), unsafe.Pointer(&h32)); err != nil {
 				return err
 			}
-			if err := e.launchOn(activeStream, e.kDown, hBlocks, gy, 128,
-				unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
-				unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG),
-				unsafe.Pointer(&e.dPCoeff), unsafe.Pointer(&e.dPOutH),
-				unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
-				return err
+			if useTile64 {
+				if err := e.launchOn(activeStream, kGateUpPrefill, iBlocks32, gy64, 256,
+					unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
+					unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
+					unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG),
+					unsafe.Pointer(&e.dPAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+					return err
+				}
+				if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
+					unsafe.Pointer(&e.dPAct), unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG), unsafe.Pointer(&i32)); err != nil {
+					return err
+				}
+				if err := e.launchOn(activeStream, kDownPrefill, hBlocks64, gy64, 256,
+					unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
+					unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG),
+					unsafe.Pointer(&e.dPCoeff), unsafe.Pointer(&e.dPOutH),
+					unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
+					return err
+				}
+			} else {
+				if err := e.launchOn(activeStream, e.kGateUp, iBlocks, gy, 128,
+					unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
+					unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
+					unsafe.Pointer(&e.dPXC), unsafe.Pointer(&e.dPXS), unsafe.Pointer(&e.dPXG),
+					unsafe.Pointer(&e.dPAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+					return err
+				}
+				if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
+					unsafe.Pointer(&e.dPAct), unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG), unsafe.Pointer(&i32)); err != nil {
+					return err
+				}
+				if err := e.launchOn(activeStream, e.kDown, hBlocks, gy, 128,
+					unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
+					unsafe.Pointer(&e.dPActC), unsafe.Pointer(&e.dPActS), unsafe.Pointer(&e.dPActG),
+					unsafe.Pointer(&e.dPCoeff), unsafe.Pointer(&e.dPOutH),
+					unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
+					return err
+				}
 			}
 		}
 		if err := e.launchOn(activeStream, e.ops.kPostAddBatch, 1, uint32(B), 256,
@@ -1173,27 +1179,33 @@ func (e *SM120Engine) stepBatchSlotsBodyOnStream(activeStream uintptr, B int, ru
 			unsafe.Pointer(&h32), unsafe.Pointer(&preEps), unsafe.Pointer(&one32), unsafe.Pointer(&one32)); err != nil {
 			return err
 		}
-		if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
-			unsafe.Pointer(&e.dBNorm), unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG), unsafe.Pointer(&h32)); err != nil {
-			return err
-		}
-		if err := e.launchOn(activeStream, e.kGateUp, iBlocks, 1, 128,
-			unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
-			unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
-			unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG),
-			unsafe.Pointer(&e.dBAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
-			return err
-		}
-		if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
-			unsafe.Pointer(&e.dBAct), unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG), unsafe.Pointer(&i32)); err != nil {
-			return err
-		}
-		if err := e.launchOn(activeStream, e.kDown, hBlocks, 1, 128,
-			unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
-			unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG),
-			unsafe.Pointer(&e.dBCoeff), unsafe.Pointer(&e.dBOutH),
-			unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
-			return err
+		if dl.mlpTQ3 {
+			if err := e.launchTQ3MLP(activeStream, dl, e.dBNorm, e.dBAct, e.dBOutH, B); err != nil {
+				return err
+			}
+		} else {
+			if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
+				unsafe.Pointer(&e.dBNorm), unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG), unsafe.Pointer(&h32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.kGateUp, iBlocks, 1, 128,
+				unsafe.Pointer(&dl.mlpGate.codes), unsafe.Pointer(&dl.mlpGate.scales), unsafe.Pointer(&mgs),
+				unsafe.Pointer(&dl.mlpUp.codes), unsafe.Pointer(&dl.mlpUp.scales), unsafe.Pointer(&mus),
+				unsafe.Pointer(&e.dBXC), unsafe.Pointer(&e.dBXS), unsafe.Pointer(&e.dBXG),
+				unsafe.Pointer(&e.dBAct), unsafe.Pointer(&i32), unsafe.Pointer(&h32), unsafe.Pointer(&b32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.kQuant, 1, uint32(B), 256,
+				unsafe.Pointer(&e.dBAct), unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG), unsafe.Pointer(&i32)); err != nil {
+				return err
+			}
+			if err := e.launchOn(activeStream, e.kDown, hBlocks, 1, 128,
+				unsafe.Pointer(&dl.mlpDown.codes), unsafe.Pointer(&dl.mlpDown.scales), unsafe.Pointer(&mds),
+				unsafe.Pointer(&e.dBActC), unsafe.Pointer(&e.dBActS), unsafe.Pointer(&e.dBActG),
+				unsafe.Pointer(&e.dBCoeff), unsafe.Pointer(&e.dBOutH),
+				unsafe.Pointer(&h32), unsafe.Pointer(&i32), unsafe.Pointer(&b32), unsafe.Pointer(&one32)); err != nil {
+				return err
+			}
 		}
 		if err := e.launchOn(activeStream, e.ops.kPostAddBatch, 1, uint32(B), 256,
 			unsafe.Pointer(&e.dBOutH), unsafe.Pointer(&dl.postFFNNorm), unsafe.Pointer(&e.dBX),
