@@ -1,0 +1,228 @@
+#version 450
+
+// Register-blocked 64x64 FP32 GEMM (16x16 workgroup = 256 threads, 4x4 outputs/thread).
+// Padded shared memory [BK][65] avoids bank conflicts. Uses vec4 coalesced loads when
+// dimensions are 4-aligned. Supports transposeLeft, transposeRight, broadcast RHS
+// (rhsBatchStride == 0), batched Z, and arbitrary shapes.
+// Pure core Vulkan 1.1 (8,320 bytes shared memory < 16 KiB minimum).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Left { float lhs[]; };
+layout(set = 0, binding = 0, std430) readonly buffer LeftV4 { vec4 lhs4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Right { float rhs[]; };
+layout(set = 0, binding = 1, std430) readonly buffer RightV4 { vec4 rhs4[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float result[]; };
+
+layout(push_constant) uniform Layout {
+    uint rows, inner, cols, rhsBatchStride, transposeLeft, transposeRight;
+    float outputScale;
+} p;
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 16u;
+
+shared float leftTile[BK][BM + 1u];
+shared float rightTile[BK][BN + 1u];
+
+float loadLeft(uint leftBase, uint row, uint k) {
+    return lhs[leftBase + (p.transposeLeft != 0u ? k * p.rows + row : row * p.inner + k)];
+}
+
+float loadRight(uint rightBase, uint k, uint col) {
+    return rhs[rightBase + (p.transposeRight != 0u ? col * p.inner + k : k * p.cols + col)];
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+
+    uint rowBase = gl_WorkGroupID.y * BM;
+    uint colBase = gl_WorkGroupID.x * BN;
+    uint batch = gl_WorkGroupID.z;
+    uint leftBase = batch * p.rows * p.inner;
+    uint rightBase = batch * p.rhsBatchStride;
+
+    // Interleaved thread-to-output mapping (stride 16) gives bank-conflict-free
+    // shared-memory reads and coalesced 16-lane global writes.
+    uint r0 = ty;
+    uint r1 = ty + 16u;
+    uint r2 = ty + 32u;
+    uint r3 = ty + 48u;
+
+    uint c0 = tx;
+    uint c1 = tx + 16u;
+    uint c2 = tx + 32u;
+    uint c3 = tx + 48u;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    bool fullRows = (rowBase + BM) <= p.rows;
+    bool fullCols = (colBase + BN) <= p.cols;
+    bool aligned4 = (((leftBase | rightBase | p.inner | p.cols) & 3u) == 0u);
+    bool fastA = (p.transposeLeft == 0u) && fullRows && aligned4;
+    bool fastB = (p.transposeRight == 0u) && fullCols && aligned4;
+
+    // Cooperative load indices for A (64x16 = 1024 elems, 4 elems/thread along K)
+    uint aRow = tid >> 2u;          // 0..63
+    uint aK4  = tid & 3u;           // 0..3
+    uint aK0  = aK4 << 2u;          // 0, 4, 8, 12
+
+    // Cooperative load indices for B (16x64 = 1024 elems, 4 elems/thread along N)
+    uint bK    = tid >> 4u;         // 0..15
+    uint bCol4 = tid & 15u;         // 0..15
+    uint bCol0 = bCol4 << 2u;       // 0..60 step 4
+
+    uint kLimitFull = p.inner & ~(BK - 1u);
+
+    if (fastA && fastB) {
+        uint inner4 = p.inner >> 2u;
+        uint cols4 = p.cols >> 2u;
+        uint aOff4 = (leftBase >> 2u) + (rowBase + aRow) * inner4 + aK4;
+        uint bOff4 = (rightBase >> 2u) + bK * cols4 + (colBase >> 2u) + bCol4;
+        uint bStep4 = BK * cols4;
+
+        for (uint kBase = 0u; kBase < kLimitFull; kBase += BK) {
+            vec4 va = lhs4[aOff4];
+            vec4 vb = rhs4[bOff4];
+            aOff4 += 4u;
+            bOff4 += bStep4;
+
+            leftTile[aK0 + 0u][aRow] = va.x;
+            leftTile[aK0 + 1u][aRow] = va.y;
+            leftTile[aK0 + 2u][aRow] = va.z;
+            leftTile[aK0 + 3u][aRow] = va.w;
+
+            rightTile[bK][bCol0 + 0u] = vb.x;
+            rightTile[bK][bCol0 + 1u] = vb.y;
+            rightTile[bK][bCol0 + 2u] = vb.z;
+            rightTile[bK][bCol0 + 3u] = vb.w;
+
+            barrier();
+
+            for (uint kk = 0u; kk < BK; kk += 4u) {
+                vec4 bv0 = vec4(rightTile[kk+0u][c0], rightTile[kk+0u][c1], rightTile[kk+0u][c2], rightTile[kk+0u][c3]);
+                vec4 a0 = vec4(leftTile[kk+0u][r0], leftTile[kk+0u][r1], leftTile[kk+0u][r2], leftTile[kk+0u][r3]);
+                acc0 = fma(vec4(a0.x), bv0, acc0);
+                acc1 = fma(vec4(a0.y), bv0, acc1);
+                acc2 = fma(vec4(a0.z), bv0, acc2);
+                acc3 = fma(vec4(a0.w), bv0, acc3);
+
+                vec4 bv1 = vec4(rightTile[kk+1u][c0], rightTile[kk+1u][c1], rightTile[kk+1u][c2], rightTile[kk+1u][c3]);
+                vec4 a1 = vec4(leftTile[kk+1u][r0], leftTile[kk+1u][r1], leftTile[kk+1u][r2], leftTile[kk+1u][r3]);
+                acc0 = fma(vec4(a1.x), bv1, acc0);
+                acc1 = fma(vec4(a1.y), bv1, acc1);
+                acc2 = fma(vec4(a1.z), bv1, acc2);
+                acc3 = fma(vec4(a1.w), bv1, acc3);
+
+                vec4 bv2 = vec4(rightTile[kk+2u][c0], rightTile[kk+2u][c1], rightTile[kk+2u][c2], rightTile[kk+2u][c3]);
+                vec4 a2 = vec4(leftTile[kk+2u][r0], leftTile[kk+2u][r1], leftTile[kk+2u][r2], leftTile[kk+2u][r3]);
+                acc0 = fma(vec4(a2.x), bv2, acc0);
+                acc1 = fma(vec4(a2.y), bv2, acc1);
+                acc2 = fma(vec4(a2.z), bv2, acc2);
+                acc3 = fma(vec4(a2.w), bv2, acc3);
+
+                vec4 bv3 = vec4(rightTile[kk+3u][c0], rightTile[kk+3u][c1], rightTile[kk+3u][c2], rightTile[kk+3u][c3]);
+                vec4 a3 = vec4(leftTile[kk+3u][r0], leftTile[kk+3u][r1], leftTile[kk+3u][r2], leftTile[kk+3u][r3]);
+                acc0 = fma(vec4(a3.x), bv3, acc0);
+                acc1 = fma(vec4(a3.y), bv3, acc1);
+                acc2 = fma(vec4(a3.z), bv3, acc2);
+                acc3 = fma(vec4(a3.w), bv3, acc3);
+            }
+
+            barrier();
+        }
+
+        if (kLimitFull < p.inner) {
+            uint kBase = kLimitFull;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint lk = aK0 + j;
+                leftTile[lk][aRow] = (kBase + lk < p.inner) ? lhs[leftBase + (rowBase + aRow) * p.inner + (kBase + lk)] : 0.0;
+                uint bc = bCol0 + j;
+                rightTile[bK][bc] = (kBase + bK < p.inner) ? rhs[rightBase + (kBase + bK) * p.cols + (colBase + bc)] : 0.0;
+            }
+            barrier();
+            uint rem = p.inner - kBase;
+            for (uint kk = 0u; kk < rem; ++kk) {
+                vec4 bv = vec4(rightTile[kk][c0], rightTile[kk][c1], rightTile[kk][c2], rightTile[kk][c3]);
+                acc0 = fma(vec4(leftTile[kk][r0]), bv, acc0);
+                acc1 = fma(vec4(leftTile[kk][r1]), bv, acc1);
+                acc2 = fma(vec4(leftTile[kk][r2]), bv, acc2);
+                acc3 = fma(vec4(leftTile[kk][r3]), bv, acc3);
+            }
+        }
+
+        float sc = p.outputScale;
+        uint outBase = batch * p.rows * p.cols;
+        uint gR0 = outBase + (rowBase + r0) * p.cols + colBase;
+        uint gR1 = outBase + (rowBase + r1) * p.cols + colBase;
+        uint gR2 = outBase + (rowBase + r2) * p.cols + colBase;
+        uint gR3 = outBase + (rowBase + r3) * p.cols + colBase;
+
+        result[gR0 + c0] = acc0.x * sc;
+        result[gR0 + c1] = acc0.y * sc;
+        result[gR0 + c2] = acc0.z * sc;
+        result[gR0 + c3] = acc0.w * sc;
+
+        result[gR1 + c0] = acc1.x * sc;
+        result[gR1 + c1] = acc1.y * sc;
+        result[gR1 + c2] = acc1.z * sc;
+        result[gR1 + c3] = acc1.w * sc;
+
+        result[gR2 + c0] = acc2.x * sc;
+        result[gR2 + c1] = acc2.y * sc;
+        result[gR2 + c2] = acc2.z * sc;
+        result[gR2 + c3] = acc2.w * sc;
+
+        result[gR3 + c0] = acc3.x * sc;
+        result[gR3 + c1] = acc3.y * sc;
+        result[gR3 + c2] = acc3.z * sc;
+        result[gR3 + c3] = acc3.w * sc;
+        return;
+    }
+
+    // General path: arbitrary transposeLeft / transposeRight / non-multiple tile edges.
+    for (uint kBase = 0u; kBase < p.inner; kBase += BK) {
+        for (uint j = 0u; j < 4u; ++j) {
+            uint lk = aK0 + j;
+            uint gr = rowBase + aRow;
+            uint gk = kBase + lk;
+            leftTile[lk][aRow] = (gr < p.rows && gk < p.inner) ? loadLeft(leftBase, gr, gk) : 0.0;
+
+            uint gc = colBase + bCol0 + j;
+            uint gkb = kBase + bK;
+            rightTile[bK][bCol0 + j] = (gc < p.cols && gkb < p.inner) ? loadRight(rightBase, gkb, gc) : 0.0;
+        }
+        barrier();
+
+        uint rem = min(BK, p.inner - kBase);
+        for (uint kk = 0u; kk < rem; ++kk) {
+            vec4 bv = vec4(rightTile[kk][c0], rightTile[kk][c1], rightTile[kk][c2], rightTile[kk][c3]);
+            acc0 = fma(vec4(leftTile[kk][r0]), bv, acc0);
+            acc1 = fma(vec4(leftTile[kk][r1]), bv, acc1);
+            acc2 = fma(vec4(leftTile[kk][r2]), bv, acc2);
+            acc3 = fma(vec4(leftTile[kk][r3]), bv, acc3);
+        }
+        barrier();
+    }
+
+    float sc = p.outputScale;
+    uint outBase = batch * p.rows * p.cols;
+    uint rs[4] = uint[4](rowBase + r0, rowBase + r1, rowBase + r2, rowBase + r3);
+    uint cs[4] = uint[4](colBase + c0, colBase + c1, colBase + c2, colBase + c3);
+    vec4 accs[4] = vec4[4](acc0, acc1, acc2, acc3);
+
+    for (uint i = 0u; i < 4u; ++i) {
+        if (rs[i] < p.rows) {
+            uint rowOff = outBase + rs[i] * p.cols;
+            if (cs[0] < p.cols) result[rowOff + cs[0]] = accs[i].x * sc;
+            if (cs[1] < p.cols) result[rowOff + cs[1]] = accs[i].y * sc;
+            if (cs[2] < p.cols) result[rowOff + cs[2]] = accs[i].z * sc;
+            if (cs[3] < p.cols) result[rowOff + cs[3]] = accs[i].w * sc;
+        }
+    }
+}

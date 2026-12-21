@@ -9,6 +9,7 @@ package vulkan
 import "C"
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -48,6 +49,12 @@ func NewMatMulAccelerator() (backend.MatMulAccelerator, error) {
 	}
 	if device == nil {
 		return nil, nil
+	}
+	if len(matmulTiledSPIRV) >= 20 && len(matmulTiledSPIRV)%4 == 0 {
+		code := make([]uint32, len(matmulTiledSPIRV)/4)
+		if _, err := binary.Decode(matmulTiledSPIRV, binary.LittleEndian, code); err == nil {
+			_ = C.vkmm_enable_tiled(device, (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(code))), C.size_t(len(matmulTiledSPIRV)), &failure)
+		}
 	}
 	return &matMulAccelerator{device: device, limits: limits, bound: make(map[string]matrix)}, nil
 }
@@ -235,6 +242,122 @@ func (a *matMulAccelerator) RunMatMul(inputs []*backend.Tensor, out eosartifact.
 
 func (a *matMulAccelerator) RunMatMulWithTranspose(inputs []*backend.Tensor, out eosartifact.ValueType, tl, tr bool) (backend.StepDispatchResult, error) {
 	return a.runMatMulWithScale(inputs, out, tl, tr, 1)
+}
+
+func (a *matMulAccelerator) runMatMulMode(left, right *backend.Tensor, scale float32, mode int) ([]float32, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
+		return nil, fmt.Errorf("vulkan matmul accelerator is closed")
+	}
+	l, err := a.operand(left, false)
+	if err != nil {
+		return nil, err
+	}
+	r, err := a.operand(right, false)
+	if err != nil {
+		return nil, err
+	}
+	rows, inner := matrixDims(l.shape, false)
+	rightInner, cols := matrixDims(r.shape, false)
+	if inner != rightInner {
+		return nil, fmt.Errorf("vulkan: incompatible matrix shapes %v x %v", l.shape, r.shape)
+	}
+	n, err := a.elements([]int{rows, cols})
+	if err != nil {
+		return nil, err
+	}
+	lb, err := a.alloc(len(l.data), l.data)
+	if err != nil {
+		return nil, err
+	}
+	defer C.vkmm_free(a.device, lb)
+	rb, err := a.alloc(len(r.data), r.data)
+	if err != nil {
+		return nil, err
+	}
+	defer C.vkmm_free(a.device, rb)
+	ob, err := a.alloc(n, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer C.vkmm_free(a.device, ob)
+	layout := C.vkmm_layout{rows: C.uint32_t(rows), inner: C.uint32_t(inner), cols: C.uint32_t(cols), output_scale: C.float(scale)}
+	data := make([]float32, n)
+	var failure C.vkmm_error
+	var rc C.int
+	switch mode {
+	case 0:
+		rc = C.vkmm_run_baseline(a.device, lb, rb, ob, layout, 1, (*C.float)(unsafe.Pointer(&data[0])), &failure)
+	case 1:
+		rc = C.vkmm_run_tiled(a.device, lb, rb, ob, layout, 1, (*C.float)(unsafe.Pointer(&data[0])), &failure)
+	default:
+		rc = C.vkmm_run(a.device, lb, rb, ob, layout, 1, (*C.float)(unsafe.Pointer(&data[0])), &failure)
+	}
+	if rc != 0 {
+		return nil, vkError(&failure)
+	}
+	return data, nil
+}
+
+// benchMatMulKernel benchmarks both amortized device-only kernel time (all DEVICE_LOCAL, N dispatches
+// in one command buffer) and verifies output correctness via host readback.
+func (a *matMulAccelerator) benchMatMulKernel(left, right []float32, m, k, n, iters int, tiled bool) ([]float32, time.Duration, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.device == nil {
+		return nil, 0, fmt.Errorf("vulkan matmul accelerator is closed")
+	}
+	var lb, rb, obDev, obHost *C.vkmm_buffer
+	var failure C.vkmm_error
+	if C.vkmm_alloc_device(a.device, C.size_t(len(left))*4, unsafe.Pointer(unsafe.SliceData(left)), &lb, &failure) != 0 {
+		return nil, 0, vkError(&failure)
+	}
+	defer C.vkmm_free(a.device, lb)
+	if C.vkmm_alloc_device(a.device, C.size_t(len(right))*4, unsafe.Pointer(unsafe.SliceData(right)), &rb, &failure) != 0 {
+		return nil, 0, vkError(&failure)
+	}
+	defer C.vkmm_free(a.device, rb)
+	if C.vkmm_alloc_device(a.device, C.size_t(m*n)*4, nil, &obDev, &failure) != 0 {
+		return nil, 0, vkError(&failure)
+	}
+	defer C.vkmm_free(a.device, obDev)
+	if C.vkmm_alloc(a.device, C.size_t(m*n)*4, nil, &obHost, &failure) != 0 {
+		return nil, 0, vkError(&failure)
+	}
+	defer C.vkmm_free(a.device, obHost)
+	layout := C.vkmm_layout{rows: C.uint32_t(m), inner: C.uint32_t(k), cols: C.uint32_t(n), output_scale: 1}
+	tiledInt := C.int(0)
+	if tiled {
+		tiledInt = 1
+	}
+	// Warmup + verify readback
+	data := make([]float32, m*n)
+	var rc C.int
+	if tiled {
+		rc = C.vkmm_run_tiled(a.device, lb, rb, obHost, layout, 1, (*C.float)(unsafe.Pointer(&data[0])), &failure)
+	} else {
+		rc = C.vkmm_run_baseline(a.device, lb, rb, obHost, layout, 1, (*C.float)(unsafe.Pointer(&data[0])), &failure)
+	}
+	if rc != 0 {
+		return nil, 0, vkError(&failure)
+	}
+	// Amortized GPU-only dispatch timing: time (1 + iters) - 1 dispatch in single submit
+	start1 := time.Now()
+	if C.vkmm_dispatch_bench(a.device, lb, rb, obDev, layout, 1, 1, tiledInt, &failure) != 0 {
+		return nil, 0, vkError(&failure)
+	}
+	d1 := time.Since(start1)
+	startN := time.Now()
+	if C.vkmm_dispatch_bench(a.device, lb, rb, obDev, layout, 1, C.uint32_t(iters+1), tiledInt, &failure) != 0 {
+		return nil, 0, vkError(&failure)
+	}
+	dN := time.Since(startN)
+	per := (dN - d1) / time.Duration(iters)
+	if per <= 0 {
+		per = dN / time.Duration(iters+1)
+	}
+	return data, per, nil
 }
 
 func (a *matMulAccelerator) runMatMulWithScale(inputs []*backend.Tensor, out eosartifact.ValueType, tl, tr bool, scale float32) (backend.StepDispatchResult, error) {

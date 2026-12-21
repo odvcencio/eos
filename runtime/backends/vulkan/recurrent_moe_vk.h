@@ -16,6 +16,10 @@ typedef struct {
     uint32_t device_type;
     uint32_t max_storage_range;
     uint32_t max_groups[3];
+    uint32_t subgroup_size;
+    uint32_t subgroup_supported_stages;
+    uint32_t subgroup_supported_ops;
+    uint32_t has_subgroup_arith;
 } vkq4_info;
 
 enum {
@@ -23,7 +27,8 @@ enum {
     VKQ4_PIPE_MOE_TQ3 = 1,
     VKQ4_PIPE_STATE_VOCAB = 2,
     VKQ4_PIPE_LOOPED_MOE = 3,
-    VKQ4_PIPE_COUNT = 4
+    VKQ4_PIPE_GLIMMER_NVFP4 = 4,
+    VKQ4_PIPE_COUNT = 5
 };
 
 typedef struct {

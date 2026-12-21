@@ -3,6 +3,13 @@
 
 package vulkan
 
+import _ "embed"
+
+//go:generate glslangValidator -V --target-env vulkan1.1 -Os -o matmul_tiled.spv matmul_tiled.comp
+
+//go:embed matmul_tiled.spv
+var matmulTiledSPIRV []byte
+
 var matmulSPIRV = [...]uint32{
 	0x07230203, 0x00010000, 0x0008000b, 0x000000f1, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
 	0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,

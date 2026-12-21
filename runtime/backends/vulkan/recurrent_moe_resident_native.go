@@ -43,6 +43,8 @@ type RecurrentMoEResidentStats struct {
 	RoutedDecodeTokens     uint64
 	RoutedDecodeNanos      uint64
 	VocabHeadEvaluations   uint64
+	UsingSubgroups         bool
+	SubgroupSize           uint32
 }
 
 var (
@@ -354,6 +356,24 @@ func NewRecurrentMoEResident(ctx context.Context, hidden, expertWidth, topK, num
 		C.vkq4_close(vkCtx)
 		return nil, fmt.Errorf("Vulkan RecurrentMoE TQ3 normBytes must be 1 or 4, got %d", normBytes)
 	}
+	usingSubgroups := false
+	if info.has_subgroup_arith != 0 && info.subgroup_size == 32 && os.Getenv("EOS_VULKAN_NO_SUBGROUPS") != "1" {
+		linSubW, lerr := decodeSPIRVWords(recurrentMoELinearSubgroupSPIRV)
+		moeSubW, merr := decodeSPIRVWords(recurrentMoEMoETQ3SubgroupSPIRV)
+		if lerr == nil && merr == nil {
+			if C.vkq4_load_pipe(vkCtx, C.VKQ4_PIPE_LINEAR,
+				(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(linSubW))), C.size_t(len(recurrentMoELinearSubgroupSPIRV)), &verr) == 0 {
+				if C.vkq4_load_pipe(vkCtx, C.VKQ4_PIPE_MOE_TQ3,
+					(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(moeSubW))), C.size_t(len(recurrentMoEMoETQ3SubgroupSPIRV)), &verr) == 0 {
+					usingSubgroups = true
+				} else {
+					// Restore baseline linear pipeline so both stay matched on fallback.
+					_ = C.vkq4_load_pipe(vkCtx, C.VKQ4_PIPE_LINEAR,
+						(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(linW))), C.size_t(len(recurrentMoELinearSPIRV)), &verr)
+				}
+			}
+		}
+	}
 	v := &RecurrentMoEResident{
 		ctx:          vkCtx,
 		info:         info,
@@ -380,6 +400,8 @@ func NewRecurrentMoEResident(ctx context.Context, hidden, expertWidth, topK, num
 	v.stats.Device = C.GoString(&info.device_name[0])
 	v.stats.Packing = packing
 	v.stats.TQ3NormBytes = normBytes
+	v.stats.UsingSubgroups = usingSubgroups
+	v.stats.SubgroupSize = uint32(info.subgroup_size)
 
 	if spec.Dim != backend.RoutedTQ3GroupSize || spec.BitWidth != 3 || len(spec.Centroids) != 8 || len(spec.Rounds) < 1 {
 		_ = v.Close()

@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"unsafe"
 
@@ -188,14 +189,30 @@ func (v *RecurrentMoEResident) ensureLoopedPipeLocked() error {
 	if v.ctx == nil {
 		return fmt.Errorf("Vulkan looped MoE requires an open Vulkan device")
 	}
-	words, err := decodeSPIRVWords(loopedMoESPIRV)
+	spv := loopedMoESPIRV
+	useSub := v.info.has_subgroup_arith != 0 && os.Getenv("EOS_VULKAN_NO_SUBGROUPS") != "1" && len(loopedMoESubgroupSPIRV) >= 20
+	if useSub {
+		spv = loopedMoESubgroupSPIRV
+	}
+	words, err := decodeSPIRVWords(spv)
 	if err != nil {
 		return err
 	}
 	var verr C.vkq4_error
 	if C.vkq4_load_pipe(v.ctx, C.int(vkLoopedPipeSlot),
-		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(words))), C.size_t(len(loopedMoESPIRV)), &verr) != 0 {
-		return vkq4Err(&verr)
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(words))), C.size_t(len(spv)), &verr) != 0 {
+		if useSub {
+			baseWords, berr := decodeSPIRVWords(loopedMoESPIRV)
+			if berr != nil {
+				return berr
+			}
+			if C.vkq4_load_pipe(v.ctx, C.int(vkLoopedPipeSlot),
+				(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(baseWords))), C.size_t(len(loopedMoESPIRV)), &verr) != 0 {
+				return vkq4Err(&verr)
+			}
+		} else {
+			return vkq4Err(&verr)
+		}
 	}
 	v.loopedPipe = true
 	return nil

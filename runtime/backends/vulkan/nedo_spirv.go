@@ -2,14 +2,28 @@ package vulkan
 
 import _ "embed"
 
+//go:generate glslangValidator -V --target-env vulkan1.1 -Os -o nedo_infer_subgroup.spv nedo_infer_subgroup.comp
+
 //go:embed nedo_infer.comp
 var nedoVulkanShader string
+
+//go:embed nedo_infer_subgroup.comp
+var nedoVulkanSubgroupShader string
+
+//go:embed nedo_infer_subgroup.spv
+var nedoVulkanSubgroupSPIRV []byte
 
 //go:embed recurrent_moe_linear_subgroup.comp
 var recurrentMoESubgroupShader string
 
 // NeDOVulkanShaderSource returns the embedded NeDO compute shader source.
 func NeDOVulkanShaderSource() string { return nedoVulkanShader }
+
+// NeDOVulkanSubgroupShaderSource returns the embedded subgroup-accelerated NeDO shader source.
+func NeDOVulkanSubgroupShaderSource() string { return nedoVulkanSubgroupShader }
+
+// NeDOVulkanSubgroupSPIRVBytes returns the compiled subgroup-accelerated NeDO SPIR-V module.
+func NeDOVulkanSubgroupSPIRVBytes() []byte { return nedoVulkanSubgroupSPIRV }
 
 // RecurrentMoESubgroupShaderSource returns the embedded subgroup linear compute shader source.
 func RecurrentMoESubgroupShaderSource() string { return recurrentMoESubgroupShader }

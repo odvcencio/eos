@@ -80,7 +80,9 @@ struct vkmm_device {
     VkPhysicalDeviceMemoryProperties memory;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
-    VkPipeline pipeline, rowwise, decoder;
+    VkPipeline pipeline, pipeline_tiled, rowwise, decoder;
+    PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
+    int no_tiled;
     VkDescriptorPool pool;
     VkDescriptorSet set;
     VkDescriptorPool decoder_pool;
@@ -118,6 +120,7 @@ void vkmm_close(vkmm_device *d) {
     vkmm_free(d, d->readback);
     if (d->decoder) d->DestroyPipeline(d->device, d->decoder, NULL);
     if (d->rowwise) d->DestroyPipeline(d->device, d->rowwise, NULL);
+    if (d->pipeline_tiled) d->DestroyPipeline(d->device, d->pipeline_tiled, NULL);
     if (d->pipeline) d->DestroyPipeline(d->device, d->pipeline, NULL);
     if (d->layout) d->DestroyPipelineLayout(d->device, d->layout, NULL);
     if (d->set_layout) d->DestroyDescriptorSetLayout(d->device, d->set_layout, NULL);
@@ -173,6 +176,28 @@ static int select_device(vkmm_device *d, VkPhysicalDevice *physical, uint32_t *f
             limits->device_type = props.deviceType;
             limits->max_buffer_bytes = props.limits.maxStorageBufferRange;
             memcpy(limits->max_groups, props.limits.maxComputeWorkGroupCount, sizeof(limits->max_groups));
+            limits->subgroup_size = 0;
+            limits->subgroup_supported_stages = 0;
+            limits->subgroup_supported_ops = 0;
+            limits->has_subgroup_arith = 0;
+            if (d->GetPhysicalDeviceProperties2) {
+                VkPhysicalDeviceSubgroupProperties sg = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+                    .pNext = NULL
+                };
+                VkPhysicalDeviceProperties2 p2 = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                    .pNext = &sg
+                };
+                d->GetPhysicalDeviceProperties2(devices[i], &p2);
+                limits->subgroup_size = sg.subgroupSize;
+                limits->subgroup_supported_stages = (uint32_t)sg.supportedStages;
+                limits->subgroup_supported_ops = (uint32_t)sg.supportedOperations;
+                if ((sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                    (sg.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)) {
+                    limits->has_subgroup_arith = 1;
+                }
+            }
             break;
         }
         free(queues);
@@ -197,13 +222,22 @@ static int init_pipeline(vkmm_device *d, const uint32_t *code, size_t bytes,
     return 0;
 }
 
+int vkmm_enable_tiled(vkmm_device *d, const uint32_t *code, size_t bytes, vkmm_error *error) {
+    if (d->pipeline_tiled) return 0;
+    return init_pipeline(d, code, bytes, &d->pipeline_tiled, error);
+}
+
 int vkmm_enable_rowwise(vkmm_device *d, const uint32_t *code, size_t bytes, vkmm_error *error) {
     if (d->rowwise) return 0;
     return init_pipeline(d, code, bytes, &d->rowwise, error);
 }
 
 int vkmm_enable_decoder(vkmm_device *d, const uint32_t *code, size_t bytes, vkmm_error *error) {
-    return init_pipeline(d, code, bytes, &d->decoder, error);
+    VkPipeline next = 0;
+    if (init_pipeline(d, code, bytes, &next, error)) return -1;
+    if (d->decoder) d->DestroyPipeline(d->device, d->decoder, NULL);
+    d->decoder = next;
+    return 0;
 }
 
 static int init_compute(vkmm_device *d, VkPhysicalDevice physical, uint32_t family,
@@ -259,6 +293,11 @@ int vkmm_open(const uint32_t *code, size_t bytes, vkmm_device **out, vkmm_limits
 } while (0);
     VK_FUNCTIONS(LOAD)
 #undef LOAD
+    d->GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)load_symbol(d->library, "vkGetPhysicalDeviceProperties2");
+    {
+        const char *env = getenv("EOS_VULKAN_NO_TILED");
+        d->no_tiled = (env && env[0] == '1');
+    }
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "Eos", .apiVersion = VK11};
     VkInstanceCreateInfo instance = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkResult status = d->CreateInstance(&instance, NULL, &d->instance);
@@ -384,10 +423,58 @@ static int run_grid(vkmm_device *d, VkPipeline pipeline, vkmm_buffer *left,
     return 0;
 }
 
-int vkmm_run(vkmm_device *d, vkmm_buffer *left, vkmm_buffer *right, vkmm_buffer *out,
-             vkmm_layout layout, uint32_t batches, float *result, vkmm_error *error) {
+int vkmm_run_baseline(vkmm_device *d, vkmm_buffer *left, vkmm_buffer *right, vkmm_buffer *out,
+                      vkmm_layout layout, uint32_t batches, float *result, vkmm_error *error) {
     return run_grid(d, d->pipeline, left, right, out, layout, (layout.cols + 7)/8,
                     (layout.rows + 7)/8, batches, result, error);
+}
+
+int vkmm_run_tiled(vkmm_device *d, vkmm_buffer *left, vkmm_buffer *right, vkmm_buffer *out,
+                   vkmm_layout layout, uint32_t batches, float *result, vkmm_error *error) {
+    if (!d->pipeline_tiled) {
+        return fail(error, "tiled matmul pipeline not enabled", VK_ERROR_FEATURE_NOT_PRESENT);
+    }
+    return run_grid(d, d->pipeline_tiled, left, right, out, layout, (layout.cols + 63)/64,
+                    (layout.rows + 63)/64, batches, result, error);
+}
+
+int vkmm_run(vkmm_device *d, vkmm_buffer *left, vkmm_buffer *right, vkmm_buffer *out,
+             vkmm_layout layout, uint32_t batches, float *result, vkmm_error *error) {
+    if (d->pipeline_tiled && !d->no_tiled &&
+        layout.rows >= 16 && layout.cols >= 16 && layout.inner >= 16) {
+        return vkmm_run_tiled(d, left, right, out, layout, batches, result, error);
+    }
+    return vkmm_run_baseline(d, left, right, out, layout, batches, result, error);
+}
+
+int vkmm_dispatch_bench(vkmm_device *d, vkmm_buffer *left, vkmm_buffer *right, vkmm_buffer *out,
+                        vkmm_layout layout, uint32_t batches, uint32_t iters, int tiled, vkmm_error *error) {
+    VkPipeline pipe = tiled ? d->pipeline_tiled : d->pipeline;
+    if (!pipe) return fail(error, "pipeline not enabled", VK_ERROR_FEATURE_NOT_PRESENT);
+    uint32_t gx = tiled ? (layout.cols + 63) / 64 : (layout.cols + 7) / 8;
+    uint32_t gy = tiled ? (layout.rows + 63) / 64 : (layout.rows + 7) / 8;
+    CHECK(ResetCommandPool(d->device, d->commands, 0));
+    write_descriptors(d, d->set, left, right, out);
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    CHECK(BeginCommandBuffer(d->cmd, &begin));
+    d->CmdBindPipeline(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    d->CmdBindDescriptorSets(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->layout, 0, 1, &d->set, 0, NULL);
+    d->CmdPushConstants(d->cmd, d->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(layout), &layout);
+    VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT};
+    for (uint32_t i = 0; i < iters; ++i) {
+        d->CmdDispatch(d->cmd, gx, gy, batches);
+        if (i + 1 < iters) {
+            d->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        }
+    }
+    CHECK(EndCommandBuffer(d->cmd));
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &d->cmd};
+    CHECK(QueueSubmit(d->queue, 1, &submit, 0));
+    CHECK(QueueWaitIdle(d->queue));
+    return 0;
 }
 
 int vkmm_run_rowwise(vkmm_device *d, vkmm_buffer *in, vkmm_buffer *out,

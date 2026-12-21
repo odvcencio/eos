@@ -56,6 +56,38 @@ func TestVulkanComputeShadersCompile(t *testing.T) {
 	}
 }
 
+func TestVulkanAllShadersCompileVulkan11(t *testing.T) {
+	glslang, err := exec.LookPath("glslangValidator")
+	if err != nil {
+		t.Skip("glslangValidator not installed")
+	}
+	for _, source := range []string{
+		"matmul.comp",
+		"matmul_tiled.comp",
+		"decoder.comp",
+		"decoder_subgroup.comp",
+		"looped_moe.comp",
+		"looped_moe_subgroup.comp",
+		"nedo_infer.comp",
+		"nedo_infer_subgroup.comp",
+		"recurrent_moe_linear.comp",
+		"recurrent_moe_linear_subgroup.comp",
+		"recurrent_moe_moe_tq3.comp",
+		"recurrent_moe_moe_tq3_subgroup.comp",
+		"recurrent_moe_state_vocab.comp",
+		"glimmer_nvfp4.comp",
+		"glimmer_nvfp4_subgroup.comp",
+	} {
+		t.Run(source, func(t *testing.T) {
+			spv := filepath.Join(t.TempDir(), source+".spv")
+			cmd := exec.Command(glslang, "-V", "--target-env", "vulkan1.1", "-Os", "-o", spv, source)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("glslangValidator %s: %v\n%s", source, err, out)
+			}
+		})
+	}
+}
+
 func TestVulkanShaderRegistry(t *testing.T) {
 	sources := VulkanComputeShaderSources()
 	if len(sources) != 2 {

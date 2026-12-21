@@ -25,6 +25,8 @@ type RecurrentMoEResidentStats struct {
 	RoutedDecodeTokens     uint64
 	RoutedDecodeNanos      uint64
 	VocabHeadEvaluations   uint64
+	UsingSubgroups         bool
+	SubgroupSize           uint32
 }
 
 // RecurrentMoEResident is unavailable on non-Vulkan or cgo-disabled builds.
