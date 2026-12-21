@@ -177,6 +177,7 @@ func runServe(args []string) error {
 	moeNeedleInfillOnly := fs.Bool("moe-needle-infill-only", false, "use --moe-needle only for fill-in-the-middle completions")
 	moePrefixCache := fs.Bool("moe-prefix-cache", false, "reuse one Mini prompt prefix across consecutive requests on CPU or CUDA")
 	moeSpeculativeFlag := fs.String("moe-speculative", "off", "LoopedMoE speculative decoding: off, prompt, loop, theseus, or auto")
+	theseusSkipFlag := fs.String("theseus-skip-layers", "", "comma-separated non-boundary layer indices skipped during Theseus 2.0 drafting")
 	dailyPreset := fs.Bool("daily", false, "enable tuned consumer-GPU daily-driver defaults for Aether Mini and/or Aether Max (Q4 KV, TQ3 experts, prefix cache, speculation)")
 	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB for auto-detected Muse Glimmer serving (0 uses live free VRAM)")
 	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits for Muse Glimmer (4 or 16)")
@@ -374,6 +375,15 @@ func runServe(args []string) error {
 		specCfg, _, serr := parseMoESpeculative(*moeSpeculativeFlag)
 		if serr != nil {
 			return fmt.Errorf("invalid --moe-speculative: %w", serr)
+		}
+		if isTheseusSpecMode(*moeSpeculativeFlag) {
+			specCfg.EnableTheseus = true
+			specCfg.EnableLoopEarlyExit = true
+		}
+		if skip, lerr := parseTheseusSkipLayers(*theseusSkipFlag); lerr != nil {
+			return lerr
+		} else if len(skip) > 0 {
+			specCfg.SkipLayers = skip
 		}
 		moeSpecCfg = specCfg
 		if _, rerr := resolveMoEBackend(moeBackendValue, *hostOnly, runtime.GOOS, nil); rerr != nil {

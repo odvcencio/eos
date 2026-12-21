@@ -10,15 +10,80 @@ import (
 	"m31labs.dev/eos/runtime/backends/internal/mistralops"
 )
 
+const mistralMaxScratchBytes = 64 << 20
+
 type mistralFastKernels struct {
 	gateUp uintptr
 	gemm   uintptr
 }
 
+type mistralFastScratch struct {
+	r     *RoutedQ4
+	x     uint64
+	xCap  int
+	y     uint64
+	yCap  int
+}
+
 var (
-	mistralFastMu    sync.Mutex
-	mistralFastCache = map[uintptr]mistralFastKernels{}
+	mistralFastMu      sync.Mutex
+	mistralFastCache   = map[uintptr]mistralFastKernels{}
+	mistralFastScratchCache = map[*MistralProjector]*mistralFastScratch{}
+	// Optional sm_80+ Tensor Core hook registered by mistral_mma_linux.go.
+	mistralTCMatMulHook func(p *MistralProjector, wPtr, xPtr, yPtr uint64, format, rows, cols, batch int, multiplier float32) (bool, error)
 )
+
+func (p *MistralProjector) ensureFastScratchLocked(xBytes, yBytes int) (xPtr, yPtr uint64, err error) {
+	if xBytes > mistralMaxScratchBytes || yBytes > mistralMaxScratchBytes {
+		return 0, 0, fmt.Errorf("Mistral MatMul exceeds %d MiB scratch buffer", mistralMaxScratchBytes>>20)
+	}
+	const baseCap = 4 << 20
+	xPtr, yPtr = p.x, p.y
+	if xBytes <= baseCap && yBytes <= baseCap {
+		return xPtr, yPtr, nil
+	}
+	mistralFastMu.Lock()
+	sc := mistralFastScratchCache[p]
+	if sc == nil || sc.r != p.r {
+		sc = &mistralFastScratch{r: p.r}
+		mistralFastScratchCache[p] = sc
+	}
+	mistralFastMu.Unlock()
+
+	grow := func(cur uint64, curCap, want int) (uint64, int, error) {
+		if want <= curCap {
+			return cur, curCap, nil
+		}
+		nCap := baseCap
+		if curCap*2 > nCap {
+			nCap = curCap * 2
+		}
+		for nCap < want {
+			nCap *= 2
+		}
+		if nCap > mistralMaxScratchBytes {
+			nCap = mistralMaxScratchBytes
+		}
+		var ptr uint64
+		if aerr := p.r.allocate(&ptr, nCap, true); aerr != nil {
+			return 0, 0, aerr
+		}
+		return ptr, nCap, nil
+	}
+	if xBytes > baseCap {
+		if sc.x, sc.xCap, err = grow(sc.x, sc.xCap, xBytes); err != nil {
+			return 0, 0, err
+		}
+		xPtr = sc.x
+	}
+	if yBytes > baseCap {
+		if sc.y, sc.yCap, err = grow(sc.y, sc.yCap, yBytes); err != nil {
+			return 0, 0, err
+		}
+		yPtr = sc.y
+	}
+	return xPtr, yPtr, nil
+}
 
 func (p *MistralProjector) fastKernelsLocked() (mistralFastKernels, error) {
 	mistralFastMu.Lock()
@@ -102,27 +167,42 @@ func (p *MistralProjector) MatMul(h uint64, format, rows, cols, batch int, multi
 	if format != 3 {
 		multiplier = 1
 	}
-	if len(x)*4 > 4<<20 || batch*rows*4 > 4<<20 {
+	xBytes := len(x) * 4
+	yBytes := batch * rows * 4
+	if xBytes > mistralMaxScratchBytes || yBytes > mistralMaxScratchBytes {
 		return nil, fmt.Errorf("Mistral MatMul exceeds scratch buffer")
 	}
 	out := make([]float32, batch*rows)
 	r := p.r
 	err := r.withContext(func() error {
+		xPtr, yPtr, serr := p.ensureFastScratchLocked(xBytes, yBytes)
+		if serr != nil {
+			return serr
+		}
+		if err := routedCUDAError("upload Mistral batch input", r.d.upload(xPtr, unsafe.Pointer(&x[0]), uintptr(xBytes))); err != nil {
+			return err
+		}
+		if mistralTCMatMulHook != nil {
+			used, tcErr := mistralTCMatMulHook(p, b.ptr, xPtr, yPtr, format, rows, cols, batch, multiplier)
+			if tcErr != nil {
+				return tcErr
+			}
+			if used {
+				return routedCUDAError("download Mistral batch output", r.d.download(unsafe.Pointer(&out[0]), yPtr, uintptr(yBytes)))
+			}
+		}
 		k, err := p.fastKernelsLocked()
 		if err != nil {
 			return err
 		}
-		if err := routedCUDAError("upload Mistral batch input", r.d.upload(p.x, unsafe.Pointer(&x[0]), uintptr(len(x)*4))); err != nil {
-			return err
-		}
 		f, rr, cc, bb := int32(format), int32(rows), int32(cols), int32(batch)
 		if err := r.gpuLaunch(k.gemm, (rows+3)/4, (batch+7)/8, 128,
-			unsafe.Pointer(&b.ptr), unsafe.Pointer(&p.x), unsafe.Pointer(&p.y),
+			unsafe.Pointer(&b.ptr), unsafe.Pointer(&xPtr), unsafe.Pointer(&yPtr),
 			unsafe.Pointer(&f), unsafe.Pointer(&rr), unsafe.Pointer(&cc), unsafe.Pointer(&bb),
 			unsafe.Pointer(&multiplier)); err != nil {
 			return err
 		}
-		return routedCUDAError("download Mistral batch output", r.d.download(unsafe.Pointer(&out[0]), p.y, uintptr(len(out)*4)))
+		return routedCUDAError("download Mistral batch output", r.d.download(unsafe.Pointer(&out[0]), yPtr, uintptr(yBytes)))
 	})
 	if err != nil {
 		return nil, err

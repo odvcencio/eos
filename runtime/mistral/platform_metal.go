@@ -8,8 +8,12 @@ import (
 	"m31labs.dev/eos/runtime/backends/metal"
 )
 
-func openSplitJoin(Device, int, int, int, int, int, int, float32) (splitJoinExecutor, error) {
-	return nil, nil
+func openSplitJoin(dev Device, format, dim, hiddenDim, topK, residentSlots, transientSlots int, tanhClamp float32) (splitJoinExecutor, error) {
+	p, ok := dev.(*metal.MistralProjector)
+	if !ok || p == nil {
+		return nil, nil
+	}
+	return p.NewSplitJoinExecutor(format, dim, hiddenDim, topK, residentSlots, transientSlots, tanhClamp)
 }
 
 // OpenDevice opens the requested native GPU on its default device.

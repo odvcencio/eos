@@ -537,6 +537,36 @@ func moeMillis(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)
 }
 
+func parseTheseusSkipLayers(raw string) ([]int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]int, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		v, err := strconv.Atoi(p)
+		if err != nil || v < 0 {
+			return nil, fmt.Errorf("invalid layer index %q in --theseus-skip-layers", p)
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func isTheseusSpecMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "theseus", "theseus2", "quiet9":
+		return true
+	default:
+		return false
+	}
+}
+
 // Generates text from prepared checkpoint.
 func runMoEGenerate(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("moe generate", flag.ContinueOnError)
@@ -547,7 +577,8 @@ func runMoEGenerate(ctx context.Context, args []string) error {
 	expertFormatFlag := fs.String("expert-format", "tq3", "routed expert packing: tq3|q4")
 	kvFormatFlag := fs.String("kv-format", "fp32", "KV cache format: fp32|q8|q4")
 	needleFlag := fs.String("needle", "", "optional .eosn v3 needle adapter path")
-	speculativeFlag := fs.String("speculative", "off", "speculative decoding: off|prompt|loop|auto")
+	speculativeFlag := fs.String("speculative", "off", "speculative decoding: off|prompt|loop|theseus|auto")
+	theseusSkipFlag := fs.String("theseus-skip-layers", "", "comma-separated non-boundary layer indices skipped during Theseus 2.0 drafting")
 	normBytesFlag := fs.Int("tq3-norm-bytes", 1, "TQ3 norm width: 0=auto, 1=one-byte log8, 4=four-byte")
 	denseFormatFlag := fs.String("dense-format", "q4", "dense matrix format: q4|f32")
 	uvaFlag := fs.String("uva-layers", "", "CUDA pinned-host UVA spill: empty=none, auto, or trailing layer count")
@@ -597,6 +628,21 @@ func runMoEGenerate(ctx context.Context, args []string) error {
 	specCfg, specEnabled, err := parseMoESpeculative(*speculativeFlag)
 	if err != nil {
 		return fmt.Errorf("invalid --speculative: %w", err)
+	}
+	if isTheseusSpecMode(*speculativeFlag) {
+		specCfg.EnableTheseus = true
+		specCfg.EnableLoopEarlyExit = true
+		if skip, serr := parseTheseusSkipLayers(*theseusSkipFlag); serr != nil {
+			return serr
+		} else if len(skip) > 0 {
+			specCfg.SkipLayers = skip
+		}
+	} else if strings.TrimSpace(*theseusSkipFlag) != "" {
+		skip, serr := parseTheseusSkipLayers(*theseusSkipFlag)
+		if serr != nil {
+			return serr
+		}
+		specCfg.SkipLayers = skip
 	}
 
 	class, _, detectErr := detectMoEClass(ctx, cf)
@@ -743,10 +789,15 @@ func runMoEGenerate(ctx context.Context, args []string) error {
 		report["needle"] = strings.TrimSpace(*needleFlag)
 	}
 	if specEnabled {
-		report["speculative_stats"] = map[string]any{
+		statsMap := map[string]any{
 			"drafted": specStats.Drafted, "accepted": specStats.Accepted,
 			"rollbacks": specStats.Rollbacks, "loop_draft_steps": specStats.LoopDraftSteps,
 		}
+		if specCfg.EnableTheseus {
+			statsMap["theseus"] = true
+			statsMap["theseus_skip_layers"] = specCfg.SkipLayers
+		}
+		report["speculative_stats"] = statsMap
 	}
 	if opened.gpu != nil {
 		report["uva_layers"] = uvaLayers
