@@ -15,5 +15,6 @@ func (m *ResidentMetalModel) Close() error                                      
 func (m *ResidentMetalModel) Reset()                                               {}
 func (m *ResidentMetalModel) Config() NemotronHConfig                              { return NemotronHConfig{} }
 func (m *ResidentMetalModel) StepToken(_ int, _ bool) (int, []float32, error)      { return 0, nil, fmt.Errorf("unsupported") }
+func (m *ResidentMetalModel) PrefillTokens(_ []int, _ bool) (int, []float32, error) { return 0, nil, fmt.Errorf("unsupported") }
 func (m *ResidentMetalModel) SeqLen() int                                          { return 0 }
 func (m *ResidentMetalModel) UsedBytes() uint64                                    { return 0 }

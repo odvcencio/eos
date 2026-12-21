@@ -275,11 +275,15 @@ func TestResidentMLX4MetalParity(t *testing.T) {
 	}
 
 	prompt := []int{1, 7, 13, 5, 29}
+	var lastStepTok int
+	var lastStepLogits []float32
 	for step, tok := range prompt {
 		gpuTok, gpuLogits, err := model.StepToken(tok, true)
 		if err != nil {
 			t.Fatalf("step %d Metal StepToken: %v", step, err)
 		}
+		lastStepTok = gpuTok
+		lastStepLogits = gpuLogits
 
 		// CPU reference forward pass using exact dequantized MLX4 weights.
 		x := append([]float32(nil), embedW[tok*H:(tok+1)*H]...)
@@ -334,5 +338,24 @@ func TestResidentMLX4MetalParity(t *testing.T) {
 			t.Fatalf("step %d argmax mismatch: gpu=%d cpu=%d (max_abs=%.6e)", step, gpuTok, cpuTok, maxAbs)
 		}
 	}
-	fmt.Printf("PASS TestResidentMLX4MetalParity (3L M/E/*, 5 steps, used_bytes=%d)\n", model.UsedBytes())
+	// Verify chunked PrefillTokens matches sequential StepToken bit-for-bit.
+	model.Reset()
+	pfTok, pfLogits, err := model.PrefillTokens(prompt, true)
+	if err != nil {
+		t.Fatalf("PrefillTokens: %v", err)
+	}
+	pfMaxAbs := 0.0
+	for i := 0; i < V; i++ {
+		d := math.Abs(float64(pfLogits[i] - lastStepLogits[i]))
+		if d > pfMaxAbs {
+			pfMaxAbs = d
+		}
+	}
+	t.Logf("PrefillTokens vs StepToken: pf_argmax=%d step_argmax=%d max_abs=%.6e seq_len=%d",
+		pfTok, lastStepTok, pfMaxAbs, model.SeqLen())
+	if pfTok != lastStepTok || pfMaxAbs > 1e-6 || model.SeqLen() != len(prompt) {
+		t.Fatalf("PrefillTokens mismatch: tok=%d/%d max_abs=%.6e seq=%d/%d",
+			pfTok, lastStepTok, pfMaxAbs, model.SeqLen(), len(prompt))
+	}
+	fmt.Printf("PASS TestResidentMLX4MetalParity (3L M/E/*, 5 steps + PrefillTokens, used_bytes=%d)\n", model.UsedBytes())
 }

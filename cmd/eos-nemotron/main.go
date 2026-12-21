@@ -631,17 +631,15 @@ func newServeMux(cfg nemotronh.NemotronHConfig, eng *realServeEngine) *http.Serv
 		eng.model.Reset()
 
 		wantLogits := temp > 0
-		tPrefill := time.Now()
-		var nextTok int
-		var logits []float32
-		var err error
+		pInts := make([]int, len(promptIDs))
 		for i, id := range promptIDs {
-			needLogits := wantLogits && i == len(promptIDs)-1
-			nextTok, logits, err = eng.model.StepToken(int(id), needLogits)
-			if err != nil {
-				http.Error(w, fmt.Sprintf("prefill step %d: %v", i, err), http.StatusInternalServerError)
-				return
-			}
+			pInts[i] = int(id)
+		}
+		tPrefill := time.Now()
+		nextTok, logits, err := eng.model.PrefillTokens(pInts, wantLogits)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("prefill: %v", err), http.StatusInternalServerError)
+			return
 		}
 		prefillMS := float64(time.Since(tPrefill).Microseconds()) / 1000.0
 		rng := rand.New(rand.NewSource(time.Now().UnixNano()))

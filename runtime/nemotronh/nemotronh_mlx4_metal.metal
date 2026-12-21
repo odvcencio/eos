@@ -22,7 +22,7 @@ kernel void nh_mlx4_embed_lookup(
     device const uint* w        [[buffer(0)]],
     device const ushort* scales [[buffer(1)]],
     device const ushort* biases [[buffer(2)]],
-    device const int* tokID     [[buffer(3)]],
+    constant int& tokID         [[buffer(3)]],
     device float* out           [[buffer(4)]],
     constant int& cols          [[buffer(5)]],
     constant int& gs            [[buffer(6)]],
@@ -30,7 +30,7 @@ kernel void nh_mlx4_embed_lookup(
 {
     int c = int(gid);
     if (c >= cols) return;
-    uint row = uint(tokID[0]);
+    uint row = uint(tokID);
     int wordsPerRow = cols >> 3;
     int groupsPerRow = cols / gs;
     uint word = w[(ulong)row * uint(wordsPerRow) + uint(c >> 3)];
