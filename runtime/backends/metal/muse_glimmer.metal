@@ -4696,3 +4696,480 @@ kernel void glimmer_metal_gather_rows_f32(
         }
     }
 }
+
+// ============================================================================
+// Wave 4 Track 1: Block-Table PagedAttention Full-Attention Kernels (blockSize=16)
+// physRow = blockTable[slotIdx * maxBlocksPerSlot + (pos >> 4)] * 16 + (pos & 15)
+// ============================================================================
+
+inline void glimmer_append_q4_head_phys(
+    device float* q, device float* k, device const float* v,
+    device uchar* kCodes, device ushort* kScales,
+    device uchar* vCodes, device ushort* vScales,
+    device const float2* ropeTable, int maxRoPEPos,
+    int nQ, int nKV, int headDim, int pos, int physRow,
+    float ropeTheta, float qkScale, float eps,
+    uint bid, uint lane, threadgroup float* sK, threadgroup float* sV
+) {
+    bool isQ = (int(bid) < nQ);
+    int head = isQ ? int(bid) : (int(bid) - nQ);
+    int off = head * headDim;
+    uint i0 = lane << 1;
+    uint i1 = i0 + 1u;
+    uint j0 = i0 + 64u;
+
+    device float* src = isQ ? (q + off) : (k + off);
+    float2 lo = *reinterpret_cast<device const float2*>(src + i0);
+    float2 hi = *reinterpret_cast<device const float2*>(src + j0);
+    float ss = simd_sum(lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y);
+    float inv = rsqrt(ss * (1.0f / 128.0f) + eps);
+    float x0 = lo.x * inv, x1 = lo.y * inv;
+    float y0 = hi.x * inv, y1 = hi.y * inv;
+
+    if (ropeTheta > 0.0f) {
+        float2 cs0, cs1;
+        if (pos < maxRoPEPos) {
+            device const float2* rp = ropeTable + (ulong)pos * 64ul;
+            cs0 = rp[i0];
+            cs1 = rp[i1];
+        } else {
+            float f0 = float(pos) / pow(ropeTheta, float(2u * i0) * (1.0f / 128.0f));
+            float f1 = float(pos) / pow(ropeTheta, float(2u * i1) * (1.0f / 128.0f));
+            cs0 = float2(cos(f0), sin(f0));
+            cs1 = float2(cos(f1), sin(f1));
+        }
+        float nx0 = x0 * cs0.x - y0 * cs0.y;
+        float ny0 = x0 * cs0.y + y0 * cs0.x;
+        float nx1 = x1 * cs1.x - y1 * cs1.y;
+        float ny1 = x1 * cs1.y + y1 * cs1.x;
+        x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
+    }
+
+    if (isQ) {
+        *reinterpret_cast<device float2*>(q + off + i0) = float2(x0 * qkScale, x1 * qkScale);
+        *reinterpret_cast<device float2*>(q + off + j0) = float2(y0 * qkScale, y1 * qkScale);
+    } else {
+        sK[i0] = x0; sK[i1] = x1;
+        sK[j0] = y0; sK[j0 + 1u] = y1;
+        float2 vlo = *reinterpret_cast<device const float2*>(v + off + i0);
+        float2 vhi = *reinterpret_cast<device const float2*>(v + off + j0);
+        sV[i0] = vlo.x; sV[i1] = vlo.y;
+        sV[j0] = vhi.x; sV[j0 + 1u] = vhi.y;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint dBase = lane << 2;
+        uint grp = lane >> 2;
+        ulong cBase = (ulong)physRow * uint(nKV * 64) + uint(head * 64) + (lane << 1);
+        ulong sBase = (ulong)physRow * uint(nKV * 8) + uint(head * 8) + grp;
+        float4 kv = float4(sK[dBase], sK[dBase + 1u], sK[dBase + 2u], sK[dBase + 3u]);
+        float4 vv = float4(sV[dBase], sV[dBase + 1u], sV[dBase + 2u], sV[dBase + 3u]);
+        ushort ksOut = 0, vsOut = 0;
+        ushort pkK = glimmer_metal_q4_pack4(kv, &ksOut, lane);
+        ushort pkV = glimmer_metal_q4_pack4(vv, &vsOut, lane);
+        *reinterpret_cast<device ushort*>(kCodes + cBase) = pkK;
+        *reinterpret_cast<device ushort*>(vCodes + cBase) = pkV;
+        if ((lane & 3u) == 0u) {
+            kScales[sBase] = ksOut;
+            vScales[sBase] = vsOut;
+        }
+    }
+}
+
+kernel void glimmer_metal_qk_norm_rope_kv_append_paged(
+    device float* q                  [[buffer(0)]],
+    device float* k                  [[buffer(1)]],
+    device const float* v            [[buffer(2)]],
+    device half* kCache              [[buffer(3)]],
+    device half* vCache              [[buffer(4)]],
+    device const float2* ropeTable   [[buffer(5)]],
+    constant int& maxRoPEPos         [[buffer(6)]],
+    constant int& nQ                 [[buffer(7)]],
+    constant int& nKV                [[buffer(8)]],
+    constant int& headDim            [[buffer(9)]],
+    device const int* dSlotMeta      [[buffer(10)]],
+    device const int* blockTable     [[buffer(11)]],
+    constant float& ropeTheta        [[buffer(12)]],
+    constant float& qkScale          [[buffer(13)]],
+    constant float& eps              [[buffer(14)]],
+    constant int& maxBlocksPerSlot   [[buffer(15)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    int b = int(tg.y);
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    int bid = int(tg.x);
+    bool isQ = (bid < nQ);
+    int head = isQ ? bid : (bid - nQ);
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    int off = head * headDim;
+    ulong rowOff = isQ ? ((ulong)b * uint(qDim) + uint(off)) : ((ulong)b * uint(kvDim) + uint(off));
+    uint i0 = lane << 1;
+    uint i1 = i0 + 1u;
+    uint j0 = i0 + 64u;
+
+    device float* src = isQ ? (q + rowOff) : (k + rowOff);
+    float2 lo = *reinterpret_cast<device const float2*>(src + i0);
+    float2 hi = *reinterpret_cast<device const float2*>(src + j0);
+    float ss = simd_sum(lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y);
+    float inv = rsqrt(ss * (1.0f / 128.0f) + eps);
+    float x0 = lo.x * inv, x1 = lo.y * inv;
+    float y0 = hi.x * inv, y1 = hi.y * inv;
+
+    if (ropeTheta > 0.0f) {
+        float2 cs0, cs1;
+        if (pos < maxRoPEPos) {
+            device const float2* rp = ropeTable + (ulong)pos * 64u;
+            cs0 = rp[i0];
+            cs1 = rp[i1];
+        } else {
+            float f0 = float(pos) / pow(ropeTheta, float(2u * i0) * (1.0f / 128.0f));
+            float f1 = float(pos) / pow(ropeTheta, float(2u * i1) * (1.0f / 128.0f));
+            cs0 = float2(cos(f0), sin(f0));
+            cs1 = float2(cos(f1), sin(f1));
+        }
+        float nx0 = x0 * cs0.x - y0 * cs0.y;
+        float ny0 = x0 * cs0.y + y0 * cs0.x;
+        float nx1 = x1 * cs1.x - y1 * cs1.y;
+        float ny1 = x1 * cs1.y + y1 * cs1.x;
+        x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
+    }
+
+    if (isQ) {
+        *reinterpret_cast<device float2*>(q + rowOff + i0) = float2(x0 * qkScale, x1 * qkScale);
+        *reinterpret_cast<device float2*>(q + rowOff + j0) = float2(y0 * qkScale, y1 * qkScale);
+    } else {
+        int blk = blockTable[slotIdx * maxBlocksPerSlot + (pos >> 4)];
+        int physRow = (blk << 4) + (pos & 15);
+        ulong cBase = (ulong)physRow * uint(kvDim) + uint(off);
+        *reinterpret_cast<device half2*>(kCache + cBase + i0) = half2(half(x0), half(x1));
+        *reinterpret_cast<device half2*>(kCache + cBase + j0) = half2(half(y0), half(y1));
+        float2 vlo = *reinterpret_cast<device const float2*>(v + rowOff + i0);
+        float2 vhi = *reinterpret_cast<device const float2*>(v + rowOff + j0);
+        *reinterpret_cast<device half2*>(vCache + cBase + i0) = half2(half(vlo.x), half(vlo.y));
+        *reinterpret_cast<device half2*>(vCache + cBase + j0) = half2(half(vhi.x), half(vhi.y));
+    }
+}
+
+kernel void glimmer_metal_gqa_decode_gate_paged(
+    device const float* q            [[buffer(0)]],
+    device const float* gate         [[buffer(1)]],
+    device const half* kCache        [[buffer(2)]],
+    device const half* vCache        [[buffer(3)]],
+    device float* out                [[buffer(4)]],
+    constant int& nQ                 [[buffer(5)]],
+    constant int& nKV                [[buffer(6)]],
+    constant int& headDim            [[buffer(7)]],
+    device const int* dSlotMeta      [[buffer(8)]],
+    device const int* blockTable     [[buffer(9)]],
+    constant int& isSliding          [[buffer(10)]],
+    constant int& slidingWindow      [[buffer(11)]],
+    constant float& attnScale        [[buffer(12)]],
+    device half* outH                [[buffer(13)]],
+    constant int& writeH             [[buffer(14)]],
+    constant int& maxBlocksPerSlot   [[buffer(15)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    (void)isSliding; (void)slidingWindow;
+    int b = int(tg.y);
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    int qh = int(tg.x);
+    int kvh = qh / (nQ / nKV);
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    int dBase = int(lane) << 2;
+    ulong qOff = (ulong)b * uint(qDim) + uint(qh * headDim + dBase);
+    int kvOff = kvh * headDim + dBase;
+    float4 qv = *reinterpret_cast<device const float4*>(q + qOff) * attnScale;
+
+    int slotCap = maxBlocksPerSlot << 4;
+    int seqLen = pos + 1;
+    int activeLen = min(seqLen, slotCap);
+    int startPos = seqLen - activeLen;
+    device const int* bt = blockTable + slotIdx * maxBlocksPerSlot;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < activeLen; ++i) {
+        int p = startPos + i;
+        int physRow = (bt[p >> 4] << 4) + (p & 15);
+        ulong base = (ulong)physRow * uint(kvDim) + uint(kvOff);
+        float4 kf = float4(*reinterpret_cast<device const half4*>(kCache + base));
+        float sc = simd_sum(dot(qv, kf));
+        float newM = max(sc, m);
+        float alpha = exp(m - newM);
+        float beta = exp(sc - newM);
+        float4 vf = float4(*reinterpret_cast<device const half4*>(vCache + base));
+        l = l * alpha + beta;
+        acc = acc * alpha + beta * vf;
+        m = newM;
+    }
+
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
+    float4 res = (acc * invL) / (1.0f + exp(-gv));
+    *reinterpret_cast<device float4*>(out + qOff) = res;
+    if (writeH != 0) *reinterpret_cast<device half4*>(outH + qOff) = half4(res);
+}
+
+kernel void glimmer_metal_gqa_decode_split_paged(
+    device const float* q            [[buffer(0)]],
+    device const half* kCache        [[buffer(1)]],
+    device const half* vCache        [[buffer(2)]],
+    device float* partialM           [[buffer(3)]],
+    device float* partialL           [[buffer(4)]],
+    device float* partialO           [[buffer(5)]],
+    constant int& nQ                 [[buffer(6)]],
+    constant int& nKV                [[buffer(7)]],
+    constant int& headDim            [[buffer(8)]],
+    device const int* dSlotMeta      [[buffer(9)]],
+    constant int& numSplits          [[buffer(10)]],
+    device const int* blockTable     [[buffer(11)]],
+    constant int& isSliding          [[buffer(12)]],
+    constant int& slidingWindow      [[buffer(13)]],
+    constant float& attnScale        [[buffer(14)]],
+    constant int& maxBlocksPerSlot   [[buffer(15)]],
+    uint3 tg                         [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    (void)isSliding; (void)slidingWindow;
+    int split = int(tg.x);
+    int qh = int(tg.y) * 4 + int(sg);
+    int b = int(tg.z);
+    if (qh >= nQ) return;
+
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    int slotCap = maxBlocksPerSlot << 4;
+    int seqLen = pos + 1;
+    int activeLen = min(seqLen, slotCap);
+    int startPos = seqLen - activeLen;
+
+    int perSplit = (activeLen + numSplits - 1) / numSplits;
+    int sStart = split * perSplit;
+    int sEnd = min(sStart + perSplit, activeLen);
+    int pIdx = (b * nQ + qh) * numSplits + split;
+    if (sStart >= sEnd) {
+        if (lane == 0u) {
+            partialM[pIdx] = -1e30f;
+            partialL[pIdx] = 0.0f;
+        }
+        return;
+    }
+
+    int kvh = qh / (nQ / nKV);
+    int dBase = int(lane) << 2;
+    int qDim = nQ * headDim;
+    int kvDim = nKV * headDim;
+    ulong qOff = (ulong)b * uint(qDim) + uint(qh * headDim + dBase);
+    int kvOff = kvh * headDim + dBase;
+    device const int* bt = blockTable + slotIdx * maxBlocksPerSlot;
+    float4 qv = *reinterpret_cast<device const float4*>(q + qOff) * attnScale;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (int i = sStart; i < sEnd; ++i) {
+        int p = startPos + i;
+        int physRow = (bt[p >> 4] << 4) + (p & 15);
+        ulong base = (ulong)physRow * uint(kvDim) + uint(kvOff);
+        float4 kf = float4(*reinterpret_cast<device const half4*>(kCache + base));
+        float sc = simd_sum(dot(qv, kf));
+        float newM = max(sc, m);
+        float alpha = exp(m - newM);
+        float beta = exp(sc - newM);
+        float4 vf = float4(*reinterpret_cast<device const half4*>(vCache + base));
+        l = l * alpha + beta;
+        acc = acc * alpha + beta * vf;
+        m = newM;
+    }
+
+    if (lane == 0u) {
+        partialM[pIdx] = m;
+        partialL[pIdx] = l;
+    }
+    *reinterpret_cast<device float4*>(partialO + (ulong)pIdx * uint(headDim) + uint(dBase)) = acc;
+}
+
+kernel void glimmer_metal_qk_norm_rope_kv_append_q4_paged(
+    device float* q                  [[buffer(0)]],
+    device float* k                  [[buffer(1)]],
+    device const float* v            [[buffer(2)]],
+    device uchar* kCodes             [[buffer(3)]],
+    device ushort* kScales           [[buffer(4)]],
+    device uchar* vCodes             [[buffer(5)]],
+    device ushort* vScales           [[buffer(6)]],
+    device const float2* ropeTable   [[buffer(7)]],
+    constant int& maxRoPEPos         [[buffer(8)]],
+    constant int& nQ                 [[buffer(9)]],
+    constant int& nKV                [[buffer(10)]],
+    constant int& headDim            [[buffer(11)]],
+    device const int* dSlotMeta      [[buffer(12)]],
+    device const int* blockTable     [[buffer(13)]],
+    constant float& ropeTheta        [[buffer(14)]],
+    constant float& qkScale          [[buffer(15)]],
+    constant float& eps              [[buffer(16)]],
+    constant int& maxBlocksPerSlot   [[buffer(17)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sK[128], sV[128];
+    int b = int(tg.y);
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    int blk = blockTable[slotIdx * maxBlocksPerSlot + (pos >> 4)];
+    int physRow = (blk << 4) + (pos & 15);
+    ulong qOff = (ulong)b * uint(nQ * headDim);
+    ulong kvOff = (ulong)b * uint(nKV * headDim);
+    glimmer_append_q4_head_phys(q + qOff, k + kvOff, v + kvOff,
+                                kCodes, kScales, vCodes, vScales,
+                                ropeTable, maxRoPEPos, nQ, nKV, headDim, pos, physRow,
+                                ropeTheta, qkScale, eps, tg.x, lane, sK, sV);
+}
+
+kernel void glimmer_metal_gqa_decode_gate_q4_paged(
+    device const float* q            [[buffer(0)]],
+    device const float* gate         [[buffer(1)]],
+    device const uchar* kCodes       [[buffer(2)]],
+    device const ushort* kScales     [[buffer(3)]],
+    device const uchar* vCodes       [[buffer(4)]],
+    device const ushort* vScales     [[buffer(5)]],
+    device float* out                [[buffer(6)]],
+    constant int& nQ                 [[buffer(7)]],
+    constant int& nKV                [[buffer(8)]],
+    constant int& headDim            [[buffer(9)]],
+    device const int* dSlotMeta      [[buffer(10)]],
+    device const int* blockTable     [[buffer(11)]],
+    constant float& attnScale        [[buffer(12)]],
+    device half* outH                [[buffer(13)]],
+    constant int& writeH             [[buffer(14)]],
+    constant int& maxBlocksPerSlot   [[buffer(15)]],
+    uint2 tg                         [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    int b = int(tg.y);
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    int slotCap = maxBlocksPerSlot << 4;
+    int seqLen = pos + 1;
+    int activeLen = min(seqLen, slotCap);
+    int startPos = seqLen - activeLen;
+    int kvh = int(tg.x) / (nQ / nKV);
+    ulong qOff = ((ulong)b * uint(nQ) + tg.x) * uint(headDim) + (lane << 2);
+    float4 qv = *reinterpret_cast<device const float4*>(q + qOff) * attnScale;
+    device const int* bt = blockTable + slotIdx * maxBlocksPerSlot;
+    float m = -1e30f, l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < activeLen; ++i) {
+        int p = startPos + i;
+        int physRow = (bt[p >> 4] << 4) + (p & 15);
+        ulong kv = (ulong)physRow * uint(nKV) + uint(kvh);
+        ulong cb = kv * 64u + (lane << 1);
+        ulong sb = kv * 8u + (lane >> 2);
+        ushort pkK = *reinterpret_cast<device const ushort*>(kCodes + cb);
+        float4 kf = glimmer_metal_q4_unpack4(pkK, kScales[sb]);
+        float sc = simd_sum(dot(qv, kf));
+        float newM = max(sc, m);
+        float alpha = exp(m - newM);
+        float beta = exp(sc - newM);
+        ushort pkV = *reinterpret_cast<device const ushort*>(vCodes + cb);
+        float4 vf = glimmer_metal_q4_unpack4(pkV, vScales[sb]);
+        l = l * alpha + beta;
+        acc = acc * alpha + beta * vf;
+        m = newM;
+    }
+    float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
+    float4 res = (acc * invL) / (1.0f + exp(-gv));
+    *reinterpret_cast<device float4*>(out + qOff) = res;
+    if (writeH != 0) *reinterpret_cast<device half4*>(outH + qOff) = half4(res);
+}
+
+kernel void glimmer_metal_gqa_decode_split_q4_paged(
+    device const float* q            [[buffer(0)]],
+    device const uchar* kCodes       [[buffer(1)]],
+    device const ushort* kScales     [[buffer(2)]],
+    device const uchar* vCodes       [[buffer(3)]],
+    device const ushort* vScales     [[buffer(4)]],
+    device float* partialM           [[buffer(5)]],
+    device float* partialL           [[buffer(6)]],
+    device float* partialO           [[buffer(7)]],
+    constant int& nQ                 [[buffer(8)]],
+    constant int& nKV                [[buffer(9)]],
+    constant int& headDim            [[buffer(10)]],
+    device const int* dSlotMeta      [[buffer(11)]],
+    constant int& numSplits          [[buffer(12)]],
+    device const int* blockTable     [[buffer(13)]],
+    constant float& attnScale        [[buffer(14)]],
+    constant int& maxBlocksPerSlot   [[buffer(15)]],
+    uint3 tg                         [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    int split = int(tg.x);
+    int qh = int(tg.y) * 4 + int(sg);
+    int b = int(tg.z);
+    if (qh >= nQ) return;
+
+    int slotIdx = dSlotMeta[b * 2 + 0];
+    int pos = dSlotMeta[b * 2 + 1];
+    int slotCap = maxBlocksPerSlot << 4;
+    int seqLen = pos + 1;
+    int activeLen = min(seqLen, slotCap);
+    int startPos = seqLen - activeLen;
+
+    int perSplit = (activeLen + numSplits - 1) / numSplits;
+    int sStart = split * perSplit;
+    int sEnd = min(sStart + perSplit, activeLen);
+    int pIdx = (b * nQ + qh) * numSplits + split;
+    if (sStart >= sEnd) {
+        if (lane == 0u) {
+            partialM[pIdx] = -1e30f;
+            partialL[pIdx] = 0.0f;
+        }
+        return;
+    }
+
+    int kvh = qh / (nQ / nKV);
+    uint dBase = lane << 2;
+    uint grp = lane >> 2;
+    ulong codeStride = ulong(nKV * 64);
+    ulong scaleStride = ulong(nKV * 8);
+    ulong kcOff = ulong(kvh * 64) + ulong(lane << 1);
+    ulong ksOff = ulong(kvh * 8) + ulong(grp);
+    ulong qOff = ((ulong)b * uint(nQ) + uint(qh)) * uint(headDim) + dBase;
+    device const int* bt = blockTable + slotIdx * maxBlocksPerSlot;
+    float4 qv = *reinterpret_cast<device const float4*>(q + qOff) * attnScale;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (int i = sStart; i < sEnd; ++i) {
+        int p = startPos + i;
+        int physRow = (bt[p >> 4] << 4) + (p & 15);
+        ulong cb = (ulong)physRow * codeStride + kcOff;
+        ulong sb = (ulong)physRow * scaleStride + ksOff;
+        ushort pkK = *reinterpret_cast<device const ushort*>(kCodes + cb);
+        float4 kf = glimmer_metal_q4_unpack4(pkK, kScales[sb]);
+        float sc = simd_sum(dot(qv, kf));
+        float newM = max(sc, m);
+        float alpha = exp(m - newM);
+        float beta = exp(sc - newM);
+        ushort pkV = *reinterpret_cast<device const ushort*>(vCodes + cb);
+        float4 vf = glimmer_metal_q4_unpack4(pkV, vScales[sb]);
+        l = l * alpha + beta;
+        acc = acc * alpha + beta * vf;
+        m = newM;
+    }
+
+    if (lane == 0u) {
+        partialM[pIdx] = m;
+        partialL[pIdx] = l;
+    }
+    *reinterpret_cast<device float4*>(partialO + (ulong)pIdx * uint(headDim) + dBase) = acc;
+}
