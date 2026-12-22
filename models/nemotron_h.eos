@@ -9,7 +9,8 @@ config cfg {
     layers: int = "num_hidden_layers" default 52
     kinds: pattern { M, E, A = "*" } = "hybrid_override_pattern"
         default "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME"
-    eps: float = "layer_norm_epsilon" default 1e-5
+    ln_eps: float = "layer_norm_epsilon" default 1e-5
+    norm_eps: float = "norm_eps" default 1e-5
 
     // Mamba2 layers (M)
     heads: int = "mamba_num_heads" default 64
@@ -25,7 +26,7 @@ config cfg {
     top_k: int = "num_experts_per_tok" default 6
     expert_dim: int = "moe_intermediate_size" default 1856
     shared_dim: int = "moe_shared_expert_intermediate_size" default 3712
-    n_group: int = "n_group" default 1
+    n_group_raw: int = "n_group" default 1
     topk_group: int = "topk_group" default 1
     norm_topk_prob: bool = "norm_topk_prob" default true
     routed_scale: float = "routed_scaling_factor" default 2.5
@@ -33,7 +34,11 @@ config cfg {
     // Attention layers (*)
     q_heads: int = "num_attention_heads" default 32
     kv_heads: int = "num_key_value_heads" default 2
-    attn_dim: int = "head_dim" default 128
+    attn_dim_raw: int = "head_dim" default 128
+}
+
+const eps = if cfg.ln_eps > 0 { cfg.ln_eps } else {
+    if cfg.norm_eps > 0 { cfg.norm_eps } else { 1e-5 }
 }
 
 const inter = cfg.heads * cfg.head_dim
@@ -49,11 +54,18 @@ const dt_lo = cfg.dt[0]
 // An upper limit of zero or less means no limit.
 const dt_hi = if cfg.dt[1] <= 0 { inf } else { cfg.dt[1] }
 
-const group_size = cfg.n_experts / cfg.n_group
-const topk_groups = if cfg.topk_group > 0 { cfg.topk_group } else { cfg.n_group }
+const n_group = if cfg.n_group_raw > 0 { cfg.n_group_raw } else { 1 }
+const group_size = cfg.n_experts / n_group
+const topk_groups = if cfg.topk_group > 0 { cfg.topk_group } else { n_group }
 
+// Only a head_dim of exactly 0 means "derive it", as in the reference.
+const attn_dim = if cfg.attn_dim_raw == 0 && cfg.q_heads > 0 {
+    cfg.H / cfg.q_heads
+} else {
+    cfg.attn_dim_raw
+}
 const rep = cfg.q_heads / cfg.kv_heads
-const attn_scale = 1.0 / sqrt(cfg.attn_dim)
+const attn_scale = 1.0 / sqrt(attn_dim)
 
 param embed: tensor[cfg.V, cfg.H] @weight("backbone.embeddings.weight")
 param norm_f: tensor[cfg.H] @weight("backbone.norm_f.weight")
@@ -92,13 +104,13 @@ param shared_down[i in 0..cfg.layers if cfg.kinds[i] == E]:
     tensor[cfg.H, cfg.shared_dim] @weight("backbone.layers.{i}.mixer.shared_experts.down_proj.weight")
 
 param q_proj[i in 0..cfg.layers if cfg.kinds[i] == A]:
-    tensor[cfg.q_heads * cfg.attn_dim, cfg.H] @weight("backbone.layers.{i}.mixer.q_proj.weight")
+    tensor[cfg.q_heads * attn_dim, cfg.H] @weight("backbone.layers.{i}.mixer.q_proj.weight")
 param k_proj[i in 0..cfg.layers if cfg.kinds[i] == A]:
-    tensor[cfg.kv_heads * cfg.attn_dim, cfg.H] @weight("backbone.layers.{i}.mixer.k_proj.weight")
+    tensor[cfg.kv_heads * attn_dim, cfg.H] @weight("backbone.layers.{i}.mixer.k_proj.weight")
 param v_proj[i in 0..cfg.layers if cfg.kinds[i] == A]:
-    tensor[cfg.kv_heads * cfg.attn_dim, cfg.H] @weight("backbone.layers.{i}.mixer.v_proj.weight")
+    tensor[cfg.kv_heads * attn_dim, cfg.H] @weight("backbone.layers.{i}.mixer.v_proj.weight")
 param o_proj[i in 0..cfg.layers if cfg.kinds[i] == A]:
-    tensor[cfg.H, cfg.q_heads * cfg.attn_dim] @weight("backbone.layers.{i}.mixer.o_proj.weight")
+    tensor[cfg.H, cfg.q_heads * attn_dim] @weight("backbone.layers.{i}.mixer.o_proj.weight")
 
 // The last K inputs of each convolution channel.
 state conv[i in 0..cfg.layers if cfg.kinds[i] == M]: cell f32[conv_dim, cfg.K]
@@ -106,9 +118,9 @@ state ssm[i in 0..cfg.layers if cfg.kinds[i] == M]:
     cell f32[cfg.heads, cfg.head_dim, cfg.S]
 // The reference keeps cached keys and values as 16-bit floats.
 state kv_k[i in 0..cfg.layers if cfg.kinds[i] == A]:
-    append f16[cfg.kv_heads, cfg.attn_dim]
+    append f16[cfg.kv_heads, attn_dim]
 state kv_v[i in 0..cfg.layers if cfg.kinds[i] == A]:
-    append f16[cfg.kv_heads, cfg.attn_dim]
+    append f16[cfg.kv_heads, attn_dim]
 
 block mamba2(x: f32[cfg.H], i: int) -> f32[cfg.H] {
     let p = matmul(in_proj[i], x)
@@ -131,27 +143,27 @@ block mamba2(x: f32[cfg.H], i: int) -> f32[cfg.H] {
     let y = sum(next * reshape(c, [cfg.heads, 1, cfg.S]), axis = 2)
           + reshape(skip[i], [cfg.heads, 1]) * u
     let gated = silu(p[0:inter]) * reshape(y, [inter])
-    return matmul(out_proj[i], rms_norm(gated, mix_norm[i], cfg.eps, groups = cfg.groups))
+    return matmul(out_proj[i], rms_norm(gated, mix_norm[i], eps, groups = cfg.groups))
 }
 
 // Grouped attention without positions. Query head h reads key/value head h / rep.
 block attention(x: f32[cfg.H], i: int) -> f32[cfg.H] {
-    let q = reshape(matmul(q_proj[i], x), [cfg.kv_heads, rep, cfg.attn_dim])
-    kv_k[i] = append(kv_k[i], reshape(matmul(k_proj[i], x), [cfg.kv_heads, cfg.attn_dim]))
-    kv_v[i] = append(kv_v[i], reshape(matmul(v_proj[i], x), [cfg.kv_heads, cfg.attn_dim]))
+    let q = reshape(matmul(q_proj[i], x), [cfg.kv_heads, rep, attn_dim])
+    kv_k[i] = append(kv_k[i], reshape(matmul(k_proj[i], x), [cfg.kv_heads, attn_dim]))
+    kv_v[i] = append(kv_v[i], reshape(matmul(v_proj[i], x), [cfg.kv_heads, attn_dim]))
     let score = matmul(q, transpose(kv_k[i], [1, 2, 0])) * attn_scale
     let mixed = matmul(softmax(score, axis = 2), transpose(kv_v[i], [1, 0, 2]))
-    return matmul(o_proj[i], reshape(mixed, [cfg.q_heads * cfg.attn_dim]))
+    return matmul(o_proj[i], reshape(mixed, [cfg.q_heads * attn_dim]))
 }
 
 // Excluded groups score 0, not -inf. Experts are chosen with the bias added,
 // and weighted by the score without it.
 block experts(x: f32[cfg.H], i: int) -> f32[cfg.H] {
     let score = sigmoid(matmul(gate[i], x))
-    let choice = reshape(score + gate_bias[i], [cfg.n_group, group_size])
+    let choice = reshape(score + gate_bias[i], [n_group, group_size])
     let group_score = sum(take(choice, top_k(choice, min(2, group_size))), axis = 1)
-    let keep = mask_of(top_k(group_score, topk_groups), cfg.n_group)
-    let allowed = where(reshape(keep, [cfg.n_group, 1]), choice, 0.0)
+    let keep = mask_of(top_k(group_score, topk_groups), n_group)
+    let allowed = where(reshape(keep, [n_group, 1]), choice, 0.0)
     let ids = top_k(reshape(allowed, [cfg.n_experts]), cfg.top_k)
     let picked = take(score, ids)
     let probs = if cfg.norm_topk_prob { picked / (sum(picked, axis = 0) + 1e-20) } else { picked }
@@ -164,12 +176,12 @@ block experts(x: f32[cfg.H], i: int) -> f32[cfg.H] {
 pipeline step(token: i32) -> f32[cfg.V] {
     var x = gather(embed, token)
     for i in 0..cfg.layers {
-        let n = rms_norm(x, norm[i], cfg.eps)
+        let n = rms_norm(x, norm[i], eps)
         x = x + match cfg.kinds[i] {
             M => mamba2(n, i)
             E => experts(n, i)
             A => attention(n, i)
         }
     }
-    return matmul(lm_head, rms_norm(x, norm_f, cfg.eps))
+    return matmul(lm_head, rms_norm(x, norm_f, eps))
 }

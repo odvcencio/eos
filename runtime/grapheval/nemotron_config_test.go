@@ -44,6 +44,7 @@ func fullNemotronConfig() map[string]any {
 		"num_hidden_layers":                   52,
 		"hybrid_override_pattern":             strings.Repeat("ME*M", 13),
 		"layer_norm_epsilon":                  1e-6,
+		"norm_eps":                            1e-7,
 		"mamba_num_heads":                     16,
 		"mamba_head_dim":                      32,
 		"ssm_state_size":                      8,
@@ -88,8 +89,8 @@ func checkNemotronBinding(t *testing.T, decl *syntax.ConfigDecl, config map[stri
 		"groups": ref.NGroups, "K": ref.ConvKernel,
 		"n_experts": ref.NRoutedExperts, "top_k": ref.NumExpertsPerTok,
 		"expert_dim": ref.MoeIntermediateSize, "shared_dim": ref.MoeSharedExpertIntermediateSize,
-		"n_group": ref.NGroup, "topk_group": ref.TopkGroup,
-		"q_heads": ref.NumAttentionHeads, "kv_heads": ref.NumKeyValueHeads, "attn_dim": ref.HeadDim,
+		"n_group_raw": ref.NGroup, "topk_group": ref.TopkGroup,
+		"q_heads": ref.NumAttentionHeads, "kv_heads": ref.NumKeyValueHeads, "attn_dim_raw": ref.HeadDim,
 	}
 	bools := map[string]bool{"conv_bias": ref.UseConvBias, "norm_topk_prob": ref.NormTopkProb}
 	lo, hi := ref.EffectiveTimeStepLimit()
@@ -108,7 +109,7 @@ func checkNemotronBinding(t *testing.T, decl *syntax.ConfigDecl, config map[stri
 			// The model's topk_groups constant and the reference both read a
 			// value that is not positive as every group.
 			if field.Name == "topk_group" && have <= 0 {
-				have = got["n_group"].Int
+				have = got["n_group_raw"].Int
 			}
 			if v.Kind != model.Int || have != int64(want) {
 				t.Errorf("%s = %+v, reference has %d", field.Name, v, want)
@@ -122,9 +123,13 @@ func checkNemotronBinding(t *testing.T, decl *syntax.ConfigDecl, config map[stri
 			continue
 		}
 		switch field.Name {
-		case "eps":
-			if v.Kind != model.Float || float32(v.Float) != ref.EffectiveRMSNormEps() {
-				t.Errorf("eps = %+v, reference has %g", v, ref.EffectiveRMSNormEps())
+		case "ln_eps":
+			if v.Kind != model.Float || v.Float != ref.LayerNormEpsilon {
+				t.Errorf("ln_eps = %+v, reference has %g", v, ref.LayerNormEpsilon)
+			}
+		case "norm_eps":
+			if v.Kind != model.Float || v.Float != ref.NormEps {
+				t.Errorf("norm_eps = %+v, reference has %g", v, ref.NormEps)
 			}
 		case "routed_scale":
 			if v.Kind != model.Float || v.Float != ref.RoutedScalingFactor {
@@ -160,16 +165,50 @@ func checkNemotronBinding(t *testing.T, decl *syntax.ConfigDecl, config map[stri
 	}
 }
 
-func TestNemotronConfigDefaultsMatchReference(t *testing.T) {
-	var decl *syntax.ConfigDecl
+func nemotronConfigDecl(t *testing.T) *syntax.ConfigDecl {
+	t.Helper()
 	for _, d := range parseNemotron(t).Decls {
 		if c, ok := d.(*syntax.ConfigDecl); ok {
-			decl = c
+			return c
 		}
 	}
-	if decl == nil {
-		t.Fatal("no config declaration")
+	t.Fatal("no config declaration")
+	return nil
+}
+
+// Zero and negative values select a fallback in the model's constants, so
+// binding must hand them over unchanged rather than apply the default.
+func TestNemotronConfigKeepsFallbackValues(t *testing.T) {
+	decl := nemotronConfigDecl(t)
+	for _, value := range []int{0, -1} {
+		raw, err := json.Marshal(map[string]any{
+			"layer_norm_epsilon": value,
+			"norm_eps":           value,
+			"head_dim":           value,
+			"n_group":            value,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, diags := model.BindConfig(decl, raw)
+		if len(diags) > 0 {
+			t.Fatalf("BindConfig:\n%s", syntax.DebugString(diags))
+		}
+		for _, name := range []string{"ln_eps", "norm_eps"} {
+			if v, ok := got[name]; !ok || v.Kind != model.Float || v.Float != float64(value) {
+				t.Errorf("%s = %+v, JSON has %d", name, v, value)
+			}
+		}
+		for _, name := range []string{"attn_dim_raw", "n_group_raw"} {
+			if v, ok := got[name]; !ok || v.Kind != model.Int || v.Int != int64(value) {
+				t.Errorf("%s = %+v, JSON has %d", name, v, value)
+			}
+		}
 	}
+}
+
+func TestNemotronConfigDefaultsMatchReference(t *testing.T) {
+	decl := nemotronConfigDecl(t)
 	full := fullNemotronConfig()
 	var keys []string
 	for _, field := range decl.Fields {
