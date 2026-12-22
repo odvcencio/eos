@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
-// CPUModel is the whole-model FP32 CPU reference: every weight is held
-// dequantized in memory, and tokens are decoded one at a time.
+// CPUModel is the whole-model CPU reference: every weight is held dequantized in
+// memory, and tokens are decoded one at a time. The arithmetic is FP32, except
+// that cached attention keys and values are rounded to FP16.
 type CPUModel struct {
 	cfg    NemotronHConfig
 	embed  []float32 // [vocab, hidden]
@@ -34,6 +36,12 @@ func OpenCPUModel(dir string) (*CPUModel, error) {
 	}
 	if cfg.UseBias || cfg.MLPBias || cfg.AttentionBias || cfg.MambaProjBias || cfg.TieWordEmbeddings {
 		return nil, fmt.Errorf("nemotronh: CPU model does not support projection biases or tied embeddings")
+	}
+	if cfg.MambaHiddenAct != "silu" {
+		return nil, fmt.Errorf("nemotronh: CPU model does not support mamba_hidden_act %q, only silu", cfg.MambaHiddenAct)
+	}
+	if cfg.MLPHiddenAct != "relu2" {
+		return nil, fmt.Errorf("nemotronh: CPU model does not support mlp_hidden_act %q, only relu2", cfg.MLPHiddenAct)
 	}
 	r, err := OpenSafetensors(dir)
 	if err != nil {
@@ -102,6 +110,10 @@ func OpenCPUModel(dir string) (*CPUModel, error) {
 					UpWeight:   w.matrix(mixer+"shared_experts.up_proj", sh, H),
 					DownWeight: w.matrix(mixer+"shared_experts.down_proj", H, sh),
 				}
+			} else if slices.ContainsFunc(r.LayerTensorNames(i), func(name string) bool {
+				return strings.HasPrefix(name, mixer+"shared_experts.")
+			}) {
+				return nil, fmt.Errorf("nemotronh: moe_shared_expert_intermediate_size is %d but layer %d has shared_experts tensors", sh, i)
 			}
 			l.moe = moe
 		case LayerAttention:
