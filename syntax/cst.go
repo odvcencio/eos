@@ -482,6 +482,7 @@ func (l *cstLowerer) lowerDim(n *gotreesitter.Node) (DimExpr, bool) {
 		return DimExpr{}, false
 	case *NumberExpr:
 		if _, err := strconv.ParseUint(expr.Text, 10, 64); err == nil {
+			dim.Text = expr.Text // drops any parentheses
 			return dim, true
 		}
 	case *StringExpr:
@@ -667,6 +668,10 @@ func (l *cstLowerer) lowerExpr(n *gotreesitter.Node) Expr {
 			l.errorf(n, "malformed binary expression")
 			return nil
 		}
+		if isComparison(op) && (l.isBareComparison(l.Field(n, "left")) || l.isBareComparison(l.Field(n, "right"))) {
+			l.errorf(n, "comparisons do not chain; add parentheses")
+			return nil
+		}
 		return &BinaryExpr{Op: op, Left: left, Right: right, Span: spanOf(n)}
 	case "unary_expression":
 		operand := l.lowerExpr(l.Field(n, "operand"))
@@ -812,6 +817,38 @@ func (l *cstLowerer) lowerSumExpr(n *gotreesitter.Node) Expr {
 	}
 }
 
+func isComparison(op string) bool {
+	switch op {
+	case "==", "!=", "<", "<=", ">", ">=":
+		return true
+	}
+	return false
+}
+
+// isBareComparison reports whether n is a comparison without parentheses.
+func (l *cstLowerer) isBareComparison(n *gotreesitter.Node) bool {
+	return l.Type(n) == "binary_expression" && isComparison(l.Text(l.Field(n, "operator")))
+}
+
+// declaredNames lists, per node type, the fields that introduce a name.
+var declaredNames = map[string][]string{
+	"let_statement":        {"name"},
+	"var_statement":        {"name"},
+	"for_statement":        {"variable"},
+	"sum_expression":       {"element", "weight"},
+	"index_binding":        {"variable"},
+	"field":                {"name"},
+	"const_declaration":    {"name"},
+	"param_declaration":    {"name"},
+	"state_declaration":    {"name"},
+	"block_declaration":    {"name"},
+	"kernel_declaration":   {"name"},
+	"pipeline_declaration": {"name"},
+	"config_declaration":   {"name"},
+	"config_field":         {"name"},
+	"pattern_letter":       {"name"},
+}
+
 // assignable reports whether e is a name or an indexed name without slices.
 func assignable(e Expr) bool {
 	switch e := e.(type) {
@@ -829,7 +866,8 @@ func assignable(e Expr) bool {
 	return false
 }
 
-// checkReserved rejects reserved words used as names. The lexer treats a word
+// checkReserved rejects reserved words used as names, and "inf" as a declared
+// name because every read of it means the constant. The lexer treats a word
 // as a keyword only where the grammar expects one, so it cannot do this.
 func (l *cstLowerer) checkReserved(n *gotreesitter.Node) {
 	if l.Type(n) == "identifier" {
@@ -838,6 +876,11 @@ func (l *cstLowerer) checkReserved(n *gotreesitter.Node) {
 			l.errorf(n, "%q is a reserved word", word)
 		}
 		return
+	}
+	for _, field := range declaredNames[l.Type(n)] {
+		if name := l.Field(n, field); name != nil && l.Text(name) == "inf" {
+			l.errorf(name, `"inf" is a constant and cannot be declared`)
+		}
 	}
 	for i := 0; i < n.NamedChildCount(); i++ {
 		l.checkReserved(n.NamedChild(i))

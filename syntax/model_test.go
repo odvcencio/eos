@@ -397,3 +397,55 @@ pipeline step(token: i32) -> f32[cfg.V] {
 	wantStmts(t, "let a = sum(p, q) * sum(x)\nlet in = sum(p, q)\nin = a",
 		"let a = (* sum(p, q) sum(x))", "let in = sum(p, q)", "in = a")
 }
+
+func TestParseRejectsChainedComparisons(t *testing.T) {
+	for _, expr := range []string{"a < b < c", "a == b == c", "a < b == c", "a == (b) != c", "x && a <= b > c"} {
+		_, diags := Parse("bad", []byte("block f() -> f32 { let r = "+expr+" }"))
+		if !strings.Contains(DebugString(diags), "comparisons do not chain") {
+			t.Errorf("%q: diagnostics = %q", expr, DebugString(diags))
+		}
+	}
+	wantStmts(t, "let r = (a < b) == c\nlet s = a == (b < c)\nlet u = a < b && c < d",
+		"let r = (== (< a b) c)", "let s = (== a (< b c))", "let u = (&& (< a b) (< c d))")
+}
+
+func TestParseRejectsInfAsName(t *testing.T) {
+	body := func(s string) string { return "block f() -> f32 { " + s + " }" }
+	for _, src := range []string{
+		body("let inf = x"),
+		body("var inf = x"),
+		body("for inf in 0..2 { f(x) }"),
+		body("let r = sum (inf, w) in zip(i, p) { w }"),
+		body("let r = sum (e, inf) in zip(i, p) { e }"),
+		`const inf = 1`,
+		`param inf: f16[4] @weight("w")`,
+		`param w[inf in 0..2]: f16[4] @weight("w")`,
+		`state inf: cell f32[4]`,
+		`block inf() -> f32 { return x }`,
+		`block f(inf: int) -> f32 { return x }`,
+		`kernel inf(x: f32) -> f32 { return x }`,
+		`pipeline inf(x: f32) -> f32 { return x }`,
+		`config inf { a: int = "a" }`,
+		`config c { inf: int = "a" }`,
+		`config c { k: pattern { inf = "i" } = "k" }`,
+	} {
+		_, diags := Parse("bad", []byte(src))
+		if !strings.Contains(DebugString(diags), `"inf" is a constant`) {
+			t.Errorf("%q: diagnostics = %q", src, DebugString(diags))
+		}
+	}
+}
+
+func TestParseParenthesizedIntegerDim(t *testing.T) {
+	file := mustParse(t, "block f(x: f32[(4), ((5))]) -> f32 { return x }")
+	for i, want := range []string{"4", "5"} {
+		d := file.Decls[0].(*BlockDecl).Params[0].Type.Shape[i]
+		if d.Text != want || d.Expr != nil {
+			t.Errorf("dim %d = %q, %#v", i, d.Text, d.Expr)
+		}
+	}
+}
+
+func TestParseOpenLowSlice(t *testing.T) {
+	wantStmts(t, "let a = x[:b]", "let a = x[_:b]")
+}
