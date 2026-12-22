@@ -131,7 +131,7 @@ func TestLowerExcludedIndexNamesTheLayer(t *testing.T) {
         x = x + w[i]
     }
     return x`)
-	d := wantError(t, src, "w", "layer 0", "filter")
+	d := wantError(t, src, "w", "i = 0", "filter")
 	if d.Span.Line != lineOf(t, src, "x = x + w[i]") {
 		t.Errorf("line = %d", d.Span.Line)
 	}
@@ -146,14 +146,14 @@ block mix(x: f32[cfg.H], i: int) -> f32[cfg.H] {
         x = mix(x, i)
     }
     return mix(x, 0)`)
-	wantError(t, src, "block mix", "w", "layer 0")
+	wantError(t, src, "block mix", "w", "i = 0")
 	wantError(t, model(`block bad(x: f32[cfg.H], i: int) -> f32[cfg.H] {
     return x + reshape(x, [2, 2])
 }`, `    var x = gather(embed, token)
     for i in 2..cfg.layers {
         x = bad(x, i)
     }
-    return x`), "layer 2", "block bad", "f32[4]", "f32[2, 2]")
+    return x`), "i = 2", "block bad", "f32[4]", "f32[2, 2]")
 }
 
 func TestLowerInexactShapeDivision(t *testing.T) {
@@ -275,7 +275,7 @@ state k: append f32[cfg.H]`
 		"appended twice":   {"h = append(h, x)\n let a = append(h, x)\n return x", []string{"h", "already"}},
 		"stored elsewhere": {"let a = append(h, x)\n h = a\n s = a\n return x", []string{"s", "append"}},
 		"parameter":        {"embed = x\n return x", []string{"embed", "parameter"}},
-		"element":          {"x[0] = x\n return x", []string{"x"}},
+		"element":          {"var y = x\n y[0] = x\n return x", []string{"y", "element"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			wantError(t, model(states, "let x = gather(embed, token)\n "+c.body), c.parts...)
@@ -466,6 +466,38 @@ func TestLowerNestedExpertSum(t *testing.T) {
 	if got, want := run(t, g, rows(), 1)[0], []float32{27, 54, 81, 108}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
+	// The second inner sum does not use a or u, so it runs once, outside the
+	// outer body; the first stays inside.
+	var inside []bool
+	for i, n := range g.Nodes {
+		if n.Op == graph.OpExpertSum && i != int(g.Output) {
+			inOuter := slices.Contains(g.Regions[g.Nodes[g.Output].Attr.Index].Body, graph.NodeID(i))
+			inside = append(inside, inOuter)
+		}
+	}
+	if want := []bool{true, false}; !slices.Equal(inside, want) {
+		t.Errorf("inner sums inside the outer body = %v, want %v", inside, want)
+	}
+}
+
+func TestLowerStateOrderAcrossBlockCalls(t *testing.T) {
+	g := mustCompile(t, head+`state s: cell f32[cfg.H]
+block get() -> f32[cfg.H] {
+    return s
+}
+block set(x: f32[cfg.H]) -> f32[cfg.H] {
+    s = x
+    return x
+}
+pipeline step(token: i32) -> f32[8] {
+    let before = get()
+    let x = set(gather(embed, token))
+    return concat(before, get(), axis = 0)
+}`, `{}`)
+	got := run(t, g, rows(), 1, 2)
+	if want := []float32{1, 2, 3, 4, 1, 1, 1, 1}; !slices.Equal(got[1], want) {
+		t.Errorf("step 2 = %v, want %v", got[1], want)
+	}
 }
 
 func TestLowerExpertSumCannotChangeState(t *testing.T) {
@@ -603,6 +635,180 @@ func TestCompileDamagedSource(t *testing.T) {
 				}
 			}
 			compile(damaged)
+		}
+	}
+}
+
+func TestLowerLoopMessagesUseTheLoopVariable(t *testing.T) {
+	d := wantError(t, model("", `    let x = gather(embed, token)
+    for head in 5..6 {
+        let y = x + reshape(x, [2, 2])
+    }
+    return x`), "head = 5")
+	if strings.Contains(d.Message, "layer") {
+		t.Errorf("message calls every loop a layer: %q", d.Message)
+	}
+}
+
+func TestLowerRejectsHiddenNames(t *testing.T) {
+	const x = "var x = gather(embed, token)\n "
+	const decls = `const k = 1
+param w: tensor[cfg.H] @weight("w")
+state s: cell f32[cfg.H]`
+	for name, c := range map[string]struct {
+		decls, body, hidden string
+	}{
+		"let in loop":     {"", x + "for i in 0..2 {\n let x = x + x\n }\n return x", "x"},
+		"var in loop":     {"", x + "for i in 0..2 {\n var x = x\n }\n return x", "x"},
+		"loop variable":   {"", x + "for x in 0..2 {\n }\n return x", "x"},
+		"nested loop":     {"", x + "for i in 0..2 {\n for i in 0..2 {\n }\n }\n return x", "i"},
+		"state":           {decls, x + "let s = s + x\n return x", "s"},
+		"param":           {decls, x + "let w = x\n return x", "w"},
+		"const":           {decls, x + "var k = x\n return x", "k"},
+		"letter":          {"", x + "let M = x\n return x", "M"},
+		"config":          {"", x + "let cfg = x\n return x", "cfg"},
+		"sum element":     {"", x + "return sum (x, w) in zip(top_k(x, 2), x[0:2]) { x * w }", "x"},
+		"sum weight":      {decls, x + "return sum (e, w) in zip(top_k(x, 2), x[0:2]) { x * w }", "w"},
+		"block parameter": {decls + "\nblock f(k: f32[cfg.H]) -> f32[cfg.H] {\n return k\n }", x + "return f(x)", "k"},
+		"block local":     {"block f(a: f32[cfg.H]) -> f32[cfg.H] {\n for i in 0..1 {\n let a = a\n }\n return a\n }", x + "return f(x)", "a"},
+		"index variable":  {"const i = 1\nparam v[i in 0..2]: tensor[cfg.H] @weight(\"v{i}\")", x + "return x", "i"},
+		"token":           {"const token = 1", "return gather(embed, token)", "token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantError(t, model(c.decls, c.body), c.hidden+" would hide")
+		})
+	}
+	// A block does not see its caller's locals.
+	mustCompile(t, model(`block f(x: f32[cfg.H], i: int) -> f32[cfg.H] {
+    let y = x
+    return y
+}`, `    var x = gather(embed, token)
+    let y = x
+    for i in 0..2 {
+        x = f(x, i)
+    }
+    return x`), `{}`)
+}
+
+func TestLowerRejectsStateThatIsNeverWritten(t *testing.T) {
+	d := wantError(t, model(`state s: cell f32[cfg.H]`, `    return gather(embed, token) + s`), "s", "never written")
+	if d.Span.Line == 1 {
+		t.Errorf("line = %d", d.Span.Line)
+	}
+	wantError(t, model(`state h: append f32[cfg.H]`, `    return gather(embed, token) + sum(h, axis = 0)`), "h", "never written")
+}
+
+func TestLowerRejectsUnreadPatternLetters(t *testing.T) {
+	g, diags := Compile([]byte(model(layered, layeredBody)), []byte(`{"layers": 3, "kinds": "EMMM"}`), Options{})
+	if g != nil || len(diags) != 1 {
+		t.Fatalf("diagnostics = %s", syntax.DebugString(diags))
+	}
+	for _, part := range []string{"kinds", "4 letters", "3"} {
+		if !strings.Contains(diags[0].Message, part) {
+			t.Errorf("diagnostic %q lacks %q", diags[0].Message, part)
+		}
+	}
+	// A pattern that nothing reads is not checked.
+	mustCompile(t, model("", `    return gather(embed, token)`), `{"kinds": "EMMMMMM"}`)
+}
+
+func TestLowerRejectsUndefinedArithmetic(t *testing.T) {
+	const body = "    return gather(embed, token) * a"
+	for expr, part := range map[string]string{
+		"1.0 / 0":        "division by zero",
+		"inf / 0.0":      "division by zero",
+		"inf - inf":      "not a number",
+		"0.0 * inf":      "not a number",
+		"1e308 * 10.0":   "overflows",
+		"-1e308 - 1e308": "overflows",
+	} {
+		wantError(t, model("const a = "+expr, body), part)
+	}
+	wantError(t, model("", "    return gather(embed, token) / 0"), "division by zero")
+	mustCompile(t, model("const a = min(inf, 1.0 / inf + 2) - -inf * 0.5", body), `{}`)
+}
+
+// repeated declares a0 = [1, 1], a1 = [a0, a0] and so on.
+func repeated(n int) string {
+	decls := "const a0 = [1, 1]"
+	for i := 1; i <= n; i++ {
+		decls += fmt.Sprintf("\nconst a%d = [a%d, a%d]", i, i-1, i-1)
+	}
+	return decls
+}
+
+func TestLowerRejectsNestedLists(t *testing.T) {
+	// Three levels are enough to see the check, and cheap without it.
+	wantError(t, model(repeated(3), "    return reshape(gather(embed, token), a3)"), "list inside a list")
+	wantError(t, model("const b = [4]\nconst a: int = [b]", "    return reshape(gather(embed, token), a)"), "list inside a list")
+}
+
+func TestLowerChecksConstListLength(t *testing.T) {
+	const body = "    return reshape(gather(embed, token), a)"
+	wantError(t, model("const a: int[3] = [4, 1]", body), "3", "2")
+	wantError(t, model("const a: int[2] = 4", body), "list")
+	wantError(t, model("const a: int[1, 1] = [4]", body), "one length")
+	mustCompile(t, model("const a: int[cfg.H / 4] = [4]", body), `{}`)
+}
+
+func TestLowerLimitsRank(t *testing.T) {
+	src := model("", `    var x = gather(embed, token)[0:1]
+    for i in 0..40 {
+        x = outer(x, x)
+    }
+    return gather(embed, token)`)
+	wantError(t, src, "axes", "8")
+	wantError(t, model(`param w: tensor[1, 1, 1, 1, 1, 1, 1, 1, 1] @weight("w")`, "    return gather(embed, token)"), "axes")
+}
+
+func TestLowerLimitsNesting(t *testing.T) {
+	const depth = 3000
+	chain := "    let x = gather(embed, token)\n    return x" + strings.Repeat(" + x", depth)
+	wantError(t, model("", chain), "nested")
+	consts := "const c0 = 1"
+	for i := 1; i <= depth; i++ {
+		consts += fmt.Sprintf("\nconst c%d = c%d", i, i-1)
+	}
+	wantError(t, model(consts, fmt.Sprintf("    return gather(embed, token) * c%d", depth)), "nested")
+	// Fewer loops: the parser takes seconds on thousands of nested ones.
+	var loops strings.Builder
+	for i := range 1100 {
+		fmt.Fprintf(&loops, "for i%d in 0..1 {\n", i)
+	}
+	loops.WriteString(strings.Repeat("}\n", 1100))
+	wantError(t, model("", loops.String()+"    return gather(embed, token)"), "nested")
+	// A long expression that a person might write still compiles.
+	mustCompile(t, model("", "    let x = gather(embed, token)\n    return x"+strings.Repeat(" + x", 500)), `{}`)
+}
+
+func TestLowerBlockResultShapeSeesOnlyParameters(t *testing.T) {
+	wantError(t, model(`block f(x: f32[cfg.H]) -> f32[n] {
+    let n = 4
+    return x
+}`, "    return f(gather(embed, token))"), `"n"`)
+}
+
+func TestLowerNamedArgumentsRunInSourceOrder(t *testing.T) {
+	const decls = `state s: cell f32[cfg.H]
+block read(x: f32[cfg.H]) -> f32[cfg.H] {
+    return s
+}
+block write(x: f32[cfg.H]) -> f32[cfg.H] {
+    s = x
+    return x
+}
+block pair(a: f32[cfg.H], b: f32[cfg.H]) -> f32[8] {
+    return concat(a, b, axis = 0)
+}`
+	for _, call := range []string{"concat(b = write(x), a = read(x), axis = 0)", "pair(b = write(x), a = read(x))"} {
+		g := mustCompile(t, head+decls+`
+pipeline step(token: i32) -> f32[8] {
+    let x = gather(embed, token)
+    return `+call+`
+}`, `{}`)
+		// write runs first, so read sees the new value.
+		if got, want := run(t, g, rows(), 1)[0], []float32{1, 2, 3, 4, 1, 2, 3, 4}; !slices.Equal(got, want) {
+			t.Errorf("%s = %v, want %v", call, got, want)
 		}
 	}
 }

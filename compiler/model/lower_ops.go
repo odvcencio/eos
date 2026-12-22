@@ -44,33 +44,38 @@ var builtins = map[string]builtin{
 }
 
 // arguments puts a call's arguments in parameter order; one left out is nil.
-func (c *compiler) arguments(e *syntax.CallExpr, params []string) ([]syntax.Expr, error) {
+// order lists the parameters that are given, as the source writes them.
+func (c *compiler) arguments(e *syntax.CallExpr, params []string) (out []syntax.Expr, order []int, err error) {
 	names := make([]string, len(params))
 	for i, p := range params {
 		names[i] = strings.TrimSuffix(p, "?")
 	}
 	signature := e.Callee + "(" + strings.Join(names, ", ") + ")"
 	if len(e.Args) > len(params) {
-		return nil, c.errorf(e.Span, "%s takes %d arguments, got %d", signature, len(params), len(e.Args)+len(e.Named))
+		return nil, nil, c.errorf(e.Span, "%s takes %d arguments, got %d", signature, len(params), len(e.Args)+len(e.Named))
 	}
-	out := make([]syntax.Expr, len(params))
-	copy(out, e.Args)
+	out = make([]syntax.Expr, len(params))
+	for i := range e.Args {
+		out[i] = e.Args[i]
+		order = append(order, i)
+	}
 	for _, a := range e.Named {
 		i := slices.Index(names, a.Name)
 		if i < 0 {
-			return nil, c.errorf(a.Span, "%s has no argument %s", signature, a.Name)
+			return nil, nil, c.errorf(a.Span, "%s has no argument %s", signature, a.Name)
 		}
 		if out[i] != nil {
-			return nil, c.errorf(a.Span, "%s: argument %s is given twice", signature, a.Name)
+			return nil, nil, c.errorf(a.Span, "%s: argument %s is given twice", signature, a.Name)
 		}
 		out[i] = a.Value
+		order = append(order, i)
 	}
 	for i, p := range params {
 		if out[i] == nil && !strings.HasSuffix(p, "?") {
-			return nil, c.errorf(e.Span, "%s: argument %s is missing", signature, names[i])
+			return nil, nil, c.errorf(e.Span, "%s: argument %s is missing", signature, names[i])
 		}
 	}
-	return out, nil
+	return out, order, nil
 }
 
 func (c *compiler) call(sc *scope, e *syntax.CallExpr) (value, error) {
@@ -84,16 +89,14 @@ func (c *compiler) call(sc *scope, e *syntax.CallExpr) (value, error) {
 	if !ok {
 		return value{}, c.errorf(e.Span, "%q is not a block or a built-in operator", e.Callee)
 	}
-	exprs, err := c.arguments(e, b.params)
+	exprs, order, err := c.arguments(e, b.params)
 	if err != nil {
 		return value{}, err
 	}
 	args := make([]value, len(exprs))
-	for i, expr := range exprs {
-		if expr != nil {
-			if args[i], err = c.eval(sc, expr); err != nil {
-				return value{}, err
-			}
+	for _, i := range order {
+		if args[i], err = c.eval(sc, exprs[i]); err != nil {
+			return value{}, err
 		}
 	}
 
@@ -239,13 +242,13 @@ func (c *compiler) expand(sc *scope, block *syntax.BlockDecl, e *syntax.CallExpr
 	for i, p := range block.Params {
 		params[i] = p.Name
 	}
-	exprs, err := c.arguments(e, params)
+	exprs, order, err := c.arguments(e, params)
 	if err != nil {
 		return value{}, err
 	}
 	args := make([]value, len(exprs))
-	for i, expr := range exprs {
-		if args[i], err = c.eval(sc, expr); err != nil {
+	for _, i := range order {
+		if args[i], err = c.eval(sc, exprs[i]); err != nil {
 			return value{}, err
 		}
 	}
@@ -258,48 +261,68 @@ func (c *compiler) expand(sc *scope, block *syntax.BlockDecl, e *syntax.CallExpr
 	}()
 	inner := newScope(nil)
 	for i, p := range block.Params {
-		v, err := c.coerce(inner, args[i], p.Type, exprs[i].ExprSpan(), "argument "+p.Name)
+		if err := c.unhidden(inner, p.Name, p.Span); err != nil {
+			return value{}, err
+		}
+		t, err := c.declaredType(inner, p.Type, "argument "+p.Name)
+		if err != nil {
+			return value{}, err
+		}
+		v, err := c.coerce(args[i], t, exprs[i].ExprSpan(), "argument "+p.Name)
 		if err != nil {
 			return value{}, err
 		}
 		inner.declare(p.Name, v, false)
 	}
+	// Before the body, so that the result's shape sees only the parameters.
+	result, err := c.declaredType(inner, block.Result, "the result")
+	if err != nil {
+		return value{}, err
+	}
 	out, err := c.body(inner, block.Body)
 	if err != nil {
 		return value{}, err
 	}
-	return c.coerce(inner, out, block.Result, block.Body[len(block.Body)-1].StmtSpan(), "the result")
+	return c.coerce(out, result, block.Body[len(block.Body)-1].StmtSpan(), "the result")
 }
 
-// coerce checks a value against a declared type. int, float and bool without a
-// shape are compile-time values; the rest are tensors.
-func (c *compiler) coerce(sc *scope, v value, t syntax.TypeRef, span syntax.Span, what string) (value, error) {
-	if len(t.Shape) == 0 {
-		switch {
-		case t.Name == "int" && v.kind == kindInt, t.Name == "bool" && v.kind == kindBool:
-			return v, nil
-		case t.Name == "float" && v.number():
-			return value{kind: kindFloat, f: v.float()}, nil
-		case t.Name == "int" || t.Name == "float" || t.Name == "bool":
-			return value{}, c.errorf(span, "%s must be a compile-time %s, got %s", what, t.Name, v.describe())
-		}
+// declaredType is a parameter or result type with its shape evaluated. int,
+// float and bool without a shape are compile-time values; the rest are tensors.
+type declaredType struct {
+	static string // "int", "float" or "bool"; empty for a tensor
+	tensor graph.Type
+}
+
+func (c *compiler) declaredType(sc *scope, t syntax.TypeRef, what string) (declaredType, error) {
+	if len(t.Shape) == 0 && (t.Name == "int" || t.Name == "float" || t.Name == "bool") {
+		return declaredType{static: t.Name}, nil
 	}
 	types := map[string]graph.DType{"f32": graph.F32, "tensor": graph.F32, "i32": graph.I32, "bool": graph.Bool}
 	dtype, ok := types[t.Name]
 	if !ok {
-		return value{}, c.errorf(t.Span, "%s: unsupported type %s", what, t.Name)
+		return declaredType{}, c.errorf(t.Span, "%s: unsupported type %s", what, t.Name)
 	}
 	shape, err := c.shape(sc, t, 0, what)
+	return declaredType{tensor: graph.Type{DType: dtype, Shape: shape}}, err
+}
+
+// coerce checks a value against a declared type.
+func (c *compiler) coerce(v value, t declaredType, span syntax.Span, what string) (value, error) {
+	if t.static != "" {
+		switch {
+		case t.static == "int" && v.kind == kindInt, t.static == "bool" && v.kind == kindBool:
+			return v, nil
+		case t.static == "float" && v.number():
+			return value{kind: kindFloat, f: v.float()}, nil
+		}
+		return value{}, c.errorf(span, "%s must be a compile-time %s, got %s", what, t.static, v.describe())
+	}
+	node, err := c.tensor(v, t.tensor.DType, span)
 	if err != nil {
 		return value{}, err
 	}
-	node, err := c.tensor(v, dtype, span)
-	if err != nil {
-		return value{}, err
-	}
-	want := graph.Type{DType: dtype, Shape: shape}
-	if have := c.g.Nodes[node].Type; !have.Equal(want) {
-		return value{}, c.errorf(span, "%s must be %v, got %v", what, want, have)
+	if have := c.g.Nodes[node].Type; !have.Equal(t.tensor) {
+		return value{}, c.errorf(span, "%s must be %v, got %v", what, t.tensor, have)
 	}
 	return value{kind: kindTensor, node: node}, nil
 }

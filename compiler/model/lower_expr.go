@@ -60,6 +60,9 @@ func (c *compiler) place(span syntax.Span, op graph.Op, attr graph.Attr, level i
 		}
 		return value{}, c.errorf(span, "%v", err)
 	}
+	if rank := len(c.g.Nodes[id].Type.Shape); rank > maxRank {
+		return value{}, c.errorf(span, "%v gives a tensor with %d axes; a tensor has at most %d", op, rank, maxRank)
+	}
 	c.level = append(c.level, level)
 	if level > 0 {
 		r := c.regions[level-1]
@@ -121,6 +124,10 @@ func (c *compiler) eval(sc *scope, expr syntax.Expr) (value, error) {
 	if err := c.charge(expr.ExprSpan()); err != nil {
 		return value{}, err
 	}
+	if err := c.enter(expr.ExprSpan()); err != nil {
+		return value{}, err
+	}
+	defer func() { c.nesting-- }()
 	switch e := expr.(type) {
 	case *syntax.NumberExpr:
 		v, err := numberValue(e.Text)
@@ -135,6 +142,10 @@ func (c *compiler) eval(sc *scope, expr syntax.Expr) (value, error) {
 		list := value{kind: kindList, list: make([]value, len(e.Elems))}
 		for i, elem := range e.Elems {
 			v, err := c.static(sc, elem, "a list element")
+			if err == nil && v.kind == kindList {
+				// Lists of lists could double in size with each const.
+				err = c.errorf(elem.ExprSpan(), "a list inside a list is not supported")
+			}
 			if err != nil {
 				return value{}, err
 			}
@@ -227,13 +238,35 @@ func (c *compiler) constantValue(d *syntax.ConstDecl, use syntax.Span) (value, e
 		v, err = c.static(newScope(nil), d.Expr, "const "+d.Name)
 	}
 	if err == nil && d.HasType {
-		v, err = c.constantType(d, v)
+		if err = c.constantLength(d, v); err == nil {
+			v, err = c.constantType(d, v)
+		}
 	}
 	if err != nil {
 		return value{}, err
 	}
 	k.value, k.done = v, true
 	return v, nil
+}
+
+// constantLength checks a declared list length. A type without a shape says
+// nothing about it.
+func (c *compiler) constantLength(d *syntax.ConstDecl, v value) error {
+	shape := d.Type.Shape
+	if len(shape) == 0 {
+		return nil
+	}
+	if len(shape) != 1 {
+		return c.errorf(d.Type.Span, "const %s: a list has one length, as in int[3]", d.Name)
+	}
+	n, err := c.integer(newScope(nil), dimExpr(shape[0]), "the length of const "+d.Name)
+	if err != nil {
+		return err
+	}
+	if v.kind != kindList || int64(len(v.list)) != n {
+		return c.errorf(d.Span, "const %s is declared as a list of %d, but it is %s", d.Name, n, v.describe())
+	}
+	return nil
 }
 
 // constantType checks a const against its declared type; for a list, the type
@@ -327,6 +360,9 @@ func (c *compiler) binary(sc *scope, e *syntax.BinaryExpr) (value, error) {
 	if !ok {
 		return value{}, c.errorf(e.Span, "%q works on compile-time values only, not on tensors", e.Op)
 	}
+	if op == graph.OpDiv && y.number() && y.float() == 0 {
+		return value{}, c.errorf(e.Span, "division by zero")
+	}
 	a, err := c.tensor(x, graph.F32, e.Left.ExprSpan())
 	if err != nil {
 		return value{}, err
@@ -408,6 +444,9 @@ func (c *compiler) index(sc *scope, e *syntax.IndexExpr) (value, error) {
 		if i < 0 || i >= int64(len(x.list)) {
 			return value{}, c.errorf(e.Span, "index %d is outside the list of %d values", i, len(x.list))
 		}
+		if x.read != nil {
+			x.read[i] = true
+		}
 		return x.list[i], nil
 	case kindTensor:
 		return c.slice(sc, x.node, e)
@@ -450,6 +489,11 @@ func (c *compiler) slice(sc *scope, x graph.NodeID, e *syntax.IndexExpr) (value,
 func (c *compiler) expertSum(sc *scope, e *syntax.SumExpr) (value, error) {
 	if e.Element == e.Weight {
 		return value{}, c.errorf(e.Span, "the expert sum binds %s twice", e.Element)
+	}
+	for _, name := range []string{e.Element, e.Weight} {
+		if err := c.unhidden(sc, name, e.Span); err != nil {
+			return value{}, err
+		}
 	}
 	if len(c.regions) >= maxRegions {
 		return value{}, c.errorf(e.Span, "expert sums are nested too deeply")

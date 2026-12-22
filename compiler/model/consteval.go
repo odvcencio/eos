@@ -35,6 +35,7 @@ type value struct {
 	s       string   // a string, or a letter's name
 	letters []string // the letters of the pattern a letter came from; nil for a bare name
 	list    []value
+	read    []bool // for a config pattern: which letters have been read
 	node    graph.NodeID
 }
 
@@ -146,17 +147,7 @@ func constBinary(op string, x, y value) (value, error) {
 		if x.kind == kindInt && y.kind == kindInt {
 			return intArithmetic(op, x.i, y.i)
 		}
-		a, b := x.float(), y.float()
-		switch op {
-		case "+":
-			return value{kind: kindFloat, f: a + b}, nil
-		case "-":
-			return value{kind: kindFloat, f: a - b}, nil
-		case "*":
-			return value{kind: kindFloat, f: a * b}, nil
-		case "/":
-			return value{kind: kindFloat, f: a / b}, nil
-		}
+		return floatArithmetic(op, x.float(), y.float())
 	}
 	if x.kind == y.kind && (op == "==" || op == "!=") {
 		var equal bool
@@ -179,6 +170,34 @@ func constBinary(op string, x, y value) (value, error) {
 		return value{kind: kindBool, b: equal == (op == "==")}, nil
 	}
 	return value{}, fmt.Errorf("%q does not apply to %s and %s", op, x.describe(), y.describe())
+}
+
+// floatArithmetic rejects the results that would put a wrong number into the
+// graph without a word. "inf" written in the source stays legal.
+func floatArithmetic(op string, a, b float64) (value, error) {
+	var out float64
+	switch op {
+	case "+":
+		out = a + b
+	case "-":
+		out = a - b
+	case "*":
+		out = a * b
+	case "/":
+		if b == 0 {
+			return value{}, fmt.Errorf("%g / %g is a division by zero", a, b)
+		}
+		out = a / b
+	default:
+		return value{}, fmt.Errorf("unsupported operator %q", op)
+	}
+	switch {
+	case math.IsNaN(out):
+		return value{}, fmt.Errorf("%g %s %g is not a number", a, op, b)
+	case math.IsInf(out, 0) && !math.IsInf(a, 0) && !math.IsInf(b, 0):
+		return value{}, fmt.Errorf("%g %s %g overflows", a, op, b)
+	}
+	return value{kind: kindFloat, f: out}, nil
 }
 
 func compareNumbers(op string, x, y value) bool {

@@ -28,6 +28,8 @@ const (
 	maxNodes   = 1 << 20
 	maxEntries = 1 << 16 // instances of one indexed declaration, and params
 	maxRegions = 32      // nesting depth of expert sums
+	maxRank    = 8       // axes of a tensor
+	maxNesting = 1000    // expressions and loops inside one another
 )
 
 // Compile turns model source and its JSON config into one graph: a step of the
@@ -87,12 +89,14 @@ type compiler struct {
 	tensors    map[string][]graph.Dim // the shape of each checkpoint tensor named
 	paramNodes []graph.NodeID         // by param index; -1 until read
 	slots      []slot                 // by state index
+	patterns   []patternUse
 
 	level   []int     // by node: how many expert sums enclose it
 	regions []*region // the expert sums being lowered, outermost first
 	calls   []string  // the blocks being expanded
 	where   []string  // the loops and blocks being expanded, for messages
 	steps   int
+	nesting int // expressions and loops inside one another
 }
 
 type constant struct {
@@ -102,10 +106,17 @@ type constant struct {
 
 // entity is a declared param or state: one, or one per index.
 type entity struct {
-	indexed bool
-	single  int           // graph index when not indexed
-	entries map[int64]int // graph index by index value
-	lo, hi  int64
+	indexed  bool
+	variable string        // the index's name
+	single   int           // graph index when not indexed
+	entries  map[int64]int // graph index by index value
+	lo, hi   int64
+}
+
+// patternUse records which letters of a config pattern the model has read.
+type patternUse struct {
+	field syntax.ConfigField
+	read  []bool
 }
 
 // slot tracks one state through the step.
@@ -124,6 +135,17 @@ type compileError struct {
 }
 
 func (e *compileError) Error() string { return e.message }
+
+// enter counts one more level of nesting, so that the compiler's own recursion
+// stays bounded. The caller leaves with c.nesting--.
+func (c *compiler) enter(span syntax.Span) error {
+	if c.nesting >= maxNesting {
+		// Without errorf: the frames would make a message as long as the nesting.
+		return &compileError{message: fmt.Sprintf("expressions, blocks and loops are nested more than %d deep", maxNesting), span: span}
+	}
+	c.nesting++
+	return nil
+}
 
 // errorf reports a problem at span, inside the loops and blocks being expanded.
 func (c *compiler) errorf(span syntax.Span, format string, args ...any) error {
@@ -169,7 +191,12 @@ func (c *compiler) compile(file *syntax.File, raw []byte) ([]syntax.Diagnostic, 
 					c.letters[l.Name] = true
 				}
 			}
-			c.config[field.Name] = configValue(values[field.Name], letters)
+			v := configValue(values[field.Name], letters)
+			if field.Pattern != nil {
+				v.read = make([]bool, len(v.list))
+				c.patterns = append(c.patterns, patternUse{field: field, read: v.read})
+			}
+			c.config[field.Name] = v
 		}
 	}
 	c.declaring = true
@@ -284,7 +311,7 @@ func (c *compiler) instances(name string, binding *syntax.IndexBinding, e *entit
 		e.single = at
 		return err
 	}
-	e.indexed, e.entries = true, map[int64]int{}
+	e.indexed, e.variable, e.entries = true, binding.Var, map[int64]int{}
 	var err error
 	if e.lo, e.hi, err = c.bounds(newScope(nil), binding.Range); err != nil {
 		return err
@@ -292,13 +319,16 @@ func (c *compiler) instances(name string, binding *syntax.IndexBinding, e *entit
 	if e.lo < 0 || (e.hi > e.lo && e.hi-e.lo > maxEntries) {
 		return c.errorf(binding.Span, "%s: the index range %d..%d must start at 0 or more and hold at most %d entries", name, e.lo, e.hi, maxEntries)
 	}
+	if err := c.unhidden(newScope(nil), binding.Var, binding.Span); err != nil {
+		return err
+	}
 	for i := e.lo; i < e.hi; i++ {
 		if err := c.charge(binding.Span); err != nil {
 			return err
 		}
 		sc := newScope(nil)
 		sc.declare(binding.Var, value{kind: kindInt, i: i}, false)
-		c.where = append(c.where, fmt.Sprintf("%s, layer %d", name, i))
+		c.where = append(c.where, fmt.Sprintf("%s, %s = %d", name, binding.Var, i))
 		keep := true
 		if binding.Filter != nil {
 			keep, err = c.condition(sc, binding.Filter)
@@ -401,6 +431,9 @@ func (c *compiler) declareState(d *syntax.StateDecl) error {
 			return 0, err
 		}
 		if isAppend {
+			if len(shape) >= maxRank {
+				return 0, c.errorf(d.Span, "state %s: with its context axis it has %d axes; a tensor has at most %d", d.Name, len(shape)+1, maxRank)
+			}
 			shape = append([]graph.Dim{{Size: c.context, Bounded: true}}, shape...)
 		}
 		name := d.Name
@@ -428,19 +461,41 @@ func countable(shape []graph.Dim) bool {
 	return true
 }
 
+// visible reports whether name already means something in sc.
+func (c *compiler) visible(sc *scope, name string) bool {
+	_, global := c.globals[name]
+	return sc.lookup(name) != nil || global || name == c.configName || c.letters[name]
+}
+
+// unhidden rejects a new name that would hide a visible one. A typo there
+// would silently drop an update.
+func (c *compiler) unhidden(sc *scope, name string, span syntax.Span) error {
+	if c.visible(sc, name) {
+		return c.errorf(span, "%s would hide an earlier %s; choose another name, or assign to a var without let", name, name)
+	}
+	return nil
+}
+
+// dimExpr gives the expression of a dimension, which the parser leaves out for
+// a bare name or number.
+func dimExpr(d syntax.DimExpr) syntax.Expr {
+	switch {
+	case d.Expr != nil:
+		return d.Expr
+	case d.Text != "" && d.Text[0] >= '0' && d.Text[0] <= '9':
+		return &syntax.NumberExpr{Text: d.Text, Span: d.Span}
+	}
+	return &syntax.IdentExpr{Name: d.Text, Span: d.Span}
+}
+
 // shape evaluates the dimensions of a type. least is the smallest size allowed.
 func (c *compiler) shape(sc *scope, t syntax.TypeRef, least int64, what string) ([]graph.Dim, error) {
+	if len(t.Shape) > maxRank {
+		return nil, c.errorf(t.Span, "%s has %d axes; a tensor has at most %d", what, len(t.Shape), maxRank)
+	}
 	shape := make([]graph.Dim, len(t.Shape))
 	for i, d := range t.Shape {
-		expr := d.Expr
-		if expr == nil {
-			if d.Text != "" && d.Text[0] >= '0' && d.Text[0] <= '9' {
-				expr = &syntax.NumberExpr{Text: d.Text, Span: d.Span}
-			} else {
-				expr = &syntax.IdentExpr{Name: d.Text, Span: d.Span}
-			}
-		}
-		n, err := c.integer(sc, expr, what+": dimension "+d.Text)
+		n, err := c.integer(sc, dimExpr(d), what+": dimension "+d.Text)
 		if err != nil {
 			return nil, err
 		}
@@ -467,13 +522,20 @@ func (c *compiler) lowerStep(d *syntax.CallableDecl) error {
 	if err != nil {
 		return err
 	}
+	if err := c.unhidden(sc, d.Params[0].Name, d.Params[0].Span); err != nil {
+		return err
+	}
 	sc.declare(d.Params[0].Name, token, false)
 	out, err := c.body(sc, d.Body)
 	if err != nil {
 		return err
 	}
 	span := d.Body[len(d.Body)-1].StmtSpan()
-	if out, err = c.coerce(newScope(nil), out, d.Result, span, "the result of step"); err != nil {
+	result, err := c.declaredType(newScope(nil), d.Result, "the result of step")
+	if err != nil {
+		return err
+	}
+	if out, err = c.coerce(out, result, span, "the result of step"); err != nil {
 		return err
 	}
 	if out.kind != kindTensor {
@@ -489,6 +551,24 @@ func (c *compiler) lowerStep(d *syntax.CallableDecl) error {
 		if n.Op == graph.OpAppend && !stored[graph.NodeID(i)] {
 			name := c.g.States[c.g.Nodes[n.In[0]].Attr.Index].Name
 			return c.errorf(n.Pos, "the result of append(%s, ...) is never assigned back to %s", name, name)
+		}
+	}
+	for i, s := range c.slots {
+		if s.read >= 0 && s.written < 0 {
+			return c.errorf(c.g.Nodes[s.read].Pos, "state %s is read but never written, so it would stay zero", c.g.States[i].Name)
+		}
+	}
+	// A config that says more layers than the model builds is wrong.
+	for _, p := range c.patterns {
+		n := 0
+		for _, read := range p.read {
+			if read {
+				n++
+			}
+		}
+		if n > 0 && n < len(p.read) {
+			return c.errorf(p.field.Span, "config field %s: the pattern has %d letters, but the model reads only %d of them; "+
+				"check the layer count against the pattern", p.field.Name, len(p.read), n)
 		}
 	}
 	if err := c.g.Validate(); err != nil {
@@ -529,6 +609,9 @@ func (c *compiler) body(sc *scope, stmts []syntax.Stmt) (value, error) {
 func (c *compiler) define(sc *scope, name string, expr syntax.Expr, mutable bool, span syntax.Span) error {
 	if _, ok := sc.vars[name]; ok {
 		return c.errorf(span, "%s is already declared in this scope; use var and assign to change it", name)
+	}
+	if err := c.unhidden(sc, name, span); err != nil {
+		return err
 	}
 	v, err := c.eval(sc, expr)
 	if err != nil {
@@ -590,19 +673,20 @@ func (c *compiler) loop(sc *scope, s *syntax.ForStmt) error {
 	if err != nil {
 		return err
 	}
-	outermost := len(c.where) == 0
+	if err := c.unhidden(sc, s.Var, s.Span); err != nil {
+		return err
+	}
+	if err := c.enter(s.Span); err != nil {
+		return err
+	}
+	defer func() { c.nesting-- }()
 	for i := lo; i < hi; i++ {
 		if err := c.charge(s.Span); err != nil {
 			return err
 		}
 		inner := newScope(sc)
 		inner.declare(s.Var, value{kind: kindInt, i: i}, false)
-		// The outermost loop of a model runs over its layers.
-		frame := fmt.Sprintf("%s = %d", s.Var, i)
-		if outermost {
-			frame = fmt.Sprintf("layer %d", i)
-		}
-		c.where = append(c.where, frame)
+		c.where = append(c.where, fmt.Sprintf("%s = %d", s.Var, i))
 		_, err := c.body(inner, s.Body)
 		c.where = c.where[:len(c.where)-1]
 		if err != nil {
@@ -639,9 +723,9 @@ func (c *compiler) entry(sc *scope, e *entity, name string, index syntax.Expr, s
 	case ok:
 		return at, nil
 	case i < e.lo || i >= e.hi:
-		return 0, c.errorf(span, "%s has no entry for layer %d: its range is %d..%d", name, i, e.lo, e.hi)
+		return 0, c.errorf(span, "%s has no entry for %s = %d: its range is %d..%d", name, e.variable, i, e.lo, e.hi)
 	}
-	return 0, c.errorf(span, "%s has no entry for layer %d: its filter excludes that layer", name, i)
+	return 0, c.errorf(span, "%s has no entry for %s = %d: its filter excludes it", name, e.variable, i)
 }
 
 // read gives a state's value: what this step has written, or the old value.
