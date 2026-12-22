@@ -52,6 +52,7 @@ func parseWithTreeSitter(moduleName string, src []byte) (*File, []Diagnostic) {
 		return file, file.Diagnostics
 	}
 
+	l.checkReserved(root)
 	for i := 0; i < root.NamedChildCount(); i++ {
 		decl := l.lowerDecl(root.NamedChild(i))
 		if decl != nil {
@@ -72,6 +73,12 @@ func (l *cstLowerer) lowerDecl(n *gotreesitter.Node) Decl {
 		return l.lowerCallableDecl(n, CallableKernel)
 	case "pipeline_declaration":
 		return l.lowerCallableDecl(n, CallablePipeline)
+	case "config_declaration":
+		return l.lowerConfigDecl(n)
+	case "block_declaration":
+		return l.lowerBlockDecl(n)
+	case "state_declaration":
+		return l.lowerStateDecl(n)
 	case "comment":
 		return nil
 	default:
@@ -106,6 +113,11 @@ func (l *cstLowerer) lowerParamDecl(n *gotreesitter.Node) Decl {
 		Type:    typ,
 		Binding: binding,
 		Span:    spanOf(n),
+	}
+	if index := l.Field(n, "index"); index != nil {
+		if decl.Index = l.lowerIndexBinding(index); decl.Index == nil {
+			return nil
+		}
 	}
 	l.lowerParamModifiers(n, decl)
 	return decl
@@ -353,38 +365,24 @@ func (l *cstLowerer) lowerConstDecl(n *gotreesitter.Node) Decl {
 		decl.Type = typ
 		decl.HasType = true
 	}
-	value, ok := l.constValueText(valueNode)
-	if !ok {
+	if value, ok := l.numberText(valueNode); ok {
+		decl.Value = value
+	} else if decl.Expr = l.lowerExpr(valueNode); decl.Expr == nil {
 		return nil
 	}
-	decl.Value = value
 	return decl
 }
 
-// Flattens a const value node.
-func (l *cstLowerer) constValueText(n *gotreesitter.Node) (string, bool) {
-	if n == nil {
-		return "", false
-	}
+// numberText flattens a plain or negated number.
+func (l *cstLowerer) numberText(n *gotreesitter.Node) (string, bool) {
 	switch l.Type(n) {
 	case "number", "integer", "float_literal":
 		return l.Text(n), true
 	case "unary_expression":
-		opNode := l.Field(n, "operator")
-		operandNode := l.Field(n, "operand")
-		if opNode == nil || l.Text(opNode) != "-" || operandNode == nil {
-			l.errorf(n, "unsupported const value %q", l.Text(n))
-			return "", false
-		}
-		operand, ok := l.constValueText(operandNode)
-		if !ok {
-			return "", false
-		}
-		return "-" + operand, true
-	default:
-		l.errorf(n, "unsupported const value %q", l.Text(n))
-		return "", false
+		operand, ok := l.numberText(l.Field(n, "operand"))
+		return "-" + operand, ok
 	}
+	return "", false
 }
 
 func (l *cstLowerer) lowerCallableDecl(n *gotreesitter.Node, kind CallableKind) Decl {
@@ -417,12 +415,7 @@ func (l *cstLowerer) lowerCallableDecl(n *gotreesitter.Node, kind CallableKind) 
 		decl.Result = result
 	}
 
-	for i := 0; i < bodyNode.NamedChildCount(); i++ {
-		stmt := l.lowerStmt(bodyNode.NamedChild(i))
-		if stmt != nil {
-			decl.Body = append(decl.Body, stmt)
-		}
-	}
+	decl.Body = l.lowerBody(bodyNode)
 	return decl
 }
 
@@ -468,10 +461,56 @@ func (l *cstLowerer) lowerType(n *gotreesitter.Node) (TypeRef, bool) {
 			if l.Type(dimNode) != "dimension" {
 				continue
 			}
-			typ.Shape = append(typ.Shape, DimExpr{Text: l.Text(dimNode), Span: spanOf(dimNode)})
+			dim, ok := l.lowerDim(dimNode)
+			if !ok {
+				return TypeRef{}, false
+			}
+			typ.Shape = append(typ.Shape, dim)
 		}
 	}
 	return typ, true
+}
+
+func (l *cstLowerer) lowerDim(n *gotreesitter.Node) (DimExpr, bool) {
+	dim := DimExpr{Text: l.Text(n), Span: spanOf(n)}
+	value := l.firstNode(n)
+	if l.Type(value) == "identifier" && dim.Text != "inf" {
+		return dim, true
+	}
+	switch expr := l.lowerExpr(value).(type) {
+	case nil:
+		return DimExpr{}, false
+	case *NumberExpr:
+		if _, err := strconv.ParseUint(expr.Text, 10, 64); err == nil {
+			return dim, true
+		}
+	case *StringExpr:
+	default:
+		dim.Expr = expr
+		return dim, true
+	}
+	l.errorf(n, "dimension %q is not an integer", dim.Text)
+	return DimExpr{}, false
+}
+
+// firstNode returns the first named child of n that is not a comment.
+func (l *cstLowerer) firstNode(n *gotreesitter.Node) *gotreesitter.Node {
+	for i := 0; i < n.NamedChildCount(); i++ {
+		if child := n.NamedChild(i); !child.IsExtra() {
+			return child
+		}
+	}
+	return nil
+}
+
+func (l *cstLowerer) lowerBody(n *gotreesitter.Node) []Stmt {
+	var body []Stmt
+	for i := 0; i < n.NamedChildCount(); i++ {
+		if stmt := l.lowerStmt(n.NamedChild(i)); stmt != nil {
+			body = append(body, stmt)
+		}
+	}
+	return body
 }
 
 func (l *cstLowerer) lowerStmt(n *gotreesitter.Node) Stmt {
@@ -516,6 +555,32 @@ func (l *cstLowerer) lowerStmt(n *gotreesitter.Node) Stmt {
 			return nil
 		}
 		return &ExprStmt{Expr: expr, Span: spanOf(n)}
+	case "var_statement":
+		nameNode := l.Field(n, "name")
+		expr := l.lowerExpr(l.Field(n, "value"))
+		if nameNode == nil || expr == nil {
+			return nil
+		}
+		return &VarStmt{Name: l.Text(nameNode), Expr: expr, Span: spanOf(n)}
+	case "assignment_statement":
+		target := l.lowerExpr(l.Field(n, "target"))
+		value := l.lowerExpr(l.Field(n, "value"))
+		if target == nil || value == nil {
+			return nil
+		}
+		if !assignable(target) {
+			l.errorf(n, "can only assign to a name or to an indexed name")
+			return nil
+		}
+		return &AssignStmt{Target: target, Value: value, Span: spanOf(n)}
+	case "for_statement":
+		nameNode := l.Field(n, "variable")
+		body := l.Field(n, "body")
+		bounds, ok := l.lowerRange(l.Field(n, "range"))
+		if nameNode == nil || body == nil || !ok {
+			return nil
+		}
+		return &ForStmt{Var: l.Text(nameNode), Range: bounds, Body: l.lowerBody(body), Span: spanOf(n)}
 	case "comment":
 		return nil
 	default:
@@ -540,9 +605,48 @@ func (l *cstLowerer) lowerExprList(n *gotreesitter.Node) []Expr {
 }
 
 func (l *cstLowerer) lowerExpr(n *gotreesitter.Node) Expr {
+	if n == nil {
+		return nil
+	}
 	switch l.Type(n) {
 	case "identifier":
+		if l.Text(n) == "inf" {
+			return &NumberExpr{Text: "inf", Span: spanOf(n)}
+		}
 		return &IdentExpr{Name: l.Text(n), Span: spanOf(n)}
+	case "field_expression":
+		operand := l.lowerExpr(l.Field(n, "operand"))
+		name := l.Field(n, "name")
+		if operand == nil || name == nil {
+			return nil
+		}
+		return &FieldExpr{X: operand, Name: l.Text(name), Span: spanOf(n)}
+	case "index_expression":
+		return l.lowerIndexExpr(n)
+	case "if_expression":
+		cond := l.lowerExpr(l.Field(n, "condition"))
+		then := l.lowerExpr(l.Field(n, "consequence"))
+		other := l.lowerExpr(l.Field(n, "alternative"))
+		if cond == nil || then == nil || other == nil {
+			return nil
+		}
+		return &IfExpr{Cond: cond, Then: then, Else: other, Span: spanOf(n)}
+	case "match_expression":
+		return l.lowerMatchExpr(n)
+	case "sum_expression":
+		return l.lowerSumExpr(n)
+	case "list_literal":
+		list := &ListExpr{Span: spanOf(n)}
+		for i := 0; i < n.NamedChildCount(); i++ {
+			if child := n.NamedChild(i); !child.IsExtra() {
+				elem := l.lowerExpr(child)
+				if elem == nil {
+					return nil
+				}
+				list.Elems = append(list.Elems, elem)
+			}
+		}
+		return list
 	case "number":
 		return &NumberExpr{Text: l.Text(n), Span: spanOf(n)}
 	case "string_literal":
@@ -576,9 +680,6 @@ func (l *cstLowerer) lowerExpr(n *gotreesitter.Node) Expr {
 	case "parenthesized_expression":
 		return l.lowerExpr(l.Field(n, "expression"))
 	default:
-		if n == nil {
-			return nil
-		}
 		l.errorf(n, "expected expression, found %q", l.Type(n))
 		return nil
 	}
@@ -591,11 +692,155 @@ func (l *cstLowerer) lowerCallExpr(n *gotreesitter.Node, intrinsic bool) Expr {
 		l.errorf(n, "malformed call expression")
 		return nil
 	}
-	return &CallExpr{
-		Callee:    l.Text(calleeNode),
-		Intrinsic: intrinsic,
-		Args:      l.lowerExprList(argsNode),
-		Span:      spanOf(n),
+	call := &CallExpr{Callee: l.Text(calleeNode), Intrinsic: intrinsic, Span: spanOf(n)}
+	seen := map[string]bool{}
+	for i := 0; i < argsNode.NamedChildCount(); i++ {
+		child := argsNode.NamedChild(i)
+		if child.IsExtra() {
+			continue
+		}
+		if l.Type(child) != "named_argument" {
+			if len(call.Named) > 0 {
+				l.errorf(child, "positional argument after a named argument")
+			}
+			if arg := l.lowerExpr(child); arg != nil {
+				call.Args = append(call.Args, arg)
+			}
+			continue
+		}
+		name := l.Text(l.Field(child, "name"))
+		if seen[name] {
+			l.errorf(child, "duplicate argument %q", name)
+		}
+		seen[name] = true
+		if value := l.lowerExpr(l.Field(child, "value")); value != nil {
+			call.Named = append(call.Named, NamedArg{Name: name, Value: value, Span: spanOf(child)})
+		}
+	}
+	return call
+}
+
+func (l *cstLowerer) lowerIndexExpr(n *gotreesitter.Node) Expr {
+	operandNode := l.Field(n, "operand")
+	operand := l.lowerExpr(operandNode)
+	if operand == nil {
+		return nil
+	}
+	index := &IndexExpr{X: operand, Span: spanOf(n)}
+	skippedOperand := false
+	for i := 0; i < n.NamedChildCount(); i++ {
+		child := n.NamedChild(i)
+		if child.IsExtra() {
+			continue
+		}
+		if !skippedOperand {
+			skippedOperand = true
+			continue
+		}
+		var item Expr
+		if l.Type(child) == "slice" {
+			slice := &SliceExpr{Span: spanOf(child)}
+			if low := l.Field(child, "low"); low != nil {
+				if slice.Low = l.lowerExpr(low); slice.Low == nil {
+					return nil
+				}
+			}
+			if high := l.Field(child, "high"); high != nil {
+				if slice.High = l.lowerExpr(high); slice.High == nil {
+					return nil
+				}
+			}
+			item = slice
+		} else if item = l.lowerExpr(child); item == nil {
+			return nil
+		}
+		index.Indices = append(index.Indices, item)
+	}
+	return index
+}
+
+func (l *cstLowerer) lowerMatchExpr(n *gotreesitter.Node) Expr {
+	subject := l.lowerExpr(l.Field(n, "subject"))
+	if subject == nil {
+		return nil
+	}
+	match := &MatchExpr{Subject: subject, Span: spanOf(n)}
+	for i := 0; i < n.NamedChildCount(); i++ {
+		arm := n.NamedChild(i)
+		if l.Type(arm) != "match_arm" {
+			continue
+		}
+		pattern := l.Field(arm, "pattern")
+		value := l.lowerExpr(l.Field(arm, "value"))
+		if pattern == nil || value == nil {
+			return nil
+		}
+		match.Arms = append(match.Arms, MatchArm{Pattern: l.Text(pattern), Value: value, Span: spanOf(arm)})
+	}
+	return match
+}
+
+func (l *cstLowerer) lowerSumExpr(n *gotreesitter.Node) Expr {
+	callee := l.Field(n, "callee")
+	element := l.Field(n, "element")
+	weight := l.Field(n, "weight")
+	sourceNode := l.Field(n, "source")
+	if callee == nil || element == nil || weight == nil || sourceNode == nil {
+		l.errorf(n, "malformed expert sum")
+		return nil
+	}
+	if l.Text(callee) != "sum" {
+		l.errorf(callee, "only sum can bind (element, weight) pairs, found %q", l.Text(callee))
+		return nil
+	}
+	source, _ := l.lowerExpr(sourceNode).(*CallExpr)
+	if source == nil || source.Callee != "zip" || len(source.Args) != 2 || len(source.Named) != 0 {
+		l.errorf(sourceNode, "expert sum needs zip(elements, weights)")
+		return nil
+	}
+	body := l.lowerExpr(l.Field(n, "body"))
+	if body == nil {
+		return nil
+	}
+	return &SumExpr{
+		Element:  l.Text(element),
+		Weight:   l.Text(weight),
+		Elements: source.Args[0],
+		Weights:  source.Args[1],
+		Body:     body,
+		Span:     spanOf(n),
+	}
+}
+
+// assignable reports whether e is a name or an indexed name without slices.
+func assignable(e Expr) bool {
+	switch e := e.(type) {
+	case *IdentExpr:
+		return true
+	case *IndexExpr:
+		for _, index := range e.Indices {
+			if _, slice := index.(*SliceExpr); slice {
+				return false
+			}
+		}
+		_, ok := e.X.(*IdentExpr)
+		return ok
+	}
+	return false
+}
+
+// checkReserved rejects reserved words used as names. The lexer treats a word
+// as a keyword only where the grammar expects one, so it cannot do this.
+func (l *cstLowerer) checkReserved(n *gotreesitter.Node) {
+	if l.Type(n) == "identifier" {
+		switch word := l.Text(n); word {
+		case "if", "else", "match", "for", "var":
+			l.errorf(n, "%q is a reserved word", word)
+		}
+		return
+	}
+	for i := 0; i < n.NamedChildCount(); i++ {
+		l.checkReserved(n.NamedChild(i))
 	}
 }
 

@@ -64,6 +64,9 @@ func Build(src []byte, opts Options) (*Bundle, error) {
 	if len(diags) > 0 {
 		return nil, &DiagnosticsError{Diagnostics: diags}
 	}
+	if diags := modelFormDiagnostics(file); len(diags) > 0 {
+		return nil, &DiagnosticsError{Diagnostics: diags}
+	}
 	env := newModuleTypeEnv(file)
 	if sema := semanticDiagnosticsWithEnv(file, env); len(sema) > 0 {
 		return nil, &DiagnosticsError{Diagnostics: sema}
@@ -91,6 +94,134 @@ func Build(src []byte, opts Options) (*Bundle, error) {
 		LIR:      l,
 		Artifact: a,
 	}, nil
+}
+
+// modelFormDiagnostics rejects the syntax that only the model compiler gives a
+// meaning, so that this compiler never ignores it.
+func modelFormDiagnostics(file *syntax.File) []syntax.Diagnostic {
+	var c modelFormChecker
+	for _, decl := range file.Decls {
+		c.decl(decl)
+	}
+	return c.diags
+}
+
+type modelFormChecker struct{ diags []syntax.Diagnostic }
+
+func (c *modelFormChecker) reject(form string, span syntax.Span) {
+	c.diags = append(c.diags, syntax.Diagnostic{
+		Severity: syntax.SeverityError,
+		Message:  form + " needs the model compiler",
+		Span:     span,
+	})
+}
+
+func (c *modelFormChecker) decl(decl syntax.Decl) {
+	switch d := decl.(type) {
+	case *syntax.ConfigDecl:
+		c.reject("`config`", d.Span)
+	case *syntax.BlockDecl:
+		c.reject("`block`", d.Span)
+	case *syntax.StateDecl:
+		c.reject("`state`", d.Span)
+	case *syntax.ParamDecl:
+		if d.Index != nil {
+			c.reject("indexed `param`", d.Span)
+		}
+		c.typeRef(d.Type)
+	case *syntax.ConstDecl:
+		c.typeRef(d.Type)
+		switch {
+		case d.Expr == nil:
+			c.number(d.Value, d.Span)
+		default:
+			if n, ok := d.Expr.(*syntax.NumberExpr); ok {
+				c.number(n.Text, n.Span)
+			} else {
+				c.reject("a const expression", d.Span)
+			}
+		}
+	case *syntax.CallableDecl:
+		for _, field := range append(append([]syntax.Field{}, d.Params...), d.Results...) {
+			c.typeRef(field.Type)
+		}
+		c.typeRef(d.Result)
+		for _, stmt := range d.Body {
+			c.stmt(stmt)
+		}
+	}
+}
+
+func (c *modelFormChecker) typeRef(t syntax.TypeRef) {
+	for _, dim := range t.Shape {
+		if dim.Expr != nil {
+			c.reject("a shape expression", dim.Span)
+		}
+	}
+}
+
+func (c *modelFormChecker) stmt(stmt syntax.Stmt) {
+	switch s := stmt.(type) {
+	case *syntax.VarStmt:
+		c.reject("`var`", s.Span)
+	case *syntax.AssignStmt:
+		c.reject("assignment", s.Span)
+	case *syntax.ForStmt:
+		c.reject("`for`", s.Span)
+	case *syntax.LetStmt:
+		c.expr(s.Expr)
+	case *syntax.ExprStmt:
+		c.expr(s.Expr)
+	case *syntax.ReturnStmt:
+		c.expr(s.Expr)
+		for _, e := range s.Exprs {
+			c.expr(e)
+		}
+	}
+}
+
+// expr reports the outermost model form on each path through e.
+func (c *modelFormChecker) expr(expr syntax.Expr) {
+	switch e := expr.(type) {
+	case *syntax.NumberExpr:
+		c.number(e.Text, e.Span)
+	case *syntax.CallExpr:
+		for _, arg := range e.Args {
+			c.expr(arg)
+		}
+		if len(e.Named) > 0 {
+			c.reject("a named argument", e.Named[0].Span)
+		}
+	case *syntax.BinaryExpr:
+		switch e.Op {
+		case "+", "-", "*", "/":
+			c.expr(e.Left)
+			c.expr(e.Right)
+		default:
+			c.reject("`"+e.Op+"`", e.Span)
+		}
+	case *syntax.FieldExpr:
+		c.reject("field access", e.Span)
+	case *syntax.IndexExpr:
+		c.reject("indexing", e.Span)
+	case *syntax.ListExpr:
+		c.reject("a list literal", e.Span)
+	case *syntax.IfExpr:
+		c.reject("`if`", e.Span)
+	case *syntax.MatchExpr:
+		c.reject("`match`", e.Span)
+	case *syntax.SumExpr:
+		c.reject("an expert `sum`", e.Span)
+	}
+}
+
+func (c *modelFormChecker) number(text string, span syntax.Span) {
+	switch {
+	case strings.HasSuffix(text, "inf"):
+		c.reject("`inf`", span)
+	case strings.ContainsAny(text, "eE"):
+		c.reject("an exponent number", span)
+	}
 }
 
 func lowerHIR(file *syntax.File) *hir.Module {

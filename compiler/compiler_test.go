@@ -1985,3 +1985,43 @@ func TestBuildRejectsMoELoRAQuantMismatches(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildRejectsModelForms(t *testing.T) {
+	body := func(stmts string) string {
+		return "pipeline p(x: f32[4]) -> f32[4] {\n" + stmts + "\n}"
+	}
+	tests := []struct{ src, want string }{
+		{`config cfg { H: int = "hidden_size" }`, "`config`"},
+		{`block f(x: f32[4]) -> f32[4] { return x }`, "`block`"},
+		{`state s: cell f32[4]`, "`state`"},
+		{`param w[i in 0..2]: f16[4] @weight("w.{i}")`, "indexed `param`"},
+		{`param w: f16[cfg.H] @weight("w")`, "a shape expression"},
+		{`kernel k(x: f32[2 * 2]) -> f32[4] { return x }`, "a shape expression"},
+		{`kernel k(x: f32[4]) -> f32[cfg.H] { return x }`, "a shape expression"},
+		{`const c = 2 * 3`, "a const expression"},
+		{`const c = [1, 2]`, "a const expression"},
+		{`const c = 1e-5`, "an exponent number"},
+		{`const c = inf`, "`inf`"},
+		{body("var y = x\nreturn y"), "`var`"},
+		{body("x = x\nreturn x"), "assignment"},
+		{body("for i in 0..2 { f(x) }\nreturn x"), "`for`"},
+		{body("return match k { M => x }"), "`match`"},
+		{body("return if x { x } else { x }"), "`if`"},
+		{body("return sum (e, w) in zip(x, x) { w }"), "an expert `sum`"},
+		{body("return x.y"), "field access"},
+		{body("return x[0]"), "indexing"},
+		{body("return reshape(x, [4])"), "a list literal"},
+		{body("return sum(x, axis = 1)"), "a named argument"},
+		{body("return x == x"), "`==`"},
+		{body("return x && x"), "`&&`"},
+		{body("return x + inf"), "`inf`"},
+		{body("let y = -(x.y)\nreturn @f(y)"), "field access"},
+	}
+	for _, tc := range tests {
+		_, err := Build([]byte(tc.src), Options{ModuleName: "m"})
+		want := tc.want + " needs the model compiler"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Build(%q) error = %v, want %q", tc.src, err, want)
+		}
+	}
+}
