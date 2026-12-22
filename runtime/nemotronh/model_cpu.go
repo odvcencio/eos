@@ -7,6 +7,9 @@ import (
 	"sort"
 )
 
+// A product that feeds an add or subtract is wrapped in float32(...): arm64
+// would otherwise fuse the two and round differently from amd64.
+
 // Basic scalar activations (FP32).
 
 func SiLU(x float32) float32 {
@@ -53,7 +56,7 @@ func LinearF32(x, weight, bias []float32, seqLen, inDim, outDim int, out []float
 			wr := weight[o*inDim : (o+1)*inDim]
 			var acc float32
 			for k := 0; k < inDim; k++ {
-				acc += xr[k] * wr[k]
+				acc += float32(xr[k] * wr[k])
 			}
 			if bias != nil {
 				acc += bias[o]
@@ -74,9 +77,9 @@ func RMSNormF32(x, weight, out []float32, seqLen, hidden int, eps float32) {
 		or := out[t*hidden : (t+1)*hidden]
 		var sumSq float32
 		for i := 0; i < hidden; i++ {
-			sumSq += xr[i] * xr[i]
+			sumSq += float32(xr[i] * xr[i])
 		}
-		inv := float32(1.0 / math.Sqrt(float64(sumSq*invH+eps)))
+		inv := float32(1.0 / math.Sqrt(float64(float32(sumSq*invH)+eps)))
 		for i := 0; i < hidden; i++ {
 			or[i] = xr[i] * inv * weight[i]
 		}
@@ -102,9 +105,9 @@ func MambaRMSNormGatedF32(x, z, weight, out []float32, seqLen, interSize, groupS
 					v *= SiLU(z[gBase+i])
 				}
 				out[gBase+i] = v
-				sumSq += v * v
+				sumSq += float32(v * v)
 			}
-			inv := float32(1.0 / math.Sqrt(float64(sumSq*invG+eps)))
+			inv := float32(1.0 / math.Sqrt(float64(float32(sumSq*invG)+eps)))
 			wBase := g * groupSize
 			for i := 0; i < groupSize; i++ {
 				out[gBase+i] = out[gBase+i] * inv * weight[wBase+i]
@@ -477,7 +480,7 @@ func (m *Mamba2Mixer) Step(hidden []float32, st *MambaLayerState) []float32 {
 		var sum float32
 		w := m.Conv1dWeight[c*K : (c+1)*K]
 		for k := 0; k < K; k++ {
-			sum += cs[k] * w[k]
+			sum += float32(cs[k] * w[k])
 		}
 		if m.UseConvBias && m.Conv1dBias != nil {
 			sum += m.Conv1dBias[c]
@@ -506,11 +509,11 @@ func (m *Mamba2Mixer) Step(hidden []float32, st *MambaLayerState) []float32 {
 			sRow := st.SSMState[hd*m.SSMStateSize : (hd+1)*m.SSMStateSize]
 			var acc float32
 			for n := 0; n < m.SSMStateSize; n++ {
-				nv := sRow[n]*dA + dt*bVec[n]*xhd
+				nv := float32(sRow[n]*dA) + float32(dt*bVec[n]*xhd)
 				sRow[n] = nv
-				acc += nv * cVec[n]
+				acc += float32(nv * cVec[n])
 			}
-			y[hd] = acc + dSkip*xhd
+			y[hd] = acc + float32(dSkip*xhd)
 		}
 	}
 
@@ -576,7 +579,7 @@ func (m *Mamba2Mixer) ForwardSSDScan(x, B, C, dtRaw []float32, seqLen int, ssmSt
 			var run float32
 			for l := 0; l < Q; l++ {
 				t := tStart + l
-				run += aH * dtP[t*H+h]
+				run += float32(aH * dtP[t*H+h])
 				aCum[l] = run
 			}
 
@@ -608,7 +611,7 @@ func (m *Mamba2Mixer) ForwardSSDScan(x, B, C, dtRaw []float32, seqLen int, ssmSt
 					bVec := B[(ts*G+g)*N : (ts*G+g+1)*N]
 					var dot float32
 					for n := 0; n < N; n++ {
-						dot += cVec[n] * bVec[n]
+						dot += float32(cVec[n] * bVec[n])
 					}
 					gMat[l*Q+s] = dot * float32(math.Exp(float64(aCum[l]-aCum[s])))
 				}
@@ -631,14 +634,14 @@ func (m *Mamba2Mixer) ForwardSSDScan(x, B, C, dtRaw []float32, seqLen int, ssmSt
 				for d := 0; d < HD; d++ {
 					var yDiag float32
 					for s := 0; s <= l; s++ {
-						yDiag += mRow[s] * xScaled[s*HD+d]
+						yDiag += float32(mRow[s] * xScaled[s*HD+d])
 					}
 					sRow := prevState[d*N : (d+1)*N]
 					var cDotS float32
 					for n := 0; n < N; n++ {
-						cDotS += cVec[n] * sRow[n]
+						cDotS += float32(cVec[n] * sRow[n])
 					}
-					yRow[d] = yDiag + stateDecay*cDotS + dH*xOrig[d]
+					yRow[d] = yDiag + float32(stateDecay*cDotS) + float32(dH*xOrig[d])
 				}
 			}
 
@@ -665,7 +668,7 @@ func (m *Mamba2Mixer) ForwardSSDScan(x, B, C, dtRaw []float32, seqLen int, ssmSt
 					xd := xsRow[d]
 					lsRow := localState[d*N : (d+1)*N]
 					for n := 0; n < N; n++ {
-						lsRow[n] += xd * bdRow[n]
+						lsRow[n] += float32(xd * bdRow[n])
 					}
 				}
 			}
@@ -673,7 +676,7 @@ func (m *Mamba2Mixer) ForwardSSDScan(x, B, C, dtRaw []float32, seqLen int, ssmSt
 			// 5. Inter-chunk recurrence update: prevState = exp(A_cum[Q-1]) * prevState + localState
 			chunkDecay := float32(math.Exp(float64(aEnd)))
 			for i := 0; i < HD*N; i++ {
-				prevState[i] = chunkDecay*prevState[i] + localState[i]
+				prevState[i] = float32(chunkDecay*prevState[i]) + localState[i]
 			}
 		}
 	}
@@ -723,7 +726,7 @@ func (m *Mamba2Mixer) PrefillSSD(hidden []float32, seqLen int, st *MambaLayerSta
 			for k := 0; k < K; k++ {
 				srcT := t - (K - 1) + k
 				if srcT >= 0 {
-					sum += xBCRaw[srcT*m.ConvDim+c] * w[k]
+					sum += float32(xBCRaw[srcT*m.ConvDim+c] * w[k])
 				}
 			}
 			if m.UseConvBias && m.Conv1dBias != nil {
@@ -919,7 +922,7 @@ func (m *NemotronHMLP) ForwardSparse(x []float32, seqLen int) ([]float32, int, i
 			wr := m.DownWeight[h*m.InterSize : (h+1)*m.InterSize]
 			var acc float32
 			for _, j := range nz {
-				acc += ar[j] * wr[j]
+				acc += float32(ar[j] * wr[j])
 			}
 			or[h] = acc
 		}
@@ -958,7 +961,7 @@ func (m *NemotronHMOE) Forward(hidden []float32, seqLen int, sparse bool) ([]flo
 				activeTotal += m.Experts[ei].InterSize
 			}
 			for h := 0; h < m.HiddenSize; h++ {
-				tokOut[h] += ew * eo[h]
+				tokOut[h] += float32(ew * eo[h])
 			}
 		}
 	}
@@ -1052,9 +1055,9 @@ func (a *NemotronHAttention) Forward(hidden []float32, seqLen int, cache *AttnLa
 				}
 				var dot float32
 				for d := 0; d < a.HeadDim; d++ {
-					dot += qVec[d] * kVec[d]
+					dot += float32(qVec[d] * kVec[d])
 				}
-				sc := dot * a.Scale
+				sc := float32(dot * a.Scale)
 				scores[s] = sc
 				if sc > maxS {
 					maxS = sc
@@ -1081,7 +1084,7 @@ func (a *NemotronHAttention) Forward(hidden []float32, seqLen int, cache *AttnLa
 					vVec = v[s*kvDim+kvh*a.HeadDim : s*kvDim+(kvh+1)*a.HeadDim]
 				}
 				for d := 0; d < a.HeadDim; d++ {
-					oVec[d] += p * vVec[d]
+					oVec[d] += float32(p * vVec[d])
 				}
 			}
 		}

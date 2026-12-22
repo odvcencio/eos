@@ -18,6 +18,19 @@ type TinyOptions struct {
 	Groups, TopkGroups int    // expert groups; zero means one
 	MaxPositions       int    // zero means 256
 	Pattern            string // empty means "ME*"; tensors are named by layer index
+	// DistinctSizes picks a second set of sizes in which no two roles share a
+	// size, so that swapped dimensions do not go unnoticed.
+	DistinctSizes bool
+	// GateBiasShift is added to every expert's score correction bias.
+	GateBiasShift float32
+}
+
+type tinySizes struct {
+	hidden, vocab, quantGroup                       int
+	mambaHeads, mambaHeadDim, ssmState, mambaGroups int
+	convKernel                                      int
+	experts, expertTopK, expertDim, sharedDim       int
+	attnHeads, kvHeads, attnHeadDim                 int
 }
 
 type stTensor struct {
@@ -93,56 +106,56 @@ func WriteTinyCheckpoint(dir string, o TinyOptions) (NemotronHConfig, error) {
 		o.MaxPositions = 256
 	}
 
-	const (
-		H        = 64
-		V        = 32
-		GS       = 64
-		mHeads   = 4
-		mHeadDim = 16
-		mState   = 16
-		mGroups  = 2
-		mConvK   = 4
-		nExp     = 8
-		topK     = 2
-		moeInter = 64
-		shInter  = 64
-		nQHeads  = 4
-		nKVHeads = 2
-		headDim  = 16
-	)
+	z := tinySizes{
+		hidden: 64, vocab: 32, quantGroup: 64,
+		mambaHeads: 4, mambaHeadDim: 16, ssmState: 16, mambaGroups: 2, convKernel: 4,
+		experts: 8, expertTopK: 2, expertDim: 64, sharedDim: 64,
+		attnHeads: 4, kvHeads: 2, attnHeadDim: 16,
+	}
+	if o.DistinctSizes {
+		// Meant for three expert groups, of 11 experts each. Each Mamba group
+		// has 6 heads and each key/value head serves 7 query heads. The
+		// attention head size is not hidden / query heads.
+		z = tinySizes{
+			hidden: 72, vocab: 37, quantGroup: 8,
+			mambaHeads: 24, mambaHeadDim: 13, ssmState: 10, mambaGroups: 4, convKernel: 5,
+			experts: 33, expertTopK: 9, expertDim: 48, sharedDim: 56,
+			attnHeads: 14, kvHeads: 2, attnHeadDim: 12,
+		}
+	}
 	cfg := NemotronHConfig{
 		ModelType:                       "nemotron_h",
-		HiddenSize:                      H,
+		HiddenSize:                      z.hidden,
 		NumHiddenLayers:                 len(o.Pattern),
 		HybridOverridePattern:           o.Pattern,
-		VocabSize:                       V,
+		VocabSize:                       z.vocab,
 		MaxPositionEmbeddings:           o.MaxPositions,
-		IntermediateSize:                moeInter,
-		MambaNumHeads:                   mHeads,
-		MambaHeadDim:                    mHeadDim,
-		SSMStateSize:                    mState,
-		NGroups:                         mGroups,
-		ConvKernel:                      mConvK,
+		IntermediateSize:                z.expertDim,
+		MambaNumHeads:                   z.mambaHeads,
+		MambaHeadDim:                    z.mambaHeadDim,
+		SSMStateSize:                    z.ssmState,
+		NGroups:                         z.mambaGroups,
+		ConvKernel:                      z.convKernel,
 		ChunkSize:                       128,
 		UseConvBias:                     true,
 		MambaHiddenAct:                  "silu",
 		TimeStepLimit:                   [2]float64{0.0, 0.0},
-		NRoutedExperts:                  nExp,
-		NumExpertsPerTok:                topK,
-		MoeIntermediateSize:             moeInter,
-		MoeSharedExpertIntermediateSize: shInter,
+		NRoutedExperts:                  z.experts,
+		NumExpertsPerTok:                z.expertTopK,
+		MoeIntermediateSize:             z.expertDim,
+		MoeSharedExpertIntermediateSize: z.sharedDim,
 		NGroup:                          o.Groups,
 		TopkGroup:                       o.TopkGroups,
 		NormTopkProb:                    true,
 		RoutedScalingFactor:             2.5,
 		MLPHiddenAct:                    "relu2",
-		NumAttentionHeads:               nQHeads,
-		NumKeyValueHeads:                nKVHeads,
-		HeadDim:                         headDim,
+		NumAttentionHeads:               z.attnHeads,
+		NumKeyValueHeads:                z.kvHeads,
+		HeadDim:                         z.attnHeadDim,
 		LayerNormEpsilon:                1e-5,
 		NormEps:                         1e-5,
 		EOSTokenIDRaw:                   FlexIntSlice{2, 11},
-		Quantization:                    &QuantizationMeta{GroupSize: GS, Bits: 4, Mode: "affine"},
+		Quantization:                    &QuantizationMeta{GroupSize: z.quantGroup, Bits: 4, Mode: "affine"},
 	}
 	if err := cfg.Validate(); err != nil {
 		return NemotronHConfig{}, err
@@ -160,7 +173,8 @@ func WriteTinyCheckpoint(dir string, o TinyOptions) (NemotronHConfig, error) {
 	mkNorm := func(n int) []float32 {
 		v := make([]float32, n)
 		for i := range v {
-			v[i] = 0.8 + float32(rng.Float64())*0.4
+			// Not fused, so that arm64 writes the bytes amd64 does.
+			v[i] = 0.8 + float32(float32(rng.Float64())*0.4)
 		}
 		return v
 	}
@@ -175,7 +189,7 @@ func WriteTinyCheckpoint(dir string, o TinyOptions) (NemotronHConfig, error) {
 	putStacked := func(prefix string, count, rows, cols int, scale float32) {
 		var wAll, sAll, bAll []byte
 		for range max(count, 1) {
-			m, err := PackMLX4Affine(mkVec(rows*cols, scale), rows, cols, GS)
+			m, err := PackMLX4Affine(mkVec(rows*cols, scale), rows, cols, z.quantGroup)
 			if err != nil {
 				if packErr == nil {
 					packErr = fmt.Errorf("nemotronh: pack %s: %w", prefix, err)
@@ -192,45 +206,49 @@ func WriteTinyCheckpoint(dir string, o TinyOptions) (NemotronHConfig, error) {
 		}
 		shape := func(last int) []int { return append(slices.Clone(lead), rows, last) }
 		tensors[prefix+".weight"] = stTensor{dtype: "U32", shape: shape(cols / 8), data: wAll}
-		tensors[prefix+".scales"] = stTensor{dtype: "BF16", shape: shape(cols / GS), data: sAll}
-		tensors[prefix+".biases"] = stTensor{dtype: "BF16", shape: shape(cols / GS), data: bAll}
+		tensors[prefix+".scales"] = stTensor{dtype: "BF16", shape: shape(cols / z.quantGroup), data: sAll}
+		tensors[prefix+".biases"] = stTensor{dtype: "BF16", shape: shape(cols / z.quantGroup), data: bAll}
 	}
 	putMLX4 := func(prefix string, rows, cols int, scale float32) {
 		putStacked(prefix, 0, rows, cols, scale)
 	}
 
-	putMLX4("backbone.embeddings", V, H, 0.2)
-	putMLX4("lm_head", V, H, 0.15)
-	putF32("backbone.norm_f.weight", mkNorm(H), H)
+	putMLX4("backbone.embeddings", z.vocab, z.hidden, 0.2)
+	putMLX4("lm_head", z.vocab, z.hidden, 0.15)
+	putF32("backbone.norm_f.weight", mkNorm(z.hidden), z.hidden)
 
 	mInter := cfg.MambaIntermediateSize()
 	mConvDim := cfg.MambaConvDim()
 	for i, lt := range cfg.LayersBlockType {
 		layer := fmt.Sprintf("backbone.layers.%d.", i)
 		mixer := layer + "mixer."
-		putF32(layer+"norm.weight", mkNorm(H), H)
+		putF32(layer+"norm.weight", mkNorm(z.hidden), z.hidden)
 		switch lt {
 		case LayerMamba:
-			putMLX4(mixer+"in_proj", cfg.MambaInProjDim(), H, 0.12)
-			putMLX4(mixer+"out_proj", H, mInter, 0.12)
-			putF32(mixer+"conv1d.weight", mkVec(mConvDim*mConvK, 0.2), mConvDim, mConvK, 1)
+			putMLX4(mixer+"in_proj", cfg.MambaInProjDim(), z.hidden, 0.12)
+			putMLX4(mixer+"out_proj", z.hidden, mInter, 0.12)
+			putF32(mixer+"conv1d.weight", mkVec(mConvDim*z.convKernel, 0.2), mConvDim, z.convKernel, 1)
 			putF32(mixer+"conv1d.bias", mkVec(mConvDim, 0.1), mConvDim)
-			putF32(mixer+"A_log", mkVec(mHeads, 0.4), mHeads)
-			putF32(mixer+"D", mkVec(mHeads, 0.3), mHeads)
-			putF32(mixer+"dt_bias", mkVec(mHeads, 0.2), mHeads)
+			putF32(mixer+"A_log", mkVec(z.mambaHeads, 0.4), z.mambaHeads)
+			putF32(mixer+"D", mkVec(z.mambaHeads, 0.3), z.mambaHeads)
+			putF32(mixer+"dt_bias", mkVec(z.mambaHeads, 0.2), z.mambaHeads)
 			putF32(mixer+"norm.weight", mkNorm(mInter), mInter)
 		case LayerMoE:
-			tensors[mixer+"gate.weight"] = stTensor{dtype: "BF16", shape: []int{nExp, H}, data: bf16BytesFromF32(mkVec(nExp*H, 0.2))}
-			putF32(mixer+"gate.e_score_correction_bias", mkVec(nExp, 0.1), nExp)
-			putStacked(mixer+"switch_mlp.fc1", nExp, moeInter, H, 0.12)
-			putStacked(mixer+"switch_mlp.fc2", nExp, H, moeInter, 0.12)
-			putMLX4(mixer+"shared_experts.up_proj", shInter, H, 0.12)
-			putMLX4(mixer+"shared_experts.down_proj", H, shInter, 0.12)
+			tensors[mixer+"gate.weight"] = stTensor{dtype: "BF16", shape: []int{z.experts, z.hidden}, data: bf16BytesFromF32(mkVec(z.experts*z.hidden, 0.2))}
+			bias := mkVec(z.experts, 0.1)
+			for e := range bias {
+				bias[e] += o.GateBiasShift
+			}
+			putF32(mixer+"gate.e_score_correction_bias", bias, z.experts)
+			putStacked(mixer+"switch_mlp.fc1", z.experts, z.expertDim, z.hidden, 0.12)
+			putStacked(mixer+"switch_mlp.fc2", z.experts, z.hidden, z.expertDim, 0.12)
+			putMLX4(mixer+"shared_experts.up_proj", z.sharedDim, z.hidden, 0.12)
+			putMLX4(mixer+"shared_experts.down_proj", z.hidden, z.sharedDim, 0.12)
 		case LayerAttention:
-			putMLX4(mixer+"q_proj", nQHeads*headDim, H, 0.12)
-			putMLX4(mixer+"k_proj", nKVHeads*headDim, H, 0.12)
-			putMLX4(mixer+"v_proj", nKVHeads*headDim, H, 0.12)
-			putMLX4(mixer+"o_proj", H, nQHeads*headDim, 0.12)
+			putMLX4(mixer+"q_proj", z.attnHeads*z.attnHeadDim, z.hidden, 0.12)
+			putMLX4(mixer+"k_proj", z.kvHeads*z.attnHeadDim, z.hidden, 0.12)
+			putMLX4(mixer+"v_proj", z.kvHeads*z.attnHeadDim, z.hidden, 0.12)
+			putMLX4(mixer+"o_proj", z.hidden, z.attnHeads*z.attnHeadDim, 0.12)
 		}
 	}
 	if packErr != nil {

@@ -1,6 +1,8 @@
 package nemotronh
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"math"
 	"os"
@@ -91,6 +93,37 @@ func TestCPUModelPatterns(t *testing.T) {
 	}
 	if _, err := WriteTinyCheckpoint(t.TempDir(), TinyOptions{Pattern: "M-"}); err == nil {
 		t.Fatal("WriteTinyCheckpoint accepted an MLP layer")
+	}
+}
+
+// The Metal and CUDA tests are written against the default sizes, so the
+// default options must keep writing the same bytes. The hashes cover
+// config.json followed by model.safetensors. arm64 and amd64 write the same.
+func TestTinyCheckpointDefaultBytes(t *testing.T) {
+	for _, tc := range []struct {
+		opts TinyOptions
+		want string
+	}{
+		{TinyOptions{Seed: 12345}, "37c205262d81a41fde98136aa3e12dc9413d0bf284091cc1563955ef707bc60c"},
+		{TinyOptions{Seed: 12345, MaxPositions: 64}, "635c8da8f8a5fe57341b8f025d72f89123b51aae5cd013e063057c5a8f693f74"},
+		{TinyOptions{Seed: 54321}, "a254745bed561bd86429dda62be217373cccc94a6bfbead6cbd56a6c8e9b298c"},
+		{TinyOptions{Seed: 7, Groups: 2, TopkGroups: 1}, "a0821b11e26d2e2e99438ea080ec4ef3e5ce6e13f1178d65fb61e7585a5267d8"},
+	} {
+		dir := t.TempDir()
+		if _, err := WriteTinyCheckpoint(dir, tc.opts); err != nil {
+			t.Fatal(err)
+		}
+		h := sha256.New()
+		for _, name := range []string{"config.json", "model.safetensors"} {
+			b, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Write(b)
+		}
+		if got := hex.EncodeToString(h.Sum(nil)); got != tc.want {
+			t.Errorf("%+v: checkpoint hash %s, want %s", tc.opts, got, tc.want)
+		}
 	}
 }
 
@@ -239,5 +272,17 @@ func TestOpenCPUModelErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// arm64 may compute x*y+z with one rounding, and amd64 does not. The inputs
+// here tell the two apart: a*a rounds to 1+2^-11, so taking that from a*a
+// leaves 0, or 2^-24 when the two are fused.
+func TestDotProductIsNotFused(t *testing.T) {
+	a := float32(1 + 1.0/(1<<12))
+	out := []float32{1}
+	LinearF32([]float32{-1, a}, []float32{1 + 1.0/(1<<11), a}, nil, 1, 2, 1, out)
+	if out[0] != 0 {
+		t.Errorf("LinearF32 = %g, want 0: a multiply and an add were fused", out[0])
 	}
 }

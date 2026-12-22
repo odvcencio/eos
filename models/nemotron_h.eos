@@ -137,7 +137,7 @@ block mamba2(x: f32[cfg.H], i: int) -> f32[cfg.H] {
     let dt = clamp(softplus(p[inter + conv_dim:in_dim] + dt_bias[i]), dt_lo, dt_hi)
     let decay = exp(-(dt * exp(a_log[i])))
     let next = ssm[i] * reshape(decay, [cfg.heads, 1, 1])
-             + outer(reshape(dt, [cfg.heads, 1]) * u, b)
+             + outer(u, reshape(dt, [cfg.heads, 1]) * b)
     ssm[i] = next
 
     let y = sum(next * reshape(c, [cfg.heads, 1, cfg.S]), axis = 2)

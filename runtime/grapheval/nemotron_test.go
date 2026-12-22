@@ -25,9 +25,9 @@ import (
 
 const (
 	// logitLimit is the largest difference allowed on any logit at any step.
-	// With attention after other layers, the two reach it with inputs about
-	// 1e-6 apart, so now and then a cached key or value rounds to the next f16
-	// code and the difference rises to a few times 1e-5.
+	// The two agree exactly on arm64 and amd64 as long as neither fuses a
+	// multiply and an add. A difference of 1e-6 ahead of an attention layer can
+	// round a cached key or value to another f16 code, and grow past the limit.
 	logitLimit = 1e-4
 	// breakFloor is how far a deliberately broken model must be from the
 	// reference, so that the break is not mistaken for rounding.
@@ -122,14 +122,15 @@ func requireFinite(t *testing.T, who string, step int, logits []float32) {
 }
 
 type comparison struct {
-	maxDiff     float64
-	maxStep     int
-	overStep    int // the first step over logitLimit, or -1
-	topStep     int // the first step with different top tokens, or -1
-	reference   [][]float32
-	experts     map[int]int // how often each expert was chosen
-	expertSums  int         // expert layers in the graph
-	splitChoice int         // expert choices that did not stay in one group
+	maxDiff    float64
+	maxStep    int
+	overStep   int // the first step over logitLimit, or -1
+	topStep    int // the first step with different top tokens, or -1
+	reference  [][]float32
+	experts    map[int]int // how often each expert was chosen
+	expertSums int         // expert layers in the graph
+	choices    int         // experts chosen, counting repeats
+	excluded   int         // choices from a group the router did not keep
 }
 
 func (c comparison) distinctExperts() []int {
@@ -141,9 +142,8 @@ func (c comparison) distinctExperts() []int {
 	return ids
 }
 
-// compare steps the reference and the program through the same tokens. A
-// groupSize above zero counts the choices that span two expert groups.
-func compare(t *testing.T, ref *nemotronh.CPUModel, p *Program, tokens []int, groupSize int) comparison {
+// compare steps the reference and the program through the same tokens.
+func compare(t *testing.T, ref *nemotronh.CPUModel, p *Program, tokens []int, experts int) comparison {
 	t.Helper()
 	c := comparison{overStep: -1, topStep: -1, experts: map[int]int{}}
 	ref.Reset()
@@ -155,16 +155,25 @@ func compare(t *testing.T, ref *nemotronh.CPUModel, p *Program, tokens []int, gr
 			t.Fatalf("step %d: %v", step, err)
 		}
 		c.expertSums = 0
-		for _, n := range p.g.Nodes {
+		var keep []bool // the expert groups the latest router kept
+		for id, n := range p.g.Nodes {
+			if n.Op == graph.OpMaskOf {
+				keep = vals[id].b
+			}
 			if n.Op != graph.OpExpertSum {
 				continue
 			}
 			c.expertSums++
 			ids := vals[n.In[0]].i
-			for _, id := range ids {
-				c.experts[int(id)]++
-				if groupSize > 0 && int(id)/groupSize != int(ids[0])/groupSize {
-					c.splitChoice++
+			size := int(p.g.Nodes[n.In[0]].Type.Shape[0].Size)
+			if len(ids) != size || len(keep) == 0 {
+				t.Fatalf("step %d: %d expert ids and %d groups", step, len(ids), len(keep))
+			}
+			for _, e := range ids {
+				c.experts[int(e)]++
+				c.choices++
+				if !keep[int(e)/(experts/len(keep))] {
+					c.excluded++
 				}
 			}
 		}
@@ -238,7 +247,7 @@ func TestNemotronOneLayerMatchesReference(t *testing.T) {
 			// The repeated token shows whether history reaches the logits.
 			tokens := append(variedTokens(1, 15, cfg.VocabSize), 0)
 			tokens[len(tokens)-1] = tokens[0]
-			c := compare(t, ref, p, tokens, 0)
+			c := compare(t, ref, p, tokens, cfg.NRoutedExperts)
 			c.require(t)
 			repeated := maxLogitDiff(c.reference[:1], c.reference[len(c.reference)-1:])
 			if stateful := tc.pattern != "E"; stateful != (repeated > logitLimit) {
@@ -255,11 +264,7 @@ func TestNemotronMatchesReference(t *testing.T) {
 			t.Run(fmt.Sprintf("seed %d, expert groups 1 of %d", seed, groups), func(t *testing.T) {
 				dir, cfg := tinyCheckpoint(t, nemotronh.TinyOptions{Seed: seed, Groups: groups, TopkGroups: 1})
 				ref, p := open(t, src, dir)
-				groupSize := 0
-				if groups > 1 {
-					groupSize = cfg.NRoutedExperts / groups
-				}
-				c := compare(t, ref, p, variedTokens(seed, proofTokens, cfg.VocabSize), groupSize)
+				c := compare(t, ref, p, variedTokens(seed, proofTokens, cfg.VocabSize), cfg.NRoutedExperts)
 				c.require(t)
 
 				ids := c.distinctExperts()
@@ -268,15 +273,85 @@ func TestNemotronMatchesReference(t *testing.T) {
 					t.Errorf("only %d of %d experts chosen, in %d expert layers", len(ids), cfg.NRoutedExperts, c.expertSums)
 				}
 				if groups > 1 {
-					if ids[0] >= groupSize || ids[len(ids)-1] < groupSize {
+					if half := cfg.NRoutedExperts / groups; ids[0] >= half || ids[len(ids)-1] < half {
 						t.Errorf("experts %v come from one group only", ids)
 					}
-					if c.splitChoice > 0 {
-						t.Errorf("%d choices left the one kept group", c.splitChoice)
+					// With the writer's small biases a kept group always
+					// outscores the zeros of an excluded one.
+					if c.excluded > 0 {
+						t.Errorf("%d choices left the one kept group", c.excluded)
 					}
 				}
 			})
 		}
+	}
+}
+
+// distinct is the second set of tiny sizes, with three expert groups and each
+// layer kind twice, attention not last.
+func distinct(seed int64) nemotronh.TinyOptions {
+	return nemotronh.TinyOptions{Seed: seed, DistinctSizes: true, Groups: 3, TopkGroups: 1, Pattern: "ME*M*E"}
+}
+
+// With the default sizes many roles have the same size, so a dimension or a
+// count taken from the wrong role still fits.
+func TestNemotronDistinctSizesMatchReference(t *testing.T) {
+	src := proofSource(t)
+	for _, seed := range []int64{12345, 54321, 7} {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			dir, cfg := tinyCheckpoint(t, distinct(seed))
+			if derived := cfg.HiddenSize / cfg.NumAttentionHeads; derived == cfg.HeadDim || cfg.NGroups == cfg.NumKeyValueHeads {
+				t.Fatalf("sizes do not tell the roles apart: %+v", cfg)
+			}
+			ref, p := open(t, src, dir)
+			c := compare(t, ref, p, variedTokens(seed, proofTokens, cfg.VocabSize), cfg.NRoutedExperts)
+			c.require(t)
+			ids := c.distinctExperts()
+			t.Logf("%d of %d experts chosen", len(ids), cfg.NRoutedExperts)
+			if c.expertSums != 2 || len(ids) < cfg.NRoutedExperts*3/4 {
+				t.Errorf("only %d of %d experts chosen, in %d expert layers", len(ids), cfg.NRoutedExperts, c.expertSums)
+			}
+		})
+	}
+}
+
+// Keeping two of three expert groups, or all of them, is not keeping one.
+func TestNemotronKeptGroupsMatchReference(t *testing.T) {
+	src := proofSource(t)
+	var previous [][]float32
+	for _, topk := range []int{1, 2, 0} {
+		t.Run(fmt.Sprintf("topk_group %d", topk), func(t *testing.T) {
+			dir, cfg := tinyCheckpoint(t, distinct(12345))
+			editConfig(t, dir, map[string]any{"topk_group": topk})
+			ref, p := open(t, src, dir)
+			c := compare(t, ref, p, variedTokens(3, proofTokens, cfg.VocabSize), cfg.NRoutedExperts)
+			c.require(t)
+			if previous != nil {
+				moved := maxLogitDiff(previous, c.reference)
+				t.Logf("keeping differently moves the reference logits by %.3g", moved)
+				if moved <= breakFloor {
+					t.Errorf("reference moved by %.3g only", moved)
+				}
+			}
+			previous = c.reference
+		})
+	}
+}
+
+// Gate biases far below zero make every score in a kept group negative, so the
+// zeros that fill the excluded groups win.
+const sinkingBias = -10
+
+func TestNemotronExcludedExpertsCanBeChosen(t *testing.T) {
+	o := distinct(12345)
+	o.GateBiasShift = sinkingBias
+	dir, cfg := tinyCheckpoint(t, o)
+	ref, p := open(t, proofSource(t), dir)
+	c := compare(t, ref, p, variedTokens(4, proofTokens, cfg.VocabSize), cfg.NRoutedExperts)
+	c.require(t)
+	t.Logf("%d of %d choices come from excluded groups", c.excluded, c.choices)
+	if c.excluded != c.choices || c.choices == 0 {
+		t.Errorf("%d of %d choices come from excluded groups, want all", c.excluded, c.choices)
 	}
 }
 
@@ -315,7 +390,7 @@ func TestNemotronConfigFallbacksMatchReference(t *testing.T) {
 	dir, cfg := tinyCheckpoint(t, options)
 	tokens := variedTokens(2, proofTokens, cfg.VocabSize)
 	ref, p := open(t, src, dir)
-	base := compare(t, ref, p, tokens, 0)
+	base := compare(t, ref, p, tokens, cfg.NRoutedExperts)
 	base.require(t)
 
 	for _, tc := range []struct {
@@ -326,6 +401,7 @@ func TestNemotronConfigFallbacksMatchReference(t *testing.T) {
 		matters bool
 	}{
 		{"layer_norm_epsilon 0, norm_eps 0.01", map[string]any{"layer_norm_epsilon": 0, "norm_eps": 0.01}, true},
+		{"layer_norm_epsilon 0.01, norm_eps 0.5", map[string]any{"layer_norm_epsilon": 0.01, "norm_eps": 0.5}, true},
 		{"both epsilons 0", map[string]any{"layer_norm_epsilon": 0, "norm_eps": 0}, false},
 		{"head_dim 0", map[string]any{"head_dim": 0}, false},
 		{"n_group 0", map[string]any{"n_group": 0, "topk_group": 1}, false},
@@ -338,7 +414,7 @@ func TestNemotronConfigFallbacksMatchReference(t *testing.T) {
 			dir, _ := tinyCheckpoint(t, options)
 			editConfig(t, dir, tc.changes)
 			ref, p := open(t, src, dir)
-			c := compare(t, ref, p, tokens, 0)
+			c := compare(t, ref, p, tokens, cfg.NRoutedExperts)
 			c.require(t)
 
 			changed := maxLogitDiff(base.reference, c.reference)
@@ -396,24 +472,55 @@ func TestNemotronComparisonCatchesBrokenModels(t *testing.T) {
 			"let "+name+" = concat("+rows+", "+rows+", axis = 0)")
 	}
 
+	defaults := nemotronh.TinyOptions{Seed: 12345, TopkGroups: 1}
+	twoGroups := defaults
+	twoGroups.Groups = 2
+	sinking := distinct(12345)
+	sinking.GateBiasShift = sinkingBias
+	const keptGroups = "const topk_groups = if cfg.topk_group > 0 { cfg.topk_group } else { n_group }"
+
 	for _, tc := range []struct {
 		name, source string
-		groups       int
+		options      nemotronh.TinyOptions
+		config       map[string]any // edits to config.json
 	}{
-		{"no routed_scale", replaceOnce(t, src, "probs * cfg.routed_scale", "probs"), 1},
-		{"tiled instead of repeated", tiled, 1},
+		{"no routed_scale", replaceOnce(t, src, "probs * cfg.routed_scale", "probs"), defaults, nil},
+		{"tiled instead of repeated", tiled, defaults, nil},
 		{"no group mask", replaceOnce(t, src,
 			"let allowed = where(reshape(keep, [n_group, 1]), choice, 0.0)",
-			"let allowed = choice"), 2},
+			"let allowed = choice"), twoGroups, nil},
+		{"excluded groups -inf", replaceOnce(t, src, "choice, 0.0)", "choice, -inf)"), sinking, nil},
+		{"attention scaled by H / q_heads", replaceOnce(t, src,
+			"const attn_scale = 1.0 / sqrt(attn_dim)",
+			"const attn_scale = 1.0 / sqrt(cfg.H * 1.0 / cfg.q_heads)"), distinct(12345), nil},
+		{"one group kept, topk_group 2", replaceOnce(t, src, keptGroups, "const topk_groups = 1"),
+			distinct(12345), map[string]any{"topk_group": 2}},
+		{"one group kept, topk_group 0", replaceOnce(t, src, keptGroups, "const topk_groups = 1"),
+			distinct(12345), map[string]any{"topk_group": 0}},
+		{"norm_eps preferred", replaceOnce(t, src,
+			"if cfg.ln_eps > 0 { cfg.ln_eps } else {\n    if cfg.norm_eps > 0 { cfg.norm_eps } else { 1e-5 }",
+			"if cfg.norm_eps > 0 { cfg.norm_eps } else {\n    if cfg.ln_eps > 0 { cfg.ln_eps } else { 1e-5 }"),
+			defaults, map[string]any{"layer_norm_epsilon": 0.01, "norm_eps": 0.5}},
+		{"Mamba2 norm grouped by key heads", replaceOnce(t, src, "groups = cfg.groups", "groups = cfg.kv_heads"),
+			distinct(12345), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, cfg := tinyCheckpoint(t, nemotronh.TinyOptions{Seed: 12345, Groups: tc.groups, TopkGroups: 1})
-			if per := cfg.MambaNumHeads / cfg.NGroups; per != 2 {
+			dir, cfg := tinyCheckpoint(t, tc.options)
+			if per := cfg.MambaNumHeads / cfg.NGroups; tc.source == tiled && per != 2 {
 				t.Fatalf("%d heads per group; the tiled source is written for 2", per)
 			}
-			ref, p := open(t, tc.source, dir)
-			c := compare(t, ref, p, variedTokens(12345, proofTokens, cfg.VocabSize), 0)
-			t.Logf("largest logit difference %.3g; over %g from step %d; top token differs from step %d",
+			if tc.config != nil {
+				editConfig(t, dir, tc.config)
+			}
+			tokens := variedTokens(12345, proofTokens, cfg.VocabSize)
+			// The unbroken model passes on this checkpoint, so what follows
+			// is the break's doing.
+			ref, p := open(t, src, dir)
+			compare(t, ref, p, tokens, cfg.NRoutedExperts).require(t)
+
+			ref, p = open(t, tc.source, dir)
+			c := compare(t, ref, p, tokens, cfg.NRoutedExperts)
+			t.Logf("broken: largest logit difference %.3g; over %g from step %d; top token differs from step %d",
 				c.maxDiff, logitLimit, c.overStep, c.topStep)
 			if c.maxDiff <= breakFloor {
 				t.Errorf("the broken model is within %.3g of the reference, want more than %g", c.maxDiff, breakFloor)
@@ -528,4 +635,19 @@ func TestNemotronFullSizeStateMatchesEstimate(t *testing.T) {
 		t.Errorf("all state at one token: %d bytes, estimate has %d", total, want)
 	}
 	t.Logf("all state at one token: %d bytes", total)
+}
+
+// The evaluator's dot product must round as the reference's LinearF32 does on
+// every machine. a*a rounds to 1+2^-11, so taking that from a*a leaves 0, or
+// 2^-24 when arm64 fuses the multiply and the add.
+func TestMatMulIsNotFused(t *testing.T) {
+	a := float32(1 + 1.0/(1<<12))
+	got, err := matmul(tensor{shape: []int{1, 2}, f: []float32{-1, a}},
+		tensor{shape: []int{2}, f: []float32{1 + 1.0/(1<<11), a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.f[0] != 0 {
+		t.Errorf("matmul = %g, want 0: a multiply and an add were fused", got.f[0])
+	}
 }

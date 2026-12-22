@@ -264,7 +264,8 @@ func unary(x tensor, fn func(float32) float32) tensor {
 
 // matmul multiplies a[..., m, k] by b[..., k, n], or a[m, k] by the vector
 // b[k]. The sum is written as in nemotronh.LinearF32 so that it rounds the same
-// way, including where the compiler fuses a multiply and an add.
+// way. The float32 around the product stops arm64 from fusing it with the add,
+// which would round differently from amd64.
 func matmul(a, b tensor) (tensor, error) {
 	r := len(a.shape)
 	m, k := a.shape[r-2], a.shape[r-1]
@@ -291,7 +292,7 @@ func matmul(a, b tensor) (tensor, error) {
 			for j := range n {
 				var acc float32
 				for p := range row {
-					acc += row[p] * y[p*n+j]
+					acc += float32(row[p] * y[p*n+j])
 				}
 				o[i*n+j] = acc
 			}
