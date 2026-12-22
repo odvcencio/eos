@@ -136,8 +136,8 @@ func bindField(field syntax.ConfigField, root map[string]any) (Value, []error) {
 func lookup(object map[string]any, key string) (any, error) {
 	parts := strings.Split(key, ".")
 	for i, part := range parts[:len(parts)-1] {
-		child, present := object[part]
-		if !present {
+		child := object[part]
+		if child == nil {
 			return nil, nil
 		}
 		next, ok := child.(map[string]any)
@@ -286,6 +286,9 @@ func convertPattern(pattern *syntax.PatternType, raw any) (Value, error) {
 	text, ok := raw.(string)
 	if !ok {
 		return Value{}, fmt.Errorf("want a string, got %s", describe(raw))
+	}
+	if text == "" {
+		return Value{}, errors.New("empty pattern string")
 	}
 	names := make(map[string]string, len(pattern.Letters))
 	for _, l := range pattern.Letters {

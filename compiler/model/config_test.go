@@ -67,6 +67,8 @@ func TestBindConfig(t *testing.T) {
 		{"+inf string in list", `x: float[2] = "k"`, `{"k": [0, "+inf"]}`, listValue(floatValue(0), floatValue(inf))},
 		// ParseConfigJSON reads a null bound as zero.
 		{"null in float list", `x: float[2] = "k" default [0, inf]`, `{"k": [null, null]}`, listValue(floatValue(0), floatValue(0))},
+		{"null parent takes default", `x: int = "a.b.c" default 4`, `{"a": null}`, intValue(4)},
+		{"null inner parent takes default", `x: int = "a.b.c" default 4`, `{"a": {"b": null}}`, intValue(4)},
 		{"pattern", kinds, `{"pattern": "ME*"}`, patternValue("ME*", "M", "E", "A")},
 		{"pattern default", kinds + ` default "*M"`, `{}`, patternValue("*M", "A", "M")},
 	} {
@@ -109,7 +111,9 @@ func TestBindConfigErrors(t *testing.T) {
 		{"unknown pattern letter", kinds, `{"k": "ME-"}`, `"-" at position 2`},
 		{"pattern from int", kinds, `{"k": 1}`, "string"},
 		{"parent not an object", `x: int = "a.b" default 1`, `{"a": 3}`, `"a" is not an object`},
-		{"parent null", `x: int = "a.b" default 1`, `{"a": null}`, `"a" is not an object`},
+		{"parent null without default", `x: int = "a.b"`, `{"a": null}`, "missing"},
+		{"empty pattern", kinds, `{"k": ""}`, "empty pattern"},
+		{"empty pattern default", kinds + ` default ""`, `{"k": "M"}`, "default: empty pattern"},
 		{"wrong default type", `x: int = "k" default 1.5`, `{}`, "default"},
 		{"wrong default type with value present", `x: bool = "k" default 1`, `{"k": true}`, "default"},
 		{"wrong default length", `x: float[2] = "k" default [1]`, `{}`, "default"},
