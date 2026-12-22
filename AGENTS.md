@@ -18,7 +18,7 @@ Eos is an inference-first GPU language (`.eos` compiles to `.mll`) and a single-
 | Slim CLI build | `make build-slim` |
 | Slim serving binary | `make build-serve` |
 | Native GPU build | `CGO_ENABLED=1 go build -o eos ./cmd/eos` (CUDA on Linux, Metal on macOS, Vulkan on Linux and Windows) |
-| CI test set | `CGO_ENABLED=0 go test ./artifact/... ./cmd/... ./compiler ./internal/... ./ir/... ./models ./runtime ./runtime/backend ./runtime/codeindex ./runtime/evalfrontier ./runtime/imagerestore ./runtime/nedo/... ./runtime/neutts ./runtime/nrc ./runtime/omni ./runtime/physics ./runtime/solver ./runtime/backends/cuda ./runtime/backends/directml ./runtime/backends/internal/... ./runtime/backends/metal ./runtime/backends/vulkan ./science/... ./syntax/...` plus `go test -run TestNoTrackedSpecOrPlanDocs .` |
+| CI test set | `CGO_ENABLED=0 go test ./artifact/... ./cmd/... ./compiler ./compiler/model ./internal/... ./ir/... ./models ./runtime ./runtime/backend ./runtime/codeindex ./runtime/evalfrontier ./runtime/grapheval ./runtime/imagerestore ./runtime/mistral ./runtime/moecache ./runtime/museglimmer ./runtime/nedo/... ./runtime/nemotronh ./runtime/neutts ./runtime/nrc ./runtime/omni ./runtime/physics ./runtime/solver ./runtime/backends/cuda ./runtime/backends/directml ./runtime/backends/internal/... ./runtime/backends/metal ./runtime/backends/vulkan ./science/... ./syntax/...` plus `go test -run TestNoTrackedSpecOrPlanDocs .` |
 | Repository policy test | `go test -run TestNoTrackedSpecOrPlanDocs .` |
 
 - The WebGPU tests use Naga to validate WGSL. Install the CI version with `cargo install naga-cli --locked --version 29.0.3`.

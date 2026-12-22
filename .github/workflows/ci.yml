@@ -20,6 +20,7 @@ jobs:
           ./artifact/...
           ./cmd/...
           ./compiler
+          ./compiler/model
           ./internal/...
           ./ir/...
           ./models
@@ -27,11 +28,13 @@ jobs:
           ./runtime/backend
           ./runtime/codeindex
           ./runtime/evalfrontier
+          ./runtime/grapheval
           ./runtime/imagerestore
           ./runtime/mistral
           ./runtime/moecache
           ./runtime/museglimmer
           ./runtime/nedo/...
+          ./runtime/nemotronh
           ./runtime/neutts
           ./runtime/nrc
           ./runtime/omni

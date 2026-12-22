@@ -409,6 +409,8 @@ func TestNemotronConfigFallbacksMatchReference(t *testing.T) {
 		{"norm_topk_prob false", map[string]any{"norm_topk_prob": false}, true},
 		{"use_conv_bias false", map[string]any{"use_conv_bias": false}, true},
 		{"upper time step limit 0.1", map[string]any{"time_step_limit": []any{0, 0.1}}, true},
+		// An upper limit of 0 means none, so only the lower one acts.
+		{"lower time step limit 0.5", map[string]any{"time_step_limit": []any{0.5, 0}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, _ := tinyCheckpoint(t, options)
