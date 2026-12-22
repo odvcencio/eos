@@ -14,7 +14,8 @@ import (
 )
 
 // WeightSource supplies checkpoint tensors as row-major float32 values. The
-// evaluator does not modify the slice it gets.
+// evaluator does not modify the slice Load returns, but the Program keeps it,
+// so a source must not reuse or change it afterwards.
 type WeightSource interface {
 	Load(name string, shape []int) ([]float32, error)
 }
@@ -64,6 +65,11 @@ func New(g *graph.Graph, w WeightSource) (*Program, error) {
 		if !slices.Equal(t.shape, shape) || len(t.f) != count(shape) {
 			return nil, fmt.Errorf("grapheval: %d:%d: param %q: got %d values of shape %v, want shape %v",
 				pos[i].Line, pos[i].Column, param.Name, len(t.f), t.shape, shape)
+		}
+		if param.Type.DType == graph.F16 {
+			// The declared type holds whatever precision the checkpoint has.
+			t = t.clone()
+			roundF16(t.f)
 		}
 		p.params[i] = t
 	}

@@ -51,6 +51,37 @@ func TestCloneAndReset(t *testing.T) {
 	want(t, p, c, 0, 6)
 }
 
+// Each state appends its own value after the clone. Three entries leave spare
+// capacity, so a shared history would be overwritten.
+func TestCloneHasItsOwnHistory(t *testing.T) {
+	b := newBuilder(t)
+	hist := b.state(graph.F32, true, 8, 1)
+	table := b.floats(shape{5, 1}, 0, 1, 2, 30, 400)
+	h := b.appendTo(hist, b.op(graph.OpGather, table, b.op(graph.OpToken)))
+	p := b.program(b.add(graph.OpSum, graph.Attr{Axis: 0}, h))
+	s := p.NewState()
+	for range 3 {
+		step(t, p, s, 1)
+	}
+	c := s.Clone()
+	want(t, p, s, 2, 5)
+	want(t, p, c, 3, 33)
+	want(t, p, s, 0, 5)
+	want(t, p, c, 0, 33)
+}
+
+func TestF16Param(t *testing.T) {
+	values := []float32{0.1}
+	b := newBuilder(t)
+	b.w.values["w"] = values
+	b.g.Params = []graph.Param{{Name: "w", Type: graph.Type{DType: graph.F16, Shape: dims(1)}}}
+	p := b.program(b.add(graph.OpParam, graph.Attr{Index: 0}))
+	want(t, p, p.NewState(), 0, 0.0999755859375) // prints as 0.09997559
+	if values[0] != 0.1 {
+		t.Errorf("New changed the source's slice to %v", values[0])
+	}
+}
+
 func TestContextIsAnError(t *testing.T) {
 	p := counter(t)
 	s := p.NewState()

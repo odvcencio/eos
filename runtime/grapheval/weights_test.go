@@ -56,20 +56,22 @@ func TestSafetensors(t *testing.T) {
 		"i64":  {"I64", []int{1}, make([]byte, 8)},
 		"cut":  {"F32", []int{8}, f32},
 	}
-	// Each group of 16 holds 0..15 shifted by a whole number, so 4 bits are exact.
+	// Group k holds bias + scale*q for every q in 0..15, so 4 bits are exact. Each
+	// group of each row of each matrix has its own scale and bias.
 	const rows, cols, group = 2, 32, 16
-	matrix := func(first int) []float32 {
+	matrix := func(n int) []float32 {
 		m := make([]float32, rows*cols)
 		for i := range m {
-			m[i] = float32((i*7+first)%16 + first)
+			k := n*rows*cols/group + i/group
+			m[i] = float32(k-3) + 0.5*float32(k+1)*float32((i*7+n)%16)
 		}
 		return m
 	}
-	quantize := func(prefix string, lead []int, firsts ...int) []float32 {
+	quantize := func(prefix string, lead []int, matrices int) []float32 {
 		var all []float32
 		var w, s, b []byte
-		for _, first := range firsts {
-			m := matrix(first)
+		for n := range matrices {
+			m := matrix(n)
 			q, err := nemotronh.PackMLX4Affine(m, rows, cols, group)
 			if err != nil {
 				t.Fatal(err)
@@ -84,7 +86,9 @@ func TestSafetensors(t *testing.T) {
 		return all
 	}
 	flat := quantize("q", nil, 1)
-	stack := quantize("stack", []int{3}, 1, 2, 3)
+	stack := quantize("stack", []int{3}, 3)
+	quantize("nobias", nil, 1)
+	delete(tensors, "nobias.biases")
 
 	src, err := OpenSafetensors(writeCheckpoint(t, tensors))
 	if err != nil {
@@ -120,6 +124,7 @@ func TestSafetensors(t *testing.T) {
 		{"q.weight", []int{rows, 64}, "shape"},
 		{"q.weight", []int{cols}, "matrix shape"},
 		{"stack.weight", []int{rows, cols}, "shape"},
+		{"nobias.weight", []int{rows, cols}, `"nobias.biases" not found`},
 	} {
 		if _, err := src.Load(c.name, c.shape); err == nil || !strings.Contains(err.Error(), c.err) {
 			t.Errorf("%s %v: error %v, want %q", c.name, c.shape, err, c.err)

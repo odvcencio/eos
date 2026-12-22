@@ -41,6 +41,21 @@ func TestElementwise(t *testing.T) {
 	wantI(t, "where i32", v[whereInt], shape{2, 2}, 1, 2, 9, 9)
 }
 
+// mamba2 scales [heads, D, S] by [heads, 1, 1] and by [heads, 1, S].
+func TestBroadcastMiddleAxis(t *testing.T) {
+	b := newBuilder(t)
+	x := b.floats(shape{2, 2, 3}, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+	y := b.floats(shape{2, 1, 3}, 1, 10, 100, 2, 20, 200)
+	right := b.op(graph.OpMul, x, y)
+	left := b.op(graph.OpMul, y, x)
+	heads := b.op(graph.OpMul, x, b.floats(shape{2, 1, 1}, 1, -1))
+	v := b.run()
+	want := []float32{1, 20, 300, 4, 50, 600, 14, 160, 1800, 20, 220, 2400}
+	wantF(t, "x * y", v[right], shape{2, 2, 3}, want...)
+	wantF(t, "y * x", v[left], shape{2, 2, 3}, want...)
+	wantF(t, "per head", v[heads], shape{2, 2, 3}, 1, 2, 3, 4, 5, 6, -7, -8, -9, -10, -11, -12)
+}
+
 func TestShapeOperators(t *testing.T) {
 	b := newBuilder(t)
 	x := b.floats(shape{2, 3}, 1, 2, 3, 4, 5, 6)
@@ -303,6 +318,35 @@ func TestExpertSum(t *testing.T) {
 	b = newBuilder(t)
 	p = b.program(expertGraph(b, []int32{0, 3}, []float32{1, 1}))
 	stepError(t, p, p.NewState(), 0, "9:3: gather", "id 3")
+}
+
+// The inner body reads the outer expert id, directly and through a node of the
+// outer body.
+func TestNestedExpertSum(t *testing.T) {
+	b := newBuilder(t)
+	table := b.floats(shape{3}, 1, 2, 3)
+	outerIDs, outerWeights := b.ints(shape{2}, 1, 2), b.floats(shape{2}, 100, 1000)
+	innerIDs, innerWeights := b.ints(shape{2}, 0, 1), b.floats(shape{2}, 1, 10)
+
+	e := b.add(graph.OpRegionInput, graph.Attr{Index: 0})
+	w := b.add(graph.OpRegionInput, graph.Attr{Index: 1})
+	mine := b.op(graph.OpGather, table, e)
+	ie := b.add(graph.OpRegionInput, graph.Attr{Index: 0})
+	iw := b.add(graph.OpRegionInput, graph.Attr{Index: 1})
+	theirs := b.op(graph.OpGather, table, ie)
+	both := b.op(graph.OpAdd, theirs, mine)
+	again := b.op(graph.OpGather, table, e)
+	weighted := b.op(graph.OpMul, iw, b.op(graph.OpSub, b.op(graph.OpAdd, both, again), mine))
+	b.g.Regions = append(b.g.Regions, graph.Region{Inputs: []graph.NodeID{ie, iw}, Body: []graph.NodeID{ie, iw, theirs, both, again, weighted - 2, weighted - 1, weighted}, Result: weighted})
+	inner := b.add(graph.OpExpertSum, graph.Attr{Index: 0}, innerIDs, innerWeights)
+	out := b.op(graph.OpMul, w, inner)
+	b.g.Regions = append(b.g.Regions, graph.Region{Inputs: []graph.NodeID{e, w}, Body: []graph.NodeID{e, w, mine, inner, out}, Result: out})
+	p := b.program(b.add(graph.OpExpertSum, graph.Attr{Index: 1}, outerIDs, outerWeights))
+
+	// Expert 1: 1*(1+2) + 10*(2+2) = 43. Expert 2: 1*(1+3) + 10*(2+3) = 54.
+	if got := step(t, p, p.NewState(), 0); !slices.Equal(got, []float32{100*43 + 1000*54}) {
+		t.Errorf("nested sum = %v, want 58300", got)
+	}
 }
 
 func TestLoadsEachWeightOnce(t *testing.T) {

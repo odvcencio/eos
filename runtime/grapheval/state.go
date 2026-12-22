@@ -73,7 +73,9 @@ func (t tensor) clone() tensor {
 	return tensor{shape: slices.Clone(t.shape), f: slices.Clone(t.f), i: slices.Clone(t.i), b: slices.Clone(t.b)}
 }
 
-// roundF16 rounds each value to the nearest binary16 value, in place.
+// roundF16 rounds each value to the nearest binary16 value, in place, with
+// nemotronh.Float32ToHalf as the reference does. In the normal range that
+// rounds a tie up, not to even.
 func roundF16(x []float32) {
 	for i, v := range x {
 		x[i] = nemotronh.HalfToFloat32(nemotronh.Float32ToHalf(v))
