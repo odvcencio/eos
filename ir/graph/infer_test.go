@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -132,6 +133,14 @@ var inferCases = func() []inferCase {
 		{op: OpExpertSum, in: types(i32(3), f32(3), f32(4)), want: f32(4)},
 		{op: OpExpertSum, in: types(i32(3), f32(2), f32(4)), err: []string{"i32[3]", "f32[2]"}},
 		{op: OpExpertSum, in: types(i32(3), f32(3), f32(-4)), err: []string{"f32[<=4]"}},
+
+		// Sizes that would wrap an int.
+		{op: OpRepeat, in: types(f32(2, 3)), attr: Attr{Axis: 0, N: 1 << 62}, err: []string{"f32[2, 3]", "overflow"}},
+		{op: OpRepeat, in: types(f32(1, 3)), attr: Attr{Axis: 0, N: 1 << 62}, err: []string{"f32[1, 3]", "overflow"}},
+		{op: OpConst, attr: Attr{Const: &Const{DType: F32, Shape: []int{1 << 32, 1 << 32}}}, err: []string{"overflow"}},
+		{op: OpReshape, in: types(f32(0)), attr: Attr{Shape: []int{1 << 32, 1 << 32}}, err: []string{"f32[0]", "overflow"}},
+		{op: OpConcat, in: types(f32(math.MaxInt), f32(1)), err: []string{"overflow"}},
+		{op: OpOuter, in: types(f32(1<<32), f32(1<<32)), err: []string{"overflow"}},
 	}
 	for _, op := range []Op{OpAdd, OpSub, OpMul, OpDiv} {
 		cases = append(cases,

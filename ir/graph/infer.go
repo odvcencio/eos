@@ -3,6 +3,7 @@ package graph
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 )
@@ -17,6 +18,9 @@ import (
 // The error names the operator and every type in in.
 func ResultType(op Op, in []Type, attr Attr) (Type, error) {
 	t, err := resultType(op, in, attr)
+	if err == nil {
+		_, err = elements(t.Shape)
+	}
 	if err != nil {
 		names := make([]string, len(in))
 		for i := range in {
@@ -117,17 +121,20 @@ func resultType(op Op, in []Type, attr Attr) (Type, error) {
 		if err := fixed(x); err != nil {
 			return Type{}, err
 		}
-		have, size := 1, 1
-		for _, d := range x.Shape {
-			have *= d.Size
-		}
 		shape := make([]Dim, len(attr.Shape))
 		for i, n := range attr.Shape {
 			if n < 0 {
 				return Type{}, fmt.Errorf("shape %v has a negative size", attr.Shape)
 			}
-			size *= n
 			shape[i] = Dim{Size: n}
+		}
+		have, err := elements(x.Shape)
+		if err != nil {
+			return Type{}, err
+		}
+		size, err := elements(shape)
+		if err != nil {
+			return Type{}, err
 		}
 		if size != have {
 			return Type{}, fmt.Errorf("cannot reshape %v (%d elements) to %v (%d elements)", x, have, attr.Shape, size)
@@ -167,6 +174,9 @@ func resultType(op Op, in []Type, attr Attr) (Type, error) {
 				return Type{}, fmt.Errorf("cannot join %v and %v on axis %d", x, y, attr.Axis)
 			}
 		}
+		if y.Shape[attr.Axis].Size > math.MaxInt-shape[attr.Axis].Size {
+			return Type{}, fmt.Errorf("axis %d size would overflow", attr.Axis)
+		}
 		shape[attr.Axis].Size += y.Shape[attr.Axis].Size
 		return Type{x.DType, shape}, nil
 	case OpRepeat:
@@ -180,6 +190,9 @@ func resultType(op Op, in []Type, attr Attr) (Type, error) {
 			return Type{}, fmt.Errorf("repeat count %d is not positive", attr.N)
 		}
 		shape := slices.Clone(x.Shape)
+		if size := shape[attr.Axis].Size; size > 0 && attr.N > math.MaxInt/size {
+			return Type{}, fmt.Errorf("axis %d size would overflow", attr.Axis)
+		}
 		shape[attr.Axis].Size *= attr.N
 		return Type{x.DType, shape}, nil
 	case OpSlice:
@@ -326,13 +339,15 @@ func constType(c *Const) (Type, error) {
 		return Type{}, errors.New("constant has no value")
 	}
 	t := Type{DType: c.DType, Shape: make([]Dim, len(c.Shape))}
-	size := 1
 	for i, n := range c.Shape {
 		if n < 0 {
 			return Type{}, fmt.Errorf("shape %v has a negative size", c.Shape)
 		}
-		size *= n
 		t.Shape[i] = Dim{Size: n}
+	}
+	size, err := elements(t.Shape)
+	if err != nil {
+		return Type{}, err
 	}
 	var have, others int
 	switch c.DType {
@@ -389,6 +404,27 @@ func broadcast(a, b []Dim) ([]Dim, error) {
 		return out, nil
 	}
 	return nil, errors.New("shapes do not broadcast")
+}
+
+// elements counts the elements of a shape, taking bounded axes at their maximum.
+// It fails if the product of the nonzero sizes overflows an int, so that strides
+// cannot wrap even when another axis is empty.
+func elements(shape []Dim) (int, error) {
+	n, empty := 1, false
+	for _, d := range shape {
+		switch {
+		case d.Size == 0:
+			empty = true
+		case d.Size > math.MaxInt/n:
+			return 0, errors.New("element count would overflow")
+		default:
+			n *= d.Size
+		}
+	}
+	if empty {
+		return 0, nil
+	}
+	return n, nil
 }
 
 // want requires every operand to have element type d.

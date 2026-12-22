@@ -127,6 +127,11 @@ func TestValidateRejects(t *testing.T) {
 		{"append state without bound", func(s *sample) { s.g.States[0].Type = f16(8, 4) }, "kv"},
 		{"cell state with bound", func(s *sample) { s.g.States[1].Type = f32(-4) }, "ssm"},
 		{"duplicate state name", func(s *sample) { s.g.States[1].Name = "kv" }, "kv"},
+		{"empty param axis", func(s *sample) { s.g.Params[0].Type = f32(0, 4) }, "embed"},
+		{"empty cell state axis", func(s *sample) { s.g.States[1].Type = f32(0) }, "ssm"},
+		{"param element overflow", func(s *sample) { s.g.Params[0].Type = f32(1<<32, 1<<32) }, "embed"},
+		{"cell element overflow", func(s *sample) { s.g.States[1].Type = f32(1<<32, 1<<32) }, "ssm"},
+		{"append element overflow", func(s *sample) { s.g.States[0].Type = f16(-(1 << 32), 1<<32) }, "kv"},
 		{"output out of range", func(s *sample) { s.g.Output = 99 }, "output"},
 		{"output type", func(s *sample) { s.g.Output = s.ids }, "output"},
 
@@ -187,5 +192,43 @@ func TestValidateNestedRegions(t *testing.T) {
 	g.Output = add(OpExpertSum, Attr{Index: 1}, ids, ws)
 	if err := g.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// conv[:, 1:K] has no columns when K is 1.
+func TestValidateAllowsEmptySlices(t *testing.T) {
+	g := &Graph{States: []StateDecl{{Name: "conv", Type: f32(2, 1)}}}
+	add := func(op Op, attr Attr, in ...NodeID) NodeID {
+		t.Helper()
+		id, err := g.Add(op, attr, syntax.Span{}, in...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	conv := add(OpState, Attr{})
+	tail := add(OpSlice, Attr{Bounds: []Bound{{0, 2}, {1, 1}}}, conv)
+	raw := add(OpConst, Attr{Const: &Const{DType: F32, Shape: []int{2, 1}, Floats: []float32{1, 2}}})
+	g.Output = add(OpConcat, Attr{Axis: 1}, tail, raw)
+	g.Writes = []Write{{State: 0, Node: g.Output}}
+	if err := g.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAddCopiesOperands(t *testing.T) {
+	g := &Graph{}
+	c, err := g.Add(OpConst, Attr{Const: &Const{DType: F32, Floats: []float32{1}}}, syntax.Span{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	operands := []NodeID{c, c}
+	sum, err := g.Add(OpAdd, Attr{}, syntax.Span{}, operands...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operands[0] = sum
+	if got := g.Nodes[sum].In[0]; got != c {
+		t.Errorf("operand changed to %d after the caller reused its slice", got)
 	}
 }

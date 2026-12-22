@@ -42,8 +42,8 @@ func (g *Graph) Validate() error {
 
 func (g *Graph) validateDecls() error {
 	for _, p := range g.Params {
-		if p.Name == "" || (p.Type.DType != F32 && p.Type.DType != F16) || !validSizes(p.Type) || fixed(p.Type) != nil {
-			return fmt.Errorf("param %q: needs a name and an f32 or f16 type with fixed axes, got %v", p.Name, p.Type)
+		if p.Name == "" || (p.Type.DType != F32 && p.Type.DType != F16) || !validSizes(p.Type, 1) || fixed(p.Type) != nil {
+			return fmt.Errorf("param %q: needs a name and an f32 or f16 type with fixed axes of at least 1 and a countable size, got %v", p.Name, p.Type)
 		}
 	}
 	names := map[string]bool{}
@@ -52,7 +52,7 @@ func (g *Graph) validateDecls() error {
 			return fmt.Errorf("state %q: names must be set and unique", s.Name)
 		}
 		names[s.Name] = true
-		if s.Type.DType == DTypeInvalid || s.Type.DType > Bool || !validSizes(s.Type) {
+		if s.Type.DType == DTypeInvalid || s.Type.DType > Bool || !validSizes(s.Type, minSize(s)) {
 			return fmt.Errorf("state %q: invalid type %v", s.Name, s.Type)
 		}
 		rest := s.Type
@@ -69,8 +69,20 @@ func (g *Graph) validateDecls() error {
 	return nil
 }
 
-func validSizes(t Type) bool {
-	return !slices.ContainsFunc(t.Shape, func(d Dim) bool { return d.Size < 0 })
+// minSize is the smallest axis a state declaration may have. A cell state holds
+// a value from the start, so it cannot be empty.
+func minSize(s StateDecl) int {
+	if s.Append {
+		return 0 // the bounded axis is checked separately
+	}
+	return 1
+}
+
+// validSizes reports whether every axis is at least least and the element count
+// fits an int.
+func validSizes(t Type, least int) bool {
+	_, err := elements(t.Shape)
+	return err == nil && !slices.ContainsFunc(t.Shape, func(d Dim) bool { return d.Size < least })
 }
 
 // validateRegions checks the regions and the operands of every node against

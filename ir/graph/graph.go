@@ -111,7 +111,10 @@ const (
 	OpSum       // Attr.Axis
 	OpSoftmax   // Attr.Axis
 	OpRMSNorm   // In: x, w; Attr.Eps, Attr.Groups (1 when ungrouped)
-	OpAppend    // In: history (an OpState read), row
+	// OpAppend takes history (an OpState read) and row, and yields the history
+	// with the row added. The new row is rounded to the state's storage type
+	// before any read in the same step.
+	OpAppend
 	OpExpertSum // In: ids, weights; Attr.Index into Graph.Regions
 
 	opCount
@@ -146,7 +149,8 @@ type Const struct {
 type Bound struct{ Start, End int }
 
 // Attr holds an operator's compile-time arguments. Each Op documents the fields
-// it reads; the others are zero.
+// it reads; the others are zero. The graph keeps the slices and the Const without
+// copying them, so callers must not reuse or change them after Add.
 type Attr struct {
 	Axis   int
 	Axes   []int
@@ -196,7 +200,7 @@ type Write struct {
 // Region is the body of one expert sum.
 type Region struct {
 	Inputs []NodeID // the two OpRegionInput nodes: id, then weight
-	Body   []NodeID // every node run per expert, Inputs included, ascending
+	Body   []NodeID // every node run per expert, Inputs included, ascending, excluding nested regions' bodies
 	Result NodeID   // the value summed over the experts
 }
 
@@ -214,7 +218,7 @@ type Graph struct {
 // unchanged on error. To build an expert sum, add the two region inputs and the
 // body nodes, append the Region to Regions, then add the OpExpertSum node.
 func (g *Graph) Add(op Op, attr Attr, pos syntax.Span, in ...NodeID) (NodeID, error) {
-	n := Node{Op: op, In: in, Attr: attr, Pos: pos}
+	n := Node{Op: op, In: slices.Clone(in), Attr: attr, Pos: pos}
 	t, err := g.nodeType(NodeID(len(g.Nodes)), n)
 	if err != nil {
 		return 0, fmt.Errorf("%d:%d: %w", pos.Line, pos.Column, err)
