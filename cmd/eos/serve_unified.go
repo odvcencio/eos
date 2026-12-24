@@ -13,6 +13,8 @@ type serveRoute int
 const (
 	serveRouteUnknown serveRoute = iota
 	serveRouteGlimmer
+	serveRouteNemotronH
+	serveRouteMistral
 	serveRouteRecurrentMoE
 	serveRouteLoopedMoE
 	serveRouteMLLLM
@@ -39,6 +41,10 @@ func resolveUnifiedServeTarget(ctx context.Context, target, modelsDir string, in
 	switch info.Kind {
 	case eosruntime.CheckpointMuseGlimmer:
 		return serveRouteGlimmer, info, nil
+	case eosruntime.CheckpointNemotronH:
+		return serveRouteNemotronH, info, nil
+	case eosruntime.CheckpointMistral:
+		return serveRouteMistral, info, nil
 	case eosruntime.CheckpointRecurrentMoE:
 		return serveRouteRecurrentMoE, info, nil
 	case eosruntime.CheckpointLoopedMoE:
@@ -56,8 +62,6 @@ func resolveUnifiedServeTarget(ctx context.Context, target, modelsDir string, in
 			)
 		}
 		return serveRouteUnknown, info, fmt.Errorf("detected GGUF file at %s; Eos serves safetensors/Hugging Face checkpoints and .mll packages natively", info.Path)
-	case eosruntime.CheckpointMistral:
-		return serveRouteUnknown, info, fmt.Errorf("detected Mistral checkpoint (%s / %s) at %s; use `eos-mistral` until unified Mistral serving lands", info.ModelType, info.Arch, info.Path)
 	default:
 		return serveRouteUnknown, info, fmt.Errorf("unrecognized checkpoint at %s (model_type=%q arch=%q)", info.Path, info.ModelType, info.Arch)
 	}

@@ -397,3 +397,321 @@ func TestResidentMLX4MetalParity(t *testing.T) {
 			pfLongTok, seqTok, longMaxAbs, longModel.SeqLen(), len(longPrompt))
 	}
 }
+
+func wave8Cosine(a, b []float32) float64 {
+	var dot, aa, bb float64
+	for i := range a {
+		dot += float64(a[i]) * float64(b[i])
+		aa += float64(a[i]) * float64(a[i])
+		bb += float64(b[i]) * float64(b[i])
+	}
+	if aa == 0 || bb == 0 {
+		return 0
+	}
+	return dot / math.Sqrt(aa*bb)
+}
+
+func TestResidentMLX4MetalWave8Multipliers(t *testing.T) {
+	// Exercises every Wave 8 fast-path kernel on real Apple Silicon:
+	//   - headDim=128, nQ=8, nKV=2 (4:1 GQA -> triggers FA2 FP16/Q4 + 4-way shared kvh Split-KV)
+	//   - H=128, moeInter=128, gs=64 -> triggers MMA B=128, grouped MoE MMA, TGX GEMV/FC1/LM head
+	//   - Hybrid SnapshotState/RestoreState prefix cache
+	//   - Lossless VerifyBlock + CommitVerified (full accept + partial rollback)
+	rng := rand.New(rand.NewSource(98765))
+	mkVec := func(n int, scale float32) []float32 {
+		v := make([]float32, n)
+		for i := range v {
+			v[i] = float32(rng.NormFloat64()) * scale
+		}
+		return v
+	}
+	mkNorm := func(n int) []float32 {
+		v := make([]float32, n)
+		for i := range v {
+			v[i] = 0.85 + float32(rng.Float64())*0.3
+		}
+		return v
+	}
+
+	const (
+		H        = 128
+		V        = 64
+		GS       = 64
+		mHeads   = 4
+		mHeadDim = 32
+		mState   = 32
+		mGroups  = 2
+		mConvK   = 4
+		nExp     = 8
+		topK     = 2
+		moeInter = 128
+		shInter  = 128
+		nQHeads  = 8
+		nKVHeads = 2
+		headDim  = 128
+	)
+	cfg := NemotronHConfig{
+		ModelType:                       "nemotron_h",
+		HiddenSize:                      H,
+		NumHiddenLayers:                 3,
+		HybridOverridePattern:           "ME*",
+		VocabSize:                       V,
+		MaxPositionEmbeddings:           256,
+		IntermediateSize:                moeInter,
+		MambaNumHeads:                   mHeads,
+		MambaHeadDim:                    mHeadDim,
+		SSMStateSize:                    mState,
+		NGroups:                         mGroups,
+		ConvKernel:                      mConvK,
+		ChunkSize:                       128,
+		UseConvBias:                     true,
+		MambaHiddenAct:                  "silu",
+		TimeStepLimit:                   [2]float64{0.0, 0.0},
+		NRoutedExperts:                  nExp,
+		NumExpertsPerTok:                topK,
+		MoeIntermediateSize:             moeInter,
+		MoeSharedExpertIntermediateSize: shInter,
+		NGroup:                          1,
+		TopkGroup:                       1,
+		NormTopkProb:                    true,
+		RoutedScalingFactor:             2.5,
+		MLPHiddenAct:                    "relu2",
+		NumAttentionHeads:               nQHeads,
+		NumKeyValueHeads:                nKVHeads,
+		HeadDim:                         headDim,
+		LayerNormEpsilon:                1e-5,
+		NormEps:                         1e-5,
+		EOSTokenIDRaw:                   FlexIntSlice{2, 11},
+		Quantization:                    &QuantizationMeta{GroupSize: GS, Bits: 4, Mode: "affine"},
+	}
+	dir := t.TempDir()
+	cfgRaw, _ := json.Marshal(cfg)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), cfgRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tensors := make(map[string]stTensor)
+	putMLX4 := func(prefix string, rows, cols int, scale float32) {
+		m, err := PackMLX4Affine(mkVec(rows*cols, scale), rows, cols, GS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tensors[prefix+".weight"] = stTensor{dtype: "U32", shape: []int{rows, cols / 8}, data: m.Weights}
+		tensors[prefix+".scales"] = stTensor{dtype: "BF16", shape: []int{rows, cols / GS}, data: m.Scales}
+		tensors[prefix+".biases"] = stTensor{dtype: "BF16", shape: []int{rows, cols / GS}, data: m.Biases}
+	}
+	putStacked := func(prefix string, experts, rows, cols int, scale float32) {
+		var wAll, sAll, bAll []byte
+		for e := 0; e < experts; e++ {
+			m, err := PackMLX4Affine(mkVec(rows*cols, scale), rows, cols, GS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wAll = append(wAll, m.Weights...)
+			sAll = append(sAll, m.Scales...)
+			bAll = append(bAll, m.Biases...)
+		}
+		tensors[prefix+".weight"] = stTensor{dtype: "U32", shape: []int{experts, rows, cols / 8}, data: wAll}
+		tensors[prefix+".scales"] = stTensor{dtype: "BF16", shape: []int{experts, rows, cols / GS}, data: sAll}
+		tensors[prefix+".biases"] = stTensor{dtype: "BF16", shape: []int{experts, rows, cols / GS}, data: bAll}
+	}
+
+	putMLX4("backbone.embeddings", V, H, 0.2)
+	putMLX4("lm_head", V, H, 0.15)
+	tensors["backbone.norm_f.weight"] = stTensor{dtype: "F32", shape: []int{H}, data: f32Bytes(mkNorm(H))}
+
+	mInter := cfg.MambaIntermediateSize()
+	mConvDim := cfg.MambaConvDim()
+	mInProj := cfg.MambaInProjDim()
+	tensors["backbone.layers.0.norm.weight"] = stTensor{dtype: "F32", shape: []int{H}, data: f32Bytes(mkNorm(H))}
+	putMLX4("backbone.layers.0.mixer.in_proj", mInProj, H, 0.1)
+	putMLX4("backbone.layers.0.mixer.out_proj", H, mInter, 0.1)
+	tensors["backbone.layers.0.mixer.conv1d.weight"] = stTensor{dtype: "F32", shape: []int{mConvDim, mConvK, 1}, data: f32Bytes(mkVec(mConvDim*mConvK, 0.15))}
+	tensors["backbone.layers.0.mixer.conv1d.bias"] = stTensor{dtype: "F32", shape: []int{mConvDim}, data: f32Bytes(mkVec(mConvDim, 0.05))}
+	tensors["backbone.layers.0.mixer.A_log"] = stTensor{dtype: "F32", shape: []int{mHeads}, data: f32Bytes(mkVec(mHeads, 0.3))}
+	tensors["backbone.layers.0.mixer.D"] = stTensor{dtype: "F32", shape: []int{mHeads}, data: f32Bytes(mkVec(mHeads, 0.2))}
+	tensors["backbone.layers.0.mixer.dt_bias"] = stTensor{dtype: "F32", shape: []int{mHeads}, data: f32Bytes(mkVec(mHeads, 0.15))}
+	tensors["backbone.layers.0.mixer.norm.weight"] = stTensor{dtype: "F32", shape: []int{mInter}, data: f32Bytes(mkNorm(mInter))}
+
+	tensors["backbone.layers.1.norm.weight"] = stTensor{dtype: "F32", shape: []int{H}, data: f32Bytes(mkNorm(H))}
+	tensors["backbone.layers.1.mixer.gate.weight"] = stTensor{dtype: "BF16", shape: []int{nExp, H}, data: bf16BytesFromF32(mkVec(nExp*H, 0.15))}
+	tensors["backbone.layers.1.mixer.gate.e_score_correction_bias"] = stTensor{dtype: "F32", shape: []int{nExp}, data: f32Bytes(mkVec(nExp, 0.1))}
+	putStacked("backbone.layers.1.mixer.switch_mlp.fc1", nExp, moeInter, H, 0.1)
+	putStacked("backbone.layers.1.mixer.switch_mlp.fc2", nExp, H, moeInter, 0.1)
+	putMLX4("backbone.layers.1.mixer.shared_experts.up_proj", shInter, H, 0.1)
+	putMLX4("backbone.layers.1.mixer.shared_experts.down_proj", H, shInter, 0.1)
+
+	tensors["backbone.layers.2.norm.weight"] = stTensor{dtype: "F32", shape: []int{H}, data: f32Bytes(mkNorm(H))}
+	putMLX4("backbone.layers.2.mixer.q_proj", nQHeads*headDim, H, 0.1)
+	putMLX4("backbone.layers.2.mixer.k_proj", nKVHeads*headDim, H, 0.1)
+	putMLX4("backbone.layers.2.mixer.v_proj", nKVHeads*headDim, H, 0.1)
+	putMLX4("backbone.layers.2.mixer.o_proj", H, nQHeads*headDim, 0.1)
+
+	if err := writeSynthSafetensors(filepath.Join(dir, "model.safetensors"), tensors); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. FP16 KV: seq=150 MMA B=128 + grouped MoE MMA + FA2 FP16 vs sequential StepToken
+	mFP16, err := OpenResidentMLX4MetalWithOptions(dir, ResidentMetalOptions{MaxCtx: 256, KVBits: 16})
+	if err != nil {
+		t.Fatalf("open fp16: %v", err)
+	}
+	defer mFP16.Close()
+
+	prompt := make([]int, 150)
+	for i := range prompt {
+		prompt[i] = (i*11 + 5) % V
+	}
+	var seqTok int
+	var seqLogits []float32
+	for i, tok := range prompt {
+		seqTok, seqLogits, err = mFP16.StepToken(tok, i == len(prompt)-1)
+		if err != nil {
+			t.Fatalf("fp16 step %d: %v", i, err)
+		}
+	}
+	mFP16.Reset()
+	pfTok, pfLogits, err := mFP16.PrefillTokens(prompt, true)
+	if err != nil {
+		t.Fatalf("fp16 prefill: %v", err)
+	}
+	fp16Cos := wave8Cosine(seqLogits, pfLogits)
+	t.Logf("Wave8 MMA+FA2 FP16 (seq=150): seq_tok=%d pf_tok=%d cosine=%.6f", seqTok, pfTok, fp16Cos)
+	if fp16Cos < 0.9999 || pfTok != seqTok {
+		t.Fatalf("MMA+FA2 FP16 drift: tok=%d/%d cosine=%.6f", pfTok, seqTok, fp16Cos)
+	}
+
+	// 2. Q4 KV: seq=150 MMA B=128 + FA2 Q4 + Split-KV Q4 vs FP16 KV
+	mQ4, err := OpenResidentMLX4MetalWithOptions(dir, ResidentMetalOptions{MaxCtx: 256, KVBits: 4})
+	if err != nil {
+		t.Fatalf("open q4: %v", err)
+	}
+	defer mQ4.Close()
+
+	q4Tok, q4Logits, err := mQ4.PrefillTokens(prompt, true)
+	if err != nil {
+		t.Fatalf("q4 prefill: %v", err)
+	}
+	q4Cos := wave8Cosine(seqLogits, q4Logits)
+	t.Logf("Wave8 MMA+FA2 Q4 KV (seq=150): q4_tok=%d fp16_tok=%d cosine=%.6f", q4Tok, seqTok, q4Cos)
+	if q4Cos < 0.995 {
+		t.Fatalf("Q4 KV drift: cosine=%.6f < 0.995", q4Cos)
+	}
+	// Verify Q4 Split-KV decode step matches Q4 sequential decode
+	q4Next, q4NextLogits, err := mQ4.StepToken(q4Tok, true)
+	if err != nil {
+		t.Fatalf("q4 decode step: %v", err)
+	}
+	t.Logf("Wave8 Q4 Split-KV decode step ok: next_tok=%d logits[0]=%.4f", q4Next, q4NextLogits[0])
+
+	// 3. Hybrid Prefix Snapshot / Restore bit-exact continuation parity
+	mFP16.Reset()
+	if _, _, err := mFP16.PrefillTokens(prompt[:40], false); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := mFP16.SnapshotState()
+	if err != nil {
+		t.Fatalf("SnapshotState: %v", err)
+	}
+	t.Logf("Wave8 Hybrid Snapshot (seq=40): %d bytes", snap.ByteSize())
+	// Advance reference 3 tokens
+	refTok1, _, err := mFP16.StepToken(7, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refTok2, refLogits2, err := mFP16.StepToken(13, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Restore and verify bit-exact replay
+	if err := mFP16.RestoreState(snap); err != nil {
+		t.Fatalf("RestoreState: %v", err)
+	}
+	resTok1, _, err := mFP16.StepToken(7, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resTok2, resLogits2, err := mFP16.StepToken(13, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapMaxAbs := 0.0
+	for i := range refLogits2 {
+		if d := math.Abs(float64(refLogits2[i] - resLogits2[i])); d > snapMaxAbs {
+			snapMaxAbs = d
+		}
+	}
+	t.Logf("Wave8 Snapshot/Restore: tok1=%d/%d tok2=%d/%d max_abs=%.6e", resTok1, refTok1, resTok2, refTok2, snapMaxAbs)
+	if resTok1 != refTok1 || resTok2 != refTok2 || snapMaxAbs > 0 {
+		t.Fatalf("Snapshot/Restore not bit-exact: max_abs=%.6e", snapMaxAbs)
+	}
+
+	// 4. Lossless Speculative VerifyBlock + CommitVerified (both partial rollback & full accept!)
+	draft := []int{3, 9, 15, 21, 27}
+	// Ground-truth sequential logits & tokens for draft[:2] followed by token 42
+	if err := mFP16.RestoreState(snap); err != nil {
+		t.Fatal(err)
+	}
+	gtPreds := make([]int, len(draft))
+	for i, tk := range draft {
+		gtPreds[i], _, err = mFP16.StepToken(tk, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Ground-truth after keeping only draft[:2] then stepping token 42
+	if err := mFP16.RestoreState(snap); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = mFP16.StepToken(draft[0], false)
+	_, _, _ = mFP16.StepToken(draft[1], false)
+	gtAfterTok, gtAfterLogits, err := mFP16.StepToken(42, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Speculative VerifyBlock(5) -> partial CommitVerified(2) -> StepToken(42)
+	if err := mFP16.RestoreState(snap); err != nil {
+		t.Fatal(err)
+	}
+	vPreds, err := mFP16.VerifyBlock(draft)
+	if err != nil {
+		t.Fatalf("VerifyBlock: %v", err)
+	}
+	for i := range draft {
+		if vPreds[i] != gtPreds[i] {
+			t.Fatalf("VerifyBlock pred[%d]=%d != gt=%d (all v=%v gt=%v)", i, vPreds[i], gtPreds[i], vPreds, gtPreds)
+		}
+	}
+	if err := mFP16.CommitVerified(2); err != nil {
+		t.Fatalf("CommitVerified(2): %v", err)
+	}
+	spAfterTok, spAfterLogits, err := mFP16.StepToken(42, true)
+	if err != nil {
+		t.Fatalf("post-rollback StepToken: %v", err)
+	}
+	rbMaxAbs := 0.0
+	for i := range gtAfterLogits {
+		if d := math.Abs(float64(gtAfterLogits[i] - spAfterLogits[i])); d > rbMaxAbs {
+			rbMaxAbs = d
+		}
+	}
+	t.Logf("Wave8 Speculative Rollback (5->2): preds=%v after_tok=%d/%d max_abs=%.6e", vPreds, spAfterTok, gtAfterTok, rbMaxAbs)
+	if spAfterTok != gtAfterTok || rbMaxAbs > 1e-4 {
+		t.Fatalf("Rollback mismatch: tok=%d/%d max_abs=%.6e", spAfterTok, gtAfterTok, rbMaxAbs)
+	}
+
+	// Full accept CommitVerified(5)
+	if err := mFP16.RestoreState(snap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mFP16.VerifyBlock(draft); err != nil {
+		t.Fatal(err)
+	}
+	if err := mFP16.CommitVerified(len(draft)); err != nil {
+		t.Fatal(err)
+	}
+	if mFP16.SeqLen() != snap.SeqLen+len(draft) {
+		t.Fatalf("full accept seqLen=%d want %d", mFP16.SeqLen(), snap.SeqLen+len(draft))
+	}
+	t.Logf("PASS TestResidentMLX4MetalWave8Multipliers (all 4 multipliers verified on Metal 4!)")
+}

@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"m31labs.dev/eos/internal/glimmerserve"
+	"m31labs.dev/eos/internal/eosserve"
 	"m31labs.dev/eos/internal/moecheckpoint"
 	eosruntime "m31labs.dev/eos/runtime"
 	"m31labs.dev/eos/runtime/backend"
@@ -179,15 +179,24 @@ func runServe(args []string) error {
 	moeSpeculativeFlag := fs.String("moe-speculative", "off", "LoopedMoE speculative decoding: off, prompt, loop, theseus, or auto")
 	theseusSkipFlag := fs.String("theseus-skip-layers", "", "comma-separated non-boundary layer indices skipped during Theseus 2.0 drafting")
 	dailyPreset := fs.Bool("daily", false, "enable tuned consumer-GPU daily-driver defaults for Aether Mini and/or Aether Max (Q4 KV, TQ3 experts, prefix cache, speculation)")
-	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB for auto-detected Muse Glimmer serving (0 uses live free VRAM)")
-	kvBits := fs.Int("kv-bits", 4, "full-attention KV cache bits for Muse Glimmer (4 or 16)")
-	maxCtx := fs.Int("max-ctx", 0, "full-attention KV cache context slots for Muse Glimmer (0=auto)")
-	maxBatch := fs.Int("max-batch", 4, "maximum concurrent continuous batching slots for Muse Glimmer (1..8)")
-	prefillBatch := fs.Int("prefill-batch", 64, "prefill tile batch size for Muse Glimmer (8..128)")
-	slotPrefill := fs.Bool("slot-prefill", false, "use batched CUDA prompt prefill inside each Muse Glimmer server slot")
-	pinSpill := fs.Uint64("pin-spill-mib", 0, "maximum MiB of pinned host RAM for staged Muse Glimmer layers")
-	dflashDir := fs.String("dflash", "", "optional DFlash-2 assistant directory for Muse Glimmer")
-	dflashMode := fs.String("dflash-mode", "auto", "DFlash-2 execution mode for Muse Glimmer: auto|gpu|staged|cpu")
+	vramGB := fs.Float64("vram-gb", 0, "optional VRAM cap in GiB for auto-detected consumer serving (0=auto)")
+	hostRAMGB := fs.Float64("host-ram-gb", 0, "optional max host RAM GiB for cold-expert LRU cache (0=auto)")
+	kvBits := fs.Int("kv-bits", 0, "attention KV cache bits for unified serving (0=auto, 4, or 16)")
+	maxCtx := fs.Int("max-ctx", 0, "maximum context slots for unified serving (0=auto)")
+	maxBatch := fs.Int("max-batch", 0, "maximum concurrent continuous batching slots (0=auto)")
+	prefillBatch := fs.Int("prefill-batch", 0, "prefill tile batch size for unified serving (0=auto)")
+	slotPrefill := fs.Bool("slot-prefill", false, "use batched GPU prompt prefill inside each Glimmer server slot")
+	pinSpill := fs.Uint64("pin-spill-mib", 0, "maximum MiB of pinned host RAM for staged layers (0=auto)")
+	dflashDir := fs.String("dflash", "", "optional DFlash-2 assistant directory for speculative drafting")
+	dflashMode := fs.String("dflash-mode", "auto", "DFlash-2 execution mode: auto|gpu|staged|cpu")
+	serveBackend := fs.String("backend", "auto", "preferred backend for unified serving: auto|metal|cuda|cpu")
+	expertQuant := fs.String("expert-quant", "", "routed expert quantization for NemotronH/Cascade-3: mlx4 or tq3 (empty=auto)")
+	tq3Fit := fs.Bool("tq3-fit", false, "compress minimum middle-layer MLPs to TQ3 Hadamard to fit 52L zero-spill")
+	tq3Cache := fs.String("tq3-cache", "", "optional disk path to cache/reload packed TQ3 experts")
+	prefixCacheMiB := fs.Int("prefix-cache-mib", 0, "hybrid/KV prefix cache budget in MiB (0=auto, -1=disable)")
+	speculative := fs.String("speculative", "auto", "speculative decoding mode: auto|off|prompt|dflash")
+	prefillNode := fs.String("prefill-node", os.Getenv("EOS_PREFILL_NODE"), "optional remote prefill node URL for disaggregated serving")
+	defaultThinking := fs.Bool("thinking", false, "enable <think> reasoning mode by default for reasoning models")
 	includeVision := fs.Bool("include-vision", false, "include vision_tower shards when auto-pulling hf:// repos")
 	warmup := fs.Bool("warmup", true, "warm up models before accepting HTTP requests")
 	// Preserve existing Qwen4 scripts after generalizing the backend name.
@@ -283,28 +292,64 @@ func runServe(args []string) error {
 			return err
 		}
 		switch action {
-		case serveRouteGlimmer:
+		case serveRouteGlimmer, serveRouteNemotronH, serveRouteMistral:
+			slotPrefillSet := false
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "slot-prefill" {
+					slotPrefillSet = true
+				}
+			})
+			opts := eosserve.ServeOptions{
+				ListenAddr:      strings.TrimSpace(*listenAddr),
+				ModelID:         strings.TrimSpace(*defaultModel),
+				Backend:         *serveBackend,
+				VRAMCapGiB:      *vramGB,
+				HostRAMCapGiB:   *hostRAMGB,
+				KVBits:          *kvBits,
+				MaxCtx:          *maxCtx,
+				PrefillBatch:    *prefillBatch,
+				MaxBatch:        *maxBatch,
+				ExpertQuant:     *expertQuant,
+				TQ3Fit:          *tq3Fit,
+				TQ3Cache:        *tq3Cache,
+				PrefixCacheMiB:  *prefixCacheMiB,
+				Speculative:     *speculative,
+				DFlashDir:       *dflashDir,
+				DFlashMode:      *dflashMode,
+				PrefillNode:     *prefillNode,
+				DefaultThinking: *defaultThinking,
+				PinSpillMiB:     *pinSpill,
+				SlotPrefill:     *slotPrefill,
+				SlotPrefillSet:  slotPrefillSet,
+			}
+			hw := eosserve.DetectHardware(opts.VRAMCapGiB)
+			plan := eosserve.PlanConsumerServing(info, hw, opts)
+			fmt.Fprintf(os.Stderr, "eos serve: detected %s (%.2f GiB) -> backend=%s residency=%s quant=%s kv=Q%d ctx=%d prefill_b=%d prefix_cache=%dMiB spec=%s\n",
+				info.Kind, float64(info.WeightBytes)/(1024.0*1024.0*1024.0),
+				plan.Backend, plan.ResidencyMode, plan.ExpertQuant, plan.KVBits, plan.MaxCtx, plan.PrefillBatch, plan.PrefixCacheMiB, plan.Speculative)
+			for _, note := range plan.Notes {
+				fmt.Fprintf(os.Stderr, "eos serve: auto-tune: %s\n", note)
+			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			modelID := strings.TrimSpace(*defaultModel)
-			if modelID == "" {
-				modelID = "muse-glimmer-1.5-30b-nvfp4"
+			switch action {
+			case serveRouteGlimmer:
+				return eosserve.ServeGlimmer(ctx, info, plan, opts, os.Stderr)
+			case serveRouteNemotronH:
+				eng, oerr := eosserve.OpenNemotronEngine(info.Path, opts.ModelID, plan, opts)
+				if oerr != nil {
+					return oerr
+				}
+				defer eng.Close()
+				return eosserve.Serve(ctx, opts.ListenAddr, eng, os.Stderr)
+			case serveRouteMistral:
+				eng, oerr := eosserve.OpenMistralEngine(info.Path, opts.ModelID, plan)
+				if oerr != nil {
+					return oerr
+				}
+				defer eng.Close()
+				return eosserve.Serve(ctx, opts.ListenAddr, eng, os.Stderr)
 			}
-			return glimmerserve.Serve(ctx, glimmerserve.Config{
-				ModelDir:     info.Path,
-				ModelID:      modelID,
-				Addr:         strings.TrimSpace(*listenAddr),
-				VRAMCapGiB:   *vramGB,
-				PinSpillMiB:  *pinSpill,
-				KVBits:       *kvBits,
-				MaxCtx:       *maxCtx,
-				PrefillBatch: *prefillBatch,
-				SlotPrefill:  *slotPrefill,
-				MaxBatch:     *maxBatch,
-				DFlashDir:    *dflashDir,
-				DFlashMode:   *dflashMode,
-				Stderr:       os.Stderr,
-			})
 		case serveRouteRecurrentMoE:
 			*recurrentMoECache = info.Path
 			*dailyPreset = true

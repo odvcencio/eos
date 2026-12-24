@@ -16,6 +16,7 @@ type CheckpointKind string
 const (
 	CheckpointUnknown     CheckpointKind = "unknown"
 	CheckpointMuseGlimmer CheckpointKind = "muse_glimmer"
+	CheckpointNemotronH   CheckpointKind = "nemotron_h"
 	CheckpointRecurrentMoE CheckpointKind = "recurrent_moe"
 	CheckpointLoopedMoE   CheckpointKind = "looped_moe"
 	CheckpointMistral     CheckpointKind = "mistral"
@@ -32,12 +33,17 @@ type GGUFHeader struct {
 
 // CheckpointInfo summarizes a detected local checkpoint or model file.
 type CheckpointInfo struct {
-	Path      string         `json:"path"`
-	Kind      CheckpointKind `json:"kind"`
-	ModelType string         `json:"model_type,omitempty"`
-	Arch      string         `json:"architecture,omitempty"`
-	GGUF      *GGUFHeader    `json:"gguf,omitempty"`
-	IsLM      bool           `json:"is_lm,omitempty"`
+	Path               string         `json:"path"`
+	Kind               CheckpointKind `json:"kind"`
+	ModelType          string         `json:"model_type,omitempty"`
+	Arch               string         `json:"architecture,omitempty"`
+	WeightBytes        uint64         `json:"weight_bytes,omitempty"`
+	QuantBits          int            `json:"quant_bits,omitempty"`
+	QuantMode          string         `json:"quant_mode,omitempty"`
+	GroupSize          int            `json:"group_size,omitempty"`
+	CompanionDFlashDir string         `json:"companion_dflash_dir,omitempty"`
+	GGUF               *GGUFHeader    `json:"gguf,omitempty"`
+	IsLM               bool           `json:"is_lm,omitempty"`
 }
 
 // DetectCheckpoint inspects a file or directory to determine how `eos serve` should load it.
@@ -48,6 +54,7 @@ func DetectCheckpoint(path string) (CheckpointInfo, error) {
 		return info, err
 	}
 	if !fi.IsDir() {
+		info.WeightBytes = uint64(fi.Size())
 		lower := strings.ToLower(path)
 		if strings.HasSuffix(lower, ".gguf") || hasFileMagic(path, []byte("GGUF")) {
 			hdr, herr := readGGUFHeader(path)
@@ -65,19 +72,35 @@ func DetectCheckpoint(path string) (CheckpointInfo, error) {
 		return info, nil
 	}
 
+	info.WeightBytes = sumSafetensorsBytes(path)
+	info.CompanionDFlashDir = findCompanionDFlashDir(path)
+	parseHFQuantConfig(filepath.Join(path, "hf_quant_config.json"), &info)
+
 	cfgPath := filepath.Join(path, "config.json")
 	if raw, err := os.ReadFile(cfgPath); err == nil {
 		var cfg struct {
-			ModelType     string   `json:"model_type"`
-			Architectures []string `json:"architectures"`
+			ModelType          string   `json:"model_type"`
+			Architectures      []string `json:"architectures"`
+			Quantization       *quantMeta `json:"quantization"`
+			QuantizationConfig *quantMeta `json:"quantization_config"`
 		}
 		if json.Unmarshal(raw, &cfg) == nil {
 			info.ModelType = cfg.ModelType
 			if len(cfg.Architectures) > 0 {
 				info.Arch = cfg.Architectures[0]
 			}
+			if cfg.Quantization != nil {
+				applyQuantMeta(cfg.Quantization, &info)
+			}
+			if cfg.QuantizationConfig != nil {
+				applyQuantMeta(cfg.QuantizationConfig, &info)
+			}
 			if cfg.ModelType == "muse_glimmer" || containsFold(cfg.Architectures, "MuseGlimmerForConditionalGeneration") {
 				info.Kind = CheckpointMuseGlimmer
+				return info, nil
+			}
+			if strings.EqualFold(cfg.ModelType, "nemotron_h") || containsFold(cfg.Architectures, "NemotronHForCausalLM") {
+				info.Kind = CheckpointNemotronH
 				return info, nil
 			}
 			if strings.Contains(strings.ToLower(cfg.ModelType), "mistral") || containsSubstrFold(cfg.Architectures, "mistral") {
@@ -96,7 +119,129 @@ func DetectCheckpoint(path string) (CheckpointInfo, error) {
 			}
 		}
 	}
+
+	// Native Mistral checkpoints ship params.json even without config.json.
+	if _, err := os.Stat(filepath.Join(path, "params.json")); err == nil {
+		info.Kind = CheckpointMistral
+		if info.ModelType == "" {
+			info.ModelType = "mistral"
+		}
+		return info, nil
+	}
 	return info, nil
+}
+
+type quantMeta struct {
+	Bits        int    `json:"bits"`
+	GroupSize   int    `json:"group_size"`
+	Mode        string `json:"mode"`
+	QuantMethod string `json:"quant_method"`
+	QuantAlgo   string `json:"quant_algo"`
+}
+
+func applyQuantMeta(q *quantMeta, info *CheckpointInfo) {
+	if q == nil {
+		return
+	}
+	if info.QuantBits == 0 && q.Bits > 0 {
+		info.QuantBits = q.Bits
+	}
+	if info.GroupSize == 0 && q.GroupSize > 0 {
+		info.GroupSize = q.GroupSize
+	}
+	if info.QuantMode == "" {
+		switch {
+		case q.Mode != "":
+			info.QuantMode = q.Mode
+		case q.QuantAlgo != "":
+			info.QuantMode = strings.ToLower(q.QuantAlgo)
+		case q.QuantMethod != "":
+			info.QuantMode = strings.ToLower(q.QuantMethod)
+		}
+	}
+	if info.QuantBits == 0 && strings.Contains(strings.ToLower(info.QuantMode), "fp4") {
+		info.QuantBits = 4
+	}
+}
+
+func parseHFQuantConfig(path string, info *CheckpointInfo) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var qc struct {
+		Quantization struct {
+			QuantAlgo string `json:"quant_algo"`
+			GroupSize int    `json:"group_size"`
+		} `json:"quantization"`
+		QuantMethod string `json:"quant_method"`
+		QuantAlgo   string `json:"quant_algo"`
+		GroupSize   int    `json:"group_size"`
+		Bits        int    `json:"bits"`
+	}
+	if json.Unmarshal(raw, &qc) != nil {
+		return
+	}
+	mode := qc.Quantization.QuantAlgo
+	if mode == "" {
+		mode = qc.QuantAlgo
+	}
+	if mode == "" {
+		mode = qc.QuantMethod
+	}
+	gs := qc.Quantization.GroupSize
+	if gs == 0 {
+		gs = qc.GroupSize
+	}
+	applyQuantMeta(&quantMeta{Bits: qc.Bits, GroupSize: gs, Mode: strings.ToLower(mode)}, info)
+}
+
+func sumSafetensorsBytes(dir string) uint64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var total uint64
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".safetensors") {
+			continue
+		}
+		if fi, err := ent.Info(); err == nil && fi.Size() > 0 {
+			total += uint64(fi.Size())
+		}
+	}
+	return total
+}
+
+func findCompanionDFlashDir(dir string) string {
+	cleaned := filepath.Clean(dir)
+	parent := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	cands := []string{
+		cleaned + "-dflash2",
+		cleaned + "-assistant",
+	}
+	for _, suffix := range []string{"-model", "-nvfp4", "-mlx4"} {
+		if trimmed, ok := strings.CutSuffix(base, suffix); ok && trimmed != "" {
+			cands = append(cands,
+				filepath.Join(parent, trimmed+"-dflash2"),
+				filepath.Join(parent, trimmed+"-assistant"),
+			)
+		}
+	}
+	for _, cand := range cands {
+		if cand == cleaned {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(cand, "config.json")); err != nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(cand, "model.safetensors")); err != nil {
+			continue
+		}
+		return cand
+	}
+	return ""
 }
 
 func hasFileMagic(path string, magic []byte) bool {

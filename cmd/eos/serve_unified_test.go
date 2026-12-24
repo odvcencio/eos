@@ -23,6 +23,24 @@ func TestResolveUnifiedServeTarget(t *testing.T) {
 		t.Fatalf("glimmer route=%v info=%+v err=%v", route, info, err)
 	}
 
+	// NemotronH / Cascade-3 dir
+	nDir := filepath.Join(dir, "cascade3")
+	_ = os.MkdirAll(nDir, 0o755)
+	_ = os.WriteFile(filepath.Join(nDir, "config.json"), []byte(`{"model_type":"nemotron_h","architectures":["NemotronHForCausalLM"]}`), 0o644)
+	route, info, err = resolveUnifiedServeTarget(context.Background(), nDir, "", false, nil)
+	if err != nil || route != serveRouteNemotronH || info.Path != nDir {
+		t.Fatalf("nemotron_h route=%v info=%+v err=%v", route, info, err)
+	}
+
+	// Mistral dir (params.json)
+	msDir := filepath.Join(dir, "mistral")
+	_ = os.MkdirAll(msDir, 0o755)
+	_ = os.WriteFile(filepath.Join(msDir, "params.json"), []byte(`{"dim":4096}`), 0o644)
+	route, info, err = resolveUnifiedServeTarget(context.Background(), msDir, "", false, nil)
+	if err != nil || route != serveRouteMistral || info.Path != msDir {
+		t.Fatalf("mistral route=%v info=%+v err=%v", route, info, err)
+	}
+
 	// LoopedMoE dir
 	lDir := filepath.Join(dir, "looped")
 	_ = os.MkdirAll(lDir, 0o755)

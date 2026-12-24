@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+
+	"m31labs.dev/eos/internal/eosserve"
+	eosruntime "m31labs.dev/eos/runtime"
 )
 
 type mistralRunner interface {
@@ -79,15 +83,34 @@ func cmdServe(args []string) error {
 	backend:=fs.String("backend","cpu","backend: cpu, cuda, or metal")
 	expert:=fs.Uint64("expert-cache-mib",0,"expert cache budget in MiB")
 	dense:=fs.Uint64("dense-cache-mib",8192,"dense cache budget in MiB")
-	context:=fs.Uint64("context",4096,"context token limit")
+	maxCtx:=fs.Uint64("context",4096,"context token limit")
 	if err:=fs.Parse(args); err!=nil { return err }
 	if fs.NArg()!=0 { return fmt.Errorf("unexpected positional arguments") }
 	if *addr=="" { return fmt.Errorf("-addr must not be empty") }
 	if *backend!="cpu" && *backend!="cuda" && *backend!="metal" { return fmt.Errorf("invalid backend %q",*backend) }
-	if *context==0 { return fmt.Errorf("-context must be positive") }
+	if *maxCtx==0 { return fmt.Errorf("-context must be positive") }
 	if *expert > ^uint64(0)>>20 || *dense > ^uint64(0)>>20 { return fmt.Errorf("cache budget overflow") }
-	if *model=="" { return errors.New("provide -model with a local checkpoint; raw checkpoint serving is unavailable because no tokenizer/runner is attached yet") }
-	return errors.New("raw checkpoint serving is unavailable: no tokenizer/runner is attached yet")
+	if *model=="" { return errors.New("provide -model with a local checkpoint") }
+	info, err := eosruntime.DetectCheckpoint(*model)
+	if err != nil {
+		return err
+	}
+	opts := eosserve.ServeOptions{
+		ListenAddr: *addr,
+		Backend:    *backend,
+		MaxCtx:     int(*maxCtx),
+	}
+	hw := eosserve.DetectHardware(0)
+	plan := eosserve.PlanConsumerServing(info, hw, opts)
+	plan.Backend = *backend
+	eng, err := eosserve.OpenMistralEngine(*model, "", plan)
+	if err != nil {
+		return err
+	}
+	defer eng.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return eosserve.Serve(ctx, *addr, eng, os.Stderr)
 }
 
 func serveWithSignals(s *http.Server) error {

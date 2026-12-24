@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -11,12 +12,15 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"m31labs.dev/eos/internal/eosserve"
 	eosruntime "m31labs.dev/eos/runtime"
 	"m31labs.dev/eos/runtime/nemotronh"
 )
@@ -857,9 +861,11 @@ func cmdServe(args []string) error {
 	backend := fs.String("backend", "auto", "inference backend: auto|metal|cuda")
 	vramGB := fs.Float64("vram-gb", 0, "CUDA VRAM budget in GiB (0 uses live free VRAM minus 1 GiB headroom)")
 	hostRAMGB := fs.Float64("host-ram-gb", 4.0, "CUDA max host RAM GiB for cold-expert LRU cache (streams from disk when exceeded)")
-	kvBits := fs.Int("kv-bits", 4, "CUDA NoPE GQA KV cache precision: 4 or 16")
-	expertQuant := fs.String("expert-quant", "mlx4", "CUDA routed expert mode: mlx4 (exact 4-bit LRU cache) or tq3 (100% resident 3-bit Hadamard)")
+	kvBits := fs.Int("kv-bits", 4, "NoPE GQA KV cache precision: 4 or 16")
+	expertQuant := fs.String("expert-quant", "", "routed expert mode: mlx4 (exact 4-bit) or tq3 (3-bit Hadamard; empty=auto)")
 	tq3Cache := fs.String("tq3-cache", "", "optional path to cache/load packed TQ3 experts on disk")
+	prefixCacheMiB := fs.Int("prefix-cache-mib", 0, "hybrid prefix cache budget in MiB (0=auto, -1=disable)")
+	speculative := fs.String("speculative", "auto", "speculative decoding mode: auto|off|prompt")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -871,35 +877,36 @@ func cmdServe(args []string) error {
 			return err
 		}
 	}
-	var eng *realServeEngine
 	if *modelDir != "" {
-		t0 := time.Now()
-		var err error
-		eng, err = newRealServeEngine(realServeOpts{
-			modelDir:        *modelDir,
-			maxCtx:          *maxCtx,
-			defaultThinking: *defaultThinking,
-			backend:         *backend,
-			vramGB:          *vramGB,
-			hostRAMGB:       *hostRAMGB,
-			kvBits:          *kvBits,
-			expertQuant:     *expertQuant,
-			tq3Cache:        *tq3Cache,
-		})
+		info, ierr := eosruntime.DetectCheckpoint(*modelDir)
+		if ierr != nil {
+			return ierr
+		}
+		opts := eosserve.ServeOptions{
+			ListenAddr:      *addr,
+			Backend:         *backend,
+			VRAMCapGiB:      *vramGB,
+			HostRAMCapGiB:   *hostRAMGB,
+			KVBits:          *kvBits,
+			MaxCtx:          *maxCtx,
+			ExpertQuant:     *expertQuant,
+			TQ3Cache:        *tq3Cache,
+			PrefixCacheMiB:  *prefixCacheMiB,
+			Speculative:     *speculative,
+			DefaultThinking: *defaultThinking,
+		}
+		hw := eosserve.DetectHardware(opts.VRAMCapGiB)
+		plan := eosserve.PlanConsumerServing(info, hw, opts)
+		eng, err := eosserve.OpenNemotronEngine(*modelDir, "", plan, opts)
 		if err != nil {
 			return err
 		}
-		defer eng.model.Close()
-		cfg = eng.model.Config()
-		extra := ""
-		if eng.cudaModel != nil {
-			cs := eng.cudaModel.Stats()
-			extra = fmt.Sprintf(", slots=%d/%d, all_res=%v, disk_lru=%v, dev=%q", cs.SlotsPerLayer, cs.TotalExperts, cs.ExpertsAllResident, cs.DiskBackedLRU, cs.DeviceName)
-		}
-		fmt.Printf("loaded real Cascade-3 MLX-4bit model from %s (%s) in %.1fms (used=%.2f GiB, max_ctx=%d%s)\n",
-			*modelDir, eng.backendName, float64(time.Since(t0).Microseconds())/1000.0,
-			float64(eng.model.UsedBytes())/(1024.0*1024.0*1024.0), *maxCtx, extra)
+		defer eng.Close()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return eosserve.Serve(ctx, *addr, eng, os.Stderr)
 	}
+	var eng *realServeEngine
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           newServeMux(cfg, eng),
