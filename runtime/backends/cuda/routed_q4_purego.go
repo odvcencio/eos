@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -65,6 +66,7 @@ type RoutedQ4 struct {
 	mu                          sync.Mutex
 	d                           routedQ4Driver
 	lib, ctx, module            uintptr
+	kuda                        kudaLooped
 	prefillModule               uintptr
 	densePrefillModule          uintptr
 	densePrefillSM80            bool
@@ -141,6 +143,7 @@ func openCUDAWorkspace(device int) (*RoutedQ4, error) {
 		}
 	}()
 	r := &RoutedQ4{lib: lib}
+	r.kuda.enabled = os.Getenv("EOS_KUDA") == "1"
 	for _, s := range []struct {
 		name string
 		fn   any
@@ -614,6 +617,10 @@ func (r *RoutedQ4) Close() error {
 		}
 		for _, hp := range r.hostAllocations {
 			freeErr = errors.Join(freeErr, routedCUDAError("cuMemFreeHost", r.d.hostFree(hp)))
+		}
+		if r.kuda.module != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda looped module", r.d.unload(r.kuda.module)))
+			r.kuda = kudaLooped{}
 		}
 		if r.nvfp4Module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload NVFP4 module", r.d.unload(r.nvfp4Module)))

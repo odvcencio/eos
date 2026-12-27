@@ -246,6 +246,9 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 		"geometry_hash": info["geometry_hash"],
 		"needle_info":   info,
 	}
+	if opened.gpu != nil && opened.gpu.Stats().KudaAdamW {
+		report["kuda_adamw"] = true
+	}
 	if *shuffleEpochs {
 		report["shuffle_epochs"] = true
 		report["shuffle_parent_sha256"] = trainCfg.ShuffleParentSHA256

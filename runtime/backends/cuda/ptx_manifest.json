@@ -33,6 +33,13 @@
       "recurrent_moe_vocab_greedy.cuh": "53ed11f6d384a752fcf1ea4bb8795d158b919bcbb27028e415ca0cfafde783b6"
     }
   },
+  "kuda_looped.ptx.gz": {
+    "ptx_gz_sha256": "db044f98c8b2a1539814c820d05b20a2e7115151aa747af822637a4f4d210ed5",
+    "ptx_sha256": "2ba9518feb550467bb5bb67c7cf3a91ba03d880ce0eaa59142675f7ea34c4b29",
+    "source": "kuda/looped.kd",
+    "source_sha256": "3e018d8f805a8339f7c9d50c43b417461e4a326fd9109df53b92b3a8cdbe9ccb",
+    "headers": {}
+  },
   "looped_moe_cuda.ptx.gz": {
     "ptx_gz_sha256": "c33708fa1714db66128c0ae61b39c083111db0757952ba5611bf06ecc33e4c3c",
     "ptx_sha256": "0ef6a1f84a5cd7f771907b1b951a33b30612f2418dc5f6a012a87ac164c087d8",

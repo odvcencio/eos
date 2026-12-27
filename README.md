@@ -190,6 +190,28 @@ To compare Mini decoding modes, run `eos moe bench` with the same input and toke
 
 Mini on CUDA can score cached keys in parallel. The kernels share up to 4 MiB of scratch space across layers and fall back to serial scoring if the workspace or kernels are unavailable. To compare the two paths, run the same benchmark with `EOS_LOOPED_PARALLEL_ATTN=1` and `EOS_LOOPED_PARALLEL_ATTN=0`. Use `EOS_LOOPED_GRAPH_DEBUG=1` to check the workspace allocation.
 
+Try the experimental Kuda kernels for Mini on CUDA with the same checkpoint and prompt for both runs.
+
+```sh
+EOS_KUDA=0 eos moe bench --local --dir "$mini" --backend cuda --tokens 1,2,3,4 --runs 5 --json
+EOS_KUDA=1 eos moe bench --local --dir "$mini" --backend cuda --tokens 1,2,3,4 --runs 5 --json
+```
+
+`EOS_KUDA=1` fuses two- and four-tap output convolutions with their residual additions.
+The benchmark reports `vram_stats.stats.kuda_sconv` when it submits a fused kernel.
+Full traces retain the separate attention result. Other widths use the existing CUDA
+kernels. The same switch enables Kuda AdamW for `eos moe train-lora --backend cuda`.
+Look for `kuda_adamw` in the training JSON. The switch is read when the device
+workspace opens. Leave it unset to use the default kernels.
+
+The Go binary embeds the [Kuda kernels](runtime/backends/cuda/kuda/looped.kd) as
+compressed PTX. Normal builds need no Kuda compiler or CUDA toolkit. To rebuild
+the module and its manifest entry on Linux, run
+`CGO_ENABLED=0 go generate -run 'kuda/generate.go' ./runtime/backends/cuda`.
+The generator uses a pinned compiler through `go run`. On a CUDA machine,
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -count=1 -run 'TestKuda|TestMoEKudaCUDA' ./runtime/backends/cuda ./cmd/eos`
+checks GPU results, recurrent state, generated tokens and saved training files.
+
 On CUDA, set `EOS_LOOPED_VERIFY_BLOCK=1` with a speculative mode to try verifying several guesses in one vocabulary projection. The causal layers still run in order. A mismatch can require replaying part of the block. This experiment is off by default and falls back to serial verification when graph replay is unavailable.
 
 For either model, send a plain prefix and a nonempty `suffix` to `/v1/completions` with a tokenizer that supports infill. Generation stops at the next file or infill marker. It also stops on an exact copy of a supplied suffix that ends in a newline, contains at least two whitespace-separated fields and fits in 128 tokens. This also applies to streamed infill and `eval-code`. A preformatted infill prompt already includes the suffix, so omit the separate field. Chat and constrained output reject a separate suffix.
