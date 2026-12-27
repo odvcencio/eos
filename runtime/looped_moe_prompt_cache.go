@@ -52,6 +52,9 @@ func (c *loopedPromptCache) prepare(dec *LoopedMoEDecoder, prompt []int, maxNew 
 		cut = min(cut, common)
 	}
 	var state *LoopedMoEState
+	var saved *loopedStateSnapshot
+	// Save the remaining prompt and every prediction except the last.
+	steps := len(prompt) - cut + maxNew - 1
 	hit := 0
 	// A chat continuation can use the live branch without rewinding. Match
 	// token IDs exactly because adding text can retokenize the prior reply.
@@ -65,6 +68,11 @@ func (c *loopedPromptCache) prepare(dec *LoopedMoEDecoder, prompt []int, maxNew 
 			return nil, nil, 0, fmt.Errorf("restore Mini prompt: %w", err)
 		}
 		hit = previous.saved.pos
+		// A checkpoint supports repeated restores. Keep it only for the
+		// same write set so a shorter request can release a large backup.
+		if hit == cut && previous.saved.steps == steps {
+			saved = previous.saved
+		}
 	} else {
 		var err error
 		state, err = dec.newStateChecked()
@@ -72,15 +80,12 @@ func (c *loopedPromptCache) prepare(dec *LoopedMoEDecoder, prompt []int, maxNew 
 			return nil, nil, 0, fmt.Errorf("reset Mini prompt: %w", err)
 		}
 	}
-	var saved *loopedStateSnapshot
-	if cut > 0 {
+	if cut > 0 && saved == nil {
 		if err := dec.prefillPromptPrefix(state, prompt[hit:cut]); err != nil {
 			return nil, nil, 0, err
 		}
-		// All remaining prompt tokens and all but the last prediction can
-		// modify state. A reused prefix can have a different completion budget.
 		var err error
-		saved, err = snapshotLoopedState(dec, state, len(prompt)-cut+maxNew-1)
+		saved, err = snapshotLoopedState(dec, state, steps)
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("save Mini prompt: %w", err)
 		}

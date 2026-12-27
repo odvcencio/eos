@@ -67,6 +67,48 @@ func TestLoopedPromptCacheEditsAndTurns(t *testing.T) {
 	}
 }
 
+func TestLoopedPromptCacheReusesRestoredCheckpoint(t *testing.T) {
+	dec, cold := buildLoopedServeTestDecoder(t), buildLoopedServeTestDecoder(t)
+	for _, m := range []*LoopedMoEDecoder{dec, cold} {
+		m.cfg.EndToken, m.cfg.EosTokenID, m.cfg.EOSTokenID = -1, -1, -1
+	}
+	tok := buildLoopedServeTestTokenizer(t)
+	slot := &loopedMoELMSlot{model: LoopedMoEServerModel{Decoder: dec, Tokenizer: tok, PrefixCache: true}}
+	defer slot.close()
+	prompt := []int32{1, 2, 3, 4, 5, 6}
+	edit := []int32{1, 2, 3, 4, 5, 7}
+	for i, tc := range []struct {
+		ids    []int32
+		budget int
+		reuse  bool
+	}{
+		{prompt, 9, false},
+		{prompt, 9, true},
+		{edit, 9, true}, // Same boundary, new final token.
+		{prompt, 3, false},
+		{prompt, 3, true},
+		{edit, 12, false},
+		{edit, 12, true},
+		{[]int32{1, 2, 3, 4, 8, 9}, 11, false}, // Same write count, new boundary.
+		{[]int32{1, 2, 3, 4, 7, 8}, 11, true},
+		{[]int32{1, 2, 3, 4, 7, 8}, 12, false}, // Restore four tokens, advance one, keep the write count.
+	} {
+		before := slot.cache.saved
+		opts := loopedGenerationOptions{MaxNewTokens: tc.budget, Temperature: 0.7, Seed: int64(i + 1)}
+		got, _, err := slot.generate(t.Context(), tc.ids, opts)
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		if after := slot.cache.saved; after == nil || (before == after) != tc.reuse {
+			t.Fatalf("request %d: reused %t, want %t", i, before == after, tc.reuse)
+		}
+		want, err := loopedGenerateTokens(t.Context(), cold, tok, tc.ids, opts)
+		if err != nil || !slices.Equal(got.TokenIDs, want.TokenIDs) {
+			t.Fatalf("request %d: warm %v cold %v err %v", i, got.TokenIDs, want.TokenIDs, err)
+		}
+	}
+}
+
 func TestLoopedPromptCacheLiveReplyParity(t *testing.T) {
 	tok := buildLoopedServeTestTokenizer(t)
 	for _, mode := range []string{"continue", "edit", "shorten", "adapter"} {
