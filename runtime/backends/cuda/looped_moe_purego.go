@@ -675,6 +675,9 @@ func (m *ResidentExperts) InitLoopedDevice(cfg backend.LoopedModelDeviceConfig) 
 			}
 		}
 		ld.module = mod
+		if err := r.loadKudaLooped(); err != nil {
+			return err
+		}
 		for _, k := range []struct {
 			name string
 			fn   *uintptr
@@ -2714,14 +2717,13 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 		mlpStates++
 		postAttn = ld.blocks + uint64((numBlocks+1)*hidden*4)
 	}
-	if err := ld.launchStaticSConv(ld.attnProj, layer.attnSconv, slot.postAttnConv, postAttn, hidden, layer.convKernel); err != nil {
-		return err
-	}
 	residualPtr := ld.blocks + uint64((mlpStates-1)*hidden*4)
-	if !boundary {
-		if err := ld.launchVecAdd(hIn, postAttn, residualPtr, hidden); err != nil {
+	if boundary {
+		if err := ld.launchStaticSConv(ld.attnProj, layer.attnSconv, slot.postAttnConv, postAttn, hidden, layer.convKernel); err != nil {
 			return err
 		}
+	} else if err := ld.launchSConvAdd(ld.attnProj, layer.attnSconv, slot.postAttnConv, hIn, postAttn, residualPtr, hidden, layer.convKernel, out != nil && captureFull); err != nil {
+		return err
 	}
 	queryPtr := layer.mlpQuery
 	if queryPtr == 0 {
@@ -2762,10 +2764,7 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err := ld.applyLoRA(l, backend.MoETargetMLPParallel, ld.mlpNormed, r.out, hidden, hidden); err != nil {
 		return err
 	}
-	if err := ld.launchStaticSConv(r.out, layer.mlpSconv, slot.postMLPConv, ld.postMLP, hidden, layer.convKernel); err != nil {
-		return err
-	}
-	if err := ld.launchVecAdd(residualPtr, ld.postMLP, ld.hNext, hidden); err != nil {
+	if err := ld.launchSConvAdd(r.out, layer.mlpSconv, slot.postMLPConv, residualPtr, ld.postMLP, ld.hNext, hidden, layer.convKernel, false); err != nil {
 		return err
 	}
 	if boundary {

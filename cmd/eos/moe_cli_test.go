@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"math/rand"
@@ -31,6 +32,11 @@ func moeTestF32(values []float32) []byte {
 
 // Builds a tiny local checkpoint directory.
 func buildMoETestCheckpoint(t *testing.T) string {
+	t.Helper()
+	return buildMoEConvCheckpoint(t, 1, true)
+}
+
+func buildMoEConvCheckpoint(t *testing.T, taps int, biasToken bool) string {
 	t.Helper()
 	const hidden = 128
 	const width = 128
@@ -65,7 +71,9 @@ func buildMoETestCheckpoint(t *testing.T) string {
 	storeVec("model.llm.norm.weight", normVec(hidden))
 	unembed := randVec(vocab*hidden, 0.08)
 	for i := range hidden {
-		unembed[4*hidden+i] = 1
+		if biasToken {
+			unembed[4*hidden+i] = 1
+		}
 		unembed[31*hidden+i] = 0
 	}
 	storeMat("model.llm.unembed.weight", vocab, hidden, unembed)
@@ -94,11 +102,11 @@ func buildMoETestCheckpoint(t *testing.T) string {
 		storeVec(p+".attn.rel_l2_clip.scale", normVec(16))
 		storeVec(p+".attn.rel_logits_proj.proj", randVec(64, 0.12))
 		storeMat(p+".attn.attn_sink_proj.weight", 2, hidden, randVec(2*hidden, 0.06))
-		storeVec(p+".attn_sconv.weight", randVec(hidden, 0.12))
+		storeVec(p+".attn_sconv.weight", randVec(taps*hidden, 0.12))
 		storeVec(p+".mlp_norm.weight", normVec(hidden))
 		storeMat(p+".mlp.gate.weight", experts, hidden, randVec(experts*hidden, 0.06))
 		storeVec(p+".mlp.gate.bias", randVec(experts, 0.3))
-		storeVec(p+".mlp_sconv.weight", randVec(hidden, 0.12))
+		storeVec(p+".mlp_sconv.weight", randVec(taps*hidden, 0.12))
 	}
 
 	amax := moeTestF32([]float32{448})
@@ -201,7 +209,7 @@ func buildMoETestCheckpoint(t *testing.T) string {
 		t.Fatal(err)
 	}
 
-	config := `{"model_type":"looped_moe_text","vocab_size":32,"hidden_size":128,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"d_rel":8,"rel_extent":8,"rms_norm_eps":0.000001,"qk_l2_clip_threshold":4,"rel_l2_clip_threshold":3,"log_scaling_n_floor":4,"log_scaling_alpha":0.25,"sconv_kernel_size":1,"conv_kernel_size":1,"n_layers_per_attn_res_block":2,"n_routed_experts":2,"num_experts_per_tok":1,"moe_intermediate_size":128,"intermediate_size":128,"expert_intermediate_size":128,"route_scale":1,"scoring_func":"sigmoid","eos_token_id":31,"pad_token_id":0,"layer_types":["full_attention","full_attention"]}`
+	config := fmt.Sprintf(`{"model_type":"looped_moe_text","vocab_size":32,"hidden_size":128,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"d_rel":8,"rel_extent":8,"rms_norm_eps":0.000001,"qk_l2_clip_threshold":4,"rel_l2_clip_threshold":3,"log_scaling_n_floor":4,"log_scaling_alpha":0.25,"sconv_kernel_size":1,"conv_kernel_size":%d,"n_layers_per_attn_res_block":2,"n_routed_experts":2,"num_experts_per_tok":1,"moe_intermediate_size":128,"intermediate_size":128,"expert_intermediate_size":128,"route_scale":1,"scoring_func":"sigmoid","eos_token_id":31,"pad_token_id":0,"layer_types":["full_attention","full_attention"]}`, taps)
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -381,5 +389,77 @@ func assertMoEGenerateReport(t *testing.T, out string, promptTokens, maxGenerate
 	}
 	if rep.LoadMS < 0 || rep.PrefillMS < 0 || rep.DecodeMS < 0 || rep.TokensPerSec < 0 {
 		t.Fatalf("negative timing fields %+v", rep)
+	}
+}
+
+// Test the public CLI with a nontrivial checkpoint. Require actual Kuda
+// submissions so a CPU or legacy kernel fallback cannot pass as parity.
+func TestMoEKudaCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_LOOPED_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_LOOPED_MOE_CUDA=1 on a CUDA device")
+	}
+	dir := buildMoEConvCheckpoint(t, 4, false)
+	runMoECLICaptured(t, "prepare", "--local", "--dir", dir, "--expert-formats", "q4", "--stream-ranges=true", "--json")
+	corpus := filepath.Join(dir, "train.jsonl")
+	if err := os.WriteFile(corpus, []byte(`{"prompt":"aaa","completion":"xyz"}
+{"prompt":"cafe","completion":"abc"}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var tokens []int
+	var adapter, checkpoint []byte
+	for _, mode := range []string{"0", "1"} {
+		t.Setenv("EOS_KUDA", mode)
+		wantKuda := mode == "1"
+		raw := runMoECLICaptured(t, "bench", "--local", "--dir", dir, "--backend", "cuda",
+			"--expert-format", "q4", "--kv-format", "q4", "--runs", "1",
+			"--tokens", "1,2,3,4,5,6", "--max-tokens", "16", "--json")
+		var bench struct {
+			Backend string `json:"backend"`
+			Runs    []struct {
+				IDs []int `json:"generated_token_ids"`
+			} `json:"per_run"`
+			VRAM struct {
+				Stats struct {
+					Kuda bool `json:"kuda_sconv"`
+				} `json:"stats"`
+			} `json:"vram_stats"`
+		}
+		if err := json.Unmarshal([]byte(raw), &bench); err != nil || bench.Backend != "cuda" || bench.VRAM.Stats.Kuda != wantKuda || len(bench.Runs) != 1 || len(bench.Runs[0].IDs) == 0 {
+			t.Fatalf("Kuda=%s bench: %v %s", mode, err, raw)
+		}
+		out := filepath.Join(dir, "model"+mode+".eosn")
+		ckpt := filepath.Join(dir, "step"+mode+".eosckpt")
+		raw = runMoECLICaptured(t, "train-lora", "--local", "--dir", dir, "--backend", "cuda",
+			"--expert-format", "q4", "--targets", "mlp_parallel", "--layers", "1",
+			"--steps", "3", "--seed", "42", "--batch-size", "1", "--grad-accum", "1",
+			"--seq-len", "16", "--lambda-kl", "0", "--corpus", corpus, "--out", out,
+			"--id", "kuda-test", "--ckpt", ckpt, "--json")
+		var train struct {
+			Backend string `json:"backend"`
+			Kuda    bool   `json:"kuda_adamw"`
+		}
+		if err := json.Unmarshal([]byte(raw), &train); err != nil || train.Backend != "cuda" || train.Kuda != wantKuda {
+			t.Fatalf("Kuda=%s train: %v %s", mode, err, raw)
+		}
+		read := func(name string) []byte {
+			t.Helper()
+			data, err := os.ReadFile(name)
+			if err != nil || len(data) == 0 {
+				t.Fatalf("%s: %v", name, err)
+			}
+			return data
+		}
+		a, c := read(out), read(ckpt)
+		if !wantKuda {
+			tokens, adapter, checkpoint = bench.Runs[0].IDs, a, c
+			continue
+		}
+		if !slices.Equal(bench.Runs[0].IDs, tokens) {
+			t.Fatalf("tokens changed from %v to %v", tokens, bench.Runs[0].IDs)
+		}
+		if !bytes.Equal(a, adapter) || !bytes.Equal(c, checkpoint) {
+			t.Fatal("Kuda changed the adapter or optimizer checkpoint")
+		}
 	}
 }

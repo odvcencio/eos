@@ -3,6 +3,11 @@ package cuda
 // RoutedQ4Stats reports residency, transfers, and work over the executor's lifetime.
 // CacheBytes is the portion of ExpertBufferBytes used for cached weights.
 type RoutedQ4Stats struct {
+	// These flags record successful Kuda kernel submissions, including
+	// submissions during graph capture. Replay requires no host launch.
+	KudaSConv bool `json:"kuda_sconv,omitempty"`
+	KudaAdamW bool `json:"kuda_adamw,omitempty"`
+
 	Device                           string `json:"device"`
 	ExpertBatches                    uint64 `json:"expert_batches"`
 	ExpertEvaluations                uint64 `json:"expert_evaluations"`

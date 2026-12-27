@@ -563,7 +563,7 @@ func (m *ResidentExperts) AdamWUpdate(param, grad, mState, vState []float32, lr,
 	}
 	n := len(param)
 	err := r.withContext(func() error {
-		td, terr := m.ensureLoopedTrainLocked()
+		td, kernel, terr := m.adamWKernelLocked()
 		if terr != nil {
 			return terr
 		}
@@ -593,11 +593,14 @@ func (m *ResidentExperts) AdamWUpdate(param, grad, mState, vState []float32, lr,
 		}
 		pp, gp, mp, vp := td.paramBuf, td.gradBuf, td.mBuf, td.vBuf
 		n32 := int32(n)
-		if err := r.gpuLaunch(td.kAdamW, (n+loopedTrainThreads-1)/loopedTrainThreads, 1, loopedTrainThreads,
+		if err := r.gpuLaunch(kernel, (n+loopedTrainThreads-1)/loopedTrainThreads, 1, loopedTrainThreads,
 			unsafe.Pointer(&pp), unsafe.Pointer(&gp), unsafe.Pointer(&mp), unsafe.Pointer(&vp),
 			unsafe.Pointer(&lr), unsafe.Pointer(&beta1), unsafe.Pointer(&beta2), unsafe.Pointer(&eps),
 			unsafe.Pointer(&weightDecay), unsafe.Pointer(&bc1), unsafe.Pointer(&bc2), unsafe.Pointer(&n32)); err != nil {
 			return err
+		}
+		if r.kuda.enabled {
+			r.stats.KudaAdamW = true
 		}
 		if err := downloadLoopedTrainF32(r, param, td.paramBuf); err != nil {
 			return err
