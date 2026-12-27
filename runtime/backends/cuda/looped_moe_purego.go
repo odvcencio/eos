@@ -3026,8 +3026,8 @@ func (m *ResidentExperts) DecodeTopKLoopedTokenGPU(embedRow []float32, maxPass i
 var loopedQ4TCBatchHook func(r *RoutedQ4, weightQ4, xBatch, dstBatch, bias uint64, rows, cols, batch, accum int) (bool, error)
 
 // launchQ4BatchLocked dispatches batched Q4 GEMM to sm_80+ Tensor Cores when
-// batch >= 8 and aligned (unless EOS_LOOPED_NO_TC=1), falling back to
-// eos_looped_q4_mmatvec_add otherwise.
+// batch >= 8 and aligned (unless EOS_LOOPED_NO_TC=1). Kuda can share
+// the vocabulary loads on the scalar path for unmodified products.
 func (ld *residentLoopedDevice) launchQ4BatchLocked(weightQ4, xBatch, dstBatch, bias uint64, rows, cols, batch, accum int) error {
 	r := ld.model.r
 	if loopedQ4TCBatchHook != nil && batch >= 8 {
@@ -3037,6 +3037,14 @@ func (ld *residentLoopedDevice) launchQ4BatchLocked(weightQ4, xBatch, dstBatch, 
 		}
 		if used {
 			return nil
+		}
+	}
+	// Small matrices can lose more to the extra per-warp work than
+	// they save on reads. Allow explicit trials with EOS_KUDA=all.
+	if r.kuda.q4Batch != 0 && bias == 0 && accum == 0 && batch >= 2 && batch <= backend.MaxLoopedVerifyTokens &&
+		(rows >= 16384 || r.kuda.standalone) {
+		if a, ok := kudaQ4Args(weightQ4, xBatch, dstBatch, rows, cols); ok {
+			return r.kudaQ4Batch(a, batch)
 		}
 	}
 	rr, cc, aa := int32(rows), int32(cols), int32(accum)

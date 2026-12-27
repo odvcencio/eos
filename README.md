@@ -250,7 +250,15 @@ own buffer. The CUDA executor reports `kuda_checkpoint` and `kuda_counters`
 when it submits these kernels. To time restore alone and save plus restore,
 run `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDACheckpoint$' ./runtime/backends/cuda`.
 
-For speculative verification, `EOS_KUDA=1` selects the highest-scoring
+For speculative verification, `EOS_KUDA=1` shares Q4 vocabulary weights
+across up to four draft positions per warp when the vocabulary has at
+least 16,384 rows. Eligible batches of eight still use Tensor Cores first.
+Check `kuda_verify_q4` in the CUDA executor statistics to see whether
+the shared projection ran. `EOS_KUDA=all` also tries it on smaller vocabularies.
+To compare it with the native scalar path, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAVerifyQ4$' ./runtime/backends/cuda`.
+
+After projection, `EOS_KUDA=1` selects the highest-scoring
 token for each draft position in a batch. The verifier applies the vocabulary
 adapter and softcap before selection. Equal scores keep the first token.
 The verifier loads its own [selection kernels](runtime/backends/cuda/kuda/selection.kd)
