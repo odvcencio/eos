@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && (amd64 || arm64)
 
 package cuda
 
@@ -9,6 +9,48 @@ import (
 	"testing"
 	"time"
 )
+
+// Probe just the driver before constructing the large synthetic models.
+// A missing device is expected on CPU runners. Broken symbols, other driver
+// errors and all model setup failures must still fail the tests.
+func q3tRequireCUDA(t *testing.T) {
+	t.Helper()
+	lib, err := openCUDADriverLib()
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "libcuda.so.1:") && strings.Contains(err.Error(), "No such file or directory") {
+			t.Skipf("CUDA driver not installed: %v", err)
+		}
+		t.Fatal(err)
+	}
+	defer closeCUDADriverLib(lib)
+	var initDriver func(uint32) int32
+	var countDevices func(*int32) int32
+	for _, sym := range []struct {
+		name string
+		fn   any
+	}{
+		{"cuInit", &initDriver}, {"cuDeviceGetCount", &countDevices},
+	} {
+		addr, err := lookupCUDASym(lib, sym.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registerCUDAFunc(sym.fn, addr)
+	}
+	const noDevice = 100 // CUDA_ERROR_NO_DEVICE
+	if rc := initDriver(0); rc == noDevice {
+		t.Skip("no visible CUDA device")
+	} else if rc != 0 {
+		t.Fatal(routedCUDAError("cuInit", rc))
+	}
+	var count int32
+	if err := routedCUDAError("cuDeviceGetCount", countDevices(&count)); err != nil {
+		t.Fatal(err)
+	}
+	if count == 0 {
+		t.Skip("no visible CUDA device")
+	}
+}
 
 func q3tRandSlice(rng *rand.Rand, n int, scale float32) []float32 {
 	out := make([]float32, n)
@@ -696,6 +738,7 @@ func makeSyntheticCodecWeights(rng *rand.Rand, cfg Qwen3TTSCodec12HzConfig) Qwen
 }
 
 func TestQwen3TTSCodec12HzParity(t *testing.T) {
+	q3tRequireCUDA(t)
 	rng := rand.New(rand.NewSource(1234))
 	// Non-multiple-of-32 channels & frames > sliding window to thoroughly exercise bounds,
 	// sliding window masking, GQA, ConvTranspose1d right_pad, dilations (1,3,9), SnakeBeta, clamp(-1,1).
@@ -1366,6 +1409,7 @@ func TestQwen3TTSFastDecoderQ4TwoRowParity(t *testing.T) {
 }
 
 func TestQwen3TTSCodePredictorCUDAParityAndBench(t *testing.T) {
+	q3tRequireCUDA(t)
 	cases := []struct {
 		name          string
 		format        string
@@ -1805,6 +1849,7 @@ func TestQwen3TTSTalkerCUDABench(t *testing.T) {
 }
 
 func TestQwen3TTSQ8DP4AParity(t *testing.T) {
+	q3tRequireCUDA(t)
 	// Verify both FastDecoderCUDA and Qwen3TTSCodePredictorCUDA Q8 DP4A (gs=64, H=1024, HD=128)
 	// against dequantized F32 references (exercises quant_x_q8_64, add_rmsnorm_q8_f32,
 	// attn_decode_pos_q8_f32 / q3cp_attn_q8_f32, qkv/gate_up/1row dp4a, and lm_head dp4a).
@@ -1988,6 +2033,7 @@ func TestQwen3TTSQ8DP4AParity(t *testing.T) {
 }
 
 func TestQwen3TTSCodec12HzTCAndGraphParityAndBench(t *testing.T) {
+	q3tRequireCUDA(t)
 	rng := rand.New(rand.NewSource(202612))
 
 	// 1. Parity test (aligned shapes exercising TC Conv1dK1, TC CausalConv1d, and CUDA Graph capture).
