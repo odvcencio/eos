@@ -34,6 +34,9 @@ func (ld *residentLoopedDevice) reserveVerifierLocked() error {
 		if ld.kvFormat == 1 {
 			kvBytes = s.kvDim + 8*s.kvHeads
 		}
+		if ld.model.r.kuda.copyGroup != 0 {
+			kvBytes += 4 // The grouped copy also saves each overwritten position.
+		}
 		backup += min(s.maxLen, limit) * kvBytes
 	}
 	rows := ld.model.vocabRows

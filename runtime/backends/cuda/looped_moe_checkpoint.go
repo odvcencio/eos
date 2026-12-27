@@ -21,8 +21,8 @@ type loopedBranchPositions struct {
 }
 
 // CheckpointLoopedStateGPU backs up a bounded branch in the same workspace.
-// KV rows outside the write set stay on the device. Each contiguous range
-// takes one transfer per tensor, regardless of the length of the prompt.
+// KV rows outside the write set stay on the device. Eligible Kuda jobs
+// pack all affected ranges into a single transfer.
 func (m *ResidentExperts) CheckpointLoopedStateGPU(steps int) (func() error, error) {
 	if m == nil || m.r == nil || steps < 0 {
 		return nil, fmt.Errorf("invalid looped CUDA checkpoint")
@@ -75,12 +75,11 @@ func (m *ResidentExperts) checkpointLoopedStateLocked(steps int, draft bool) (fu
 	}
 	var data []byte
 	var epoch uint64
+	var restorePacked func() error
 	active := ld.active
 	if draft {
 		ld.verify.epoch++
 		epoch = ld.verify.epoch
-	} else {
-		data = make([]byte, total)
 	}
 	if err := r.withContext(func() error {
 		if draft {
@@ -90,6 +89,14 @@ func (m *ResidentExperts) checkpointLoopedStateLocked(steps int, draft bool) (fu
 			if total > ld.verify.backupBytes {
 				return fmt.Errorf("looped verifier checkpoint exceeds device workspace")
 			}
+		}
+		var err error
+		restorePacked, err = ld.packLoopedBranch(bufs, total, positions, draft)
+		if err != nil || restorePacked != nil {
+			return err
+		}
+		if !draft {
+			data = make([]byte, total)
 		}
 		off := 0
 		for _, b := range bufs {
@@ -120,16 +127,22 @@ func (m *ResidentExperts) checkpointLoopedStateLocked(steps int, draft bool) (fu
 			return fmt.Errorf("looped CUDA branch exceeded its %d-token checkpoint", steps)
 		}
 		if err := r.withContext(func() error {
-			off := 0
-			for _, b := range bufs {
-				if draft {
-					if err := ld.copyBytes(b.address, ld.verify.backup+uint64(off), b.size); err != nil {
-						return err
-					}
-				} else if err := ld.uploadBytes(b.address, data[off:off+b.size]); err != nil {
+			if restorePacked != nil {
+				if err := restorePacked(); err != nil {
 					return err
 				}
-				off += b.size
+			} else {
+				off := 0
+				for _, b := range bufs {
+					if draft {
+						if err := ld.copyBytes(b.address, ld.verify.backup+uint64(off), b.size); err != nil {
+							return err
+						}
+					} else if err := ld.uploadBytes(b.address, data[off:off+b.size]); err != nil {
+						return err
+					}
+					off += b.size
+				}
 			}
 			// Unused rows need no backup. Invalidate their positions for
 			// host-counter attention as well as the traced training path.
@@ -148,8 +161,10 @@ func (m *ResidentExperts) checkpointLoopedStateLocked(steps int, draft bool) (fu
 			}
 			for _, rows := range positions {
 				s := &ld.slots[rows.slot]
-				if err := routedCUDAError("restore looped positions", r.d.upload(s.posCache+uint64(rows.first*4), unsafe.Pointer(&rows.values[0]), uintptr(4*len(rows.values)))); err != nil {
-					return err
+				if restorePacked == nil {
+					if err := routedCUDAError("restore looped positions", r.d.upload(s.posCache+uint64(rows.first*4), unsafe.Pointer(&rows.values[0]), uintptr(4*len(rows.values)))); err != nil {
+						return err
+					}
 				}
 				copy(s.ringPos[rows.first:], rows.values)
 			}

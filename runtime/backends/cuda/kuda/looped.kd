@@ -145,3 +145,18 @@ func rms4(x: []Vec4, weight: []Vec4, dst: []mut Vec4, size: f32, eps: f32) {
         dst[i].d = x[i].d * factor * weight[i].d
     }
 }
+
+// Packed KV rows and counters are words. Keep all bits during transfers.
+@export("eos_copy_words")
+func copy_words(x: []u32, out: []mut u32) {
+    par for i in 0..out.len {
+        out[i] = x[i]
+    }
+}
+
+@export("eos_fill_words")
+func fill_words(dst: []mut u32, bits: u32) {
+    par for i in 0..dst.len {
+        dst[i] = bits
+    }
+}

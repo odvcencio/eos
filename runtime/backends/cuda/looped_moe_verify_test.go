@@ -10,6 +10,16 @@ import (
 )
 
 func TestLoopedCUDAVerifyBlock(t *testing.T) {
+	t.Setenv("EOS_KUDA", "0")
+	testLoopedCUDAVerifyBlock(t, false)
+}
+
+func TestKudaCUDAVerifyBlock(t *testing.T) {
+	t.Setenv("EOS_KUDA", "1")
+	testLoopedCUDAVerifyBlock(t, true)
+}
+
+func testLoopedCUDAVerifyBlock(t *testing.T, kuda bool) {
 	for _, format := range []string{"fp32", "q4"} {
 		t.Run(format, func(t *testing.T) {
 			t.Setenv("EOS_LOOPED_NO_GRAPH", "0")
@@ -58,21 +68,34 @@ func TestLoopedCUDAVerifyBlock(t *testing.T) {
 				if err := restore(); err != nil {
 					t.Fatal(err)
 				}
+				m.r.stats.KudaCheckpoint = false
 				rewind, err := m.VerifyLoopedDraftGPU(rows, got)
 				if err != nil || rewind == nil {
 					t.Fatalf("verify block at %d failed or unavailable: %v", seq.pos, err)
 				}
+				if m.Stats().KudaCheckpoint != kuda {
+					t.Fatalf("unexpected verifier backup path at %d", seq.pos)
+				}
 				if !slices.Equal(want, got) || !bytes.Equal(final, snapshot()) {
 					t.Fatalf("block at %d changed state or choices: got %v, want %v", seq.pos, got, want)
 				}
+				m.r.stats.KudaCheckpoint = false
 				if err := rewind(); err != nil {
 					t.Fatal(err)
+				}
+				if m.Stats().KudaCheckpoint != kuda {
+					t.Fatalf("unexpected verifier restore path at %d", seq.pos)
 				}
 				if m.loopedDevice().pos != seq.pos || !bytes.Equal(initial, snapshot()) {
 					t.Fatalf("inexact rewind at %d", seq.pos)
 				}
 				if err := rewind(); err == nil {
 					t.Fatal("reused an expired verifier checkpoint")
+				}
+				// The verifier must leave the ordinary backup intact.
+				step(rows[0])
+				if err := restore(); err != nil || !bytes.Equal(initial, snapshot()) {
+					t.Fatalf("outer checkpoint changed at %d: %v", seq.pos, err)
 				}
 			}
 			t.Setenv("EOS_LOOPED_NO_GRAPH", "1")

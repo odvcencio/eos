@@ -21,6 +21,7 @@ type kudaLooped struct {
 	sconv2, sconv4, adamW uintptr
 	q4Group, q4, f32      uintptr
 	rms4Group, rms4       uintptr
+	copyGroup, fillGroup  uintptr
 	standalone            bool
 }
 
@@ -45,6 +46,8 @@ func (r *RoutedQ4) loadKudaLooped() error {
 		{"eos_f32_matvec", &k.f32},
 		{"eos_rms4_grouped", &k.rms4Group},
 		{"eos_rms4", &k.rms4},
+		{"eos_copy_words_grouped", &k.copyGroup},
+		{"eos_fill_words_grouped", &k.fillGroup},
 	} {
 		if err := routedCUDAError(f.name, r.d.function(f.fn, k.module, f.name)); err != nil {
 			return errors.Join(err, routedCUDAError("unload partial Kuda module", r.d.unload(k.module)))
