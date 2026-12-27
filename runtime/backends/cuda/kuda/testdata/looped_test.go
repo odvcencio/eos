@@ -232,3 +232,22 @@ func TestBF16LowRankProjection(t *testing.T) {
 		}
 	}
 }
+
+// A rounded multiply followed by add gives zero here. The routed CUDA
+// kernel keeps the exact product until the addition.
+func TestExpertMix(t *testing.T) {
+	experts := []float32{-1, 2, 1 + 0x1p-23, 0}
+	coeff := []float32{1, 1 - 0x1p-23}
+	residual := []float32{0, 1}
+	state := []float32{0, 4, 31}
+	out := []float32{0, 0, 33}
+	EosMoeSconv2Add(experts, coeff, []Taps2{{1, 1}, {1, 1}}, state[:2], residual, out[:2], 0.5)
+	if !slices.Equal(state, []float32{-0x1p-46, 2, 31}) || !slices.Equal(out, []float32{-0x1p-46, 5, 33}) {
+		t.Fatalf("two taps: state=%v outputs=%v", state, out)
+	}
+	h := []History3{{1, 2, 3}, {2, 3, 4}}
+	EosMoeSconv4Add(experts, coeff, []Taps4{{1, 1, 1, 1}, {1, 1, 1, 1}}, h, residual, out[:2], 0.5)
+	if !slices.Equal(h, []History3{{2, 3, -0x1p-46}, {3, 4, 2}}) || !slices.Equal(out, []float32{3, 7.5, 33}) {
+		t.Fatalf("four taps: state=%v outputs=%v", h, out)
+	}
+}

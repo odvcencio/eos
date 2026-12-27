@@ -381,3 +381,36 @@ func lora_output_bf16(b: []u16, tmp: []f32, out: []mut f32, scale: f32) {
         out[row] = out[row] + scale * sum
     }
 }
+
+// One thread preserves expert order. The CUDA reference uses an explicit
+// fused multiply-add for each expert, then separately rounded convolution.
+@export("eos_moe_sconv2_add")
+func moe_sconv2_add(experts: []f32, coeff: []f32, taps: []Taps2, state: []mut f32, residual: []f32, out: []mut f32, scale: f32) {
+    par for i in 0..out.len {
+        var v: f32 = 0.0f32
+        for j in 0..coeff.len {
+            v = math.fma(experts[j * out.len + i], coeff[j], v)
+        }
+        let conv = taps[i].earlier * state[i] + taps[i].current * v
+        out[i] = residual[i] + (conv + v) * scale
+        state[i] = v
+    }
+}
+
+@export("eos_moe_sconv4_add")
+func moe_sconv4_add(experts: []f32, coeff: []f32, taps: []Taps4, state: []mut History3, residual: []f32, out: []mut f32, scale: f32) {
+    par for i in 0..out.len {
+        var v: f32 = 0.0f32
+        for j in 0..coeff.len {
+            v = math.fma(experts[j * out.len + i], coeff[j], v)
+        }
+        let recent = state[i].third
+        let middle = state[i].second
+        let early = taps[i].first * state[i].first + taps[i].second * middle
+        let conv = early + taps[i].third * recent + taps[i].current * v
+        out[i] = residual[i] + (conv + v) * scale
+        state[i].first = middle
+        state[i].second = recent
+        state[i].third = v
+    }
+}

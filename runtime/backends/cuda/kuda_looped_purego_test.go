@@ -78,6 +78,7 @@ func TestKudaLoopedModule(t *testing.T) {
 			"eos_kv_static4_rows_grouped": 18, "eos_advance": 19, "eos_router_bias_grouped": 20,
 			"eos_lora_input_block_grouped": 21, "eos_lora_output_grouped": 22,
 			"eos_lora_input_bf16_block_grouped": 23, "eos_lora_output_bf16_grouped": 24,
+			"eos_moe_sconv2_add": 25, "eos_moe_sconv4_add": 26,
 		}[name]
 		return 0
 	}
@@ -91,7 +92,7 @@ func TestKudaLoopedModule(t *testing.T) {
 	}
 	want := kudaLooped{
 		enabled: true, standalone: true, module: 42,
-		sconv2: 2, sconv4: 4, adamW: 5, q4Group: 6, q4: 7, f32: 8,
+		sconv2: 2, sconv4: 4, adamW: 5, mix2: 25, mix4: 26, q4Group: 6, q4: 7, f32: 8,
 		rms4Group: 9, rms4: 10, copyGroup: 11, fillGroup: 12, f32Group: 13, kv: kudaKVKernels{14, 15, 16, 17, 18}, advance: 19, biasGroup: 20,
 		loraF32: kudaLoRAKernels{21, 22}, loraBF16: kudaLoRAKernels{23, 24},
 	}
@@ -326,8 +327,8 @@ func TestKudaCUDALoopedParity(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := kd.DecodeGreedyLoopedTokenGPU(row, 2)
-		if err != nil || got != want || !kd.r.Stats().KudaSConv || !kd.r.Stats().KudaGroupedQ4 || !kd.r.Stats().KudaGroupedRMS || !kd.r.Stats().KudaGroupedF32 || !kd.r.Stats().KudaKV {
-			t.Fatalf("greedy step %d: got %d, want %d, SConv=%t, grouped=%t, rms=%t, controls=%t, kv=%t, err=%v", step, got, want, kd.r.Stats().KudaSConv, kd.r.Stats().KudaGroupedQ4, kd.r.Stats().KudaGroupedRMS, kd.r.Stats().KudaGroupedF32, kd.r.Stats().KudaKV, err)
+		if err != nil || got != want || !kd.r.Stats().KudaSConv || !kd.r.Stats().KudaGroupedQ4 || !kd.r.Stats().KudaGroupedRMS || !kd.r.Stats().KudaGroupedF32 || !kd.r.Stats().KudaKV || !kd.r.Stats().KudaExpertMix {
+			t.Fatalf("greedy step %d: got %d, want %d, SConv=%t, grouped=%t, rms=%t, controls=%t, kv=%t, mix=%t, err=%v", step, got, want, kd.r.Stats().KudaSConv, kd.r.Stats().KudaGroupedQ4, kd.r.Stats().KudaGroupedRMS, kd.r.Stats().KudaGroupedF32, kd.r.Stats().KudaKV, kd.r.Stats().KudaExpertMix, err)
 		}
 		ld := kd.loopedDevice()
 		if os.Getenv("EOS_LOOPED_NO_GRAPH") == "1" {

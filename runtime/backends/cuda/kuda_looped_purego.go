@@ -20,6 +20,7 @@ type kudaLooped struct {
 	enabled                       bool
 	module                        uintptr
 	sconv2, sconv4, adamW         uintptr
+	mix2, mix4                    uintptr
 	q4Group, q4, f32Group, f32    uintptr
 	rms4Group, rms4               uintptr
 	copyGroup, fillGroup, advance uintptr
@@ -43,6 +44,8 @@ func (r *RoutedQ4) loadKudaLooped() error {
 	}{
 		{"eos_sconv2_add", &k.sconv2},
 		{"eos_sconv4_add", &k.sconv4},
+		{"eos_moe_sconv2_add", &k.mix2},
+		{"eos_moe_sconv4_add", &k.mix4},
 		{"eos_adamw", &k.adamW},
 		{"eos_q4_matvec_grouped", &k.q4Group},
 		{"eos_q4_matvec", &k.q4},

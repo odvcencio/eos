@@ -14,6 +14,7 @@ type RoutedQ4Stats struct {
 	KudaCounters    bool   `json:"kuda_counters,omitempty"`
 	KudaCheckpoint  bool   `json:"kuda_checkpoint,omitempty"`
 	KudaSConv       bool   `json:"kuda_sconv,omitempty"`
+	KudaExpertMix   bool   `json:"kuda_expert_mix,omitempty"`
 	KudaAdamW       bool   `json:"kuda_adamw,omitempty"`
 	KudaAdamWPacks  uint64 `json:"kuda_adamw_packs,omitempty"`
 	KudaGroupedRMS  bool   `json:"kuda_grouped_rms,omitempty"`
