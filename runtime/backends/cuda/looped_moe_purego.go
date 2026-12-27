@@ -2099,16 +2099,25 @@ func (ld *residentLoopedDevice) uploadLoopedCountersLocked() error {
 	return nil
 }
 
+// A Theseus draft skips physical layers on the first pass only.
+func loopedSkipFirstPass(skipMask uint64, layer int) bool {
+	return skipMask != 0 && layer < 64 && skipMask&(1<<uint(layer)) != 0
+}
+
 // advanceHostCountersLocked mirrors one token executed with device
 // counters into host state: every logical slot visited by this pass
 // records ringPos[visit%maxLen] = pos and increments visit, then pos
 // increments. The device counters were advanced by the kernels
 // themselves (KV store plus inc-slot-visit), so the two stay in sync.
-func (ld *residentLoopedDevice) advanceHostCountersLocked(maxPass int) {
+func (ld *residentLoopedDevice) advanceHostCountersLocked(maxPass int, skipMask uint64) {
 	if maxPass < 1 {
 		maxPass = 1
 	}
-	visitSlot := func(slotIdx int) {
+	visitSlot := func(layer, pass int) {
+		if pass == 0 && loopedSkipFirstPass(skipMask, layer) {
+			return
+		}
+		slotIdx := loopedLogicalSlot(layer, pass, ld.loopStart, ld.loopEnd, ld.passes)
 		if slotIdx < 0 || slotIdx >= len(ld.slots) {
 			return
 		}
@@ -2120,15 +2129,15 @@ func (ld *residentLoopedDevice) advanceHostCountersLocked(maxPass int) {
 		s.visit++
 	}
 	for l := 0; l < ld.loopStart; l++ {
-		visitSlot(loopedLogicalSlot(l, 0, ld.loopStart, ld.loopEnd, ld.passes))
+		visitSlot(l, 0)
 	}
 	for pass := 0; pass < maxPass; pass++ {
 		for l := ld.loopStart; l < ld.loopEnd; l++ {
-			visitSlot(loopedLogicalSlot(l, pass, ld.loopStart, ld.loopEnd, ld.passes))
+			visitSlot(l, pass)
 		}
 	}
 	for l := ld.loopEnd; l < ld.numLayers; l++ {
-		visitSlot(loopedLogicalSlot(l, 0, ld.loopStart, ld.loopEnd, ld.passes))
+		visitSlot(l, 0)
 	}
 	ld.pos++
 	ld.blockCount = 0
@@ -2248,7 +2257,7 @@ func (ld *residentLoopedDevice) forwardLoopedBodyLockedWithSkip(effectivePasses 
 		return err
 	}
 	for l := 0; l < ld.loopStart; l++ {
-		if skipMask != 0 && l < 64 && (skipMask&(1<<uint(l))) != 0 {
+		if loopedSkipFirstPass(skipMask, l) {
 			continue
 		}
 		if err := ld.forwardLayerGPU(l, 0, 0, false); err != nil {
@@ -2260,7 +2269,7 @@ func (ld *residentLoopedDevice) forwardLoopedBodyLockedWithSkip(effectivePasses 
 	}
 	preLoopBlocks := ld.blockCount
 	for l := ld.loopStart; l < ld.loopEnd; l++ {
-		if skipMask != 0 && l < 64 && (skipMask&(1<<uint(l))) != 0 {
+		if loopedSkipFirstPass(skipMask, l) {
 			continue
 		}
 		if err := ld.forwardLayerGPU(l, 0, 0, false); err != nil {
@@ -2288,7 +2297,7 @@ func (ld *residentLoopedDevice) forwardLoopedBodyLockedWithSkip(effectivePasses 
 		}
 	}
 	for l := ld.loopEnd; l < ld.numLayers; l++ {
-		if skipMask != 0 && l < 64 && (skipMask&(1<<uint(l))) != 0 {
+		if loopedSkipFirstPass(skipMask, l) {
 			continue
 		}
 		if err := ld.forwardLayerGPU(l, 0, 0, false); err != nil {
@@ -3002,7 +3011,7 @@ func (m *ResidentExperts) DecodeTopKLoopedTokenGPU(embedRow []float32, maxPass i
 			return backend.LoopedTopKResult{}, err
 		}
 		if handled {
-			ld.advanceHostCountersLocked(effectivePasses)
+			ld.advanceHostCountersLocked(effectivePasses, 0)
 			res, err := ld.downloadLoopedTopKLocked(vocabRows)
 			if err != nil {
 				return backend.LoopedTopKResult{}, err
@@ -3024,7 +3033,7 @@ func (m *ResidentExperts) DecodeTopKLoopedTokenGPU(embedRow []float32, maxPass i
 			return backend.LoopedTopKResult{}, err
 		}
 		if ld.devCountersActive() {
-			ld.advanceHostCountersLocked(effectivePasses)
+			ld.advanceHostCountersLocked(effectivePasses, 0)
 		} else {
 			ld.pos++
 		}
@@ -3053,7 +3062,7 @@ func (m *ResidentExperts) DecodeTopKLoopedTokenGPU(embedRow []float32, maxPass i
 		return backend.LoopedTopKResult{}, err
 	}
 	if ld.devCountersActive() {
-		ld.advanceHostCountersLocked(effectivePasses)
+		ld.advanceHostCountersLocked(effectivePasses, 0)
 	} else {
 		ld.pos++
 	}
@@ -3235,7 +3244,7 @@ func (m *ResidentExperts) loopedGraphRows(embedRows [][]float32, maxPass int, pr
 			// Mirror the device-advanced counters into host state,
 			// once per prefill token.
 			for range embedRows {
-				ld.advanceHostCountersLocked(effectivePasses)
+				ld.advanceHostCountersLocked(effectivePasses, 0)
 			}
 			return nil
 		})
@@ -3293,7 +3302,7 @@ func (m *ResidentExperts) forwardLoopedTokenInternalSkip(embedRow []float32, com
 			return 0, gerr
 		}
 		if handled {
-			ld.advanceHostCountersLocked(effectivePasses)
+			ld.advanceHostCountersLocked(effectivePasses, 0)
 			if bodyOnly {
 				return 0, nil
 			}
@@ -3329,7 +3338,7 @@ func (m *ResidentExperts) forwardLoopedTokenInternalSkip(embedRow []float32, com
 		return 0, err
 	}
 	if ld.devCountersActive() {
-		ld.advanceHostCountersLocked(effectivePasses)
+		ld.advanceHostCountersLocked(effectivePasses, skipMask)
 	}
 	if bodyOnly {
 		if !ld.devCountersActive() {

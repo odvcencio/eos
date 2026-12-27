@@ -451,6 +451,28 @@ func BenchmarkLoopedCUDAActivationTrace(b *testing.B) {
 	}
 }
 
+func TestLoopedDraftCounters(t *testing.T) {
+	// Layers 1 and 2 form the three-pass loop. The draft stops after two
+	// passes, skipping layers 0, 1 and 3 on pass zero.
+	ld := &residentLoopedDevice{pos: 9, numLayers: 4, loopStart: 1, loopEnd: 3, passes: 3, slots: make([]loopedSlotDev, 8)}
+	for i := range ld.slots {
+		ld.slots[i] = loopedSlotDev{visit: 5, maxLen: 2, ringPos: []int32{7, 6}}
+	}
+	ld.advanceHostCountersLocked(2, 1<<0|1<<1|1<<3)
+	if ld.pos != 10 {
+		t.Fatalf("position=%d", ld.pos)
+	}
+	for i, s := range ld.slots {
+		visit, tail := 5, int32(6)
+		if i == 2 || i == 3 || i == 4 {
+			visit, tail = 6, 9
+		}
+		if s.visit != visit || !slices.Equal(s.ringPos, []int32{7, tail}) {
+			t.Fatalf("slot %d visit=%d ring=%v, want visit=%d ring=[7 %d]", i, s.visit, s.ringPos, visit, tail)
+		}
+	}
+}
+
 func TestLoopedCUDATheseusSkipLayersParity(t *testing.T) {
 	m := newLoopedTestGPU(t, "q4", 32, 2)
 	makeRow := func(tok int) []float32 {
@@ -491,6 +513,8 @@ func TestLoopedCUDATheseusSkipLayersParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A rewind would mask host increments on layers the draft never visited.
+	checkLoopedDevicePositions(t, m)
 	if err := m.RestoreLoopedStateGPU(snap); err != nil {
 		t.Fatal(err)
 	}
