@@ -16,14 +16,14 @@ var kudaLoopedPTX []byte
 // The workspace owns one module, shared by training and inference. Resolve
 // functions before graph capture so replay never depends on a lazy lookup.
 type kudaLooped struct {
-	kv                         kudaKVKernels
-	enabled                    bool
-	module                     uintptr
-	sconv2, sconv4, adamW      uintptr
-	q4Group, q4, f32Group, f32 uintptr
-	rms4Group, rms4            uintptr
-	copyGroup, fillGroup       uintptr
-	standalone                 bool
+	kv                            kudaKVKernels
+	enabled                       bool
+	module                        uintptr
+	sconv2, sconv4, adamW         uintptr
+	q4Group, q4, f32Group, f32    uintptr
+	rms4Group, rms4               uintptr
+	copyGroup, fillGroup, advance uintptr
+	standalone                    bool
 }
 
 // Callers hold r.mu with the workspace's CUDA context current.
@@ -50,6 +50,7 @@ func (r *RoutedQ4) loadKudaLooped() error {
 		{"eos_rms4", &k.rms4},
 		{"eos_copy_words_grouped", &k.copyGroup},
 		{"eos_fill_words_grouped", &k.fillGroup},
+		{"eos_advance", &k.advance},
 		{"eos_kv_dynamic1_rows_grouped", &k.kv.dynamic1},
 		{"eos_kv_dynamic2_rows_grouped", &k.kv.dynamic2},
 		{"eos_kv_dynamic4_rows_grouped", &k.kv.dynamic4},

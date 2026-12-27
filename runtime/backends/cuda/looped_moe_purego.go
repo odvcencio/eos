@@ -1764,13 +1764,23 @@ func (ld *residentLoopedDevice) launchKVStoreQ4Dev(slot *loopedSlotDev, k, v uin
 	return r.gpuLaunch(ld.kKVStoreQ4Dev, slot.kvHeads, 1, 256, unsafe.Pointer(&k), unsafe.Pointer(&v), unsafe.Pointer(&kc), unsafe.Pointer(&vc), unsafe.Pointer(&ks), unsafe.Pointer(&vs), unsafe.Pointer(&pc), unsafe.Pointer(&kd), unsafe.Pointer(&kh), unsafe.Pointer(&hd), unsafe.Pointer(&ml), unsafe.Pointer(&posPtr), unsafe.Pointer(&visitPtr))
 }
 
-// launchIncSlotVisit increments the device visit counter. It is enqueued
-// immediately after the KV store and before attention so attention sees
-// the entry stored for the current token.
-func (ld *residentLoopedDevice) launchIncSlotVisit(slot *loopedSlotDev) error {
+// The Kuda module is fixed for the lifetime of a workspace, including
+// all graphs captured for it. Native bodies advance only the slot visits.
+func (ld *residentLoopedDevice) kudaAdvancesPosition() bool {
+	return ld.devCountersActive() && ld.model.r.kuda.advance != 0
+}
+
+func (ld *residentLoopedDevice) incrementLoopedCounter(ptr uint64) error {
 	r := ld.model.r
-	visitPtr := slot.visitDev
-	return r.gpuLaunch(ld.kIncSlotVisit, 1, 1, 1, unsafe.Pointer(&visitPtr))
+	if r.kuda.advance == 0 {
+		return r.gpuLaunch(ld.kIncSlotVisit, 1, 1, 1, unsafe.Pointer(&ptr))
+	}
+	n := uint32(1)
+	if err := r.gpuLaunch(r.kuda.advance, 1, 1, 1, unsafe.Pointer(&ptr), unsafe.Pointer(&n)); err != nil {
+		return err
+	}
+	r.stats.KudaAdvance = true
+	return nil
 }
 
 func (ld *residentLoopedDevice) launchStaticSConv(x, w, state, dst uint64, channels, kernel int) error {
@@ -2109,15 +2119,28 @@ func (ld *residentLoopedDevice) msgGateFor(layerIdx, ctrlIdx int, layer *loopedL
 		dstPtr, hidden, gateCols)
 }
 
-// syncLoopedDevCountersLocked uploads embedRow, the device token
-// position, and (only when host counters moved without the device, e.g.
-// after a traced token) the per-slot visit counters. The caller must
-// hold r.mu and a current CUDA context, and must not be capturing.
+// Outside graph capture, with the workspace lock and context held.
 func (ld *residentLoopedDevice) syncLoopedDevCountersLocked(embedRow []float32) error {
-	if err := ld.uploadLoopedCountersLocked(); err != nil {
+	if err := ld.beginLoopedCountersLocked(); err != nil {
 		return err
 	}
 	return ld.uploadF32(ld.embedBuf, embedRow)
+}
+
+// Kuda advances position in every device body. Skip the per-token
+// position upload when both mirrors agree. Until the host commits the
+// token, a failed launch or capture fallback must resync before retry.
+func (ld *residentLoopedDevice) beginLoopedCountersLocked() error {
+	if !ld.kudaAdvancesPosition() {
+		return ld.uploadLoopedCountersLocked()
+	}
+	if ld.countersDirty {
+		if err := ld.uploadLoopedCountersLocked(); err != nil {
+			return err
+		}
+	}
+	ld.countersDirty = true
+	return nil
 }
 
 // The caller holds the workspace lock with a current context outside
@@ -2159,8 +2182,7 @@ func loopedSkipFirstPass(skipMask uint64, layer int) bool {
 // advanceHostCountersLocked mirrors one token executed with device
 // counters into host state: every logical slot visited by this pass
 // records ringPos[visit%maxLen] = pos and increments visit, then pos
-// increments. The device counters were advanced by the kernels
-// themselves (KV store plus inc-slot-visit), so the two stay in sync.
+// increments. Kuda advances the device position after the last layer.
 func (ld *residentLoopedDevice) advanceHostCountersLocked(maxPass int, skipMask uint64) {
 	if maxPass < 1 {
 		maxPass = 1
@@ -2192,6 +2214,7 @@ func (ld *residentLoopedDevice) advanceHostCountersLocked(maxPass int, skipMask 
 		visitSlot(l, 0)
 	}
 	ld.pos++
+	ld.countersDirty = false
 	ld.blockCount = 0
 }
 
@@ -2355,6 +2378,11 @@ func (ld *residentLoopedDevice) forwardLoopedBodyLockedWithSkip(effectivePasses 
 		if err := ld.forwardLayerGPU(l, 0, 0, false); err != nil {
 			return err
 		}
+	}
+	// All layers consumed this position. Keep this increment in the
+	// body shared by direct decode, graph replay, prefill and verification.
+	if ld.kudaAdvancesPosition() {
+		return ld.incrementLoopedCounter(ld.posDev)
 	}
 	return nil
 }
@@ -2683,7 +2711,7 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 		}
 		// Increment before attention (enqueued below) so this token's
 		// entry is inside the attention limit.
-		if err := ld.launchIncSlotVisit(slot); err != nil {
+		if err := ld.incrementLoopedCounter(slot.visitDev); err != nil {
 			return err
 		}
 	} else {
@@ -3219,11 +3247,8 @@ func (m *ResidentExperts) loopedGraphRows(embedRows [][]float32, maxPass int, pr
 			if err := ld.uploadF32(ld.prefillEmbeds, flat); err != nil {
 				return err
 			}
-			// Upload the initial device position once. The body graph
-			// advances per-slot visit counters but not posDev, so the
-			// loop below increments posDev after each bodyExec and
-			// token t sees pos = ld.pos + t.
-			if err := ld.uploadLoopedCountersLocked(); err != nil {
+			// The same body graph also serves single-token prefill.
+			if err := ld.beginLoopedCountersLocked(); err != nil {
 				return err
 			}
 			// copyBytes uses copyAsync on r.launchStream and gpuLaunch
@@ -3245,8 +3270,10 @@ func (m *ResidentExperts) loopedGraphRows(embedRows [][]float32, maxPass int, pr
 						return err
 					}
 				}
-				if err := r.gpuLaunch(ld.kIncSlotVisit, 1, 1, 1, unsafe.Pointer(&ld.posDev)); err != nil {
-					return err
+				if !ld.kudaAdvancesPosition() {
+					if err := ld.incrementLoopedCounter(ld.posDev); err != nil {
+						return err
+					}
 				}
 			}
 			if predictions != nil {

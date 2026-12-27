@@ -305,3 +305,10 @@ func kv_static4(x: []f32, taps: []Taps4, state: []mut History3, out: []mut f32, 
         state[i].third = x[i]
     }
 }
+
+@export("eos_advance")
+func advance(counter: []mut u32) {
+    par for i in 0..counter.len {
+        counter[i] = counter[i] + 1u32
+    }
+}
