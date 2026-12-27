@@ -115,13 +115,18 @@ func TestKudaCUDARMS(t *testing.T) {
 				}
 			}
 			for _, grouped := range []bool{false, true} {
+				r.stats.KudaRMS, r.stats.KudaGroupedRMS = false, false
 				for i := range 3 {
 					if err := ld.uploadF32(f.y[i], kudaValues(n+1, 7+i)); err != nil {
 						return err
 					}
 					if !grouped {
+						r.stats.KudaRMS = false
 						if err := ld.rmsWeighted(f.x[i], f.w[i], f.y[i], n); err != nil {
 							return err
+						}
+						if !r.stats.KudaRMS {
+							return fmt.Errorf("n=%d job=%d fell back to native RMS", n, i)
 						}
 					}
 				}
@@ -129,6 +134,9 @@ func TestKudaCUDARMS(t *testing.T) {
 					if err := ld.rmsAttentionInputs(f.x, f.w, f.y); err != nil {
 						return err
 					}
+				}
+				if r.stats.KudaGroupedRMS != grouped || r.stats.KudaRMS == grouped {
+					return fmt.Errorf("n=%d grouped=%t selected single=%t group=%t", n, grouped, r.stats.KudaRMS, r.stats.KudaGroupedRMS)
 				}
 				for i := range 3 {
 					got, err := ld.downloadF32(n+1, f.y[i])
@@ -148,9 +156,6 @@ func TestKudaCUDARMS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := r.Stats(); !s.KudaGroupedRMS || !s.KudaRMS {
-		t.Fatal("RMS kernel not exercised")
-	}
 }
 
 func BenchmarkKudaCUDAGroupedRMS(b *testing.B) {
@@ -163,9 +168,7 @@ func BenchmarkKudaCUDAGroupedRMS(b *testing.B) {
 				if graph && m.r.decodeGraphs == nil {
 					b.Skip("CUDA graphs unavailable")
 				}
-				if (m.r.kuda.rms4Group != 0) != grouped {
-					b.Fatal("unexpected RMS selection")
-				}
+				m.r.stats.KudaGroupedRMS, m.r.stats.KudaRMS = false, false
 				err := m.r.withContext(func() error {
 					ld := &residentLoopedDevice{model: m, hidden: n, eps: 1e-5, kRMS: m.loopedDevice().kRMS}
 					f, err := newRMSFixture(ld, n, false)
@@ -176,6 +179,9 @@ func BenchmarkKudaCUDAGroupedRMS(b *testing.B) {
 				})
 				if err != nil {
 					b.Fatal(err)
+				}
+				if s := m.r.Stats(); s.KudaGroupedRMS != grouped || s.KudaRMS {
+					b.Fatalf("unexpected RMS dispatch single=%t group=%t", s.KudaRMS, s.KudaGroupedRMS)
 				}
 			})
 		}
