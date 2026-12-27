@@ -196,3 +196,20 @@ func TestRouterBias(t *testing.T) {
 		}
 	}
 }
+
+func TestLowRankProjection(t *testing.T) {
+	tmp := []float32{0, 0, 31}
+	EosLoraInput([]float32{1, 2, 3, 4, 5, 6}, []float32{1, -1, 2}, tmp[:2])
+	if !slices.Equal(tmp, []float32{5, 11, 31}) {
+		t.Fatalf("input product %v", tmp)
+	}
+	out := []float32{1, 2, 3, 33}
+	EosLoraOutput([]float32{1, 1, -1, 1, 1, -1}, tmp[:2], out[:3], 0.5)
+	if !slices.Equal(out, []float32{9, 5, 0, 33}) {
+		t.Fatalf("output product %v", out)
+	}
+	EosLoraOutput([]float32{1 << 25, -1 << 25, 1}, []float32{1, 1, 1}, out[:1], 1)
+	if out[0] != 10 {
+		t.Fatalf("rank order: %v", out)
+	}
+}

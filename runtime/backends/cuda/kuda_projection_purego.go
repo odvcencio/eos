@@ -30,8 +30,8 @@ func kudaQ4Args(weight, x, dst uint64, rows, cols int) (kudaQ4Projection, bool) 
 }
 
 // The five base projections read normalized inputs and write distinct
-// scratch buffers. Leave adapter updates, clipping, convolution and cache
-// operations in their original order. Missing or float projections keep
+// scratch buffers. These flags also tell the adapter which outputs are
+// ready to update as a group. Missing or float projections keep
 // their normal dispatch, including zero fill for missing weights.
 type kudaAttentionResults struct{ q, k, v, gate, rel bool }
 

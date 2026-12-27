@@ -399,6 +399,7 @@ type residentLoopedDevice struct {
 	msgsAll       uint64
 
 	loraTmp, argmaxPartVals, argmaxPartIdxs uint64
+	loraSlots                               int
 
 	rawBuf, tmpBuf        uint64
 	qIn, kIn, vIn         uint64
@@ -1463,11 +1464,16 @@ func (ld *residentLoopedDevice) ensureScratchLocked() error {
 		return err
 	}
 	if ld.loraTmp == 0 {
-		p, err := ld.allocBytes(256 * 4)
+		slots := 1
+		if ld.model.r.kuda.loraInput != 0 {
+			slots = kudaLoRAProjections
+		}
+		p, err := ld.allocBytes(slots * kudaLoRAMaxRank * 4)
 		if err != nil {
 			return err
 		}
 		ld.loraTmp = p
+		ld.loraSlots = slots
 	}
 	if ld.argmaxPartVals == 0 {
 		p, err := ld.allocBytes(128 * 4)
@@ -1538,6 +1544,11 @@ func (ld *residentLoopedDevice) launchF32Matvec(weight, x, dst uint64, rows, col
 
 func (ld *residentLoopedDevice) launchLoRA(x, a, b, dst uint64, inDim, outDim, rank int, scale float32, isBF16 bool) error {
 	r := ld.model.r
+	if !isBF16 && r.kuda.standalone {
+		if used, err := ld.kudaSingleLoRA(x, a, b, dst, inDim, outDim, rank, scale); used {
+			return err
+		}
+	}
 	ib, ob, rk, sc := int32(inDim), int32(outDim), int32(rank), scale
 	var bf int32
 	if isBF16 {
@@ -2512,13 +2523,19 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err != nil {
 		return err
 	}
+	adapted, err := ld.kudaAdaptAttention(l, layer, inputs, grouped)
+	if err != nil {
+		return err
+	}
 	if !grouped.q {
 		if err := ld.projMatVec(layer.wq, inputs.q, ld.qBuf); err != nil {
 			return err
 		}
 	}
-	if err := ld.applyLoRA(l, backend.MoETargetAttnQ, inputs.q, ld.qBuf, hidden, layer.heads*layer.headDim); err != nil {
-		return err
+	if !adapted.q {
+		if err := ld.applyLoRA(l, backend.MoETargetAttnQ, inputs.q, ld.qBuf, hidden, layer.heads*layer.headDim); err != nil {
+			return err
+		}
 	}
 	if useDev {
 		if err := ld.launchL2ClipDev(ld.qBuf, layer.heads, layer.headDim, layer.qkClip, layer.qL2Scale, layer.sliding, layer.logFloor, layer.logFloorAlpha); err != nil {
@@ -2538,8 +2555,10 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			return err
 		}
 	}
-	if err := ld.applyLoRA(l, backend.MoETargetAttnK, inputs.k, ld.kProj, hidden, kvDim); err != nil {
-		return err
+	if !adapted.k {
+		if err := ld.applyLoRA(l, backend.MoETargetAttnK, inputs.k, ld.kProj, hidden, kvDim); err != nil {
+			return err
+		}
 	}
 	if out != nil && captureFull && captureAttn && slot.histS > 0 {
 		if err := copies.save(&out.PreKConv, kvDim*slot.histS, slot.kConv); err != nil {
@@ -2551,8 +2570,10 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			return err
 		}
 	}
-	if err := ld.applyLoRA(l, backend.MoETargetAttnV, inputs.v, ld.vProj, hidden, kvDim); err != nil {
-		return err
+	if !adapted.v {
+		if err := ld.applyLoRA(l, backend.MoETargetAttnV, inputs.v, ld.vProj, hidden, kvDim); err != nil {
+			return err
+		}
 	}
 	if out != nil && captureFull && captureAttn && slot.histS > 0 {
 		if err := copies.save(&out.PreVConv, kvDim*slot.histS, slot.vConv); err != nil {
@@ -2639,8 +2660,10 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			return err
 		}
 	}
-	if err := ld.applyLoRA(l, backend.MoETargetAttnGate, inputs.q, ld.gateBuf, hidden, layer.heads*layer.headDim); err != nil {
-		return err
+	if !adapted.gate {
+		if err := ld.applyLoRA(l, backend.MoETargetAttnGate, inputs.q, ld.gateBuf, hidden, layer.heads*layer.headDim); err != nil {
+			return err
+		}
 	}
 	if layer.dRel > 0 {
 		if !grouped.rel {
