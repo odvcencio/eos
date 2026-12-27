@@ -89,6 +89,7 @@ func testLoopedCUDAVerifyBlock(t *testing.T, kuda bool) {
 				if m.loopedDevice().pos != seq.pos || !bytes.Equal(initial, snapshot()) {
 					t.Fatalf("inexact rewind at %d", seq.pos)
 				}
+				checkLoopedDevicePositions(t, m)
 				if err := rewind(); err == nil {
 					t.Fatal("reused an expired verifier checkpoint")
 				}
@@ -97,6 +98,7 @@ func testLoopedCUDAVerifyBlock(t *testing.T, kuda bool) {
 				if err := restore(); err != nil || !bytes.Equal(initial, snapshot()) {
 					t.Fatalf("outer checkpoint changed at %d: %v", seq.pos, err)
 				}
+				checkLoopedDevicePositions(t, m)
 			}
 			t.Setenv("EOS_LOOPED_NO_GRAPH", "1")
 			before := snapshot()

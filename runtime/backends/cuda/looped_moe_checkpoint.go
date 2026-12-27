@@ -56,10 +56,9 @@ func (m *ResidentExperts) checkpointLoopedStateLocked(steps int, draft bool) (fu
 	for i := range ld.slots {
 		s := &ld.slots[i]
 		visits[i] = s.visit
-		add(s.kConv, s.kvDim*s.histS*4)
-		add(s.vConv, s.kvDim*s.histS*4)
-		add(s.postAttnConv, ld.hidden*s.histC*4)
-		add(s.postMLPConv, ld.hidden*s.histC*4)
+		for _, part := range ld.convBuffers(s) {
+			add(part.ptr, part.floats*4)
+		}
 		for first, end := range loopedkv.Overwrites(s.visit, s.maxLen, steps) {
 			positions = append(positions, loopedBranchPositions{i, first, slices.Clone(s.ringPos[first:end])})
 			rowBytes := 4 * s.kvDim

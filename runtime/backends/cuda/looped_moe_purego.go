@@ -913,17 +913,27 @@ func (ld *residentLoopedDevice) zeroSlotKV(s *loopedSlotDev) error {
 	return ld.fillWords(s.posCache, 0xffffffff, s.maxLen)
 }
 
+// Snapshot, checkpoint and reset must agree on the order and extent of
+// each recurrent buffer, including layers without convolution history.
+type loopedConvBuffer struct {
+	ptr    uint64
+	floats int
+}
+
+func (ld *residentLoopedDevice) convBuffers(s *loopedSlotDev) [4]loopedConvBuffer {
+	return [4]loopedConvBuffer{
+		{s.kConv, s.kvDim * s.histS}, {s.vConv, s.kvDim * s.histS},
+		{s.postAttnConv, ld.hidden * s.histC}, {s.postMLPConv, ld.hidden * s.histC},
+	}
+}
+
 func (ld *residentLoopedDevice) zeroSlotConv(s *loopedSlotDev) error {
-	if err := ld.zeroWords(s.kConv, s.kvDim*s.histS); err != nil {
-		return err
+	for _, part := range ld.convBuffers(s) {
+		if err := ld.zeroWords(part.ptr, part.floats); err != nil {
+			return err
+		}
 	}
-	if err := ld.zeroWords(s.vConv, s.kvDim*s.histS); err != nil {
-		return err
-	}
-	if err := ld.zeroWords(s.postAttnConv, ld.hidden*s.histC); err != nil {
-		return err
-	}
-	return ld.zeroWords(s.postMLPConv, ld.hidden*s.histC)
+	return nil
 }
 
 // Loads one dense looped layer.
@@ -2896,39 +2906,7 @@ func (m *ResidentExperts) ResetLoopedStateGPU() error {
 	if r.lib == 0 {
 		return fmt.Errorf("resident CUDA workspace is closed")
 	}
-	err := r.withContext(func() error {
-		if ld.posDev != 0 {
-			if err := ld.zeroWords(ld.posDev, 1); err != nil {
-				return err
-			}
-		}
-		for i := range ld.slots {
-			slot := &ld.slots[i]
-			if slot.visitDev != 0 {
-				if err := ld.zeroWords(slot.visitDev, 1); err != nil {
-					return err
-				}
-			}
-			if slot.maxLen <= 0 {
-				continue
-			}
-			if err := ld.zeroSlotConv(slot); err != nil {
-				return err
-			}
-			// With device counters, attention is bounded by the device
-			// visit count, so stale KV beyond it is unreachable for device-
-			// counter inference; still clear posCache so inTrace/host-counter
-			// training paths never see stale positions across sequences.
-			if !ld.devCountersActive() {
-				if err := ld.zeroSlotKV(slot); err != nil {
-					return err
-				}
-			} else if err := ld.fillWords(slot.posCache, 0xffffffff, slot.maxLen); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	err := r.withContext(ld.resetLoopedBuffers)
 	if err != nil {
 		return err
 	}
@@ -3627,14 +3605,7 @@ func (m *ResidentExperts) SnapshotLoopedStateGPU() (*backend.LoopedMoEStateSnaps
 		}
 		for i := range ld.slots {
 			s := &ld.slots[i]
-			parts := []struct {
-				ptr    uint64
-				floats int
-			}{
-				{s.kConv, s.kvDim * s.histS}, {s.vConv, s.kvDim * s.histS},
-				{s.postAttnConv, ld.hidden * s.histC}, {s.postMLPConv, ld.hidden * s.histC},
-			}
-			for _, part := range parts {
+			for _, part := range ld.convBuffers(s) {
 				if part.floats <= 0 {
 					continue
 				}
@@ -3801,14 +3772,7 @@ func (m *ResidentExperts) RestoreLoopedStateGPU(snap *backend.LoopedMoEStateSnap
 		coff := convStart
 		for i := range ld.slots {
 			s := &ld.slots[i]
-			parts := []struct {
-				ptr    uint64
-				floats int
-			}{
-				{s.kConv, s.kvDim * s.histS}, {s.vConv, s.kvDim * s.histS},
-				{s.postAttnConv, ld.hidden * s.histC}, {s.postMLPConv, ld.hidden * s.histC},
-			}
-			for _, part := range parts {
+			for _, part := range ld.convBuffers(s) {
 				if part.floats <= 0 {
 					continue
 				}
