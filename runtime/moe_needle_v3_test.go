@@ -953,3 +953,33 @@ func TestLoopedRouterDeltas(t *testing.T) {
 		check(1, []float32{4, 1 << 24})
 	}
 }
+
+func TestLoopedRouterDeltasIgnoreMismatchedWidths(t *testing.T) {
+	for _, bad := range [][]float32{{10}, {10, 20, 30}} {
+		for _, shared := range []bool{true, false} {
+			m := &LoopedMoEDecoder{}
+			state := &LoopedMoEState{scratch: &LoopedMoEScratch{}}
+			projs := []backend.MoELoRAProjection{
+				{Target: backend.MoETargetRouterBias, Layer: -1, OutDim: len(bad), DType: "bias", BiasDelta: bad},
+				{Target: backend.MoETargetRouterBias, Layer: 1, OutDim: 2, DType: "bias", BiasDelta: []float32{0, 1}},
+			}
+			if !shared {
+				projs[0].Layer, projs[1].Layer = 1, -1
+			}
+			if err := m.AttachNeedle(&MoENeedleV3{Weights: backend.MoELoRAWeights{Projections: projs}}); err != nil {
+				t.Fatal(err)
+			}
+			base := []float32{0, 0}
+			want := []float32{0, 1}
+			if got := m.routerBiasForLayer(state, 1, base); !slices.Equal(got, want) {
+				t.Fatalf("bad=%v shared=%t got %v want %v", bad, shared, got, want)
+			}
+			if shared {
+				want = base
+			}
+			if got := m.routerBiasForLayer(state, 0, base); !slices.Equal(got, want) {
+				t.Fatalf("unrelated layer bad=%v shared=%t got %v want %v", bad, shared, got, want)
+			}
+		}
+	}
+}

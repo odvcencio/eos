@@ -181,7 +181,11 @@ func (m *LoopedMoEDecoder) routerBiasForLayer(state *LoopedMoEState, layer int, 
 	}
 	copy(buf, base)
 	for _, delta := range deltas {
-		for i := 0; i < len(base) && i < len(delta); i++ {
+		// CUDA and Metal ignore the whole delta if the expert counts differ.
+		if len(delta) != len(base) {
+			continue
+		}
+		for i := range delta {
 			buf[i] += delta[i]
 		}
 	}
