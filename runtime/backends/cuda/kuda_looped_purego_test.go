@@ -238,12 +238,12 @@ func TestKudaCUDAAdamW(t *testing.T) {
 
 func TestKudaCUDALoopedParity(t *testing.T) {
 	t.Setenv("EOS_KUDA", "1")
-	kd := newLoopedTestGPU(t, "q4", 17, 2)
+	kd := newLoopedTestBlock(t, "q4", 17, 2, 8, 2)
 	if kd.r.kuda.module == 0 {
 		t.Fatal("Kuda module missing")
 	}
 	t.Setenv("EOS_KUDA", "0")
-	ref := newLoopedTestGPU(t, "q4", 17, 2)
+	ref := newLoopedTestBlock(t, "q4", 17, 2, 8, 2)
 	if ref.r.kuda.module != 0 {
 		t.Fatal("Kuda enabled by default")
 	}
@@ -262,6 +262,35 @@ func TestKudaCUDALoopedParity(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Returning full logits takes a direct path. Use greedy decoding to
+	// check capture and reuse before comparing traces inside a block.
+	var exec uintptr
+	for step := range 2 {
+		row := kudaValues(64, step+22)
+		want, err := ref.DecodeGreedyLoopedTokenGPU(row, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := kd.DecodeGreedyLoopedTokenGPU(row, 2)
+		if err != nil || got != want || !kd.r.Stats().KudaSConv {
+			t.Fatalf("greedy step %d: got %d, want %d, Kuda=%t, err=%v", step, got, want, kd.r.Stats().KudaSConv, err)
+		}
+		ld := kd.loopedDevice()
+		if os.Getenv("EOS_LOOPED_NO_GRAPH") == "1" {
+			if len(ld.graphs) != 0 {
+				t.Fatal("graph cached with replay disabled")
+			}
+		} else if ld.devCountersActive() && kd.r.decodeGraphs != nil {
+			cached := ld.graphs[loopedGraphKey{mode: 1, maxPass: 2, activeLoRA: ld.active}]
+			if ld.captureFailed || cached == 0 || step > 0 && cached != exec {
+				t.Fatalf("greedy step %d: captureFailed=%t, graph %d, previous %d", step, ld.captureFailed, cached, exec)
+			}
+			exec = cached
+		}
+	}
+	if exec != 0 {
+		t.Log("reused Kuda greedy decode graph")
 	}
 	for step := range 22 {
 		row := kudaValues(64, step)

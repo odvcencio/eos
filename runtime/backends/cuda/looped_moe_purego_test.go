@@ -141,6 +141,11 @@ func newLoopedTestGPU(t *testing.T, format string, capacity, passes int) *Reside
 
 func newLoopedTestVocab(t testing.TB, format string, capacity, passes, vocabRows int) *ResidentExperts {
 	t.Helper()
+	return newLoopedTestBlock(t, format, capacity, passes, vocabRows, 1)
+}
+
+func newLoopedTestBlock(t testing.TB, format string, capacity, passes, vocabRows, blockSize int) *ResidentExperts {
+	t.Helper()
 	if os.Getenv("EOS_TEST_LOOPED_MOE_CUDA") != "1" {
 		t.Skip("set EOS_TEST_LOOPED_MOE_CUDA=1 on a CUDA device")
 	}
@@ -170,7 +175,7 @@ func newLoopedTestVocab(t testing.TB, format string, capacity, passes, vocabRows
 	}
 	cfg := backend.LoopedModelDeviceConfig{
 		Hidden: hidden, NumLayers: layers, LoopStart: 0, LoopEnd: 1, LoopPasses: passes, MaxContextLen: capacity,
-		AttnResBlockSize: 1, NumExperts: experts, TopK: topK, VocabRows: vocabRows,
+		AttnResBlockSize: blockSize, NumExperts: experts, TopK: topK, VocabRows: vocabRows,
 		RMSNormEps: 1e-6, RouteScale: 1, ScoringFunc: "sigmoid", KVFormat: format,
 		EmbedNorm: ones, FinalNorm: ones, OutputQuery: ones,
 	}
