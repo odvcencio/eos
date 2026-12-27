@@ -12,7 +12,7 @@ import (
 )
 
 func TestKudaProjectionDispatch(t *testing.T) {
-	r := &RoutedQ4{launchStream: 99, kuda: kudaLooped{q4Group: 1, q4: 2, f32: 3, allMatvec: true}}
+	r := &RoutedQ4{launchStream: 99, kuda: kudaLooped{q4Group: 1, q4: 2, f32: 3, standalone: true}}
 	ld := &residentLoopedDevice{model: &ResidentExperts{r: r}, kQ4Matvec: 4, kF32Matvec: 5, qBuf: 128, kProj: 256, vProj: 384, gateBuf: 512, relBuf: 640}
 	layer := &loopedLayerDev{
 		wq:       loopedProjDev{ptr: 1024, rows: 3, cols: 64, isQ4: true, valid: true},
@@ -81,7 +81,7 @@ func TestKudaCUDAMatvec(t *testing.T) {
 	t.Setenv("EOS_KUDA", "all")
 	m := newLoopedTestGPU(t, "fp32", 8, 1)
 	r, ld := m.r, m.loopedDevice()
-	if !r.kuda.allMatvec || r.kuda.q4 == 0 || r.kuda.f32 == 0 {
+	if !r.kuda.standalone || r.kuda.q4 == 0 || r.kuda.f32 == 0 {
 		t.Fatal("missing stand-alone kernels")
 	}
 	err := r.withContext(func() error {
@@ -129,7 +129,7 @@ func TestKudaCUDAMatvec(t *testing.T) {
 						return err
 					}
 				}
-				r.kuda.allMatvec = false
+				r.kuda.standalone = false
 				if err := launch(w, x, out, rows, cols, 0); err != nil {
 					return err
 				}
@@ -140,7 +140,7 @@ func TestKudaCUDAMatvec(t *testing.T) {
 				if err := ld.uploadF32(out, initial); err != nil {
 					return err
 				}
-				r.kuda.allMatvec = true
+				r.kuda.standalone = true
 				r.stats.KudaQ4Matvec, r.stats.KudaF32Matvec = false, false
 				if err := launch(w, x, out, rows, cols, 0); err != nil {
 					return err
@@ -280,31 +280,7 @@ func BenchmarkKudaCUDAGroupedAttention(b *testing.B) {
 						return err
 					}
 					launch := func() error { return runKudaAttentionFixture(ld, l, in, grouped) }
-					if graph {
-						g := r.decodeGraphs
-						exec, err := g.capture(r, launch)
-						if err != nil {
-							return err
-						}
-						defer g.release(exec)
-						launch = func() error { return routedCUDAError("replay attention", g.launch(exec, g.stream)) }
-					}
-					run := func(n int) error {
-						for range n {
-							if err := launch(); err != nil {
-								return err
-							}
-						}
-						_, err := ld.downloadF32(1, ld.qBuf)
-						return err
-					}
-					if err := run(8); err != nil {
-						return err
-					}
-					b.ResetTimer()
-					err = run(b.N)
-					b.StopTimer()
-					return err
+					return timeKudaLaunch(b, ld, graph, ld.qBuf, launch)
 				})
 				if err != nil {
 					b.Fatal(err)
@@ -312,4 +288,33 @@ func BenchmarkKudaCUDAGroupedAttention(b *testing.B) {
 			})
 		}
 	}
+}
+
+func timeKudaLaunch(b *testing.B, ld *residentLoopedDevice, graph bool, readback uint64, launch func() error) error {
+	r := ld.model.r
+	if graph {
+		g := r.decodeGraphs
+		exec, err := g.capture(r, launch)
+		if err != nil {
+			return err
+		}
+		defer g.release(exec)
+		launch = func() error { return routedCUDAError("replay Kuda benchmark", g.launch(exec, g.stream)) }
+	}
+	run := func(n int) error {
+		for range n {
+			if err := launch(); err != nil {
+				return err
+			}
+		}
+		_, err := ld.downloadF32(1, readback)
+		return err
+	}
+	if err := run(8); err != nil {
+		return err
+	}
+	b.ResetTimer()
+	err := run(b.N)
+	b.StopTimer()
+	return err
 }

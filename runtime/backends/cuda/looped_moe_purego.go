@@ -1633,7 +1633,7 @@ func (ld *residentLoopedDevice) launchBlockAttnRes(states uint64, numStates int,
 
 func (ld *residentLoopedDevice) launchQ4Matvec(weight, x, dst uint64, rows, cols, accum int) error {
 	r := ld.model.r
-	if r.kuda.allMatvec && r.kuda.q4 != 0 && accum == 0 {
+	if r.kuda.standalone && r.kuda.q4 != 0 && accum == 0 {
 		if args, ok := kudaQ4Args(weight, x, dst, rows, cols); ok {
 			return r.kudaQ4Matvec(args)
 		}
@@ -1645,7 +1645,7 @@ func (ld *residentLoopedDevice) launchQ4Matvec(weight, x, dst uint64, rows, cols
 
 func (ld *residentLoopedDevice) launchF32Matvec(weight, x, dst uint64, rows, cols, accum int) error {
 	r := ld.model.r
-	if r.kuda.allMatvec && r.kuda.f32 != 0 && accum == 0 && rows > 0 && rows <= math.MaxInt32 && cols > 0 && cols <= math.MaxInt32 && cols%4 == 0 &&
+	if r.kuda.standalone && r.kuda.f32 != 0 && accum == 0 && rows > 0 && rows <= math.MaxInt32 && cols > 0 && cols <= math.MaxInt32 && cols%4 == 0 &&
 		weight != 0 && x != 0 && dst != 0 && (weight|x)%16 == 0 && dst%4 == 0 {
 		return r.kudaF32Matvec(weight, x, dst, rows, cols)
 	}
@@ -1917,6 +1917,12 @@ func (ld *residentLoopedDevice) projMatVec(p loopedProjDev, x, dst uint64) error
 }
 
 func (ld *residentLoopedDevice) rmsWeighted(x, w, dst uint64, n int) error {
+	r := ld.model.r
+	if r.kuda.standalone && r.kuda.rms4 != 0 {
+		if job, ok := kudaRMSArgs(x, w, dst, n, ld.eps); ok {
+			return r.kudaRMS(job)
+		}
+	}
 	return ld.launchRMS(x, w, dst, n)
 }
 
@@ -2427,12 +2433,7 @@ func (ld *residentLoopedDevice) prepareLoopedAttention(l int, layer *loopedLayer
 		}
 	}
 	inputs.q, inputs.k, inputs.v = ld.qIn, ld.kIn, ld.vIn
-	for i, dst := range [3]uint64{inputs.q, inputs.k, inputs.v} {
-		if err := ld.rmsWeighted(raw[i], norms[i], dst, hidden); err != nil {
-			return inputs, err
-		}
-	}
-	return inputs, nil
+	return inputs, ld.rmsAttentionInputs(raw, norms, [3]uint64{inputs.q, inputs.k, inputs.v})
 }
 
 // The vocabulary head runs last. Until then its output buffer can hold

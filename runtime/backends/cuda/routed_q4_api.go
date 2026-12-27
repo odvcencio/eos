@@ -8,6 +8,8 @@ type RoutedQ4Stats struct {
 	KudaSConv      bool   `json:"kuda_sconv,omitempty"`
 	KudaAdamW      bool   `json:"kuda_adamw,omitempty"`
 	KudaAdamWPacks uint64 `json:"kuda_adamw_packs,omitempty"`
+	KudaGroupedRMS bool   `json:"kuda_grouped_rms,omitempty"`
+	KudaRMS        bool   `json:"kuda_rms,omitempty"`
 	KudaGroupedQ4  bool   `json:"kuda_grouped_q4,omitempty"`
 	KudaQ4Matvec   bool   `json:"kuda_q4_matvec,omitempty"`
 	KudaF32Matvec  bool   `json:"kuda_f32_matvec,omitempty"`
