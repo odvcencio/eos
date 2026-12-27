@@ -119,3 +119,29 @@ func q4_matvec(w: []u32, scales: []f32, x: []Vec8, out: []mut f32) {
         out[row] = sum
     }
 }
+
+// One 256-thread block reduces and normalizes a vector of float4 records.
+// Pass the scalar channel count as size and the record count as the length.
+@fastmath
+@export("eos_rms4")
+func rms4(x: []Vec4, weight: []Vec4, dst: []mut Vec4, size: f32, eps: f32) {
+    var sum: f32 = 0.0f32
+    for j in 0..x.len {
+        let sq = x[j].a * x[j].a + x[j].b * x[j].b + x[j].c * x[j].c + x[j].d * x[j].d
+        sum = sum + sq
+    }
+    let mean = sum / size + eps
+    var factor: f32 = 0.0f32
+    if mean > 0.0f32 {
+        let inv = 1.0f32 / math.sqrt(mean)
+        if inv < 3.4028235e38f32 {
+            factor = inv
+        }
+    }
+    par for i in 0..dst.len {
+        dst[i].a = x[i].a * factor * weight[i].a
+        dst[i].b = x[i].b * factor * weight[i].b
+        dst[i].c = x[i].c * factor * weight[i].c
+        dst[i].d = x[i].d * factor * weight[i].d
+    }
+}

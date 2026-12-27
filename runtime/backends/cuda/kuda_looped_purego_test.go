@@ -19,7 +19,7 @@ func TestKudaLoopedModule(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.kuda.enabled = true
-	r.kuda.allMatvec = true
+	r.kuda.standalone = true
 	var loads, unloads int
 	r.d.load = func(mod *uintptr, code string) int32 {
 		if code == "" || !strings.Contains(code, ".visible .entry eos_adamw(") {
@@ -27,9 +27,14 @@ func TestKudaLoopedModule(t *testing.T) {
 		}
 		// The driver copies the descriptor array by value. Check its full
 		// size even if a launch only uses two of the five slots.
-		want := fmt.Sprintf(".visible .entry eos_q4_matvec_grouped(\n    .param .align 8 .b8 kd_jobs[%d]", unsafe.Sizeof([5]kudaQ4Projection{}))
-		if !strings.Contains(code, want) {
-			t.Fatalf("expected grouped argument %q", want)
+		for name, size := range map[string]uintptr{
+			"eos_q4_matvec_grouped": unsafe.Sizeof([5]kudaQ4Projection{}),
+			"eos_rms4_grouped":      unsafe.Sizeof([5]kudaRMSJob{}),
+		} {
+			want := fmt.Sprintf(".visible .entry %s(\n    .param .align 8 .b8 kd_jobs[%d]", name, size)
+			if !strings.Contains(code, want) {
+				t.Fatalf("expected grouped argument %q", want)
+			}
 		}
 		loads++
 		*mod = 42
@@ -46,10 +51,10 @@ func TestKudaLoopedModule(t *testing.T) {
 		if mod != 42 {
 			t.Fatalf("module %d", mod)
 		}
-		if name == "eos_f32_matvec" && loads == 1 {
+		if name == "eos_rms4" && loads == 1 {
 			return 500
 		}
-		*fn = map[string]uintptr{"eos_sconv2_add": 2, "eos_sconv4_add": 4, "eos_adamw": 5, "eos_q4_matvec_grouped": 6, "eos_q4_matvec": 7, "eos_f32_matvec": 8}[name]
+		*fn = map[string]uintptr{"eos_sconv2_add": 2, "eos_sconv4_add": 4, "eos_adamw": 5, "eos_q4_matvec_grouped": 6, "eos_q4_matvec": 7, "eos_f32_matvec": 8, "eos_rms4_grouped": 9, "eos_rms4": 10}[name]
 		return 0
 	}
 	if err := r.loadKudaLooped(); err == nil || r.kuda.module != 0 || r.kuda.sconv2 != 0 || unloads != 1 {
@@ -60,7 +65,7 @@ func TestKudaLoopedModule(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !r.kuda.allMatvec || loads != 2 || r.kuda.sconv2 != 2 || r.kuda.sconv4 != 4 || r.kuda.adamW != 5 || r.kuda.q4Group != 6 || r.kuda.q4 != 7 || r.kuda.f32 != 8 {
+	if !r.kuda.standalone || loads != 2 || r.kuda.sconv2 != 2 || r.kuda.sconv4 != 4 || r.kuda.adamW != 5 || r.kuda.q4Group != 6 || r.kuda.q4 != 7 || r.kuda.f32 != 8 || r.kuda.rms4Group != 9 || r.kuda.rms4 != 10 {
 		t.Fatalf("loads %d, %+v", loads, r.kuda)
 	}
 }
@@ -280,8 +285,8 @@ func TestKudaCUDALoopedParity(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := kd.DecodeGreedyLoopedTokenGPU(row, 2)
-		if err != nil || got != want || !kd.r.Stats().KudaSConv || !kd.r.Stats().KudaGroupedQ4 {
-			t.Fatalf("greedy step %d: got %d, want %d, SConv=%t, grouped=%t, err=%v", step, got, want, kd.r.Stats().KudaSConv, kd.r.Stats().KudaGroupedQ4, err)
+		if err != nil || got != want || !kd.r.Stats().KudaSConv || !kd.r.Stats().KudaGroupedQ4 || !kd.r.Stats().KudaGroupedRMS {
+			t.Fatalf("greedy step %d: got %d, want %d, SConv=%t, grouped=%t, rms=%t, err=%v", step, got, want, kd.r.Stats().KudaSConv, kd.r.Stats().KudaGroupedQ4, kd.r.Stats().KudaGroupedRMS, err)
 		}
 		ld := kd.loopedDevice()
 		if os.Getenv("EOS_LOOPED_NO_GRAPH") == "1" {

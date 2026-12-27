@@ -17,7 +17,7 @@ type kudaQ4Projection struct {
 
 func kudaQ4Args(weight, x, dst uint64, rows, cols int) (kudaQ4Projection, bool) {
 	// Each lane reads an aligned pair of float4 values per packed word.
-	// The original path handles partial groups and unaligned inputs.
+	// Unsupported layouts retain the original dispatch.
 	if rows <= 0 || rows > math.MaxInt32 || cols <= 0 || cols > math.MaxInt32 || cols%64 != 0 ||
 		weight == 0 || x == 0 || dst == 0 || weight%4 != 0 || x%16 != 0 || dst%4 != 0 {
 		return kudaQ4Projection{}, false
