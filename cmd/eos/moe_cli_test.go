@@ -36,7 +36,7 @@ func buildMoETestCheckpoint(t *testing.T) string {
 	return buildMoEConvCheckpoint(t, 1, true)
 }
 
-func buildMoEConvCheckpoint(t *testing.T, taps int, biasToken bool) string {
+func buildMoEConvCheckpoint(t testing.TB, taps int, biasToken bool) string {
 	t.Helper()
 	const hidden = 128
 	const width = 128
@@ -235,7 +235,7 @@ func buildMoEConvCheckpoint(t *testing.T, taps int, biasToken bool) string {
 }
 
 // Runs CLI capturing standard output.
-func runMoECLICaptured(t *testing.T, args ...string) string {
+func runMoECLICaptured(t testing.TB, args ...string) string {
 	t.Helper()
 	old := os.Stdout
 	r, w, err := os.Pipe()
@@ -392,9 +392,7 @@ func assertMoEGenerateReport(t *testing.T, out string, promptTokens, maxGenerate
 	}
 }
 
-// Test the public CLI with a nontrivial checkpoint. Require actual Kuda
-// submissions so a CPU or legacy kernel fallback cannot pass as parity.
-func TestMoEKudaCUDA(t *testing.T) {
+func moeKudaFixture(t testing.TB) (string, string) {
 	if os.Getenv("EOS_TEST_LOOPED_MOE_CUDA") != "1" {
 		t.Skip("set EOS_TEST_LOOPED_MOE_CUDA=1 on a CUDA device")
 	}
@@ -406,6 +404,56 @@ func TestMoEKudaCUDA(t *testing.T) {
 `), 0600); err != nil {
 		t.Fatal(err)
 	}
+	return dir, corpus
+}
+
+func trainMoEKudaFixture(t testing.TB, dir, corpus, out, ckpt, steps, resume string, wantPacks int) float64 {
+	t.Helper()
+	raw := runMoECLICaptured(t, "train-lora", "--local", "--dir", dir, "--backend", "cuda",
+		"--expert-format", "q4", "--targets", "attn_q,attn_k,attn_v,attn_out,mlp_parallel,router_bias", "--layers", "0,1",
+		"--steps", steps, "--resume", resume, "--seed", "42", "--batch-size", "1", "--grad-accum", "1",
+		"--seq-len", "16", "--lambda-kl", "0", "--corpus", corpus, "--out", out,
+		"--id", "kuda-test", "--ckpt", ckpt, "--json")
+	var report struct {
+		Elapsed float64 `json:"elapsed_seconds"`
+		Backend string  `json:"backend"`
+		Kuda    bool    `json:"kuda_adamw"`
+		Packs   int     `json:"kuda_adamw_packs"`
+	}
+	if err := json.Unmarshal([]byte(raw), &report); err != nil || report.Backend != "cuda" || report.Kuda != (wantPacks > 0) || report.Packs != wantPacks {
+		t.Fatalf("expected %d packed updates: %v %s", wantPacks, err, raw)
+	}
+	return report.Elapsed
+}
+
+// Include CLI model loading, training, evaluation and both file writes.
+// Report the trainer's own elapsed time separately from the entire command.
+func BenchmarkMoEKudaTrainingCUDA(b *testing.B) {
+	dir, corpus := moeKudaFixture(b)
+	for _, mode := range []string{"0", "1"} {
+		b.Run("kuda="+mode, func(b *testing.B) {
+			b.Setenv("EOS_KUDA", mode)
+			out := filepath.Join(dir, "bench.eosn")
+			ckpt := filepath.Join(dir, "bench.eosckpt")
+			want := 0
+			if mode == "1" {
+				want = 20
+			}
+			var seconds float64
+			b.ResetTimer()
+			for range b.N {
+				seconds += trainMoEKudaFixture(b, dir, corpus, out, ckpt, "20", "", want)
+			}
+			b.StopTimer()
+			b.ReportMetric(1e3*seconds/float64(b.N), "ms/trainer")
+		})
+	}
+}
+
+// Test the public CLI with a nontrivial checkpoint. Require actual Kuda
+// submissions so a CPU or legacy kernel fallback cannot pass as parity.
+func TestMoEKudaCUDA(t *testing.T) {
+	dir, corpus := moeKudaFixture(t)
 	var tokens []int
 	var adapter, checkpoint []byte
 	for _, mode := range []string{"0", "1", "all"} {
@@ -438,17 +486,21 @@ func TestMoEKudaCUDA(t *testing.T) {
 		}
 		out := filepath.Join(dir, "model"+mode+".eosn")
 		ckpt := filepath.Join(dir, "step"+mode+".eosckpt")
-		raw = runMoECLICaptured(t, "train-lora", "--local", "--dir", dir, "--backend", "cuda",
-			"--expert-format", "q4", "--targets", "mlp_parallel", "--layers", "1",
-			"--steps", "3", "--seed", "42", "--batch-size", "1", "--grad-accum", "1",
-			"--seq-len", "16", "--lambda-kl", "0", "--corpus", corpus, "--out", out,
-			"--id", "kuda-test", "--ckpt", ckpt, "--json")
-		var train struct {
-			Backend string `json:"backend"`
-			Kuda    bool   `json:"kuda_adamw"`
+		train := func(steps, resume string, wantPacks int) {
+			t.Helper()
+			trainMoEKudaFixture(t, dir, corpus, out, ckpt, steps, resume, wantPacks)
 		}
-		if err := json.Unmarshal([]byte(raw), &train); err != nil || train.Backend != "cuda" || train.Kuda != wantKuda {
-			t.Fatalf("Kuda=%s train: %v %s", mode, err, raw)
+		switch mode {
+		case "0":
+			train("3", "", 0)
+		case "1":
+			train("3", "", 3)
+		case "all":
+			// Read a conventional checkpoint and continue with a packed update.
+			t.Setenv("EOS_KUDA", "0")
+			train("2", "", 0)
+			t.Setenv("EOS_KUDA", mode)
+			train("3", ckpt, 1)
 		}
 		read := func(name string) []byte {
 			t.Helper()

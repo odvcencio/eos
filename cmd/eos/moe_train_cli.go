@@ -246,8 +246,14 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 		"geometry_hash": info["geometry_hash"],
 		"needle_info":   info,
 	}
-	if opened.gpu != nil && opened.gpu.Stats().KudaAdamW {
-		report["kuda_adamw"] = true
+	if opened.gpu != nil {
+		stats := opened.gpu.Stats()
+		if stats.KudaAdamW {
+			report["kuda_adamw"] = true
+		}
+		if stats.KudaAdamWPacks != 0 {
+			report["kuda_adamw_packs"] = stats.KudaAdamWPacks
+		}
 	}
 	if *shuffleEpochs {
 		report["shuffle_epochs"] = true

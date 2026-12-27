@@ -201,7 +201,13 @@ EOS_KUDA=1 eos moe bench --local --dir "$mini" --backend cuda --tokens 1,2,3,4 -
 and fuses two- and four-tap output convolutions with their residual additions.
 Check `vram_stats.stats.kuda_grouped_q4` and `kuda_sconv` to see which kernels ran.
 Full traces retain the separate attention result. The same switch enables Kuda
-AdamW for `eos moe train-lora --backend cuda`. Look for `kuda_adamw` in the training JSON.
+AdamW for `eos moe train-lora --backend cuda`. The optimizer combines up to
+65,536 parameters per update with 1 MiB of reusable device storage. Larger
+tensors keep their separate updates. Check `kuda_adamw` and `kuda_adamw_packs`
+in the training JSON. The latter counts packed launches across all steps.
+You can resume an existing checkpoint with the switch on or off.
+To compare 20 training steps on a small synthetic model, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.
 
 `EOS_KUDA=all` also enables individual aligned Q4 and float32 matrix-vector
 products (`kuda_q4_matvec` and `kuda_f32_matvec`). These can be slower on some
