@@ -628,14 +628,13 @@ func NewQwen3TTSCodePredictorCUDA(deviceID int, cfg Qwen3TTSCodePredictorConfig,
 		if err := routedCUDAError("alloc pinned codepred staging", cp.d.hostAlloc(&cp.hSlab, uintptr(slabBytes), 0)); err != nil {
 			return err
 		}
-		hBase := uintptr(cp.hSlab)
-		cp.hParams = (*q3cpParamsHost)(unsafe.Pointer(hBase))
-		hBase += uintptr(paramsBytes)
-		cp.hPastHidden = unsafe.Slice((*float32)(unsafe.Pointer(hBase)), cfg.TalkerHiddenSize)
-		hBase += uintptr(pastBytes)
-		cp.hOutSub = unsafe.Slice((*int32)(unsafe.Pointer(hBase)), cfg.NumSubCodes)
-		hBase += uintptr(outSubBytes)
-		cp.hSumEmbed = unsafe.Slice((*float32)(unsafe.Pointer(hBase)), cfg.TalkerHiddenSize)
+		cp.hParams = (*q3cpParamsHost)(cp.hSlab)
+		past := unsafe.Add(cp.hSlab, paramsBytes)
+		outSub := unsafe.Add(past, pastBytes)
+		sum := unsafe.Add(outSub, outSubBytes)
+		cp.hPastHidden = unsafe.Slice((*float32)(past), cfg.TalkerHiddenSize)
+		cp.hOutSub = unsafe.Slice((*int32)(outSub), cfg.NumSubCodes)
+		cp.hSumEmbed = unsafe.Slice((*float32)(sum), cfg.TalkerHiddenSize)
 
 		// Capture the ENTIRE frame prediction into ONE CUDA Graph.
 		if err := cp.captureGraphLocked(); err != nil {
