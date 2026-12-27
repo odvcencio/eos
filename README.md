@@ -216,7 +216,11 @@ in the training JSON. The latter counts packed launches across all steps.
 During adapter loading, Eos also combines adjacent tensors into one device
 allocation and upload per group. It reuses up to 1 MiB of host memory and
 loads larger tensors individually. The training JSON reports the number of
-combined transfers as `kuda_lora_packs` when this path runs.
+combined transfers as `kuda_lora_packs` when this path runs. The GPU also
+combines shared and per-layer router biases when you switch adapters.
+Check `kuda_router_bias` for this step. The workspace keeps up to 1 MiB
+of base biases on the device and falls back to host updates under memory
+pressure.
 You can resume an existing checkpoint with the switch on or off.
 To compare 20 training steps on a small synthetic model, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.

@@ -415,13 +415,14 @@ func trainMoEKudaFixture(t testing.TB, dir, corpus, out, ckpt, steps, resume str
 		"--seq-len", "16", "--lambda-kl", "0", "--corpus", corpus, "--out", out,
 		"--id", "kuda-test", "--ckpt", ckpt, "--json")
 	var report struct {
-		Elapsed   float64 `json:"elapsed_seconds"`
-		Backend   string  `json:"backend"`
-		Kuda      bool    `json:"kuda_adamw"`
-		Packs     int     `json:"kuda_adamw_packs"`
-		LoRAPacks int     `json:"kuda_lora_packs"`
+		Elapsed    float64 `json:"elapsed_seconds"`
+		Backend    string  `json:"backend"`
+		Kuda       bool    `json:"kuda_adamw"`
+		Packs      int     `json:"kuda_adamw_packs"`
+		LoRAPacks  int     `json:"kuda_lora_packs"`
+		RouterBias bool    `json:"kuda_router_bias"`
 	}
-	if err := json.Unmarshal([]byte(raw), &report); err != nil || report.Backend != "cuda" || report.Kuda != (wantPacks > 0) || report.Packs != wantPacks || (report.LoRAPacks > 0) != (wantPacks > 0) {
+	if err := json.Unmarshal([]byte(raw), &report); err != nil || report.Backend != "cuda" || report.Kuda != (wantPacks > 0) || report.Packs != wantPacks || (report.LoRAPacks > 0) != (wantPacks > 0) || report.RouterBias != report.Kuda {
 		t.Fatalf("expected %d packed updates: %v %s", wantPacks, err, raw)
 	}
 	return report.Elapsed

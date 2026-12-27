@@ -34,10 +34,10 @@
     }
   },
   "kuda_looped.ptx.gz": {
-    "ptx_gz_sha256": "21ae5c2bf6c8dcc3049bf9b974cfae7cb32807cf0f286cc6f8f3bc1d90605e5a",
-    "ptx_sha256": "68507be99821f9e23cb13bd2adb77a29f9c45dbfd6835ab7b5d432932e02e5a9",
+    "ptx_gz_sha256": "d6eff8e3b834599da12bd137431e659b2f4ccfd4c514d5b1ef9a7f32e7b7f119",
+    "ptx_sha256": "4977fa1d7a435225fa64f4094c9d39929c99b3c3a225d9e7de8423d8d1b0ed0e",
     "source": "kuda/looped.kd",
-    "source_sha256": "217682e7ad969b4979f267c4efba7c99900e37bc4cd7e2d2e31b740b39ee1da9",
+    "source_sha256": "18e2a346daf4249cb1164de9efe50db14305863a8c06baac5de465203d9dcb7c",
     "headers": {}
   },
   "looped_moe_cuda.ptx.gz": {

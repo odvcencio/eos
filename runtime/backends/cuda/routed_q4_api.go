@@ -6,6 +6,7 @@ type RoutedQ4Stats struct {
 	// These flags record successful Kuda kernel submissions, including
 	// submissions during graph capture. Replay requires no host launch.
 	KudaAdvance    bool   `json:"kuda_advance,omitempty"`
+	KudaRouterBias bool   `json:"kuda_router_bias,omitempty"`
 	KudaKV         bool   `json:"kuda_kv_conv_norm,omitempty"`
 	KudaReset      bool   `json:"kuda_reset,omitempty"`
 	KudaCounters   bool   `json:"kuda_counters,omitempty"`
