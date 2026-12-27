@@ -3536,6 +3536,7 @@ func TrainMoELoRA(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenize
 	save := func(step int64) error {
 		return saveMoELoRASamplerCheckpoint(cfg.CheckpointPath, trainer.params, step, rng.state, sampler)
 	}
+	var optimizer moeAdamWOptimizer
 	for local := int64(0); local < runSteps; local++ {
 		if err := ctx.Err(); err != nil {
 			if cfg.CheckpointPath != "" {
@@ -3625,34 +3626,11 @@ func TrainMoELoRA(ctx context.Context, dec *LoopedMoEDecoder, tok *HFBPETokenize
 		}
 		lr := moeLRForStep(cfg, gstep, scheduleTotal)
 		adamStep := int(gstep + 1)
-		for _, p := range trainer.params {
-			if err := moeAdamWUpdate(cfg.Accelerator, p.proj.AF32, p.dA, p.mA, p.vA, lr, cfg.WeightDecay, adamStep); err != nil {
-				return report, nil, err
-			}
-			if err := moeAdamWUpdate(cfg.Accelerator, p.proj.BF32, p.dB, p.mB, p.vB, lr, cfg.WeightDecay, adamStep); err != nil {
-				return report, nil, err
-			}
-			if len(p.dBias) > 0 {
-				nBias := len(p.dBias)
-				if len(p.proj.BiasDelta) != nBias {
-					resized := moeZeroF32(nBias)
-					copy(resized, p.proj.BiasDelta)
-					p.proj.BiasDelta = resized
-				}
-				if len(p.mBias) != nBias {
-					resized := moeZeroF32(nBias)
-					copy(resized, p.mBias)
-					p.mBias = resized
-				}
-				if len(p.vBias) != nBias {
-					resized := moeZeroF32(nBias)
-					copy(resized, p.vBias)
-					p.vBias = resized
-				}
-				if err := moeAdamWUpdate(cfg.Accelerator, p.proj.BiasDelta, p.dBias, p.mBias, p.vBias, lr, cfg.WeightDecay, adamStep); err != nil {
-					return report, nil, err
-				}
-			}
+		if local == 0 {
+			optimizer = prepareMoEAdamW(trainer.params, cfg.Accelerator)
+		}
+		if err := optimizer.update(lr, cfg.WeightDecay, adamStep); err != nil {
+			return report, nil, err
 		}
 		if cfg.LogEvery > 0 && (local+1)%int64(cfg.LogEvery) == 0 {
 			loss := 0.0
