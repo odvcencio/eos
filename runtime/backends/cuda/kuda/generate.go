@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -75,6 +76,35 @@ type generatedFile struct {
 	data []byte
 }
 
+func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+
+// Go releases can encode the same PTX differently. Retain the committed
+// gzip only when its digest and its complete decoded contents both match.
+func packPTX(path string, ptx []byte, previous json.RawMessage) ([]byte, error) {
+	var old struct {
+		Packed string `json:"ptx_gz_sha256"`
+	}
+	if json.Unmarshal(previous, &old) == nil {
+		if data, err := os.ReadFile(path); err == nil && digest(data) == old.Packed {
+			if z, err := gzip.NewReader(bytes.NewReader(data)); err == nil {
+				raw, err := io.ReadAll(io.LimitReader(z, int64(len(ptx))+1))
+				if closeErr := z.Close(); err == nil && closeErr == nil && bytes.Equal(raw, ptx) {
+					return data, nil
+				}
+			}
+		}
+	}
+	var packed bytes.Buffer
+	z := gzip.NewWriter(&packed)
+	if _, err := z.Write(ptx); err != nil {
+		return nil, err
+	}
+	if err := z.Close(); err != nil {
+		return nil, err
+	}
+	return packed.Bytes(), nil
+}
+
 func (m module) build(tmp string, input generatedFile, entries map[string]json.RawMessage) (generatedFile, error) {
 	src := filepath.Join(tmp, filepath.Base(input.name))
 	if err := os.WriteFile(src, input.data, 0600); err != nil {
@@ -93,27 +123,22 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 	if err != nil {
 		return generatedFile{}, err
 	}
-	var packed bytes.Buffer
-	z := gzip.NewWriter(&packed)
-	if _, err := z.Write(ptx); err != nil {
-		return generatedFile{}, err
-	}
-	if err := z.Close(); err != nil {
-		return generatedFile{}, err
-	}
 	artifact := "kuda_" + m.name + ".ptx.gz"
-	digest := func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+	packed, err := packPTX(artifact, ptx, entries[artifact])
+	if err != nil {
+		return generatedFile{}, err
+	}
 	entries[artifact], err = json.Marshal(struct {
 		Packed       string   `json:"ptx_gz_sha256"`
 		PTX          string   `json:"ptx_sha256"`
 		Source       string   `json:"source"`
 		SourceDigest string   `json:"source_sha256"`
 		Headers      struct{} `json:"headers"`
-	}{digest(packed.Bytes()), digest(ptx), input.name, digest(input.data), struct{}{}})
+	}{digest(packed), digest(ptx), input.name, digest(input.data), struct{}{}})
 	if err != nil {
 		return generatedFile{}, err
 	}
-	return generatedFile{artifact, packed.Bytes()}, nil
+	return generatedFile{artifact, packed}, nil
 }
 
 func generate(check bool) error {
@@ -134,9 +159,11 @@ func generate(check bool) error {
 		return fmt.Errorf("missing entries in %s", manifest)
 	}
 
-	// The large looped module and the optional selection module have different
-	// launch layouts. Test both before replacing any checked-in artifact.
-	var inputs, outputs []generatedFile
+	// Native PTX generators update the same manifest. Detect an edit
+	// during compilation before replacing the artifacts or their hashes.
+	inputs := []generatedFile{{manifest, data}}
+	var outputs []generatedFile
+	// Test every launch layout before replacing any checked-in artifact.
 	for _, m := range []module{
 		{"looped", []string{"--ptx-groups=5", "--ptx-rows"}},
 		{"selection", []string{"--ptx-split-rows"}},
