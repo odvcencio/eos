@@ -3783,8 +3783,14 @@ func (m *ResidentExperts) RestoreLoopedStateGPU(snap *backend.LoopedMoEStateSnap
 			}
 		}
 		for i := range ld.slots {
-			if err := ld.zeroSlotKV(&ld.slots[i]); err != nil {
+			s := &ld.slots[i]
+			if err := ld.zeroSlotKV(s); err != nil {
 				return err
+			}
+			// A bounded snapshot may retain fewer rows than this ring.
+			// Match the cleared device positions before replaying its tail.
+			for j := range s.ringPos {
+				s.ringPos[j] = -1
 			}
 		}
 		eoff := entriesStart
