@@ -327,7 +327,7 @@ func TestKudaCUDALoopedParity(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := kd.DecodeGreedyLoopedTokenGPU(row, 2)
-		if err != nil || got != want || !kd.r.Stats().KudaSConv || !kd.r.Stats().KudaGroupedQ4 || !kd.r.Stats().KudaGroupedRMS || !kd.r.Stats().KudaGroupedF32 || !kd.r.Stats().KudaKV || !kd.r.Stats().KudaExpertMix {
+		if err != nil || got != want || !kd.r.Stats().KudaSConv || !kd.r.Stats().KudaGroupedQ4 || !kd.r.Stats().KudaGroupedRMS || !kd.r.Stats().KudaGroupedF32 || !kd.r.Stats().KudaKV {
 			t.Fatalf("greedy step %d: got %d, want %d, SConv=%t, grouped=%t, rms=%t, controls=%t, kv=%t, mix=%t, err=%v", step, got, want, kd.r.Stats().KudaSConv, kd.r.Stats().KudaGroupedQ4, kd.r.Stats().KudaGroupedRMS, kd.r.Stats().KudaGroupedF32, kd.r.Stats().KudaKV, kd.r.Stats().KudaExpertMix, err)
 		}
 		ld := kd.loopedDevice()
@@ -341,6 +341,9 @@ func TestKudaCUDALoopedParity(t *testing.T) {
 				t.Fatalf("greedy step %d: captureFailed=%t, graph %d, previous %d", step, ld.captureFailed, cached, exec)
 			}
 			exec = cached
+		}
+		if got, want := kd.r.Stats().KudaExpertMix, exec == 0; got != want {
+			t.Fatalf("greedy step %d: graph=%d, mix=%t, want %t", step, exec, got, want)
 		}
 	}
 	if exec != 0 {
@@ -364,6 +367,9 @@ func TestKudaCUDALoopedParity(t *testing.T) {
 		if logits[0] != logits[1] || !reflect.DeepEqual(traces[0], traces[1]) {
 			t.Fatalf("token %d changed logits or trace", step)
 		}
+	}
+	if !kd.r.Stats().KudaExpertMix {
+		t.Fatal("direct forward did not use Kuda expert mix")
 	}
 	got, err := kd.SnapshotLoopedStateGPU()
 	if err != nil {

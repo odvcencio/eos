@@ -212,8 +212,10 @@ Full traces retain the separate attention result.
 
 When a layer has no `mlp_parallel` adapter, Eos can combine the weighted
 expert outputs, the two- or four-tap convolution and the residual addition
-in one launch. Check `kuda_expert_mix` under `vram_stats.stats`. An adapter
-that needs the weighted sum still runs before the convolution.
+in one direct launch. Use `EOS_KUDA=all` to try this fusion during CUDA
+graph replay too. Check `kuda_expert_mix` under `vram_stats.stats` for
+at least one fused launch. An adapter that needs the weighted sum still
+runs before the convolution.
 
 The same switch enables Kuda
 AdamW for `eos moe train-lora --backend cuda`. The optimizer combines up to

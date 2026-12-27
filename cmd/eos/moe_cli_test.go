@@ -498,8 +498,15 @@ func TestMoEKudaCUDA(t *testing.T) {
 		}
 		stats := bench.VRAM.Stats
 		all := mode == "all"
-		if stats.Kuda != wantKuda || stats.Grouped != wantKuda || stats.Q4 != all || stats.F32 != all || stats.GroupedRMS != wantKuda || stats.GroupedF32 != wantKuda || stats.KV != wantKuda || stats.Mix != wantKuda || stats.Advance != wantKuda || stats.RMS != all {
+		if stats.Kuda != wantKuda || stats.Grouped != wantKuda || stats.Q4 != all || stats.F32 != all || stats.GroupedRMS != wantKuda || stats.GroupedF32 != wantKuda || stats.KV != wantKuda || stats.Advance != wantKuda || stats.RMS != all {
 			t.Fatalf("Kuda=%s, submitted kernels %+v", mode, stats)
+		}
+		// The default can mix direct launches with captured graphs. Only
+		// the direct path and all mode require a fused expert mix.
+		if !wantKuda || all || os.Getenv("EOS_LOOPED_NO_GRAPH") == "1" {
+			if stats.Mix != wantKuda {
+				t.Fatalf("Kuda=%s, expert mix=%t, want %t", mode, stats.Mix, wantKuda)
+			}
 		}
 		out := filepath.Join(dir, "model"+mode+".eosn")
 		ckpt := filepath.Join(dir, "step"+mode+".eosckpt")

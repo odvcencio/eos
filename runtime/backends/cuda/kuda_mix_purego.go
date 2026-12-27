@@ -22,7 +22,9 @@ func (ld *residentLoopedDevice) finishLoopedExperts(li int, layer *loopedLayerDe
 	case 4:
 		fn = r.kuda.mix4
 	}
-	if fn != 0 && layer.mlpSconv != 0 && ld.findLoRA(li, backend.MoETargetMLPParallel) == nil {
+	// Direct launches save a driver call. During graph replay the separate
+	// kernels were faster on the serving fixture, so only try fusion in all mode.
+	if fn != 0 && (!ld.capturing || r.kuda.standalone) && layer.mlpSconv != 0 && ld.findLoRA(li, backend.MoETargetMLPParallel) == nil {
 		if r.partial == 0 || r.coef == 0 || slot.postMLPConv == 0 || residual == 0 || ld.hNext == 0 {
 			return errors.New("Kuda expert mix needs outputs, coefficients, history, residual and destination buffers")
 		}

@@ -4,11 +4,12 @@ package cuda
 
 import (
 	"fmt"
-	"m31labs.dev/eos/runtime/backend"
 	"math"
 	"slices"
 	"testing"
 	"unsafe"
+
+	"m31labs.dev/eos/runtime/backend"
 )
 
 func TestKudaExpertMixSelection(t *testing.T) {
@@ -18,6 +19,8 @@ func TestKudaExpertMixSelection(t *testing.T) {
 		want []uintptr
 	}{
 		{"two", 2, []uintptr{2}},
+		{"capture", 2, []uintptr{5, 7}},
+		{"capture_all", 4, []uintptr{4}},
 		{"four", 4, []uintptr{4}},
 		{"adapter", 2, []uintptr{5, 6, 7}},
 		{"shared", 4, []uintptr{5, 6, 8}},
@@ -35,6 +38,9 @@ func TestKudaExpertMixSelection(t *testing.T) {
 			layer := &loopedLayerDev{mlpSconv: 96, convKernel: tc.taps}
 			slot := &loopedSlotDev{postMLPConv: 112}
 			switch tc.name {
+			case "capture", "capture_all":
+				ld.capturing = true
+				r.kuda.standalone = tc.name == "capture_all"
 			case "adapter", "shared", "other_layer":
 				li := map[string]int{"adapter": 1, "shared": -1, "other_layer": 0}[tc.name]
 				p := loopedLoRAProjDev{layer: li, target: backend.MoETargetMLPParallel, hasBias: true, biasHost: make([]float32, 257), biasPtr: 144}
