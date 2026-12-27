@@ -411,6 +411,7 @@ type residentLoopedDevice struct {
 	finalBuf, normBuf     uint64
 	routerBuf, combined   uint64
 	gateInput, dynBuf     uint64
+	dynV                  uint64
 	zeroBuf               uint64
 	scratchReady          bool
 
@@ -1559,6 +1560,11 @@ func (ld *residentLoopedDevice) ensureScratchLocked() error {
 		return err
 	}
 	gateSize := max(2*hidden, ld.maxGateCols)
+	// Without a group the two convolutions reuse a single set of weights.
+	dynSize := ld.maxDyn
+	if ld.model.r.kuda.f32Group != 0 {
+		dynSize *= 2
+	}
 	for _, a := range []struct {
 		dst *uint64
 		n   int
@@ -1572,12 +1578,15 @@ func (ld *residentLoopedDevice) ensureScratchLocked() error {
 		{&ld.attnProj, hidden}, {&ld.postAttn, hidden},
 		{&ld.postMLP, hidden}, {&ld.hMLP, hidden}, {&ld.mlpNormed, hidden},
 		{&ld.finalBuf, hidden}, {&ld.normBuf, hidden}, {&ld.routerBuf, ld.numExperts},
-		{&ld.combined, gateSize}, {&ld.gateInput, gateSize}, {&ld.dynBuf, ld.maxDyn},
+		{&ld.combined, gateSize}, {&ld.gateInput, gateSize}, {&ld.dynBuf, dynSize},
 		{&ld.zeroBuf, hidden},
 	} {
 		if err := alloc(a.dst, a.n); err != nil {
 			return err
 		}
+	}
+	if dynSize > ld.maxDyn {
+		ld.dynV = ld.dynBuf + uint64(ld.maxDyn)*4
 	}
 	if err := ld.zeroWords(ld.zeroBuf, hidden); err != nil {
 		return err
@@ -1646,9 +1655,10 @@ func (ld *residentLoopedDevice) launchQ4Matvec(weight, x, dst uint64, rows, cols
 
 func (ld *residentLoopedDevice) launchF32Matvec(weight, x, dst uint64, rows, cols, accum int) error {
 	r := ld.model.r
-	if r.kuda.standalone && r.kuda.f32 != 0 && accum == 0 && rows > 0 && rows <= math.MaxInt32 && cols > 0 && cols <= math.MaxInt32 && cols%4 == 0 &&
-		weight != 0 && x != 0 && dst != 0 && (weight|x)%16 == 0 && dst%4 == 0 {
-		return r.kudaF32Matvec(weight, x, dst, rows, cols)
+	if r.kuda.standalone && r.kuda.f32 != 0 && accum == 0 {
+		if args, ok := kudaF32Args(weight, x, dst, rows, cols); ok {
+			return r.kudaF32Matvec(args)
+		}
 	}
 	var bias uint64
 	rr, cc, ac := int32(rows), int32(cols), int32(accum)
@@ -2538,6 +2548,10 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err != nil {
 		return err
 	}
+	controls, err := ld.kudaProjectControls(layer, inputs)
+	if err != nil {
+		return err
+	}
 	if !grouped.q {
 		if err := ld.projMatVec(layer.wq, inputs.q, ld.qBuf); err != nil {
 			return err
@@ -2578,7 +2592,9 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 		}
 	} else {
 		var dynPtr uint64
-		if layer.kWeightProj.valid {
+		if controls {
+			dynPtr = ld.dynBuf
+		} else if layer.kWeightProj.valid {
 			if err := ld.launchF32Matvec(layer.kWeightProj.ptr, inputs.k, ld.dynBuf, layer.kWeightProj.rows, layer.kWeightProj.cols, 0); err != nil {
 				return err
 			}
@@ -2610,7 +2626,9 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 		}
 	} else {
 		var dynPtr uint64
-		if layer.vWeightProj.valid {
+		if controls {
+			dynPtr = ld.dynV
+		} else if layer.vWeightProj.valid {
 			if err := ld.launchF32Matvec(layer.vWeightProj.ptr, inputs.v, ld.dynBuf, layer.vWeightProj.rows, layer.vWeightProj.cols, 0); err != nil {
 				return err
 			}
@@ -2725,8 +2743,10 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	}
 	var sinkPtr uint64
 	if layer.sink.valid {
-		if err := ld.launchF32Matvec(layer.sink.ptr, inputs.q, ld.sinksBuf, layer.sink.rows, layer.sink.cols, 0); err != nil {
-			return err
+		if !controls {
+			if err := ld.launchF32Matvec(layer.sink.ptr, inputs.q, ld.sinksBuf, layer.sink.rows, layer.sink.cols, 0); err != nil {
+				return err
+			}
 		}
 		sinkPtr = ld.sinksBuf
 	}
