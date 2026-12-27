@@ -82,11 +82,61 @@ func (r *RoutedQ4) kudaQ4Matvec(a kudaQ4Projection) error {
 	return err
 }
 
-func (r *RoutedQ4) kudaF32Matvec(w, x, dst uint64, rows, cols int) error {
-	n, blocks := uint32(rows), uint32(cols/4)
-	err := r.gpuLaunch(r.kuda.f32, (rows+3)/4, 1, 128, unsafe.Pointer(&w), unsafe.Pointer(&x), unsafe.Pointer(&dst), unsafe.Pointer(&n), unsafe.Pointer(&blocks))
+func (r *RoutedQ4) kudaF32Matvec(a kudaF32Projection) error {
+	err := r.gpuLaunch(r.kuda.f32, (int(a.rows)+3)/4, 1, 128, unsafe.Pointer(&a.weights), unsafe.Pointer(&a.input), unsafe.Pointer(&a.output), unsafe.Pointer(&a.rows), unsafe.Pointer(&a.blocks))
 	if err == nil {
 		r.stats.KudaF32Matvec = true
 	}
 	return err
+}
+
+// Full attention needs two small FP32 matrices to produce per-head
+// convolution weights. An optional attention sink uses the query input.
+// Their inputs are ready together and the outputs are independent.
+type kudaF32Projection struct {
+	weights, input, output uint64
+	rows, blocks           uint32
+}
+
+func kudaF32Args(w, x, y uint64, rows, cols int) (kudaF32Projection, bool) {
+	if rows <= 0 || rows > math.MaxInt32 || cols <= 0 || cols > math.MaxInt32 || cols%4 != 0 ||
+		w == 0 || x == 0 || y == 0 || (w|x)%16 != 0 || y%4 != 0 || y == w || y == x {
+		return kudaF32Projection{}, false
+	}
+	return kudaF32Projection{w, x, y, uint32(rows), uint32(cols / 4)}, true
+}
+
+// Try the group before either convolution. Keep the existing serial path
+// for sliding attention, incomplete pairs, and unsupported layouts.
+func (ld *residentLoopedDevice) kudaProjectControls(layer *loopedLayerDev, in loopedAttentionInputs) (bool, error) {
+	r := ld.model.r
+	if r.kuda.f32Group == 0 || layer.sliding || ld.dynV == 0 || ld.dynV == ld.dynBuf ||
+		layer.kWeightProj.rows > ld.maxDyn || layer.vWeightProj.rows > ld.maxDyn ||
+		(layer.sink.valid && (layer.sink.rows > ld.maxHeads || ld.sinksBuf == ld.dynBuf || ld.sinksBuf == ld.dynV)) {
+		return false, nil
+	}
+	var jobs [5]kudaF32Projection
+	count, maxRows := 0, 0
+	add := func(p loopedProjDev, x, dst uint64) bool {
+		if !p.valid || p.isQ4 {
+			return false
+		}
+		job, ok := kudaF32Args(p.ptr, x, dst, p.rows, p.cols)
+		if !ok {
+			return false
+		}
+		jobs[count] = job
+		count++
+		maxRows = max(maxRows, p.rows)
+		return true
+	}
+	if !add(layer.kWeightProj, in.k, ld.dynBuf) || !add(layer.vWeightProj, in.v, ld.dynV) ||
+		(layer.sink.valid && !add(layer.sink, in.q, ld.sinksBuf)) {
+		return false, nil
+	}
+	if err := r.gpuLaunch(r.kuda.f32Group, (maxRows+3)/4, count, 128, unsafe.Pointer(&jobs)); err != nil {
+		return false, err
+	}
+	r.stats.KudaGroupedF32 = true
+	return true, nil
 }

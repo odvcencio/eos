@@ -472,6 +472,7 @@ func TestMoEKudaCUDA(t *testing.T) {
 					Kuda       bool `json:"kuda_sconv"`
 					Grouped    bool `json:"kuda_grouped_q4"`
 					GroupedRMS bool `json:"kuda_grouped_rms"`
+					GroupedF32 bool `json:"kuda_grouped_f32"`
 					RMS        bool `json:"kuda_rms"`
 					Q4         bool `json:"kuda_q4_matvec"`
 					F32        bool `json:"kuda_f32_matvec"`
@@ -483,7 +484,7 @@ func TestMoEKudaCUDA(t *testing.T) {
 		}
 		stats := bench.VRAM.Stats
 		all := mode == "all"
-		if stats.Kuda != wantKuda || stats.Grouped != wantKuda || stats.Q4 != all || stats.F32 != all || stats.GroupedRMS != wantKuda || stats.RMS != all {
+		if stats.Kuda != wantKuda || stats.Grouped != wantKuda || stats.Q4 != all || stats.F32 != all || stats.GroupedRMS != wantKuda || stats.GroupedF32 != wantKuda || stats.RMS != all {
 			t.Fatalf("Kuda=%s, submitted kernels %+v", mode, stats)
 		}
 		out := filepath.Join(dir, "model"+mode+".eosn")
