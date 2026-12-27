@@ -2788,7 +2788,7 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err := ld.launchBiasedTopK(ld.routerBuf, layer.routerBiasEff); err != nil {
 		return err
 	}
-	if err := m.enqueueRouted(l, ld.mlpNormed, ld.topK); err != nil {
+	if err := m.enqueueLoopedExperts(l, ld.mlpNormed, ld.topK); err != nil {
 		return err
 	}
 	if err := r.reduceExperts(ld.topK); err != nil {
