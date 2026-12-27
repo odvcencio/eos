@@ -112,10 +112,5 @@ func (m *ResidentExperts) adamWKernelLocked() (*loopedTrainDevice, uintptr, erro
 	if err := r.loadKudaLooped(); err != nil {
 		return nil, 0, err
 	}
-	td := m.loopedTrainDevice()
-	if td == nil {
-		td = &loopedTrainDevice{}
-		setLoopedTrainDevice(m, td)
-	}
-	return td, r.kuda.adamW, nil
+	return m.loopedTrainBuffersLocked(), r.kuda.adamW, nil
 }

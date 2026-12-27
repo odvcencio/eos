@@ -20,6 +20,9 @@ type RoutedQ4Stats struct {
 	KudaQ4Matvec   bool   `json:"kuda_q4_matvec,omitempty"`
 	KudaF32Matvec  bool   `json:"kuda_f32_matvec,omitempty"`
 
+	// KudaQ4Transpose records a vocabulary or projection gradient.
+	KudaQ4Transpose bool `json:"kuda_q4_transpose,omitempty"`
+
 	// Greedy decoding and batched speculative verification are independent.
 	KudaArgmax       bool `json:"kuda_argmax,omitempty"`
 	KudaVerifyArgmax bool `json:"kuda_verify_argmax,omitempty"`
