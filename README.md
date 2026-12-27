@@ -240,6 +240,17 @@ own buffer. The CUDA executor reports `kuda_checkpoint` and `kuda_counters`
 when it submits these kernels. To time restore alone and save plus restore,
 run `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDACheckpoint$' ./runtime/backends/cuda`.
 
+For speculative verification, `EOS_KUDA=1` selects the highest-scoring
+token for each draft position in a batch. The verifier applies the vocabulary
+adapter and softcap before selection. Equal scores keep the first token.
+The verifier loads its own [selection kernels](runtime/backends/cuda/kuda/selection.kd)
+on first use. Vocabularies larger than 16,384 tokens use two launches and
+4 KiB of scratch for up to eight draft positions. Check `kuda_verify_argmax`
+in the CUDA executor statistics. Use `EOS_KUDA=all` to try the same kernels
+for single-token greedy decoding, reported as `kuda_argmax`.
+To compare verify and rewind with per-row and batched selection, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAVerifyArgmax$' ./runtime/backends/cuda`.
+
 `EOS_KUDA=all` also enables individual aligned Q4 and float32 matrix-vector
 products (`kuda_q4_matvec` and `kuda_f32_matvec`) and weighted RMS normalization
 (`kuda_rms`). Individual launches can be slower on some shapes. The kernels
@@ -247,13 +258,13 @@ use parallel sums with `@fastmath`, so compare token IDs
 as well as timing. Unsupported layouts use the existing kernels. The device
 workspace reads the switch when it opens. Leave it unset to use the defaults.
 
-The Go binary embeds the [Kuda kernels](runtime/backends/cuda/kuda/looped.kd) as
-compressed PTX. Normal builds need no Kuda compiler or CUDA toolkit. To rebuild
-the module and its manifest entry on Linux, run
+The Go binary embeds both selection and [model kernels](runtime/backends/cuda/kuda/looped.kd)
+as compressed PTX. Normal builds need no Kuda compiler or CUDA toolkit. To rebuild
+both modules and their manifest entries on Linux, run
 `CGO_ENABLED=0 go generate -run 'kuda/generate.go' ./runtime/backends/cuda`.
 The generator uses a pinned compiler through `go run`. Before replacing any
-embedded files, it builds a pure Go package from the same source and checks
-convolution history, projections, normalization, AdamW and word transfers.
+embedded files, it builds pure Go packages from the same sources and checks
+selection, convolution history, projections, normalization, AdamW and word transfers.
 To run those checks and verify the embedded files on a CPU, use
 `(cd runtime/backends/cuda && CGO_ENABLED=0 go run kuda/generate.go -check)`.
 On a CUDA machine,

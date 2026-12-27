@@ -40,6 +40,13 @@
     "source_sha256": "217682e7ad969b4979f267c4efba7c99900e37bc4cd7e2d2e31b740b39ee1da9",
     "headers": {}
   },
+  "kuda_selection.ptx.gz": {
+    "ptx_gz_sha256": "2eea88349b3e03db329093e3173335099a6c4b96e0ff6addcccc6391882b4c90",
+    "ptx_sha256": "12a19cf0c127306b1c5f0a0273c6511dd6cab72877121dbafc9b5418daa29122",
+    "source": "kuda/selection.kd",
+    "source_sha256": "d0dae287c363868e71ad045102c8e20356c72404e54b6aab46bdbc96fd37fbfb",
+    "headers": {}
+  },
   "looped_moe_cuda.ptx.gz": {
     "ptx_gz_sha256": "80c20fd4f734d23470e1db88ff6a9c2d60d83023e31a2f7716996189ad805f45",
     "ptx_sha256": "cfe71e7c0689b58968ac8b46bb75123465c2449664e2f90d567c3b36a54382d7",

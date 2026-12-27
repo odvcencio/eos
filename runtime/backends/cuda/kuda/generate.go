@@ -1,6 +1,6 @@
 //go:build ignore
 
-// Regenerate the embedded Kuda kernels and update their PTX manifest entry.
+// Regenerate the embedded Kuda kernels and update their PTX manifest entries.
 // Run from runtime/backends/cuda with go generate -run 'kuda/generate.go'.
 package main
 
@@ -18,9 +18,7 @@ import (
 )
 
 const (
-	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227144251-c26098710f8c"
-	source   = "kuda/looped.kd"
-	artifact = "kuda_looped.ptx.gz"
+	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227162934-704472861fa4"
 	manifest = "ptx_manifest.json"
 )
 
@@ -48,23 +46,74 @@ func runGo(dir string, args ...string) error {
 }
 
 // The same source must pass the numerical examples on a CPU before
-// the generator replaces either checked-in CUDA file.
-func checkGo(tmp, input string) error {
-	dir := filepath.Join(tmp, "looped")
+// the generator replaces any checked-in CUDA files.
+func checkGo(tmp, name, input string) error {
+	dir := filepath.Join(tmp, name)
 	if err := runGo("", "run", compiler, "build", "--target=gopkg", "--purego", "-o", dir, input); err != nil {
 		return err
 	}
-	tests, err := os.ReadFile("kuda/testdata/looped_test.go")
+	tests, err := os.ReadFile("kuda/testdata/" + name + "_test.go")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "looped_test.go"), tests, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "kernel_test.go"), tests, 0600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module m31labs.dev/eos/loopedcheck\n\ngo 1.26\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module m31labs.dev/eos/"+name+"check\n\ngo 1.26\n"), 0600); err != nil {
 		return err
 	}
 	return runGo(dir, "test", "-count=1", ".")
+}
+
+type module struct {
+	name  string
+	flags []string
+}
+
+type generatedFile struct {
+	name string
+	data []byte
+}
+
+func (m module) build(tmp string, input generatedFile, entries map[string]json.RawMessage) (generatedFile, error) {
+	src := filepath.Join(tmp, filepath.Base(input.name))
+	if err := os.WriteFile(src, input.data, 0600); err != nil {
+		return generatedFile{}, err
+	}
+	if err := checkGo(tmp, m.name, src); err != nil {
+		return generatedFile{}, fmt.Errorf("Kuda %s CPU check: %w", m.name, err)
+	}
+	path := filepath.Join(tmp, m.name+".ptx")
+	args := []string{"run", compiler, "build", "--target=ptx", "--march=sm_75"}
+	args = append(args, m.flags...)
+	if err := runGo("", append(args, "-o", path, src)...); err != nil {
+		return generatedFile{}, err
+	}
+	ptx, err := os.ReadFile(path)
+	if err != nil {
+		return generatedFile{}, err
+	}
+	var packed bytes.Buffer
+	z := gzip.NewWriter(&packed)
+	if _, err := z.Write(ptx); err != nil {
+		return generatedFile{}, err
+	}
+	if err := z.Close(); err != nil {
+		return generatedFile{}, err
+	}
+	artifact := "kuda_" + m.name + ".ptx.gz"
+	digest := func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+	entries[artifact], err = json.Marshal(struct {
+		Packed       string   `json:"ptx_gz_sha256"`
+		PTX          string   `json:"ptx_sha256"`
+		Source       string   `json:"source"`
+		SourceDigest string   `json:"source_sha256"`
+		Headers      struct{} `json:"headers"`
+	}{digest(packed.Bytes()), digest(ptx), input.name, digest(input.data), struct{}{}})
+	if err != nil {
+		return generatedFile{}, err
+	}
+	return generatedFile{artifact, packed.Bytes()}, nil
 }
 
 func generate(check bool) error {
@@ -73,34 +122,6 @@ func generate(check bool) error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	// Compile both targets and compute the digest from one source revision.
-	src, err := os.ReadFile(source)
-	if err != nil {
-		return err
-	}
-	input := filepath.Join(tmp, filepath.Base(source))
-	if err := os.WriteFile(input, src, 0600); err != nil {
-		return err
-	}
-	path := filepath.Join(tmp, "looped.ptx")
-	if err := checkGo(tmp, input); err != nil {
-		return fmt.Errorf("Kuda CPU check: %w", err)
-	}
-	if err := runGo("", "run", compiler, "build", "--target=ptx", "--march=sm_75", "--ptx-groups=5", "--ptx-rows", "-o", path, input); err != nil {
-		return err
-	}
-	ptx, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var packed bytes.Buffer
-	z := gzip.NewWriter(&packed)
-	if _, err := z.Write(ptx); err != nil {
-		return err
-	}
-	if err := z.Close(); err != nil {
-		return err
-	}
 	data, err := os.ReadFile(manifest)
 	if err != nil {
 		return err
@@ -109,46 +130,58 @@ func generate(check bool) error {
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return err
 	}
-	digest := func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
-	entries[artifact], err = json.Marshal(struct {
-		Packed       string   `json:"ptx_gz_sha256"`
-		PTX          string   `json:"ptx_sha256"`
-		Source       string   `json:"source"`
-		SourceDigest string   `json:"source_sha256"`
-		Headers      struct{} `json:"headers"`
-	}{digest(packed.Bytes()), digest(ptx), source, digest(src), struct{}{}})
-	if err != nil {
-		return err
+	if entries == nil {
+		return fmt.Errorf("missing entries in %s", manifest)
+	}
+
+	// The large looped module and the optional selection module have different
+	// launch layouts. Test both before replacing any checked-in artifact.
+	var inputs, outputs []generatedFile
+	for _, m := range []module{
+		{"looped", []string{"--ptx-groups=5", "--ptx-rows"}},
+		{"selection", []string{"--ptx-split-rows"}},
+	} {
+		path := "kuda/" + m.name + ".kd"
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		in := generatedFile{path, src}
+		out, err := m.build(tmp, in, entries)
+		if err != nil {
+			return err
+		}
+		inputs = append(inputs, in)
+		outputs = append(outputs, out)
 	}
 	data, err = json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	current, err := os.ReadFile(source)
-	if err != nil {
-		return err
+	outputs = append(outputs, generatedFile{manifest, append(data, '\n')})
+	for _, in := range inputs {
+		current, err := os.ReadFile(in.name)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(in.data, current) {
+			return fmt.Errorf("%s changed during generation", in.name)
+		}
 	}
-	if !bytes.Equal(src, current) {
-		return fmt.Errorf("%s changed during generation", source)
-	}
-	if check {
-		for _, file := range []struct {
-			name string
-			want []byte
-		}{{artifact, packed.Bytes()}, {manifest, data}} {
-			got, err := os.ReadFile(file.name)
-			if err != nil {
+	for _, out := range outputs {
+		if !check {
+			if err := os.WriteFile(out.name, out.data, 0644); err != nil {
 				return err
 			}
-			if !bytes.Equal(got, file.want) {
-				return fmt.Errorf("%s is stale. Run go generate -run 'kuda/generate.go' .", file.name)
-			}
+			continue
 		}
-		return nil
+		got, err := os.ReadFile(out.name)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(got, out.data) {
+			return fmt.Errorf("%s is stale. Run go generate -run 'kuda/generate.go' .", out.name)
+		}
 	}
-	if err := os.WriteFile(artifact, packed.Bytes(), 0644); err != nil {
-		return err
-	}
-	return os.WriteFile(manifest, data, 0644)
+	return nil
 }

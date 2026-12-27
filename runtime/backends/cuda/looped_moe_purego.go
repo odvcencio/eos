@@ -681,6 +681,11 @@ func (m *ResidentExperts) InitLoopedDevice(cfg backend.LoopedModelDeviceConfig) 
 		if err := r.loadKudaLooped(); err != nil {
 			return err
 		}
+		if r.kuda.standalone {
+			if err := r.loadKudaSelection(); err != nil {
+				return err
+			}
+		}
 		for _, k := range []struct {
 			name string
 			fn   *uintptr
@@ -1882,6 +1887,9 @@ func (ld *residentLoopedDevice) launchSoftcap(v uint64, n int, cap float32) erro
 
 func (ld *residentLoopedDevice) launchArgmax(logits uint64, n int) error {
 	r := ld.model.r
+	if r.kuda.standalone && r.selection.rows != 0 {
+		return r.launchKudaArgmax(logits, ld.argmaxOut, ld.argmaxPartVals, ld.argmaxPartIdxs, 1, n)
+	}
 	nn := int32(n)
 	if ld.kArgmaxS1 != 0 && ld.kArgmaxS2 != 0 && ld.argmaxPartVals != 0 && ld.argmaxPartIdxs != 0 && n > 1024 {
 		parts := int32(128)
