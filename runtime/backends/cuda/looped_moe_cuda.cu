@@ -19,6 +19,7 @@
 //     dynamic uses the same layout and per-lag token mapping below.
 //   RelProj: [dRel, relExtent], index j*relExtent + dist.
 
+#include <math.h>
 #include <stdint.h>
 
 static __device__ __forceinline__ float warp_sum_f(float v) {
@@ -837,7 +838,9 @@ extern "C" __global__ void eos_looped_argmax(const float* logits, int n, int* ou
     __shared__ float vals[256];
     __shared__ int idxs[256];
     int tid = (int)threadIdx.x;
-    float best = 0.0f;
+    // Empty lanes must lose even when every real value is negative.
+    // Index n breaks ties with a real -infinity in favor of the token.
+    float best = -INFINITY;
     int bestIdx = n;
     bool have = false;
     for (int i = tid; i < n; i += 256) {
@@ -847,10 +850,6 @@ extern "C" __global__ void eos_looped_argmax(const float* logits, int n, int* ou
             bestIdx = i;
             have = true;
         }
-    }
-    if (!have) {
-        best = 0.0f;
-        bestIdx = 0;
     }
     vals[tid] = best;
     idxs[tid] = bestIdx;
