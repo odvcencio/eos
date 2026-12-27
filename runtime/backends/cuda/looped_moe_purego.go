@@ -419,10 +419,11 @@ type residentLoopedDevice struct {
 	maxHeads, maxRelDim int
 	maxDyn, maxGateCols int
 
-	active  *loopedLoRAHandleImpl
-	handles []*loopedLoRAHandleImpl
-	kvBytes uint64
-	pos     int
+	active     *loopedLoRAHandleImpl
+	handles    []*loopedLoRAHandleImpl
+	loraUpload []byte
+	kvBytes    uint64
+	pos        int
 }
 
 func (ld *residentLoopedDevice) allocBytes(n int) (uint64, error) {
@@ -1379,112 +1380,15 @@ func (m *ResidentExperts) LoadLoopedLoRA(weights backend.MoELoRAWeights) (backen
 	if r.lib == 0 {
 		return nil, fmt.Errorf("resident CUDA workspace is closed")
 	}
-	h := &loopedLoRAHandleImpl{model: m, id: weights.AdapterID, digest: weights.Digest, byKey: map[loopedLoRAKey]*loopedLoRAProjDev{}}
-	err := r.withContext(func() (err error) {
-		alloc := func(n int) (uint64, error) {
-			if n <= 0 {
-				return 0, nil
-			}
-			var p uint64
-			if e := routedCUDAError("allocate looped LoRA", r.d.alloc(&p, uintptr(n))); e != nil {
-				return 0, e
-			}
-			h.allocs = append(h.allocs, p)
-			h.bytes += n
-			return p, nil
-		}
-		for _, src := range weights.Projections {
-			if !backend.ValidMoENeedleTarget(src.Target) {
-				return fmt.Errorf("unsupported looped LoRA target %q", src.Target)
-			}
-			key := loopedLoRAKey{layer: src.Layer, target: src.Target}
-			if _, dup := h.byKey[key]; dup {
-				return fmt.Errorf("duplicate looped LoRA projection %s at layer %d", src.Target, src.Layer)
-			}
-			p := loopedLoRAProjDev{layer: src.Layer, target: src.Target, inDim: src.InDim, outDim: src.OutDim, rank: src.Rank, scale: src.Scale}
-			isBiasOnly := src.Target == backend.MoETargetRouterBias && len(src.BiasDelta) > 0
-			if !isBiasOnly {
-				if src.InDim <= 0 || src.OutDim <= 0 || src.Rank <= 0 || src.Rank > 4096 {
-					return fmt.Errorf("looped LoRA %s has invalid dims rank=%d in=%d out=%d", src.Target, src.Rank, src.InDim, src.OutDim)
-				}
-				switch strings.ToLower(strings.TrimSpace(src.DType)) {
-				case "bf16", "q4", "":
-					if len(src.ABF16) == 0 && len(src.AF32) > 0 {
-						p.isBF16 = false
-					} else {
-						p.isBF16 = true
-					}
-					if p.isBF16 {
-						if len(src.ABF16) != src.Rank*src.InDim || len(src.BBF16) != src.OutDim*src.Rank {
-							return fmt.Errorf("looped LoRA %s BF16 payload has invalid size", src.Target)
-						}
-						if p.aPtr, err = alloc(len(src.ABF16) * 2); err != nil {
-							return err
-						}
-						if err = ld.uploadBytes(p.aPtr, unsafe.Slice((*byte)(unsafe.Pointer(&src.ABF16[0])), len(src.ABF16)*2)); err != nil {
-							return err
-						}
-						if p.bPtr, err = alloc(len(src.BBF16) * 2); err != nil {
-							return err
-						}
-						if err = ld.uploadBytes(p.bPtr, unsafe.Slice((*byte)(unsafe.Pointer(&src.BBF16[0])), len(src.BBF16)*2)); err != nil {
-							return err
-						}
-					} else {
-						if len(src.AF32) != src.Rank*src.InDim || len(src.BF32) != src.OutDim*src.Rank {
-							return fmt.Errorf("looped LoRA %s F32 payload has invalid size", src.Target)
-						}
-						if p.aPtr, err = alloc(len(src.AF32) * 4); err != nil {
-							return err
-						}
-						if err = ld.uploadF32(p.aPtr, src.AF32); err != nil {
-							return err
-						}
-						if p.bPtr, err = alloc(len(src.BF32) * 4); err != nil {
-							return err
-						}
-						if err = ld.uploadF32(p.bPtr, src.BF32); err != nil {
-							return err
-						}
-					}
-				case "f32":
-					if len(src.AF32) != src.Rank*src.InDim || len(src.BF32) != src.OutDim*src.Rank {
-						return fmt.Errorf("looped LoRA %s F32 payload has invalid size", src.Target)
-					}
-					if p.aPtr, err = alloc(len(src.AF32) * 4); err != nil {
-						return err
-					}
-					if err = ld.uploadF32(p.aPtr, src.AF32); err != nil {
-						return err
-					}
-					if p.bPtr, err = alloc(len(src.BF32) * 4); err != nil {
-						return err
-					}
-					if err = ld.uploadF32(p.bPtr, src.BF32); err != nil {
-						return err
-					}
-				default:
-					return fmt.Errorf("unsupported looped LoRA dtype %q for %s", src.DType, src.Target)
-				}
-			}
-			if len(src.BiasDelta) > 0 {
-				p.biasHost = append([]float32(nil), src.BiasDelta...)
-				p.hasBias = true
-				if p.biasPtr, err = alloc(len(src.BiasDelta) * 4); err != nil {
-					return err
-				}
-				if err = ld.uploadF32(p.biasPtr, src.BiasDelta); err != nil {
-					return err
-				}
-			}
-			h.projs = append(h.projs, p)
-			h.byKey[key] = &h.projs[len(h.projs)-1]
-		}
-		return nil
-	})
+	h := &loopedLoRAHandleImpl{model: m, id: weights.AdapterID, digest: weights.Digest}
+	tensors, err := h.prepareTensors(weights.Projections)
 	if err != nil {
-		_ = h.freeAllocsLocked()
 		return nil, err
+	}
+	if err := r.withContext(func() error {
+		return ld.uploadLoRATensors(h, tensors)
+	}); err != nil {
+		return nil, errors.Join(err, h.freeAllocsLocked())
 	}
 	ld.handles = append(ld.handles, h)
 	return h, nil
