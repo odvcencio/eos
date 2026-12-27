@@ -159,7 +159,7 @@ func newLoopedTestBlock(t testing.TB, format string, capacity, passes, vocabRows
 			return make([]byte, packing.MatrixBytes(2*width, hidden)), nil
 		}, 0)
 	if err != nil {
-		if os.Getenv("EOS_KUDA") == "1" {
+		if mode := os.Getenv("EOS_KUDA"); mode == "1" || mode == "all" {
 			t.Fatal(err)
 		}
 		t.Skipf("CUDA unavailable: %v", err)
@@ -180,7 +180,7 @@ func newLoopedTestBlock(t testing.TB, format string, capacity, passes, vocabRows
 		EmbedNorm: ones, FinalNorm: ones, OutputQuery: ones,
 	}
 	if err := m.InitLoopedDevice(cfg); err != nil {
-		if os.Getenv("EOS_KUDA") == "1" {
+		if mode := os.Getenv("EOS_KUDA"); mode == "1" || mode == "all" {
 			t.Fatal(err)
 		}
 		t.Skipf("looped PTX not ready (Stage 4): %v", err)

@@ -143,7 +143,9 @@ func openCUDAWorkspace(device int) (*RoutedQ4, error) {
 		}
 	}()
 	r := &RoutedQ4{lib: lib}
-	r.kuda.enabled = os.Getenv("EOS_KUDA") == "1"
+	mode := os.Getenv("EOS_KUDA")
+	r.kuda.allMatvec = mode == "all"
+	r.kuda.enabled = mode == "1" || r.kuda.allMatvec
 	for _, s := range []struct {
 		name string
 		fn   any

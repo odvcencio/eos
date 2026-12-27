@@ -19,6 +19,8 @@ type kudaLooped struct {
 	enabled               bool
 	module                uintptr
 	sconv2, sconv4, adamW uintptr
+	q4Group, q4, f32      uintptr
+	allMatvec             bool
 }
 
 // Callers hold r.mu with the workspace's CUDA context current.
@@ -26,7 +28,7 @@ func (r *RoutedQ4) loadKudaLooped() error {
 	if !r.kuda.enabled || r.kuda.module != 0 {
 		return nil
 	}
-	k := kudaLooped{enabled: true}
+	k := kudaLooped{enabled: true, allMatvec: r.kuda.allMatvec}
 	if err := routedCUDAError("load Kuda looped PTX", loadPTXGZ(r.d.load, &k.module, kudaLoopedPTX)); err != nil {
 		return err
 	}
@@ -37,6 +39,9 @@ func (r *RoutedQ4) loadKudaLooped() error {
 		{"eos_sconv2_add", &k.sconv2},
 		{"eos_sconv4_add", &k.sconv4},
 		{"eos_adamw", &k.adamW},
+		{"eos_q4_matvec_grouped", &k.q4Group},
+		{"eos_q4_matvec", &k.q4},
+		{"eos_f32_matvec", &k.f32},
 	} {
 		if err := routedCUDAError(f.name, r.d.function(f.fn, k.module, f.name)); err != nil {
 			return errors.Join(err, routedCUDAError("unload partial Kuda module", r.d.unload(k.module)))

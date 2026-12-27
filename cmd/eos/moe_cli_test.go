@@ -408,9 +408,9 @@ func TestMoEKudaCUDA(t *testing.T) {
 	}
 	var tokens []int
 	var adapter, checkpoint []byte
-	for _, mode := range []string{"0", "1"} {
+	for _, mode := range []string{"0", "1", "all"} {
 		t.Setenv("EOS_KUDA", mode)
-		wantKuda := mode == "1"
+		wantKuda := mode != "0"
 		raw := runMoECLICaptured(t, "bench", "--local", "--dir", dir, "--backend", "cuda",
 			"--expert-format", "q4", "--kv-format", "q4", "--runs", "1",
 			"--tokens", "1,2,3,4,5,6", "--max-tokens", "16", "--json")
@@ -421,12 +421,20 @@ func TestMoEKudaCUDA(t *testing.T) {
 			} `json:"per_run"`
 			VRAM struct {
 				Stats struct {
-					Kuda bool `json:"kuda_sconv"`
+					Kuda    bool `json:"kuda_sconv"`
+					Grouped bool `json:"kuda_grouped_q4"`
+					Q4      bool `json:"kuda_q4_matvec"`
+					F32     bool `json:"kuda_f32_matvec"`
 				} `json:"stats"`
 			} `json:"vram_stats"`
 		}
-		if err := json.Unmarshal([]byte(raw), &bench); err != nil || bench.Backend != "cuda" || bench.VRAM.Stats.Kuda != wantKuda || len(bench.Runs) != 1 || len(bench.Runs[0].IDs) == 0 {
+		if err := json.Unmarshal([]byte(raw), &bench); err != nil || bench.Backend != "cuda" || len(bench.Runs) != 1 || len(bench.Runs[0].IDs) == 0 {
 			t.Fatalf("Kuda=%s bench: %v %s", mode, err, raw)
+		}
+		stats := bench.VRAM.Stats
+		all := mode == "all"
+		if stats.Kuda != wantKuda || stats.Grouped != wantKuda || stats.Q4 != all || stats.F32 != all {
+			t.Fatalf("Kuda=%s, submitted kernels %+v", mode, stats)
 		}
 		out := filepath.Join(dir, "model"+mode+".eosn")
 		ckpt := filepath.Join(dir, "step"+mode+".eosckpt")

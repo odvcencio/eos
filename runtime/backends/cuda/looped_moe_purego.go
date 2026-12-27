@@ -1633,6 +1633,11 @@ func (ld *residentLoopedDevice) launchBlockAttnRes(states uint64, numStates int,
 
 func (ld *residentLoopedDevice) launchQ4Matvec(weight, x, dst uint64, rows, cols, accum int) error {
 	r := ld.model.r
+	if r.kuda.allMatvec && r.kuda.q4 != 0 && accum == 0 {
+		if args, ok := kudaQ4Args(weight, x, dst, rows, cols); ok {
+			return r.kudaQ4Matvec(args)
+		}
+	}
 	var bias uint64
 	rr, cc, ac := int32(rows), int32(cols), int32(accum)
 	return r.gpuLaunch(ld.kQ4Matvec, (rows+3)/4, 1, 128, unsafe.Pointer(&weight), unsafe.Pointer(&x), unsafe.Pointer(&dst), unsafe.Pointer(&bias), unsafe.Pointer(&rr), unsafe.Pointer(&cc), unsafe.Pointer(&ac))
@@ -1640,6 +1645,10 @@ func (ld *residentLoopedDevice) launchQ4Matvec(weight, x, dst uint64, rows, cols
 
 func (ld *residentLoopedDevice) launchF32Matvec(weight, x, dst uint64, rows, cols, accum int) error {
 	r := ld.model.r
+	if r.kuda.allMatvec && r.kuda.f32 != 0 && accum == 0 && rows > 0 && rows <= math.MaxInt32 && cols > 0 && cols <= math.MaxInt32 && cols%4 == 0 &&
+		weight != 0 && x != 0 && dst != 0 && (weight|x)%16 == 0 && dst%4 == 0 {
+		return r.kudaF32Matvec(weight, x, dst, rows, cols)
+	}
 	var bias uint64
 	rr, cc, ac := int32(rows), int32(cols), int32(accum)
 	return r.gpuLaunch(ld.kF32Matvec, (rows+3)/4, 1, 128, unsafe.Pointer(&weight), unsafe.Pointer(&x), unsafe.Pointer(&dst), unsafe.Pointer(&bias), unsafe.Pointer(&rr), unsafe.Pointer(&cc), unsafe.Pointer(&ac))
@@ -2507,8 +2516,14 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 		return err
 	}
 	kvDim := layer.kvHeads * layer.headDim
-	if err := ld.projMatVec(layer.wq, inputs.q, ld.qBuf); err != nil {
+	grouped, err := ld.kudaProjectAttention(layer, inputs)
+	if err != nil {
 		return err
+	}
+	if !grouped.q {
+		if err := ld.projMatVec(layer.wq, inputs.q, ld.qBuf); err != nil {
+			return err
+		}
 	}
 	if err := ld.applyLoRA(l, backend.MoETargetAttnQ, inputs.q, ld.qBuf, hidden, layer.heads*layer.headDim); err != nil {
 		return err
@@ -2526,8 +2541,10 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			return err
 		}
 	}
-	if err := ld.projMatVec(layer.wk, inputs.k, ld.kProj); err != nil {
-		return err
+	if !grouped.k {
+		if err := ld.projMatVec(layer.wk, inputs.k, ld.kProj); err != nil {
+			return err
+		}
 	}
 	if err := ld.applyLoRA(l, backend.MoETargetAttnK, inputs.k, ld.kProj, hidden, kvDim); err != nil {
 		return err
@@ -2556,8 +2573,10 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err := ld.launchL2Clip(ld.kBuf, layer.kvHeads, layer.headDim, layer.qkClip, 0, 1); err != nil {
 		return err
 	}
-	if err := ld.projMatVec(layer.wv, inputs.v, ld.vProj); err != nil {
-		return err
+	if !grouped.v {
+		if err := ld.projMatVec(layer.wv, inputs.v, ld.vProj); err != nil {
+			return err
+		}
 	}
 	if err := ld.applyLoRA(l, backend.MoETargetAttnV, inputs.v, ld.vProj, hidden, kvDim); err != nil {
 		return err
@@ -2658,15 +2677,19 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			out.VCache = vCache
 		}
 	}
-	if err := ld.projMatVec(layer.gateAttn, inputs.q, ld.gateBuf); err != nil {
-		return err
+	if !grouped.gate {
+		if err := ld.projMatVec(layer.gateAttn, inputs.q, ld.gateBuf); err != nil {
+			return err
+		}
 	}
 	if err := ld.applyLoRA(l, backend.MoETargetAttnGate, inputs.q, ld.gateBuf, hidden, layer.heads*layer.headDim); err != nil {
 		return err
 	}
 	if layer.dRel > 0 {
-		if err := ld.projMatVec(layer.wr, inputs.q, ld.relBuf); err != nil {
-			return err
+		if !grouped.rel {
+			if err := ld.projMatVec(layer.wr, inputs.q, ld.relBuf); err != nil {
+				return err
+			}
 		}
 		if useDev {
 			if err := ld.launchL2ClipDev(ld.relBuf, layer.heads, layer.dRel, layer.relClip, layer.relL2Scale, layer.sliding, layer.logFloor, layer.logFloorAlpha); err != nil {

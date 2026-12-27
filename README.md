@@ -197,12 +197,17 @@ EOS_KUDA=0 eos moe bench --local --dir "$mini" --backend cuda --tokens 1,2,3,4 -
 EOS_KUDA=1 eos moe bench --local --dir "$mini" --backend cuda --tokens 1,2,3,4 --runs 5 --json
 ```
 
-`EOS_KUDA=1` fuses two- and four-tap output convolutions with their residual additions.
-The benchmark reports `vram_stats.stats.kuda_sconv` when it submits a fused kernel.
-Full traces retain the separate attention result. Other widths use the existing CUDA
-kernels. The same switch enables Kuda AdamW for `eos moe train-lora --backend cuda`.
-Look for `kuda_adamw` in the training JSON. The switch is read when the device
-workspace opens. Leave it unset to use the default kernels.
+`EOS_KUDA=1` groups up to five eligible Q4 attention projections in one launch
+and fuses two- and four-tap output convolutions with their residual additions.
+Check `vram_stats.stats.kuda_grouped_q4` and `kuda_sconv` to see which kernels ran.
+Full traces retain the separate attention result. The same switch enables Kuda
+AdamW for `eos moe train-lora --backend cuda`. Look for `kuda_adamw` in the training JSON.
+
+`EOS_KUDA=all` also enables individual aligned Q4 and float32 matrix-vector
+products (`kuda_q4_matvec` and `kuda_f32_matvec`). These can be slower on some
+shapes. The projections use parallel sums with `@fastmath`, so compare token IDs
+as well as timing. Unsupported layouts use the existing kernels. The device
+workspace reads the switch when it opens. Leave it unset to use the defaults.
 
 The Go binary embeds the [Kuda kernels](runtime/backends/cuda/kuda/looped.kd) as
 compressed PTX. Normal builds need no Kuda compiler or CUDA toolkit. To rebuild
@@ -211,6 +216,8 @@ the module and its manifest entry on Linux, run
 The generator uses a pinned compiler through `go run`. On a CUDA machine,
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -count=1 -run 'TestKuda|TestMoEKudaCUDA' ./runtime/backends/cuda ./cmd/eos`
 checks GPU results, recurrent state, generated tokens and saved training files.
+To time separate and grouped projections with and without CUDA graph replay, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAGroupedAttention$' ./runtime/backends/cuda`.
 
 On CUDA, set `EOS_LOOPED_VERIFY_BLOCK=1` with a speculative mode to try verifying several guesses in one vocabulary projection. The causal layers still run in order. A mismatch can require replaying part of the block. This experiment is off by default and falls back to serial verification when graph replay is unavailable.
 
