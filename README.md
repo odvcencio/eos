@@ -213,6 +213,10 @@ You can resume an existing checkpoint with the switch on or off.
 To compare 20 training steps on a small synthetic model, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.
 
+With `EOS_KUDA=1`, resetting the model between requests batches the writes
+that clear convolution history, token counters and cached positions.
+Check `kuda_reset` in the CUDA executor statistics.
+
 For Mini serving with `--moe-prefix-cache`, `EOS_KUDA=1` batches CUDA
 checkpoint copies and restores token and layer counters together. The
 decoder keeps a host copy of each saved branch. It can also reuse one

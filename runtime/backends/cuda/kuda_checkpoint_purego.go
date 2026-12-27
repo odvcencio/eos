@@ -2,7 +2,11 @@
 
 package cuda
 
-import "unsafe"
+import (
+	"fmt"
+	"math"
+	"unsafe"
+)
 
 // A bounded checkpoint may outlive several other checkpoints. Keep a host
 // copy for each one, plus a single device copy for the most recent save or
@@ -147,37 +151,109 @@ type kudaFillJob struct {
 	bits, words uint32
 }
 
-func (ld *residentLoopedDevice) restoreKudaCounters() error {
-	r := ld.model.r
-	var jobs [5]kudaFillJob
-	jobs[0] = kudaFillJob{ld.posDev, uint32(ld.pos), 1}
-	n := 1
-	flush := func() error {
-		if err := r.gpuLaunch(r.kuda.fillGroup, 1, n, 32, unsafe.Pointer(&jobs)); err != nil {
-			return err
-		}
-		clear(jobs[:])
-		n = 0
+// Keep counters, convolution histories and position rings in separate
+// batches so a long sequence does not set the grid for one-word writes.
+type loopedFillBatch struct {
+	ld            *residentLoopedDevice
+	jobs          [5]kudaFillJob
+	count, widest int
+	submitted     bool
+}
+
+func (b *loopedFillBatch) add(dst uint64, bits uint32, words int) error {
+	if dst == 0 || words <= 0 {
 		return nil
+	}
+	if b.ld.model.r.kuda.fillGroup == 0 {
+		return b.ld.fillWords(dst, bits, words)
+	}
+	if words > math.MaxUint32 || dst%4 != 0 {
+		return fmt.Errorf("invalid looped fill for %d words", words)
+	}
+	b.jobs[b.count] = kudaFillJob{dst, bits, uint32(words)}
+	b.count++
+	b.widest = max(b.widest, words)
+	if b.count == len(b.jobs) {
+		return b.flush()
+	}
+	return nil
+}
+
+func (b *loopedFillBatch) flush() error {
+	if b.count == 0 {
+		return nil
+	}
+	r := b.ld.model.r
+	threads := 256
+	if b.widest <= 32 {
+		threads = 32
+	}
+	if err := r.gpuLaunch(r.kuda.fillGroup, (b.widest+threads-1)/threads, b.count, threads, unsafe.Pointer(&b.jobs)); err != nil {
+		return err
+	}
+	clear(b.jobs[:])
+	b.count, b.widest = 0, 0
+	b.submitted = true
+	return nil
+}
+
+func (ld *residentLoopedDevice) restoreKudaCounters() error {
+	batch := loopedFillBatch{ld: ld}
+	if err := batch.add(ld.posDev, uint32(ld.pos), 1); err != nil {
+		return err
 	}
 	for i := range ld.slots {
 		s := &ld.slots[i]
-		if s.visitDev == 0 {
-			continue
-		}
-		jobs[n] = kudaFillJob{s.visitDev, uint32(s.visit), 1}
-		n++
-		if n == len(jobs) {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-	}
-	if n != 0 {
-		if err := flush(); err != nil {
+		if err := batch.add(s.visitDev, uint32(s.visit), 1); err != nil {
 			return err
 		}
 	}
-	r.stats.KudaCounters = true
+	if err := batch.flush(); err != nil {
+		return err
+	}
+	if batch.submitted {
+		ld.model.r.stats.KudaCounters = true
+	}
+	return nil
+}
+
+func (ld *residentLoopedDevice) resetLoopedBuffers() error {
+	counters := loopedFillBatch{ld: ld}
+	conv := loopedFillBatch{ld: ld}
+	positions := loopedFillBatch{ld: ld}
+	if err := counters.add(ld.posDev, 0, 1); err != nil {
+		return err
+	}
+	for i := range ld.slots {
+		s := &ld.slots[i]
+		if err := counters.add(s.visitDev, 0, 1); err != nil {
+			return err
+		}
+		if s.maxLen <= 0 {
+			continue
+		}
+		for _, part := range ld.convBuffers(s) {
+			if err := conv.add(part.ptr, 0, part.floats); err != nil {
+				return err
+			}
+		}
+		// The device visit count hides stale K/V. Traces still consult
+		// the position cache. Host counters require clearing K/V as well.
+		if ld.devCountersActive() {
+			if err := positions.add(s.posCache, ^uint32(0), s.maxLen); err != nil {
+				return err
+			}
+		} else if err := ld.zeroSlotKV(s); err != nil {
+			return err
+		}
+	}
+	for _, batch := range [...]*loopedFillBatch{&counters, &conv, &positions} {
+		if err := batch.flush(); err != nil {
+			return err
+		}
+	}
+	if counters.submitted || conv.submitted || positions.submitted {
+		ld.model.r.stats.KudaReset = true
+	}
 	return nil
 }
