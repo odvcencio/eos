@@ -20,6 +20,9 @@ type RoutedQ4Stats struct {
 	KudaQ4Matvec   bool   `json:"kuda_q4_matvec,omitempty"`
 	KudaF32Matvec  bool   `json:"kuda_f32_matvec,omitempty"`
 
+	// KudaLoRAPacks counts host-to-device copies combining multiple tensors.
+	KudaLoRAPacks uint64 `json:"kuda_lora_packs,omitempty"`
+
 	Device                           string `json:"device"`
 	ExpertBatches                    uint64 `json:"expert_batches"`
 	ExpertEvaluations                uint64 `json:"expert_evaluations"`

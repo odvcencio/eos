@@ -1,0 +1,299 @@
+//go:build (linux && (amd64 || arm64)) || (windows && amd64)
+
+package cuda
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"slices"
+	"testing"
+	"unsafe"
+
+	"m31labs.dev/eos/runtime/backend"
+)
+
+type fakeLoRAMemory struct {
+	live                     map[uint64][]byte
+	sizes                    []int
+	copies                   int
+	oom, failAlloc, failCopy int
+}
+
+func newLoRAMemory(t *testing.T, enabled bool) (*ResidentExperts, *fakeLoRAMemory) {
+	t.Helper()
+	r := &RoutedQ4{lib: 1}
+	r.kuda.enabled = enabled
+	m := &ResidentExperts{r: r}
+	setLoopedDevice(m, &residentLoopedDevice{model: m})
+	mem := &fakeLoRAMemory{live: map[uint64][]byte{}}
+	t.Cleanup(func() {
+		setLoopedDevice(m, nil)
+		if len(mem.live) > 0 {
+			t.Errorf("%d leaked device allocations", len(mem.live))
+		}
+	})
+	r.d.push = func(uintptr) int32 { return 0 }
+	r.d.pop = func(*uintptr) int32 { return 0 }
+	r.d.alloc = func(p *uint64, n uintptr) int32 {
+		mem.sizes = append(mem.sizes, int(n))
+		switch len(mem.sizes) {
+		case mem.oom:
+			return 2
+		case mem.failAlloc:
+			return 1
+		}
+		*p = uint64(len(mem.sizes)) << 24
+		mem.live[*p] = make([]byte, n)
+		return 0
+	}
+	r.d.upload = func(p uint64, src unsafe.Pointer, n uintptr) int32 {
+		if n == 0 || uintptr(len(mem.live[p])) != n {
+			t.Fatalf("unexpected copy of %d bytes to %x", n, p)
+		}
+		mem.copies++
+		if mem.copies == mem.failCopy {
+			return 1
+		}
+		copy(mem.live[p], unsafe.Slice((*byte)(src), n))
+		return 0
+	}
+	r.d.free = func(p uint64) int32 {
+		if _, ok := mem.live[p]; !ok {
+			t.Fatalf("invalid free %x", p)
+		}
+		delete(mem.live, p)
+		return 0
+	}
+	return m, mem
+}
+
+func mixedLoRAWeights() backend.MoELoRAWeights {
+	return backend.MoELoRAWeights{AdapterID: "mixed", Digest: "test", Projections: []backend.MoELoRAProjection{
+		{Target: backend.MoETargetAttnQ, Layer: 0, DType: " q4 ", Rank: 1, InDim: 2, OutDim: 1, AF32: []float32{1, -2}, BF32: []float32{3}},
+		{Target: backend.MoETargetAttnK, Layer: 0, DType: "BF16", Rank: 1, InDim: 3, OutDim: 2, ABF16: []uint16{4, 5, 6}, BBF16: []uint16{7, 8}},
+		{Target: backend.MoETargetRouterBias, Layer: -1, DType: "bias", OutDim: 2, BiasDelta: []float32{9, 10}},
+	}}
+}
+
+func TestKudaLoRAUploads(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		oom     int
+		sizes   []int
+		packs   uint64
+	}{
+		{"disabled", false, 0, []int{8, 4, 6, 4, 8}, 0},
+		{"packed", true, 0, []int{18, 12}, 2},
+		{"fragmented", true, 2, []int{18, 12, 4, 8}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, mem := newLoRAMemory(t, tc.enabled)
+			mem.oom = tc.oom
+			w := mixedLoRAWeights()
+			handle, err := m.LoadLoopedLoRA(w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := handle.(*loopedLoRAHandleImpl)
+			defer h.Release()
+			if h.DeviceBytes() != 30 || !slices.Equal(mem.sizes, tc.sizes) || mem.copies != len(mem.live) || m.r.Stats().KudaLoRAPacks != tc.packs {
+				t.Fatalf("bytes=%d sizes=%v copies=%d packs=%d", h.DeviceBytes(), mem.sizes, mem.copies, m.r.Stats().KudaLoRAPacks)
+			}
+			var got []byte
+			for _, base := range h.allocs {
+				got = append(got, mem.live[base]...)
+			}
+			var want []byte
+			for _, data := range []any{[]float32{1, -2, 3}, []uint16{4, 5, 6, 7, 8}, []float32{9, 10}} {
+				want, err = binary.Append(want, binary.LittleEndian, data)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("payload %x want %x", got, want)
+			}
+			q, k, bias := &h.projs[0], &h.projs[1], &h.projs[2]
+			if q.isBF16 || !k.isBF16 || h.byKey[loopedLoRAKey{layer: 0, target: backend.MoETargetAttnQ}] != q {
+				t.Fatal("bad dtype or projection index")
+			}
+			if tc.enabled && (q.bPtr != q.aPtr+8 || k.aPtr != q.aPtr+12 || k.bPtr%4 != 0 || bias.biasPtr%4 != 0) {
+				t.Fatal("bad offsets")
+			}
+			clear(w.Projections[2].BiasDelta)
+			if !slices.Equal(bias.biasHost, []float32{9, 10}) {
+				t.Fatal("borrowed host bias")
+			}
+			if err := h.Release(); err != nil || len(mem.live) != 0 || h.DeviceBytes() != 0 {
+				t.Fatalf("release: %v", err)
+			}
+		})
+	}
+}
+
+func TestKudaLoRAUploadFailures(t *testing.T) {
+	for _, tc := range []string{"invalid", "overflow", "duplicate", "alloc", "copy", "oom"} {
+		t.Run(tc, func(t *testing.T) {
+			m, mem := newLoRAMemory(t, true)
+			w := mixedLoRAWeights()
+			switch tc {
+			case "invalid":
+				w.Projections[1].BBF16 = nil
+			case "overflow":
+				p := &w.Projections[0]
+				p.Rank = 2
+				p.InDim = math.MaxInt/2 + 2
+				p.BF32 = []float32{3, 4}
+			case "duplicate":
+				w.Projections = append(w.Projections, w.Projections[0])
+			case "alloc":
+				mem.failAlloc = 2
+			case "copy":
+				mem.failCopy = 2
+			case "oom":
+				mem.oom = 1
+				mem.failAlloc = 3
+			}
+			if h, err := m.LoadLoopedLoRA(w); err == nil || h != nil || len(m.loopedDevice().handles) != 0 {
+				t.Fatalf("handle=%v err=%v", h, err)
+			}
+			if mem.failAlloc == 0 && mem.failCopy == 0 && len(mem.sizes) != 0 {
+				t.Fatal("allocated before validation")
+			}
+		})
+	}
+}
+
+func TestKudaLoRAUploadLimit(t *testing.T) {
+	m, mem := newLoRAMemory(t, true)
+	w := mixedLoRAWeights()
+	p := &w.Projections[0]
+	p.DType = "f32"
+	p.InDim = kudaLoRAPackBytes/4 + 1
+	p.AF32 = make([]float32, p.InDim)
+	p.OutDim = kudaLoRAPackBytes/4 - 1
+	p.BF32 = make([]float32, p.OutDim)
+	w.Projections[1].InDim = 2
+	w.Projections[1].ABF16 = []uint16{4, 5}
+	h, err := m.LoadLoopedLoRA(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	if !slices.Equal(mem.sizes, []int{kudaLoRAPackBytes + 4, kudaLoRAPackBytes, 12}) || cap(m.loopedDevice().loraUpload) != kudaLoRAPackBytes {
+		t.Fatalf("allocations %v, scratch %d", mem.sizes, cap(m.loopedDevice().loraUpload))
+	}
+}
+
+func TestKudaCUDAMixedLoRA(t *testing.T) {
+	t.Setenv("EOS_KUDA", "1")
+	m := newLoopedTestVocab(t, "q4", 8, 1, 8)
+	ld := m.loopedDevice()
+	w := mixedLoRAWeights()
+	w.Projections[0].Scale = 1
+	k := &w.Projections[1]
+	k.Scale = 1
+	k.ABF16 = []uint16{0x3f80, 0x4000, 0x4040} // 1, 2, 3
+	k.BBF16 = []uint16{0x4080, 0xbf80}         // 4, -1
+	h, err := m.LoadLoopedLoRA(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	// Reuse the staging buffer for another adapter while the first is live.
+	clear(w.Projections[0].AF32)
+	clear(k.ABF16)
+	other, err := m.LoadLoopedLoRA(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetActiveLoopedLoRA(h); err != nil {
+		t.Fatal(err)
+	}
+	if h.DeviceBytes() != 30 || m.r.Stats().KudaLoRAPacks != 4 {
+		t.Fatal("mixed adapter did not use two packs per upload")
+	}
+	if err := m.r.withContext(func() error {
+		x, err := ld.uploadF32Slice([]float32{1, 2, 3})
+		if err != nil {
+			return err
+		}
+		for i, want := range [][]float32{{-4}, {61, -8}} {
+			p := w.Projections[i]
+			dst, err := ld.uploadF32Slice([]float32{5, 6})
+			if err != nil {
+				return err
+			}
+			if err := ld.applyLoRA(0, p.Target, x, dst, p.InDim, p.OutDim); err != nil {
+				return err
+			}
+			got, err := ld.downloadF32(p.OutDim, dst)
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s output %v want %v", p.Target, got, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func kudaAdapterWeights(layers, dim int) backend.MoELoRAWeights {
+	const rank = 8
+	w := backend.MoELoRAWeights{AdapterID: "trial", Digest: "test"}
+	for layer := range layers {
+		for j, tgt := range []backend.MoENeedleTarget{backend.MoETargetAttnQ, backend.MoETargetAttnK, backend.MoETargetAttnV, backend.MoETargetAttnOut, backend.MoETargetRouter} {
+			n := dim
+			if j == 1 || j == 2 {
+				n = max(32, dim/4)
+			}
+			if j == 4 {
+				n = 64
+			}
+			w.Projections = append(w.Projections, backend.MoELoRAProjection{Layer: layer, Target: tgt, InDim: dim, OutDim: n, Rank: rank, Scale: 0.25, DType: "f32", AF32: kudaValues(dim*rank, layer*7+j), BF32: kudaValues(n*rank, layer*5+j+31)})
+		}
+		w.Projections = append(w.Projections, backend.MoELoRAProjection{Layer: layer, Target: backend.MoETargetRouterBias, OutDim: 64, DType: "bias", BiasDelta: kudaValues(64, layer+31)})
+	}
+	return w
+}
+
+// Measure loading and releasing the adapter separately from activation,
+// inference and optimizer updates. The hidden size only affects the adapter.
+func BenchmarkKudaCUDAAdapterUpload(b *testing.B) {
+	for _, shape := range [][2]int{{2, 128}, {16, 1024}, {32, 3584}} {
+		for _, mode := range []string{"0", "1"} {
+			b.Run(fmt.Sprintf("layers%d_dim%d/kuda%s", shape[0], shape[1], mode), func(b *testing.B) {
+				b.Setenv("EOS_KUDA", mode)
+				m := newLoopedTestVocab(b, "q4", 8, 1, 8)
+				w := kudaAdapterWeights(shape[0], shape[1])
+				h, err := m.LoadLoopedLoRA(w)
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.SetBytes(int64(h.DeviceBytes()))
+				allocations := len(h.(*loopedLoRAHandleImpl).allocs)
+				if err := h.Release(); err != nil {
+					b.Fatal(err)
+				}
+				for b.Loop() {
+					h, err := m.LoadLoopedLoRA(w)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if err := h.Release(); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.ReportMetric(float64(allocations), "device-allocs/op")
+			})
+		}
+	}
+}
