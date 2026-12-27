@@ -237,7 +237,12 @@ The Go binary embeds the [Kuda kernels](runtime/backends/cuda/kuda/looped.kd) as
 compressed PTX. Normal builds need no Kuda compiler or CUDA toolkit. To rebuild
 the module and its manifest entry on Linux, run
 `CGO_ENABLED=0 go generate -run 'kuda/generate.go' ./runtime/backends/cuda`.
-The generator uses a pinned compiler through `go run`. On a CUDA machine,
+The generator uses a pinned compiler through `go run`. Before replacing any
+embedded files, it builds a pure Go package from the same source and checks
+convolution history, projections, normalization, AdamW and word transfers.
+To run those checks and verify the embedded files on a CPU, use
+`(cd runtime/backends/cuda && CGO_ENABLED=0 go run kuda/generate.go -check)`.
+On a CUDA machine,
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -count=1 -run 'TestKuda|TestMoEKudaCUDA' ./runtime/backends/cuda ./cmd/eos`
 checks GPU results, recurrent state, streamed completions, generated tokens and saved training files.
 To time separate and grouped normalization and projections with and without CUDA graph replay, run

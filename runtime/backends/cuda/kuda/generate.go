@@ -9,6 +9,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -24,22 +25,55 @@ const (
 )
 
 func main() {
-	if err := generate(); err != nil {
+	check := flag.Bool("check", false, "run the pure Go tests and verify the embedded PTX without rewriting files")
+	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected arguments")
+	}
+	if err := generate(*check); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func generate() error {
+func runGo(dir string, args ...string) error {
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0")
+	return cmd.Run()
+}
+
+// The same source must pass the numerical examples on a CPU before
+// the generator replaces either checked-in CUDA file.
+func checkGo(tmp string) error {
+	dir := filepath.Join(tmp, "looped")
+	if err := runGo("", "run", compiler, "build", "--target=gopkg", "--purego", "-o", dir, source); err != nil {
+		return err
+	}
+	tests, err := os.ReadFile("kuda/testdata/looped_test.go")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "looped_test.go"), tests, 0600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module m31labs.dev/eos/loopedcheck\n\ngo 1.26\n"), 0600); err != nil {
+		return err
+	}
+	return runGo(dir, "test", "-count=1", ".")
+}
+
+func generate(check bool) error {
 	tmp, err := os.MkdirTemp("", "eos-kuda-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
 	path := filepath.Join(tmp, "looped.ptx")
-	cmd := exec.Command("go", "run", compiler, "build", "--target=ptx", "--march=sm_75", "--ptx-groups=5", "-o", path, source)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0")
-	if err := cmd.Run(); err != nil {
+	if err := checkGo(tmp); err != nil {
+		return fmt.Errorf("Kuda CPU check: %w", err)
+	}
+	if err := runGo("", "run", compiler, "build", "--target=ptx", "--march=sm_75", "--ptx-groups=5", "-o", path, source); err != nil {
 		return err
 	}
 	ptx, err := os.ReadFile(path)
@@ -81,8 +115,24 @@ func generate() error {
 	if err != nil {
 		return err
 	}
+	data = append(data, '\n')
+	if check {
+		for _, file := range []struct {
+			name string
+			want []byte
+		}{{artifact, packed.Bytes()}, {manifest, data}} {
+			got, err := os.ReadFile(file.name)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(got, file.want) {
+				return fmt.Errorf("%s is stale. Run go generate -run 'kuda/generate.go' .", file.name)
+			}
+		}
+		return nil
+	}
 	if err := os.WriteFile(artifact, packed.Bytes(), 0644); err != nil {
 		return err
 	}
-	return os.WriteFile(manifest, append(data, '\n'), 0644)
+	return os.WriteFile(manifest, data, 0644)
 }

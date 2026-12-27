@@ -1,0 +1,136 @@
+// The generator runs these examples against the pure Go package built
+// from looped.kd. Use exact inputs so reduction order cannot hide errors.
+package looped
+
+import (
+	"slices"
+	"testing"
+)
+
+func TestConvolutionHistory(t *testing.T) {
+	for _, n := range []int{0, 1, 3, 4, 17, 257} {
+		out := make([]float32, n+1)
+		out[n] = 1234567
+		x, residual, history := make([]float32, n), make([]float32, n), make([]float32, n)
+		h := make([]History3, n)
+		t2, t4 := make([]Taps2, n), make([]Taps4, n)
+		for i := range x {
+			x[i] = float32(i + 1)
+			residual[i] = float32(i - 5)
+			history[i] = 4
+			t2[i] = Taps2{2, -3}
+			t4[i] = Taps4{2, 1, -1, 3}
+			h[i] = History3{1, 2, 3}
+		}
+		EosSconv2Add(x, t2, history, residual, out[:n], 0.5)
+		for i, v := range x {
+			if out[i] != residual[i]+0.5*(8-2*v) || history[i] != v {
+				t.Fatalf("two taps length %d row %d", n, i)
+			}
+		}
+		EosSconv4Add(x, t4, h, residual, out[:n], 0.25)
+		for i, v := range x {
+			if out[i] != residual[i]+0.25*(1+4*v) || h[i] != (History3{2, 3, v}) {
+				t.Fatalf("four taps length %d row %d", n, i)
+			}
+		}
+		if out[n] != 1234567 {
+			t.Fatal("wrote past the convolution output")
+		}
+	}
+}
+
+func TestAdamW(t *testing.T) {
+	p := []float32{4, 4, 4}
+	m, v := make([]float32, 3), make([]float32, 3)
+	// At the first step, bias correction gives an adaptive term
+	// of -1, 0 or 1. Zero denominator leaves just the weight decay.
+	EosAdamw(p, []float32{-2, 0, 2}, m, v, 0.125, 0.5, 0.25, 0, 0.5, 0.5, 0.75)
+	if !slices.Equal(p, []float32{3.875, 3.75, 3.625}) || !slices.Equal(m, []float32{-1, 0, 1}) || !slices.Equal(v, []float32{3, 0, 3}) {
+		t.Fatalf("parameters %v first moment %v second moment %v", p, m, v)
+	}
+}
+
+func TestProjections(t *testing.T) {
+	const rows, cols = 17, 40
+	out := make([]float32, rows+1)
+	out[rows] = 42
+	w4, x4 := make([]Vec4, rows*cols), make([]Vec4, cols)
+	codes, x8 := make([]uint32, rows*cols), make([]Vec8, cols)
+	scales := make([]float32, rows*cols/8)
+	for j := range x4 {
+		x4[j] = Vec4{1, 2, 3, 4}
+		x8[j] = Vec8{1, 2, 3, 4, 5, 6, 7, 8}
+	}
+	for j := range w4 {
+		w4[j] = Vec4{float32(j / cols), 4, 3, 2}
+		if j/cols%2 == 0 {
+			codes[j] = 0xfedcba98
+		} else {
+			codes[j] = 0x01234567
+		}
+		scales[j/8] = float32(j/8 + 1)
+	}
+	EosF32Matvec(w4, x4, out[:rows])
+	for i := range rows {
+		if out[i] != cols*float32(i+25) {
+			t.Fatalf("float row %d got %g", i, out[i])
+		}
+	}
+	EosQ4Matvec(codes, scales, x8, out[:rows])
+	for i := range rows {
+		// Five scales per row. The decoded weights are 0..7 or -1..-8.
+		dot := float32(168)
+		if i%2 != 0 {
+			dot = -204
+		}
+		if out[i] != dot*cols*float32(i*5+3) {
+			t.Fatalf("packed row %d got %g", i, out[i])
+		}
+	}
+	if out[rows] != 42 {
+		t.Fatal("wrote past the projection output")
+	}
+}
+
+func TestNormalization(t *testing.T) {
+	for _, n := range []int{1, 3, 255, 256, 257, 896} {
+		x, w, y := make([]Vec4, n), make([]Vec4, n), make([]Vec4, n)
+		for i := range x {
+			x[i] = Vec4{1, -1, -1, 1}
+			w[i] = Vec4{1, 2, 3, 4}
+		}
+		EosRms4(x, w, y, float32(n*4), 3)
+		for i, v := range y {
+			if v != (Vec4{0.5, -1, -1.5, 2}) {
+				t.Fatalf("length %d row %d got %v", n, i, v)
+			}
+		}
+		clear(x)
+		EosRms4(x, w, y, float32(n*4), 0)
+		for i, v := range y {
+			if v != (Vec4{}) {
+				t.Fatalf("zero input length %d row %d got %v", n, i, v)
+			}
+		}
+	}
+}
+
+func TestWords(t *testing.T) {
+	src := []uint32{0, 0x80000000, 0x7fc00001, 0xdeadbeef, 0xffffffff}
+	dst := make([]uint32, len(src)+1)
+	dst[len(src)] = 123
+	EosCopyWords(src, dst[:len(src)])
+	if !slices.Equal(src, dst[:len(src)]) {
+		t.Fatalf("copy changed bits %x", dst)
+	}
+	EosFillWords(dst[:len(src)], 0xffffffff)
+	for i, v := range dst[:len(src)] {
+		if v != 0xffffffff {
+			t.Fatalf("word %d got %#x", i, v)
+		}
+	}
+	if dst[len(src)] != 123 {
+		t.Fatal("wrote past the last word")
+	}
+}
