@@ -202,8 +202,12 @@ all three have aligned weights and the channel count is divisible by four.
 It groups up to five eligible Q4 attention projections in a second launch
 and fuses two- and four-tap output convolutions with their residual additions.
 Full attention can also compute the FP32 key and value convolution weights
-and optional attention sink together. Look for `kuda_grouped_rms`,
-`kuda_grouped_q4`, `kuda_grouped_f32` and `kuda_sconv` under `vram_stats.stats`.
+and optional attention sink together. A single launch then convolves both
+keys and values, clips the keys, normalizes the values and advances both
+histories. This works for one-, two- and four-tap full attention with grouped
+controls and two- or four-tap sliding attention. Check `kuda_kv_conv_norm`
+under `vram_stats.stats` for this step. The other steps report `kuda_grouped_rms`,
+`kuda_grouped_q4`, `kuda_grouped_f32` and `kuda_sconv`.
 Full traces retain the separate attention result. The same switch enables Kuda
 AdamW for `eos moe train-lora --backend cuda`. The optimizer combines up to
 65,536 parameters per update with 1 MiB of reusable device storage. Larger
@@ -245,8 +249,8 @@ To run those checks and verify the embedded files on a CPU, use
 On a CUDA machine,
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -count=1 -run 'TestKuda|TestMoEKudaCUDA' ./runtime/backends/cuda ./cmd/eos`
 checks GPU results, recurrent state, streamed completions, generated tokens and saved training files.
-To time separate and grouped normalization and projections with and without CUDA graph replay, run
-`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAGrouped(Attention|Controls|RMS)$' ./runtime/backends/cuda`.
+To time separate and grouped normalization, projections and K/V convolutions with and without CUDA graph replay, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAGrouped(Attention|Controls|RMS|KV)$' ./runtime/backends/cuda`.
 
 On CUDA, set `EOS_LOOPED_VERIFY_BLOCK=1` with a speculative mode to try verifying several guesses in one vocabulary projection. The causal layers still run in order. A mismatch can require replaying part of the block. This experiment is off by default and falls back to serial verification when graph replay is unavailable.
 

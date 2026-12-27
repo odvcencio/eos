@@ -28,11 +28,16 @@ func TestKudaLoopedModule(t *testing.T) {
 		// The driver copies the descriptor array by value. Check its full
 		// size even if a launch only uses two of the five slots.
 		for name, size := range map[string]uintptr{
-			"eos_q4_matvec_grouped":  unsafe.Sizeof([5]kudaQ4Projection{}),
-			"eos_f32_matvec_grouped": unsafe.Sizeof([5]kudaF32Projection{}),
-			"eos_rms4_grouped":       unsafe.Sizeof([5]kudaRMSJob{}),
-			"eos_copy_words_grouped": unsafe.Sizeof([5]kudaCopyJob{}),
-			"eos_fill_words_grouped": unsafe.Sizeof([5]kudaFillJob{}),
+			"eos_kv_dynamic1_rows_grouped": unsafe.Sizeof([5]kudaKVDynamic1{}),
+			"eos_kv_dynamic2_rows_grouped": unsafe.Sizeof([5]kudaKVDynamic2{}),
+			"eos_kv_dynamic4_rows_grouped": unsafe.Sizeof([5]kudaKVDynamic4{}),
+			"eos_kv_static2_rows_grouped":  unsafe.Sizeof([5]kudaKVStatic{}),
+			"eos_kv_static4_rows_grouped":  unsafe.Sizeof([5]kudaKVStatic{}),
+			"eos_q4_matvec_grouped":        unsafe.Sizeof([5]kudaQ4Projection{}),
+			"eos_f32_matvec_grouped":       unsafe.Sizeof([5]kudaF32Projection{}),
+			"eos_rms4_grouped":             unsafe.Sizeof([5]kudaRMSJob{}),
+			"eos_copy_words_grouped":       unsafe.Sizeof([5]kudaCopyJob{}),
+			"eos_fill_words_grouped":       unsafe.Sizeof([5]kudaFillJob{}),
 		} {
 			want := fmt.Sprintf(".visible .entry %s(\n    .param .align 8 .b8 kd_jobs[%d]", name, size)
 			if !strings.Contains(code, want) {
@@ -62,7 +67,10 @@ func TestKudaLoopedModule(t *testing.T) {
 			"eos_q4_matvec_grouped": 6, "eos_q4_matvec": 7,
 			"eos_f32_matvec": 8, "eos_rms4_grouped": 9, "eos_rms4": 10,
 			"eos_copy_words_grouped": 11, "eos_fill_words_grouped": 12,
-			"eos_f32_matvec_grouped": 13,
+			"eos_f32_matvec_grouped":       13,
+			"eos_kv_dynamic1_rows_grouped": 14, "eos_kv_dynamic2_rows_grouped": 15,
+			"eos_kv_dynamic4_rows_grouped": 16, "eos_kv_static2_rows_grouped": 17,
+			"eos_kv_static4_rows_grouped": 18,
 		}[name]
 		return 0
 	}
@@ -77,7 +85,7 @@ func TestKudaLoopedModule(t *testing.T) {
 	want := kudaLooped{
 		enabled: true, standalone: true, module: 42,
 		sconv2: 2, sconv4: 4, adamW: 5, q4Group: 6, q4: 7, f32: 8,
-		rms4Group: 9, rms4: 10, copyGroup: 11, fillGroup: 12, f32Group: 13,
+		rms4Group: 9, rms4: 10, copyGroup: 11, fillGroup: 12, f32Group: 13, kv: kudaKVKernels{14, 15, 16, 17, 18},
 	}
 	if loads != 2 || r.kuda != want {
 		t.Fatalf("loads %d, %+v", loads, r.kuda)
@@ -280,6 +288,14 @@ func TestKudaCUDALoopedParity(t *testing.T) {
 				return err
 			}
 			for i, layer := range ld.layers {
+				ld.layers[i].qkClip = 0.8
+				for j, ptr := range []uint64{layer.kStaticW, layer.vStaticW, layer.ksconv, layer.vsconv} {
+					if ptr != 0 {
+						if err := ld.uploadF32(ptr, kudaValues(64, 9+i+j)); err != nil {
+							return err
+						}
+					}
+				}
 				if err := ld.uploadF32(layer.attnSconv, kudaValues(128, i+2)); err != nil {
 					return err
 				}
@@ -302,8 +318,8 @@ func TestKudaCUDALoopedParity(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := kd.DecodeGreedyLoopedTokenGPU(row, 2)
-		if err != nil || got != want || !kd.r.Stats().KudaSConv || !kd.r.Stats().KudaGroupedQ4 || !kd.r.Stats().KudaGroupedRMS || !kd.r.Stats().KudaGroupedF32 {
-			t.Fatalf("greedy step %d: got %d, want %d, SConv=%t, grouped=%t, rms=%t, controls=%t, err=%v", step, got, want, kd.r.Stats().KudaSConv, kd.r.Stats().KudaGroupedQ4, kd.r.Stats().KudaGroupedRMS, kd.r.Stats().KudaGroupedF32, err)
+		if err != nil || got != want || !kd.r.Stats().KudaSConv || !kd.r.Stats().KudaGroupedQ4 || !kd.r.Stats().KudaGroupedRMS || !kd.r.Stats().KudaGroupedF32 || !kd.r.Stats().KudaKV {
+			t.Fatalf("greedy step %d: got %d, want %d, SConv=%t, grouped=%t, rms=%t, controls=%t, kv=%t, err=%v", step, got, want, kd.r.Stats().KudaSConv, kd.r.Stats().KudaGroupedQ4, kd.r.Stats().KudaGroupedRMS, kd.r.Stats().KudaGroupedF32, kd.r.Stats().KudaKV, err)
 		}
 		ld := kd.loopedDevice()
 		if os.Getenv("EOS_LOOPED_NO_GRAPH") == "1" {

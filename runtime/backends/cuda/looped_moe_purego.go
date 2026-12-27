@@ -1791,6 +1791,58 @@ func (ld *residentLoopedDevice) launchVRMS(v uint64, kvHeads, headDim int) error
 	return r.gpuLaunch(ld.kVRMSNorm, kvHeads, 1, 256, unsafe.Pointer(&v), unsafe.Pointer(&kh), unsafe.Pointer(&hd), unsafe.Pointer(&eps))
 }
 
+// K and V projections, adapter updates and any pre-convolution trace
+// copies have completed. The two histories can now advance together.
+func (ld *residentLoopedDevice) finishLoopedKV(layer *loopedLayerDev, slot *loopedSlotDev, inputs loopedAttentionInputs, controls bool) error {
+	if ok, err := ld.kudaKV(layer, slot, controls); ok || err != nil {
+		return err
+	}
+	kvDim := layer.kvHeads * layer.headDim
+	if layer.sliding {
+		if err := ld.launchStaticSConv(ld.kProj, layer.ksconv, slot.kConv, ld.kBuf, kvDim, layer.sconvKernel); err != nil {
+			return err
+		}
+	} else {
+		var dynPtr uint64
+		if controls {
+			dynPtr = ld.dynBuf
+		} else if layer.kWeightProj.valid {
+			if err := ld.launchF32Matvec(layer.kWeightProj.ptr, inputs.k, ld.dynBuf, layer.kWeightProj.rows, layer.kWeightProj.cols, 0); err != nil {
+				return err
+			}
+			dynPtr = ld.dynBuf
+		}
+		if err := ld.launchDynSConv(ld.kProj, layer.kStaticW, dynPtr, slot.kConv, ld.kBuf, kvDim, layer.kvHeads, layer.sconvKernel); err != nil {
+			return err
+		}
+	}
+	if err := ld.launchL2Clip(ld.kBuf, layer.kvHeads, layer.headDim, layer.qkClip, 0, 1); err != nil {
+		return err
+	}
+	if layer.sliding {
+		if err := ld.launchStaticSConv(ld.vProj, layer.vsconv, slot.vConv, ld.vBuf, kvDim, layer.sconvKernel); err != nil {
+			return err
+		}
+	} else {
+		var dynPtr uint64
+		if controls {
+			dynPtr = ld.dynV
+		} else if layer.vWeightProj.valid {
+			if err := ld.launchF32Matvec(layer.vWeightProj.ptr, inputs.v, ld.dynBuf, layer.vWeightProj.rows, layer.vWeightProj.cols, 0); err != nil {
+				return err
+			}
+			dynPtr = ld.dynBuf
+		}
+		if err := ld.launchDynSConv(ld.vProj, layer.vStaticW, dynPtr, slot.vConv, ld.vBuf, kvDim, layer.kvHeads, layer.sconvKernel); err != nil {
+			return err
+		}
+	}
+	if err := ld.launchVRMS(ld.vBuf, layer.kvHeads, layer.headDim); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (ld *residentLoopedDevice) launchKVStoreF32(slot *loopedSlotDev, k, v uint64, ring, entryPos int) error {
 	r := ld.model.r
 	kd, ml, ri, ep := int32(slot.kvDim), int32(slot.maxLen), int32(ring), int32(entryPos)
@@ -2596,27 +2648,6 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			return err
 		}
 	}
-	if layer.sliding {
-		if err := ld.launchStaticSConv(ld.kProj, layer.ksconv, slot.kConv, ld.kBuf, kvDim, layer.sconvKernel); err != nil {
-			return err
-		}
-	} else {
-		var dynPtr uint64
-		if controls {
-			dynPtr = ld.dynBuf
-		} else if layer.kWeightProj.valid {
-			if err := ld.launchF32Matvec(layer.kWeightProj.ptr, inputs.k, ld.dynBuf, layer.kWeightProj.rows, layer.kWeightProj.cols, 0); err != nil {
-				return err
-			}
-			dynPtr = ld.dynBuf
-		}
-		if err := ld.launchDynSConv(ld.kProj, layer.kStaticW, dynPtr, slot.kConv, ld.kBuf, kvDim, layer.kvHeads, layer.sconvKernel); err != nil {
-			return err
-		}
-	}
-	if err := ld.launchL2Clip(ld.kBuf, layer.kvHeads, layer.headDim, layer.qkClip, 0, 1); err != nil {
-		return err
-	}
 	if !grouped.v {
 		if err := ld.projMatVec(layer.wv, inputs.v, ld.vProj); err != nil {
 			return err
@@ -2630,25 +2661,7 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 			return err
 		}
 	}
-	if layer.sliding {
-		if err := ld.launchStaticSConv(ld.vProj, layer.vsconv, slot.vConv, ld.vBuf, kvDim, layer.sconvKernel); err != nil {
-			return err
-		}
-	} else {
-		var dynPtr uint64
-		if controls {
-			dynPtr = ld.dynV
-		} else if layer.vWeightProj.valid {
-			if err := ld.launchF32Matvec(layer.vWeightProj.ptr, inputs.v, ld.dynBuf, layer.vWeightProj.rows, layer.vWeightProj.cols, 0); err != nil {
-				return err
-			}
-			dynPtr = ld.dynBuf
-		}
-		if err := ld.launchDynSConv(ld.vProj, layer.vStaticW, dynPtr, slot.vConv, ld.vBuf, kvDim, layer.kvHeads, layer.sconvKernel); err != nil {
-			return err
-		}
-	}
-	if err := ld.launchVRMS(ld.vBuf, layer.kvHeads, layer.headDim); err != nil {
+	if err := ld.finishLoopedKV(layer, slot, inputs, controls); err != nil {
 		return err
 	}
 	if useDev {
