@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -906,5 +907,49 @@ func TestMoENeedleV3AttachDecoder(t *testing.T) {
 	}
 	if err := model.DetachNeedle(); err != nil {
 		t.Fatalf("second DetachNeedle should be a no-op success: %v", err)
+	}
+}
+
+func TestLoopedRouterDeltas(t *testing.T) {
+	for _, globalFirst := range []bool{true, false} {
+		m := &LoopedMoEDecoder{}
+		state := &LoopedMoEState{scratch: &LoopedMoEScratch{}}
+		base := []float32{4, 1 << 24}
+		projs := []backend.MoELoRAProjection{
+			{Target: backend.MoETargetRouterBias, Layer: -1, OutDim: 2, DType: "bias", BiasDelta: []float32{2, -1 << 24}},
+			{Target: backend.MoETargetRouterBias, Layer: 1, OutDim: 2, DType: "bias", BiasDelta: []float32{3, 1}},
+		}
+		// The second element also checks rounding in adapter order.
+		want := []float32{9, 1}
+		if !globalFirst {
+			projs[0], projs[1] = projs[1], projs[0]
+			want[1] = 0
+		}
+		if err := m.AttachNeedle(&MoENeedleV3{Weights: backend.MoELoRAWeights{Projections: projs}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range projs {
+			clear(p.BiasDelta)
+		}
+		check := func(layer int, want []float32) {
+			t.Helper()
+			if got := m.routerBiasForLayer(state, layer, base); !slices.Equal(got, want) {
+				t.Fatalf("globalFirst=%t layer=%d got %v want %v", globalFirst, layer, got, want)
+			}
+		}
+		check(0, []float32{6, 0})
+		check(1, want)
+		if err := m.setNeedleActive(false); err != nil {
+			t.Fatal(err)
+		}
+		check(1, base)
+		if err := m.setNeedleActive(true); err != nil {
+			t.Fatal(err)
+		}
+		check(1, want)
+		if err := m.DetachNeedle(); err != nil {
+			t.Fatal(err)
+		}
+		check(1, []float32{4, 1 << 24})
 	}
 }

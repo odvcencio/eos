@@ -2,6 +2,7 @@ package eosruntime
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"m31labs.dev/eos/runtime/backend"
@@ -24,7 +25,7 @@ func (m *LoopedMoEDecoder) AttachNeedle(needle *MoENeedleV3) error {
 	specCopy := needle.Spec
 	v3SyncSpec(&specCopy)
 	attached := make([]attachedLoRAProj, 0, len(needle.Weights.Projections))
-	biasMap := make(map[int][]float32)
+	biasMap := make(map[int][][]float32)
 	for _, p := range needle.Weights.Projections {
 		if p.Target != "" && !backend.ValidMoENeedleTarget(p.Target) {
 			return fmt.Errorf("invalid needle target %q", p.Target)
@@ -42,7 +43,22 @@ func (m *LoopedMoEDecoder) AttachNeedle(needle *MoENeedleV3) error {
 		}
 		attached = append(attached, ap)
 		if p.Target == backend.MoETargetRouterBias && len(p.BiasDelta) > 0 {
-			biasMap[p.Layer] = append([]float32(nil), p.BiasDelta...)
+			// CUDA and Metal add all applicable deltas in adapter order.
+			// Copy a shared delta once and share it between layer lists.
+			delta := slices.Clone(p.BiasDelta)
+			if p.Layer < 0 {
+				for layer := range biasMap {
+					if layer >= 0 {
+						biasMap[layer] = append(biasMap[layer], delta)
+					}
+				}
+				biasMap[-1] = append(biasMap[-1], delta)
+			} else {
+				if _, ok := biasMap[p.Layer]; !ok {
+					biasMap[p.Layer] = slices.Clone(biasMap[-1])
+				}
+				biasMap[p.Layer] = append(biasMap[p.Layer], delta)
+			}
 		}
 	}
 	m.needleMu.Lock()
@@ -153,9 +169,9 @@ func (m *LoopedMoEDecoder) routerBiasForLayer(state *LoopedMoEState, layer int, 
 	if m == nil || !m.hasRouterBiasDelta(layer) {
 		return base
 	}
-	delta, ok := m.routerBiasByLayer[layer]
+	deltas, ok := m.routerBiasByLayer[layer]
 	if !ok {
-		delta = m.routerBiasByLayer[-1]
+		deltas = m.routerBiasByLayer[-1]
 	}
 	scr := m.ensureScratch(state)
 	buf := scr.routerBiasBuf
@@ -164,8 +180,10 @@ func (m *LoopedMoEDecoder) routerBiasForLayer(state *LoopedMoEState, layer int, 
 		scr.routerBiasBuf = buf
 	}
 	copy(buf, base)
-	for i := 0; i < len(base) && i < len(delta); i++ {
-		buf[i] += delta[i]
+	for _, delta := range deltas {
+		for i := 0; i < len(base) && i < len(delta); i++ {
+			buf[i] += delta[i]
+		}
 	}
 	return buf[:len(base)]
 }
