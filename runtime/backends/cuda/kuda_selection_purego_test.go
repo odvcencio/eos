@@ -307,8 +307,8 @@ func TestKudaCUDAVerifyWideHead(t *testing.T) {
 				if err != nil || rewind == nil {
 					t.Fatalf("verify %d: %v", count, err)
 				}
-				if m.Stats().KudaVerifyArgmax != (mode != "0") {
-					t.Fatal("wrong verifier selection path")
+				if s := m.Stats(); s.KudaVerifyArgmax != (mode != "0") || s.KudaVerifyQ4 != (mode != "0") {
+					t.Fatal("wrong verifier projection or selection path")
 				}
 				for _, id := range ids {
 					if id != cols-2 {

@@ -86,7 +86,7 @@ func (m *ResidentExperts) VerifyLoopedDraftGPU(embedRows [][]float32, prediction
 }
 
 // The batched projection dispatches through launchQ4BatchLocked (Tensor Core Q4
-// on sm_80+ for batch >= 8 and aligned shapes, scalar warp Q4 fallback otherwise).
+// on sm_80+ for batch >= 8 and aligned shapes, then Kuda or native warp Q4).
 // Keep per-row LoRA, softcap and tie-breaking in the same order, and read all
 // choices back in one transfer.
 func (ld *residentLoopedDevice) predictLoopedRowsLocked(predictions []int32) error {

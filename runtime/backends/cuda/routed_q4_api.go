@@ -25,6 +25,7 @@ type RoutedQ4Stats struct {
 
 	// Greedy decoding and batched speculative verification are independent.
 	KudaArgmax       bool `json:"kuda_argmax,omitempty"`
+	KudaVerifyQ4     bool `json:"kuda_verify_q4,omitempty"`
 	KudaVerifyArgmax bool `json:"kuda_verify_argmax,omitempty"`
 
 	// KudaLoRAPacks counts host-to-device copies combining multiple tensors.
