@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227114855-e82716e86b17"
+	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227121352-f3708086895f"
 	source   = "kuda/looped.kd"
 	artifact = "kuda_looped.ptx.gz"
 	manifest = "ptx_manifest.json"
@@ -36,7 +36,7 @@ func generate() error {
 	}
 	defer os.RemoveAll(tmp)
 	path := filepath.Join(tmp, "looped.ptx")
-	cmd := exec.Command("go", "run", compiler, "build", "--target=ptx", "--march=sm_75", "-o", path, source)
+	cmd := exec.Command("go", "run", compiler, "build", "--target=ptx", "--march=sm_75", "--ptx-groups=5", "-o", path, source)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0")
 	if err := cmd.Run(); err != nil {

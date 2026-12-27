@@ -1,6 +1,6 @@
-// One Kuda iteration owns one channel and its entire oldest-first history.
-// The host passes disjoint device buffers in declaration order. The final
-// launch argument is the common slice length in elements.
+// The first three kernels take a common element count after the declared
+// arguments. Each convolution channel owns its oldest-first history.
+// The projections below take row and column counts instead.
 pkg looped
 
 @repr(c)
@@ -65,5 +65,57 @@ func adamw(param: []mut f32, grad: []f32, m: []mut f32, v: []mut f32, lr: f32, b
         }
         let p = param[i]
         param[i] = p - lr * (adapt + decay * p)
+    }
+}
+
+// Each column holds four f32 values or eight weights in one Q4 word.
+// The warp reduction uses the same lane order as the CUDA projection.
+// A group of eight Q4 words shares one scale.
+
+@repr(c)
+struct Vec4 {
+    a: f32, b: f32, c: f32, d: f32,
+}
+
+@repr(c)
+struct Vec8 {
+    a: f32, b: f32, c: f32, d: f32,
+    e: f32, f: f32, g: f32, h: f32,
+}
+
+@fastmath
+@export("eos_f32_matvec")
+func f32_matvec(w: []Vec4, x: []Vec4, out: []mut f32) {
+    par for row in 0..out.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            let i = row * x.len + j
+            let dot = w[i].a * x[j].a + w[i].b * x[j].b + w[i].c * x[j].c + w[i].d * x[j].d
+            sum = sum + dot
+        }
+        out[row] = sum
+    }
+}
+
+@fastmath
+@export("eos_q4_matvec")
+func q4_matvec(w: []u32, scales: []f32, x: []Vec8, out: []mut f32) {
+    par for row in 0..out.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            let i = row * x.len + j
+            let q = w[i]
+            let v0 = (((q & 15u32) as f32) - 8.0f32) * x[j].a
+            let v1 = ((((q >> 4u32) & 15u32) as f32) - 8.0f32) * x[j].b
+            let v2 = ((((q >> 8u32) & 15u32) as f32) - 8.0f32) * x[j].c
+            let v3 = ((((q >> 12u32) & 15u32) as f32) - 8.0f32) * x[j].d
+            let v4 = ((((q >> 16u32) & 15u32) as f32) - 8.0f32) * x[j].e
+            let v5 = ((((q >> 20u32) & 15u32) as f32) - 8.0f32) * x[j].f
+            let v6 = ((((q >> 24u32) & 15u32) as f32) - 8.0f32) * x[j].g
+            let v7 = ((((q >> 28u32) & 15u32) as f32) - 8.0f32) * x[j].h
+            let dot = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
+            sum = sum + dot * scales[i / 8]
+        }
+        out[row] = sum
     }
 }
