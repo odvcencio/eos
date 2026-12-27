@@ -91,6 +91,7 @@ func TestLoopedPromptCacheReusesRestoredCheckpoint(t *testing.T) {
 		{edit, 12, true},
 		{[]int32{1, 2, 3, 4, 8, 9}, 11, false}, // Same write count, new boundary.
 		{[]int32{1, 2, 3, 4, 7, 8}, 11, true},
+		{[]int32{1, 2, 3, 4, 7, 8}, 12, false}, // Restore four tokens, advance one, keep the write count.
 	} {
 		before := slot.cache.saved
 		opts := loopedGenerationOptions{MaxNewTokens: tc.budget, Temperature: 0.7, Seed: int64(i + 1)}
