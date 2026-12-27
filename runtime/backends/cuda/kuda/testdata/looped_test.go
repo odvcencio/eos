@@ -213,3 +213,22 @@ func TestLowRankProjection(t *testing.T) {
 		t.Fatalf("rank order: %v", out)
 	}
 }
+
+func TestBF16LowRankProjection(t *testing.T) {
+	tmp := []float32{0, 0, 31}
+	EosLoraInputBf16([]uint16{0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0}, []float32{1, -1, 2}, tmp[:2])
+	if !slices.Equal(tmp, []float32{5, 11, 31}) {
+		t.Fatalf("input product %v", tmp)
+	}
+	out := []float32{1, 2, 3, 33}
+	EosLoraOutputBf16([]uint16{0x3f80, 0x3f80, 0xbf80, 0x3f80, 0x3f80, 0xbf80}, tmp[:2], out[:3], 0.5)
+	if !slices.Equal(out, []float32{9, 5, 0, 33}) {
+		t.Fatalf("output product %v", out)
+	}
+	for _, w := range []uint16{1, 0x8001, 0x3f81, 0xbf81} {
+		EosLoraInputBf16([]uint16{w}, []float32{1}, tmp[:1])
+		if math.Float32bits(tmp[0]) != uint32(w)<<16 {
+			t.Fatalf("%04x expanded to %08x", w, math.Float32bits(tmp[0]))
+		}
+	}
+}

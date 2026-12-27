@@ -353,3 +353,31 @@ func lora_output(b: []f32, tmp: []f32, out: []mut f32, scale: f32) {
         out[row] = out[row] + scale * sum
     }
 }
+
+// Expand the high half of each f32 on load. Keep the same reduction
+// order and f32 intermediate storage as the uncompressed updates.
+@fastmath
+@export("eos_lora_input_bf16")
+func lora_input_bf16(a: []u16, x: []f32, tmp: []mut f32) {
+    par for row in 0..tmp.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            let bits = a[row * x.len + j]
+            let v = math.f32_from_bits((bits as u32) << 16u32)
+            sum = sum + v * x[j]
+        }
+        tmp[row] = sum
+    }
+}
+
+@export("eos_lora_output_bf16")
+func lora_output_bf16(b: []u16, tmp: []f32, out: []mut f32, scale: f32) {
+    par for row in 0..out.len {
+        var sum: f32 = 0.0f32
+        for j in 0..tmp.len {
+            let v = math.f32_from_bits((b[row * tmp.len + j] as u32) << 16u32)
+            sum = sum + v * tmp[j]
+        }
+        out[row] = out[row] + scale * sum
+    }
+}
