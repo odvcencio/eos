@@ -1,0 +1,17 @@
+pkg selection
+
+// Retain the first index on ties. Ignore an unordered later candidate.
+@export("eos_argmax_rows")
+func argmax_rows(logits: []f32, ids: []mut u32) {
+    par for row in 0..ids.len {
+        let width = logits.len / ids.len
+        let start = row * width
+        var best: usize = 0
+        for j in 1..width {
+            if logits[start + j] > logits[start + best] {
+                best = j
+            }
+        }
+        ids[row] = best as u32
+    }
+}

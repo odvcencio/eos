@@ -20,6 +20,10 @@ type RoutedQ4Stats struct {
 	KudaQ4Matvec   bool   `json:"kuda_q4_matvec,omitempty"`
 	KudaF32Matvec  bool   `json:"kuda_f32_matvec,omitempty"`
 
+	// Greedy decoding and batched speculative verification are independent.
+	KudaArgmax       bool `json:"kuda_argmax,omitempty"`
+	KudaVerifyArgmax bool `json:"kuda_verify_argmax,omitempty"`
+
 	// KudaLoRAPacks counts host-to-device copies combining multiple tensors.
 	KudaLoRAPacks uint64 `json:"kuda_lora_packs,omitempty"`
 

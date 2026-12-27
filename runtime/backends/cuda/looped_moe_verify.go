@@ -14,6 +14,7 @@ var _ backend.LoopedMoEDraftExecutor = (*ResidentExperts)(nil)
 
 type loopedDraftWorkspace struct {
 	inputs, logits, ids uint64
+	partValues, partIDs uint64
 	backup              uint64
 	backupBytes         int
 	epoch               uint64
@@ -39,8 +40,16 @@ func (ld *residentLoopedDevice) reserveVerifierLocked() error {
 		}
 		backup += min(s.maxLen, limit) * kvBytes
 	}
+	r := ld.model.r
+	if err := r.loadKudaSelection(); err != nil {
+		return err
+	}
 	rows := ld.model.vocabRows
-	ptr, err := ld.allocBytes(4*limit*(ld.hidden+rows+1) + backup)
+	var partBytes int
+	if r.selection.rows != 0 && splitKudaArgmax(limit, rows) {
+		partBytes = 4 * limit * kudaArgmaxParts
+	}
+	ptr, err := ld.allocBytes(4*limit*(ld.hidden+rows+1) + 2*partBytes + backup)
 	if err != nil {
 		return err
 	}
@@ -49,6 +58,11 @@ func (ld *residentLoopedDevice) reserveVerifierLocked() error {
 	v.logits = ptr + uint64(4*limit*ld.hidden)
 	v.ids = v.logits + uint64(4*limit*rows)
 	v.backup = v.ids + 4*limit
+	if partBytes != 0 {
+		v.partValues = v.backup
+		v.partIDs = v.partValues + uint64(partBytes)
+		v.backup = v.partIDs + uint64(partBytes)
+	}
 	v.backupBytes = backup
 	return nil
 }
@@ -87,6 +101,10 @@ func (ld *residentLoopedDevice) predictLoopedRowsLocked(predictions []int32) err
 		if err := ld.applyLoRA(-1, backend.MoETargetVocabHead, x, logits, ld.hidden, m.vocabRows); err != nil {
 			return err
 		}
+		if r.selection.rows != 0 {
+			// Finish every independent adapter update before reducing the batch.
+			continue
+		}
 		if ld.finalSoftcap > 0 {
 			if err := ld.launchSoftcap(logits, m.vocabRows, ld.finalSoftcap); err != nil {
 				return err
@@ -96,6 +114,18 @@ func (ld *residentLoopedDevice) predictLoopedRowsLocked(predictions []int32) err
 			return err
 		}
 		if err := ld.copyBytes(v.ids+uint64(i*4), ld.argmaxOut, 4); err != nil {
+			return err
+		}
+	}
+	if r.selection.rows != 0 {
+		// The dense score rows are contiguous. Apply the same elementwise
+		// softcap once and write winners directly into the download buffer.
+		if ld.finalSoftcap > 0 {
+			if err := ld.launchSoftcap(v.logits, m.vocabRows*len(predictions), ld.finalSoftcap); err != nil {
+				return err
+			}
+		}
+		if err := r.launchKudaArgmax(v.logits, v.ids, v.partValues, v.partIDs, len(predictions), m.vocabRows); err != nil {
 			return err
 		}
 	}
