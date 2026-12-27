@@ -681,6 +681,9 @@ func (m *ResidentExperts) InitLoopedDevice(cfg backend.LoopedModelDeviceConfig) 
 		if err := r.loadKudaLooped(); err != nil {
 			return err
 		}
+		if err := r.loadKudaRoutes(ld.numExperts, ld.topK); err != nil {
+			return err
+		}
 		if r.kuda.standalone {
 			if err := r.loadKudaSelection(); err != nil {
 				return err
@@ -1854,6 +1857,9 @@ func (ld *residentLoopedDevice) launchAttnForwardDev(layer *loopedLayerDev, slot
 
 func (ld *residentLoopedDevice) launchBiasedTopK(logits, bias uint64) error {
 	r := ld.model.r
+	if r.routes.module != 0 && r.useKudaRoutes(ld.numExperts, ld.topK) && logits != 0 && ld.model.ids != 0 && r.coef != 0 {
+		return ld.launchKudaRoutes(logits, bias)
+	}
 	ne, tk := int32(ld.numExperts), int32(ld.topK)
 	var sm int32
 	if ld.isSoftmax {

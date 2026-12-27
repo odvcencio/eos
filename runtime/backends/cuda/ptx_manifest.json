@@ -40,6 +40,13 @@
     "source_sha256": "49798c8a565e5109c8b4c81f18b86f5dd8935e81249c346a21af91e420f18e32",
     "headers": {}
   },
+  "kuda_routes.ptx.gz": {
+    "ptx_gz_sha256": "701b17ace0f4dafc09bf3372cbd77cba7b12d871c3039871ad05719e8ae6f2b4",
+    "ptx_sha256": "971ce943a9e6c7cbd67fa2eeff80a1c375a5ac967bf46cf6c77a4550872dd84e",
+    "source": "kuda/routes.kd",
+    "source_sha256": "f91a2ecca65ed88a94865b70a3c73e37f44257c39e06245fd8a5a833cdb8498b",
+    "headers": {}
+  },
   "kuda_selection.ptx.gz": {
     "ptx_gz_sha256": "2eea88349b3e03db329093e3173335099a6c4b96e0ff6addcccc6391882b4c90",
     "ptx_sha256": "12a19cf0c127306b1c5f0a0273c6511dd6cab72877121dbafc9b5418daa29122",

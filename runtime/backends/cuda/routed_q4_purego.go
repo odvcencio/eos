@@ -68,6 +68,7 @@ type RoutedQ4 struct {
 	lib, ctx, module            uintptr
 	kuda                        kudaLooped
 	selection                   kudaSelection
+	routes                      kudaRoutes
 	transpose                   kudaTranspose
 	tc                          loopedTCState
 	prefillModule               uintptr
@@ -627,6 +628,10 @@ func (r *RoutedQ4) Close() error {
 		if r.transpose.module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda transpose module", r.d.unload(r.transpose.module)))
 			r.transpose = kudaTranspose{}
+		}
+		if r.routes.module != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda routes module", r.d.unload(r.routes.module)))
+			r.routes = kudaRoutes{}
 		}
 		if r.selection.module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda selection module", r.d.unload(r.selection.module)))

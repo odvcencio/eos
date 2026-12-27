@@ -221,6 +221,17 @@ You can resume an existing checkpoint with the switch on or off.
 To compare 20 training steps on a small synthetic model, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.
 
+With 32 to 256 experts, `EOS_KUDA=1` also runs the
+[router](runtime/backends/cuda/kuda/routes.kd) in one CUDA warp. It
+selects up to 32 experts by sigmoid or softmax score plus bias, then
+normalizes the original scores. `EOS_KUDA=all` also enables this path
+below 32 experts. Larger routers keep the existing CUDA kernel.
+Check `kuda_router` in `vram_stats.stats` or the training JSON.
+Approximate exponentials can affect close rankings across devices.
+
+To time a router that selects eight of 128 experts, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDARouter$' -benchtime=128x ./runtime/backends/cuda`.
+
 For resident Q4 experts, `EOS_KUDA=1` uses the router's device IDs to
 compute the gate and up projections together. Each warp applies SwiGLU
 before storing its output. This saves a launch and avoids storing

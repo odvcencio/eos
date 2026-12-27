@@ -20,6 +20,9 @@ type RoutedQ4Stats struct {
 	KudaQ4Matvec   bool   `json:"kuda_q4_matvec,omitempty"`
 	KudaF32Matvec  bool   `json:"kuda_f32_matvec,omitempty"`
 
+	// KudaRouter records device top-k selection and weight normalization.
+	KudaRouter bool `json:"kuda_router,omitempty"`
+
 	// KudaExpertGate includes SwiGLU. The down projection can run separately.
 	KudaExpertGate bool `json:"kuda_expert_gate,omitempty"`
 	KudaExpertDown bool `json:"kuda_expert_down,omitempty"`
