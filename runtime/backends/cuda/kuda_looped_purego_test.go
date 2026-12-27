@@ -70,7 +70,7 @@ func TestKudaLoopedModule(t *testing.T) {
 			"eos_f32_matvec_grouped":       13,
 			"eos_kv_dynamic1_rows_grouped": 14, "eos_kv_dynamic2_rows_grouped": 15,
 			"eos_kv_dynamic4_rows_grouped": 16, "eos_kv_static2_rows_grouped": 17,
-			"eos_kv_static4_rows_grouped": 18,
+			"eos_kv_static4_rows_grouped": 18, "eos_advance": 19,
 		}[name]
 		return 0
 	}
@@ -85,7 +85,7 @@ func TestKudaLoopedModule(t *testing.T) {
 	want := kudaLooped{
 		enabled: true, standalone: true, module: 42,
 		sconv2: 2, sconv4: 4, adamW: 5, q4Group: 6, q4: 7, f32: 8,
-		rms4Group: 9, rms4: 10, copyGroup: 11, fillGroup: 12, f32Group: 13, kv: kudaKVKernels{14, 15, 16, 17, 18},
+		rms4Group: 9, rms4: 10, copyGroup: 11, fillGroup: 12, f32Group: 13, kv: kudaKVKernels{14, 15, 16, 17, 18}, advance: 19,
 	}
 	if loads != 2 || r.kuda != want {
 		t.Fatalf("loads %d, %+v", loads, r.kuda)

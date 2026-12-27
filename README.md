@@ -221,6 +221,12 @@ With `EOS_KUDA=1`, resetting the model between requests batches the writes
 that clear convolution history, token counters and cached positions.
 Check `kuda_reset` in the CUDA executor statistics.
 
+With device counters, Kuda advances the token position and layer visits
+inside the decoder. This removes a host upload per token and a separate
+position launch per prompt row during graph replay. Traces and rewinds
+resynchronize the counters before reuse. Check `kuda_advance` in the
+CUDA executor statistics.
+
 For Mini serving with `--moe-prefix-cache`, `EOS_KUDA=1` batches CUDA
 checkpoint copies and restores token and layer counters together. The
 decoder keeps a host copy of each saved branch. It can also reuse one

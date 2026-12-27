@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227142310-6aba7c04cf5b"
+	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227144251-c26098710f8c"
 	source   = "kuda/looped.kd"
 	artifact = "kuda_looped.ptx.gz"
 	manifest = "ptx_manifest.json"

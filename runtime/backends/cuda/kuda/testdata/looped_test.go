@@ -173,3 +173,12 @@ func TestKVHeads(t *testing.T) {
 		}
 	}
 }
+
+func TestAdvance(t *testing.T) {
+	counter := []uint32{0, 1, 0x7fffffff, 0xfffffffe, 0xffffffff, 0x12345678}
+	EosAdvance(counter[:0])
+	EosAdvance(counter[:5])
+	if !slices.Equal(counter, []uint32{1, 2, 0x80000000, 0xffffffff, 0, 0x12345678}) {
+		t.Fatalf("incremented words %x", counter)
+	}
+}
