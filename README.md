@@ -211,6 +211,15 @@ You can resume an existing checkpoint with the switch on or off.
 To compare 20 training steps on a small synthetic model, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.
 
+For Mini serving with `--moe-prefix-cache`, `EOS_KUDA=1` batches CUDA
+checkpoint copies and restores token and layer counters together. The
+decoder keeps a host copy of each saved branch. It can also reuse one
+device buffer of up to 8 MiB for ordinary checkpoints. Larger or unaligned
+backups use the existing transfers. Speculative verification uses its
+own buffer. The CUDA executor reports `kuda_checkpoint` and `kuda_counters`
+when it submits these kernels. To time restore alone and save plus restore,
+run `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDACheckpoint$' ./runtime/backends/cuda`.
+
 `EOS_KUDA=all` also enables individual aligned Q4 and float32 matrix-vector
 products (`kuda_q4_matvec` and `kuda_f32_matvec`) and weighted RMS normalization
 (`kuda_rms`). Individual launches can be slower on some shapes. The kernels
@@ -224,7 +233,7 @@ the module and its manifest entry on Linux, run
 `CGO_ENABLED=0 go generate -run 'kuda/generate.go' ./runtime/backends/cuda`.
 The generator uses a pinned compiler through `go run`. On a CUDA machine,
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -count=1 -run 'TestKuda|TestMoEKudaCUDA' ./runtime/backends/cuda ./cmd/eos`
-checks GPU results, recurrent state, generated tokens and saved training files.
+checks GPU results, recurrent state, streamed completions, generated tokens and saved training files.
 To time separate and grouped normalization and projections with and without CUDA graph replay, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAGrouped(Attention|RMS)$' ./runtime/backends/cuda`.
 

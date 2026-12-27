@@ -28,8 +28,10 @@ func TestKudaLoopedModule(t *testing.T) {
 		// The driver copies the descriptor array by value. Check its full
 		// size even if a launch only uses two of the five slots.
 		for name, size := range map[string]uintptr{
-			"eos_q4_matvec_grouped": unsafe.Sizeof([5]kudaQ4Projection{}),
-			"eos_rms4_grouped":      unsafe.Sizeof([5]kudaRMSJob{}),
+			"eos_q4_matvec_grouped":  unsafe.Sizeof([5]kudaQ4Projection{}),
+			"eos_rms4_grouped":       unsafe.Sizeof([5]kudaRMSJob{}),
+			"eos_copy_words_grouped": unsafe.Sizeof([5]kudaCopyJob{}),
+			"eos_fill_words_grouped": unsafe.Sizeof([5]kudaFillJob{}),
 		} {
 			want := fmt.Sprintf(".visible .entry %s(\n    .param .align 8 .b8 kd_jobs[%d]", name, size)
 			if !strings.Contains(code, want) {
@@ -54,7 +56,7 @@ func TestKudaLoopedModule(t *testing.T) {
 		if name == "eos_rms4" && loads == 1 {
 			return 500
 		}
-		*fn = map[string]uintptr{"eos_sconv2_add": 2, "eos_sconv4_add": 4, "eos_adamw": 5, "eos_q4_matvec_grouped": 6, "eos_q4_matvec": 7, "eos_f32_matvec": 8, "eos_rms4_grouped": 9, "eos_rms4": 10}[name]
+		*fn = map[string]uintptr{"eos_sconv2_add": 2, "eos_sconv4_add": 4, "eos_adamw": 5, "eos_q4_matvec_grouped": 6, "eos_q4_matvec": 7, "eos_f32_matvec": 8, "eos_rms4_grouped": 9, "eos_rms4": 10, "eos_copy_words_grouped": 11, "eos_fill_words_grouped": 12}[name]
 		return 0
 	}
 	if err := r.loadKudaLooped(); err == nil || r.kuda.module != 0 || r.kuda.sconv2 != 0 || unloads != 1 {
@@ -65,7 +67,7 @@ func TestKudaLoopedModule(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !r.kuda.standalone || loads != 2 || r.kuda.sconv2 != 2 || r.kuda.sconv4 != 4 || r.kuda.adamW != 5 || r.kuda.q4Group != 6 || r.kuda.q4 != 7 || r.kuda.f32 != 8 || r.kuda.rms4Group != 9 || r.kuda.rms4 != 10 {
+	if !r.kuda.standalone || loads != 2 || r.kuda.sconv2 != 2 || r.kuda.sconv4 != 4 || r.kuda.adamW != 5 || r.kuda.q4Group != 6 || r.kuda.q4 != 7 || r.kuda.f32 != 8 || r.kuda.rms4Group != 9 || r.kuda.rms4 != 10 || r.kuda.copyGroup != 11 || r.kuda.fillGroup != 12 {
 		t.Fatalf("loads %d, %+v", loads, r.kuda)
 	}
 }

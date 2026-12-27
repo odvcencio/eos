@@ -392,6 +392,7 @@ type residentLoopedDevice struct {
 	prefillEmbeds uint64
 	prefillCap    int
 	verify        loopedDraftWorkspace
+	checkpoint    kudaCheckpointWorkspace
 	hCur, hNext   uint64
 	argmaxOut     uint64
 	msgsAll       uint64
@@ -2041,6 +2042,22 @@ func (ld *residentLoopedDevice) msgGateFor(layerIdx, ctrlIdx int, layer *loopedL
 // after a traced token) the per-slot visit counters. The caller must
 // hold r.mu and a current CUDA context, and must not be capturing.
 func (ld *residentLoopedDevice) syncLoopedDevCountersLocked(embedRow []float32) error {
+	if err := ld.uploadLoopedCountersLocked(); err != nil {
+		return err
+	}
+	return ld.uploadF32(ld.embedBuf, embedRow)
+}
+
+// The caller holds the workspace lock with a current context outside
+// capture. Upload all counters only after changing the host visit counts.
+func (ld *residentLoopedDevice) uploadLoopedCountersLocked() error {
+	if ld.countersDirty && ld.model.r.kuda.fillGroup != 0 {
+		if err := ld.restoreKudaCounters(); err != nil {
+			return err
+		}
+		ld.countersDirty = false
+		return nil
+	}
 	r := ld.model.r
 	pos := int32(ld.pos)
 	if err := routedCUDAError("upload looped position", r.d.upload(ld.posDev, unsafe.Pointer(&pos), 4)); err != nil {
@@ -2059,7 +2076,7 @@ func (ld *residentLoopedDevice) syncLoopedDevCountersLocked(embedRow []float32) 
 		}
 		ld.countersDirty = false
 	}
-	return ld.uploadF32(ld.embedBuf, embedRow)
+	return nil
 }
 
 // advanceHostCountersLocked mirrors one token executed with device
@@ -3186,22 +3203,8 @@ func (m *ResidentExperts) loopedGraphRows(embedRows [][]float32, maxPass int, pr
 			// advances per-slot visit counters but not posDev, so the
 			// loop below increments posDev after each bodyExec and
 			// token t sees pos = ld.pos + t.
-			pos := int32(ld.pos)
-			if err := routedCUDAError("upload looped position", r.d.upload(ld.posDev, unsafe.Pointer(&pos), 4)); err != nil {
+			if err := ld.uploadLoopedCountersLocked(); err != nil {
 				return err
-			}
-			if ld.countersDirty {
-				for i := range ld.slots {
-					visitPtr := ld.slots[i].visitDev
-					if visitPtr == 0 {
-						continue
-					}
-					v := int32(ld.slots[i].visit)
-					if err := routedCUDAError("upload looped slot visit", r.d.upload(visitPtr, unsafe.Pointer(&v), 4)); err != nil {
-						return err
-					}
-				}
-				ld.countersDirty = false
 			}
 			// copyBytes uses copyAsync on r.launchStream and gpuLaunch
 			// launches on r.launchStream, while the graph launches on
@@ -3858,26 +3861,8 @@ func (ld *residentLoopedDevice) restoreLoopedCounters(position int) error {
 	ld.pos = position
 	ld.blockCount = 0
 	if ld.devCountersActive() {
-		if err := r.withContext(func() error {
-			pos := int32(ld.pos)
-			if err := routedCUDAError("upload looped restored position", r.d.upload(ld.posDev, unsafe.Pointer(&pos), 4)); err != nil {
-				return err
-			}
-			for i := range ld.slots {
-				visitPtr := ld.slots[i].visitDev
-				if visitPtr == 0 {
-					continue
-				}
-				v := int32(ld.slots[i].visit)
-				if err := routedCUDAError("upload looped restored visit", r.d.upload(visitPtr, unsafe.Pointer(&v), 4)); err != nil {
-					return err
-				}
-			}
-			ld.countersDirty = false
-			return nil
-		}); err != nil {
-			return err
-		}
+		ld.countersDirty = true
+		return r.withContext(ld.uploadLoopedCountersLocked)
 	}
 	return nil
 }

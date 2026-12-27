@@ -5,6 +5,8 @@ package cuda
 type RoutedQ4Stats struct {
 	// These flags record successful Kuda kernel submissions, including
 	// submissions during graph capture. Replay requires no host launch.
+	KudaCounters   bool   `json:"kuda_counters,omitempty"`
+	KudaCheckpoint bool   `json:"kuda_checkpoint,omitempty"`
 	KudaSConv      bool   `json:"kuda_sconv,omitempty"`
 	KudaAdamW      bool   `json:"kuda_adamw,omitempty"`
 	KudaAdamWPacks uint64 `json:"kuda_adamw_packs,omitempty"`
