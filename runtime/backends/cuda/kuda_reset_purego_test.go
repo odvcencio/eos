@@ -16,9 +16,19 @@ import (
 func checkLoopedDevicePositions(t *testing.T, m *ResidentExperts) {
 	t.Helper()
 	if err := m.r.withContext(func() error {
-		for i, s := range m.loopedDevice().slots {
+		ld := m.loopedDevice()
+		for i, s := range ld.slots {
 			if len(s.ringPos) == 0 {
 				continue
+			}
+			if ld.devCountersActive() && s.visitDev != 0 {
+				var visit int32
+				if err := routedCUDAError("download slot visit", m.r.d.download(unsafe.Pointer(&visit), s.visitDev, 4)); err != nil {
+					return err
+				}
+				if visit != int32(s.visit) {
+					return fmt.Errorf("slot %d device visit %d, host %d", i, visit, s.visit)
+				}
 			}
 			values := make([]int32, len(s.ringPos))
 			if err := routedCUDAError("download slot positions", m.r.d.download(unsafe.Pointer(&values[0]), s.posCache, uintptr(4*len(values)))); err != nil {
