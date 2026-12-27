@@ -845,6 +845,9 @@ extern "C" __global__ void eos_looped_argmax(const float* logits, int n, int* ou
     bool have = false;
     for (int i = tid; i < n; i += 256) {
         float v = (logits != 0) ? logits[i] : 0.0f;
+        // The host starts at token zero. A later NaN must not hide a
+        // higher score in this lane or in another branch of the tree.
+        if (i != 0 && isnan(v)) continue;
         if (!have || v > best || (v == best && i < bestIdx)) {
             best = v;
             bestIdx = i;
@@ -1225,6 +1228,8 @@ extern "C" __global__ void eos_looped_argmax_stage1(const float* logits, int n, 
         int start = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
         for (int i = start; i < n; i += stride) {
             float v = __ldg(logits + i);
+            // Keep a NaN at token zero, ignore every later NaN.
+            if (i != 0 && isnan(v)) continue;
             if (bestIdx < 0 || v > bestVal) {
                 bestVal = v;
                 bestIdx = i;
