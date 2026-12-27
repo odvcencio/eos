@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227174039-6eadf251abde"
+	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227184212-b6e3497762a9"
 	manifest = "ptx_manifest.json"
 )
 
@@ -165,7 +165,7 @@ func generate(check bool) error {
 	var outputs []generatedFile
 	// Test every launch layout before replacing any checked-in artifact.
 	for _, m := range []module{
-		{"looped", []string{"--ptx-groups=5", "--ptx-rows", "--ptx-batch-rows=4"}},
+		{"looped", []string{"--ptx-groups=5", "--ptx-rows", "--ptx-batch-rows=4", "--ptx-indexed-rows"}},
 		{"selection", []string{"--ptx-split-rows"}},
 		{"transpose", []string{"--ptx-split-rows"}},
 	} {

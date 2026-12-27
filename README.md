@@ -221,6 +221,19 @@ You can resume an existing checkpoint with the switch on or off.
 To compare 20 training steps on a small synthetic model, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.
 
+For resident Q4 experts, `EOS_KUDA=1` uses the router's device IDs to
+compute the gate and up projections together. Each warp applies SwiGLU
+before storing its output. This saves a launch and avoids storing
+and rereading the two projection results. Check `kuda_expert_gate` in
+`vram_stats.stats`. `EOS_KUDA=all` also tries the indexed down projection
+(`kuda_expert_down`). Softcapped activations, rotated TQ3 weights, layers
+using the hot expert cache and the backward pass keep their existing paths.
+
+To compare the three paths on a synthetic layer with 3,584 input channels
+and four active experts of width 1,024, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAExpertProjections$' -benchtime=64x ./runtime/backends/cuda`.
+The benchmark reports direct launches and CUDA Graph replay separately.
+
 For Q4 vocabulary and attention gradients, `EOS_KUDA=1` also loads the
 [transpose kernel](runtime/backends/cuda/kuda/transpose.kd) on first use.
 Check `kuda_q4_transpose` in the training JSON. Through 256 input values,

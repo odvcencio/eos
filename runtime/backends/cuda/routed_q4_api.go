@@ -20,6 +20,10 @@ type RoutedQ4Stats struct {
 	KudaQ4Matvec   bool   `json:"kuda_q4_matvec,omitempty"`
 	KudaF32Matvec  bool   `json:"kuda_f32_matvec,omitempty"`
 
+	// KudaExpertGate includes SwiGLU. The down projection can run separately.
+	KudaExpertGate bool `json:"kuda_expert_gate,omitempty"`
+	KudaExpertDown bool `json:"kuda_expert_down,omitempty"`
+
 	// KudaQ4Transpose records a vocabulary or projection gradient.
 	KudaQ4Transpose bool `json:"kuda_q4_transpose,omitempty"`
 

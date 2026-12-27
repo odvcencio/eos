@@ -21,6 +21,7 @@ type kudaLooped struct {
 	module                              uintptr
 	sconv2, sconv4, adamW               uintptr
 	q4Group, q4, q4Batch, f32Group, f32 uintptr
+	q4Gate, q4Indexed                   uintptr
 	rms4Group, rms4                     uintptr
 	copyGroup, fillGroup, advance       uintptr
 	standalone                          bool
@@ -45,6 +46,8 @@ func (r *RoutedQ4) loadKudaLooped() error {
 		{"eos_q4_matvec_grouped", &k.q4Group},
 		{"eos_q4_matvec", &k.q4},
 		{"eos_q4_matvec_batch", &k.q4Batch},
+		{"eos_q4_gate_indexed", &k.q4Gate},
+		{"eos_q4_matvec_indexed", &k.q4Indexed},
 		{"eos_f32_matvec_grouped", &k.f32Group},
 		{"eos_f32_matvec", &k.f32},
 		{"eos_rms4_grouped", &k.rms4Group},
