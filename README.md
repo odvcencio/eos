@@ -221,6 +221,16 @@ You can resume an existing checkpoint with the switch on or off.
 To compare 20 training steps on a small synthetic model, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.
 
+For Q4 vocabulary and attention gradients, `EOS_KUDA=1` also loads the
+[transpose kernel](runtime/backends/cuda/kuda/transpose.kd) on first use.
+Check `kuda_q4_transpose` in the training JSON. Through 256 input values,
+the kernel follows the native four-way summation order. Larger products
+use parallel reductions that can change rounding and checkpoint bytes.
+Split reductions reuse a 2 MiB buffer and sum partial results in a fixed
+order. Eligible Tensor Core batches keep their existing path.
+To compare native and Kuda launches with weights on the GPU, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAQ4Transpose$' -benchtime=32x ./runtime/backends/cuda`.
+
 With `EOS_KUDA=1`, resetting the model between requests batches the writes
 that clear convolution history, token counters and cached positions.
 Check `kuda_reset` in the CUDA executor statistics.
@@ -258,13 +268,13 @@ use parallel sums with `@fastmath`, so compare token IDs
 as well as timing. Unsupported layouts use the existing kernels. The device
 workspace reads the switch when it opens. Leave it unset to use the defaults.
 
-The Go binary embeds both selection and [model kernels](runtime/backends/cuda/kuda/looped.kd)
+The Go binary embeds the selection, transpose and [model kernels](runtime/backends/cuda/kuda/looped.kd)
 as compressed PTX. Normal builds need no Kuda compiler or CUDA toolkit. To rebuild
-both modules and their manifest entries on Linux, run
+all modules and their manifest entries on Linux, run
 `CGO_ENABLED=0 go generate -run 'kuda/generate.go' ./runtime/backends/cuda`.
 The generator uses a pinned compiler through `go run`. Before replacing any
 embedded files, it builds pure Go packages from the same sources and checks
-selection, convolution history, projections, normalization, AdamW and word transfers.
+selection, convolution history, projections, gradients, normalization, AdamW and word transfers.
 To run those checks and verify the embedded files on a CPU, use
 `(cd runtime/backends/cuda && CGO_ENABLED=0 go run kuda/generate.go -check)`.
 On a CUDA machine,

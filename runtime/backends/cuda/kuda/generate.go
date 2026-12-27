@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227162934-704472861fa4"
+	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227171630-67cbc57deddf"
 	manifest = "ptx_manifest.json"
 )
 
@@ -167,6 +167,7 @@ func generate(check bool) error {
 	for _, m := range []module{
 		{"looped", []string{"--ptx-groups=5", "--ptx-rows"}},
 		{"selection", []string{"--ptx-split-rows"}},
+		{"transpose", []string{"--ptx-split-rows"}},
 	} {
 		path := "kuda/" + m.name + ".kd"
 		src, err := os.ReadFile(path)

@@ -418,11 +418,17 @@ func trainMoEKudaFixture(t testing.TB, dir, corpus, out, ckpt, steps, resume str
 		Elapsed   float64 `json:"elapsed_seconds"`
 		Backend   string  `json:"backend"`
 		Kuda      bool    `json:"kuda_adamw"`
+		Transpose bool    `json:"kuda_q4_transpose"`
 		Packs     int     `json:"kuda_adamw_packs"`
 		LoRAPacks int     `json:"kuda_lora_packs"`
 	}
-	if err := json.Unmarshal([]byte(raw), &report); err != nil || report.Backend != "cuda" || report.Kuda != (wantPacks > 0) || report.Packs != wantPacks || (report.LoRAPacks > 0) != (wantPacks > 0) {
-		t.Fatalf("expected %d packed updates: %v %s", wantPacks, err, raw)
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatal(err)
+	}
+	wantKuda := wantPacks > 0
+	if report.Backend != "cuda" || report.Kuda != wantKuda || report.Transpose != wantKuda ||
+		report.Packs != wantPacks || (report.LoRAPacks > 0) != wantKuda {
+		t.Fatalf("expected %d packed updates and Kuda transpose=%t: %s", wantPacks, wantKuda, raw)
 	}
 	return report.Elapsed
 }

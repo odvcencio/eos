@@ -117,15 +117,22 @@ func (m *ResidentExperts) releaseLoopedTrainLocked() error {
 	return nil
 }
 
-// ensureLoopedTrainLocked resolves the training kernels once. Callers hold
-// r.mu with the CUDA context current. errLoopedTrainGPUUnavailable means the
-// caller must use the host fallback.
-func (m *ResidentExperts) ensureLoopedTrainLocked() (*loopedTrainDevice, error) {
+// Operations using their own Kuda module can share the model's training
+// buffers without requiring the unrelated native backward kernels.
+func (m *ResidentExperts) loopedTrainBuffersLocked() *loopedTrainDevice {
 	td := m.loopedTrainDevice()
 	if td == nil {
 		td = &loopedTrainDevice{}
 		setLoopedTrainDevice(m, td)
 	}
+	return td
+}
+
+// ensureLoopedTrainLocked resolves the training kernels once. Callers hold
+// r.mu with the CUDA context current. errLoopedTrainGPUUnavailable means the
+// caller must use the host fallback.
+func (m *ResidentExperts) ensureLoopedTrainLocked() (*loopedTrainDevice, error) {
+	td := m.loopedTrainBuffersLocked()
 	if td.tried {
 		if td.ready {
 			return td, nil
@@ -751,11 +758,11 @@ func (m *ResidentExperts) BackwardVocabHead(dx, dLogits []float32) error {
 			r.lib, m.vocabWeights, len(dx), r.hidden, len(dLogits), m.vocabRows)
 	}
 	return r.withContext(func() error {
-		td, terr := m.ensureLoopedTrainLocked()
+		td, terr := m.transposeTrainLocked()
 		if terr != nil {
 			return terr
 		}
-		if !td.bwdReady {
+		if !r.kuda.enabled && !td.bwdReady {
 			return fmt.Errorf("looped vocab head backward kernels unavailable: %w", errLoopedTrainGPUUnavailable)
 		}
 		if err := td.ensureBuf(r, &td.vDLogitsBuf, &td.capVDL, m.vocabRows); err != nil {
@@ -767,15 +774,7 @@ func (m *ResidentExperts) BackwardVocabHead(dx, dLogits []float32) error {
 		if err := uploadLoopedTrainF32(r, td.vDLogitsBuf, dLogits); err != nil {
 			return err
 		}
-		if err := routedCUDAError("zero looped vocab dx", r.d.memset32(td.vDxBuf, 0, uintptr(r.hidden))); err != nil {
-			return err
-		}
-		weight, x, dst := m.vocabWeights, td.vDLogitsBuf, td.vDxBuf
-		rows, cols := int32(m.vocabRows), int32(r.hidden)
-		gy := min(64, max(1, (m.vocabRows+255)/256))
-		if err := r.gpuLaunch(td.kQ4TMatvec, r.hidden/64, gy, 128,
-			unsafe.Pointer(&weight), unsafe.Pointer(&x), unsafe.Pointer(&dst),
-			unsafe.Pointer(&rows), unsafe.Pointer(&cols)); err != nil {
+		if err := r.launchLoopedTranspose(td, m.vocabWeights, td.vDLogitsBuf, td.vDxBuf, m.vocabRows, r.hidden); err != nil {
 			return err
 		}
 		return downloadLoopedTrainF32(r, dx, td.vDxBuf)
@@ -985,11 +984,11 @@ func (m *ResidentExperts) BackwardLoopedProjGPU(layer int, proj string, dy, dx [
 	}
 	handled := false
 	err := r.withContext(func() error {
-		td, terr := m.ensureLoopedTrainLocked()
+		td, terr := m.transposeTrainLocked()
 		if terr != nil {
 			return terr
 		}
-		if !td.bwdReady {
+		if !r.kuda.enabled && !td.bwdReady {
 			return nil
 		}
 		if err := td.ensureBuf(r, &td.projDyBuf, &td.capProjDy, p.rows); err != nil {
@@ -1001,15 +1000,7 @@ func (m *ResidentExperts) BackwardLoopedProjGPU(layer int, proj string, dy, dx [
 		if err := uploadLoopedTrainF32(r, td.projDyBuf, dy[:p.rows]); err != nil {
 			return err
 		}
-		if err := routedCUDAError("zero looped projection dx", r.d.memset32(td.projDxBuf, 0, uintptr(p.cols))); err != nil {
-			return err
-		}
-		weight, x, dst := p.ptr, td.projDyBuf, td.projDxBuf
-		rows, cols := int32(p.rows), int32(p.cols)
-		gy := min(64, max(1, (p.rows+255)/256))
-		if err := r.gpuLaunch(td.kQ4TMatvec, p.cols/64, gy, 128,
-			unsafe.Pointer(&weight), unsafe.Pointer(&x), unsafe.Pointer(&dst),
-			unsafe.Pointer(&rows), unsafe.Pointer(&cols)); err != nil {
+		if err := r.launchLoopedTranspose(td, p.ptr, td.projDyBuf, td.projDxBuf, p.rows, p.cols); err != nil {
 			return err
 		}
 		if err := downloadLoopedTrainF32(r, dx[:p.cols], td.projDxBuf); err != nil {

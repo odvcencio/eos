@@ -47,6 +47,13 @@
     "source_sha256": "d0dae287c363868e71ad045102c8e20356c72404e54b6aab46bdbc96fd37fbfb",
     "headers": {}
   },
+  "kuda_transpose.ptx.gz": {
+    "ptx_gz_sha256": "e0acb7b6d6a2e39241b2063c4163fd087807969cd7d86fec8c57bb0128735621",
+    "ptx_sha256": "65c3654c9e5706178b22d0d819058c2aa0385cd8eef82a9a535c764e0a588ea8",
+    "source": "kuda/transpose.kd",
+    "source_sha256": "acd476118be2ab896a6de8fbaf44a3a03b87ab7f9602fa53110ddd4e4e7b5b99",
+    "headers": {}
+  },
   "looped_moe_cuda.ptx.gz": {
     "ptx_gz_sha256": "12579100fa30a646a9cdf6b673431d7d8f696d979b453eafce155bf85957701d",
     "ptx_sha256": "4d55c5bfc88120f3630bb7212d6cbad2c68ed0e0fc5c9e8f3865a807d9f33fa4",
