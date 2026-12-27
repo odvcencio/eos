@@ -4,6 +4,7 @@ package cuda
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"testing"
 	"unsafe"
@@ -112,8 +113,18 @@ func TestKudaCUDAAdvance(t *testing.T) {
 			}
 			// Single-token and batched prefill use the same body graph.
 			check(1, m.PrefillLoopedTokenGPU(rows[0], 2))
+			key := loopedGraphKey{mode: 0, maxPass: 2}
+			first := ld.graphs[key]
 			check(20, m.PrefillLoopedTokensGPU(rows[1:20], 2))
+			batch := ld.graphs[key]
 			check(21, m.PrefillLoopedTokenGPU(rows[20], 2))
+			if r.decodeGraphs != nil && os.Getenv("EOS_LOOPED_NO_GRAPH") != "1" {
+				if first == 0 || first != batch || ld.graphs[key] != first || ld.captureFailed || ld.prefillCap < 19 {
+					t.Fatalf("prefill graphs %d/%d/%d, captured=%t, staging rows=%d", first, batch, ld.graphs[key], !ld.captureFailed, ld.prefillCap)
+				}
+			} else if first != 0 || batch != 0 || ld.graphs[key] != 0 || ld.prefillCap != 0 {
+				t.Fatal("unexpected prefill graph or staging buffer with replay unavailable")
+			}
 			restore, err := m.CheckpointLoopedStateGPU(3)
 			if err != nil {
 				t.Fatal(err)
