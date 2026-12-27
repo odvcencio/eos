@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227132439-522769a3d5cf"
+	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227142310-6aba7c04cf5b"
 	source   = "kuda/looped.kd"
 	artifact = "kuda_looped.ptx.gz"
 	manifest = "ptx_manifest.json"
@@ -86,7 +86,7 @@ func generate(check bool) error {
 	if err := checkGo(tmp, input); err != nil {
 		return fmt.Errorf("Kuda CPU check: %w", err)
 	}
-	if err := runGo("", "run", compiler, "build", "--target=ptx", "--march=sm_75", "--ptx-groups=5", "-o", path, input); err != nil {
+	if err := runGo("", "run", compiler, "build", "--target=ptx", "--march=sm_75", "--ptx-groups=5", "--ptx-rows", "-o", path, input); err != nil {
 		return err
 	}
 	ptx, err := os.ReadFile(path)

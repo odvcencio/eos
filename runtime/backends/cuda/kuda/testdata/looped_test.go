@@ -134,3 +134,42 @@ func TestWords(t *testing.T) {
 		t.Fatal("wrote past the last word")
 	}
 }
+
+func TestKVHeads(t *testing.T) {
+	x := []float32{3, 4}
+	ones, twos := []float32{1, 1}, []float32{2, 2}
+	out := []float32{0, 0, 999}
+	check := func(name string, a, b float32) {
+		t.Helper()
+		if !slices.Equal(out, []float32{a, b, 999}) {
+			t.Fatalf("%s: got %v, want [%g %g 999]", name, out, a, b)
+		}
+		clear(out[:2])
+	}
+	EosKvDynamic1(x, ones, []float32{0}, out[:2], 0.5, 0, 2, 0, 2.5)
+	clip := float32(2.5) / (float32(5) + float32(1e-6))
+	check("dynamic1 clip", 3*clip, 4*clip)
+	for _, static := range []bool{false, true} {
+		state := []float32{1, -2}
+		if static {
+			EosKvStatic2(x, []Taps2{{1, 2}, {1, 2}}, state, out[:2], 1, 1, 2, 0, 0)
+		} else {
+			EosKvDynamic2(x, ones, twos, []Lag2{{1, -1}}, state, out[:2], 1, 1, 2, 0, 0)
+		}
+		check("two-tap RMS", 1, 1)
+		if !slices.Equal(state, x) {
+			t.Fatalf("static=%t: two-tap history %v", static, state)
+		}
+
+		h := []History3{{1, 2, 3}, {-2, 0, 7}}
+		if static {
+			EosKvStatic4(x, []Taps4{{3, 2, 1, 2}, {3, 2, 1, 2}}, h, out[:2], 0.5, 0, 2, 0, 0)
+		} else {
+			EosKvDynamic4(x, ones, twos, ones, ones, []Lag4{{1, -1, 1, 2}}, h, out[:2], 0.5, 0, 2, 0, 0)
+		}
+		check("four-tap residual", 9.5, 6.5)
+		if !slices.Equal(h, []History3{{2, 3, 3}, {0, 7, 4}}) {
+			t.Fatalf("static=%t: four-tap history %v", static, h)
+		}
+	}
+}

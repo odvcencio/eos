@@ -16,6 +16,7 @@ var kudaLoopedPTX []byte
 // The workspace owns one module, shared by training and inference. Resolve
 // functions before graph capture so replay never depends on a lazy lookup.
 type kudaLooped struct {
+	kv                         kudaKVKernels
 	enabled                    bool
 	module                     uintptr
 	sconv2, sconv4, adamW      uintptr
@@ -49,6 +50,11 @@ func (r *RoutedQ4) loadKudaLooped() error {
 		{"eos_rms4", &k.rms4},
 		{"eos_copy_words_grouped", &k.copyGroup},
 		{"eos_fill_words_grouped", &k.fillGroup},
+		{"eos_kv_dynamic1_rows_grouped", &k.kv.dynamic1},
+		{"eos_kv_dynamic2_rows_grouped", &k.kv.dynamic2},
+		{"eos_kv_dynamic4_rows_grouped", &k.kv.dynamic4},
+		{"eos_kv_static2_rows_grouped", &k.kv.static2},
+		{"eos_kv_static4_rows_grouped", &k.kv.static4},
 	} {
 		if err := routedCUDAError(f.name, r.d.function(f.fn, k.module, f.name)); err != nil {
 			return errors.Join(err, routedCUDAError("unload partial Kuda module", r.d.unload(k.module)))

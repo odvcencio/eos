@@ -160,3 +160,148 @@ func fill_words(dst: []mut u32, bits: u32) {
         dst[i] = bits
     }
 }
+
+// Each block owns one head. Keys (mode 0) use L2 clipping and values
+// (mode 1) use RMS normalization. The first pass reads history, and
+// only the output pass advances it. Dynamic weights are lag-major.
+// The control slice supplies a single set of lag coefficients per head.
+@repr(c)
+struct Lag2 {
+    now: f32, one: f32,
+}
+
+@repr(c)
+struct Lag4 {
+    now: f32, one: f32, two: f32, three: f32,
+}
+
+func kv_scale(sum: f32, mode: f32, width: f32, eps: f32, clip: f32) -> f32 {
+    var factor: f32 = 1.0f32
+    if mode > 0.0f32 {
+        factor = 0.0f32
+        let mean = sum / width + eps
+        if mean > 0.0f32 {
+            let inv = 1.0f32 / math.sqrt(mean)
+            if inv < 3.4028235e38f32 {
+                factor = inv
+            }
+        }
+    } else {
+        if clip > 0.0f32 {
+            let ratio = clip / (math.sqrt(sum) + 0.000001f32)
+            if ratio < 1.0f32 {
+                factor = ratio
+            }
+        }
+    }
+    return factor
+}
+
+@fastmath
+@export("eos_kv_dynamic1")
+func kv_dynamic1(x: []f32, w0: []f32, control: []f32, out: []mut f32, scale: f32, mode: f32, width: f32, eps: f32, clip: f32) {
+    var sum: f32 = 0.0f32
+    for j in 0..x.len {
+        let conv = 0.0f32 + (w0[j] + control[0]) * x[j]
+        let y = (conv + x[j]) * scale
+        sum = sum + y * y
+    }
+    let factor = kv_scale(sum, mode, width, eps, clip)
+    par for i in 0..out.len {
+        let conv = 0.0f32 + (w0[i] + control[0]) * x[i]
+        let y = (conv + x[i]) * scale
+        out[i] = y * factor
+    }
+}
+
+@fastmath
+@export("eos_kv_dynamic2")
+func kv_dynamic2(x: []f32, w0: []f32, w1: []f32, control: []Lag2, state: []mut f32, out: []mut f32, scale: f32, mode: f32, width: f32, eps: f32, clip: f32) {
+    var sum: f32 = 0.0f32
+    for j in 0..x.len {
+        let conv = 0.0f32 + (w0[j] + control[0].now) * x[j] +
+            (w1[j] + control[0].one) * state[j]
+        let y = (conv + x[j]) * scale
+        sum = sum + y * y
+    }
+    let factor = kv_scale(sum, mode, width, eps, clip)
+    par for i in 0..out.len {
+        let conv = 0.0f32 + (w0[i] + control[0].now) * x[i] +
+            (w1[i] + control[0].one) * state[i]
+        let y = (conv + x[i]) * scale
+        out[i] = y * factor
+        state[i] = x[i]
+    }
+}
+
+@fastmath
+@export("eos_kv_dynamic4")
+func kv_dynamic4(x: []f32, w0: []f32, w1: []f32, w2: []f32, w3: []f32, control: []Lag4, state: []mut History3, out: []mut f32, scale: f32, mode: f32, width: f32, eps: f32, clip: f32) {
+    var sum: f32 = 0.0f32
+    for j in 0..x.len {
+        let conv = 0.0f32 + (w0[j] + control[0].now) * x[j] +
+            (w1[j] + control[0].one) * state[j].third +
+            (w2[j] + control[0].two) * state[j].second +
+            (w3[j] + control[0].three) * state[j].first
+        let y = (conv + x[j]) * scale
+        sum = sum + y * y
+    }
+    let factor = kv_scale(sum, mode, width, eps, clip)
+    par for i in 0..out.len {
+        let conv = 0.0f32 + (w0[i] + control[0].now) * x[i] +
+            (w1[i] + control[0].one) * state[i].third +
+            (w2[i] + control[0].two) * state[i].second +
+            (w3[i] + control[0].three) * state[i].first
+        let y = (conv + x[i]) * scale
+        out[i] = y * factor
+        state[i].first = state[i].second
+        state[i].second = state[i].third
+        state[i].third = x[i]
+    }
+}
+
+@fastmath
+@export("eos_kv_static2")
+func kv_static2(x: []f32, taps: []Taps2, state: []mut f32, out: []mut f32, scale: f32, mode: f32, width: f32, eps: f32, clip: f32) {
+    var sum: f32 = 0.0f32
+    for j in 0..x.len {
+        let conv = 0.0f32 + taps[j].earlier * state[j] +
+            taps[j].current * x[j]
+        let y = (conv + x[j]) * scale
+        sum = sum + y * y
+    }
+    let factor = kv_scale(sum, mode, width, eps, clip)
+    par for i in 0..out.len {
+        let conv = 0.0f32 + taps[i].earlier * state[i] +
+            taps[i].current * x[i]
+        let y = (conv + x[i]) * scale
+        out[i] = y * factor
+        state[i] = x[i]
+    }
+}
+
+@fastmath
+@export("eos_kv_static4")
+func kv_static4(x: []f32, taps: []Taps4, state: []mut History3, out: []mut f32, scale: f32, mode: f32, width: f32, eps: f32, clip: f32) {
+    var sum: f32 = 0.0f32
+    for j in 0..x.len {
+        let conv = 0.0f32 + taps[j].first * state[j].first +
+            taps[j].second * state[j].second +
+            taps[j].third * state[j].third +
+            taps[j].current * x[j]
+        let y = (conv + x[j]) * scale
+        sum = sum + y * y
+    }
+    let factor = kv_scale(sum, mode, width, eps, clip)
+    par for i in 0..out.len {
+        let conv = 0.0f32 + taps[i].first * state[i].first +
+            taps[i].second * state[i].second +
+            taps[i].third * state[i].third +
+            taps[i].current * x[i]
+        let y = (conv + x[i]) * scale
+        out[i] = y * factor
+        state[i].first = state[i].second
+        state[i].second = state[i].third
+        state[i].third = x[i]
+    }
+}
