@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sync"
 	"unsafe"
 )
 
@@ -435,21 +434,7 @@ extern "C" __global__ __launch_bounds__(128) void eos_ltc_q4_tgemm_nn(
 }
 `
 
-type loopedTrainTCKernels struct {
-	mod       uintptr
-	nt, tn    uintptr
-	nn        uintptr
-	nt64      uintptr
-	tn64      uintptr
-	nn64      uintptr
-	q4TGemmNN uintptr
-	failed    bool
-}
-
-var (
-	loopedTrainTCMu    sync.Mutex
-	loopedTrainTCCache = map[uintptr]loopedTrainTCKernels{}
-)
+var loopedTrainingProgram = loopedTCProgram{name: "eos_looped_train_tc.cu", src: loopedTrainTCSource}
 
 func init() {
 	loopedLoRAForwardTCHook = func(m *ResidentExperts, r *RoutedQ4, td *loopedTrainDevice, x, a, b, dst []float32, batch, inDim, outDim, rank int, scale float32) (bool, error) {
@@ -468,19 +453,16 @@ func loadLoopedTrainTCKernelsLocked(r *RoutedQ4) (loopedTrainTCKernels, bool) {
 	if r == nil || r.smMajor < 8 || os.Getenv("EOS_LOOPED_TRAIN_NO_TC") == "1" {
 		return loopedTrainTCKernels{failed: true}, false
 	}
-	key := r.ctx
-	loopedTrainTCMu.Lock()
-	defer loopedTrainTCMu.Unlock()
-	if k, ok := loopedTrainTCCache[key]; ok {
+	if k := r.tc.train; k.mod != 0 || k.failed {
 		return k, !k.failed
 	}
-	mod, err := compileNVRTCModule(r, "eos_looped_train_tc.cu", loopedTrainTCSource)
+	mod, err := loopedTrainingProgram.load(r)
 	if err != nil {
 		if os.Getenv("EOS_LOOPED_TC_DEBUG") == "1" {
 			fmt.Fprintf(os.Stderr, "looped train TF32 TC NVRTC compile failed: %v\n", err)
 		}
 		k := loopedTrainTCKernels{failed: true}
-		loopedTrainTCCache[key] = k
+		r.tc.train = k
 		return k, false
 	}
 	var k loopedTrainTCKernels
@@ -493,10 +475,10 @@ func loadLoopedTrainTCKernelsLocked(r *RoutedQ4) (loopedTrainTCKernels, bool) {
 		routedCUDAError("eos_ltc_gemm_nn_64", r.d.function(&k.nn64, mod, "eos_ltc_gemm_nn_64")) != nil ||
 		routedCUDAError("eos_ltc_q4_tgemm_nn", r.d.function(&k.q4TGemmNN, mod, "eos_ltc_q4_tgemm_nn")) != nil {
 		k.failed = true
-		loopedTrainTCCache[key] = k
+		r.tc.train = k
 		return k, false
 	}
-	loopedTrainTCCache[key] = k
+	r.tc.train = k
 	return k, true
 }
 

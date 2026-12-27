@@ -69,6 +69,7 @@ type RoutedQ4 struct {
 	kuda                        kudaLooped
 	selection                   kudaSelection
 	transpose                   kudaTranspose
+	tc                          loopedTCState
 	prefillModule               uintptr
 	densePrefillModule          uintptr
 	densePrefillSM80            bool
@@ -622,6 +623,7 @@ func (r *RoutedQ4) Close() error {
 		for _, hp := range r.hostAllocations {
 			freeErr = errors.Join(freeErr, routedCUDAError("cuMemFreeHost", r.d.hostFree(hp)))
 		}
+		freeErr = errors.Join(freeErr, r.releaseLoopedTCLocked())
 		if r.transpose.module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda transpose module", r.d.unload(r.transpose.module)))
 			r.transpose = kudaTranspose{}
