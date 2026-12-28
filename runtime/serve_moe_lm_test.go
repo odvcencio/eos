@@ -85,6 +85,7 @@ func TestServeLoopedMoEOpenAIEndpoints(t *testing.T) {
 				Tokenizer:     tok,
 				ActiveBackend: "cpu",
 				MaxContext:    4096,
+				ExpertStats:   func() any { return map[string]bool{"kuda_expert_mix": true} },
 			},
 		},
 		DefaultModel: alias,
@@ -152,8 +153,9 @@ func TestServeLoopedMoEOpenAIEndpoints(t *testing.T) {
 	}
 	var info struct {
 		LMs []struct {
-			Alias        string `json:"alias"`
-			Architecture string `json:"architecture"`
+			Alias        string          `json:"alias"`
+			Architecture string          `json:"architecture"`
+			ExpertStats  map[string]bool `json:"expert_stats"`
 		} `json:"lms"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
@@ -164,7 +166,7 @@ func TestServeLoopedMoEOpenAIEndpoints(t *testing.T) {
 	foundInfo := false
 	wantArch := string(InferenceClassLoopedHybridMoE)
 	for _, lm := range info.LMs {
-		if lm.Alias == alias && lm.Architecture == wantArch {
+		if lm.Alias == alias && lm.Architecture == wantArch && lm.ExpertStats["kuda_expert_mix"] {
 			foundInfo = true
 		}
 	}

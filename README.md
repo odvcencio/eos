@@ -356,7 +356,10 @@ With infill routing enabled, Mini uses the loaded adapter for completions with a
 With `EOS_KUDA=all`, Mini and Max can reduce aligned expert outputs four
 channels at a time, including an optional shared expert contribution.
 The `kuda_expert_sum` statistic records this path. Mini can also fuse the
-reduction with convolution and report `kuda_expert_mix` instead.
+reduction with convolution and report `kuda_expert_mix` instead. After
+a completion, check `GET /v1/info` under `lms[].expert_stats` to see which
+Kuda kernels the CUDA backend submitted. These flags accumulate over the
+life of the loaded model.
 
 For Mini, `eos moe generate` and `eos moe bench` size the attention cache from the prompt and `--max-tokens`, up to the existing layer limits. For a shared server, set `--max-length` to the longest combined prompt and completion you intend to serve. A smaller limit can truncate long prompts. In CUDA JSON reports, `vram_stats.resident_looped_kv_bytes` is part of `vram_stats.total_device_buffer_bytes`. Both counters exclude driver and allocator overhead.
 

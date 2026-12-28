@@ -920,7 +920,7 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 			if reqs > 0 {
 				meanMS = float64(slot.totalNanos.Load()) / float64(reqs) / 1e6
 			}
-			lmOut = append(lmOut, lmInfoPayload{
+			info := lmInfoPayload{
 				Alias:             alias,
 				ModelName:         slot.model.Name,
 				Architecture:      string(InferenceClassLoopedHybridMoE),
@@ -938,7 +938,11 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 				Errors:            slot.errors.Load(),
 				MeanLatencyMS:     meanMS,
 				ExpertStorage:     slot.model.ExpertFormat,
-			})
+			}
+			if slot.model.ExpertStats != nil {
+				info.ExpertStats = slot.model.ExpertStats()
+			}
+			lmOut = append(lmOut, info)
 			continue
 		}
 		if binding, ok := s.recurrentMoEProfiles[alias]; ok {

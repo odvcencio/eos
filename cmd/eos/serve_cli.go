@@ -896,7 +896,12 @@ func runServe(args []string) error {
 		if strings.TrimSpace(*defaultModel) == "" && len(openedLMs) == 0 && len(openedRecurrentMoE) == 0 && len(opened) == 0 && len(upstreams) == 0 {
 			*defaultModel = alias
 		}
+		var expertStats func() any
+		if gpu := openedDev.gpu; gpu != nil {
+			expertStats = func() any { return gpu.Stats() }
+		}
 		openedLoopedMoE[alias] = eosruntime.LoopedMoEServerModel{
+			ExpertStats:      expertStats,
 			Name:             alias,
 			Decoder:          dec,
 			Tokenizer:        tok,

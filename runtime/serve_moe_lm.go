@@ -37,6 +37,7 @@ type LoopedMoEServerModel struct {
 	NeedleInfillOnly bool
 	PrefixCache      bool
 	Speculative      LoopedSpeculativeConfig
+	ExpertStats      func() any // Optional snapshot for /v1/info, safe during decoding.
 	CloseDevice      func() error
 }
 
