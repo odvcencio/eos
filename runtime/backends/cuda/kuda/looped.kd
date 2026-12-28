@@ -183,6 +183,37 @@ func rms4(x: []Vec4, weight: []Vec4, dst: []mut Vec4, size: f32, eps: f32) {
     }
 }
 
+// Accumulate the residual in the reduction and commit it during the
+// parallel map. All source lanes are read before any thread stores x.
+@fastmath
+@export("eos_add_rms4")
+func add_rms4(x: []mut Vec4, delta: []Vec4, weight: []Vec4, dst: []mut Vec4, size: f32, eps: f32) {
+    var sum: f32 = 0.0f32
+    for j in 0..x.len {
+        let a = x[j].a + delta[j].a
+        let b = x[j].b + delta[j].b
+        let c = x[j].c + delta[j].c
+        let d = x[j].d + delta[j].d
+        let sq = a*a + b*b + c*c + d*d
+        sum = sum + sq
+    }
+    let inv = 1.0f32 / math.sqrt(sum / size + eps)
+    par for i in 0..dst.len {
+        let a = x[i].a + delta[i].a
+        let b = x[i].b + delta[i].b
+        let c = x[i].c + delta[i].c
+        let d = x[i].d + delta[i].d
+        x[i].a = a
+        x[i].b = b
+        x[i].c = c
+        x[i].d = d
+        dst[i].a = a * inv * weight[i].a
+        dst[i].b = b * inv * weight[i].b
+        dst[i].c = c * inv * weight[i].c
+        dst[i].d = d * inv * weight[i].d
+    }
+}
+
 // Packed KV rows and counters are words. Keep all bits during transfers.
 @export("eos_copy_words")
 func copy_words(x: []u32, out: []mut u32) {
