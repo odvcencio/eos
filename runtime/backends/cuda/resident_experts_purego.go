@@ -293,6 +293,9 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 		}
 		if packing == backend.ExpertTQ3 {
 			if r.kudaSumModule != 0 {
+				if err := r.loadKudaTQ3(); err != nil {
+					return err
+				}
 				if err := routedCUDAError("resolve staged Kuda TQ3 expert projection", r.d.function(&m.kudaTQ3Staged, r.kudaSumModule, "kd_expert_tq3_staged")); err != nil {
 					return err
 				}
@@ -667,9 +670,18 @@ func (m *ResidentExperts) setRotation(spec turboquant.QuantizerSpec) error {
 func (m *ResidentExperts) rotateInput(input, out uint64, cols, count int) error {
 	width, rounds := int32(cols), m.rotationRounds
 	perm, sign1, sign2 := m.perm, m.sign1, m.sign2
-	return m.r.gpuLaunch(m.rotate, cols/backend.RoutedTQ3GroupSize, count, backend.RoutedTQ3GroupSize,
+	fn := m.rotate
+	useKuda := m.r.tq3Kernels.rotate != 0 && m.canKudaRotate(input, out, cols, count, false)
+	if useKuda {
+		fn = m.r.tq3Kernels.rotate
+	}
+	err := m.r.gpuLaunch(fn, cols/backend.RoutedTQ3GroupSize, count, backend.RoutedTQ3GroupSize,
 		unsafe.Pointer(&input), unsafe.Pointer(&out), unsafe.Pointer(&perm), unsafe.Pointer(&sign1), unsafe.Pointer(&sign2),
 		unsafe.Pointer(&width), unsafe.Pointer(&rounds))
+	if useKuda && err == nil {
+		m.r.stats.KudaTQ3Rotate = true
+	}
+	return err
 }
 
 func (m *ResidentExperts) swigluRotate(gateUp, out uint64, cols, count int) error {
@@ -681,9 +693,18 @@ func (m *ResidentExperts) swigluRotate(gateUp, out uint64, cols, count int) erro
 			unsafe.Pointer(&gateUp), unsafe.Pointer(&out), unsafe.Pointer(&perm), unsafe.Pointer(&sign1), unsafe.Pointer(&sign2),
 			unsafe.Pointer(&width), unsafe.Pointer(&rounds), unsafe.Pointer(&gateCap), unsafe.Pointer(&upCap))
 	}
-	return m.r.gpuLaunch(m.swigluRotateFn, cols/backend.RoutedTQ3GroupSize, count, backend.RoutedTQ3GroupSize,
+	fn := m.swigluRotateFn
+	useKuda := m.r.tq3Kernels.swiglu != 0 && m.canKudaRotate(gateUp, out, cols, count, true)
+	if useKuda {
+		fn = m.r.tq3Kernels.swiglu
+	}
+	err := m.r.gpuLaunch(fn, cols/backend.RoutedTQ3GroupSize, count, backend.RoutedTQ3GroupSize,
 		unsafe.Pointer(&gateUp), unsafe.Pointer(&out), unsafe.Pointer(&perm), unsafe.Pointer(&sign1), unsafe.Pointer(&sign2),
 		unsafe.Pointer(&width), unsafe.Pointer(&rounds))
+	if useKuda && err == nil {
+		m.r.stats.KudaTQ3SwiGLU = true
+	}
+	return err
 }
 
 func (m *ResidentExperts) multiply(bank, input, out uint64, rows, cols, stride, inputStride, count int, mapped bool) error {

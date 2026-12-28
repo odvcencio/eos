@@ -392,8 +392,23 @@ bank directly. Both compact byte norms and FP32 norms work. The server
 reports `kuda_tq3_gate` and `kuda_tq3_down` after submitting the respective
 kernels. Mapped host banks use aligned vector reads through shared memory
 and report `kuda_tq3_staged`. Partial tiles, incompatible layouts and
-hot-cache hits keep their existing CUDA paths. Activation, rotation and
-multi-token prefill remain separate operations.
+hot-cache hits keep their existing CUDA projections.
+
+For Max, the same setting enables 128-channel input rotation and fused
+SwiGLU plus rotation. Softcapped activations retain the CUDA implementation.
+Look for `kuda_tq3_rotate` and `kuda_tq3_swiglu_rotate`. Check these
+additional flags when serving multiple prompt tokens.
+
+| Expert statistic | Work submitted |
+| --- | --- |
+| `kuda_tq3_grouped` | Blocks of up to 16 tokens reuse packed rows by expert. On four- and eight-route tiles the separate fused CUDA gate path can still run. |
+| `kuda_tq3_tensor_gate`, `kuda_tq3_tensor_down` | Longer blocks with eight- or sixteen-route tiles on SM 8.0+ pack activations once as FP16 high and residual pairs. |
+| `kuda_tq3_tensor_staged` | Mapped 512-column down banks with compact norms stage their codes and norms in shared memory. |
+| `kuda_tq3_reduce` | Route weights are applied in the original order with a separate shared-expert row per token when present. |
+
+The resident CUDA profile uses a 16-route tile by default. Larger specialized
+CUDA tiles and bulk transfers keep their existing paths. For a comparison
+with the same weights and cache settings, restart with `EOS_KUDA=0`.
 
 For Mini, `eos moe generate` and `eos moe bench` size the attention cache from the prompt and `--max-tokens`, up to the existing layer limits. For a shared server, set `--max-length` to the longest combined prompt and completion you intend to serve. A smaller limit can truncate long prompts. In CUDA JSON reports, `vram_stats.resident_looped_kv_bytes` is part of `vram_stats.total_device_buffer_bytes`. Both counters exclude driver and allocator overhead.
 

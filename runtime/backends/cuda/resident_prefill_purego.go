@@ -195,6 +195,12 @@ func (m *ResidentExperts) EnableTQ3PrefillWithTile(tokens, routesPerTile int) er
 		// SwiGLU consumes gate outputs before the down projection overwrites
 		// them. The routed gate projection consumes inputRot before SwiGLU.
 		b.gate, b.inputRot = b.partial, b.act
+		if r.tq3Kernels.module != 0 && sm80Module && r.smMajor >= 8 &&
+			tokens > residentBatchMaxTokens && (routesPerTile == 8 || routesPerTile == 16) {
+			if err = r.loadKudaTQ3Tensor(); err != nil {
+				return err
+			}
+		}
 		r.prefillModule, m.prefill = module, b
 		return nil
 	})
@@ -303,19 +309,25 @@ func (m *ResidentExperts) enqueuePrefillExpertsWithDown(layer, tokens int, input
 	if tokens <= residentBatchMaxTokens {
 		short = tokens
 	}
-	// Pack the rotated activation once when the down bank will be device-local.
-	// Direct UVA reads and short blocks retain the FP32 activation layout.
+	// The CUDA full-block kernels and Kuda tensor kernels each need
+	// their matching packed producer. Short blocks keep FP32 activations.
 	usePackedDown := b.swigluPackedB != 0 && b.matvecDownPackedB32 != 0 && active != 0 &&
 		tokens == backend.MaxResidentExpertPrefillBlock && m.downBytes%16 == 0 &&
 		(stagedDown != 0 || len(m.uvaBanks) == 0 || !m.uvaBanks[layer][1])
 	usePackedGate := b.rotatePackedB != 0 && b.matvecGatePackedB32 != 0 &&
 		tokens == backend.MaxResidentExpertPrefillBlock && m.gateBytes%16 == 0 &&
 		(len(m.uvaBanks) == 0 || !m.uvaBanks[layer][0])
-	if usePackedGate {
-		width, rounds := int32(r.hidden), m.rotationRounds
-		if err := r.gpuLaunch(b.rotatePackedB, r.hidden/backend.RoutedTQ3GroupSize, tokens, backend.RoutedTQ3GroupSize,
-			unsafe.Pointer(&input), unsafe.Pointer(&b.inputRot), unsafe.Pointer(&m.perm), unsafe.Pointer(&m.sign1), unsafe.Pointer(&m.sign2),
-			unsafe.Pointer(&width), unsafe.Pointer(&rounds)); err != nil {
+	useTensorGate := m.canKudaTensor(tokens, groups, active, false, m.banks[layer][0], input)
+	// Keep the large, explicitly staged UVA paths on their own layout.
+	useTensorDown := stagedDown == 0 && (tokens < residentUVADownPrefillMinTokens ||
+		b.matvecUVADown == 0 || len(m.uvaBanks) == 0 || !m.uvaBanks[layer][1]) &&
+		m.canKudaTensor(tokens, groups, active, true, m.banks[layer][1], input)
+	if useTensorGate || usePackedGate {
+		fn := b.rotatePackedB
+		if useTensorGate {
+			fn = r.tq3Kernels.pack
+		}
+		if err := m.packTQ3(fn, input, b.inputRot, r.hidden, tokens); err != nil {
 			return err
 		}
 	} else if err := m.rotateInput(input, b.inputRot, r.hidden, tokens); err != nil {
@@ -342,7 +354,13 @@ func (m *ResidentExperts) enqueuePrefillExpertsWithDown(layer, tokens int, input
 		}
 	} else {
 		bank := m.banks[layer][0]
-		if usePackedGate {
+		if useTensorGate {
+			if err := m.launchPrefillMatVec(r.tq3Kernels.tensor, 64, 128, bank, b.inputRot, b.gate, b.tokenIDs, active,
+				2*r.width, r.hidden, m.gateBytes, groups); err != nil {
+				return err
+			}
+			r.stats.KudaTQ3TensorGate = true
+		} else if usePackedGate {
 			if err := m.launchPrefillMatVec(b.matvecGatePackedB32, 128, 256, bank, b.inputRot, b.gate, b.tokenIDs, active,
 				2*r.width, r.hidden, m.gateBytes, groups); err != nil {
 				return err
@@ -359,11 +377,12 @@ func (m *ResidentExperts) enqueuePrefillExpertsWithDown(layer, tokens int, input
 		} else if err := m.prefillMatVec(bank, b.inputRot, b.gate, b.tokenIDs, active, 2*r.width, r.hidden, m.gateBytes, groups, tokens); err != nil {
 			return err
 		}
-		if usePackedDown {
-			width, rounds := int32(r.width), m.rotationRounds
-			if err := r.gpuLaunch(b.swigluPackedB, r.width/backend.RoutedTQ3GroupSize, routes, backend.RoutedTQ3GroupSize,
-				unsafe.Pointer(&b.gate), unsafe.Pointer(&b.act), unsafe.Pointer(&m.perm), unsafe.Pointer(&m.sign1), unsafe.Pointer(&m.sign2),
-				unsafe.Pointer(&width), unsafe.Pointer(&rounds)); err != nil {
+		if useTensorDown || usePackedDown {
+			fn := b.swigluPackedB
+			if useTensorDown {
+				fn = r.tq3Kernels.swigluPack
+			}
+			if err := m.packTQ3(fn, b.gate, b.act, r.width, routes); err != nil {
 				return err
 			}
 		} else if err := m.swigluRotate(b.gate, b.act, r.width, routes); err != nil {
@@ -379,7 +398,20 @@ func (m *ResidentExperts) enqueuePrefillExpertsWithDown(layer, tokens int, input
 		down = stagedDown
 		r.stats.PrefillUVAStagedDownBanks++
 	}
-	if usePackedDown {
+	if useTensorDown {
+		fn := r.tq3Kernels.tensor
+		if len(m.uvaBanks) != 0 && m.uvaBanks[layer][1] && m.tq3 == 2 && r.width == 512 {
+			fn = r.tq3Kernels.staged
+		}
+		if err := m.launchPrefillMatVec(fn, 64, 128, down, b.act, b.partial, 0, active,
+			r.hidden, r.width, m.downBytes, groups); err != nil {
+			return err
+		}
+		r.stats.KudaTQ3TensorDown = true
+		if fn == r.tq3Kernels.staged {
+			r.stats.KudaTQ3TensorStaged = true
+		}
+	} else if usePackedDown {
 		if stagedDown != 0 {
 			r.stats.PrefillUVASharedDownBanks++
 		}
@@ -429,10 +461,17 @@ func (m *ResidentExperts) enqueuePrefillExpertsWithDown(layer, tokens int, input
 	if short != 0 {
 		reduceFn = b.batchReduce
 	}
+	kudaReduce := m.kudaReduce(bias, tokens)
+	if kudaReduce != 0 {
+		reduceFn = kudaReduce
+	}
 	if err := r.gpuLaunch(reduceFn, redBlocks, tokens, redThreads, unsafe.Pointer(&b.partial),
 		unsafe.Pointer(&b.scatter), unsafe.Pointer(&b.weights), unsafe.Pointer(&b.out), unsafe.Pointer(&bias),
 		unsafe.Pointer(&hidden), unsafe.Pointer(&topK)); err != nil {
 		return err
+	}
+	if kudaReduce != 0 {
+		r.stats.KudaTQ3Reduce = true
 	}
 	if shared {
 		return m.shared.forward(r, layer, tokens, input, b.out)
@@ -490,6 +529,14 @@ func (m *ResidentExperts) prefillMatVec(bank, input, out, tokens, active uint64,
 	short := 0
 	if batch <= residentBatchMaxTokens {
 		short = batch
+	}
+	if fn := m.r.tq3Kernels.grouped; fn != 0 && short != 0 &&
+		m.canKudaGrouped(bank, input, out, tokens, active, rows, cols, stride, groups, batch) {
+		err := m.launchPrefillMatVec(fn, 8, 128, bank, input, out, tokens, active, rows, cols, stride, groups)
+		if err == nil {
+			m.r.stats.KudaTQ3Grouped = true
+		}
+		return err
 	}
 	kernel, rowsPerBlock, threads := b.matvec, 4, 128
 	// Shared-pointer short kernels avoid register pointer pressure and beat RegisterPointers by 0.25-0.43 ms.

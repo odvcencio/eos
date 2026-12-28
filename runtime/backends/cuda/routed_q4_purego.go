@@ -69,6 +69,7 @@ type RoutedQ4 struct {
 	kuda                        kudaLooped
 	nedoKudaModule              uintptr
 	kudaSumModule, kudaSum      uintptr
+	tq3Kernels                  kudaTQ3Kernels
 	selection                   kudaSelection
 	routes                      kudaRoutes
 	transpose                   kudaTranspose
@@ -658,6 +659,13 @@ func (r *RoutedQ4) Close() error {
 		if r.selection.module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda selection module", r.d.unload(r.selection.module)))
 			r.selection = kudaSelection{}
+		}
+		if r.tq3Kernels.tensorModule != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda TQ3 tensor kernels", r.d.unload(r.tq3Kernels.tensorModule)))
+		}
+		if r.tq3Kernels.module != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda TQ3 kernels", r.d.unload(r.tq3Kernels.module)))
+			r.tq3Kernels = kudaTQ3Kernels{}
 		}
 		if r.kudaSumModule != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda expert sum", r.d.unload(r.kudaSumModule)))
