@@ -241,7 +241,10 @@ or `--kv-mode turboquant --kv-bits 8` to `generate-lm`. For head widths
 causal attention directly on packed data. This includes imported cache
 rows, prompt chunks and single-token decode. The cache stays compressed
 between steps. The existing CUDA kernels handle other head widths.
-Compare against the same cache precision when measuring speed or quality.
+Use `EOS_KUDA=turboquant` to switch only these cache kernels and keep
+CUDA projections. Compare against the same cache precision. Small
+projection differences can change which codes a compressed cache stores
+and affect later token choices.
 
 Compare generated tokens and latency with `EOS_KUDA=0` on your device.
 Kuda Q4 projections use FP32 activations, so tokens can differ from CUDA

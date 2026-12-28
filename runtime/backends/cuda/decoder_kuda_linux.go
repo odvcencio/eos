@@ -44,7 +44,9 @@ func (c FastDecoderConfig) kudaHeads() bool {
 }
 
 func (d *FastDecoderCUDA) loadKudaDecoder() error {
-	if os.Getenv("EOS_KUDA") != "all" {
+	mode := os.Getenv("EOS_KUDA")
+	d.kudaTQEnabled = mode == "all" || mode == "turboquant"
+	if mode != "all" {
 		return nil
 	}
 	load := func(dst **fastCustomModule, packed []byte, label string, names ...string) error {

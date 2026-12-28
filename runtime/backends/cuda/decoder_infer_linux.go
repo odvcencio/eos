@@ -4168,7 +4168,7 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 		return fmt.Errorf("CUDA TurboQuant KV cache requires head_dim in [2, 512], got %d", c.headDim)
 	}
 
-	useKuda := d.kudaAttn != nil && d.cfg.kudaTurboQuant(c.maxSeqLen)
+	useKuda := d.kudaTQEnabled && d.cfg.kudaTurboQuant(c.maxSeqLen)
 	if useKuda {
 		if err := d.loadKudaTurboQuant(); err != nil {
 			return err
@@ -4559,6 +4559,7 @@ type FastDecoderCUDA struct {
 	kudaTC        *fastCustomModule
 	kudaQ8        *fastCustomModule
 	kudaTQ        *fastCustomModule
+	kudaTQEnabled bool
 	kudaSubmitted uint32
 
 	embedTokens        fastDecoderWeightGPU

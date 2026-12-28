@@ -32,7 +32,7 @@ func TestDecoderKudaTurboQuant(t *testing.T) {
 	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
 		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
 	}
-	t.Setenv("EOS_KUDA", "all")
+	t.Setenv("EOS_KUDA", "turboquant")
 	for _, dim := range []int{64, 128} {
 		for _, bits := range []int{4, 8} {
 			t.Run(fmt.Sprintf("D%d/B%d", dim, bits), func(t *testing.T) {
@@ -44,7 +44,7 @@ func TestDecoderKudaTurboQuant(t *testing.T) {
 				}
 				d := makeSyntheticDecoder(t, cfg, "q4", 64, 42)
 				defer d.Close()
-				if d.kudaTQ != nil {
+				if !d.kudaTQEnabled || d.kudaTQ != nil || d.kudaOps != nil {
 					t.Fatal("loaded TurboQuant for dense cache")
 				}
 				run := func(useKuda bool) ([]uint32, []float32, uint64) {
@@ -54,12 +54,12 @@ func TestDecoderKudaTurboQuant(t *testing.T) {
 					}
 					defer c.Close()
 					// Only vary the cache kernels, keeping every projection identical.
-					attn := d.kudaAttn
+					enabled := d.kudaTQEnabled
 					if !useKuda {
-						d.kudaAttn = nil
+						d.kudaTQEnabled = false
 					}
 					err = c.EnableTurboQuant(bits, 42, nil)
-					d.kudaAttn = attn
+					d.kudaTQEnabled = enabled
 					if err != nil {
 						t.Fatal(err)
 					}
