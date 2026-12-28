@@ -40,6 +40,7 @@ type recurrentMoEPrefillConfig struct {
 	embeddingCacheBytes                                            int
 	expertUVALayers                                                int
 	expertUVABanks                                                 int
+	q4CacheBytes                                                   int64
 }
 
 func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.OpenOptions, alias, format, storage, denseName, head string, device, limit, normBytes int,
@@ -77,6 +78,16 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 	// or explicit per-stage flags were provided. This lets a single command launch
 	// full resident decode+TTC on CUDA, Metal 4, and Vulkan 1.1 out of the box.
 	profileMode := strings.ToLower(strings.TrimSpace(prefill.profile))
+	pagedQ4 := prefill.q4CacheBytes > 0
+	if pagedQ4 {
+		if prefill.hostOnly || gpuBackend != "cuda" || storage != "disk" || packing != backend.ExpertQ4 || dense != eos.WeightFormatQ4 || profileMode != "resident" {
+			return eos.RecurrentMoEServerModel{}, fmt.Errorf("paged Q4 requires CUDA, disk storage, Q4 experts, Q4 dense weights and the resident profile")
+		}
+		if prefill.decodeGraph || prefill.expertUVALayers > 0 || prefill.expertUVABanks != 0 || prefill.expertTile > 4 || prefill.bankPool != nil ||
+			prefill.promptLookup || prefill.mtpCache != "" || prefill.dflashDir != "" {
+			return eos.RecurrentMoEServerModel{}, fmt.Errorf("paged Q4 does not support decode graphs, UVA, tiled TQ3, shared banks or speculation")
+		}
+	}
 	allStagesDefault := head == "cpu" && prefill.shared == "cpu" && prefill.router == "cpu" &&
 		prefill.delta == "cpu" && prefill.residual == "cpu" && prefill.indexed == "cpu" &&
 		prefill.decode == "cpu" && prefill.routerDecode == "cpu" && prefill.resident == "cpu" &&
@@ -85,8 +96,12 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		packing == backend.ExpertTQ3 && dense == eos.WeightFormatQ4 &&
 		profileMode != "conservative" &&
 		(profileMode == "resident" || (allStagesDefault && (profileMode == "auto" || gpuBackend == "metal" || gpuBackend == "vulkan")))
-	if shouldPromoteResident {
-		if prefill.block < 2 {
+	if shouldPromoteResident || pagedQ4 {
+		if pagedQ4 {
+			if prefill.block == 1 {
+				prefill.block = 64
+			}
+		} else if prefill.block < 2 {
 			switch gpuBackend {
 			case "cuda":
 				prefill.block = 256
@@ -128,28 +143,28 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		if prefill.resident == "cpu" {
 			prefill.resident = gpuBackend
 		}
-		prefill.decodeGraph = true
+		prefill.decodeGraph = !pagedQ4
 		prefill.deviceReadout = true
-		fmt.Fprintf(os.Stderr, "RecurrentMoE resident profile active on %s (block=%d, tile=%d, decode_graph=true, device_readout=true)\n", gpuBackend, prefill.block, max(4, prefill.expertTile))
+		fmt.Fprintf(os.Stderr, "RecurrentMoE resident profile active on %s (block=%d, tile=%d, decode_graph=%t, device_readout=true)\n", gpuBackend, prefill.block, max(4, prefill.expertTile), prefill.decodeGraph)
 	}
 	if normalizeRecurrentMoEStage(head) == "" {
 		return eos.RecurrentMoEServerModel{}, fmt.Errorf("RecurrentMoE vocabulary head must be cpu, gpu, cuda, metal, or vulkan")
 	}
 	headGPU := isRecurrentMoEGPUStage(head)
-	if headGPU && (storage != "gpu" || dense != eos.WeightFormatQ4) {
+	if headGPU && !pagedQ4 && (storage != "gpu" || dense != eos.WeightFormatQ4) {
 		return eos.RecurrentMoEServerModel{}, fmt.Errorf("RecurrentMoE GPU vocabulary head requires GPU expert storage and Q4 dense weights")
 	}
 	if normalizeRecurrentMoEStage(prefill.shared) == "" {
 		return eos.RecurrentMoEServerModel{}, fmt.Errorf("RecurrentMoE shared expert backend must be cpu, gpu, cuda, metal, or vulkan")
 	}
 	sharedGPU := isRecurrentMoEGPUStage(prefill.shared)
-	if sharedGPU && storage != "gpu" {
+	if sharedGPU && !pagedQ4 && storage != "gpu" {
 		return eos.RecurrentMoEServerModel{}, fmt.Errorf("RecurrentMoE GPU shared experts require GPU-resident routed experts")
 	}
 	if prefill.block < 1 || prefill.block > backend.MaxResidentExpertPrefillBlock {
 		return eos.RecurrentMoEServerModel{}, fmt.Errorf("RecurrentMoE prefill block must be between 1 and %d", backend.MaxResidentExpertPrefillBlock)
 	}
-	if prefill.block > 1 && (storage != "gpu" || packing != backend.ExpertTQ3) {
+	if prefill.block > 1 && !pagedQ4 && (storage != "gpu" || packing != backend.ExpertTQ3) {
 		return eos.RecurrentMoEServerModel{}, fmt.Errorf("RecurrentMoE block prefill requires GPU-resident TQ3 experts")
 	}
 	if normalizeRecurrentMoEStage(prefill.router) == "" {
@@ -238,7 +253,23 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 			}
 		}
 	}
-	if storage == "gpu" {
+	if pagedQ4 {
+		read, size, err := source.ExpertPages(packing, false)
+		if err != nil {
+			return eos.RecurrentMoEServerModel{}, err
+		}
+		resident, err := cuda.NewPagedQ4Experts(ctx, device, cfg.HiddenSize, cfg.ExpertWidth, cfg.ExpertsPerToken, cfg.NumLayers, cfg.NumExperts, read, prefill.q4CacheBytes, prefill.block)
+		if err != nil {
+			return eos.RecurrentMoEServerModel{}, err
+		}
+		stats := resident.Stats()
+		fmt.Fprintf(os.Stderr, "Paging %d bytes of Q4 experts through %d CUDA slots (%d bytes)\n", size, stats.CacheSlots, stats.CacheBytes)
+		moe.Resident = resident
+		vocabHead, deltaNet, residual = resident, resident, resident
+		indexed, decode, routedDecode = resident, resident, resident
+		model.ActiveBackend, model.CloseDevice = "cuda_paged", resident.Close
+		model.ExpertStats = func() any { return resident.Stats() }
+	} else if storage == "gpu" {
 		read, size, err := source.ExpertBanks(packing)
 		if err != nil {
 			return eos.RecurrentMoEServerModel{}, err

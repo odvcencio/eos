@@ -13,6 +13,11 @@ import (
 
 type ResidentExperts struct{}
 
+func NewPagedQ4Experts(context.Context, int, int, int, int, int, int,
+	func(int, int) (backend.Q4ExpertPage, error), int64, int) (*ResidentExperts, error) {
+	return nil, fmt.Errorf("paged Q4 requires a supported CUDA driver backend")
+}
+
 type ResidentExpertBankPool struct{}
 
 func NewResidentExpertBankPool(int, [][2][sha256.Size]byte) (*ResidentExpertBankPool, error) {

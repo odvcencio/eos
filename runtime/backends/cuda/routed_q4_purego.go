@@ -463,7 +463,7 @@ func (r *RoutedQ4) uploadPage(slot int32, page backend.Q4ExpertPage) error {
 	return nil
 }
 
-func (r *RoutedQ4) preparePages(pages []backend.Q4ExpertPage) error {
+func (r *RoutedQ4) preparePages(pages []backend.Q4ExpertPage, read func(int, int) (backend.Q4ExpertPage, error)) error {
 	c := r.cache
 	if c == nil {
 		for i, page := range pages {
@@ -489,6 +489,16 @@ func (r *RoutedQ4) preparePages(pages []backend.Q4ExpertPage) error {
 			ids[i] = entry.Value.(expertSlot).index
 			r.stats.CacheHits++
 			continue
+		}
+		if read != nil {
+			var err error
+			page, err = read(key.layer, key.expert)
+			if err != nil {
+				return fmt.Errorf("read Q4 layer %d expert %d: %w", key.layer, key.expert, err)
+			}
+			if len(page.GateUp) != r.gateBytes || len(page.Down) != r.downBytes {
+				return fmt.Errorf("invalid Q4 page size at layer %d expert %d", key.layer, key.expert)
+			}
 		}
 		r.stats.CacheMisses++
 		var slot int32
@@ -527,7 +537,7 @@ func (r *RoutedQ4) Forward(dst, input, weights []float32, pages []backend.Q4Expe
 		return fmt.Errorf("CUDA expert workspace is closed")
 	}
 	return r.withContext(func() error {
-		if err := r.preparePages(pages); err != nil {
+		if err := r.preparePages(pages, nil); err != nil {
 			return err
 		}
 		if err := routedCUDAError("upload expert input", r.d.upload(r.x, unsafe.Pointer(&input[0]), uintptr(len(input)*4))); err != nil {

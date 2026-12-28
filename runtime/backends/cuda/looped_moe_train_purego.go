@@ -789,6 +789,9 @@ func (m *ResidentExperts) BackwardResident(layer int, dx, dWeights, input, dOut 
 	if m == nil || m.r == nil {
 		return fmt.Errorf("looped CUDA device is not initialized")
 	}
+	if m.paged != nil {
+		return fmt.Errorf("paged Q4 does not support backpropagation")
+	}
 	for _, route := range routes {
 		if route.Expert < 0 || route.Expert >= m.numExperts {
 			return fmt.Errorf("invalid resident expert %d", route.Expert)

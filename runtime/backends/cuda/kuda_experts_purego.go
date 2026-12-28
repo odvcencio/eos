@@ -10,12 +10,21 @@ import (
 	"m31labs.dev/eos/runtime/backend"
 )
 
+// Disk-backed Q4 slots span all layers, so the physical index can exceed
+// the number of logical experts in a layer.
+func (m *ResidentExperts) q4BankSlots() int {
+	if m.paged != nil {
+		return m.r.stats.CacheSlots
+	}
+	return m.numExperts
+}
+
 // An indexed kernel takes byte pitches as u32. Zero broadcasts, so check
 // the full size before narrowing and bound the last bank address as well.
 func (m *ResidentExperts) kudaBank(bank, input, out uint64, rows, cols, pitch int) (kudaQ4Projection, bool) {
 	a, ok := kudaQ4Args(bank, input, out, rows, cols)
 	if !ok || pitch <= 0 || pitch > math.MaxUint32 || pitch != backend.Q4PageMatrixBytes(rows, cols) ||
-		uint64(m.numExperts) > (math.MaxUint64-bank)/uint64(pitch) {
+		uint64(m.q4BankSlots()) > (math.MaxUint64-bank)/uint64(pitch) {
 		return kudaQ4Projection{}, false
 	}
 	return a, true
@@ -63,8 +72,12 @@ func (m *ResidentExperts) launchKudaTQ3(fn uintptr, bank, input, out, ids uint64
 // training needs gateOut, or when the activation uses a softcap.
 func (m *ResidentExperts) enqueueKudaQ4(banks [2]uint64, input uint64, count int, h *hotExperts, layer int, keepGate bool) (bool, error) {
 	r := m.r
-	if !r.kuda.standalone || m.kudaQ4 == 0 || m.tq3 != 0 || m.numExperts <= 0 || m.numExperts > 65536 ||
-		count <= 0 || count > r.topK || count > 65535 || m.ids == 0 || m.ids%4 != 0 ||
+	routeIDs, slots := m.ids, m.q4BankSlots()
+	if m.paged != nil {
+		routeIDs = r.cache.ids
+	}
+	if !r.kuda.standalone || m.kudaQ4 == 0 || m.tq3 != 0 || slots <= 0 || slots > 65536 ||
+		count <= 0 || count > r.topK || count > 65535 || routeIDs == 0 || routeIDs%4 != 0 ||
 		r.width <= 0 || r.width > math.MaxInt32/2 || r.hidden <= 0 || r.hidden > math.MaxInt32 ||
 		(2*r.width) > math.MaxInt32/count || r.hidden > math.MaxInt32/count {
 		return false, nil
@@ -73,8 +86,8 @@ func (m *ResidentExperts) enqueueKudaQ4(banks [2]uint64, input uint64, count int
 		signedSlots uint32 = 1
 		swiglu      uint32 = 2
 	)
-	ids := [2]uint64{m.ids, m.ids}
-	limit := [2]uint32{uint32(m.numExperts), uint32(m.numExperts)}
+	ids := [2]uint64{routeIDs, routeIDs}
+	limit := [2]uint32{uint32(slots), uint32(slots)}
 	var modes [2]uint32
 	if h != nil {
 		if h.slots < int32(count) || int(h.slots) > m.numExperts || h.routes == 0 || h.routes%4 != 0 {
@@ -144,7 +157,7 @@ func (m *ResidentExperts) enqueueKudaQ4(banks [2]uint64, input uint64, count int
 // The looped forward pass only needs the activation.
 func (m *ResidentExperts) enqueueLoopedExperts(layer int, input uint64, count int) error {
 	r := m.r
-	if r.kuda.q4Gate == 0 || m.tq3 != 0 || r.gateSoftcap != 0 || r.upSoftcap != 0 ||
+	if m.paged != nil || r.kuda.q4Gate == 0 || m.tq3 != 0 || r.gateSoftcap != 0 || r.upSoftcap != 0 ||
 		r.hot != nil && r.hot.layers[layer].bytes != 0 ||
 		count <= 0 || count > 65535 || m.numExperts <= 0 || m.numExperts > math.MaxUint32 ||
 		m.ids == 0 || m.ids%4 != 0 || r.width <= 0 || r.width > math.MaxInt32/2 || r.width%64 != 0 {
