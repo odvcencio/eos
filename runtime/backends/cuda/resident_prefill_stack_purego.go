@@ -51,10 +51,12 @@ func (m *ResidentExperts) loadPrefillStack() error {
 		prefillKernel{"eos_rmoe_route_top8_pack", &f.routeTop8Pack}); err != nil {
 		return err
 	}
-	for _, k := range []prefillKernel{{"eos_tq3_clear_route_counts", &f.clear}, {"eos_tq3_count_routes", &f.count},
-		{"eos_tq3_route_groups", &f.group}, {"eos_tq3_route_groups_parallel", &f.groupParallel}, {"eos_tq3_scatter_routes", &f.scatter}, {"eos_tq3_pack_short_routes", &f.packShort}} {
-		if err := routedCUDAError(k.name, r.d.function(k.ptr, r.prefillModule, k.name)); err != nil {
-			return err
+	if m.paged == nil {
+		for _, k := range []prefillKernel{{"eos_tq3_clear_route_counts", &f.clear}, {"eos_tq3_count_routes", &f.count},
+			{"eos_tq3_route_groups", &f.group}, {"eos_tq3_route_groups_parallel", &f.groupParallel}, {"eos_tq3_scatter_routes", &f.scatter}, {"eos_tq3_pack_short_routes", &f.packShort}} {
+			if err := routedCUDAError(k.name, r.d.function(k.ptr, r.prefillModule, k.name)); err != nil {
+				return err
+			}
 		}
 	}
 	alloc := []prefillBuffer{{&f.streams, b.tokens * q.streamWords}, {&f.status, 1},
@@ -634,6 +636,9 @@ func (m *ResidentExperts) enqueueBatchRoutes(layer, tokens int, normalize int32,
 	q := b.router
 	if err := q.enqueue(r, layer, tokens, m.numExperts, input); err != nil {
 		return err
+	}
+	if m.paged != nil {
+		return m.enqueueRouteSelection(layer, tokens, normalize, q.output, b.weights, f.ids, status)
 	}
 	experts, top := int32(m.numExperts), int32(r.topK)
 	routes := int32(tokens * r.topK)

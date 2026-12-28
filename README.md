@@ -373,6 +373,31 @@ eos eval-code --moe-dir "$max_revision_dir" --backend cuda --expert-format tq3 \
   --kv-format fp16 --recurrent-moe-ple-prefetch-workers 4 --lang python --json
 ```
 
+For Max with prepared Q4 expert banks, a 16 GB CUDA card can keep the
+dense stack on the GPU and load selected experts from disk. For example,
+start with an 8 GiB expert cache and a small context.
+
+```sh
+EOS_KUDA=all eos serve --lm-backend cuda --max-length 256 \
+  --recurrent-moe-cache "$max_revision_dir" --recurrent-moe-checkpoint max \
+  --recurrent-moe-profile resident --recurrent-moe-expert-storage disk \
+  --recurrent-moe-expert-format q4 --recurrent-moe-q4-cache-mib 8192 \
+  --recurrent-moe-shared-format q4 --recurrent-moe-kv-format q4 \
+  --recurrent-moe-max-batch 1
+```
+
+The budget covers packed gate/up and down weights. Leave room for the
+other weights, working buffers and KV cache. Reduce the budget if loading
+runs out of VRAM. The default of zero keeps paging disabled. With paging,
+the CPU reads route IDs once per layer and loads missing weights. Eos uses
+serial decode and disables graph capture. Prompt processing still runs
+the dense layers in blocks. Changing prompts can trigger many disk reads.
+
+Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
+`cache_hits`, `cache_misses` and `cache_evictions`. After a request,
+`kuda_q4_paged` confirms that Kuda ran both expert projections.
+Set `EOS_KUDA=0` with the same arguments for a CUDA comparison.
+
 With infill routing enabled, Mini uses the loaded adapter for completions with a suffix or an encoded fill-in-the-middle prompt ending in the middle token. Chat and plain completions use the base decoder. Check `X-Eos-Needle-Active` on the response. Without the routing flag, the adapter stays active.
 
 With `EOS_KUDA=all`, Mini and Max can reduce aligned expert outputs four

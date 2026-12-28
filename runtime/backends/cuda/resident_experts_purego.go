@@ -24,6 +24,7 @@ import (
 type ResidentExperts struct {
 	r                            *RoutedQ4
 	banks                        [][2]uint64
+	paged                        *pagedQ4
 	uvaBanks                     [][2]bool
 	numExperts                   int
 	gateBytes, downBytes         int
@@ -197,7 +198,7 @@ func float32SliceToFP16(src []float32) []uint16 {
 
 func NewResidentExperts(ctx context.Context, device, hidden, width, topK, layers, experts int,
 	packing backend.ExpertPacking, spec turboquant.QuantizerSpec, read backend.ExpertBankReader, tqNormBytes int) (*ResidentExperts, error) {
-	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, 0, 0, nil)
+	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, 0, 0, nil, nil)
 }
 
 // NewResidentExpertsWithUVALayers loads routed expert banks onto CUDA while
@@ -205,7 +206,7 @@ func NewResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 // into zero-copy pinned host UVA memory instead of device VRAM.
 func NewResidentExpertsWithUVALayers(ctx context.Context, device, hidden, width, topK, layers, experts int,
 	packing backend.ExpertPacking, spec turboquant.QuantizerSpec, read backend.ExpertBankReader, tqNormBytes, uvaLayers int) (*ResidentExperts, error) {
-	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, uvaLayers, 0, nil)
+	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, uvaLayers, 0, nil, nil)
 }
 
 // NewResidentExpertsWithUVABanks loads routed expert banks onto CUDA while
@@ -214,7 +215,7 @@ func NewResidentExpertsWithUVALayers(ctx context.Context, device, hidden, width,
 // back to uvaLayers policy when uvaBanks <= 0.
 func NewResidentExpertsWithUVABanks(ctx context.Context, device, hidden, width, topK, layers, experts int,
 	packing backend.ExpertPacking, spec turboquant.QuantizerSpec, read backend.ExpertBankReader, tqNormBytes, uvaLayers, uvaBanks int) (*ResidentExperts, error) {
-	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, uvaLayers, uvaBanks, nil)
+	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, packing, spec, read, tqNormBytes, uvaLayers, uvaBanks, nil, nil)
 }
 
 func planUVASpillBanks(layers, uvaLayers, uvaBanks int, gateBankBytes, downBankBytes, need, available uint64) ([][2]bool, uint64) {
@@ -260,11 +261,11 @@ func planUVASpillBanks(layers, uvaLayers, uvaBanks int, gateBankBytes, downBankB
 
 func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers, experts int,
 	packing backend.ExpertPacking, spec turboquant.QuantizerSpec, read backend.ExpertBankReader, tqNormBytes, uvaLayers, uvaBanks int,
-	pool *ResidentExpertBankPool) (_ *ResidentExperts, setupErr error) {
+	pool *ResidentExpertBankPool, paged *pagedQ4) (_ *ResidentExperts, setupErr error) {
 	if _, err := backend.ParseExpertPacking(string(packing)); err != nil {
 		return nil, err
 	}
-	if read == nil || layers < 1 || experts < topK || experts > 65536 || hidden%packing.GroupSize() != 0 || width%packing.GroupSize() != 0 {
+	if (read == nil && paged == nil) || layers < 1 || experts < topK || experts > 65536 || hidden%packing.GroupSize() != 0 || width%packing.GroupSize() != 0 {
 		return nil, fmt.Errorf("invalid resident expert bank geometry")
 	}
 	if tqNormBytes != 0 && tqNormBytes != 1 && tqNormBytes != 4 {
@@ -274,7 +275,7 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 	if err != nil {
 		return nil, err
 	}
-	m := &ResidentExperts{r: r, banks: make([][2]uint64, layers), numExperts: experts,
+	m := &ResidentExperts{r: r, paged: paged, banks: make([][2]uint64, layers), numExperts: experts,
 		gateBytes: packing.MatrixBytes(width*2, hidden), downBytes: packing.MatrixBytes(hidden, width),
 		ids: r.coef + uint64(topK*4), inputWords: make([]uint32, hidden+2*topK)}
 	defer func() {
@@ -319,6 +320,9 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 		var available, capacity uintptr
 		if err := routedCUDAError("query resident expert memory", r.d.memInfo(&available, &capacity)); err != nil {
 			return err
+		}
+		if paged != nil {
+			return m.initPagedQ4(available)
 		}
 		need := uint64(layers) * uint64(experts) * uint64(m.gateBytes+m.downBytes)
 		gateOriginal, downOriginal := m.gateBytes, m.downBytes
@@ -799,6 +803,13 @@ func (m *ResidentExperts) enqueueRouted(layer int, input uint64, count int) erro
 
 // Backpropagation needs both projections in gateOut to differentiate SwiGLU.
 func (m *ResidentExperts) enqueueRoutedMode(layer int, input uint64, count int, keepGate bool) error {
+	if m.paged != nil {
+		ids, err := m.pagedIDs(m.ids, count)
+		if err != nil {
+			return err
+		}
+		return m.enqueuePagedQ4(layer, input, ids)
+	}
 	if h := m.r.hot; h != nil && h.layers[layer].bytes != 0 {
 		if h.failed != nil {
 			return h.failed

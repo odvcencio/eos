@@ -178,6 +178,28 @@ func TestServeRecurrentMoETrainingOptions(t *testing.T) {
 	}
 }
 
+func TestServeRecurrentMoEPagedQ4(t *testing.T) {
+	base := []string{"serve", "--recurrent-moe-cache", t.TempDir(), "--recurrent-moe-profile", "resident",
+		"--lm-backend", "cuda", "--recurrent-moe-expert-format", "q4", "--recurrent-moe-expert-storage", "disk",
+		"--recurrent-moe-q4-cache-mib", "8192"}
+	for _, tc := range []struct{ flag, value, want string }{
+		{"--recurrent-moe-q4-cache-mib", "-1", "nonnegative MiB"},
+		{"--recurrent-moe-q4-cache-mib", "8796093022208", "nonnegative MiB"},
+		{"--recurrent-moe-profile", "auto", "paged Q4 requires"},
+		{"--recurrent-moe-expert-storage", "gpu", "paged Q4 requires"},
+		{"--recurrent-moe-max-batch", "2", "serial decode"},
+		{"--recurrent-moe-expert-uva-banks", "1", "paged Q4 does not support"},
+		{"--recurrent-moe-dense-format", "q8", "paged Q4 requires"},
+		{"--lm-backend", "cpu", "paged Q4 requires"},
+	} {
+		t.Run(tc.flag+"="+tc.value, func(t *testing.T) {
+			if _, err := captureRunOutputAndError(t, append(base, tc.flag, tc.value)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
 func TestServeRecurrentMoEProfileAndDefaultTTCValidation(t *testing.T) {
 	if _, err := captureRunOutputAndError(t, []string{"serve", "--recurrent-moe-profile", "bogus"}); err == nil || !strings.Contains(err.Error(), "--recurrent-moe-profile") {
 		t.Fatalf("expected --recurrent-moe-profile validation error, got %v", err)

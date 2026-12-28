@@ -55,6 +55,9 @@ func (r *RoutedQ4) graphDriver() (*routedDecodeGraphs, error) {
 }
 
 func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
+	if m.paged != nil {
+		return fmt.Errorf("paged Q4 does not support decode graph capture")
+	}
 	r := m.r
 	r.mu.Lock()
 	defer r.mu.Unlock()

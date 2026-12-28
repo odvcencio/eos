@@ -124,7 +124,7 @@ func runServe(args []string) error {
 	recurrentMoEStorage := fs.String("recurrent-moe-expert-storage", "gpu", "RecurrentMoE expert bank location: gpu, host, or disk")
 	recurrentMoEDense := fs.String("recurrent-moe-dense-format", "q4", "RecurrentMoE CPU projection precision: f32, q8, or q4")
 	recurrentMoEHead := fs.String("recurrent-moe-vocab-head", "cpu", "RecurrentMoE vocabulary projection backend: cpu, gpu, cuda, metal, or vulkan (resident Q4)")
-	recurrentMoEPrefill := fs.Int("recurrent-moe-prefill-block", 1, fmt.Sprintf("RecurrentMoE prompt tokens per expert batch: 1 to %d (requires resident TQ3 above 1)", backend.MaxResidentExpertPrefillBlock))
+	recurrentMoEPrefill := fs.Int("recurrent-moe-prefill-block", 1, fmt.Sprintf("RecurrentMoE prompt tokens per expert batch: 1 to %d (requires resident TQ3 or paged Q4 above 1)", backend.MaxResidentExpertPrefillBlock))
 	recurrentMoEExpertTile := fs.Int("recurrent-moe-prefill-expert-tile", 4, "routed tokens that share a CUDA TQ3 prefill weight tile: 4, 8, 16, 32, or 40")
 	recurrentMoEDeltaPrefill := fs.String("recurrent-moe-delta-prefill", "cpu", "RecurrentMoE DeltaNet prompt block backend: cpu, gpu, cuda, metal, or vulkan")
 	recurrentMoEResidualPrefill := fs.String("recurrent-moe-residual-prefill", "cpu", "RecurrentMoE residual mixing prompt backend: cpu, gpu, cuda, metal, or vulkan")
@@ -163,6 +163,7 @@ func runServe(args []string) error {
 	recurrentMoEEmbeddingCache := fs.Int("recurrent-moe-embedding-cache-mib", 0, "host MiB for immutable RecurrentMoE token and PLE embedding rows")
 	recurrentMoEDevice := fs.Int("recurrent-moe-device", 0, "CUDA device ordinal for RecurrentMoE experts")
 	recurrentMoENorm := fs.Int("recurrent-moe-tq3-norm-bytes", 0, "TQ3 norm storage: 0 chooses by free VRAM, 1 uses 8-bit log norms, 4 uses FP32")
+	recurrentMoEQ4Cache := fs.Int64("recurrent-moe-q4-cache-mib", 0, "CUDA MiB for paging Q4 experts from disk with the resident profile (0 disables paging)")
 	recurrentMoEExpertUVALayers := fs.Int("recurrent-moe-expert-uva-layers", -1, "CUDA routed expert layers to place in pinned-host UVA zero-copy memory (-1 = auto when free VRAM headroom < 3.875 GiB, 0 = all VRAM, N = last N layers)")
 	recurrentMoEExpertUVABanks := fs.Int("recurrent-moe-expert-uva-banks", 0, "CUDA routed expert banks to spill down-first into pinned-host UVA memory. Compact TQ3 uses 98 MiB per down bank and 196 MiB per gate/up bank. Set 0 to use --recurrent-moe-expert-uva-layers.")
 	recurrentMoEProfile := fs.String("recurrent-moe-profile", "auto", "RecurrentMoE GPU preset: auto, resident, or conservative")
@@ -550,6 +551,17 @@ func runServe(args []string) error {
 	if *recurrentMoEDeviceReadout && (!*recurrentMoEDecodeGraph || !isRecurrentMoEGPUStage(*recurrentMoEHead)) {
 		return fmt.Errorf("--recurrent-moe-device-readout requires --recurrent-moe-decode-graph and --recurrent-moe-vocab-head gpu/cuda/metal/vulkan")
 	}
+	if *recurrentMoEQ4Cache < 0 || *recurrentMoEQ4Cache > math.MaxInt64>>20 || (*recurrentMoEQ4Cache != 0 && *recurrentMoECache == "") {
+		return fmt.Errorf("--recurrent-moe-q4-cache-mib requires a checkpoint and a valid nonnegative MiB budget")
+	}
+	if *recurrentMoEQ4Cache > 0 {
+		if *recurrentMoEMaxBatch > 1 {
+			return fmt.Errorf("paged Q4 requires serial decode")
+		}
+		if *recurrentMoEMaxBatch == 0 {
+			*recurrentMoEMaxBatch = 1
+		}
+	}
 	profileModeEarly := strings.ToLower(strings.TrimSpace(*recurrentMoEProfile))
 	allStagesDefaultEarly := *recurrentMoEHead == "cpu" && *recurrentMoEShared == "cpu" && *recurrentMoERouterPrefill == "cpu" &&
 		*recurrentMoEDeltaPrefill == "cpu" && *recurrentMoEResidualPrefill == "cpu" && *recurrentMoEIndexedPrefill == "cpu" &&
@@ -807,7 +819,7 @@ func runServe(args []string) error {
 				dflashBlock: *recurrentMoEDFlashBlock, dflashAdaptive: strings.ToLower(strings.TrimSpace(*recurrentMoEDFlashAdaptive)),
 				dflashVocabLimit: *recurrentMoEDFlashVocabLimit, dflashTree: dfTreeMode, dflashPromptLookup: *recurrentMoEDFlashPromptLookup, batchDFlash: *recurrentMoEBatchDFlash,
 				hostOnly: recurrentMoEHostOnly, gpuBackend: recurrentMoEBackend, profile: recurrentMoEProfileMode, pleWorkers: *recurrentMoEPLEWorkers,
-				embeddingCacheBytes: *recurrentMoEEmbeddingCache << 20, expertUVALayers: *recurrentMoEExpertUVALayers, expertUVABanks: *recurrentMoEExpertUVABanks})
+				q4CacheBytes: *recurrentMoEQ4Cache << 20, embeddingCacheBytes: *recurrentMoEEmbeddingCache << 20, expertUVALayers: *recurrentMoEExpertUVALayers, expertUVABanks: *recurrentMoEExpertUVABanks})
 		if err != nil {
 			closeOpened()
 			return err

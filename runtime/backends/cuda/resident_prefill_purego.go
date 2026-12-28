@@ -249,7 +249,7 @@ func (m *ResidentExperts) forwardResidentBlock(layer int, dst, input []float32, 
 	tokens := len(input) / r.hidden
 	if r.lib == 0 || b == nil || tokens < 1 || tokens > b.tokens || len(input) != tokens*r.hidden ||
 		len(dst) != len(input) || layer < 0 || layer >= len(m.banks) || (selectRoutes != nil && b.router == nil) {
-		return fmt.Errorf("invalid resident TQ3 prefill block")
+		return fmt.Errorf("invalid resident prefill block")
 	}
 	return r.withContext(func() error {
 		if err := routedCUDAError("upload prefill inputs", r.d.upload(b.input, unsafe.Pointer(&input[0]), uintptr(len(input)*4))); err != nil {
@@ -266,18 +266,24 @@ func (m *ResidentExperts) forwardResidentBlock(layer int, dst, input []float32, 
 			}
 		}
 		if len(routes) != tokens*r.topK {
-			return fmt.Errorf("invalid resident TQ3 prefill route count")
-		}
-		groups, err := b.packRoutes(routes, m.numExperts, r.topK)
-		if err != nil {
-			return err
-		}
-		if err := routedCUDAError("upload prefill routing", r.d.upload(b.groups, unsafe.Pointer(&b.metadata[0]), uintptr(len(b.metadata)*4))); err != nil {
-			return err
+			return fmt.Errorf("invalid resident prefill route count")
 		}
 		shared := m.shared.loaded(layer)
-		if err := m.enqueuePrefillExperts(layer, tokens, b.input, groups, 0, shared); err != nil {
-			return err
+		if m.paged != nil {
+			if err := m.enqueuePagedBlock(layer, tokens, b.input, routes, shared); err != nil {
+				return err
+			}
+		} else {
+			groups, err := b.packRoutes(routes, m.numExperts, r.topK)
+			if err != nil {
+				return err
+			}
+			if err := routedCUDAError("upload prefill routing", r.d.upload(b.groups, unsafe.Pointer(&b.metadata[0]), uintptr(len(b.metadata)*4))); err != nil {
+				return err
+			}
+			if err := m.enqueuePrefillExperts(layer, tokens, b.input, groups, 0, shared); err != nil {
+				return err
+			}
 		}
 		if err := routedCUDAError("download prefill outputs", r.d.download(unsafe.Pointer(&dst[0]), b.out, uintptr(len(dst)*4))); err != nil {
 			return err
@@ -306,6 +312,9 @@ func (m *ResidentExperts) enqueuePrefillExpertsWithBias(layer, tokens int, input
 }
 
 func (m *ResidentExperts) enqueuePrefillExpertsWithDown(layer, tokens int, input uint64, groups int, active uint64, shared, joinSharedFork bool, stagedDown uint64) error {
+	if m.paged != nil {
+		return m.enqueuePagedBlock(layer, tokens, input, nil, shared)
+	}
 	r, b := m.r, m.prefill
 	routes := tokens * r.topK
 	short := 0
