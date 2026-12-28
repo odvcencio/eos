@@ -104,6 +104,16 @@ func (q *residentPrefillRouter) enqueue(r *RoutedQ4, layer, tokens, experts int,
 
 func (q *residentPrefillRouter) enqueueWeights(r *RoutedQ4, weight uint64, tokens, experts int, input uint64) error {
 	rows, hidden, count := int32(experts), int32(r.hidden), int32(tokens)
+	// Match the four-warp BF16 split-K reduction exactly. Longer
+	// prefills use a different summation order in the tiled kernels.
+	if c := r.cache; c != nil && c.router2048 != 0 && r.hidden == 2048 && tokens > 0 && tokens <= residentBatchMaxTokens && (weight|input)&15 == 0 {
+		if err := r.gpuLaunch(c.router2048, experts, tokens, 128, unsafe.Pointer(&weight), unsafe.Pointer(&input),
+			unsafe.Pointer(&q.output), unsafe.Pointer(&rows), unsafe.Pointer(&count)); err != nil {
+			return err
+		}
+		r.stats.KudaRouterBF16Tokens += uint64(tokens)
+		return nil
+	}
 	if tokens >= 32 && r.hidden%32 == 0 {
 		return r.gpuLaunch(q.projectGEMM, (experts+63)/64, (tokens+63)/64, 256,
 			unsafe.Pointer(&weight), unsafe.Pointer(&input), unsafe.Pointer(&q.output), unsafe.Pointer(&rows),

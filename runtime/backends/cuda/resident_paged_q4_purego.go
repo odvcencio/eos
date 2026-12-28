@@ -17,6 +17,7 @@ type pagedQ4 struct {
 	budget int64
 	block  int
 	ids    []uint32
+	device *deviceQ4Cache
 }
 
 // NewPagedQ4Experts keeps the dense stack and a bounded cache of Q4 experts
@@ -35,7 +36,7 @@ func NewPagedQ4Experts(ctx context.Context, device, hidden, width, topK, layers,
 }
 
 // EnablePagedQ4ReadAhead permits concurrent reads of different missing
-// experts in one token. Call this only with a concurrency-safe reader.
+// experts in one group. Call this only with a concurrency-safe reader.
 // The host stages up to four pages within 8 MiB, or a single larger page.
 func (m *ResidentExperts) EnablePagedQ4ReadAhead() {
 	if m.paged == nil {
@@ -69,7 +70,7 @@ func (m *ResidentExperts) initPagedQ4(available uintptr) error {
 		return err
 	}
 	m.prefill = b
-	return nil
+	return m.initDeviceQ4Cache()
 }
 
 func (m *ResidentExperts) pagedIDs(src uint64, count int) ([]uint32, error) {
@@ -97,6 +98,11 @@ func (m *ResidentExperts) enqueuePagedQ4(layer int, input uint64, ids []uint32) 
 	if err := r.preparePages(pages[:count], m.paged.read); err != nil {
 		return err
 	}
+	return m.enqueuePagedProjections(layer, input, count)
+}
+
+func (m *ResidentExperts) enqueuePagedProjections(layer int, input uint64, count int) error {
+	r := m.r
 	banks := [2]uint64{r.gateUp, r.down}
 	if submitted, err := m.enqueueKudaQ4(banks, input, count, nil, layer, false); submitted {
 		if err == nil {
@@ -116,6 +122,9 @@ func (m *ResidentExperts) enqueuePagedBlock(layer, tokens int, input uint64, rou
 	r, b := m.r, m.prefill
 	ids := m.paged.ids[:tokens*r.topK]
 	if routes == nil {
+		if m.paged.device != nil {
+			return m.enqueueDeviceQ4Block(layer, tokens, input, m.prefillStack.ids, shared)
+		}
 		if _, err := m.pagedIDs(m.prefillStack.ids, len(ids)); err != nil {
 			return err
 		}
@@ -129,6 +138,12 @@ func (m *ResidentExperts) enqueuePagedBlock(layer, tokens int, input uint64, rou
 		}
 		if err := routedCUDAError("upload paged Q4 weights", r.d.upload(b.weights, unsafe.Pointer(&b.metadata[0]), uintptr(len(ids)*4))); err != nil {
 			return err
+		}
+		if d := m.paged.device; d != nil {
+			if err := routedCUDAError("upload paged Q4 route IDs", r.d.upload(d.hostIDs, unsafe.Pointer(&ids[0]), uintptr(len(ids)*4))); err != nil {
+				return err
+			}
+			return m.enqueueDeviceQ4Block(layer, tokens, input, d.hostIDs, shared)
 		}
 	}
 	for t := range tokens {

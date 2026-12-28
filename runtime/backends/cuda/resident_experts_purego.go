@@ -804,6 +804,12 @@ func (m *ResidentExperts) enqueueRouted(layer int, input uint64, count int) erro
 // Backpropagation needs both projections in gateOut to differentiate SwiGLU.
 func (m *ResidentExperts) enqueueRoutedMode(layer int, input uint64, count int, keepGate bool) error {
 	if m.paged != nil {
+		if m.paged.device != nil {
+			if err := m.planDeviceQ4(layer, m.ids, m.r.cache.ids, count, count); err != nil {
+				return err
+			}
+			return m.enqueuePagedProjections(layer, input, count)
+		}
 		ids, err := m.pagedIDs(m.ids, count)
 		if err != nil {
 			return err

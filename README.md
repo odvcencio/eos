@@ -388,17 +388,28 @@ EOS_KUDA=all eos serve --lm-backend cuda --max-length 256 \
 
 The budget covers packed gate/up and down weights. Leave room for the
 other weights, working buffers and KV cache. Reduce the budget if loading
-runs out of VRAM. The default of zero keeps paging disabled. With paging,
-the CPU reads route IDs once per layer and loads missing weights. Eos uses
-serial decode and disables graph capture. Prompt processing still runs
-the dense layers in blocks. Eos reads up to four distinct missing experts
-at once, within 8 MiB of staging space or one larger page. Changing
-prompts can still trigger many disk reads.
+runs out of VRAM. The default of zero keeps paging disabled. Paging uses
+serial decode and disables graph capture.
+
+With `EOS_KUDA=all` on SM75 or newer, Kuda keeps the expert directory
+and least recently used order on the GPU for caches up to 8,192 slots,
+256 experts per layer and 65,535 layers. Kuda groups prompt routes to
+project and sum multiple tokens at once. The CPU checks a miss count per
+group at each layer and reads back only the missing expert IDs and their
+destination slots. Eos loads up to four missing experts at once within
+8 MiB of staging space or one larger page. Changing prompts can still
+trigger many disk reads. Larger directories use the CPU cache manager.
 
 Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
 `cache_hits`, `cache_misses` and `cache_evictions`. After a request,
 `kuda_q4_paged` confirms that Kuda ran both expert projections.
-Set `EOS_KUDA=0` with the same arguments for a CUDA comparison.
+`kuda_q4_plans` counts GPU cache lookups by group and
+`kuda_q4_plan_routes` counts individual expert selections.
+`kuda_q4_batch_tokens` and `kuda_router_bf16_tokens` count tokens
+across layers. The Kuda BF16 router handles aligned 2,048-wide inputs
+of up to 16 tokens. Longer blocks use the CUDA router to preserve its
+summation order. Set `EOS_KUDA=0` with the same arguments to compare
+against CUDA with CPU cache management.
 
 With infill routing enabled, Mini uses the loaded adapter for completions with a suffix or an encoded fill-in-the-middle prompt ending in the middle token. Chat and plain completions use the base decoder. Check `X-Eos-Needle-Active` on the response. Without the routing flag, the adapter stays active.
 

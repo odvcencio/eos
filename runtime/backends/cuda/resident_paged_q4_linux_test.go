@@ -5,6 +5,7 @@ package cuda
 import (
 	"container/list"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -158,6 +159,18 @@ func TestKudaQ4PagedCUDA(t *testing.T) {
 					}
 				}
 				s := m.Stats()
+				if mode == "all" {
+					// The five-slot cache plans two tokens at a time, with a one-token tail.
+					plans, batch := uint64(8), uint64(0)
+					if slots > top {
+						plans, batch = 6, 4
+					}
+					if s.KudaQ4Plans != plans || s.KudaQ4PlanRoutes != 16 || s.KudaQ4BatchTokens != batch {
+						t.Fatalf("plans=%d routes=%d batched=%d", s.KudaQ4Plans, s.KudaQ4PlanRoutes, s.KudaQ4BatchTokens)
+					}
+				} else if s.KudaQ4Plans != 0 || s.KudaQ4BatchTokens != 0 {
+					t.Fatal("CUDA control used Kuda planner")
+				}
 				if s.CacheSlots != slots || s.CacheHits == 0 || s.CacheEvictions == 0 || s.CacheMisses*uint64(gate+down) != s.ExpertBytesUploaded || s.KudaQ4Paged != (mode == "all") {
 					t.Fatalf("paged=%v slots=%d hits=%d misses=%d evictions=%d bytes=%d", s.KudaQ4Paged, s.CacheSlots, s.CacheHits, s.CacheMisses, s.CacheEvictions, s.ExpertBytesUploaded)
 				}
@@ -234,5 +247,137 @@ func TestKudaQ4PagedReadWindow(t *testing.T) {
 		if got := reads[i].Load(); got != want {
 			t.Fatalf("expert %d read %d times, want %d", i, got, want)
 		}
+	}
+}
+
+func TestKudaQ4PagedRetryCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("requires CUDA")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	const h = 128
+	const w = 128
+	packing := backend.ExpertQ4
+	gate, down := packing.MatrixBytes(w*2, h), packing.MatrixBytes(h, w)
+	banks := hotTestReader(packing, h, w, 4)
+	g, _ := banks(0, false)
+	d, _ := banks(0, true)
+	var fetched []int
+	read := func(layer, id int) (backend.Q4ExpertPage, error) {
+		fetched = append(fetched, id)
+		return backend.Q4ExpertPage{GateUp: g[id*gate : (id+1)*gate], Down: d[id*down : (id+1)*down]}, nil
+	}
+	m, err := NewPagedQ4Experts(context.Background(), 0, h, w, 2, 1, 4, read, int64(2*(gate+down)), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if m.r.smMajor*10+m.r.smMinor < 75 {
+		t.Skip("requires SM75")
+	}
+	x := kudaValues(h, 19)
+	got := make([]float32, h)
+	run := func(a, b int) error {
+		return m.ForwardResident(0, got, x, []backend.ExpertRoute{{Expert: a, Weight: .25}, {Expert: b, Weight: .75}})
+	}
+	if err := run(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	want := slices.Clone(got)
+	if err := run(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fetched, []int{1, 0}) {
+		t.Fatalf("unexpected duplicate or hit reads %v", fetched)
+	}
+	// Fail the down upload after replacing the victim's gate rows.
+	upload := m.r.d.upload
+	m.r.d.upload = func(addr uint64, src unsafe.Pointer, n uintptr) int32 {
+		if addr >= m.r.down && addr < m.r.down+uint64(2*down) {
+			return 1
+		}
+		return upload(addr, src, n)
+	}
+	err = run(2, 1)
+	m.r.d.upload = upload
+	if err == nil {
+		t.Fatal("expected failed down upload")
+	}
+	fetched = nil
+	if err := run(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fetched, []int{0, 1}) || !slices.Equal(got, want) {
+		t.Fatalf("reused invalid cache after partial fill, reads %v", fetched)
+	}
+	s := m.Stats()
+	if s.KudaQ4Plans != 4 || s.KudaQ4PlanRoutes != 8 || s.CacheHits != 4 || s.CacheMisses != 4 {
+		t.Fatalf("plans=%d routes=%d hits=%d misses=%d", s.KudaQ4Plans, s.KudaQ4PlanRoutes, s.CacheHits, s.CacheMisses)
+	}
+}
+
+func TestKudaQ4PagedRouterCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("requires CUDA")
+	}
+	const h, w, experts, top = 2048, 128, 37, 4
+	const block = 17
+	gate := backend.ExpertQ4.MatrixBytes(2*w, h)
+	down := backend.ExpertQ4.MatrixBytes(h, w)
+	read := func(int, int) (backend.Q4ExpertPage, error) {
+		return backend.Q4ExpertPage{}, errors.New("unexpected expert read")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	m, err := NewPagedQ4Experts(context.Background(), 0, h, w, top, 1, experts, read, int64(8*(gate+down)), block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	r := m.r
+	if r.smMajor*10+r.smMinor < 75 {
+		t.Skip("requires SM75")
+	}
+	weights := make([]byte, 2*h*experts)
+	for i, v := range kudaValues(h*experts, 53) {
+		binary.LittleEndian.PutUint16(weights[2*i:], uint16(math.Float32bits(v)>>16))
+	}
+	if err := m.LoadPrefillRouterBF16(0, weights); err != nil {
+		t.Fatal(err)
+	}
+	input := kudaValues(block*h, 17)
+	q := m.prefill.router
+	err = r.withContext(func() error {
+		if err := routedCUDAError("router inputs", r.d.upload(m.prefill.input, unsafe.Pointer(&input[0]), uintptr(len(input)*4))); err != nil {
+			return err
+		}
+		kernel := r.cache.router2048
+		for _, n := range []int{1, 2, 3, 4, 7, 12, 16, 17} {
+			r.cache.router2048 = 0
+			scores, err := q.forward(r, 0, n, experts, m.prefill.input)
+			if err != nil {
+				return err
+			}
+			want := slices.Clone(scores)
+			r.cache.router2048 = kernel
+			got, err := q.forward(r, 0, n, experts, m.prefill.input)
+			if err != nil {
+				return err
+			}
+			for i, v := range got {
+				if !isFiniteKudaExpert(v) || math.Float32bits(v) != math.Float32bits(want[i]) {
+					return fmt.Errorf("tokens=%d score=%d got %g want %g", n, i, v, want[i])
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := m.Stats().KudaRouterBF16Tokens; n != 45 {
+		t.Fatalf("split-K router tokens %d, want 45", n)
 	}
 }
