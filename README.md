@@ -251,9 +251,28 @@ causal attention directly on packed data. This includes imported cache
 rows, prompt chunks and single-token decode. The cache stays compressed
 between steps. The existing CUDA kernels handle other head widths.
 Use `EOS_KUDA=turboquant` to switch only these cache kernels and keep
-CUDA projections. Compare against the same cache precision. Small
+CUDA projections.
+
+For single-token TurboQuant decode with FP32 activations, aligned Q4
+projections with 64-value groups and at least 1,024 rows follow CUDA's
+accumulation order. Each lane adds four eight-value dot products before
+scaling the sum. With no active adapters, Kuda can launch query, key and value
+together, and gate and up together. Each projection in a group must
+meet the same requirements. Otherwise Eos runs them separately.
+
+Compare against the same cache precision. Small
 projection differences can change which codes a compressed cache stores
 and affect later token choices.
+
+To compare logits after a 512-token prompt and 36 fixed decode steps
+at both cache precisions, run the following command with a local
+Qwen3-0.6B Q4 model. A match measures agreement between backends.
+Both paths still quantize the cache.
+
+```sh
+EOS_TEST_KUDA_Q4_MODEL=/path/to/qwen3-0.6b-q4.mll CGO_ENABLED=1 \
+  go test -v -count=1 -run '^TestDecoderKudaQ4Precision$' ./runtime
+```
 
 For CUDA serving, include `"kv_mode":"turboquant","kv_bits":4` or
 `"kv_mode":"turboquant","kv_bits":8` in a completion or chat request.

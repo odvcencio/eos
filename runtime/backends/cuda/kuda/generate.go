@@ -129,7 +129,7 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 // Only regeneration downloads Kuda. Check the digest of each standalone
 // program before compiling it and embed only the resulting PTX.
 func kudaSourceDir() (string, error) {
-	const module = "github.com/odvcencio/kuda@v0.13.1-0.20261228045654-914fab77ec7c"
+	const module = "github.com/odvcencio/kuda@v0.13.1-0.20261228060435-755dae9ad956"
 	cmd := exec.Command("go", "mod", "download", "-json", module)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stderr = os.Stderr
@@ -269,7 +269,7 @@ func generate(check bool) error {
 	outputs = append(outputs, out)
 	// Tensor Core instructions need SM 8.0. Keep them separate so older
 	// devices can still load the SM 7.5 attention and Q8 modules.
-	const quant = "4cbf48885dcf862ec1dfdba31842d695bcabdbb814321b0f2ef96b6786d0027a"
+	const quant = "ffbf1ae4d54fc8355b607c6ce993d91857e58f02f290683fefbda8fc7f997b1f"
 	for _, gen := range []struct {
 		name, script, digest string
 		args                 []string
@@ -279,7 +279,7 @@ func generate(check bool) error {
 		{"q4", "q8", quant, []string{"q4"}},
 		{"nedo", "nedo", "eaeb3237f832afb67bbd6a4c67c8b47885463a85130e4c1351add1a555574f23", nil},
 		{"rows", "rows", "d7275a19d5153a53279d53d376414e0d10d44b0955556b4c6e56ac363568bf54", nil},
-		{"turboquant", "turboquant", "56ef1255bb251468c149cb441ddb0aa4a4152922fad01874a98bfb91cb194c63", nil},
+		{"turboquant", "turboquant", "aeaf6ec7bd97ca188e3f00c1e82d804a353b8618675c586dda77d114033c5416", nil},
 	} {
 		ptx, err := emitPTX(tmp, dir, gen.script, gen.digest, gen.args...)
 		if err != nil {

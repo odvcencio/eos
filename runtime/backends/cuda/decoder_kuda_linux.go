@@ -77,13 +77,13 @@ func (d *FastDecoderCUDA) loadKudaDecoder() error {
 		"kd_rows_f32_1", "kd_rows_f32_2", "kd_rows_f32_4"); err != nil {
 		return err
 	}
-	if len(d.layers) > 0 && d.layers[0].wq.format == "q4" {
-		if err := load(&d.kudaQ4, kudaQ4PTX, "Q4 DP4A",
-			"kd_q4_quant", "kd_q4_add_norm", "kd_q4_dp4a", "kd_q4_qkv_dp4a", "kd_q4_gate_dp4a"); err != nil {
+	if d.hasWeightFormat("q4") {
+		if err := load(&d.kudaQ4, kudaQ4PTX, "Q4",
+			"kd_q4_quant", "kd_q4_add_norm", "kd_q4_dp4a", "kd_q4_qkv_dp4a", "kd_q4_gate_dp4a", "kd_q4_mv32", "kd_q4_multi32"); err != nil {
 			return err
 		}
 	}
-	if d.hasQ8() {
+	if d.hasWeightFormat("q8") {
 		if err := load(&d.kudaQ8, kudaQ8PTX, "Q8",
 			"kd_q8_quant", "kd_q8_add_norm", "kd_q8_dp4a", "kd_q8_qkv_dp4a", "kd_q8_gate_dp4a",
 			"kd_q8_mv", "kd_q8_mv4", "kd_q8_qkv", "kd_q8_gate"); err != nil {
@@ -246,14 +246,15 @@ const (
 	kdGateFP
 )
 
-func (d *FastDecoderCUDA) hasQ8() bool {
-	if d.lmHead.format == "q8" || d.embedTokens.format == "q8" {
+// Calibration can promote individual matrices, including the first query.
+func (d *FastDecoderCUDA) hasWeightFormat(format string) bool {
+	if d.lmHead.format == format || d.embedTokens.format == format {
 		return true
 	}
 	for i := range d.layers {
 		l := &d.layers[i]
-		if l.wq.format == "q8" || l.wk.format == "q8" || l.wv.format == "q8" ||
-			l.wo.format == "q8" || l.wGate.format == "q8" || l.wUp.format == "q8" || l.wDown.format == "q8" {
+		if l.wq.format == format || l.wk.format == format || l.wv.format == format ||
+			l.wo.format == format || l.wGate.format == format || l.wUp.format == format || l.wDown.format == format {
 			return true
 		}
 	}

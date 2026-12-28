@@ -1,0 +1,104 @@
+//go:build linux && cgo
+
+package eosruntime
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"slices"
+	"testing"
+
+	_ "m31labs.dev/eos/runtime/backends/cuda"
+)
+
+// Check the first 36 decode steps after a long prefill. Feed both paths the
+// same tokens so an early decision cannot mask subsequent logit drift.
+func TestDecoderKudaQ4Precision(t *testing.T) {
+	path := os.Getenv("EOS_TEST_KUDA_Q4_MODEL")
+	if path == "" {
+		t.Skip("set EOS_TEST_KUDA_Q4_MODEL to a local Qwen3-0.6B Q4 .mll on a CUDA device")
+	}
+	const prompt, steps = 512, 36
+	var tokens []int32
+	run := func(t *testing.T, mode string, bits int) [][]float32 {
+		t.Helper()
+		t.Setenv("EOS_KUDA", mode)
+		pkg, err := LoadPretrainedLMPackage(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := pkg.Model
+		defer m.Close()
+		if err := m.EnableCUDA(); err != nil {
+			t.Fatal(err)
+		}
+		if m.BackendName() != "cuda" {
+			t.Fatal("expected CUDA")
+		}
+		if len(tokens) == 0 {
+			seed := pkg.Tokenizer.Encode("When writing a program in Go, the simplest way to sort a list of numbers is to use the standard library. The following code demonstrates the steps.\nThe input consists of a collection of unsorted integer values and the output is a sorted list. Let's work through a small example.\n")
+			if len(seed) == 0 {
+				t.Fatal("empty tokenization")
+			}
+			for len(tokens) < prompt+steps {
+				tokens = append(tokens, seed...)
+			}
+		}
+		c, err := m.NewKVCache(KVCacheModeTurboQuant, bits, prompt+steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		logits, err := m.Prefill(tokens[:prompt], c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.cudaKV == nil || c.cudaKV.cache == nil {
+			t.Fatal("missing CUDA cache")
+		}
+		rows := [][]float32{slices.Clone(logits)}
+		for _, id := range tokens[prompt : prompt+steps] {
+			logits, err = m.DecodeStepInto(id, c, logits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, slices.Clone(logits))
+		}
+		if c.SeqLen(0) != prompt+steps {
+			t.Fatalf("cache length %d", c.SeqLen(0))
+		}
+		return rows
+	}
+	for _, bits := range []int{4, 8} {
+		t.Run(fmt.Sprintf("TQ%d", bits), func(t *testing.T) {
+			want := run(t, "0", bits)
+			got := run(t, "all", bits)
+			var peak float64
+			for step, row := range got {
+				ref := want[step]
+				if len(row) == 0 || len(ref) != len(row) {
+					t.Fatalf("step %d logits %d vs %d", step, len(row), len(ref))
+				}
+				a, b := 0, 0
+				for j, v := range row {
+					if v > row[a] {
+						a = j
+					}
+					if ref[j] > ref[b] {
+						b = j
+					}
+					diff := math.Abs(float64(v - ref[j]))
+					if !(diff <= 5e-4) {
+						t.Fatalf("step %d logit %d Kuda %g CUDA %g", step, j, v, ref[j])
+					}
+					peak = max(peak, diff)
+				}
+				if a != b {
+					t.Fatalf("step %d top token Kuda %d CUDA %d", step, a, b)
+				}
+			}
+			t.Logf("%d matching top tokens, peak absolute logit error %g", len(got), peak)
+		})
+	}
+}
