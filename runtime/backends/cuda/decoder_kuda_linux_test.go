@@ -71,6 +71,146 @@ func TestKudaPrefillGrid(t *testing.T) {
 	}
 }
 
+func TestKudaTile(t *testing.T) {
+	w := fastDecoderWeightGPU{format: "q4", groupSize: 64, rows: 1024, cols: 576, dataPtr: 16, scalesPtr: 32}
+	for _, tc := range []struct {
+		format              string
+		tokens, rows, entry int
+		blocks, threads     uint32
+	}{
+		{"q4", 16, 48, kdTCQ4, 2, 128},
+		{"q8", 33, 1024, kdTCQ8, 64, 128},
+		{"f32", 127, 4096, kdTCF32, 512, 128},
+		{"q4", 128, 3072, kdTCQ4 + kdTCLarge, 96, 256},
+		{"q8", 385, 1040, kdTCQ8 + kdTCLarge, 119, 256},
+	} {
+		m := w
+		m.format, m.rows = tc.format, tc.rows
+		if m.format == "f32" {
+			m.groupSize, m.scalesPtr = 0, 0
+		}
+		entry, blocks, threads := m.kudaTile(48, 0, 64, tc.tokens)
+		if entry != tc.entry || blocks != tc.blocks || threads != tc.threads {
+			t.Errorf("%+v: entry %d, grid %d, threads %d", tc, entry, blocks, threads)
+		}
+	}
+	for _, bad := range []struct {
+		x, bias, out uint64
+		tokens       int
+	}{
+		{0, 0, 64, 16}, {52, 0, 64, 16}, {48, 4, 64, 16}, {48, 0, 68, 16},
+		{48, 0, 0, 16}, {48, 0, 64, 15}, {48, 0, 64, 1 << 31},
+	} {
+		if _, grid, _ := w.kudaTile(bad.x, bad.bias, bad.out, bad.tokens); grid != 0 {
+			t.Errorf("accepted invalid projection %+v", bad)
+		}
+	}
+	for _, change := range []func(*fastDecoderWeightGPU){
+		func(w *fastDecoderWeightGPU) { w.groupSize = 32 },
+		func(w *fastDecoderWeightGPU) { w.cols = 80 },
+		func(w *fastDecoderWeightGPU) { w.rows = 17 },
+		func(w *fastDecoderWeightGPU) { w.rows = 1 << 30 },
+		func(w *fastDecoderWeightGPU) { w.scalesPtr = 0 },
+		func(w *fastDecoderWeightGPU) { w.format = "f16" },
+		func(w *fastDecoderWeightGPU) { w.format, w.dataPtr = "q8", 20 },
+		func(w *fastDecoderWeightGPU) { w.format, w.dataPtr = "f32", 24 },
+	} {
+		bad := w
+		change(&bad)
+		if _, grid, _ := bad.kudaTile(48, 80, 64, math.MaxInt32); grid != 0 {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+}
+
+func TestDecoderKudaProjections(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	t.Setenv("EOS_DEC_NO_TC_PREFILL", "0")
+	small := FastDecoderConfig{
+		VocabSize: 1024, HiddenSize: 256, IntermediateSize: 576, NumHiddenLayers: 1,
+		NumAttentionHeads: 4, NumKeyValueHeads: 2, HeadDim: 64,
+		MaxPositionEmbeddings: 512, RMSNormEps: 1e-6, RopeTheta: 1e6,
+	}
+	large := small
+	large.HiddenSize, large.IntermediateSize = 1024, 1536
+	large.NumAttentionHeads, large.NumKeyValueHeads, large.HeadDim = 8, 8, 128
+	for _, tc := range []struct {
+		name, format string
+		cfg          FastDecoderConfig
+		n, entry     int
+		q8           uint32
+	}{
+		{"FP32", "f32", small, 17, kdTCF32, 0},
+		{"Q8FP32", "q8", small, 33, kdTCQ8, 1<<kdMV | 1<<kdMV4 | 1<<kdQKV | 1<<kdGateFP},
+		{"Q8DP4A", "q8", large, 385, kdTCQ8 + kdTCLarge, 1<<kdQuant | 1<<kdNormQuant | 1<<kdDot | 1<<kdQKVDot | 1<<kdGateDot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(native bool) []float32 {
+				d := makeSyntheticDecoder(t, tc.cfg, tc.format, 64, 42)
+				defer d.Close()
+				if d.rt.ptr.major < 8 {
+					t.Skip("Tensor Core prefill requires SM 8.0 or newer")
+				}
+				if (d.kudaQ8 != nil) != (tc.format == "q8") {
+					t.Fatal("unexpected Q8 module selection")
+				}
+				// Keep attention and cache operations identical. Only vary
+				// prefill projections and the Q8 graph kernels.
+				if native {
+					proj, quant := d.kudaTC, d.kudaQ8
+					defer func() { d.kudaTC, d.kudaQ8 = proj, quant }()
+					d.kudaTC, d.kudaQ8 = nil, nil
+				}
+				cache, err := d.NewKVCache(tc.n + 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cache.Close()
+				rng := rand.New(rand.NewSource(23))
+				var all []float32
+				for _, n := range []int{tc.n, 1, 1} {
+					x := make([]float32, n*tc.cfg.HiddenSize)
+					for i := range x {
+						x[i] = rng.Float32() - 0.5
+					}
+					y, _, err := d.ForwardEmbeddings(x, cache, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(y) != tc.cfg.VocabSize || n == 1 && cache.decodeGraphExec == nil {
+						t.Fatalf("tokens %d, logits %d, graph %v", n, len(y), cache.decodeGraphExec)
+					}
+					all = append(all, y...)
+				}
+				if native {
+					if d.b2tc == nil {
+						t.Fatal("missing native Tensor Core projection")
+					}
+				} else {
+					want := uint32(1)<<(kdTCBase+tc.entry) | tc.q8<<kdQ8Base | 1<<(kdOpsCount+kdAppend)
+					if d.b2tc != nil || d.kudaSubmitted&want != want {
+						t.Fatalf("Kuda submissions %b, need %b, CUDA projection fallback %v", d.kudaSubmitted, want, d.b2tc != nil)
+					}
+				}
+				return all
+			}
+			want, got := run(true), run(false)
+			var peak float64
+			for i, v := range got {
+				diff := math.Abs(float64(v - want[i]))
+				if !(diff <= 5e-4) {
+					t.Fatalf("logit %d differs: %g vs %g", i, v, want[i])
+				}
+				peak = max(peak, diff)
+			}
+			t.Logf("%d logits, max absolute error %.7g", len(got), peak)
+		})
+	}
+}
+
 func TestDecoderKudaQ4Graph(t *testing.T) {
 	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
 		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
@@ -146,17 +286,23 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			for i := range x {
 				x[i] = rng.Float32() - 0.5
 			}
-			module := d.kudaAttn
+			module, tc := d.kudaAttn, d.kudaTC
 			if nativePrefill && n > 1 {
-				d.kudaAttn = nil
+				d.kudaAttn, d.kudaTC = nil, nil
 			}
 			got, _, err := d.ForwardEmbeddings(x, cache, true)
-			d.kudaAttn = module
+			d.kudaAttn, d.kudaTC = module, tc
 			if err != nil {
 				t.Fatal(err)
 			}
-			if n >= 16 && d.rt.ptr.major >= 8 && os.Getenv("EOS_DEC_NO_TC_PREFILL") != "1" && d.b2tc == nil {
-				t.Fatal("Tensor Core prefill silently fell back to scalar projections")
+			if n >= 16 && d.rt.ptr.major >= 8 && os.Getenv("EOS_DEC_NO_TC_PREFILL") != "1" {
+				if mode == "all" && !nativePrefill {
+					if d.kudaSubmitted&(1<<(kdTCBase+kdTCQ4)) == 0 {
+						t.Fatal("missing Kuda Tensor Core projection")
+					}
+				} else if d.b2tc == nil {
+					t.Fatal("Tensor Core prefill silently fell back to scalar projections")
+				}
 			}
 			want := cfg.VocabSize
 			if step >= 3 {
@@ -167,7 +313,7 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			}
 			all = append(all, got...)
 		}
-		var mask uint8
+		var mask uint32
 		if mode == "all" {
 			n := kdOpsCount
 			if attention {
@@ -175,7 +321,9 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			}
 			mask = (1 << n) - 1
 			if nativePrefill {
-				mask &^= 1 << (kdOpsCount + kdPrefill)
+				mask &^= 1<<(kdOpsCount+kdPrefill) | 1<<(kdOpsCount+kdAppend)
+			} else if d.rt.ptr.major >= 8 && os.Getenv("EOS_DEC_NO_TC_PREFILL") != "1" {
+				mask |= 1 << (kdTCBase + kdTCQ4)
 			}
 		}
 		if d.kudaSubmitted != mask {
@@ -220,7 +368,7 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 		t.Run("TensorCorePrefill", func(t *testing.T) {
 			// FP16 projections can amplify small differences left in the
 			// cache by earlier single-token kernels. Keep decode identical
-			// and vary only the attention implementation on prompt chunks.
+			// and vary the prefill kernels together on prompt chunks.
 			t.Setenv("EOS_DEC_NO_TC_PREFILL", "0")
 			compare(t, "all", true, mixed)
 		})

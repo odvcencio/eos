@@ -2055,6 +2055,14 @@ func (d *FastDecoderCUDA) tryTCPrefill(stream uintptr, x uint64, w fastDecoderWe
 	if os.Getenv("EOS_DEC_NO_TC_PREFILL") == "1" {
 		return false, nil
 	}
+	if d.kudaTC != nil {
+		if entry, grid, threads := w.kudaTile(x, bias, out, t); grid != 0 {
+			return true, d.launchKuda(stream, d.kudaTC, entry, grid, threads, []fastTypedArg{
+				fastPtrArg(x), fastPtrArg(w.dataPtr), fastPtrArg(w.scalesPtr), fastPtrArg(bias), fastPtrArg(out),
+				fastIntArg(t), fastIntArg(outDim), fastIntArg(inDim),
+			})
+		}
+	}
 	var major, minor C.int
 	if C.eosDecGetSM(d.rt.ptr, &major, &minor) != 0 || int(major) < 8 {
 		return false, nil

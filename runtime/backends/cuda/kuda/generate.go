@@ -126,28 +126,30 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 	return packModule(m.name, input, ptx, entries)
 }
 
-// The standalone KudaScript generator emits position-dependent GPU
-// operations outside the expression subset of the elementwise PTX target.
-// Pin and verify its source before compiling it. Only regeneration needs
-// the module. The serving binary embeds the compressed result.
-func buildAttention(tmp string) ([]byte, error) {
-	const module = "github.com/odvcencio/kuda@v0.12.1-0.20261228033121-bc6bc7328345"
+// Only regeneration downloads Kuda. Check the digest of each standalone
+// program before compiling it and embed only the resulting PTX.
+func kudaSourceDir() (string, error) {
+	const module = "github.com/odvcencio/kuda@v0.12.1-0.20261228040942-9bdadfbd8774"
 	cmd := exec.Command("go", "mod", "download", "-json", module)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stderr = os.Stderr
 	info, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", module, err)
+		return "", fmt.Errorf("download %s: %w", module, err)
 	}
 	var mod struct{ Dir string }
 	if err := json.Unmarshal(info, &mod); err != nil {
-		return nil, err
+		return "", err
 	}
-	decode, err := emitAttention(tmp, mod.Dir, "decode", "fc0968c8d32c925e7b0a49026b282f0b85cbdd28f5a52b59ff9106515a195457", "both")
+	return mod.Dir, nil
+}
+
+func buildAttention(tmp, dir string) ([]byte, error) {
+	decode, err := emitPTX(tmp, dir, "decode", "08eda108ccbe9a675947b39ca7496dc31c387930636cc3cbe05b920e265b4b65", "both")
 	if err != nil {
 		return nil, err
 	}
-	prefill, err := emitAttention(tmp, mod.Dir, "prefill", "eb7ab3ba2595037977486df9b707b3bedb6d2de588a08c12e59cce1d4bb974bd")
+	prefill, err := emitPTX(tmp, dir, "prefill", "eb7ab3ba2595037977486df9b707b3bedb6d2de588a08c12e59cce1d4bb974bd")
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +163,7 @@ func buildAttention(tmp string) ([]byte, error) {
 	return append(decode, body...), nil
 }
 
-func emitAttention(tmp, dir, name, expected string, args ...string) ([]byte, error) {
+func emitPTX(tmp, dir, name, expected string, args ...string) ([]byte, error) {
 	script := "ptx_" + name + ".kd"
 	data, err := os.ReadFile(filepath.Join(dir, "scripts", script))
 	if err != nil {
@@ -252,7 +254,11 @@ func generate(check bool) error {
 	}
 	in := generatedFile{recipe, code}
 	inputs = append(inputs, in)
-	ptx, err := buildAttention(tmp)
+	dir, err := kudaSourceDir()
+	if err != nil {
+		return err
+	}
+	ptx, err := buildAttention(tmp, dir)
 	if err != nil {
 		return fmt.Errorf("generate Kuda attention: %w", err)
 	}
@@ -261,6 +267,22 @@ func generate(check bool) error {
 		return err
 	}
 	outputs = append(outputs, out)
+	// Tensor Core instructions need SM 8.0. Keep them separate so older
+	// devices can still load the SM 7.5 attention and Q8 modules.
+	for _, gen := range []struct{ name, digest string }{
+		{"projection", "95a97d5639da2db98e9de1cc13bb688fd26e5ff7cbbd4c98cc353740c3285adc"},
+		{"q8", "efbf45d02647ecd36e8e9a255d7f0397d3e1f1766ec2c3ae4bc786794f027d82"},
+	} {
+		ptx, err := emitPTX(tmp, dir, gen.name, gen.digest)
+		if err != nil {
+			return fmt.Errorf("generate Kuda %s: %w", gen.name, err)
+		}
+		out, err := packModule(gen.name, in, ptx, entries)
+		if err != nil {
+			return err
+		}
+		outputs = append(outputs, out)
+	}
 	data, err = json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return err
