@@ -529,6 +529,13 @@ func (s *cudaKVCacheState) prefixTokens() int {
 	return 0
 }
 
+func (s *cudaKVCacheState) recentTokens() int {
+	if layout, ok := s.cache.(interface{ TurboQuantRecentTokens() int }); ok {
+		return layout.TurboQuantRecentTokens()
+	}
+	return 0
+}
+
 func (c *DecoderKVCache) cudaStorageBytes() uint64 {
 	if c != nil && c.cudaKV != nil && c.cudaKV.cache != nil {
 		return c.cudaKV.cache.StorageBytes()

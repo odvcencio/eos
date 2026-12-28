@@ -20,6 +20,26 @@ func (m *ResidentExperts) kudaBank(bank, input, out uint64, rows, cols, pitch in
 	return a, true
 }
 
+// The TQ3 warp reads two rows at a time, with one register per norm.
+// Four groups share an unrolled loop. Only contiguous rotated inputs
+// and complete tiles are eligible. Mapped UVA banks use the same layout.
+func (m *ResidentExperts) canKudaTQ3(bank, input, out uint64, rows, cols, pitch, step, count int) bool {
+	if !m.r.kuda.standalone || (m.tq3 != 1 && m.tq3 != 2) ||
+		rows <= 0 || rows%8 != 0 || rows > math.MaxInt32 || cols <= 0 || cols > 2048 || cols%256 != 0 ||
+		count <= 0 || count > 65535 || count > m.r.topK || rows > math.MaxUint32/count ||
+		(step != 0 && step != cols) || m.numExperts <= 0 || m.numExperts > 65536 ||
+		bank == 0 || bank%4 != 0 || input == 0 || input%16 != 0 || out == 0 || out%8 != 0 ||
+		m.ids == 0 || m.ids%4 != 0 || m.centroids == 0 || m.centroids%4 != 0 {
+		return false
+	}
+	size := backend.ExpertTQ3.MatrixBytes(rows, cols)
+	if m.tq3 == 2 {
+		size = tq3CompactBytes(rows, cols)
+	}
+	return size == pitch && size > 0 && size <= math.MaxUint32 &&
+		uint64(m.numExperts) <= (math.MaxUint64-bank)/uint64(size)
+}
+
 // The backward pass calls enqueueRouted directly. It needs both projections
 // in gateOut to differentiate SwiGLU. Forward only needs the activation.
 func (m *ResidentExperts) enqueueLoopedExperts(layer int, input uint64, count int) error {
@@ -65,5 +85,5 @@ func (m *ResidentExperts) enqueueLoopedExperts(layer int, input uint64, count in
 			return nil
 		}
 	}
-	return m.multiply(banks[1], r.activated, r.partial, r.hidden, r.width, m.downBytes, r.width, count)
+	return m.multiply(banks[1], r.activated, r.partial, r.hidden, r.width, m.downBytes, r.width, count, false)
 }

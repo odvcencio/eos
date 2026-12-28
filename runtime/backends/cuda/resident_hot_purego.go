@@ -244,7 +244,7 @@ func (h *hotExperts) planAndFill(m *ResidentExperts, layer, count int) error {
 func (h *hotExperts) multiply(m *ResidentExperts, layer, col int, input, out uint64, rows, cols, stride, inputStride, count int) error {
 	bank := h.layers[layer].banks[col]
 	if bank == 0 {
-		return m.multiply(m.banks[layer][col], input, out, rows, cols, stride, inputStride, count)
+		return m.multiply(m.banks[layer][col], input, out, rows, cols, stride, inputStride, count, len(m.uvaBanks) != 0 && m.uvaBanks[layer][col])
 	}
 	r := m.r
 	r32, c32, b32, i32 := int32(rows), int32(cols), int32(stride), int32(inputStride)

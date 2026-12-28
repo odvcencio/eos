@@ -411,7 +411,7 @@ func (s *deltaNetDecodeSession) enqueueMTP(hidden uint64) error {
 	if err := m.enqueueRouteSelection(0, 1, p.normalize, q.output, r.coef, m.ids, seq.control); err != nil {
 		return err
 	}
-	if err := m.enqueueRoutedBanks(p.banks, mix.mixed, r.topK); err != nil {
+	if err := m.enqueueRoutedBanks(p.banks, mix.mixed, r.topK, [2]bool{}); err != nil {
 		return err
 	}
 	if forked {
