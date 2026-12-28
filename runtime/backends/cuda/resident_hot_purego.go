@@ -22,10 +22,11 @@ type hotExpertLayer struct {
 }
 
 type hotExperts struct {
-	layers             []hotExpertLayer
-	slots              int32
-	plan, fill, matvec uintptr
-	routes, stats      uint64
+	layers                         []hotExpertLayer
+	slots                          int32
+	plan, fill, matvec             uintptr
+	kudaPlan, kudaFill, kudaCached uintptr
+	routes, stats                  uint64
 	// Separate from the shared-expert and DFlash branches, which can already
 	// be in flight when the router emits its choices.
 	driver        *routedDecodeGraphs
@@ -148,6 +149,24 @@ func (m *ResidentExperts) initHotExperts(available uint64) error {
 			return err
 		}
 	}
+	// Resolve the cache entries before stream capture. Both planners
+	// produce the same signed route IDs, so large caches can still use
+	// Kuda for the page copies and the cached projection.
+	if r.kuda.standalone && r.kudaSumModule != 0 {
+		if slots <= 32 {
+			if err := routedCUDAError("kd_hot_plan", r.d.function(&h.kudaPlan, r.kudaSumModule, "kd_hot_plan")); err != nil {
+				return err
+			}
+		}
+		if err := routedCUDAError("kd_hot_fill", r.d.function(&h.kudaFill, r.kudaSumModule, "kd_hot_fill")); err != nil {
+			return err
+		}
+		if m.tq3 != 0 {
+			if err := routedCUDAError("kd_expert_tq3_cached", r.d.function(&h.kudaCached, r.kudaSumModule, "kd_expert_tq3_cached")); err != nil {
+				return err
+			}
+		}
+	}
 	// Close owns partially constructed resources too.
 	r.hot = h
 	if err := routedCUDAError("create hot expert stream", h.driver.createStream(&h.stream, 1)); err != nil {
@@ -212,8 +231,15 @@ func (h *hotExperts) close() error {
 func (h *hotExperts) planAndFill(m *ResidentExperts, layer, count int) error {
 	r, p := m.r, h.layers[layer]
 	ids, n := m.ids, int32(count)
-	if err := r.gpuLaunch(h.plan, 1, 1, 1, unsafe.Pointer(&ids), unsafe.Pointer(&p.tags), unsafe.Pointer(&p.ages), unsafe.Pointer(&h.routes), unsafe.Pointer(&h.stats), unsafe.Pointer(&n), unsafe.Pointer(&h.slots), unsafe.Pointer(&p.bytes)); err != nil {
+	plan, threads := h.plan, 1
+	if r.kuda.standalone && h.kudaPlan != 0 && count > 0 && count <= int(h.slots) && h.slots <= 32 {
+		plan, threads = h.kudaPlan, 32
+	}
+	if err := r.gpuLaunch(plan, 1, 1, threads, unsafe.Pointer(&ids), unsafe.Pointer(&p.tags), unsafe.Pointer(&p.ages), unsafe.Pointer(&h.routes), unsafe.Pointer(&h.stats), unsafe.Pointer(&n), unsafe.Pointer(&h.slots), unsafe.Pointer(&p.bytes)); err != nil {
 		return err
+	}
+	if threads == 32 {
+		r.stats.KudaHotPlan = true
 	}
 	g := h.driver
 	if err := routedCUDAError("signal hot routes", g.recordEvent(h.start, r.launchStream)); err != nil {
@@ -231,8 +257,15 @@ func (h *hotExperts) planAndFill(m *ResidentExperts, layer, count int) error {
 		}
 		src := m.banks[layer][col]
 		size := int32([2]int{m.gateBytes, m.downBytes}[col])
-		if err := r.gpuLaunch(h.fill, (int(size)+4095)/4096, count, 256, unsafe.Pointer(&src), unsafe.Pointer(&cache), unsafe.Pointer(&ids), unsafe.Pointer(&h.routes), unsafe.Pointer(&size)); err != nil {
+		fill := h.fill
+		if r.kuda.standalone && h.kudaFill != 0 {
+			fill = h.kudaFill
+		}
+		if err := r.gpuLaunch(fill, (int(size)+4095)/4096, count, 256, unsafe.Pointer(&src), unsafe.Pointer(&cache), unsafe.Pointer(&ids), unsafe.Pointer(&h.routes), unsafe.Pointer(&size)); err != nil {
 			return err
+		}
+		if h.kudaFill != 0 && fill == h.kudaFill {
+			r.stats.KudaHotFill = true
 		}
 		if err := routedCUDAError("signal hot bank ready", g.recordEvent(h.done[col], h.stream)); err != nil {
 			return err
@@ -247,6 +280,18 @@ func (h *hotExperts) multiply(m *ResidentExperts, layer, col int, input, out uin
 		return m.multiply(m.banks[layer][col], input, out, rows, cols, stride, inputStride, count, len(m.uvaBanks) != 0 && m.uvaBanks[layer][col])
 	}
 	r := m.r
+	// Signed slot IDs are valid for all routes only after this bank's fill
+	// event. The other bank and the shared expert may still be in flight.
+	if h.kudaCached != 0 && m.canKudaTQ3(bank, input, out, rows, cols, stride, inputStride, count) {
+		if err := routedCUDAError("wait for Kuda hot bank", h.driver.waitEvent(r.launchStream, h.done[col], 0)); err != nil {
+			return err
+		}
+		if err := m.launchKudaTQ3(h.kudaCached, bank, input, out, h.routes, rows, cols, stride, inputStride, count, int(h.slots)); err != nil {
+			return err
+		}
+		r.stats.KudaTQ3Cached = true
+		return nil
+	}
 	r32, c32, b32, i32 := int32(rows), int32(cols), int32(stride), int32(inputStride)
 	tq, centroids := m.tq3, m.centroids
 	perBlock := 4

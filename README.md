@@ -391,10 +391,25 @@ projections during recurrent decode. The kernels read the packed expert
 bank directly. Both compact byte norms and FP32 norms work. The server
 reports `kuda_tq3_gate` and `kuda_tq3_down` after submitting the respective
 kernels. Mapped host banks use aligned vector reads through shared memory
-and report `kuda_tq3_staged`. Partial tiles, incompatible layouts and
-hot-cache hits keep their existing CUDA projections.
+and report `kuda_tq3_staged`. Partial tiles and incompatible layouts
+keep their existing CUDA projections.
 
-For Max, the same setting enables 128-channel input rotation and fused
+For repeated routes on host-backed layers, try
+`EOS_KUDA=all EOS_CUDA_HOT_EXPERT_SLOTS=32` with the same serving command.
+The hot cache is off by default and costs extra VRAM. For example, 32
+slots on each of 24 mapped down banks at 2,048 × 512 with one-byte TQ3
+norms need 294 MiB plus metadata. Set `EOS_KUDA=0` with the same slot
+count to compare CUDA at the same memory budget.
+
+- `kuda_hot_plan` records a one-warp replacement plan for up to 32 slots
+  per layer. Larger caches retain the CUDA planner.
+- `kuda_hot_fill` records the Kuda page copy kernel for Q4 and TQ3. Use
+  `cache_hits`, `cache_misses` and `expert_bytes_uploaded` to measure reuse.
+- `kuda_tq3_cached` records a single eligible TQ3 projection over both
+  hits and misses after its cache bank is ready. Q4 and incompatible
+  TQ3 layouts retain separate CUDA projections for hits and misses.
+
+For Max, `EOS_KUDA=all` also enables 128-channel input rotation and fused
 SwiGLU plus rotation. Softcapped activations retain the CUDA implementation.
 Look for `kuda_tq3_rotate` and `kuda_tq3_swiglu_rotate`. Check these
 additional flags when serving multiple prompt tokens.

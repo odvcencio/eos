@@ -29,6 +29,11 @@ type RoutedQ4Stats struct {
 	// KudaRouter records device top-k selection and weight normalization.
 	KudaRouter bool `json:"kuda_router,omitempty"`
 
+	// Cache flags distinguish device LRU planning, page fills and projections.
+	KudaHotPlan   bool `json:"kuda_hot_plan,omitempty"`
+	KudaHotFill   bool `json:"kuda_hot_fill,omitempty"`
+	KudaTQ3Cached bool `json:"kuda_tq3_cached,omitempty"`
+
 	// TQ3 tracks the rotated gate/up and down matvecs independently.
 	KudaTQ3Staged       bool `json:"kuda_tq3_staged,omitempty"`
 	KudaTQ3Gate         bool `json:"kuda_tq3_gate,omitempty"`

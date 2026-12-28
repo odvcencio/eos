@@ -5,6 +5,7 @@ package cuda
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
@@ -200,6 +201,177 @@ func TestCUDAHotExpertGraph(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Check the graph's stream dependencies even on hosts without a device.
+func TestKudaHotExpertDispatch(t *testing.T) {
+	const rows, cols, count = 2048, 512, 8
+	const (
+		cudaPlan uintptr = iota + 1
+		cudaFill
+		cudaProject
+		kudaPlan
+		kudaFill
+		kudaProject
+		waitForBank
+	)
+	for _, tc := range []struct {
+		name    string
+		slots   int32
+		enabled bool
+		step    int
+		order   []uintptr
+	}{
+		{"one warp", 32, true, cols, []uintptr{kudaPlan, kudaFill, waitForBank, kudaProject}},
+		{"large cache", 33, true, cols, []uintptr{cudaPlan, kudaFill, waitForBank, kudaProject}},
+		{"unsupported stride", 32, true, cols + 1, []uintptr{kudaPlan, kudaFill, cudaProject, waitForBank, cudaProject}},
+		{"disabled", 32, false, cols, []uintptr{cudaPlan, cudaFill, cudaProject, waitForBank, cudaProject}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &RoutedQ4{topK: count, launchStream: 16}
+			r.kuda.standalone = tc.enabled
+			m := &ResidentExperts{r: r, ids: 64, centroids: 128, tq3: 2, numExperts: 256,
+				downBytes: tq3CompactBytes(rows, cols), banks: [][2]uint64{{0, 256}}}
+			h := &hotExperts{plan: cudaPlan, fill: cudaFill, matvec: cudaProject,
+				kudaPlan: kudaPlan, kudaFill: kudaFill, kudaCached: kudaProject, slots: tc.slots,
+				stream: 17, start: 18, done: [2]uintptr{0, 19}, routes: 512, layers: []hotExpertLayer{{banks: [2]uint64{0, 1024}}}}
+			var got []uintptr
+			h.driver = &routedDecodeGraphs{
+				recordEvent: func(event, stream uintptr) int32 { return 0 },
+				waitEvent: func(stream, event uintptr, flags uint32) int32 {
+					if stream == 16 && event == 19 {
+						got = append(got, waitForBank)
+					} else if stream != 17 || event != 18 {
+						t.Fatalf("unexpected wait %d on %d", stream, event)
+					}
+					return 0
+				},
+			}
+			r.d.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args, extra unsafe.Pointer) int32 {
+				got = append(got, fn)
+				if (fn == cudaFill || fn == kudaFill) != (stream == 17) || (fn == kudaPlan && bx != 32) {
+					t.Fatalf("kernel %d stream %d threads %d", fn, stream, bx)
+				}
+				if fn == kudaProject {
+					a := unsafe.Slice((*unsafe.Pointer)(args), 11)
+					if *(*uint64)(a[3]) != h.routes || *(*uint32)(a[10]) != uint32(tc.slots) {
+						t.Fatal("expected slot IDs and cache capacity")
+					}
+				}
+				return 0
+			}
+			if err := h.planAndFill(m, 0, count); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.multiply(m, 0, 1, 32, 96, rows, cols, m.downBytes, tc.step, count); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.order) || r.launchStream != 16 {
+				t.Fatalf("got %v on stream %d, want %v on 16", got, r.launchStream, tc.order)
+			}
+			if r.stats.KudaHotPlan != slices.Contains(got, kudaPlan) || r.stats.KudaHotFill != slices.Contains(got, kudaFill) || r.stats.KudaTQ3Cached != slices.Contains(got, kudaProject) {
+				t.Fatal("cache counters disagree with launches")
+			}
+		})
+	}
+}
+
+// A cache hit later in the route list must survive an earlier miss. Replay
+// one graph across repeated requests, duplicates, evictions and cold pages.
+// Compare tag and age order as well as final values with the CUDA planner.
+func TestKudaHotExpertCacheCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("requires CUDA")
+	}
+	const hidden, width, top, experts = 512, 256, 8, 43
+	for _, tc := range []struct{ slots, banks int }{{8, 1}, {15, 2}, {32, 1}, {33, 2}} {
+		t.Run(fmt.Sprintf("slots%d/banks%d", tc.slots, tc.banks), func(t *testing.T) {
+			t.Setenv("EOS_KUDA", "0")
+			control := openHotTest(t, backend.ExpertTQ3, hidden, width, top, experts, tc.banks, tc.slots)
+			t.Setenv("EOS_KUDA", "all")
+			m := openHotTest(t, backend.ExpertTQ3, hidden, width, top, experts, tc.banks, tc.slots)
+			r := m.r
+			if r.smMajor*10+r.smMinor < 75 {
+				t.Skip("requires SM75")
+			}
+			if err := m.EnableRoutedDecodeGraph(); err != nil {
+				t.Fatal(err)
+			}
+			var exec uintptr
+			if err := r.withContext(func() error {
+				var err error
+				exec, err = r.decodeGraphs.capture(r, func() error {
+					if err := m.enqueueRouted(0, r.x, top); err != nil {
+						return err
+					}
+					return r.reduceExperts(top)
+				})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := func(model *ResidentExperts) []uint32 {
+				data := make([]uint32, top+2*tc.slots)
+				driver := model.r
+				if err := driver.withContext(func() error {
+					return routedCUDAError("download routes, tags and ages", driver.d.download(unsafe.Pointer(&data[0]), driver.hot.routes, uintptr(len(data)*4)))
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+			var routes [top]backend.ExpertRoute
+			got, want := make([]float32, hidden), make([]float32, hidden)
+			rng := rand.New(rand.NewSource(17))
+			for step := range 24 {
+				x := kudaValues(hidden, 17+step)
+				for i, v := range x {
+					m.inputWords[i] = math.Float32bits(v)
+				}
+				for i := range routes {
+					id := rng.Intn(experts)
+					switch step {
+					case 0, 1:
+						id = i
+					case 2:
+						id = []int{11, 11, 4, 5, 1, 27, 3, 7}[i]
+					}
+					routes[i] = backend.ExpertRoute{Expert: id, Weight: float32(i+1) / 36}
+					m.inputWords[hidden+i] = math.Float32bits(routes[i].Weight)
+					m.inputWords[hidden+top+i] = uint32(id)
+				}
+				if err := control.ForwardResident(0, want, x, routes[:]); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.withContext(func() error {
+					if err := routedCUDAError("upload test inputs", r.d.upload(r.x, unsafe.Pointer(&m.inputWords[0]), uintptr(4*len(m.inputWords)))); err != nil {
+						return err
+					}
+					if err := routedCUDAError("replay cached decode", r.decodeGraphs.launch(exec, r.decodeGraphs.stream)); err != nil {
+						return err
+					}
+					return r.readExpertOutput(got, top)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for i, v := range got {
+					if math.Float32bits(v) != math.Float32bits(want[i]) || math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+						t.Fatalf("step %d output %d: got %g want %g", step, i, v, want[i])
+					}
+				}
+				if !slices.Equal(snapshot(m), snapshot(control)) {
+					t.Fatalf("step %d cache state differs", step)
+				}
+				a, b := m.Stats(), control.Stats()
+				if a.CacheHits != b.CacheHits || a.CacheMisses != b.CacheMisses || a.CacheEvictions != b.CacheEvictions || a.ExpertBytesUploaded != b.ExpertBytesUploaded {
+					t.Fatalf("step %d cache counters differ", step)
+				}
+				if a.KudaHotPlan != (tc.slots <= 32) || !a.KudaHotFill || !a.KudaTQ3Cached || b.KudaHotPlan || b.KudaHotFill || b.KudaTQ3Cached {
+					t.Fatal("unexpected cache dispatch")
+				}
+			}
+		})
 	}
 }
 

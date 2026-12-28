@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	kudaVersion = "v0.15.2-0.20261228100846-741bd4a09305"
+	kudaVersion = "v0.15.2-0.20261228111156-69635112a556"
 	compiler    = "github.com/odvcencio/kuda/cmd/kuda@" + kudaVersion
 	manifest    = "ptx_manifest.json"
 )
@@ -281,7 +281,7 @@ func generate(check bool) error {
 		{"q8", "q8", quant, nil},
 		{"q4", "q8", quant, []string{"q4"}},
 		{"nedo", "nedo", "5be94ca41384a0defb06f71038d524e635b596e4ecd4f7dffc518b84afd811bb", nil},
-		{"readout", "readout", "fac3fcac469cd93454672138488c9c46d528bf2ca4593ae3bc2dfc6f566c710b", nil},
+		{"readout", "readout", "4fb2d987230b0ebdd5192b1639bb65fd003fe33baadb69ba75f13ef8a0e3172c", nil},
 		{"tq3", "tq3", tq3, nil},
 		{"tq3_tensor", "tq3", tq3, []string{"tensor"}},
 		{"rows", "rows", "d7275a19d5153a53279d53d376414e0d10d44b0955556b4c6e56ac363568bf54", nil},
