@@ -42,6 +42,14 @@ func benchmarkKudaModes(b *testing.B, run func(*testing.B, *eos.DecoderModel, []
 	}
 }
 
+func kudaPrompt(ids []int32, n int) []int32 {
+	input := make([]int32, n)
+	for i := range input {
+		input[i] = ids[i%len(ids)]
+	}
+	return input
+}
+
 func BenchmarkDecoderKudaPrefill(b *testing.B) {
 	benchmarkKudaModes(b, func(b *testing.B, m *eos.DecoderModel, ids []int32) {
 		for _, n := range []int{64, 256, 1024} {
@@ -49,10 +57,7 @@ func BenchmarkDecoderKudaPrefill(b *testing.B) {
 				continue
 			}
 			b.Run(fmt.Sprintf("tokens%d", n), func(b *testing.B) {
-				input := make([]int32, n)
-				for i := range input {
-					input[i] = ids[i%len(ids)]
-				}
+				input := kudaPrompt(ids, n)
 				cache, err := m.NewKVCache(eos.KVCacheModeDense, 0, n)
 				if err != nil {
 					b.Fatal(err)
@@ -76,8 +81,22 @@ func BenchmarkDecoderKudaPrefill(b *testing.B) {
 // Compare identical token IDs even if activation precision changes a prediction
 // or one mode would have sampled an early end-of-sequence token.
 func BenchmarkDecoderKuda(b *testing.B) {
+	benchmarkKudaDecode(b, 0)
+}
+
+func BenchmarkDecoderKudaLongContext(b *testing.B) {
+	benchmarkKudaDecode(b, 1024)
+}
+
+func benchmarkKudaDecode(b *testing.B, prompt int) {
 	benchmarkKudaModes(b, func(b *testing.B, m *eos.DecoderModel, ids []int32) {
 		const steps, warm = 64, 4
+		if prompt > 0 {
+			ids = kudaPrompt(ids, prompt)
+		}
+		if limit := m.Config.MaxPositionEmbeddings; limit > 0 && len(ids)+warm+steps > limit {
+			b.Skip("prompt and decode steps exceed context limit")
+		}
 		cache, err := m.NewKVCache(eos.KVCacheModeDense, 0, len(ids)+warm+steps)
 		if err != nil {
 			b.Fatal(err)
