@@ -18,6 +18,7 @@ const (
 	kdTQAppend = iota
 	kdTQQuery
 	kdTQAttention
+	kdTQCombined
 	kdTQCount
 	kdTQBase = kdQ8Base + kdGateFP + 1
 )
@@ -44,7 +45,11 @@ func (d *FastDecoderCUDA) loadKudaTurboQuant() error {
 	if err != nil {
 		return err
 	}
-	m, err := newFastCustomModule(d.rt, ptx, []string{prefix + "kv_append", prefix + "prepare_q", prefix + "attention"}, true)
+	entries := []string{prefix + "kv_append", prefix + "prepare_q", prefix + "attention"}
+	if d.kudaTQMSE {
+		entries = append(entries, "kd_tq_mse_prepare")
+	}
+	m, err := newFastCustomModule(d.rt, ptx, entries, true)
 	if err != nil {
 		return fmt.Errorf("load Kuda TurboQuant kernels: %w", err)
 	}

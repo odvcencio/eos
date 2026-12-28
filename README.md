@@ -282,7 +282,8 @@ channels per head on the Linux CUDA decoder. The decoder keeps the
 same layout until it closes. Other head widths use CUDA's usual format.
 
 MSE spends all 4 or 8 bits on the key's centroid index. It skips the
-residual sign projection and its matrix. For example, a 128-channel
+residual sign projection and its matrix. One kernel packs new keys and
+values and rotates the queries. For example, a 128-channel
 head at 4 bits stores 136 bytes per token for keys, values and norms.
 The default format stores 144 bytes and estimates inner products with
 a separate sign correction. MSE trades that unbiased estimate for lower
