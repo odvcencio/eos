@@ -36,6 +36,8 @@ func TestKudaLoopedModule(t *testing.T) {
 		// The driver copies the descriptor array by value. Check its full
 		// size even if a launch only uses two of the five slots.
 		for name, size := range map[string]uintptr{
+			"eos_lora_input_q4_block_grouped":   unsafe.Sizeof([5]kudaLoRAQ4Input{}),
+			"eos_lora_output_q4_grouped":        unsafe.Sizeof([5]kudaLoRAQ4Output{}),
 			"eos_lora_input_bf16_block_grouped": unsafe.Sizeof([5]kudaLoRAInput{}),
 			"eos_lora_output_bf16_grouped":      unsafe.Sizeof([5]kudaLoRAOutput{}),
 			"eos_lora_input_block_grouped":      unsafe.Sizeof([5]kudaLoRAInput{}),
@@ -90,6 +92,7 @@ func TestKudaLoopedModule(t *testing.T) {
 			"eos_lora_input_block_grouped": 24, "eos_lora_output_grouped": 25,
 			"eos_lora_input_bf16_block_grouped": 26, "eos_lora_output_bf16_grouped": 27,
 			"eos_moe_sconv2_add": 28, "eos_moe_sconv4_add": 29,
+			"eos_lora_input_q4_block_grouped": 30, "eos_lora_output_q4_grouped": 31,
 		}[name]
 		return 0
 	}
@@ -105,7 +108,7 @@ func TestKudaLoopedModule(t *testing.T) {
 		enabled: true, standalone: true, module: 42,
 		sconv2: 2, sconv4: 4, adamW: 5, mix2: 28, mix4: 29, q4Group: 6, q4: 7, f32: 8,
 		rms4Group: 9, rms4: 10, copyGroup: 11, fillGroup: 12, f32Group: 13, kv: kudaKVKernels{14, 15, 16, 17, 18}, advance: 19, q4Batch: 20, q4Gate: 21, q4Indexed: 22, biasGroup: 23,
-		loraF32: kudaLoRAKernels{24, 25}, loraBF16: kudaLoRAKernels{26, 27},
+		loraF32: kudaLoRAKernels{24, 25}, loraBF16: kudaLoRAKernels{26, 27}, loraQ4: kudaLoRAKernels{30, 31},
 	}
 	if loads != 2 || r.kuda != want {
 		t.Fatalf("loads %d, %+v", loads, r.kuda)

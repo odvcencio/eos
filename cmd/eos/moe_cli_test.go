@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	eos "m31labs.dev/eos/runtime"
 )
 
 // Holds one test tensor payload.
@@ -567,6 +569,20 @@ func TestMoEKudaCUDATrainedAdapter(t *testing.T) {
 	if err != nil || needle == nil || needle.Spec.QuantFormat != "bf16" {
 		t.Fatalf("expected BF16 adapter: %v", err)
 	}
+	checkMoEKudaAdapter(t, dir, out, false)
+	q4, err := eos.QuantizeMoENeedleToQ4(needle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed := filepath.Join(dir, "packed.eosn")
+	if err := eos.SaveMoENeedleV3(packed, q4); err != nil {
+		t.Fatal(err)
+	}
+	checkMoEKudaAdapter(t, dir, packed, true)
+}
+
+func checkMoEKudaAdapter(t *testing.T, dir, out string, packed bool) {
+	t.Helper()
 	var tokens []int
 	for _, mode := range []string{"0", "1", "all"} {
 		t.Setenv("EOS_KUDA", mode)
@@ -581,6 +597,7 @@ func TestMoEKudaCUDATrainedAdapter(t *testing.T) {
 				Stats struct {
 					Grouped bool `json:"kuda_grouped_lora"`
 					Single  bool `json:"kuda_lora"`
+					Packed  bool `json:"kuda_q4_lora"`
 				} `json:"stats"`
 			} `json:"vram_stats"`
 		}
@@ -588,7 +605,7 @@ func TestMoEKudaCUDATrainedAdapter(t *testing.T) {
 			t.Fatalf("Kuda=%s adapter bench: %v %s", mode, err, raw)
 		}
 		stats := bench.VRAM.Stats
-		if stats.Grouped != (mode != "0") || stats.Single != (mode == "all") {
+		if stats.Grouped != (mode != "0") || stats.Single != (mode == "all" || packed && mode == "1") || stats.Packed != (packed && mode != "0") {
 			t.Fatalf("Kuda=%s, submitted adapter kernels %+v", mode, stats)
 		}
 		for i, run := range bench.Runs {

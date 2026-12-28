@@ -243,6 +243,23 @@ func TestLowRankProjection(t *testing.T) {
 	}
 }
 
+func TestQ4LowRankProjection(t *testing.T) {
+	a := make([]uint32, 32)
+	a[0], a[8], a[16], a[24] = 9, 15, 0, 9
+	x := make([]float32, 128)
+	x[0], x[64] = 0.5, 2
+	tmp := make([]float32, 8)
+	EosLoraInputQ4(a, []float32{1, 2, 3, 4}, x, tmp[:2])
+	if tmp[0] != 28.5 || tmp[1] != -4 || tmp[2] != 0 {
+		t.Fatalf("rank buffer %v", tmp)
+	}
+	out := []float32{1, 2, 42}
+	EosLoraOutputQ4([]uint32{0x79, 0xa8}, []float32{2, 3}, tmp, out[:2], 0.5)
+	if out[0] != 33.5 || out[1] != -10 || out[2] != 42 {
+		t.Fatalf("output %v", out)
+	}
+}
+
 func TestBF16LowRankProjection(t *testing.T) {
 	tmp := []float32{0, 0, 31}
 	EosLoraInputBf16([]uint16{0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0}, []float32{1, -1, 2}, tmp[:2])

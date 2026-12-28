@@ -3,6 +3,7 @@
 package cuda
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -244,6 +245,199 @@ func TestKudaCUDAMixedLoRA(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func kudaTestPackedLoRA(rank, cols, rows int) backend.MoELoRAProjection {
+	makeMatrix := func(r, c int) ([]byte, []float32, []float32) {
+		stride, groups := (c+1)/2, (c+63)/64
+		codes, scales, values := make([]byte, r*stride), make([]float32, r*groups), make([]float32, r*c)
+		for i := range scales {
+			scales[i] = float32(i%11+1) / 103
+		}
+		for i := range r {
+			for j := range c {
+				q := (i + 7*j + 3) % 16
+				codes[i*stride+j/2] |= byte(q) << (4 * (j % 2))
+				values[i*c+j] = float32(q-8) * scales[i*groups+j/64]
+			}
+		}
+		return codes, scales, values
+	}
+	a, as, af := makeMatrix(rank, cols)
+	b, bs, bf := makeMatrix(rows, rank)
+	return backend.MoELoRAProjection{Target: backend.MoETargetAttnOut, DType: "q4", InDim: cols, OutDim: rows, Rank: rank, Scale: 0.25, AF32: af, BF32: bf,
+		PackedQ4: &backend.MoELoRAQ4{A: a, B: b, AScales: as, BScales: bs}}
+}
+
+func TestKudaPackedLoRAUpload(t *testing.T) {
+	for _, why := range []string{"packed", "disabled", "missing kernel", "edited", "truncated", "large"} {
+		t.Run(why, func(t *testing.T) {
+			m, mem := newLoRAMemory(t, why != "disabled")
+			m.r.kuda.loraQ4 = kudaLoRAKernels{3, 4}
+			p := kudaTestPackedLoRA(7, 65, 11)
+			switch why {
+			case "missing kernel":
+				m.r.kuda.loraQ4.output = 0
+			case "edited":
+				p.BF32[len(p.BF32)-1]++
+			case "truncated":
+				p.PackedQ4.AScales = p.PackedQ4.AScales[:1]
+			case "large":
+				p = kudaTestPackedLoRA(257, 65, 11)
+			}
+			h, err := m.LoadLoopedLoRA(backend.MoELoRAWeights{Projections: []backend.MoELoRAProjection{p}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Release()
+			dev := h.(*loopedLoRAHandleImpl).projs[0]
+			if why != "packed" {
+				if dev.isQ4 || dev.isBF16 || h.DeviceBytes() != 4*(len(p.AF32)+len(p.BF32)) {
+					t.Fatal("expected dense fallback")
+				}
+				return
+			}
+			// Two 64-weight groups per A row, one word per B row and a padded input.
+			if !dev.isQ4 || dev.isBF16 || dev.aScale != dev.aPtr+7*64 || dev.bPtr != dev.aScale+7*8 || dev.bScale != dev.bPtr+11*4 || dev.paddedInput != dev.bScale+11*4 || h.DeviceBytes() != 7*72+11*8+128*4 {
+				t.Fatalf("wrong layout %+v (%d bytes)", dev, h.DeviceBytes())
+			}
+			for row := 0; row < 7; row++ {
+				got := mem.live[dev.aPtr][row*64 : (row+1)*64]
+				src := p.PackedQ4.A[row*33 : (row+1)*33]
+				if !slices.Equal(got[:32], src[:32]) || got[32] != src[32]|0x80 || src[32] > 15 || !slices.Equal(got[33:], bytes.Repeat([]byte{0x88}, 31)) {
+					t.Fatalf("row %d padded incorrectly", row)
+				}
+			}
+			// A lost scale pointer must never send packed bytes to the dense kernel.
+			ld := m.loopedDevice()
+			ld.loraTmp = 16
+			dev.aScale = 0
+			if err := ld.launchLoRA(4, 8, &dev); err == nil {
+				t.Fatal("accepted invalid packed descriptors")
+			}
+		})
+	}
+}
+
+func checkKudaPackedProjections(t *testing.T, m *ResidentExperts, w backend.MoELoRAWeights) {
+	t.Helper()
+	packed, err := m.LoadLoopedLoRA(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packed.Release()
+	ref := w
+	ref.Projections = slices.Clone(w.Projections)
+	for i := range ref.Projections {
+		ref.Projections[i].PackedQ4 = nil
+	}
+	dense, err := m.LoadLoopedLoRA(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dense.Release()
+	t.Logf("dense bytes=%d packed bytes=%d projections=%d", dense.DeviceBytes(), packed.DeviceBytes(), len(w.Projections))
+	ld := m.loopedDevice()
+	if err := m.r.withContext(func() error {
+		if err := ld.ensureScratchLocked(); err != nil {
+			return err
+		}
+		for i, p := range w.Projections {
+			if p.Rank == 0 {
+				continue
+			}
+			a, b := &dense.(*loopedLoRAHandleImpl).projs[i], &packed.(*loopedLoRAHandleImpl).projs[i]
+			if !b.isQ4 || a.isQ4 {
+				return fmt.Errorf("projection %d did not select expected formats", i)
+			}
+			x, err := ld.uploadF32Slice(kudaValues(p.InDim, 13))
+			if err != nil {
+				return err
+			}
+			initial := kudaValues(p.OutDim+1, 9)
+			var want []float32
+			for _, proj := range []*loopedLoRAProjDev{a, b} {
+				out, err := ld.uploadF32Slice(initial)
+				if err != nil {
+					return err
+				}
+				if err := ld.launchLoRA(x, out, proj); err != nil {
+					return err
+				}
+				got, err := ld.downloadF32(len(initial), out)
+				if err != nil {
+					return err
+				}
+				if got[p.OutDim] != initial[p.OutDim] {
+					return fmt.Errorf("overwrote guard")
+				}
+				if want == nil {
+					want = got
+					continue
+				}
+				for j, v := range got {
+					if math.Float32bits(v) != math.Float32bits(want[j]) {
+						return fmt.Errorf("projection %d row %d: %v != %v", i, j, v, want[j])
+					}
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.r.Stats().KudaQ4LoRA {
+		t.Fatal("no Q4 kernels ran")
+	}
+}
+
+func TestKudaPackedLoRAZeroTail(t *testing.T) {
+	for _, cols := range []int{1, 7, 8, 63, 64} {
+		for _, align := range []int{8, 64} {
+			src := bytes.Repeat([]byte{0xff}, (cols+1)/2)
+			if cols%2 != 0 {
+				src[len(src)-1] = 15
+			}
+			original := slices.Clone(src)
+			dense := make([]float32, cols)
+			for i := range dense {
+				dense[i] = 7 * 0x1p125
+			}
+			got := kudaQ4Words(src, []float32{0x1p125}, dense, 1, cols, align)
+			if !slices.Equal(src, original) || len(got) != (cols+align-1)/align*align/2 {
+				t.Fatalf("bad packed layout for %d/%d", cols, align)
+			}
+			for j := 0; j < 2*len(got); j++ {
+				want := byte(15)
+				if j >= cols {
+					want = 8
+				}
+				if got[j/2]>>(4*(j%2))&15 != want {
+					t.Fatalf("bad nibble %d in %x", j, got)
+				}
+			}
+		}
+	}
+}
+
+func TestKudaCUDAPackedLoRA(t *testing.T) {
+	t.Setenv("EOS_KUDA", "1")
+	m := newLoopedTestVocab(t, "q4", 8, 1, 8)
+	var w backend.MoELoRAWeights
+	for i, rank := range []int{1, 7, 16, 64, 65, 129, 256} {
+		p := kudaTestPackedLoRA(rank, 257, 131)
+		p.Layer = i
+		w.Projections = append(w.Projections, p)
+	}
+	// Padded -8 codes would overflow the dequantized weight to
+	// infinity. The real rank activation and update are both zero.
+	p := kudaTestPackedLoRA(1, 1, 1)
+	p.Layer = len(w.Projections)
+	p.PackedQ4.A[0], p.PackedQ4.B[0] = 8, 15
+	p.PackedQ4.AScales[0], p.PackedQ4.BScales[0] = 0x1p125, 0x1p125
+	p.AF32[0], p.BF32[0] = 0, 7*0x1p125
+	w.Projections = append(w.Projections, p)
+	checkKudaPackedProjections(t, m, w)
 }
 
 func kudaAdapterWeights(layers, dim int) backend.MoELoRAWeights {

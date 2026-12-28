@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.10.3-0.20261227190411-a58cfeda506a"
+	compiler = "github.com/odvcencio/kuda/cmd/kuda@v0.12.0"
 	manifest = "ptx_manifest.json"
 )
 

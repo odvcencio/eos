@@ -507,6 +507,8 @@ func parseMoENeedleV3(raw []byte, path string) (*MoENeedleV3, error) {
 				}
 				proj.AF32 = aF
 				proj.BF32 = bF
+				codes := append([]byte(nil), q4Raw...)
+				proj.PackedQ4 = &backend.MoELoRAQ4{A: codes[:aCodesLen:aCodesLen], B: codes[aCodesLen:], AScales: rec.Q4Scales[:aGroups:aGroups], BScales: bScales}
 			}
 		case "bias", "":
 		default:
@@ -655,21 +657,19 @@ func QuantizeMoENeedleToQ4(src *MoENeedleV3) (*MoENeedleV3, error) {
 			if err != nil {
 				return nil, err
 			}
-			aQ := &LinearWeight{}
-			_ = aQ
-			aCodes, _, err := v3QuantizeQ4Matrix(aF, cp.Rank, cp.InDim)
+			aCodes, aScales, err := v3QuantizeQ4Matrix(aF, cp.Rank, cp.InDim)
 			if err != nil {
 				return nil, err
 			}
-			bCodes, _, err := v3QuantizeQ4Matrix(bF, cp.OutDim, cp.Rank)
+			bCodes, bScales, err := v3QuantizeQ4Matrix(bF, cp.OutDim, cp.Rank)
 			if err != nil {
 				return nil, err
 			}
-			aDeq, err := v3DecodeQ4Matrix(aCodes, mustScales(aF, cp.Rank, cp.InDim), cp.Rank, cp.InDim)
+			aDeq, err := v3DecodeQ4Matrix(aCodes, aScales, cp.Rank, cp.InDim)
 			if err != nil {
 				return nil, err
 			}
-			bDeq, err := v3DecodeQ4Matrix(bCodes, mustScales(bF, cp.OutDim, cp.Rank), cp.OutDim, cp.Rank)
+			bDeq, err := v3DecodeQ4Matrix(bCodes, bScales, cp.OutDim, cp.Rank)
 			if err != nil {
 				return nil, err
 			}
@@ -677,6 +677,7 @@ func QuantizeMoENeedleToQ4(src *MoENeedleV3) (*MoENeedleV3, error) {
 			cp.BF32 = bDeq
 			cp.ABF16 = nil
 			cp.BBF16 = nil
+			cp.PackedQ4 = &backend.MoELoRAQ4{A: aCodes, B: bCodes, AScales: aScales, BScales: bScales}
 			cp.DType = "q4"
 			if cp.Scale == 0 {
 				cp.Scale = v3ProjScaleForSpec(cp, out.Spec)
@@ -693,14 +694,6 @@ func QuantizeMoENeedleToQ4(src *MoENeedleV3) (*MoENeedleV3, error) {
 	out.PayloadSHA256 = shaHex
 	out.Weights.Digest = shaHex
 	return out, nil
-}
-
-func mustScales(vals []float32, rows, cols int) []float32 {
-	w, err := QuantizeLinearWeight(rows, cols, vals, WeightFormatQ4, DefaultQ4GroupSize)
-	if err != nil {
-		return nil
-	}
-	return w.Scales
 }
 
 // Merges LoRA delta into q4 matrix.
@@ -761,7 +754,7 @@ func v3ParsePEFTLayer(module string) int {
 			}
 		}
 		if strings.HasPrefix(low, "layers") || strings.HasPrefix(low, "layer") {
-			numPart := strings.TrimLeft(low, "layer" + "s")
+			numPart := strings.TrimLeft(low, "layer"+"s")
 			if numPart != "" {
 				if n, err := strconv.Atoi(numPart); err == nil {
 					return n

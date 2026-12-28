@@ -230,7 +230,8 @@ combines shared and per-layer router biases when you switch adapters.
 Check `kuda_router_bias` for this step. The workspace keeps up to 1 MiB
 of base biases on the device and falls back to host updates under memory
 pressure.
-For FP32 and BF16 LoRA adapters of rank 1 through 256, `EOS_KUDA=1` can
+
+For FP32, BF16 and Q4 LoRA adapters of rank 1 through 256, `EOS_KUDA=1` can
 combine two to four updates to the query, key, value and attention gate.
 Each group uses two launches. The weights in a group must have the same
 format and the Q4 base projections must be ready together. BF16 weights
@@ -238,6 +239,23 @@ stay compressed in device memory and expand to FP32 during the product.
 Look for `kuda_grouped_lora` in the training JSON or `vram_stats.stats`.
 `EOS_KUDA=all` also runs eligible individual updates with Kuda and reports
 `kuda_lora`. Higher ranks use the existing kernels.
+
+With `EOS_KUDA=1` or `all`, Eos keeps v3 Q4 adapter weights packed on
+the GPU and decodes them inside both products, even for a single update.
+Check `kuda_q4_lora` in `vram_stats.stats`. The input matrix uses 32 bytes of codes and
+one FP32 scale per 64 columns. The output matrix uses four bytes of codes
+and a copy of the original scale per eight rank values. Partial groups
+are padded. The CPU keeps the decoded weights. Eos uses that copy
+if you edit the values, omit packed data, disable Kuda or exceed rank 256.
+
+To compare the packed and native CUDA products on local weights, set
+`EOS_TEST_KUDA_Q4_ADAPTER` to a v3 Q4 adapter, `EOS_TEST_KUDA_Q4_MLL`
+to a Q4 decoder package, or both. Run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -v -count=1 -run '^TestKudaCUDA(AdapterFile|MLLProjections)$' ./runtime/backends/cuda`.
+The tests use fixed inputs, skip unset paths and report the adapter
+payload or the largest projection buffer. They measure individual
+matrix products. Use a model evaluation to check generation quality.
+
 You can resume an existing checkpoint with the switch on or off.
 To compare 20 training steps on a small synthetic model, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.

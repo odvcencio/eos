@@ -257,6 +257,9 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 		if stats.KudaAdamW {
 			report["kuda_adamw"] = true
 		}
+		if stats.KudaQ4LoRA {
+			report["kuda_q4_lora"] = true
+		}
 		if stats.KudaLoRA {
 			report["kuda_lora"] = true
 		}
