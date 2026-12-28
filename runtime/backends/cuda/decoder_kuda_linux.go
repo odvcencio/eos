@@ -48,7 +48,8 @@ func (d *FastDecoderCUDA) loadKudaDecoder() error {
 	d.kudaTQEnabled = mode == "all" || mode == "turboquant"
 	// A decoder's loaded module must agree with every cache it owns.
 	mse := os.Getenv("EOS_KUDA_TQ_MSE")
-	d.kudaTQBalanced = d.kudaTQEnabled && mse == "balanced"
+	d.kudaTQMixed4 = d.kudaTQEnabled && mse == "mixed4"
+	d.kudaTQBalanced = d.kudaTQEnabled && (mse == "balanced" || d.kudaTQMixed4)
 	d.kudaTQMSE = d.kudaTQEnabled && (mse == "1" || d.kudaTQBalanced)
 	if mode != "all" {
 		return nil

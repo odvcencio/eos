@@ -181,6 +181,67 @@ func kudaExpertFixture(t testing.TB, hidden, width, topK, experts int, mode stri
 	return m
 }
 
+func TestKudaCUDAResidentVocab(t *testing.T) {
+	if os.Getenv("EOS_TEST_LOOPED_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_LOOPED_MOE_CUDA=1 on a CUDA device")
+	}
+	const hidden, width, rows = 2048, 128, 1031
+	codes := make([]byte, rows*hidden/2)
+	scales := make([]float32, rows*hidden/backend.RoutedQ4GroupSize)
+	seed := uint32(9)
+	for i := range codes {
+		seed = 1664525*seed + 1013904223
+		codes[i] = byte(seed >> 24)
+	}
+	for i := range scales {
+		scales[i] = float32(1+i%31) / 1024
+	}
+	input := kudaValues(hidden, 19)
+	run := func(t *testing.T, mode string) ([]float32, int32) {
+		t.Helper()
+		t.Setenv("EOS_KUDA", mode)
+		m, err := NewResidentExperts(t.Context(), 0, hidden, width, 1, 1, 2, backend.ExpertQ4, turboquant.QuantizerSpec{}, func(_ int, down bool) ([]byte, error) {
+			if down {
+				return make([]byte, 2*backend.Q4PageMatrixBytes(hidden, width)), nil
+			}
+			return make([]byte, 2*backend.Q4PageMatrixBytes(2*width, hidden)), nil
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		if err := m.LoadQ4VocabHead(rows, hidden, codes, scales); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]float32, rows)
+		if err := m.ForwardVocabHead(got, input); err != nil {
+			t.Fatal(err)
+		}
+		id, err := m.ForwardGreedyVocabHead(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if used := m.Stats().KudaQ4Matvec; used != (mode == "all" && m.r.smMajor*10+m.r.smMinor >= 75) {
+			t.Fatalf("Kuda dispatch=%t", used)
+		}
+		return got, id
+	}
+	want, token := run(t, "0")
+	for _, mode := range []string{"1", "all"} {
+		t.Run(mode, func(t *testing.T) {
+			got, id := run(t, mode)
+			if id != token {
+				t.Fatalf("token %d, want %d", id, token)
+			}
+			for i, x := range got {
+				if x != want[i] {
+					t.Fatalf("logit %d=%g, want %g", i, x, want[i])
+				}
+			}
+		})
+	}
+}
+
 func TestKudaCUDAExpertProjections(t *testing.T) {
 	// Unequal dimensions expose swapped input and output strides.
 	const hidden, width, topK = 1024, 768, 3

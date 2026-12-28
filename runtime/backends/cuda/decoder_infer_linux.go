@@ -3652,6 +3652,8 @@ type FastDecoderKVCache struct {
 	tqKSigns       uint64
 	tqKNorms       uint64
 	tqKResNorms    uint64
+	tqPrefixK      uint64
+	tqPrefixV      uint64
 	tqVPacked      uint64
 	tqVNorms       uint64
 	tqKPerm        uint64
@@ -3696,7 +3698,7 @@ func (c *FastDecoderKVCache) Close() {
 	ptrs := []uint64{
 		c.kCache, c.vCache,
 		c.tqKMSE, c.tqKSigns, c.tqKNorms, c.tqKResNorms,
-		c.tqVPacked, c.tqVNorms,
+		c.tqVPacked, c.tqVNorms, c.tqPrefixK, c.tqPrefixV,
 		c.tqKPerm, c.tqKS1, c.tqKS2, c.tqSTilde,
 		c.tqVPerm, c.tqVS1, c.tqVS2, c.tqCK, c.tqCV,
 	}
@@ -3707,6 +3709,7 @@ func (c *FastDecoderKVCache) Close() {
 	c.tqKSigns = 0
 	c.tqKNorms = 0
 	c.tqKResNorms = 0
+	c.tqPrefixK, c.tqPrefixV = 0, 0
 	c.tqVPacked = 0
 	c.tqVNorms = 0
 	c.tqKPerm = 0
@@ -4196,6 +4199,13 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	}
 
 	totalHeads := c.logicalLayers * c.numKVHeads
+	var prefixBytes int
+	if mse && d.kudaTQMixed4 && bits == 4 {
+		if totalHeads > math.MaxInt/tqPrefixBytes(c.headDim) {
+			return fmt.Errorf("CUDA TurboQuant prefix buffer too large")
+		}
+		prefixBytes = totalHeads * tqPrefixBytes(c.headDim)
+	}
 	rotElems := totalHeads * 3 * c.headDim
 	kPermHost := make([]int16, rotElems)
 	kS1Host := make([]float32, rotElems)
@@ -4327,6 +4337,17 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 		}
 		allocated = append(allocated, tqKResNorms)
 	}
+	var prefixK, prefixV uint64
+	if prefixBytes != 0 {
+		prefixK, err = allocBytes(prefixBytes)
+		if err != nil {
+			return cleanup(err)
+		}
+		prefixV, err = allocBytes(prefixBytes)
+		if err != nil {
+			return cleanup(err)
+		}
+	}
 	tqVPacked, err := allocBytes(totalSlots * vPackedStride)
 	if err != nil {
 		return cleanup(err)
@@ -4397,6 +4418,7 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	c.tqKSigns = tqKSigns
 	c.tqKNorms = tqKNorms
 	c.tqKResNorms = tqKResNorms
+	c.tqPrefixK, c.tqPrefixV = prefixK, prefixV
 	c.tqVPacked = tqVPacked
 	c.tqVNorms = tqVNorms
 	c.tqKPerm = tqKPerm
@@ -4408,7 +4430,7 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	c.tqVS2 = tqVS2
 	c.tqCK = tqCK
 	c.tqCV = tqCV
-	c.tqStorageBytes = uint64(totalSlots) * uint64(bytesPerSlot)
+	c.tqStorageBytes = uint64(totalSlots)*uint64(bytesPerSlot) + 2*uint64(prefixBytes)
 	return nil
 }
 
@@ -4591,6 +4613,7 @@ type FastDecoderCUDA struct {
 	kudaTQ        *fastCustomModule
 	kudaTQEnabled bool
 	kudaTQBalanced bool
+	kudaTQMixed4   bool
 	kudaTQMSE     bool
 	kudaQ4        *fastCustomModule
 	kudaRows      *fastCustomModule
@@ -6096,7 +6119,7 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				// Kuda uses the prefill ABI for both prompt chunks and decode.
 				threads := uint32(128)
 				if T == 1 {
-					threads = 256
+					threads = cache.tqDecodeThreads(startPos+1, window)
 				}
 				if err := cache.launchTQ(stream, dikAttnPrefillTQ, uint32(T*d.cfg.NumAttentionHeads), threads, []fastTypedArg{
 					fastPtrArg(d.dQRot),

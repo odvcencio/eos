@@ -800,6 +800,12 @@ func (m *ResidentExperts) LoadQ4VocabHead(rows, cols int, codes []byte, scales [
 	}
 	weightBytes, logitsBytes := len(codes)+4*len(scales), 4*rows
 	return r.withContext(func() (err error) {
+		// Resolve the Q4 projection before any recurrent graph can capture it.
+		if r.kuda.standalone && r.smMajor*10+r.smMinor >= 75 {
+			if err := r.loadKudaLooped(); err != nil {
+				return err
+			}
+		}
 		if err := r.loadPrefillKernels(prefillKernel{"eos_rmoe_vocab_argmax_partial", &m.vocabArgmax},
 			prefillKernel{"eos_rmoe_vocab_argmax_final", &m.vocabFinal},
 			prefillKernel{"eos_rmoe_vocab_topk_partial", &m.vocabTopKPartial},
@@ -867,6 +873,18 @@ func (m *ResidentExperts) projectVocabHead(input []float32) error {
 	if err := routedCUDAError("upload vocabulary input", r.d.upload(r.x, unsafe.Pointer(&m.vocabInput[0]), uintptr(len(input)*4))); err != nil {
 		return err
 	}
+	return m.enqueueVocabProjection()
+}
+
+// Both paths round the input before projection. Keep the resident
+// selection kernels so non-finite logits still report the failing row.
+func (m *ResidentExperts) enqueueVocabProjection() error {
+	r := m.r
+	if r.kuda.standalone && r.kuda.q4 != 0 {
+		if a, ok := kudaQ4Args(m.vocabWeights, r.x, m.vocabLogits, m.vocabRows, r.hidden); ok {
+			return r.kudaQ4Matvec(a)
+		}
+	}
 	return r.matVec(m.vocabWeights, r.x, m.vocabLogits, m.vocabRows, r.hidden, 0, 0, 1)
 }
 
@@ -927,7 +945,7 @@ func (m *ResidentExperts) enqueueMixedGreedyReadoutAfterInject(weights residentM
 	if err := r.gpuLaunch(m.vocabRound, r.hidden/group, 1, 32, unsafe.Pointer(&s.mixed), unsafe.Pointer(&r.x)); err != nil {
 		return err
 	}
-	if err := r.matVec(m.vocabWeights, r.x, m.vocabLogits, m.vocabRows, r.hidden, 0, 0, 1); err != nil {
+	if err := m.enqueueVocabProjection(); err != nil {
 		return err
 	}
 	return m.enqueueVocabChoice(result)

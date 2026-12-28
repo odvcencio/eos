@@ -888,7 +888,9 @@ func (c *DecoderKVCache) LiveBytes() uint64 {
 			keyMSELen, keySignLen := turboquant.IPQuantizedSizes(c.headDim, c.tqBits)
 			valLen := turboquant.PackedSize(c.headDim, c.tqBits)
 			perEntry := uint64(keyMSELen + keySignLen + valLen + 12)
+			prefix := 0
 			if c.cudaKV.mseKeys() {
+				prefix = c.cudaKV.prefixTokens()
 				// Two full-width code vectors and their two FP32 norms.
 				perEntry = uint64(2*valLen + 8)
 			}
@@ -898,6 +900,13 @@ func (c *DecoderKVCache) LiveBytes() uint64 {
 					n = c.layerWindows[l]
 				}
 				total += uint64(c.numKVHeads) * uint64(n) * perEntry
+				// Count both FP16 copies only while their absolute positions
+				// intersect the visible window. Scratch is storage only.
+				if prefix > 0 {
+					end := c.seqLens[l]
+					visible := max(0, min(prefix, end)-(end-n))
+					total += uint64(visible) * uint64(c.numKVHeads) * uint64(c.headDim) * 4
+				}
 			}
 			return total
 		}

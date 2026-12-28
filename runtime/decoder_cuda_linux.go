@@ -522,6 +522,13 @@ func (s *cudaKVCacheState) mseKeys() bool {
 	return ok && layout.TurboQuantMSEKeys()
 }
 
+func (s *cudaKVCacheState) prefixTokens() int {
+	if layout, ok := s.cache.(interface{ TurboQuantPrefixTokens() int }); ok {
+		return layout.TurboQuantPrefixTokens()
+	}
+	return 0
+}
+
 func (c *DecoderKVCache) cudaStorageBytes() uint64 {
 	if c != nil && c.cudaKV != nil && c.cudaKV.cache != nil {
 		return c.cudaKV.cache.StorageBytes()
