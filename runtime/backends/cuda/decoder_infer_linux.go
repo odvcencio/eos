@@ -5317,6 +5317,12 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 		return fmt.Errorf("linearProject dim mismatch: weight [%d, %d], want [%d, %d]", w.rows, w.cols, outDim, inDim)
 	}
 	if t == 1 {
+		if d.canKudaQ4Wide(w, x, bias, out) {
+			return d.launchKuda(stream, d.kudaQ4, kdMV, uint32((w.rows+3)/4), 128, []fastTypedArg{
+				fastPtrArg(w.dataPtr), fastPtrArg(w.scalesPtr), fastPtrArg(x), fastPtrArg(bias),
+				fastPtrArg(out), fastIntArg(w.rows), fastIntArg(w.cols),
+			})
+		}
 		if d.kudaRows != nil && !d.canKudaQ4(w, x, bias, out) && !d.canKudaQ8(w, x) {
 			return d.kudaProject(stream, x, w, bias, out, t)
 		}

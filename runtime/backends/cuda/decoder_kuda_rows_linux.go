@@ -16,11 +16,18 @@ var kudaRowsPTX []byte
 
 const (
 	kdQ4Base   = kdTQBase + kdTQCount
-	kdRowsBase = kdQ4Base + kdGateDot + 1
+	kdRowsBase = kdQ4Base + kdMV + 1
 	kdRowsQ4   = 0
 	kdRowsQ8   = 3
 	kdRowsF32  = 6
 )
+
+// Match the wide CUDA FP32 reduction before a KV quantization boundary.
+// The two paths group scales per 32 input columns, even for odd row counts.
+func (d *FastDecoderCUDA) canKudaQ4Wide(w fastDecoderWeightGPU, x, bias, out uint64) bool {
+	return d.kudaQ4 != nil && w.kudaQ4Weight() && w.rows >= 1024 &&
+		x != 0 && out != 0 && (x|w.dataPtr)&15 == 0 && (bias|out)&3 == 0
+}
 
 // Both paths consume even and odd byte lanes, activation scales and
 // the FP32 half-group correction. Kuda uses one output row per warp.
