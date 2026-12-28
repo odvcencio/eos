@@ -359,6 +359,13 @@ func (a *fastDecoderCUDAAdapter) WeightVRAMBytes() uint64 { return a.inner.Weigh
 func (a *fastDecoderCUDAAdapter) NewKVCache(maxSeqLen int) (backend.FastDecoderKVCache, error) {
 	return a.inner.NewKVCache(maxSeqLen)
 }
+func (a *fastDecoderCUDAAdapter) NewTurboQuantKVCache(maxSeqLen, bits int, seed int64, windows []int) (backend.FastDecoderKVCache, error) {
+	c, err := a.inner.newTurboQuantKVCache(maxSeqLen, bits, seed, windows)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
 func (a *fastDecoderCUDAAdapter) Forward(tokens []int32, cache backend.FastDecoderKVCache) ([]float32, error) {
 	c, ok := cache.(*FastDecoderKVCache)
 	if !ok || c == nil {

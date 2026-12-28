@@ -28,6 +28,30 @@ func TestKudaTurboQuantLayout(t *testing.T) {
 	}
 }
 
+func TestKudaTurboQuantDirectAllocation(t *testing.T) {
+	// No CUDA kernels or context. A temporary dense allocation would
+	// dereference the missing device before checking the requested bits.
+	d := &FastDecoderCUDA{
+		cfg:   FastDecoderConfig{NumHiddenLayers: 2, NumKeyValueHeads: 2, HeadDim: 64, MaxPositionEmbeddings: 256},
+		kvDim: 128,
+	}
+	c, err := d.newKVCache(0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.parent != d || c.kCache != 0 || c.vCache != 0 || c.maxSeqLen != 256 || len(c.seqLens) != 2 {
+		t.Fatal("invalid packed cache geometry")
+	}
+	a := &fastDecoderCUDAAdapter{inner: d}
+	if got, err := a.NewTurboQuantKVCache(32, 3, 42, nil); err == nil || got != nil {
+		t.Fatal("expected invalid precision to fail without allocating")
+	}
+	if got, err := a.NewTurboQuantKVCache(math.MaxInt, 4, 42, nil); err == nil || got != nil {
+		t.Fatal("expected overflowing capacity to fail without allocating")
+	}
+}
+
 func TestDecoderKudaTurboQuantOwnership(t *testing.T) {
 	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
 		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
@@ -82,20 +106,31 @@ func TestDecoderKudaTurboQuant(t *testing.T) {
 					t.Fatal("loaded TurboQuant for dense cache")
 				}
 				run := func(useKuda bool) ([]uint32, []float32, uint64) {
-					c, err := d.NewKVCache(32)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer c.Close()
-					// Only vary the cache kernels, keeping every projection identical.
+					// Compare direct packed allocation against the original
+					// dense-to-packed conversion, keeping projections identical.
 					enabled := d.kudaTQEnabled
 					if !useKuda {
 						d.kudaTQEnabled = false
 					}
-					err = c.EnableTurboQuant(bits, 42, nil)
+					var c *FastDecoderKVCache
+					var err error
+					if useKuda {
+						c, err = d.newTurboQuantKVCache(32, bits, 42, nil)
+					} else {
+						c, err = d.NewKVCache(32)
+						if err == nil {
+							err = c.EnableTurboQuant(bits, 42, nil)
+						}
+					}
 					d.kudaTQEnabled = enabled
+					if c != nil {
+						defer c.Close()
+					}
 					if err != nil {
 						t.Fatal(err)
+					}
+					if c.kCache != 0 || c.vCache != 0 {
+						t.Fatal("retained dense slabs")
 					}
 					if c.tqKuda != useKuda {
 						t.Fatal("unexpected cache backend")

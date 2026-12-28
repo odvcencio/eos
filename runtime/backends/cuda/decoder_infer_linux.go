@@ -4180,6 +4180,13 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	kMSEStride := ((rawKMSEBytes + 1) + 3) &^ 3
 	kSignStride := (rawKSignBytes + 3) &^ 3
 	vPackedStride := (rawVBytes + 3) &^ 3
+	// Validate the request before multiplying dimensions or allocating tables.
+	// Both CUDA and Kuda use signed 32-bit positions.
+	bytesPerSlot := kMSEStride + kSignStride + vPackedStride + 12
+	if c.maxSeqLen <= 0 || c.maxSeqLen > math.MaxInt32 || c.logicalLayers <= 0 || c.numKVHeads <= 0 ||
+		c.maxSeqLen > math.MaxInt/bytesPerSlot/c.logicalLayers/c.numKVHeads {
+		return fmt.Errorf("invalid CUDA TurboQuant cache capacity %d", c.maxSeqLen)
+	}
 
 	totalHeads := c.logicalLayers * c.numKVHeads
 	rotElems := totalHeads * 3 * c.headDim
@@ -4379,7 +4386,7 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	c.tqVS2 = tqVS2
 	c.tqCK = tqCK
 	c.tqCV = tqCV
-	c.tqStorageBytes = uint64(totalSlots) * uint64(kMSEStride+kSignStride+vPackedStride+12)
+	c.tqStorageBytes = uint64(totalSlots) * uint64(bytesPerSlot)
 	return nil
 }
 
@@ -5230,6 +5237,24 @@ func (d *FastDecoderCUDA) ensureRoPETables(needPositions int) error {
 
 // NewKVCache allocates a GPU-resident dense KV cache sized to the logical depth of the decoder.
 func (d *FastDecoderCUDA) NewKVCache(maxSeqLen int) (*FastDecoderKVCache, error) {
+	return d.newKVCache(maxSeqLen, true)
+}
+
+// A compressed cache needs the same geometry and ownership as a dense
+// cache. Do not reserve two temporary FP32 slabs while allocating it.
+func (d *FastDecoderCUDA) newTurboQuantKVCache(maxSeqLen, bits int, seed int64, windows []int) (*FastDecoderKVCache, error) {
+	c, err := d.newKVCache(maxSeqLen, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.EnableTurboQuant(bits, seed, windows); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (d *FastDecoderCUDA) newKVCache(maxSeqLen int, dense bool) (*FastDecoderKVCache, error) {
 	if d == nil {
 		return nil, fmt.Errorf("nil FastDecoderCUDA")
 	}
@@ -5242,17 +5267,7 @@ func (d *FastDecoderCUDA) NewKVCache(maxSeqLen int) (*FastDecoderKVCache, error)
 		maxSeqLen = d.cfg.MaxPositionEmbeddings
 	}
 	logical := d.cfg.LogicalLayers()
-	totalElems := logical * maxSeqLen * d.kvDim
-	kPtr, err := d.kernels.AllocF32(totalElems)
-	if err != nil {
-		return nil, fmt.Errorf("alloc GPU kCache (%d floats): %w", totalElems, err)
-	}
-	vPtr, err := d.kernels.AllocF32(totalElems)
-	if err != nil {
-		d.kernels.Free(kPtr)
-		return nil, fmt.Errorf("alloc GPU vCache (%d floats): %w", totalElems, err)
-	}
-	return &FastDecoderKVCache{
+	c := &FastDecoderKVCache{
 		parent:        d,
 		kernels:       d.kernels,
 		logicalLayers: logical,
@@ -5261,9 +5276,22 @@ func (d *FastDecoderCUDA) NewKVCache(maxSeqLen int) (*FastDecoderKVCache, error)
 		maxSeqLen:     maxSeqLen,
 		kvDim:         d.kvDim,
 		seqLens:       make([]int, logical),
-		kCache:        kPtr,
-		vCache:        vPtr,
-	}, nil
+	}
+	if !dense {
+		return c, nil
+	}
+	totalElems := logical * maxSeqLen * d.kvDim
+	var err error
+	c.kCache, err = d.kernels.AllocF32(totalElems)
+	if err != nil {
+		return nil, fmt.Errorf("alloc GPU kCache (%d floats): %w", totalElems, err)
+	}
+	c.vCache, err = d.kernels.AllocF32(totalElems)
+	if err != nil {
+		d.kernels.Free(c.kCache)
+		return nil, fmt.Errorf("alloc GPU vCache (%d floats): %w", totalElems, err)
+	}
+	return c, nil
 }
 
 func (d *FastDecoderCUDA) ensureDWScratch(elems int) error {
