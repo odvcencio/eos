@@ -41,6 +41,24 @@ func (m *ResidentExperts) canKudaTQ3(bank, input, out uint64, rows, cols, pitch,
 		uint64(m.numExperts) <= (math.MaxUint64-bank)/uint64(size)
 }
 
+// Cached routes address a smaller slot array. Pass that bound to the
+// kernel in place of the number of experts in the original weight bank.
+func (m *ResidentExperts) launchKudaTQ3(fn uintptr, bank, input, out, ids uint64, rows, cols, stride, inputStride, count, limit int) error {
+	r32, c32, b32, i32 := int32(rows), int32(cols), int32(stride), int32(inputStride)
+	centroids, tq3, n := m.centroids, m.tq3, uint32(limit)
+	if err := m.r.gpuLaunch(fn, rows/8, count, 128, unsafe.Pointer(&bank), unsafe.Pointer(&input), unsafe.Pointer(&out),
+		unsafe.Pointer(&ids), unsafe.Pointer(&centroids), unsafe.Pointer(&tq3), unsafe.Pointer(&r32), unsafe.Pointer(&c32),
+		unsafe.Pointer(&b32), unsafe.Pointer(&i32), unsafe.Pointer(&n)); err != nil {
+		return err
+	}
+	if inputStride == 0 {
+		m.r.stats.KudaTQ3Gate = true
+	} else {
+		m.r.stats.KudaTQ3Down = true
+	}
+	return nil
+}
+
 // The backward pass calls enqueueRouted directly. It needs both projections
 // in gateOut to differentiate SwiGLU. Forward only needs the activation.
 func (m *ResidentExperts) enqueueLoopedExperts(layer int, input uint64, count int) error {

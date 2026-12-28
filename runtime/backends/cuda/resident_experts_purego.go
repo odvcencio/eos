@@ -720,19 +720,11 @@ func (m *ResidentExperts) multiply(bank, input, out uint64, rows, cols, stride, 
 		}
 	}
 	if fn != 0 && m.canKudaTQ3(bank, input, out, rows, cols, stride, inputStride, count) {
-		n := uint32(m.numExperts)
-		if err := m.r.gpuLaunch(fn, rows/8, count, 128, unsafe.Pointer(&bank), unsafe.Pointer(&input), unsafe.Pointer(&out),
-			unsafe.Pointer(&ids), unsafe.Pointer(&centroids), unsafe.Pointer(&tq3), unsafe.Pointer(&r32), unsafe.Pointer(&c32),
-			unsafe.Pointer(&b32), unsafe.Pointer(&i32), unsafe.Pointer(&n)); err != nil {
+		if err := m.launchKudaTQ3(fn, bank, input, out, ids, rows, cols, stride, inputStride, count, m.numExperts); err != nil {
 			return err
 		}
 		if mapped {
 			m.r.stats.KudaTQ3Staged = true
-		}
-		if inputStride == 0 {
-			m.r.stats.KudaTQ3Gate = true
-		} else {
-			m.r.stats.KudaTQ3Down = true
 		}
 		return nil
 	}
