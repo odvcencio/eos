@@ -277,6 +277,56 @@ func TestKudaHotExpertDispatch(t *testing.T) {
 	}
 }
 
+// Only projected rows read directly from host memory benefit from the
+// wide tile. A cached bank must still wait for its fill before use.
+func TestKudaQ4MappedCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("requires CUDA")
+	}
+	const top, experts = 2, 3
+	for _, tc := range []struct {
+		name                        string
+		hidden, width, banks, slots int
+		mapped                      bool
+	}{
+		{"gate", 2048, 512, 2, 0, true},
+		{"down", 256, 4096, 1, 0, true},
+		{"narrow", 2048, 512, 1, 0, false},
+		{"partial tile", 2304, 512, 2, 0, false},
+		{"cached", 2048, 512, 2, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("EOS_KUDA", "0")
+			control := openHotTest(t, backend.ExpertQ4, tc.hidden, tc.width, top, experts, tc.banks, tc.slots)
+			t.Setenv("EOS_KUDA", "all")
+			m := openHotTest(t, backend.ExpertQ4, tc.hidden, tc.width, top, experts, tc.banks, tc.slots)
+			if m.r.smMajor*10+m.r.smMinor < 75 {
+				t.Skip("requires SM75")
+			}
+			want, got := make([]float32, tc.hidden), make([]float32, tc.hidden)
+			for i := range 3 {
+				routes := []backend.ExpertRoute{{Expert: i, Weight: 0.7}, {Expert: (i + 2) % experts, Weight: 0.3}}
+				x := kudaValues(tc.hidden, 19+i)
+				if err := control.ForwardResident(0, want, x, routes); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.ForwardResident(0, got, x, routes); err != nil {
+					t.Fatal(err)
+				}
+				for j, v := range got {
+					if !isFiniteKudaExpert(v) || math.Float32bits(v) != math.Float32bits(want[j]) {
+						t.Fatalf("step %d output %d: got %g want %g", i, j, v, want[j])
+					}
+				}
+			}
+			stats := m.r.stats
+			if !stats.KudaExpertGate || !stats.KudaExpertDown || stats.KudaQ4Mapped != tc.mapped || stats.KudaQ4Cached != (tc.slots > 0) {
+				t.Fatalf("unexpected Q4 dispatch: %+v", stats)
+			}
+		})
+	}
+}
+
 // Check both the bank wait and the actual kernel ABI without a GPU.
 func TestKudaQ4RoutedDispatch(t *testing.T) {
 	const width, hidden, count = 192, 320, 3

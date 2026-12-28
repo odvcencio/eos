@@ -414,6 +414,9 @@ input. It uses the router's IDs for direct banks and signed slot IDs for
 cached banks. Forward decode applies SwiGLU in the gate/up kernel and
 writes only the activation. Check `kuda_expert_gate` and `kuda_expert_down`.
 Softcapped activations and the backward pass keep the two raw projections.
+For uncached host-mapped banks with a multiple of 2,048 columns and
+16-byte alignment, `kuda_q4_mapped` records vector reads through shared
+memory. Narrow rows and banks in VRAM use the direct paired kernel.
 At 2,048 × 512 each Q4 down page takes 576 KiB. Sixteen slots require
 9 MiB per mapped down bank, plus metadata.
 

@@ -105,7 +105,15 @@ func (m *ResidentExperts) enqueueKudaQ4(banks [2]uint64, input uint64, count int
 			}
 		}
 		nr, nc, bytes, stride := uint32(rows), uint32(cols), uint32(pitch), uint32(step)
-		if err := r.gpuLaunch(m.kudaQ4, (rows+7)/8, count, 128,
+		// Uncached host memory favors aligned vector reads over PCIe.
+		// A hot bank has already been copied to device memory.
+		fn := m.kudaQ4
+		mapped := h == nil && len(m.uvaBanks) != 0 && m.uvaBanks[layer][col] &&
+			m.kudaQ4Mapped != 0 && cols%2048 == 0 && banks[col]%16 == 0 && pitch%16 == 0
+		if mapped {
+			fn = m.kudaQ4Mapped
+		}
+		if err := r.gpuLaunch(fn, (rows+7)/8, count, 128,
 			unsafe.Pointer(&banks[col]), unsafe.Pointer(&x), unsafe.Pointer(&out), unsafe.Pointer(&ids[col]),
 			unsafe.Pointer(&nr), unsafe.Pointer(&nc), unsafe.Pointer(&bytes), unsafe.Pointer(&stride),
 			unsafe.Pointer(&limit[col]), unsafe.Pointer(&modes[col])); err != nil {
@@ -113,6 +121,8 @@ func (m *ResidentExperts) enqueueKudaQ4(banks [2]uint64, input uint64, count int
 		}
 		if modes[col]&signedSlots != 0 {
 			r.stats.KudaQ4Cached = true
+		} else if mapped {
+			r.stats.KudaQ4Mapped = true
 		}
 		return nil
 	}

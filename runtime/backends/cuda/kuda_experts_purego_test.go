@@ -242,8 +242,6 @@ func TestKudaCUDAResidentVocab(t *testing.T) {
 	}
 }
 
-// Backward consumes the unmodified gate/up matrix. Softcaps also require
-// the original pair. Poison it on each run to catch an accidental fusion.
 // BackwardResident must request both raw projections even when forward
 // decode would fuse the activation. Compare input and route gradients.
 func TestKudaQ4BackwardResidentCUDA(t *testing.T) {
@@ -257,7 +255,11 @@ func TestKudaQ4BackwardResidentCUDA(t *testing.T) {
 		if on && m.kudaQ4 == 0 {
 			t.Skip("requires SM75")
 		}
+		// Leave a nonfinite sentinel in any gradient the caller fails to fill.
 		got := make([]float32, hidden+len(routes))
+		for i := range got {
+			got[i] = float32(math.NaN())
+		}
 		if err := m.BackwardResident(0, got[:hidden], got[hidden:], x, dout, routes); err != nil {
 			t.Fatal(err)
 		}
@@ -276,6 +278,8 @@ func TestKudaQ4BackwardResidentCUDA(t *testing.T) {
 	}
 }
 
+// Backward consumes the unmodified gate/up matrix. Softcaps also require
+// the original pair. Poison it on each run to catch an accidental fusion.
 func TestKudaQ4GateStateCUDA(t *testing.T) {
 	const hidden, width, top = 320, 192, 3
 	m := kudaExpertFixture(t, hidden, width, top, 5, "all")

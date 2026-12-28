@@ -27,7 +27,7 @@ type ResidentExperts struct {
 	uvaBanks                     [][2]bool
 	numExperts                   int
 	gateBytes, downBytes         int
-	kudaQ4                       uintptr
+	kudaQ4, kudaQ4Mapped         uintptr
 	kudaTQ3, kudaTQ3Staged       uintptr
 	matvec, rotate, swigluRotateFn, rotateOnlyFn uintptr
 	softcapSwigluRotateFn        uintptr
@@ -294,6 +294,9 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 		}
 		if packing == backend.ExpertQ4 && r.kudaSumModule != 0 {
 			if err := routedCUDAError("resolve Kuda Q4 expert projection", r.d.function(&m.kudaQ4, r.kudaSumModule, "kd_expert_q4")); err != nil {
+				return err
+			}
+			if err := routedCUDAError("resolve mapped Kuda Q4 projection", r.d.function(&m.kudaQ4Mapped, r.kudaSumModule, "kd_expert_q4_mapped")); err != nil {
 				return err
 			}
 		}
