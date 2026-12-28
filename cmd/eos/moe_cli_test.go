@@ -419,6 +419,7 @@ func trainMoEKudaFixture(t testing.TB, dir, corpus, out, ckpt, steps, resume str
 		Backend   string  `json:"backend"`
 		Kuda      bool    `json:"kuda_adamw"`
 		Transpose bool    `json:"kuda_q4_transpose"`
+		Router    bool    `json:"kuda_router"`
 		Packs     int     `json:"kuda_adamw_packs"`
 		LoRAPacks int     `json:"kuda_lora_packs"`
 	}
@@ -426,7 +427,7 @@ func trainMoEKudaFixture(t testing.TB, dir, corpus, out, ckpt, steps, resume str
 		t.Fatal(err)
 	}
 	wantKuda := wantPacks > 0
-	if report.Backend != "cuda" || report.Kuda != wantKuda || report.Transpose != wantKuda ||
+	if report.Backend != "cuda" || report.Kuda != wantKuda || report.Transpose != wantKuda || report.Router != (os.Getenv("EOS_KUDA") == "all") ||
 		report.Packs != wantPacks || (report.LoRAPacks > 0) != wantKuda {
 		t.Fatalf("expected %d packed updates and Kuda transpose=%t: %s", wantPacks, wantKuda, raw)
 	}
@@ -482,6 +483,7 @@ func TestMoEKudaCUDA(t *testing.T) {
 					GroupedF32 bool `json:"kuda_grouped_f32"`
 					KV         bool `json:"kuda_kv_conv_norm"`
 					Advance    bool `json:"kuda_advance"`
+					Router     bool `json:"kuda_router"`
 					ExpertGate bool `json:"kuda_expert_gate"`
 					ExpertDown bool `json:"kuda_expert_down"`
 					RMS        bool `json:"kuda_rms"`
@@ -498,7 +500,7 @@ func TestMoEKudaCUDA(t *testing.T) {
 		if stats.Kuda != wantKuda || stats.Grouped != wantKuda || stats.Q4 != all || stats.F32 != all ||
 			stats.GroupedRMS != wantKuda || stats.GroupedF32 != wantKuda || stats.KV != wantKuda ||
 			stats.Advance != wantKuda || stats.RMS != all ||
-			stats.ExpertGate != wantKuda || stats.ExpertDown != all {
+			stats.ExpertGate != wantKuda || stats.ExpertDown != all || stats.Router != all {
 			t.Fatalf("Kuda=%s, submitted kernels %+v", mode, stats)
 		}
 		out := filepath.Join(dir, "model"+mode+".eosn")

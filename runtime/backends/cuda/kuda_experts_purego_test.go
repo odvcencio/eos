@@ -131,12 +131,12 @@ func TestKudaExpertDispatch(t *testing.T) {
 
 // Make independent nonzero gate, up and down matrices for each expert.
 // The packed bank is [expert][codes followed by scales].
-func kudaExpertFixture(t testing.TB, hidden, width, topK, experts int) *ResidentExperts {
+func kudaExpertFixture(t testing.TB, hidden, width, topK, experts int, mode string) *ResidentExperts {
 	t.Helper()
 	if os.Getenv("EOS_TEST_LOOPED_MOE_CUDA") != "1" {
 		t.Skip("set EOS_TEST_LOOPED_MOE_CUDA=1 on a CUDA device")
 	}
-	t.Setenv("EOS_KUDA", "all")
+	t.Setenv("EOS_KUDA", mode)
 	m, err := NewResidentExperts(t.Context(), 0, hidden, width, topK, 1, experts, backend.ExpertQ4, turboquant.QuantizerSpec{},
 		func(_ int, down bool) ([]byte, error) {
 			rows, cols, seed := 2*width, hidden, uint32(5)
@@ -182,8 +182,9 @@ func kudaExpertFixture(t testing.TB, hidden, width, topK, experts int) *Resident
 }
 
 func TestKudaCUDAExpertProjections(t *testing.T) {
-	const hidden, width, topK = 1024, 1024, 3
-	m := kudaExpertFixture(t, hidden, width, topK, 5)
+	// Unequal dimensions expose swapped input and output strides.
+	const hidden, width, topK = 1024, 768, 3
+	m := kudaExpertFixture(t, hidden, width, topK, 5, "all")
 	r := m.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -250,7 +251,7 @@ func isFiniteKudaExpert(v float32) bool { return !math.IsNaN(float64(v)) && !mat
 
 func BenchmarkKudaCUDAExpertProjections(b *testing.B) {
 	const hidden, width, topK = 3584, 1024, 4
-	m := kudaExpertFixture(b, hidden, width, topK, topK)
+	m := kudaExpertFixture(b, hidden, width, topK, topK, "all")
 	r := m.r
 	ld := &residentLoopedDevice{model: m}
 	for _, graph := range []bool{false, true} {
