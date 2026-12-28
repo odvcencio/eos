@@ -30,6 +30,7 @@ func (m *ResidentExperts) initDeviceQ4Cache() error {
 		{"kd_expert_q4_batch", &d.project},
 		{"kd_expert_sum4_batch", &d.sum},
 		{"kd_router_bf16_2048", &r.cache.router2048},
+		{"kd_router_bf16_2048_warp", &r.cache.routerWarp2048},
 	} {
 		if err := routedCUDAError(k.name, r.d.function(k.ptr, r.kudaSumModule, k.name)); err != nil {
 			return err

@@ -104,10 +104,16 @@ func (q *residentPrefillRouter) enqueue(r *RoutedQ4, layer, tokens, experts int,
 
 func (q *residentPrefillRouter) enqueueWeights(r *RoutedQ4, weight uint64, tokens, experts int, input uint64) error {
 	rows, hidden, count := int32(experts), int32(r.hidden), int32(tokens)
-	// Match the four-warp BF16 split-K reduction exactly. Longer
-	// prefills use a different summation order in the tiled kernels.
-	if c := r.cache; c != nil && c.router2048 != 0 && r.hidden == 2048 && tokens > 0 && tokens <= residentBatchMaxTokens && (weight|input)&15 == 0 {
-		if err := r.gpuLaunch(c.router2048, experts, tokens, 128, unsafe.Pointer(&weight), unsafe.Pointer(&input),
+	// Each BF16 router kernel must match its CUDA reduction order.
+	// The split-K kernel uses four warps per score through 16 tokens.
+	// For 17 to 31 tokens, each block computes four independent scores
+	// for one expert. Longer prefills use the tiled CUDA GEMM.
+	if c := r.cache; c != nil && c.router2048 != 0 && r.hidden == 2048 && tokens > 0 && tokens < 32 && (weight|input)&15 == 0 {
+		project, tiles := c.router2048, tokens
+		if tokens > residentBatchMaxTokens {
+			project, tiles = c.routerWarp2048, (tokens+3)/4
+		}
+		if err := r.gpuLaunch(project, experts, tiles, 128, unsafe.Pointer(&weight), unsafe.Pointer(&input),
 			unsafe.Pointer(&q.output), unsafe.Pointer(&rows), unsafe.Pointer(&count)); err != nil {
 			return err
 		}

@@ -407,9 +407,10 @@ Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
 `kuda_q4_plan_routes` counts individual expert selections.
 `kuda_q4_batch_tokens` and `kuda_router_bf16_tokens` count tokens
 across layers. The Kuda BF16 router handles aligned 2,048-wide inputs
-of up to 16 tokens. Longer blocks use the CUDA router to preserve its
-summation order. Set `EOS_KUDA=0` with the same arguments to compare
-against CUDA with CPU cache management.
+of up to 31 tokens. It uses four warps per score through 16 tokens
+and one warp per score for 17 to 31. Larger blocks use CUDA matrix
+multiplication to preserve its summation order. Set `EOS_KUDA=0`
+with the same arguments to compare against CUDA with CPU cache management.
 
 With infill routing enabled, Mini uses the loaded adapter for completions with a suffix or an encoded fill-in-the-middle prompt ending in the middle token. Chat and plain completions use the base decoder. Check `X-Eos-Needle-Active` on the response. Without the routing flag, the adapter stays active.
 

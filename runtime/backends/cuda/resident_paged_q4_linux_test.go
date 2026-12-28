@@ -324,7 +324,7 @@ func TestKudaQ4PagedRouterCUDA(t *testing.T) {
 		t.Skip("requires CUDA")
 	}
 	const h, w, experts, top = 2048, 128, 37, 4
-	const block = 17
+	const block = 33
 	gate := backend.ExpertQ4.MatrixBytes(2*w, h)
 	down := backend.ExpertQ4.MatrixBytes(h, w)
 	read := func(int, int) (backend.Q4ExpertPage, error) {
@@ -353,15 +353,23 @@ func TestKudaQ4PagedRouterCUDA(t *testing.T) {
 		if err := routedCUDAError("router inputs", r.d.upload(m.prefill.input, unsafe.Pointer(&input[0]), uintptr(len(input)*4))); err != nil {
 			return err
 		}
-		kernel := r.cache.router2048
-		for _, n := range []int{1, 2, 3, 4, 7, 12, 16, 17} {
-			r.cache.router2048 = 0
+		split, warp := r.cache.router2048, r.cache.routerWarp2048
+		for n := 1; n <= block; n++ {
+			r.cache.router2048, r.cache.routerWarp2048 = 0, 0
 			scores, err := q.forward(r, 0, n, experts, m.prefill.input)
 			if err != nil {
 				return err
 			}
 			want := slices.Clone(scores)
-			r.cache.router2048 = kernel
+			// Poison the shared output so a skipped tail cannot pass by
+			// returning the previous CUDA score.
+			for i := range scores {
+				scores[i] = float32(math.NaN())
+			}
+			if err := routedCUDAError("poison router output", r.d.upload(q.output, unsafe.Pointer(&scores[0]), uintptr(len(scores)*4))); err != nil {
+				return err
+			}
+			r.cache.router2048, r.cache.routerWarp2048 = split, warp
 			got, err := q.forward(r, 0, n, experts, m.prefill.input)
 			if err != nil {
 				return err
@@ -377,7 +385,8 @@ func TestKudaQ4PagedRouterCUDA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := m.Stats().KudaRouterBF16Tokens; n != 45 {
-		t.Fatalf("split-K router tokens %d, want 45", n)
+	const wantTokens = 31 * 32 / 2
+	if n := m.Stats().KudaRouterBF16Tokens; n != wantTokens {
+		t.Fatalf("Kuda router tokens %d, want %d", n, wantTokens)
 	}
 }

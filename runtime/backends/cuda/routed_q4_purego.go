@@ -111,13 +111,14 @@ type expertSlot struct {
 }
 
 type routedQ4Cache struct {
-	router2048 uintptr
-	readAhead  bool
-	entries    map[expertKey]*list.Element
-	lru        list.List
-	free       []int32
-	ids        uint64  // Device array of slot indices in route order.
-	matvec     uintptr // eos_resident_expert_matvec in Q4 mode.
+	router2048     uintptr
+	routerWarp2048 uintptr
+	readAhead      bool
+	entries        map[expertKey]*list.Element
+	lru            list.List
+	free           []int32
+	ids            uint64  // Device array of slot indices in route order.
+	matvec         uintptr // eos_resident_expert_matvec in Q4 mode.
 }
 
 func NewRoutedQ4(device, hidden, width, topK int) (*RoutedQ4, error) {
