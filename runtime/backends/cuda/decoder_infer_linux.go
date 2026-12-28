@@ -5532,6 +5532,11 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
+	// TurboQuant's matrix layout and modules belong to the decoder
+	// that enabled it. Only its mutex protects launches and module unload.
+	if cache.tqEnabled && cache.parent != d {
+		return nil, nil, fmt.Errorf("TurboQuant KV cache belongs to another decoder")
+	}
 	if (!cache.tqEnabled && (cache.kCache == 0 || cache.vCache == 0)) || (cache.tqEnabled && cache.tqKMSE == 0) {
 		return nil, nil, fmt.Errorf("FastDecoderKVCache is closed")
 	}

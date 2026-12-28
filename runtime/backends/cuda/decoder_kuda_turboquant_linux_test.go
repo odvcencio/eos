@@ -28,6 +28,40 @@ func TestKudaTurboQuantLayout(t *testing.T) {
 	}
 }
 
+func TestDecoderKudaTurboQuantOwnership(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "turboquant")
+	cfg := FastDecoderConfig{
+		VocabSize: 256, HiddenSize: 256, IntermediateSize: 512, NumHiddenLayers: 1,
+		NumAttentionHeads: 4, NumKeyValueHeads: 2, HeadDim: 64,
+		MaxPositionEmbeddings: 128, RMSNormEps: 1e-6, RopeTheta: 1e6,
+	}
+	owner := makeSyntheticDecoder(t, cfg, "q4", 64, 42)
+	defer owner.Close()
+	c, err := owner.NewKVCache(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.EnableTurboQuant(4, 42, nil); err != nil {
+		t.Fatal(err)
+	}
+	other := makeSyntheticDecoder(t, cfg, "q4", 64, 43)
+	defer other.Close()
+	x := make([]float32, cfg.HiddenSize)
+	if _, _, err := other.ForwardEmbeddings(x, c, true); err == nil {
+		t.Fatal("foreign TurboQuant cache accepted")
+	}
+	if c.SeqLen(0) != 0 || owner.kudaSubmitted != 0 || other.kudaSubmitted != 0 {
+		t.Fatal("foreign cache mutated before rejection")
+	}
+	if _, _, err := owner.ForwardEmbeddings(x, c, true); err != nil || c.SeqLen(0) != 1 {
+		t.Fatalf("cache unusable after rejection: %v", err)
+	}
+}
+
 func TestDecoderKudaTurboQuant(t *testing.T) {
 	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
 		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
