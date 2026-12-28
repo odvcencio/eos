@@ -22,6 +22,14 @@ model=/path/to/eos-nedo-96-fp16.mll
   --side 64 --warmup 1 --steps 5 --substeps 1 --iterations 4
 ```
 
+Set `EOS_KUDA=all` on the same command to run the Kuda kernels for
+feature packing, global channel means and solver history updates. The
+v4 predictor also uses Kuda for its five-channel direction head when
+residual skip is active. Preconditioned v4 features still use the CUDA
+packer. The rest of the graph, including the wide dense layers, uses
+the same CUDA kernels in both modes. Set `EOS_KUDA=0` for a comparison
+with the same checkpoint, mesh and step counts.
+
 The built-in mesh is a vertical square cloth pinned at its upper corners.
 `--side 64` creates 4,096 vertices. For a custom mesh replace `--side`
 with `--mesh file.json`. Use flat XYZ coordinates, zero-based indices and
@@ -204,11 +212,14 @@ time and GPU load.
 Set `EOS_NEDO_MODEL_DIR` to the directory containing
 `eos-nedo-32-fp16.mll` and `eos-nedo-96-fp16.mll`. The checkpoint
 rollouts skip when this variable is unset. Use verbose test output to
-confirm that the GPU tests ran.
+confirm that the GPU tests ran. The CPU comparisons check individual
+float32 bits. Use `EOS_NEDO_NO_TC=1` for those tests because the Tensor
+Core path rounds dense inputs to TF32.
 
 ```sh
 export EOS_TEST_NEDO_CUDA=1 EOS_NEDO_MODEL_DIR=/path/to/models
-go test ./runtime/nedo ./runtime/backends/cuda -run '^TestNeDOCUDA' -count=1 -v
+EOS_KUDA=all EOS_NEDO_NO_TC=1 go test ./runtime/nedo ./runtime/backends/cuda -run '^TestNeDOCUDA' -count=1 -v
+go test ./cmd/eos-nedo ./runtime/backends/cuda -run '^Test(SimulateKuda|KudaNeDO)' -count=1 -v
 go test ./runtime/nedo -run '^$' -bench '^BenchmarkNeDOCUDA(Step|AnalyticalStep)$' \
   -benchtime=5x -count=5 -cpu=1 -benchmem
 ```

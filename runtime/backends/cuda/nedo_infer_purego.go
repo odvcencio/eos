@@ -20,6 +20,22 @@ var nedoDenseTCHook func(r *RoutedQ4) uintptr
 //go:embed nedo_infer.ptx.gz
 var nedoInferencePTX []byte
 
+//go:embed kuda_nedo.ptx.gz
+var kudaNeDOPTX []byte
+
+// Resolve functions before recording either the predictor or solver
+// graph. The CUDA driver owns both modules for the life of the graphs.
+func (r *RoutedQ4) nedoKernel(fn *uintptr, name string) error {
+	module := r.module
+	if r.nedoKudaModule != 0 {
+		switch name {
+		case "nedo_pack", "nedo_global_mean_infer", "nedo_history", "kd_nedo_linear":
+			module = r.nedoKudaModule
+		}
+	}
+	return routedCUDAError(name, r.d.function(fn, module, name))
+}
+
 // NeDOPredictor runs the learned update of a NeDO simulation on CUDA. One
 // instance owns one graph, a snapshot of the weights and topology, and
 // pinned staging buffers. Close it when the simulation finishes.
@@ -233,6 +249,15 @@ func (p *NeDOPredictor) record(flat []float32, off nedo.WeightOffsets) error {
 	if err := routedCUDAError("load NeDO PTX", loadPTXGZ(r.d.load, &r.module, nedoInferencePTX)); err != nil {
 		return err
 	}
+	var linearHead uintptr
+	if r.kuda.standalone {
+		if err := routedCUDAError("load Kuda NeDO PTX", loadPTXGZ(r.d.load, &r.nedoKudaModule, kudaNeDOPTX)); err != nil {
+			return err
+		}
+		if err := r.nedoKernel(&linearHead, "kd_nedo_linear"); err != nil {
+			return err
+		}
+	}
 	var pack, dense, tiled, norm, normLap, normLapGlob, globalMean, scale, output, outputLocalScale uintptr
 	var v4ReduceStats, v4PackPrecond, v4NormLapGlobWeighted, v4OutputNewtonSkip uintptr
 	for _, k := range []struct {
@@ -241,7 +266,7 @@ func (p *NeDOPredictor) record(flat []float32, off nedo.WeightOffsets) error {
 	}{
 		{"nedo_pack", &pack}, {"nedo_dense", &dense}, {"nedo_dense_tiled", &tiled}, {"nedo_norm", &norm}, {"nedo_norm_lap", &normLap}, {"nedo_global_mean_infer", &globalMean}, {"nedo_norm_lap_glob", &normLapGlob}, {"nedo_scale", &scale}, {"nedo_output", &output}, {"nedo_output_local_scale", &outputLocalScale},
 	} {
-		if err := routedCUDAError(k.name, r.d.function(k.fn, r.module, k.name)); err != nil {
+		if err := r.nedoKernel(k.fn, k.name); err != nil {
 			return err
 		}
 	}
@@ -331,6 +356,10 @@ func (p *NeDOPredictor) record(flat []float32, off nedo.WeightOffsets) error {
 	}
 	p.network = func(launch nedoLaunch) {
 		linear := func(x, y uint64, weight, bias uint32, residual, inner, width, activate uint64) {
+			if linearHead != 0 && activate == 0 && width <= 8 {
+				launch(linearHead, (n+127)/128, int(width), 128, x, w(weight), w(bias), y, residual, N, inner, width)
+				return
+			}
 			if denseTC != 0 && n >= 32 && inner%16 == 0 && width%16 == 0 {
 				launch(denseTC, (n+31)/32, int(width+31)/32, 128, x, w(weight), w(bias), y, residual, N, inner, width, activate)
 				return

@@ -277,6 +277,7 @@ func generate(check bool) error {
 		{"projection", "projection", "95a97d5639da2db98e9de1cc13bb688fd26e5ff7cbbd4c98cc353740c3285adc", nil},
 		{"q8", "q8", quant, nil},
 		{"q4", "q8", quant, []string{"q4"}},
+		{"nedo", "nedo", "eaeb3237f832afb67bbd6a4c67c8b47885463a85130e4c1351add1a555574f23", nil},
 		{"rows", "rows", "d7275a19d5153a53279d53d376414e0d10d44b0955556b4c6e56ac363568bf54", nil},
 		{"turboquant", "turboquant", "56ef1255bb251468c149cb441ddb0aa4a4152922fad01874a98bfb91cb194c63", nil},
 	} {
