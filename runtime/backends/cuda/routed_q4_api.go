@@ -30,9 +30,16 @@ type RoutedQ4Stats struct {
 	KudaRouter bool `json:"kuda_router,omitempty"`
 
 	// TQ3 tracks the rotated gate/up and down matvecs independently.
-	KudaTQ3Staged bool `json:"kuda_tq3_staged,omitempty"`
-	KudaTQ3Gate bool `json:"kuda_tq3_gate,omitempty"`
-	KudaTQ3Down bool `json:"kuda_tq3_down,omitempty"`
+	KudaTQ3Staged       bool `json:"kuda_tq3_staged,omitempty"`
+	KudaTQ3Gate         bool `json:"kuda_tq3_gate,omitempty"`
+	KudaTQ3Down         bool `json:"kuda_tq3_down,omitempty"`
+	KudaTQ3Rotate       bool `json:"kuda_tq3_rotate,omitempty"`
+	KudaTQ3SwiGLU       bool `json:"kuda_tq3_swiglu_rotate,omitempty"`
+	KudaTQ3Grouped      bool `json:"kuda_tq3_grouped,omitempty"`
+	KudaTQ3Reduce       bool `json:"kuda_tq3_reduce,omitempty"`
+	KudaTQ3TensorGate   bool `json:"kuda_tq3_tensor_gate,omitempty"`
+	KudaTQ3TensorDown   bool `json:"kuda_tq3_tensor_down,omitempty"`
+	KudaTQ3TensorStaged bool `json:"kuda_tq3_tensor_staged,omitempty"`
 
 	// KudaExpertGate includes SwiGLU. The down projection can run separately.
 	KudaExpertGate bool `json:"kuda_expert_gate,omitempty"`
