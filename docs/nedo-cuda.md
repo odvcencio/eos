@@ -111,16 +111,20 @@ responsible for truncation and history updates.
 
 ## What runs on the GPU
 
-With up to 64 analytical colliders and self-contact disabled, a CUDA
-graph runs all iterations of a substep. It computes elastic forces,
+With v4 features disabled, up to 64 analytical colliders and no
+self-contact, a CUDA graph runs all iterations of a substep. It computes elastic forces,
 normal and friction forces, the learned update, adaptive truncation,
 scale correction and history updates. The host prepares the substep
 and commits the hinge state, velocity and diagnostics. The collider
 list can change between steps.
 
-With self-contact enabled or more than 64 colliders, the CPU runs the
-contact calculations and iteration loop. The GPU still computes
-elastic forces and network predictions.
+Eligible cloth with self-contact uses a GPU mesh graph. If the mesh
+exceeds the graph limits, the contact buffer fills or there are more
+than 64 colliders, the CPU handles contacts and the iteration loop.
+The GPU still computes elastic forces and network predictions.
+
+With v4 features enabled, the CPU runs the iteration loop, including
+elastic forces and contacts. The GPU runs network predictions.
 
 ### Full step time on an NVIDIA L4
 
