@@ -255,6 +255,16 @@ CUDA projections. Compare against the same cache precision. Small
 projection differences can change which codes a compressed cache stores
 and affect later token choices.
 
+To compare logits after a 512-token prompt and 36 fixed decode steps
+at both cache precisions, run the following command with a local
+Qwen3-0.6B Q4 model. A match measures agreement between backends.
+Both paths still quantize the cache.
+
+```sh
+EOS_TEST_KUDA_Q4_MODEL=/path/to/qwen3-0.6b-q4.mll CGO_ENABLED=1 \
+  go test -v -count=1 -run '^TestDecoderKudaQ4Precision$' ./runtime
+```
+
 For CUDA serving, include `"kv_mode":"turboquant","kv_bits":4` or
 `"kv_mode":"turboquant","kv_bits":8` in a completion or chat request.
 Eos allocates the compressed cache directly. Between requests, each

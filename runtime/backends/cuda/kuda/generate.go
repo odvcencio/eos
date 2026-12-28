@@ -129,7 +129,7 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 // Only regeneration downloads Kuda. Check the digest of each standalone
 // program before compiling it and embed only the resulting PTX.
 func kudaSourceDir() (string, error) {
-	const module = "github.com/odvcencio/kuda@v0.13.1-0.20261228055722-ffe7ca848982"
+	const module = "github.com/odvcencio/kuda@v0.13.1-0.20261228055758-8ad3b3053e6e"
 	cmd := exec.Command("go", "mod", "download", "-json", module)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stderr = os.Stderr
@@ -279,7 +279,7 @@ func generate(check bool) error {
 		{"q4", "q8", quant, []string{"q4"}},
 		{"nedo", "nedo", "eaeb3237f832afb67bbd6a4c67c8b47885463a85130e4c1351add1a555574f23", nil},
 		{"rows", "rows", "d7275a19d5153a53279d53d376414e0d10d44b0955556b4c6e56ac363568bf54", nil},
-		{"turboquant", "turboquant", "56ef1255bb251468c149cb441ddb0aa4a4152922fad01874a98bfb91cb194c63", nil},
+		{"turboquant", "turboquant", "aeaf6ec7bd97ca188e3f00c1e82d804a353b8618675c586dda77d114033c5416", nil},
 	} {
 		ptx, err := emitPTX(tmp, dir, gen.script, gen.digest, gen.args...)
 		if err != nil {
