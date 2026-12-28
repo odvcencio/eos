@@ -121,6 +121,9 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			t.Fatal(err)
 		}
 		defer d.Close()
+		if nativePrefill && d.rt.ptr.major < 8 {
+			t.Skip("Tensor Core prefill requires SM 8.0 or newer")
+		}
 		if (d.kudaOps != nil) != (mode == "all") {
 			t.Fatal("unexpected module selection")
 		}
@@ -151,6 +154,9 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			d.kudaAttn = module
 			if err != nil {
 				t.Fatal(err)
+			}
+			if n >= 16 && d.rt.ptr.major >= 8 && os.Getenv("EOS_DEC_NO_TC_PREFILL") != "1" && d.b2tc == nil {
+				t.Fatal("Tensor Core prefill silently fell back to scalar projections")
 			}
 			want := cfg.VocabSize
 			if step >= 3 {
