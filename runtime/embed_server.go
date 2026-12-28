@@ -80,6 +80,8 @@ type embedServerLMSlot struct {
 	pkg   *PretrainedLMPackage
 
 	mu                sync.Mutex
+	closed            bool
+	tqCache           *DecoderKVCache // one idle CUDA cache, guarded by mu
 	cachedBackendName string
 	requests          atomic.Int64
 	tokensOut         atomic.Int64
@@ -402,6 +404,8 @@ func (s *EmbedServer) Close() error {
 		for _, alias := range s.lmOrdered {
 			slot := s.lms[alias]
 			slot.mu.Lock()
+			slot.closed = true
+			slot.dropTurboQuantCache()
 			slot.pkg.Model.Close()
 			slot.mu.Unlock()
 		}
@@ -623,7 +627,7 @@ func (slot *embedServerLMSlot) generate(ctx context.Context, promptIDs []int32, 
 		slot.errors.Add(1)
 		return GenerateResult{}, 0, err
 	}
-	res, err := slot.pkg.Model.Generate(promptIDs, opts)
+	res, err := slot.generateLocked(promptIDs, opts)
 	slot.mu.Unlock()
 
 	elapsed := time.Since(start)
@@ -634,6 +638,53 @@ func (slot *embedServerLMSlot) generate(ctx context.Context, promptIDs []int32, 
 	}
 	slot.tokensOut.Add(int64(len(res.GeneratedTokens)))
 	return res, elapsed, nil
+}
+
+func (slot *embedServerLMSlot) dropTurboQuantCache() {
+	slot.tqCache.Close()
+	slot.tqCache = nil
+}
+
+// The slot already serializes requests. Reuse its quantization tables and
+// device buffers, clearing all sequence lengths before releasing the lock.
+// An incompatible request frees the old allocation before reserving a new one.
+func (slot *embedServerLMSlot) generateLocked(promptIDs []int32, opts GenerateOptions) (GenerateResult, error) {
+	if slot.closed {
+		return GenerateResult{}, fmt.Errorf("embed server stopped")
+	}
+	model := slot.pkg.Model
+	if slot.cachedBackendName != "cuda" || opts.KVCacheMode != KVCacheModeTurboQuant ||
+		opts.KVCache != nil || (opts.UseCUDA != nil && !*opts.UseCUDA) || len(promptIDs) == 0 {
+		slot.dropTurboQuantCache()
+		return model.Generate(promptIDs, opts)
+	}
+
+	bits := opts.TurboQuantBits
+	if bits == 0 {
+		bits = 4
+	}
+	need := len(promptIDs) + opts.maxNewTokens()
+	if need <= 0 {
+		return GenerateResult{}, fmt.Errorf("TurboQuant request length overflow")
+	}
+	if c := slot.tqCache; c == nil || c.TurboQuantBits() != bits || c.MaxSeqLen() < need {
+		slot.dropTurboQuantCache()
+		cache, err := model.NewKVCache(KVCacheModeTurboQuant, bits, need)
+		if err != nil {
+			return GenerateResult{}, err
+		}
+		slot.tqCache = cache
+	}
+	opts.KVCache = slot.tqCache
+	result, err := model.Generate(promptIDs, opts)
+	// Bound idle packed K/V per model. Tables are fixed by the model geometry.
+	const maxIdlePackedBytes = 64 << 20
+	if err != nil || slot.tqCache.StorageBytes() > maxIdlePackedBytes {
+		slot.dropTurboQuantCache()
+	} else {
+		slot.tqCache.Reset()
+	}
+	return result, err
 }
 
 // Handler returns the HTTP handler exposing OpenAI, Ollama, info, and health endpoints.
