@@ -1473,7 +1473,7 @@ func (ld *residentLoopedDevice) ensureScratchLocked() error {
 	}
 	if ld.loraTmp == 0 {
 		slots := 1
-		if ld.model.r.kuda.loraInput != 0 {
+		if ld.model.r.kuda.loraF32.input != 0 || ld.model.r.kuda.loraBF16.input != 0 {
 			slots = kudaLoRAProjections
 		}
 		p, err := ld.allocBytes(slots * kudaLoRAMaxRank * 4)
@@ -1552,8 +1552,8 @@ func (ld *residentLoopedDevice) launchF32Matvec(weight, x, dst uint64, rows, col
 
 func (ld *residentLoopedDevice) launchLoRA(x, a, b, dst uint64, inDim, outDim, rank int, scale float32, isBF16 bool) error {
 	r := ld.model.r
-	if !isBF16 && r.kuda.standalone {
-		if used, err := ld.kudaSingleLoRA(x, a, b, dst, inDim, outDim, rank, scale); used {
+	if r.kuda.standalone {
+		if used, err := ld.kudaSingleLoRA(x, a, b, dst, inDim, outDim, rank, scale, isBF16); used {
 			return err
 		}
 	}

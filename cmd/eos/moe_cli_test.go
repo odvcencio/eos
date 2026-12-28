@@ -547,3 +547,49 @@ func TestMoEKudaCUDA(t *testing.T) {
 		}
 	}
 }
+
+// Reload the trained BF16 adapter from disk, then serve the same prompt
+// twice. This exercises inference with converted weights and graph reuse.
+func TestMoEKudaCUDATrainedAdapter(t *testing.T) {
+	dir, corpus := moeKudaFixture(t)
+	out := filepath.Join(dir, "trained.eosn")
+	t.Setenv("EOS_KUDA", "1")
+	trainMoEKudaFixture(t, dir, corpus, out, filepath.Join(dir, "trained.ckpt"), "3", "", 3)
+	needle, err := loadMoENeedle(out)
+	if err != nil || needle == nil || needle.Spec.QuantFormat != "bf16" {
+		t.Fatalf("expected BF16 adapter: %v", err)
+	}
+	var tokens []int
+	for _, mode := range []string{"0", "1", "all"} {
+		t.Setenv("EOS_KUDA", mode)
+		raw := runMoECLICaptured(t, "bench", "--local", "--dir", dir, "--backend", "cuda",
+			"--expert-format", "q4", "--kv-format", "q4", "--runs", "2", "--needle", out,
+			"--tokens", "1,2,3,4,5,6", "--max-tokens", "16", "--json")
+		var bench struct {
+			Runs []struct {
+				IDs []int `json:"generated_token_ids"`
+			} `json:"per_run"`
+			VRAM struct {
+				Stats struct {
+					Grouped bool `json:"kuda_grouped_lora"`
+					Single  bool `json:"kuda_lora"`
+				} `json:"stats"`
+			} `json:"vram_stats"`
+		}
+		if err := json.Unmarshal([]byte(raw), &bench); err != nil || len(bench.Runs) != 2 {
+			t.Fatalf("Kuda=%s adapter bench: %v %s", mode, err, raw)
+		}
+		stats := bench.VRAM.Stats
+		if stats.Grouped != (mode != "0") || stats.Single != (mode == "all") {
+			t.Fatalf("Kuda=%s, submitted adapter kernels %+v", mode, stats)
+		}
+		for i, run := range bench.Runs {
+			if tokens == nil {
+				tokens = run.IDs
+			}
+			if len(run.IDs) == 0 || !slices.Equal(run.IDs, tokens) {
+				t.Fatalf("Kuda=%s run %d: tokens %v, want %v", mode, i, run.IDs, tokens)
+			}
+		}
+	}
+}
