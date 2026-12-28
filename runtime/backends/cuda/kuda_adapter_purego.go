@@ -42,12 +42,21 @@ func kudaQ4Words(codes []byte, scales, dense []float32, rows, cols, align int) [
 		}
 	}
 	pitch := ((cols + align - 1) / align) * (align / 2)
-	if pitch == rowBytes {
+	if cols%align == 0 {
 		return codes
 	}
 	words := make([]byte, rows*pitch)
 	for row := 0; row < rows; row++ {
-		copy(words[row*pitch:], codes[row*rowBytes:(row+1)*rowBytes])
+		// A zero activation is insufficient. Decoding -8 with a
+		// large finite scale can overflow before that multiply.
+		dst := words[row*pitch : (row+1)*pitch]
+		copy(dst, codes[row*rowBytes:(row+1)*rowBytes])
+		if cols%2 != 0 {
+			dst[rowBytes-1] = dst[rowBytes-1]&15 | 0x80
+		}
+		for j := rowBytes; j < pitch; j++ {
+			dst[j] = 0x88
+		}
 	}
 	return words
 }

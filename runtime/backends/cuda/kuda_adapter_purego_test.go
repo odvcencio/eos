@@ -3,6 +3,7 @@
 package cuda
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -302,7 +303,8 @@ func TestKudaPackedLoRAUpload(t *testing.T) {
 			}
 			for row := 0; row < 7; row++ {
 				got := mem.live[dev.aPtr][row*64 : (row+1)*64]
-				if !slices.Equal(got[:33], p.PackedQ4.A[row*33:(row+1)*33]) || !slices.Equal(got[33:], make([]byte, 31)) {
+				src := p.PackedQ4.A[row*33 : (row+1)*33]
+				if !slices.Equal(got[:32], src[:32]) || got[32] != src[32]|0x80 || src[32] > 15 || !slices.Equal(got[33:], bytes.Repeat([]byte{0x88}, 31)) {
 					t.Fatalf("row %d padded incorrectly", row)
 				}
 			}
@@ -389,6 +391,35 @@ func checkKudaPackedProjections(t *testing.T, m *ResidentExperts, w backend.MoEL
 	}
 }
 
+func TestKudaPackedLoRAZeroTail(t *testing.T) {
+	for _, cols := range []int{1, 7, 8, 63, 64} {
+		for _, align := range []int{8, 64} {
+			src := bytes.Repeat([]byte{0xff}, (cols+1)/2)
+			if cols%2 != 0 {
+				src[len(src)-1] = 15
+			}
+			original := slices.Clone(src)
+			dense := make([]float32, cols)
+			for i := range dense {
+				dense[i] = 7 * 0x1p125
+			}
+			got := kudaQ4Words(src, []float32{0x1p125}, dense, 1, cols, align)
+			if !slices.Equal(src, original) || len(got) != (cols+align-1)/align*align/2 {
+				t.Fatalf("bad packed layout for %d/%d", cols, align)
+			}
+			for j := 0; j < 2*len(got); j++ {
+				want := byte(15)
+				if j >= cols {
+					want = 8
+				}
+				if got[j/2]>>(4*(j%2))&15 != want {
+					t.Fatalf("bad nibble %d in %x", j, got)
+				}
+			}
+		}
+	}
+}
+
 func TestKudaCUDAPackedLoRA(t *testing.T) {
 	t.Setenv("EOS_KUDA", "1")
 	m := newLoopedTestVocab(t, "q4", 8, 1, 8)
@@ -398,6 +429,14 @@ func TestKudaCUDAPackedLoRA(t *testing.T) {
 		p.Layer = i
 		w.Projections = append(w.Projections, p)
 	}
+	// Padded -8 codes would overflow the dequantized weight to
+	// infinity. The real rank activation and update are both zero.
+	p := kudaTestPackedLoRA(1, 1, 1)
+	p.Layer = len(w.Projections)
+	p.PackedQ4.A[0], p.PackedQ4.B[0] = 8, 15
+	p.PackedQ4.AScales[0], p.PackedQ4.BScales[0] = 0x1p125, 0x1p125
+	p.AF32[0], p.BF32[0] = 0, 7*0x1p125
+	w.Projections = append(w.Projections, p)
 	checkKudaPackedProjections(t, m, w)
 }
 
