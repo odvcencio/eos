@@ -75,13 +75,18 @@ type embedServerModelSlot struct {
 	totalNanos atomic.Int64
 }
 
-type embedServerLMSlot struct {
-	alias string
-	pkg   *PretrainedLMPackage
+// Aliases of the same decoder share its lock and device cache. Keep
+// tokenizers, request counts and other alias-specific data on the slot.
+type embedServerDecoder struct {
+	mu      sync.Mutex
+	closed  bool
+	tqCache *DecoderKVCache
+}
 
-	mu                sync.Mutex
-	closed            bool
-	tqCache           *DecoderKVCache // one idle CUDA cache, guarded by mu
+type embedServerLMSlot struct {
+	*embedServerDecoder
+	alias             string
+	pkg               *PretrainedLMPackage
 	cachedBackendName string
 	requests          atomic.Int64
 	tokensOut         atomic.Int64
@@ -269,6 +274,7 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 	}
 
 	lmSlots := make(map[string]*embedServerLMSlot, len(lmAliases))
+	decoders := make(map[*DecoderModel]*embedServerDecoder, len(lmAliases))
 	for _, alias := range lmAliases {
 		pkg := cfg.LMs[alias]
 		if pkg == nil {
@@ -280,10 +286,14 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 		if pkg.Tokenizer == nil {
 			return nil, fmt.Errorf("LM %q tokenizer is nil", alias)
 		}
+		if decoders[pkg.Model] == nil {
+			decoders[pkg.Model] = &embedServerDecoder{}
+		}
 		lmSlots[alias] = &embedServerLMSlot{
-			alias:             alias,
-			pkg:               pkg,
-			cachedBackendName: pkg.Model.BackendName(),
+			embedServerDecoder: decoders[pkg.Model],
+			alias:              alias,
+			pkg:                pkg,
+			cachedBackendName:  pkg.Model.BackendName(),
 		}
 	}
 
@@ -404,9 +414,11 @@ func (s *EmbedServer) Close() error {
 		for _, alias := range s.lmOrdered {
 			slot := s.lms[alias]
 			slot.mu.Lock()
-			slot.closed = true
-			slot.dropTurboQuantCache()
-			slot.pkg.Model.Close()
+			if !slot.closed {
+				slot.closed = true
+				slot.dropTurboQuantCache()
+				slot.pkg.Model.Close()
+			}
 			slot.mu.Unlock()
 		}
 		for _, slot := range s.upstreamLMs {
@@ -645,7 +657,7 @@ func (slot *embedServerLMSlot) dropTurboQuantCache() {
 	slot.tqCache = nil
 }
 
-// The slot already serializes requests. Reuse its quantization tables and
+// The decoder lock serializes all aliases. Reuse quantization tables and
 // device buffers, clearing all sequence lengths before releasing the lock.
 // An incompatible request frees the old allocation before reserving a new one.
 func (slot *embedServerLMSlot) generateLocked(promptIDs []int32, opts GenerateOptions) (GenerateResult, error) {

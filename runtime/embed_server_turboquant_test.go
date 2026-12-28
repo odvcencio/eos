@@ -11,7 +11,7 @@ import (
 func TestEmbedServerTurboQuantReuse(t *testing.T) {
 	ctx := context.Background()
 	pkg := loadSyntheticTestLMPackage(t, "eos/cache-reuse")
-	srv, err := NewEmbedServer(ctx, EmbedServerConfig{LMs: map[string]*PretrainedLMPackage{"lm": pkg}})
+	srv, err := NewEmbedServer(ctx, EmbedServerConfig{LMs: map[string]*PretrainedLMPackage{"lm": pkg, "alias": pkg}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,6 +19,11 @@ func TestEmbedServerTurboQuantReuse(t *testing.T) {
 	slot := srv.lms["lm"]
 	// Exercise the server's CUDA cache policy on CPU in every CI build.
 	slot.cachedBackendName = "cuda"
+	alias := srv.lms["alias"]
+	alias.cachedBackendName = "cuda"
+	if alias == slot || alias.embedServerDecoder != slot.embedServerDecoder {
+		t.Fatal("aliases must share decoder state while keeping separate metrics")
+	}
 	prompt := []int32{2, 5, 1, 6, 9, 8}
 	opts := GenerateOptions{MaxNewTokens: 3, KVCacheMode: KVCacheModeTurboQuant}
 	check := func(tokens []int32) *DecoderKVCache {
@@ -47,6 +52,10 @@ func TestEmbedServerTurboQuantReuse(t *testing.T) {
 		return c
 	}
 	first := check(prompt)
+	if _, _, err := alias.generate(ctx, prompt[1:], opts); err != nil || alias.tqCache != first ||
+		slot.requests.Load() != 1 || alias.requests.Load() != 1 {
+		t.Fatalf("alias failed to reuse the device cache independently: %v", err)
+	}
 	opts.TurboQuantBits = 4
 	if check(prompt[3:]) != first {
 		t.Fatal("shorter request with explicit default bits did not reuse cache")
@@ -97,8 +106,17 @@ func TestEmbedServerTurboQuantCUDA(t *testing.T) {
 	if err := model.EnableCUDA(); err != nil {
 		t.Fatal(err)
 	}
-	slot := &embedServerLMSlot{pkg: &PretrainedLMPackage{Model: model}, cachedBackendName: model.BackendName()}
-	defer slot.dropTurboQuantCache()
+	// Only the second alias generates. Closing the first alias must release
+	// the idle cache before destroying their shared CUDA context.
+	srv, err := NewEmbedServer(context.Background(), EmbedServerConfig{LMs: map[string]*PretrainedLMPackage{
+		"a": {Model: model, Tokenizer: &HFBPETokenizer{}},
+		"b": {Model: model, Tokenizer: &HFBPETokenizer{}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	slot := srv.lms["b"]
 	for _, bits := range []int{4, 8} {
 		opts := GenerateOptions{MaxNewTokens: 6, KVCacheMode: KVCacheModeTurboQuant, TurboQuantBits: bits}
 		var device *cudaKVCacheState
@@ -120,5 +138,8 @@ func TestEmbedServerTurboQuantCUDA(t *testing.T) {
 				t.Fatalf("TQ%d: got %v want %v", bits, got, want)
 			}
 		}
+	}
+	if err := srv.Close(); err != nil || slot.tqCache != nil || !srv.lms["a"].closed {
+		t.Fatalf("failed to release shared CUDA cache: %v", err)
 	}
 }
