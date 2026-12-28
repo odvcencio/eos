@@ -340,77 +340,106 @@ func TestDecoderKudaTurboQuantMixed4(t *testing.T) {
 			d := makeSyntheticDecoder(t, cfg, "q4", 64, 42)
 			defer d.Close()
 			t.Setenv("EOS_KUDA_TQ_MSE", "0")
-			const capacity = 16
-			for _, bits := range []int{4, 8} {
-				c, err := d.newTurboQuantKVCache(capacity, bits, 42, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer c.Close()
-				heads := cfg.NumHiddenLayers * cfg.NumKeyValueHeads
-				size := capacity * heads * (dim*bits/4 + 8)
-				if bits == 4 {
-					size += heads * 5 * dim * 4
-				}
-				if (c.TurboQuantPrefixTokens() == 4) != (bits == 4) {
-					t.Fatalf("bits=%d prefix=%d", bits, c.TurboQuantPrefixTokens())
-				}
-				if !c.TurboQuantMSEKeys() || c.StorageBytes() != uint64(size) || (c.tqPrefixK != 0) != (bits == 4) || (c.tqPrefixV != 0) != (bits == 4) {
-					t.Fatalf("bits=%d cache=%d want=%d", bits, c.StorageBytes(), size)
-				}
-				// Import more than the protected prefix. Destroying only the first
-				// four packed records must not change a single mixed4 output. The
-				// same perturbation must still affect ordinary 8-bit attention.
-				key, val := kudaValues(6*c.kvDim, 5), kudaValues(6*c.kvDim, 13)
-				run := func(poison bool) []float32 {
-					c.Reset()
-					for layer := range cfg.NumHiddenLayers {
-						if err := c.UploadLayerKV(layer, key, val, 6); err != nil {
-							t.Fatal(err)
-						}
-						if poison {
-							stride := c.kMSEStride * cfg.NumKeyValueHeads
-							offset := uint64(layer * capacity * stride)
-							for _, buf := range []uint64{c.tqKMSE, c.tqVPacked} {
-								if err := d.kernels.CopyF32(buf+offset, make([]float32, stride)); err != nil {
-									t.Fatal(err)
-								}
-							}
-						}
+			for _, capacity := range []int{16, 88} {
+				for _, bits := range []int{4, 8} {
+					c, err := d.newTurboQuantKVCache(capacity, bits, 42, nil)
+					if err != nil {
+						t.Fatal(err)
 					}
-					var out []float32
-					for _, count := range []int{1, 3, 1} {
-						// Poison the scratch slot before each call. A one-token update
-						// replaces it and a multi-token chunk must ignore it.
-						if bits == 4 && poison {
-							for layer := range cfg.NumHiddenLayers {
-								k, v, _ := c.tqCorrection(layer)
-								for _, buf := range []uint64{k, v} {
-									if err := d.kernels.CopyF32(buf+uint64(4*c.kvDim*2), make([]float32, c.kvDim/2)); err != nil {
+					defer c.Close()
+					heads := cfg.NumHiddenLayers * cfg.NumKeyValueHeads
+					size := capacity * heads * (dim*bits/4 + 8)
+					slots := 0
+					if bits == 4 {
+						slots = min(capacity, 36)
+						size += heads * slots * dim * 4
+					}
+					if c.TurboQuantPrefixTokens() != min(4, slots) || c.TurboQuantRecentTokens() != min(32, slots) {
+						t.Fatalf("bits=%d prefix=%d tail=%d", bits, c.TurboQuantPrefixTokens(), c.TurboQuantRecentTokens())
+					}
+					if !c.TurboQuantMSEKeys() || c.StorageBytes() != uint64(size) || (c.tqPrefixK != 0) != (bits == 4) || (c.tqPrefixV != 0) != (bits == 4) {
+						t.Fatalf("bits=%d capacity=%d cache=%d want=%d", bits, capacity, c.StorageBytes(), size)
+					}
+					// The long import fills the ring and overwrites old entries. The next chunk crosses
+					// the boundary at position 68. Reset and import must replace stale data.
+					initial := 10
+					if capacity > 36 {
+						initial = 66
+					}
+					key, val := kudaValues(initial*c.kvDim, 5), kudaValues(initial*c.kvDim, 13)
+					run := func(corrupt string) []float32 {
+						c.Reset()
+						for layer := range cfg.NumHiddenLayers {
+							if err := c.UploadLayerKV(layer, key, val, initial); err != nil {
+								t.Fatal(err)
+							}
+							// Poison packed codes alone, leaving norms and FP16 entries intact.
+							first, n := 0, 0
+							switch corrupt {
+							case "prefix":
+								n = 4
+							case "tail":
+								first, n = initial-5, 5
+							case "old":
+								first, n = 4, 12
+							}
+							if n != 0 {
+								stride := c.kMSEStride * cfg.NumKeyValueHeads
+								offset := uint64((layer*capacity + first) * stride)
+								for _, buf := range []uint64{c.tqKMSE, c.tqVPacked} {
+									if err := d.kernels.CopyF32(buf+offset, make([]float32, n*stride/4)); err != nil {
 										t.Fatal(err)
 									}
 								}
 							}
 						}
-						logits, _, err := d.ForwardEmbeddings(kudaValues(count*cfg.HiddenSize, 7), c, true)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if len(logits) != cfg.VocabSize {
-							t.Fatal("no logits")
-						}
-						for _, v := range logits {
-							if math.IsInf(float64(v), 0) || math.IsNaN(float64(v)) {
-								t.Fatal("non-finite logit")
+						var out []float32
+						pos := initial
+						for _, count := range []int{1, 3, 1} {
+							// Poison the destination, including both sides of a wrap. A
+							// correct single-token or chunk append replaces all those entries.
+							if corrupt == "destinations" {
+								for layer := range cfg.NumHiddenLayers {
+									k, v, _ := c.tqCorrection(layer)
+									for at := pos; at < pos+count; at++ {
+										offset := uint64((4 + (at-4)%32) * c.kvDim * 2)
+										for _, buf := range []uint64{k, v} {
+											if err := d.kernels.CopyF32(buf+offset, make([]float32, c.kvDim/2)); err != nil {
+												t.Fatal(err)
+											}
+										}
+									}
+								}
 							}
+							logits, _, err := d.ForwardEmbeddings(kudaValues(count*cfg.HiddenSize, 7), c, true)
+							if err != nil {
+								t.Fatal(err)
+							}
+							if len(logits) != cfg.VocabSize {
+								t.Fatal("no logits")
+							}
+							for _, v := range logits {
+								if math.IsInf(float64(v), 0) || math.IsNaN(float64(v)) {
+									t.Fatal("non-finite logit")
+								}
+							}
+							out = append(out, logits...)
+							pos += count
 						}
-						out = append(out, logits...)
+						return out
 					}
-					return out
-				}
-				base, changed := run(false), run(true)
-				if slices.Equal(base, changed) != (bits == 4) {
-					t.Fatalf("packed prefix read at wrong width, bits=%d", bits)
+					base := run("")
+					for _, where := range []string{"prefix", "tail"} {
+						if slices.Equal(base, run(where)) != (bits == 4) {
+							t.Fatalf("packed %s read at wrong width, bits=%d capacity=%d", where, bits, capacity)
+						}
+					}
+					if bits == 4 && !slices.Equal(base, run("destinations")) {
+						t.Fatal("stale FP16 entry after append")
+					}
+					if capacity > 36 && slices.Equal(base, run("old")) {
+						t.Fatal("middle context not read from packed storage")
+					}
 				}
 			}
 		})

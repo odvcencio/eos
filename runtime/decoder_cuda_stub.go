@@ -10,6 +10,7 @@ type cudaKVCacheState struct{}
 
 func (*cudaKVCacheState) mseKeys() bool     { return false }
 func (*cudaKVCacheState) prefixTokens() int { return 0 }
+func (*cudaKVCacheState) recentTokens() int { return 0 }
 
 // EnableCUDA returns an error when built without linux && cgo CUDA support.
 func (m *DecoderModel) EnableCUDA() error {

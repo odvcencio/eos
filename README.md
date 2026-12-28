@@ -302,13 +302,19 @@ cache. Later chunks and decode read the packed cache. With
 Layers without usable scales and 8-bit caches keep ordinary MSE behavior.
 Check your own prompts against a dense cache before enabling this option.
 
-For 4-bit caches, `EOS_KUDA_TQ_MSE=mixed4` adds FP16 copies of the
-first four keys and values and one scratch slot for the current
-single-token decode. It applies the same balancing when scales are
-available. Other positions still use packed 4-bit codes. Each logical
-layer needs `20 × head_dim` extra bytes per KV head, independent of
-context length. For a 128-channel head at 512 tokens, that adds 2,560
-bytes to a 69,632-byte cache. Eight-bit caches skip the FP16 copies.
+For 4-bit caches, `EOS_KUDA_TQ_MSE=mixed4` keeps FP16 copies of the first
+four keys and values and the 32 most recent positions. It applies the
+same balancing when scales are available. Kuda uses the packed codes
+between those two ranges. The circular buffer holds the tail at the
+end of each appended chunk. Causal and sliding-window limits still
+apply to every query. Different chunk sizes can change rounding and
+which positions use FP16.
+
+Each logical layer allocates `4 × min(capacity, 36) × head_dim` extra
+bytes per KV head. A 128-channel head with room for 512 tokens uses
+18,432 extra bytes alongside 69,632 bytes of packed data and norms.
+At short capacities the extra copies can outweigh the savings of
+4-bit packing. Eight-bit caches skip the FP16 copies.
 
 During mixed4 decode, Kuda uses 512 threads at 256 visible tokens and
 1,024 threads at 512 visible tokens. Shorter histories use 256 threads.
@@ -377,6 +383,15 @@ life of the loaded model. With `EOS_KUDA=all`, Max can also submit the
 packed Q4 vocabulary projection for a single token. Look for
 `kuda_q4_matvec`. Max keeps its existing input rounding and checks for
 non-finite logits.
+
+With `EOS_KUDA=all`, Max also uses Kuda for the TQ3 gate/up and down
+projections during recurrent decode. The kernels read the packed expert
+bank directly. Both compact byte norms and FP32 norms work. The server
+reports `kuda_tq3_gate` and `kuda_tq3_down` after submitting the respective
+kernels. Mapped host banks use aligned vector reads through shared memory
+and report `kuda_tq3_staged`. Partial tiles, incompatible layouts and
+hot-cache hits keep their existing CUDA paths. Activation, rotation and
+multi-token prefill remain separate operations.
 
 For Mini, `eos moe generate` and `eos moe bench` size the attention cache from the prompt and `--max-tokens`, up to the existing layer limits. For a shared server, set `--max-length` to the longest combined prompt and completion you intend to serve. A smaller limit can truncate long prompts. In CUDA JSON reports, `vram_stats.resident_looped_kv_bytes` is part of `vram_stats.total_device_buffer_bytes`. Both counters exclude driver and allocator overhead.
 

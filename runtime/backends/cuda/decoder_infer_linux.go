@@ -4201,10 +4201,10 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	totalHeads := c.logicalLayers * c.numKVHeads
 	var prefixBytes int
 	if mse && d.kudaTQMixed4 && bits == 4 {
-		if totalHeads > math.MaxInt/tqPrefixBytes(c.headDim) {
+		if totalHeads > math.MaxInt/c.tqSideBytes() {
 			return fmt.Errorf("CUDA TurboQuant prefix buffer too large")
 		}
-		prefixBytes = totalHeads * tqPrefixBytes(c.headDim)
+		prefixBytes = totalHeads * c.tqSideBytes()
 	}
 	rotElems := totalHeads * 3 * c.headDim
 	kPermHost := make([]int16, rotElems)

@@ -17,11 +17,16 @@ var kudaTurboQuantMSEPTX []byte
 //go:embed kuda_turboquant_mixed4.ptx.gz
 var kudaTurboQuantMixedPTX []byte
 
-const tqPrefixTokens = 4
+const (
+	tqPrefixTokens = 4
+	tqRecentTokens = 32
+)
 
-// Each logical KV head owns four prefix slots and one decode slot.
-// Keys and values each use this many bytes for normalized FP16 vectors.
-func tqPrefixBytes(dim int) int { return (tqPrefixTokens + 1) * dim * 2 }
+// The first four positions have fixed slots. Later positions use
+// (position - 4) modulo 32, so short caches need no unused slots.
+func (c *FastDecoderKVCache) tqSideBytes() int {
+	return min(c.maxSeqLen, tqPrefixTokens+tqRecentTokens) * c.headDim * 2
+}
 
 const (
 	kdTQAppend = iota
@@ -97,14 +102,24 @@ func (c *FastDecoderKVCache) TurboQuantMSEKeys() bool {
 }
 
 // TurboQuantPrefixTokens reports the persistent FP16 prefix capacity.
-// The fifth slot is temporary workspace, not another cached position.
 func (c *FastDecoderKVCache) TurboQuantPrefixTokens() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.tqPrefixK == 0 {
 		return 0
 	}
-	return tqPrefixTokens
+	return min(tqPrefixTokens, c.maxSeqLen)
+}
+
+// TurboQuantRecentTokens reports the width of the FP16 tail. It may
+// overlap the prefix until the cache holds 36 positions.
+func (c *FastDecoderKVCache) TurboQuantRecentTokens() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tqPrefixK == 0 {
+		return 0
+	}
+	return min(c.maxSeqLen, tqRecentTokens)
 }
 
 // tqPairGains balances the RMSNorm scales of each half-split RoPE pair.
@@ -140,7 +155,7 @@ func (c *FastDecoderKVCache) tqCorrection(layer int) (signs, residual, matrix ui
 			// Mixed4 uses the otherwise empty sign and residual arguments.
 			// Repeated physical layers share gains, never cached tokens.
 			if c.tqPrefixK != 0 {
-				off := uint64(layer * c.numKVHeads * tqPrefixBytes(c.headDim))
+				off := uint64(layer * c.numKVHeads * c.tqSideBytes())
 				return c.tqPrefixK + off, c.tqPrefixV + off, gain
 			}
 			return 0, 0, gain
