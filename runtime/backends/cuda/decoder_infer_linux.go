@@ -5880,31 +5880,39 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm1W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
 			return nil, nil, err
 		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wq, layer.bq, d.dQ, T, d.qDim, hidden); err != nil {
+		if grouped, err := d.projectKudaQ4Group(stream, T,
+			kudaWideOutput{&layer.wq, d.qDim, layer.bq, d.dQ},
+			kudaWideOutput{&layer.wk, d.kvDim, layer.bk, d.dK},
+			kudaWideOutput{&layer.wv, d.kvDim, layer.bv, d.dV},
+		); err != nil {
 			return nil, nil, err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dQ, ad.layers[physIdx].qProj, ad.scale, T, d.qDim, hidden); err != nil {
+		} else if !grouped {
+			if err := d.linearProject(stream, d.dXNorm, layer.wq, layer.bq, d.dQ, T, d.qDim, hidden); err != nil {
 				return nil, nil, err
 			}
-		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wk, layer.bk, d.dK, T, d.kvDim, hidden); err != nil {
-			return nil, nil, err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dK, ad.layers[physIdx].kProj, ad.scale, T, d.kvDim, hidden); err != nil {
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dQ, ad.layers[physIdx].qProj, ad.scale, T, d.qDim, hidden); err != nil {
+					return nil, nil, err
+				}
+			}
+			if err := d.linearProject(stream, d.dXNorm, layer.wk, layer.bk, d.dK, T, d.kvDim, hidden); err != nil {
 				return nil, nil, err
 			}
-		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wv, layer.bv, d.dV, T, d.kvDim, hidden); err != nil {
-			return nil, nil, err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dV, ad.layers[physIdx].vProj, ad.scale, T, d.kvDim, hidden); err != nil {
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dK, ad.layers[physIdx].kProj, ad.scale, T, d.kvDim, hidden); err != nil {
+					return nil, nil, err
+				}
+			}
+			if err := d.linearProject(stream, d.dXNorm, layer.wv, layer.bv, d.dV, T, d.kvDim, hidden); err != nil {
 				return nil, nil, err
+			}
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dV, ad.layers[physIdx].vProj, ad.scale, T, d.kvDim, hidden); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 
@@ -6132,22 +6140,29 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm2W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
 			return nil, nil, err
 		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wGate, 0, d.dGate, T, inter, hidden); err != nil {
+		if grouped, err := d.projectKudaQ4Group(stream, T,
+			kudaWideOutput{&layer.wGate, inter, 0, d.dGate},
+			kudaWideOutput{&layer.wUp, inter, 0, d.dUp},
+		); err != nil {
 			return nil, nil, err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dGate, ad.layers[physIdx].gateProj, ad.scale, T, inter, hidden); err != nil {
+		} else if !grouped {
+			if err := d.linearProject(stream, d.dXNorm, layer.wGate, 0, d.dGate, T, inter, hidden); err != nil {
 				return nil, nil, err
 			}
-		}
-		if err := d.linearProject(stream, d.dXNorm, layer.wUp, 0, d.dUp, T, inter, hidden); err != nil {
-			return nil, nil, err
-		}
-		for i := range d.activeLoRAs {
-			ad := &d.activeLoRAs[i]
-			if err := d.applyLoRAGPU(stream, d.dXNorm, d.dUp, ad.layers[physIdx].upProj, ad.scale, T, inter, hidden); err != nil {
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dGate, ad.layers[physIdx].gateProj, ad.scale, T, inter, hidden); err != nil {
+					return nil, nil, err
+				}
+			}
+			if err := d.linearProject(stream, d.dXNorm, layer.wUp, 0, d.dUp, T, inter, hidden); err != nil {
 				return nil, nil, err
+			}
+			for i := range d.activeLoRAs {
+				ad := &d.activeLoRAs[i]
+				if err := d.applyLoRAGPU(stream, d.dXNorm, d.dUp, ad.layers[physIdx].upProj, ad.scale, T, inter, hidden); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 		if err := d.kernels.SwiGLUFwd(stream, d.dGate, d.dUp, d.dGate, T, inter, inter, false); err != nil {

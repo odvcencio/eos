@@ -129,7 +129,7 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 // Only regeneration downloads Kuda. Check the digest of each standalone
 // program before compiling it and embed only the resulting PTX.
 func kudaSourceDir() (string, error) {
-	const module = "github.com/odvcencio/kuda@v0.13.1-0.20261228055758-8ad3b3053e6e"
+	const module = "github.com/odvcencio/kuda@v0.13.1-0.20261228060435-755dae9ad956"
 	cmd := exec.Command("go", "mod", "download", "-json", module)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stderr = os.Stderr
@@ -269,7 +269,7 @@ func generate(check bool) error {
 	outputs = append(outputs, out)
 	// Tensor Core instructions need SM 8.0. Keep them separate so older
 	// devices can still load the SM 7.5 attention and Q8 modules.
-	const quant = "ba0c16e4dcf6f68d6f4dd293ca7d18abef1bffd06b2795a83072ec4bfe4bb431"
+	const quant = "ffbf1ae4d54fc8355b607c6ce993d91857e58f02f290683fefbda8fc7f997b1f"
 	for _, gen := range []struct {
 		name, script, digest string
 		args                 []string

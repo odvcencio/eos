@@ -16,7 +16,8 @@ var kudaRowsPTX []byte
 
 const (
 	kdQ4Base   = kdTQBase + kdTQCount
-	kdRowsBase = kdQ4Base + kdMV + 1
+	kdQ4Multi  = kdMV + 1
+	kdRowsBase = kdQ4Base + kdQ4Multi + 1
 	kdRowsQ4   = 0
 	kdRowsQ8   = 3
 	kdRowsF32  = 6
@@ -27,6 +28,40 @@ const (
 func (d *FastDecoderCUDA) canKudaQ4Wide(w fastDecoderWeightGPU, x, bias, out uint64) bool {
 	return d.kudaQ4 != nil && w.kudaQ4Weight() && w.rows >= 1024 &&
 		x != 0 && out != 0 && (x|w.dataPtr)&15 == 0 && (bias|out)&3 == 0
+}
+
+type kudaWideOutput struct {
+	w         *fastDecoderWeightGPU
+	rows      int
+	bias, out uint64
+}
+
+// Project one normalized input to Q/K/V or gate/up. Validate the entire
+// group before launching so an ineligible projection can fall back safely.
+func (d *FastDecoderCUDA) projectKudaQ4Group(stream uintptr, tokens int, projections ...kudaWideOutput) (bool, error) {
+	if d.kudaQ4 == nil || tokens != 1 || len(d.activeLoRAs) != 0 || len(projections) < 2 || len(projections) > 3 {
+		return false, nil
+	}
+	total := 0
+	for _, p := range projections {
+		if p.w.rows != p.rows || p.w.cols != d.cfg.HiddenSize || !d.canKudaQ4Wide(*p.w, d.dXNorm, p.bias, p.out) || p.rows > math.MaxInt32-total {
+			return false, nil
+		}
+		total += p.rows
+	}
+	a, b := projections[0], projections[1]
+	var c kudaWideOutput
+	var w, s uint64
+	if len(projections) == 3 {
+		c = projections[2]
+		w, s = c.w.dataPtr, c.w.scalesPtr
+	}
+	return true, d.launchKuda(stream, d.kudaQ4, kdQ4Multi, uint32((total+3)/4), 128, []fastTypedArg{
+		fastPtrArg(a.w.dataPtr), fastPtrArg(a.w.scalesPtr), fastPtrArg(d.dXNorm), fastPtrArg(a.bias),
+		fastPtrArg(a.out), fastIntArg(a.rows), fastIntArg(d.cfg.HiddenSize),
+		fastPtrArg(b.w.dataPtr), fastPtrArg(b.w.scalesPtr), fastPtrArg(b.bias), fastPtrArg(b.out), fastIntArg(b.rows),
+		fastPtrArg(w), fastPtrArg(s), fastPtrArg(c.bias), fastPtrArg(c.out), fastIntArg(c.rows),
+	})
 }
 
 // Both paths consume even and odd byte lanes, activation scales and

@@ -78,8 +78,8 @@ func (d *FastDecoderCUDA) loadKudaDecoder() error {
 		return err
 	}
 	if len(d.layers) > 0 && d.layers[0].wq.format == "q4" {
-		if err := load(&d.kudaQ4, kudaQ4PTX, "Q4 DP4A",
-			"kd_q4_quant", "kd_q4_add_norm", "kd_q4_dp4a", "kd_q4_qkv_dp4a", "kd_q4_gate_dp4a", "kd_q4_mv32"); err != nil {
+		if err := load(&d.kudaQ4, kudaQ4PTX, "Q4",
+			"kd_q4_quant", "kd_q4_add_norm", "kd_q4_dp4a", "kd_q4_qkv_dp4a", "kd_q4_gate_dp4a", "kd_q4_mv32", "kd_q4_multi32"); err != nil {
 			return err
 		}
 	}
