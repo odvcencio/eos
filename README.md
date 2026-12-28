@@ -199,7 +199,7 @@ Add `weight_bytes`, `scratch_bytes` and `workspace_bytes` to count the retained 
 
 ```sh
 EOS_KUDA=all eos generate-lm --backend cuda --model model-q4.mll --prompt "The capital of France is"
-EOS_KUDA=all eos serve --lm-backend cuda --lm local=model-q4.mll --listen 127.0.0.1:8080
+EOS_KUDA=all eos serve --lm-backend cuda --lm local=model-q8.mll --listen 127.0.0.1:8080
 ```
 
 On Linux with the CUDA-enabled CGo decoder, `EOS_KUDA=all` loads Kuda
@@ -216,15 +216,25 @@ value to the current cache position. The next kernel reads that layer's
 history, respecting its sliding window. Both kernels read the position
 on the GPU so graph replay can advance without rebuilding the graph.
 
-During prompt prefill, Kuda shares each key and value load across up to
-four adjacent queries of the same head. Each query sees only its own
-causal history, including when the prompt arrives in chunks. This path
-uses the existing dense cache and needs no extra score buffer.
+During prompt prefill, one kernel applies optional query and key
+normalization and rotary embeddings, then writes the whole chunk to the
+dense cache at the current offset. Kuda shares each key and value load
+across up to four adjacent queries of the same head. Each query sees
+only its own causal history. This path needs no extra score buffer.
 
-The Kuda attention kernels require a dense cache and an NVIDIA GPU with
-compute capability 7.5 or higher. CUDA still handles prefill projections
-and cache writes, Q8 projections and fused Q8 activation quantization.
-Unsupported attention shapes and TurboQuant caches also stay on CUDA.
+Kuda also reads signed Q8 weights in groups of 64. It supports separate
+and fused projections with FP32 activations. When the decoder selects
+integer dot products (DP4A), Kuda quantizes activations on the GPU and
+can combine this step with the residual addition and RMS normalization.
+
+Use an NVIDIA GPU with compute capability 7.5 or higher. On 8.0 or
+higher, prompts of at least 16 tokens can use Kuda Tensor Core
+projections for Q4, Q8 and FP32 weights. They convert operands to FP16
+in the kernel and accumulate in FP32. The input width must be a multiple
+of 64 and the output width a multiple of 16. Set `EOS_DEC_NO_TC_PREFILL=1`
+to disable Tensor Core prefill in both modes. Unsupported projections
+use the existing CUDA path. TurboQuant caches and unsupported attention
+shapes keep their CUDA cache and attention kernels.
 
 Compare generated tokens and latency with `EOS_KUDA=0` on your device.
 Kuda Q4 projections use FP32 activations, so tokens can differ from CUDA
