@@ -14,6 +14,13 @@ var kudaTurboQuantPTX []byte
 //go:embed kuda_turboquant_mse.ptx.gz
 var kudaTurboQuantMSEPTX []byte
 
+//go:embed kuda_turboquant_mixed4.ptx.gz
+var kudaTurboQuantMixedPTX []byte
+
+// Each logical KV head owns four prefix slots and one decode slot.
+// Keys and values each use this many bytes for normalized FP16 vectors.
+func tqPrefixBytes(dim int) int { return 5 * dim * 2 }
+
 const (
 	kdTQAppend = iota
 	kdTQQuery
@@ -33,6 +40,25 @@ func (c FastDecoderConfig) kudaTurboQuant(capacity int) bool {
 		capacity <= math.MaxUint32/c.NumAttentionHeads/c.HeadDim
 }
 
+// One block processes a query head. Only the mixed4 module reserves
+// enough partial softmax and value storage for more than eight warps.
+func (c *FastDecoderKVCache) tqDecodeThreads(length, window int) uint32 {
+	if c.tqPrefixK == 0 {
+		return 256
+	}
+	if window > 0 {
+		length = min(length, window)
+	}
+	switch {
+	case length >= 512:
+		return 1024
+	case length >= 256:
+		return 512
+	default:
+		return 256
+	}
+}
+
 func (d *FastDecoderCUDA) loadKudaTurboQuant() error {
 	if d.kudaTQ != nil {
 		return nil
@@ -40,6 +66,9 @@ func (d *FastDecoderCUDA) loadKudaTurboQuant() error {
 	packed, prefix := kudaTurboQuantPTX, "kd_tq_"
 	if d.kudaTQMSE {
 		packed, prefix = kudaTurboQuantMSEPTX, "kd_tq_mse_"
+		if d.kudaTQMixed4 {
+			packed = kudaTurboQuantMixedPTX
+		}
 	}
 	ptx, err := decompressPTX(packed)
 	if err != nil {
@@ -94,7 +123,14 @@ func (c *FastDecoderKVCache) tqCorrection(layer int) (signs, residual, matrix ui
 	if c.kSignStride == 0 {
 		if c.tqBits == 4 && c.parent.kudaTQBalanced {
 			physical := c.parent.cfg.LogicalPhysicalLayer(layer)
-			return 0, 0, c.parent.layers[physical].tqGain
+			gain := c.parent.layers[physical].tqGain
+			// Mixed4 uses the otherwise empty sign and residual arguments.
+			// Repeated physical layers share gains, never cached tokens.
+			if c.tqPrefixK != 0 {
+				off := uint64(layer * c.numKVHeads * tqPrefixBytes(c.headDim))
+				return c.tqPrefixK + off, c.tqPrefixV + off, gain
+			}
+			return 0, 0, gain
 		}
 		return 0, 0, 0
 	}

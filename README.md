@@ -302,6 +302,20 @@ cache. Later chunks and decode read the packed cache. With
 Layers without usable scales and 8-bit caches keep ordinary MSE behavior.
 Check your own prompts against a dense cache before enabling this option.
 
+For 4-bit caches, `EOS_KUDA_TQ_MSE=mixed4` adds FP16 copies of the
+first four keys and values and one scratch slot for the current
+single-token decode. It applies the same balancing when scales are
+available. Other positions still use packed 4-bit codes. Each logical
+layer needs `20 × head_dim` extra bytes per KV head, independent of
+context length. For a 128-channel head at 512 tokens, that adds 2,560
+bytes to a 69,632-byte cache. Eight-bit caches skip the FP16 copies.
+
+During mixed4 decode, Kuda uses 512 threads at 256 visible tokens and
+1,024 threads at 512 visible tokens. Shorter histories use 256 threads.
+The visible length respects the sliding window. The wider reduction
+can change floating-point rounding. Compare with a dense cache before
+enabling this mode for your model.
+
 For CUDA serving, include `"kv_mode":"turboquant","kv_bits":4` or
 `"kv_mode":"turboquant","kv_bits":8` in a completion or chat request.
 Eos allocates the compressed cache directly. Between requests, each
@@ -359,7 +373,10 @@ The `kuda_expert_sum` statistic records this path. Mini can also fuse the
 reduction with convolution and report `kuda_expert_mix` instead. After
 a completion, check `GET /v1/info` under `lms[].expert_stats` to see which
 Kuda kernels the CUDA backend submitted. These flags accumulate over the
-life of the loaded model.
+life of the loaded model. With `EOS_KUDA=all`, Max can also submit the
+packed Q4 vocabulary projection for a single token. Look for
+`kuda_q4_matvec`. Max keeps its existing input rounding and checks for
+non-finite logits.
 
 For Mini, `eos moe generate` and `eos moe bench` size the attention cache from the prompt and `--max-tokens`, up to the existing layer limits. For a shared server, set `--max-length` to the longest combined prompt and completion you intend to serve. A smaller limit can truncate long prompts. In CUDA JSON reports, `vram_stats.resident_looped_kv_bytes` is part of `vram_stats.total_device_buffer_bytes`. Both counters exclude driver and allocator overhead.
 

@@ -309,6 +309,111 @@ func TestDecoderKudaTurboQuantBalanced(t *testing.T) {
 	}
 }
 
+func TestKudaTurboQuantMixedBlocks(t *testing.T) {
+	c := FastDecoderKVCache{}
+	if c.tqDecodeThreads(2048, 0) != 256 {
+		t.Fatal("ordinary module cannot launch wide blocks")
+	}
+	c.tqPrefixK = 1
+	for _, tc := range []struct {
+		length, window int
+		want           uint32
+	}{
+		{255, 0, 256}, {256, 0, 512}, {511, 0, 512}, {512, 0, 1024}, {8192, 128, 256}, {8192, 384, 512}, {8192, 1024, 1024},
+	} {
+		if got := c.tqDecodeThreads(tc.length, tc.window); got != tc.want {
+			t.Fatalf("length=%d window=%d threads=%d, want %d", tc.length, tc.window, got, tc.want)
+		}
+	}
+}
+
+func TestDecoderKudaTurboQuantMixed4(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "turboquant")
+	for _, dim := range []int{64, 128} {
+		t.Run(fmt.Sprintf("D%d", dim), func(t *testing.T) {
+			cfg := FastDecoderConfig{VocabSize: 256, HiddenSize: 4 * dim, IntermediateSize: 8 * dim, NumHiddenLayers: 2,
+				NumAttentionHeads: 4, NumKeyValueHeads: 2, HeadDim: dim, MaxPositionEmbeddings: 128, RMSNormEps: 1e-6, RopeTheta: 1e6}
+			t.Setenv("EOS_KUDA_TQ_MSE", "mixed4")
+			d := makeSyntheticDecoder(t, cfg, "q4", 64, 42)
+			defer d.Close()
+			t.Setenv("EOS_KUDA_TQ_MSE", "0")
+			const capacity = 16
+			for _, bits := range []int{4, 8} {
+				c, err := d.newTurboQuantKVCache(capacity, bits, 42, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				heads := cfg.NumHiddenLayers * cfg.NumKeyValueHeads
+				size := capacity * heads * (dim*bits/4 + 8)
+				if bits == 4 {
+					size += heads * 5 * dim * 4
+				}
+				if !c.TurboQuantMSEKeys() || c.StorageBytes() != uint64(size) || (c.tqPrefixK != 0) != (bits == 4) || (c.tqPrefixV != 0) != (bits == 4) {
+					t.Fatalf("bits=%d cache=%d want=%d", bits, c.StorageBytes(), size)
+				}
+				// Import more than the protected prefix. Destroying only the first
+				// four packed records must not change a single mixed4 output. The
+				// same perturbation must still affect ordinary 8-bit attention.
+				key, val := kudaValues(6*c.kvDim, 5), kudaValues(6*c.kvDim, 13)
+				run := func(poison bool) []float32 {
+					c.Reset()
+					for layer := range cfg.NumHiddenLayers {
+						if err := c.UploadLayerKV(layer, key, val, 6); err != nil {
+							t.Fatal(err)
+						}
+						if poison {
+							stride := c.kMSEStride * cfg.NumKeyValueHeads
+							offset := uint64(layer * capacity * stride)
+							for _, buf := range []uint64{c.tqKMSE, c.tqVPacked} {
+								if err := d.kernels.CopyF32(buf+offset, make([]float32, stride)); err != nil {
+									t.Fatal(err)
+								}
+							}
+						}
+					}
+					var out []float32
+					for _, count := range []int{1, 3, 1} {
+						// Poison the scratch slot before each call. A one-token update
+						// replaces it and a multi-token chunk must ignore it.
+						if bits == 4 && poison {
+							for layer := range cfg.NumHiddenLayers {
+								k, v, _ := c.tqCorrection(layer)
+								for _, buf := range []uint64{k, v} {
+									if err := d.kernels.CopyF32(buf+uint64(4*c.kvDim*2), make([]float32, c.kvDim/2)); err != nil {
+										t.Fatal(err)
+									}
+								}
+							}
+						}
+						logits, _, err := d.ForwardEmbeddings(kudaValues(count*cfg.HiddenSize, 7), c, true)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if len(logits) != cfg.VocabSize {
+							t.Fatal("no logits")
+						}
+						for _, v := range logits {
+							if math.IsInf(float64(v), 0) || math.IsNaN(float64(v)) {
+								t.Fatal("non-finite logit")
+							}
+						}
+						out = append(out, logits...)
+					}
+					return out
+				}
+				base, changed := run(false), run(true)
+				if slices.Equal(base, changed) != (bits == 4) {
+					t.Fatalf("packed prefix read at wrong width, bits=%d", bits)
+				}
+			}
+		})
+	}
+}
+
 func TestDecoderKudaTurboQuantMSE(t *testing.T) {
 	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
 		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
