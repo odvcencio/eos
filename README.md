@@ -391,7 +391,9 @@ other weights, working buffers and KV cache. Reduce the budget if loading
 runs out of VRAM. The default of zero keeps paging disabled. With paging,
 the CPU reads route IDs once per layer and loads missing weights. Eos uses
 serial decode and disables graph capture. Prompt processing still runs
-the dense layers in blocks. Changing prompts can trigger many disk reads.
+the dense layers in blocks. Eos reads up to four distinct missing experts
+at once, within 8 MiB of staging space or one larger page. Changing
+prompts can still trigger many disk reads.
 
 Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
 `cache_hits`, `cache_misses` and `cache_evictions`. After a request,

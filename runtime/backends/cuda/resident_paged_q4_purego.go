@@ -34,6 +34,20 @@ func NewPagedQ4Experts(ctx context.Context, device, hidden, width, topK, layers,
 	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, backend.ExpertQ4, turboquant.QuantizerSpec{}, nil, 0, 0, 0, nil, p)
 }
 
+// EnablePagedQ4ReadAhead permits concurrent reads of different missing
+// experts in one token. Call this only with a concurrency-safe reader.
+// The host stages up to four pages within 8 MiB, or a single larger page.
+func (m *ResidentExperts) EnablePagedQ4ReadAhead() {
+	if m.paged == nil {
+		return
+	}
+	m.r.mu.Lock()
+	defer m.r.mu.Unlock()
+	if m.r.cache != nil {
+		m.r.cache.readAhead = true
+	}
+}
+
 func (m *ResidentExperts) initPagedQ4(available uintptr) error {
 	r, p := m.r, m.paged
 	page := int64(r.gateBytes + r.downBytes)

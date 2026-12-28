@@ -10,7 +10,9 @@ import (
 	"math"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"m31labs.dev/eos/runtime/backend"
@@ -121,6 +123,7 @@ func TestKudaQ4PagedCUDA(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer m.Close()
+				m.EnablePagedQ4ReadAhead()
 				if err := m.EnableRoutedDecodeGraph(); err == nil {
 					t.Fatal("paged route capture succeeded")
 				}
@@ -159,6 +162,77 @@ func TestKudaQ4PagedCUDA(t *testing.T) {
 					t.Fatalf("paged=%v slots=%d hits=%d misses=%d evictions=%d bytes=%d", s.KudaQ4Paged, s.CacheSlots, s.CacheHits, s.CacheMisses, s.CacheEvictions, s.ExpertBytesUploaded)
 				}
 			})
+		}
+	}
+}
+
+func TestKudaQ4PagedReadWindow(t *testing.T) {
+	cache := &routedQ4Cache{entries: make(map[expertKey]*list.Element), free: []int32{5, 4, 3, 2, 1, 0}, ids: 100}
+	r := &RoutedQ4{cache: cache, gateBytes: 2, downBytes: 1, gateUp: 8, down: 28}
+	m := &ResidentExperts{r: r, paged: &pagedQ4{}}
+	m.EnablePagedQ4ReadAhead()
+	defer func() {
+		r.cache = nil
+		m.EnablePagedQ4ReadAhead() // already closed
+	}()
+	var uploads []byte
+	var slots []int32
+	r.d.upload = func(dst uint64, src unsafe.Pointer, n uintptr) int32 {
+		if dst == cache.ids {
+			slots = slices.Clone(unsafe.Slice((*int32)(src), n/4))
+		} else if dst < r.down {
+			uploads = append(uploads, *(*byte)(src))
+		}
+		return 0
+	}
+	var reads [6]atomic.Int32
+	first := errors.New("first reader failed")
+	fail := true
+	secondDone := make(chan struct{})
+	read := func(layer, id int) (backend.Q4ExpertPage, error) {
+		reads[id].Add(1)
+		if fail {
+			switch id {
+			case 3:
+				select {
+				case <-secondDone:
+					return backend.Q4ExpertPage{}, first
+				case <-time.After(5 * time.Second):
+					return backend.Q4ExpertPage{}, errors.New("reads did not overlap")
+				}
+			case 1:
+				close(secondDone)
+				return backend.Q4ExpertPage{}, errors.New("second reader failed")
+			}
+		}
+		return backend.Q4ExpertPage{GateUp: []byte{byte(id), 0}, Down: []byte{0}}, nil
+	}
+	prepare := func() error {
+		pages := []backend.Q4ExpertPage{{Expert: 3}, {Expert: 1}, {Expert: 3}, {Expert: 0}, {Expert: 2}, {Expert: 5}, {Expert: 4}}
+		return r.preparePages(pages, read)
+	}
+	if err := prepare(); !errors.Is(err, first) {
+		t.Fatalf("want first route error, got %v", err)
+	}
+	if len(uploads) != 0 || len(cache.entries) != 0 || reads[5].Load() != 0 || reads[4].Load() != 0 {
+		t.Fatal("failed window published weights or read past its limit")
+	}
+	fail = false
+	for range 2 {
+		if err := prepare(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(uploads, []byte{3, 1, 0, 2, 5, 4}) || !slices.Equal(slots, []int32{0, 1, 0, 2, 3, 4, 5}) {
+		t.Fatalf("uploads %v slots %v", uploads, slots)
+	}
+	for i := range reads {
+		want := int32(1)
+		if i < 4 {
+			want++
+		}
+		if got := reads[i].Load(); got != want {
+			t.Fatalf("expert %d read %d times, want %d", i, got, want)
 		}
 	}
 }
