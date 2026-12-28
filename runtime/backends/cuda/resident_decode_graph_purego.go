@@ -54,6 +54,12 @@ func (r *RoutedQ4) graphDriver() (*routedDecodeGraphs, error) {
 	return g, nil
 }
 
+// Only serial decode starts a worker to service mapped Q4 page faults.
+// Batch and draft graphs cannot run with a paged expert bank.
+func (m *ResidentExperts) supportsBatchGraphsLocked() bool {
+	return m.paged == nil && m.r.decodeGraphs != nil
+}
+
 func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
 	r := m.r
 	r.mu.Lock()

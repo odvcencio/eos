@@ -114,7 +114,7 @@ func (s *deltaNetDecodeSession) VerifyResidentDraft(input, rotary []float32, emb
 	r := m.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if s.noDraft || r.decodeGraphs == nil || m.greedyReadout.down == 0 || m.prefillStack == nil || s.routed == nil {
+	if s.noDraft || !m.supportsBatchGraphsLocked() || m.greedyReadout.down == 0 || m.prefillStack == nil || s.routed == nil {
 		return nil, nil
 	}
 	if len(draft) < 1 || len(draft) > backend.RecurrentMoEMaxDraftTokens {
@@ -390,6 +390,10 @@ func (s *deltaNetDecodeSession) VerifyResidentDraftTree(input, rotary []float32,
 	m := s.model
 	r := m.r
 	r.mu.Lock()
+	if s.noDraft || !m.supportsBatchGraphsLocked() || m.greedyReadout.down == 0 || m.prefillStack == nil || s.routed == nil {
+		r.mu.Unlock()
+		return nil, nil
+	}
 	// Sparse-indexer models fall back safely to linear Branch-A verification until indexer tree replay is wired.
 	if s.indexed != nil && m.indexed != nil && m.indexed.sparseIndexer {
 		hidden := r.hidden
@@ -409,9 +413,6 @@ func (s *deltaNetDecodeSession) VerifyResidentDraftTree(input, rotary []float32,
 		return s.VerifyResidentDraft(input[:bStart*hidden], rotary[:bStart*rotWords], subPLE, tree.Tokens[1:bStart])
 	}
 	defer r.mu.Unlock()
-	if s.noDraft || r.decodeGraphs == nil || m.greedyReadout.down == 0 || m.prefillStack == nil || s.routed == nil {
-		return nil, nil
-	}
 	if tokens, err := s.validateResidentPrefill(input, rotary, embeddings); err != nil {
 		return nil, err
 	} else if tokens != n {

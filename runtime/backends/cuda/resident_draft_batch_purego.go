@@ -70,7 +70,7 @@ func (m *ResidentExperts) MaxDraftBatchTokens() int {
 
 func (m *ResidentExperts) maxDraftBatchTokensLocked() int {
 	r := m.r
-	if r.lib == 0 || r.decodeGraphs == nil || m.prefill == nil || m.prefillStack == nil || m.routedDecode == nil ||
+	if r.lib == 0 || !m.supportsBatchGraphsLocked() || m.prefill == nil || m.prefillStack == nil || m.routedDecode == nil ||
 		m.delta == nil || m.indexed == nil || m.residual == nil || m.greedyReadout.down == 0 ||
 		m.vocabWeights == 0 || m.prefill.tokens < 2 {
 		return 0

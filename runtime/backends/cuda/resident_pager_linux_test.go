@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"m31labs.dev/eos/runtime/backend"
 )
 
 func testQ4Pager(t *testing.T) (*ResidentExperts, *q4DecodePager) {
@@ -232,5 +234,45 @@ func TestKudaQ4PagerDeviceFailure(t *testing.T) {
 	p.start(m)
 	if err := finishQ4Pager(t, p, m, nil); err != nil {
 		t.Fatalf("stale device error on retry: %v", err)
+	}
+}
+
+func TestKudaQ4PagerSerialGraphs(t *testing.T) {
+	m, _ := testQ4Pager(t)
+	m.r.lib = 1
+	m.r.decodeGraphs = &routedDecodeGraphs{stream: 1}
+	m.prefill = &residentPrefill{tokens: 8, router: &residentPrefillRouter{}}
+	m.delta = &residentDeltaNet{tokens: 8}
+	m.residual = &residentResidualMix{tokens: 8}
+	m.indexed = &residentIndexedAttention{
+		tokens: 8, shape: indexedAttentionShape{heads: 1, width: 256},
+		intermediateWords: 8 * indexedAttentionDecodeSplits * (256 + 2),
+	}
+	m.shared = &residentSharedExpert{}
+	m.prefillStack = &residentPrefillStack{}
+	m.routedDecode = &residentRoutedDecode{}
+	m.greedyReadout.down, m.vocabWeights = 1, 1
+	if got := m.MaxResidentBatch(); got != 1 {
+		t.Fatalf("paged batch limit = %d, want 1", got)
+	}
+	if got := m.MaxDraftBatchTokens(); got != 0 {
+		t.Fatalf("paged draft capacity = %d, want 0", got)
+	}
+	if _, err := m.StepResidentBatch(make([]backend.RecurrentMoEBatchStepItem, 2)); err == nil || err.Error() != "CUDA resident batch decode is unavailable" {
+		t.Fatalf("paged batch should decline before checking inputs, got %v", err)
+	}
+	s := &deltaNetDecodeSession{model: m, routed: &residentRoutedDecodeState{}}
+	if got, err := s.VerifyResidentDraft(nil, nil, nil, []int32{1}); err != nil || got != nil {
+		t.Fatalf("paged draft = %v, %v, want fallback", got, err)
+	}
+	tree := backend.RecurrentMoEDraftTree{
+		Tokens: []int32{0, 1, 2}, Parents: []int32{-1, 0, 0}, Depths: []int32{0, 1, 1},
+	}
+	if got, err := s.VerifyResidentDraftTree(nil, nil, nil, tree); err != nil || got != nil {
+		t.Fatalf("paged tree = %v, %v, want fallback", got, err)
+	}
+	m.paged = nil
+	if batch, draft := m.MaxResidentBatch(), m.MaxDraftBatchTokens(); batch != 8 || draft != 8 {
+		t.Fatalf("resident limits = %d, %d, want 8, 8", batch, draft)
 	}
 }
