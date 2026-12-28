@@ -548,13 +548,14 @@ func runServe(args []string) error {
 	if *recurrentMoEDecodeGraph && (*recurrentMoECache == "" || !isRecurrentMoEGPUStage(*recurrentMoERouterDecode)) {
 		return fmt.Errorf("--recurrent-moe-decode-graph requires --recurrent-moe-cache and --recurrent-moe-router-decode gpu/cuda/metal/vulkan")
 	}
-	if *recurrentMoEDeviceReadout && (!*recurrentMoEDecodeGraph || !isRecurrentMoEGPUStage(*recurrentMoEHead)) {
+	pagedQ4 := *recurrentMoEQ4Cache > 0
+	if *recurrentMoEDeviceReadout && !pagedQ4 && (!*recurrentMoEDecodeGraph || !isRecurrentMoEGPUStage(*recurrentMoEHead)) {
 		return fmt.Errorf("--recurrent-moe-device-readout requires --recurrent-moe-decode-graph and --recurrent-moe-vocab-head gpu/cuda/metal/vulkan")
 	}
 	if *recurrentMoEQ4Cache < 0 || *recurrentMoEQ4Cache > math.MaxInt64>>20 || (*recurrentMoEQ4Cache != 0 && *recurrentMoECache == "") {
 		return fmt.Errorf("--recurrent-moe-q4-cache-mib requires a checkpoint and a valid nonnegative MiB budget")
 	}
-	if *recurrentMoEQ4Cache > 0 {
+	if pagedQ4 {
 		if *recurrentMoEMaxBatch > 1 {
 			return fmt.Errorf("paged Q4 requires serial decode")
 		}
@@ -571,10 +572,10 @@ func runServe(args []string) error {
 		strings.EqualFold(*recurrentMoEPacking, "tq3") && strings.EqualFold(*recurrentMoEDense, "q4") &&
 		profileModeEarly != "conservative" &&
 		(profileModeEarly == "resident" || (allStagesDefaultEarly && (profileModeEarly == "auto" || recurrentMoEBackend == "metal" || recurrentMoEBackend == "vulkan")))
-	effDeviceReadout := *recurrentMoEDeviceReadout || willPromoteResident
-	effResidentPrefill := isRecurrentMoEGPUStage(*recurrentMoEResidentPrefill) || willPromoteResident
+	effDeviceReadout := *recurrentMoEDeviceReadout || willPromoteResident || pagedQ4
+	effResidentPrefill := isRecurrentMoEGPUStage(*recurrentMoEResidentPrefill) || willPromoteResident || pagedQ4
 	effPrefillBlock := *recurrentMoEPrefill
-	if willPromoteResident && effPrefillBlock < 2 {
+	if (willPromoteResident || pagedQ4) && effPrefillBlock < 2 {
 		effPrefillBlock = 64
 	}
 	if *recurrentMoEPromptLookup && (!effDeviceReadout || !effResidentPrefill) {

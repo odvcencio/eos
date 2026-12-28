@@ -17,6 +17,14 @@ import (
 	"m31labs.dev/turboquant"
 )
 
+func TestKudaQ4PagedBackwardGuard(t *testing.T) {
+	for _, m := range []*ResidentExperts{nil, {}, {r: &RoutedQ4{}, paged: &pagedQ4{}}} {
+		if err := m.BackwardResident(0, nil, nil, nil, nil, nil); err == nil {
+			t.Fatal("accepted backward on an uninitialized or paged executor")
+		}
+	}
+}
+
 func TestKudaQ4PagedMissAndRetry(t *testing.T) {
 	cache := &routedQ4Cache{entries: make(map[expertKey]*list.Element), free: []int32{1, 0}, ids: 24}
 	r := &RoutedQ4{cache: cache, gateBytes: 2, downBytes: 1, gateUp: 8, down: 16}

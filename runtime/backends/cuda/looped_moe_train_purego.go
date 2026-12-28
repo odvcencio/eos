@@ -786,11 +786,11 @@ func (m *ResidentExperts) BackwardVocabHead(dx, dLogits []float32) error {
 // down projection, rotation (TQ3 only), SwiGLU, and gate projection
 // transposes back to dx, plus per-route weight gradients when requested.
 func (m *ResidentExperts) BackwardResident(layer int, dx, dWeights, input, dOut []float32, routes []backend.ExpertRoute) error {
-	if m.paged != nil {
-		return fmt.Errorf("paged Q4 does not support backpropagation")
-	}
 	if m == nil || m.r == nil {
 		return fmt.Errorf("looped CUDA device is not initialized")
+	}
+	if m.paged != nil {
+		return fmt.Errorf("paged Q4 does not support backpropagation")
 	}
 	for _, route := range routes {
 		if route.Expert < 0 || route.Expert >= m.numExperts {
