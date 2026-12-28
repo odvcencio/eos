@@ -169,6 +169,15 @@ func (m *ResidentExperts) EnableTQ3PrefillWithTile(tokens, routesPerTile int) er
 			}
 		}
 
+		// Resolve all symbols before reserving the workspace so a failed
+		// module load can be retried without retaining a second buffer.
+		if r.tq3Kernels.module != 0 && sm80Module && r.smMajor >= 8 &&
+			tokens > residentBatchMaxTokens && (routesPerTile == 8 || routesPerTile == 16) {
+			if err = r.loadKudaTQ3Tensor(); err != nil {
+				return err
+			}
+		}
+
 		// All offsets are in floats or 32-bit routing words. The metadata is
 		// copied together and the vector buffers stay aligned for float4 loads.
 		padding := (-len(b.metadata)) & 3
@@ -195,12 +204,6 @@ func (m *ResidentExperts) EnableTQ3PrefillWithTile(tokens, routesPerTile int) er
 		// SwiGLU consumes gate outputs before the down projection overwrites
 		// them. The routed gate projection consumes inputRot before SwiGLU.
 		b.gate, b.inputRot = b.partial, b.act
-		if r.tq3Kernels.module != 0 && sm80Module && r.smMajor >= 8 &&
-			tokens > residentBatchMaxTokens && (routesPerTile == 8 || routesPerTile == 16) {
-			if err = r.loadKudaTQ3Tensor(); err != nil {
-				return err
-			}
-		}
 		r.prefillModule, m.prefill = module, b
 		return nil
 	})

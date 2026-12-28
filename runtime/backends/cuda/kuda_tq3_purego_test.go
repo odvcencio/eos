@@ -295,6 +295,99 @@ func TestKudaTQ3PrefillCUDA(t *testing.T) {
 	}
 }
 
+func TestKudaTQ3PrefillRetryCUDA(t *testing.T) {
+	m := kudaTQ3Fixture(t, 1, 0, 8)
+	r := m.r
+	if r.smMajor < 8 {
+		t.Skip("tensor prefill requires SM80")
+	}
+	count, size := len(r.allocations), r.stats.TotalDeviceBufferBytes
+	function := r.d.function
+	r.d.function = func(fn *uintptr, module uintptr, name string) int32 {
+		if name == "kd_tq3_tensor" {
+			return 500
+		}
+		return function(fn, module, name)
+	}
+	err := m.EnableTQ3PrefillWithTile(17, 16)
+	r.d.function = function
+	if err == nil || !strings.Contains(err.Error(), "kd_tq3_tensor") {
+		t.Fatalf("missing tensor symbol error: %v", err)
+	}
+	if m.prefill != nil || r.tq3Kernels.tensorModule != 0 || len(r.allocations) != count || r.stats.TotalDeviceBufferBytes != size {
+		t.Fatal("failed prefill retained workspace or module")
+	}
+	if err := m.EnableTQ3PrefillWithTile(17, 16); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Capture once per block size. Repack fewer groups, then more, without
+// clearing stale metadata in the inactive tail. Only the device count changes
+// the number of live groups inside the same graph.
+func TestKudaTQ3PrefillReplayCUDA(t *testing.T) {
+	m := kudaTQ3Fixture(t, 1, 1, 23)
+	r := m.r
+	if err := m.EnableTQ3PrefillWithTile(17, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.EnableRoutedDecodeGraph(); err != nil {
+		t.Fatal(err)
+	}
+	p, g := m.prefill, r.decodeGraphs
+	for _, n := range []int{8, 17} {
+		x := kudaValues(n*r.hidden, 45+n)
+		r.kuda.standalone = false
+		want := map[int][]float32{}
+		for _, experts := range []int{23, 8} {
+			want[experts] = make([]float32, len(x))
+			if err := m.ForwardResidentBlock(0, want[experts], x, kudaTQ3Routes(n, experts)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// ForwardResidentBlock left x resident. Replay against the host-count
+		// CUDA reference, alternating between wide and concentrated routing.
+		r.kuda.standalone = true
+		if err := r.withContext(func() error {
+			exec, err := g.capture(r, func() error {
+				return m.enqueuePrefillExperts(0, n, p.input, n*r.topK, m.ids, false)
+			})
+			if err != nil {
+				return err
+			}
+			defer g.release(exec)
+			for _, experts := range []int{23, 8, 23} {
+				groups, err := p.packRoutes(kudaTQ3Routes(n, experts), m.numExperts, r.topK)
+				if err != nil {
+					return err
+				}
+				active := uint32(groups)
+				if err := routedCUDAError("replay routing", r.d.upload(p.groups, unsafe.Pointer(&p.metadata[0]), uintptr(4*len(p.metadata)))); err != nil {
+					return err
+				}
+				if err := routedCUDAError("replay active groups", r.d.upload(m.ids, unsafe.Pointer(&active), 4)); err != nil {
+					return err
+				}
+				if err := routedCUDAError("replay TQ3 prefill", g.launch(exec, g.stream)); err != nil {
+					return err
+				}
+				got, err := (&residentLoopedDevice{model: m}).downloadF32(len(x), p.out)
+				if err != nil {
+					return err
+				}
+				for i, v := range got {
+					if math.Float32bits(v) != math.Float32bits(want[experts][i]) {
+						return fmt.Errorf("tokens=%d groups=%d element=%d got %.9g want %.9g", n, groups, i, v, want[experts][i])
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Keep routing and all weights on device during timing. Launch inactive
 // CTAs too so the benchmark exercises the live server's active count.
 func BenchmarkKudaTQ3PrefillCUDA(b *testing.B) {
