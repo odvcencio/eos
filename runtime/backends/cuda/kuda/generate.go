@@ -19,10 +19,14 @@ import (
 )
 
 const (
-	kudaVersion = "v0.15.2-0.20261228111156-69635112a556"
-	compiler    = "github.com/odvcencio/kuda/cmd/kuda@" + kudaVersion
-	manifest    = "ptx_manifest.json"
+	// The standalone generators continue to ship after the Go CLI was retired.
+	kudaVersion     = "v0.15.2-0.20261228200435-95f989bdfc4e"
+	compilerVersion = "v0.15.2-0.20261228111156-69635112a556"
+	compiler        = "github.com/odvcencio/kuda/cmd/kuda@" + compilerVersion
+	manifest        = "ptx_manifest.json"
 )
+
+var nativeKuda = flag.String("native-kuda", "", "use this self-hosted Kuda compiler for standalone PTX generators")
 
 func main() {
 	check := flag.Bool("check", false, "run the pure Go tests and verify the embedded PTX without rewriting files")
@@ -145,12 +149,19 @@ func kudaSourceDir() (string, error) {
 	return mod.Dir, nil
 }
 
-func buildAttention(tmp, dir string) ([]byte, error) {
-	decode, err := emitPTX(tmp, dir, "decode", "08eda108ccbe9a675947b39ca7496dc31c387930636cc3cbe05b920e265b4b65", "both")
+// Several module variants share a generator. Compile each checked
+// source once per run. The native compiler requires a fresh output path.
+type generators struct {
+	tmp, dir string
+	bins     map[string]string
+}
+
+func (g generators) buildAttention() ([]byte, error) {
+	decode, err := g.emitPTX("decode", "08eda108ccbe9a675947b39ca7496dc31c387930636cc3cbe05b920e265b4b65", "both")
 	if err != nil {
 		return nil, err
 	}
-	prefill, err := emitPTX(tmp, dir, "prefill", "eb7ab3ba2595037977486df9b707b3bedb6d2de588a08c12e59cce1d4bb974bd")
+	prefill, err := g.emitPTX("prefill", "eb7ab3ba2595037977486df9b707b3bedb6d2de588a08c12e59cce1d4bb974bd")
 	if err != nil {
 		return nil, err
 	}
@@ -164,22 +175,32 @@ func buildAttention(tmp, dir string) ([]byte, error) {
 	return append(decode, body...), nil
 }
 
-func emitPTX(tmp, dir, name, expected string, args ...string) ([]byte, error) {
+func (g generators) emitPTX(name, expected string, args ...string) ([]byte, error) {
 	script := "ptx_" + name + ".kd"
-	data, err := os.ReadFile(filepath.Join(dir, "scripts", script))
+	data, err := os.ReadFile(filepath.Join(g.dir, "scripts", script))
 	if err != nil {
 		return nil, err
 	}
 	if digest(data) != expected {
 		return nil, fmt.Errorf("unexpected Kuda %s generator digest %s", name, digest(data))
 	}
-	input := filepath.Join(tmp, script)
-	if err := os.WriteFile(input, data, 0600); err != nil {
-		return nil, err
-	}
-	bin := filepath.Join(tmp, "emit-"+name)
-	if err := runGo("", "run", compiler, "build", "--target=native", "-o", bin, input); err != nil {
-		return nil, err
+	bin, ok := g.bins[expected]
+	if !ok {
+		input := filepath.Join(g.tmp, script)
+		if err := os.WriteFile(input, data, 0600); err != nil {
+			return nil, err
+		}
+		bin = filepath.Join(g.tmp, "emit-"+name)
+		if *nativeKuda != "" {
+			cmd := exec.Command(*nativeKuda, "build", "--target=native", "-o", bin, input)
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			if err := cmd.Run(); err != nil {
+				return nil, err
+			}
+		} else if err := runGo("", "run", compiler, "build", "--target=native", "-o", bin, input); err != nil {
+			return nil, err
+		}
+		g.bins[expected] = bin
 	}
 	emit := exec.Command(bin, args...)
 	emit.Stderr = os.Stderr
@@ -259,7 +280,8 @@ func generate(check bool) error {
 	if err != nil {
 		return err
 	}
-	ptx, err := buildAttention(tmp, dir)
+	g := generators{tmp: tmp, dir: dir, bins: make(map[string]string)}
+	ptx, err := g.buildAttention()
 	if err != nil {
 		return fmt.Errorf("generate Kuda attention: %w", err)
 	}
@@ -281,7 +303,7 @@ func generate(check bool) error {
 		{"q8", "q8", quant, nil},
 		{"q4", "q8", quant, []string{"q4"}},
 		{"nedo", "nedo", "5be94ca41384a0defb06f71038d524e635b596e4ecd4f7dffc518b84afd811bb", nil},
-		{"readout", "readout", "4fb2d987230b0ebdd5192b1639bb65fd003fe33baadb69ba75f13ef8a0e3172c", nil},
+		{"readout", "readout", "74078429091dfebe1b6a62ca6c797305b64ee4ba402c8cd2eb1046ef3630d6ae", nil},
 		{"tq3", "tq3", tq3, nil},
 		{"tq3_tensor", "tq3", tq3, []string{"tensor"}},
 		{"rows", "rows", "d7275a19d5153a53279d53d376414e0d10d44b0955556b4c6e56ac363568bf54", nil},
@@ -289,7 +311,7 @@ func generate(check bool) error {
 		{"turboquant_mse", "turboquant", turboQuant, []string{"mse"}},
 		{"turboquant_mixed4", "turboquant", turboQuant, []string{"recent4"}},
 	} {
-		ptx, err := emitPTX(tmp, dir, gen.script, gen.digest, gen.args...)
+		ptx, err := g.emitPTX(gen.script, gen.digest, gen.args...)
 		if err != nil {
 			return fmt.Errorf("generate Kuda %s: %w", gen.name, err)
 		}
