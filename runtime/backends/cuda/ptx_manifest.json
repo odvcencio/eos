@@ -37,7 +37,7 @@
     "ptx_gz_sha256": "521bc4920af32526270d86170e8552723c7d529596c0b5bd7fe44652f9538865",
     "ptx_sha256": "2611610ea280437b003d355cfd52d8c907b2171d9ee4121b48ed5f049b3f0758",
     "source": "kuda/generate.go",
-    "source_sha256": "84fdda472bab1af3d0826b7b10230fc7e3455d649fef2aeb213d93336a087aa0",
+    "source_sha256": "2798930f49add2d5bc1e2b0b55af8d4b38424c9f5f404585bb3be687124c376a",
     "headers": {}
   },
   "kuda_looped.ptx.gz": {
@@ -51,14 +51,21 @@
     "ptx_gz_sha256": "e3b179a5e69f9cca6ca484b1656a6f5cf75485fc524a7f1e774d25d7ced84f84",
     "ptx_sha256": "5db245387ba5ba832917dfedefdcb31300eff59257fedfe497a866f77e6268eb",
     "source": "kuda/generate.go",
-    "source_sha256": "84fdda472bab1af3d0826b7b10230fc7e3455d649fef2aeb213d93336a087aa0",
+    "source_sha256": "2798930f49add2d5bc1e2b0b55af8d4b38424c9f5f404585bb3be687124c376a",
+    "headers": {}
+  },
+  "kuda_q4.ptx.gz": {
+    "ptx_gz_sha256": "177a503a4235beb8c59f562708bda748aced66be2a6516637f3adb95421f6b7e",
+    "ptx_sha256": "3e53e0cedf6c140a053d034f094ad644452f3abd88d02d3ef47bb4bd53da6ed7",
+    "source": "kuda/generate.go",
+    "source_sha256": "2798930f49add2d5bc1e2b0b55af8d4b38424c9f5f404585bb3be687124c376a",
     "headers": {}
   },
   "kuda_q8.ptx.gz": {
     "ptx_gz_sha256": "113c7c50ebd1d9addfc56806111edaa1182a8ef4b6fdcd92bac0ad62f530a74f",
     "ptx_sha256": "6eb08c498ef76516c1469c7593b186dc7f3f46ad737f50321804573b8bf37383",
     "source": "kuda/generate.go",
-    "source_sha256": "84fdda472bab1af3d0826b7b10230fc7e3455d649fef2aeb213d93336a087aa0",
+    "source_sha256": "2798930f49add2d5bc1e2b0b55af8d4b38424c9f5f404585bb3be687124c376a",
     "headers": {}
   },
   "kuda_routes.ptx.gz": {
@@ -66,6 +73,13 @@
     "ptx_sha256": "971ce943a9e6c7cbd67fa2eeff80a1c375a5ac967bf46cf6c77a4550872dd84e",
     "source": "kuda/routes.kd",
     "source_sha256": "f91a2ecca65ed88a94865b70a3c73e37f44257c39e06245fd8a5a833cdb8498b",
+    "headers": {}
+  },
+  "kuda_rows.ptx.gz": {
+    "ptx_gz_sha256": "f65952050066d3593d1dae8281c3136a1df0bafaf39653cc279a917d711f865e",
+    "ptx_sha256": "56baf1b02fd3d30ec4c90afbf47f0abda13931e0bc9688b2035c2fdb0b89d575",
+    "source": "kuda/generate.go",
+    "source_sha256": "2798930f49add2d5bc1e2b0b55af8d4b38424c9f5f404585bb3be687124c376a",
     "headers": {}
   },
   "kuda_selection.ptx.gz": {
@@ -86,7 +100,7 @@
     "ptx_gz_sha256": "ce161334bf85459d574a477e57637bbe9bc7b848a9008fb00e85272af6f9ba6d",
     "ptx_sha256": "20c27d0de045264d0f086bd05c84ae17a1428e6cddcb2909d467bc421493c703",
     "source": "kuda/generate.go",
-    "source_sha256": "84fdda472bab1af3d0826b7b10230fc7e3455d649fef2aeb213d93336a087aa0",
+    "source_sha256": "2798930f49add2d5bc1e2b0b55af8d4b38424c9f5f404585bb3be687124c376a",
     "headers": {}
   },
   "looped_moe_cuda.ptx.gz": {

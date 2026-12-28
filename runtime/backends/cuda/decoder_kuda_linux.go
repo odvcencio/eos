@@ -71,6 +71,18 @@ func (d *FastDecoderCUDA) loadKudaDecoder() error {
 			return err
 		}
 	}
+	if err := load(&d.kudaRows, kudaRowsPTX, "row projection",
+		"kd_rows_q4_1", "kd_rows_q4_2", "kd_rows_q4_4",
+		"kd_rows_q8_1", "kd_rows_q8_2", "kd_rows_q8_4",
+		"kd_rows_f32_1", "kd_rows_f32_2", "kd_rows_f32_4"); err != nil {
+		return err
+	}
+	if len(d.layers) > 0 && d.layers[0].wq.format == "q4" {
+		if err := load(&d.kudaQ4, kudaQ4PTX, "Q4 DP4A",
+			"kd_q4_quant", "kd_q4_add_norm", "kd_q4_dp4a", "kd_q4_qkv_dp4a", "kd_q4_gate_dp4a"); err != nil {
+			return err
+		}
+	}
 	if d.hasQ8() {
 		if err := load(&d.kudaQ8, kudaQ8PTX, "Q8",
 			"kd_q8_quant", "kd_q8_add_norm", "kd_q8_dp4a", "kd_q8_qkv_dp4a", "kd_q8_gate_dp4a",
@@ -99,6 +111,10 @@ func (d *FastDecoderCUDA) launchKuda(stream uintptr, m *fastCustomModule, entry 
 		entry += kdTCBase
 	case d.kudaQ8:
 		entry += kdQ8Base
+	case d.kudaQ4:
+		entry += kdQ4Base
+	case d.kudaRows:
+		entry += kdRowsBase
 	case d.kudaTQ:
 		entry += kdTQBase
 	}
@@ -132,18 +148,26 @@ func (d *FastDecoderCUDA) decodeNorm(stream uintptr, delta, weight, out uint64) 
 // Both launches read the same device position. Pass the logical layer's
 // cache addresses even when multiple layers share the same projections.
 func (d *FastDecoderCUDA) kudaAppend(stream uintptr, layer *fastDecoderLayerGPU, k, v uint64, capacity int) error {
+	return d.kudaAppendAt(stream, layer, d.dQ, d.dK, d.dV, d.dPos, k, v, capacity)
+}
+
+func (d *FastDecoderCUDA) kudaAppendAt(stream uintptr, layer *fastDecoderLayerGPU, q, key, value, pos, k, v uint64, capacity int) error {
 	nq, nk := d.cfg.NumAttentionHeads, d.cfg.NumKeyValueHeads
 	return d.launchKuda(stream, d.kudaAttn, kdCache, uint32((nq+nk+3)/4), 128, []fastTypedArg{
-		fastPtrArg(d.dQ), fastPtrArg(d.dK), fastPtrArg(d.dV), fastPtrArg(k), fastPtrArg(v),
+		fastPtrArg(q), fastPtrArg(key), fastPtrArg(value), fastPtrArg(k), fastPtrArg(v),
 		fastPtrArg(layer.qNorm), fastPtrArg(layer.kNorm), fastPtrArg(d.cosTable), fastPtrArg(d.sinTable),
-		fastPtrArg(d.dPos), fastIntArg(nq), fastIntArg(nk), fastIntArg(capacity), fastFloatArg(d.cfg.RMSNormEps),
+		fastPtrArg(pos), fastIntArg(nq), fastIntArg(nk), fastIntArg(capacity), fastFloatArg(d.cfg.RMSNormEps),
 	})
 }
 
 func (d *FastDecoderCUDA) kudaAttend(stream uintptr, k, v uint64, capacity, window int, scale float32) error {
+	return d.kudaAttendAt(stream, d.dQ, d.dAttnOut, d.dPos, k, v, capacity, window, scale)
+}
+
+func (d *FastDecoderCUDA) kudaAttendAt(stream uintptr, q, out, pos, k, v uint64, capacity, window int, scale float32) error {
 	nq, nk := d.cfg.NumAttentionHeads, d.cfg.NumKeyValueHeads
 	return d.launchKuda(stream, d.kudaAttn, kdAttention, uint32(nq), 256, []fastTypedArg{
-		fastPtrArg(d.dQ), fastPtrArg(k), fastPtrArg(v), fastPtrArg(d.dAttnOut), fastPtrArg(d.dPos),
+		fastPtrArg(q), fastPtrArg(k), fastPtrArg(v), fastPtrArg(out), fastPtrArg(pos),
 		fastIntArg(nq / nk), fastIntArg(nk), fastIntArg(capacity), fastFloatArg(scale), fastIntArg(min(window, capacity)),
 	})
 }

@@ -142,10 +142,11 @@ func TestDecoderKudaProjections(t *testing.T) {
 		name, format string
 		cfg          FastDecoderConfig
 		n, entry     int
-		q8           uint32
+		q8           uint64
 	}{
 		{"FP32", "f32", small, 17, kdTCF32, 0},
 		{"Q8FP32", "q8", small, 33, kdTCQ8, 1<<kdMV | 1<<kdMV4 | 1<<kdQKV | 1<<kdGateFP},
+		{"Q4DP4A", "q4", large, 385, kdTCQ4 + kdTCLarge, 0},
 		{"Q8DP4A", "q8", large, 385, kdTCQ8 + kdTCLarge, dp4a},
 		{"Q8NoTensorCores", "q8", large, 17, -1, dp4a},
 	} {
@@ -167,9 +168,9 @@ func TestDecoderKudaProjections(t *testing.T) {
 				// Keep attention and cache operations identical. Only vary
 				// prefill projections and the Q8 graph kernels.
 				if native {
-					proj, quant := d.kudaTC, d.kudaQ8
-					defer func() { d.kudaTC, d.kudaQ8 = proj, quant }()
-					d.kudaTC, d.kudaQ8 = nil, nil
+					proj, quant, q4, rows := d.kudaTC, d.kudaQ8, d.kudaQ4, d.kudaRows
+					defer func() { d.kudaTC, d.kudaQ8, d.kudaQ4, d.kudaRows = proj, quant, q4, rows }()
+					d.kudaTC, d.kudaQ8, d.kudaQ4, d.kudaRows = nil, nil, nil, nil
 				}
 				cache, err := d.NewKVCache(tc.n + 2)
 				if err != nil {
@@ -198,6 +199,9 @@ func TestDecoderKudaProjections(t *testing.T) {
 					}
 				} else {
 					want := tc.q8<<kdQ8Base | 1<<(kdOpsCount+kdAppend)
+					if tc.format == "q4" {
+						want |= dp4a << kdQ4Base
+					}
 					if useTC {
 						want |= 1 << (kdTCBase + tc.entry)
 					} else if d.kudaSubmitted&((1<<kdTCCount-1)<<kdTCBase) != 0 {
@@ -298,12 +302,15 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			for i := range x {
 				x[i] = rng.Float32() - 0.5
 			}
-			module, tc := d.kudaAttn, d.kudaTC
-			if nativePrefill && n > 1 {
-				d.kudaAttn, d.kudaTC = nil, nil
+			module, tc, rows := d.kudaAttn, d.kudaTC, d.kudaRows
+			// Feed identical short-prompt projections into the cache for
+			// the Tensor Core comparison. FP32 above and batch tests
+			// compare the packed row kernels against CUDA separately.
+			if nativePrefill && n >= 16 {
+				d.kudaAttn, d.kudaTC, d.kudaRows = nil, nil, nil
 			}
 			got, _, err := d.ForwardEmbeddings(x, cache, true)
-			d.kudaAttn, d.kudaTC = module, tc
+			d.kudaAttn, d.kudaTC, d.kudaRows = module, tc, rows
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -325,16 +332,19 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			}
 			all = append(all, got...)
 		}
-		var mask uint32
+		var mask uint64
 		if mode == "all" {
 			n := kdOpsCount
 			if attention {
 				n += kdAttnCount
 			}
 			mask = (1 << n) - 1
-			if nativePrefill {
-				mask &^= 1<<(kdOpsCount+kdPrefill) | 1<<(kdOpsCount+kdAppend)
-			} else if d.rt.ptr.major >= 8 && os.Getenv("EOS_DEC_NO_TC_PREFILL") != "1" {
+			for _, count := range steps {
+				if count > 1 && (count < 16 || d.rt.ptr.major < 8 || os.Getenv("EOS_DEC_NO_TC_PREFILL") == "1") {
+					mask |= 1 << (kdRowsBase + kdRowsQ4 + 2)
+				}
+			}
+			if !nativePrefill && d.rt.ptr.major >= 8 && os.Getenv("EOS_DEC_NO_TC_PREFILL") != "1" {
 				mask |= 1 << (kdTCBase + kdTCQ4)
 			}
 		}
@@ -380,7 +390,7 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 		t.Run("TensorCorePrefill", func(t *testing.T) {
 			// FP16 projections can amplify small differences left in the
 			// cache by earlier single-token kernels. Keep decode identical
-			// and vary the prefill kernels together on prompt chunks.
+			// and vary Tensor Core prefill and attention together at 16 tokens.
 			t.Setenv("EOS_DEC_NO_TC_PREFILL", "0")
 			compare(t, "all", true, mixed)
 		})
