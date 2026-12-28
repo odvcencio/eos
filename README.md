@@ -290,6 +290,18 @@ a separate sign correction. MSE trades that unbiased estimate for lower
 reconstruction error. Output tokens can change. Try 8 bits first when
 accuracy matters, and compare with a dense cache on your prompts.
 
+For models with learned query and key normalization scales, try
+`EOS_KUDA_TQ_MSE=balanced` with a 4-bit cache. Kuda scales each pair of
+rotary key channels and inversely scales the query before quantization.
+The scales preserve the unquantized dot product. They take four bytes per
+head channel per physical layer, shared across heads and cache entries.
+With `EOS_KUDA=all`, eligible layers also use the original keys and values
+for attention on the first multi-token chunk while writing the packed
+cache. Later chunks and decode read the packed cache. With
+`EOS_KUDA=turboquant`, attention always uses the packed cache.
+Layers without usable scales and 8-bit caches keep ordinary MSE behavior.
+Check your own prompts against a dense cache before enabling this option.
+
 For CUDA serving, include `"kv_mode":"turboquant","kv_bits":4` or
 `"kv_mode":"turboquant","kv_bits":8` in a completion or chat request.
 Eos allocates the compressed cache directly. Between requests, each
@@ -316,6 +328,20 @@ Use `-bench '^BenchmarkDecoderKudaLongContext$'` to time 64 decode
 steps after a 1,024-token prompt and four warmup steps. The prompt and
 warmup are excluded from decode timing.
 
+### Try Kuda with embeddings, speech and physics
+
+Set `EOS_KUDA=all` before opening a CUDA model. On GPUs with compute
+capability 7.5 or higher, the following operations can use Kuda.
+
+- BERT encoders with masked mean pooling and FP32 activations (including
+  TF32 matrix products) compute the mean and L2 normalization together.
+  Check `bert_memory.kuda_masked_mean` in the embedder runtime info.
+  CLS pooling and BF16 activations use the existing CUDA kernels.
+- NeuCodec decodes eight two-bit levels from each code and applies the
+  first projection in one kernel. This leaves the speech model and its
+  token generation unchanged.
+- NeDO v4 packs the preconditioned gradient history on the GPU.
+
 ### Serve Aether Mini and Max
 
 ```sh
@@ -326,6 +352,11 @@ eos eval-code --moe-dir "$max_revision_dir" --backend cuda --expert-format tq3 \
 ```
 
 With infill routing enabled, Mini uses the loaded adapter for completions with a suffix or an encoded fill-in-the-middle prompt ending in the middle token. Chat and plain completions use the base decoder. Check `X-Eos-Needle-Active` on the response. Without the routing flag, the adapter stays active.
+
+With `EOS_KUDA=all`, Mini and Max can reduce aligned expert outputs four
+channels at a time, including an optional shared expert contribution.
+The `kuda_expert_sum` statistic records this path. Mini can also fuse the
+reduction with convolution and report `kuda_expert_mix` instead.
 
 For Mini, `eos moe generate` and `eos moe bench` size the attention cache from the prompt and `--max-tokens`, up to the existing layer limits. For a shared server, set `--max-length` to the longest combined prompt and completion you intend to serve. A smaller limit can truncate long prompts. In CUDA JSON reports, `vram_stats.resident_looped_kv_bytes` is part of `vram_stats.total_device_buffer_bytes`. Both counters exclude driver and allocator overhead.
 

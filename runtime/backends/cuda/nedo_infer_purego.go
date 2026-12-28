@@ -29,7 +29,7 @@ func (r *RoutedQ4) nedoKernel(fn *uintptr, name string) error {
 	module := r.module
 	if r.nedoKudaModule != 0 {
 		switch name {
-		case "nedo_pack", "nedo_global_mean_infer", "nedo_history", "kd_nedo_linear":
+		case "nedo_pack", "nedo_global_mean_infer", "nedo_history", "kd_nedo_linear", "nedo_v4_pack_precond":
 			module = r.nedoKudaModule
 		}
 	}
