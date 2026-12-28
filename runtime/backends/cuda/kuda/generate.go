@@ -129,7 +129,7 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 // Only regeneration downloads Kuda. Check the digest of each standalone
 // program before compiling it and embed only the resulting PTX.
 func kudaSourceDir() (string, error) {
-	const module = "github.com/odvcencio/kuda@v0.12.1-0.20261228040942-9bdadfbd8774"
+	const module = "github.com/odvcencio/kuda@v0.13.1-0.20261228045654-914fab77ec7c"
 	cmd := exec.Command("go", "mod", "download", "-json", module)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stderr = os.Stderr
@@ -271,7 +271,8 @@ func generate(check bool) error {
 	// devices can still load the SM 7.5 attention and Q8 modules.
 	for _, gen := range []struct{ name, digest string }{
 		{"projection", "95a97d5639da2db98e9de1cc13bb688fd26e5ff7cbbd4c98cc353740c3285adc"},
-		{"q8", "efbf45d02647ecd36e8e9a255d7f0397d3e1f1766ec2c3ae4bc786794f027d82"},
+		{"q8", "4cbf48885dcf862ec1dfdba31842d695bcabdbb814321b0f2ef96b6786d0027a"},
+		{"turboquant", "56ef1255bb251468c149cb441ddb0aa4a4152922fad01874a98bfb91cb194c63"},
 	} {
 		ptx, err := emitPTX(tmp, dir, gen.name, gen.digest)
 		if err != nil {

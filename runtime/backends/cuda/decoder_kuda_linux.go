@@ -97,6 +97,8 @@ func (d *FastDecoderCUDA) launchKuda(stream uintptr, m *fastCustomModule, entry 
 		entry += kdTCBase
 	case d.kudaQ8:
 		entry += kdQ8Base
+	case d.kudaTQ:
+		entry += kdTQBase
 	}
 	d.kudaSubmitted |= 1 << entry
 	return nil
