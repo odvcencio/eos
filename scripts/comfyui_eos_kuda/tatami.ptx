@@ -1,0 +1,263 @@
+.version 7.0
+.target sm_80
+.address_size 64
+.visible .entry kd_tatami_mod_f32(
+        .param .u64 X, .param .u64 P, .param .u64 Y, .param .u64 OUT,
+        .param .u32 WIDTH, .param .u32 STRIDE)
+    .reqntid 256, 1, 1
+    {
+        .reg .u64 %x, %p, %y, %out;
+        .reg .u32 %i, %j, %col, %row, %batch, %width, %stride;
+        .reg .f32 %value, %scale, %bias;
+        .reg .b16 %zero, %v, %s, %b;
+        .reg .pred %skip;
+        ld.param.u32 %width, [WIDTH];
+        ld.param.u32 %stride, [STRIDE];
+        mov.u32 %i, %ctaid.x;
+        mov.u32 %j, %tid.x;
+        mad.lo.u32 %col, %i, 256, %j;
+        setp.ge.u32 %skip, %col, %width;
+        @%skip ret;
+        mov.u32 %batch, %ctaid.z;
+        mov.u32 %row, %ctaid.y;
+        mov.u32 %j, %nctaid.y;
+        mad.lo.u32 %i, %batch, %j, %row;
+        mad.lo.u32 %i, %i, %width, %col;
+        mad.lo.u32 %j, %batch, %stride, %col;
+        ld.param.u64 %x, [X];
+        ld.param.u64 %p, [P];
+        ld.param.u64 %y, [Y];
+        ld.param.u64 %out, [OUT];
+    mad.wide.u32 %x, %i, 4, %x;
+    mad.wide.u32 %out, %i, 4, %out;
+    mad.wide.u32 %p, %j, 4, %p;
+    mov.u64 %y, %p;
+    mad.wide.u32 %p, %width, 4, %p;
+    ld.global.f32 %value, [%x];
+    ld.global.f32 %scale, [%p];
+    ld.global.f32 %bias, [%y];
+    add.rn.f32 %scale, %scale, 0f3F800000;
+    mul.rn.f32 %value, %value, %scale;
+    add.rn.f32 %value, %value, %bias;
+    st.global.f32 [%out], %value;
+    ret;
+}
+.visible .entry kd_tatami_gate_f32(
+        .param .u64 X, .param .u64 P, .param .u64 Y, .param .u64 OUT,
+        .param .u32 WIDTH, .param .u32 STRIDE)
+    .reqntid 256, 1, 1
+    {
+        .reg .u64 %x, %p, %y, %out;
+        .reg .u32 %i, %j, %col, %row, %batch, %width, %stride;
+        .reg .f32 %value, %scale, %bias;
+        .reg .b16 %zero, %v, %s, %b;
+        .reg .pred %skip;
+        ld.param.u32 %width, [WIDTH];
+        ld.param.u32 %stride, [STRIDE];
+        mov.u32 %i, %ctaid.x;
+        mov.u32 %j, %tid.x;
+        mad.lo.u32 %col, %i, 256, %j;
+        setp.ge.u32 %skip, %col, %width;
+        @%skip ret;
+        mov.u32 %batch, %ctaid.z;
+        mov.u32 %row, %ctaid.y;
+        mov.u32 %j, %nctaid.y;
+        mad.lo.u32 %i, %batch, %j, %row;
+        mad.lo.u32 %i, %i, %width, %col;
+        mad.lo.u32 %j, %batch, %stride, %col;
+        ld.param.u64 %x, [X];
+        ld.param.u64 %p, [P];
+        ld.param.u64 %y, [Y];
+        ld.param.u64 %out, [OUT];
+    mad.wide.u32 %x, %i, 4, %x;
+    mad.wide.u32 %out, %i, 4, %out;
+    mad.wide.u32 %p, %j, 4, %p;
+    mad.wide.u32 %y, %i, 4, %y;
+    ld.global.f32 %value, [%x];
+    ld.global.f32 %scale, [%p];
+    ld.global.f32 %bias, [%y];
+    mul.rn.f32 %value, %value, %scale;
+    add.rn.f32 %value, %value, %bias;
+    st.global.f32 [%out], %value;
+    ret;
+}
+.visible .entry kd_tatami_mod_f16(
+        .param .u64 X, .param .u64 P, .param .u64 Y, .param .u64 OUT,
+        .param .u32 WIDTH, .param .u32 STRIDE)
+    .reqntid 256, 1, 1
+    {
+        .reg .u64 %x, %p, %y, %out;
+        .reg .u32 %i, %j, %col, %row, %batch, %width, %stride;
+        .reg .f32 %value, %scale, %bias;
+        .reg .b16 %zero, %v, %s, %b;
+        .reg .pred %skip;
+        ld.param.u32 %width, [WIDTH];
+        ld.param.u32 %stride, [STRIDE];
+        mov.u32 %i, %ctaid.x;
+        mov.u32 %j, %tid.x;
+        mad.lo.u32 %col, %i, 256, %j;
+        setp.ge.u32 %skip, %col, %width;
+        @%skip ret;
+        mov.u32 %batch, %ctaid.z;
+        mov.u32 %row, %ctaid.y;
+        mov.u32 %j, %nctaid.y;
+        mad.lo.u32 %i, %batch, %j, %row;
+        mad.lo.u32 %i, %i, %width, %col;
+        mad.lo.u32 %j, %batch, %stride, %col;
+        ld.param.u64 %x, [X];
+        ld.param.u64 %p, [P];
+        ld.param.u64 %y, [Y];
+        ld.param.u64 %out, [OUT];
+    mad.wide.u32 %x, %i, 2, %x;
+    mad.wide.u32 %out, %i, 2, %out;
+    mad.wide.u32 %p, %j, 2, %p;
+    mov.u64 %y, %p;
+    mad.wide.u32 %p, %width, 2, %p;
+    ld.global.b16 %v, [%x];
+    ld.global.b16 %s, [%p];
+    ld.global.b16 %b, [%y];
+    mov.b16 %zero, 0;
+    cvt.f32.f16 %value, %v;
+    cvt.f32.f16 %scale, %s;
+    cvt.f32.f16 %bias, %b;
+    add.rn.f32 %scale, %scale, 0f3F800000;
+    cvt.rn.f16.f32 %s, %scale;
+    cvt.f32.f16 %scale, %s;
+    fma.rn.f32 %value, %value, %scale, %bias;
+    cvt.rn.f16.f32 %v, %value;
+    st.global.b16 [%out], %v;
+    ret;
+}
+.visible .entry kd_tatami_gate_f16(
+        .param .u64 X, .param .u64 P, .param .u64 Y, .param .u64 OUT,
+        .param .u32 WIDTH, .param .u32 STRIDE)
+    .reqntid 256, 1, 1
+    {
+        .reg .u64 %x, %p, %y, %out;
+        .reg .u32 %i, %j, %col, %row, %batch, %width, %stride;
+        .reg .f32 %value, %scale, %bias;
+        .reg .b16 %zero, %v, %s, %b;
+        .reg .pred %skip;
+        ld.param.u32 %width, [WIDTH];
+        ld.param.u32 %stride, [STRIDE];
+        mov.u32 %i, %ctaid.x;
+        mov.u32 %j, %tid.x;
+        mad.lo.u32 %col, %i, 256, %j;
+        setp.ge.u32 %skip, %col, %width;
+        @%skip ret;
+        mov.u32 %batch, %ctaid.z;
+        mov.u32 %row, %ctaid.y;
+        mov.u32 %j, %nctaid.y;
+        mad.lo.u32 %i, %batch, %j, %row;
+        mad.lo.u32 %i, %i, %width, %col;
+        mad.lo.u32 %j, %batch, %stride, %col;
+        ld.param.u64 %x, [X];
+        ld.param.u64 %p, [P];
+        ld.param.u64 %y, [Y];
+        ld.param.u64 %out, [OUT];
+    mad.wide.u32 %x, %i, 2, %x;
+    mad.wide.u32 %out, %i, 2, %out;
+    mad.wide.u32 %p, %j, 2, %p;
+    mad.wide.u32 %y, %i, 2, %y;
+    ld.global.b16 %v, [%x];
+    ld.global.b16 %s, [%p];
+    ld.global.b16 %b, [%y];
+    mov.b16 %zero, 0;
+    cvt.f32.f16 %value, %v;
+    cvt.f32.f16 %scale, %s;
+    cvt.f32.f16 %bias, %b;
+    fma.rn.f32 %value, %value, %scale, %bias;
+    cvt.rn.f16.f32 %v, %value;
+    st.global.b16 [%out], %v;
+    ret;
+}
+.visible .entry kd_tatami_mod_bf16(
+        .param .u64 X, .param .u64 P, .param .u64 Y, .param .u64 OUT,
+        .param .u32 WIDTH, .param .u32 STRIDE)
+    .reqntid 256, 1, 1
+    {
+        .reg .u64 %x, %p, %y, %out;
+        .reg .u32 %i, %j, %col, %row, %batch, %width, %stride;
+        .reg .f32 %value, %scale, %bias;
+        .reg .b16 %zero, %v, %s, %b;
+        .reg .pred %skip;
+        ld.param.u32 %width, [WIDTH];
+        ld.param.u32 %stride, [STRIDE];
+        mov.u32 %i, %ctaid.x;
+        mov.u32 %j, %tid.x;
+        mad.lo.u32 %col, %i, 256, %j;
+        setp.ge.u32 %skip, %col, %width;
+        @%skip ret;
+        mov.u32 %batch, %ctaid.z;
+        mov.u32 %row, %ctaid.y;
+        mov.u32 %j, %nctaid.y;
+        mad.lo.u32 %i, %batch, %j, %row;
+        mad.lo.u32 %i, %i, %width, %col;
+        mad.lo.u32 %j, %batch, %stride, %col;
+        ld.param.u64 %x, [X];
+        ld.param.u64 %p, [P];
+        ld.param.u64 %y, [Y];
+        ld.param.u64 %out, [OUT];
+    mad.wide.u32 %x, %i, 2, %x;
+    mad.wide.u32 %out, %i, 2, %out;
+    mad.wide.u32 %p, %j, 2, %p;
+    mov.u64 %y, %p;
+    mad.wide.u32 %p, %width, 2, %p;
+    ld.global.b16 %v, [%x];
+    ld.global.b16 %s, [%p];
+    ld.global.b16 %b, [%y];
+    mov.b16 %zero, 0;
+    mov.b32 %value, {%zero, %v};
+    mov.b32 %scale, {%zero, %s};
+    mov.b32 %bias, {%zero, %b};
+    add.rn.f32 %scale, %scale, 0f3F800000;
+    cvt.rn.bf16.f32 %s, %scale;
+    mov.b32 %scale, {%zero, %s};
+    fma.rn.f32 %value, %value, %scale, %bias;
+    cvt.rn.bf16.f32 %v, %value;
+    st.global.b16 [%out], %v;
+    ret;
+}
+.visible .entry kd_tatami_gate_bf16(
+        .param .u64 X, .param .u64 P, .param .u64 Y, .param .u64 OUT,
+        .param .u32 WIDTH, .param .u32 STRIDE)
+    .reqntid 256, 1, 1
+    {
+        .reg .u64 %x, %p, %y, %out;
+        .reg .u32 %i, %j, %col, %row, %batch, %width, %stride;
+        .reg .f32 %value, %scale, %bias;
+        .reg .b16 %zero, %v, %s, %b;
+        .reg .pred %skip;
+        ld.param.u32 %width, [WIDTH];
+        ld.param.u32 %stride, [STRIDE];
+        mov.u32 %i, %ctaid.x;
+        mov.u32 %j, %tid.x;
+        mad.lo.u32 %col, %i, 256, %j;
+        setp.ge.u32 %skip, %col, %width;
+        @%skip ret;
+        mov.u32 %batch, %ctaid.z;
+        mov.u32 %row, %ctaid.y;
+        mov.u32 %j, %nctaid.y;
+        mad.lo.u32 %i, %batch, %j, %row;
+        mad.lo.u32 %i, %i, %width, %col;
+        mad.lo.u32 %j, %batch, %stride, %col;
+        ld.param.u64 %x, [X];
+        ld.param.u64 %p, [P];
+        ld.param.u64 %y, [Y];
+        ld.param.u64 %out, [OUT];
+    mad.wide.u32 %x, %i, 2, %x;
+    mad.wide.u32 %out, %i, 2, %out;
+    mad.wide.u32 %p, %j, 2, %p;
+    mad.wide.u32 %y, %i, 2, %y;
+    ld.global.b16 %v, [%x];
+    ld.global.b16 %s, [%p];
+    ld.global.b16 %b, [%y];
+    mov.b16 %zero, 0;
+    mov.b32 %value, {%zero, %v};
+    mov.b32 %scale, {%zero, %s};
+    mov.b32 %bias, {%zero, %b};
+    fma.rn.f32 %value, %value, %scale, %bias;
+    cvt.rn.bf16.f32 %v, %value;
+    st.global.b16 [%out], %v;
+    ret;
+}

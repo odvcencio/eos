@@ -1,0 +1,99 @@
+// Qwen-Image modulation and gated residuals for ComfyUI's Tatami graph.
+// A grid row handles one token. The last dimension is contiguous. Chunked
+// conditioning vectors keep their original batch stride.
+pkg tatami
+
+func line(s: str) uses /io/stdout:wo { println("{}", s) }
+
+func expand(kind: str, dst: str, src: str) uses /io/stdout:wo {
+    if kind == "bf16" { println("    mov.b32 {}, {}%zero, {}{};", dst, "{", src, "}") }
+    else { println("    cvt.f32.f16 {}, {};", dst, src) }
+}
+
+func kernel(kind: str, gate: bool) uses /io/stdout:wo {
+    var bytes: u32 = 2
+    if kind == "f32" { bytes = 4 }
+    if gate { println(".visible .entry kd_tatami_gate_{}(", kind) }
+    else { println(".visible .entry kd_tatami_mod_{}(", kind) }
+    line("""
+            .param .u64 X, .param .u64 P, .param .u64 Y, .param .u64 OUT,
+            .param .u32 WIDTH, .param .u32 STRIDE)
+        .reqntid 256, 1, 1
+        {
+            .reg .u64 %x, %p, %y, %out;
+            .reg .u32 %i, %j, %col, %row, %batch, %width, %stride;
+            .reg .f32 %value, %scale, %bias;
+            .reg .b16 %zero, %v, %s, %b;
+            .reg .pred %skip;
+            ld.param.u32 %width, [WIDTH];
+            ld.param.u32 %stride, [STRIDE];
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %j, %tid.x;
+            mad.lo.u32 %col, %i, 256, %j;
+            setp.ge.u32 %skip, %col, %width;
+            @%skip ret;
+            mov.u32 %batch, %ctaid.z;
+            mov.u32 %row, %ctaid.y;
+            mov.u32 %j, %nctaid.y;
+            mad.lo.u32 %i, %batch, %j, %row;
+            mad.lo.u32 %i, %i, %width, %col;
+            mad.lo.u32 %j, %batch, %stride, %col;
+            ld.param.u64 %x, [X];
+            ld.param.u64 %p, [P];
+            ld.param.u64 %y, [Y];
+            ld.param.u64 %out, [OUT];
+    """)
+    println("    mad.wide.u32 %x, %i, {}, %x;",bytes)
+    println("    mad.wide.u32 %out, %i, {}, %out;",bytes)
+    println("    mad.wide.u32 %p, %j, {}, %p;",bytes)
+    if gate { println("    mad.wide.u32 %y, %i, {}, %y;",bytes) }
+    else {
+        line("    mov.u64 %y, %p;")
+        println("    mad.wide.u32 %p, %width, {}, %p;",bytes)
+    }
+    if kind == "f32" {
+        line("    ld.global.f32 %value, [%x];")
+        line("    ld.global.f32 %scale, [%p];")
+        line("    ld.global.f32 %bias, [%y];")
+    } else {
+        line("    ld.global.b16 %v, [%x];")
+        line("    ld.global.b16 %s, [%p];")
+        line("    ld.global.b16 %b, [%y];")
+        line("    mov.b16 %zero, 0;")
+        expand(kind,"%value","%v")
+        expand(kind,"%scale","%s")
+        expand(kind,"%bias","%b")
+    }
+    if !gate {
+        line("    add.rn.f32 %scale, %scale, 0f3F800000;")
+        // The original addition produces a tensor in the input dtype.
+        if kind != "f32" {
+            println("    cvt.rn.{}.f32 %s, %scale;",kind)
+            expand(kind,"%scale","%s")
+        }
+    }
+    if kind == "f32" {
+        line("    mul.rn.f32 %value, %value, %scale;")
+        line("    add.rn.f32 %value, %value, %bias;")
+    } else { line("    fma.rn.f32 %value, %value, %scale, %bias;") }
+    if kind == "f32" { line("    st.global.f32 [%out], %value;") }
+    else {
+        println("    cvt.rn.{}.f32 %v, %value;",kind)
+        line("    st.global.b16 [%out], %v;")
+    }
+    line("    ret;")
+    line("}")
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    line(".version 7.0")
+    line(".target sm_80")
+    line(".address_size 64")
+    kernel("f32",false)
+    kernel("f32",true)
+    kernel("f16",false)
+    kernel("f16",true)
+    kernel("bf16",false)
+    kernel("bf16",true)
+    return 0
+}

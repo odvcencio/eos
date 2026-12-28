@@ -91,6 +91,7 @@ def build_tatami_prompt(
     tile_x: bool = True,
     tile_y: bool = True,
     lora_strength: float = 1.0,
+    kuda: bool = False,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Build a ComfyUI API prompt dict and return (prompt_graph, save_node_to_map)."""
     prompt: dict[str, Any] = {}
@@ -146,6 +147,8 @@ def build_tatami_prompt(
                 "strength_model": lora_strength,
             },
         )
+        if kuda:
+            lora_id = add("EosKudaTatami", {"model": [lora_id, 0]})
         guider_id = add(
             "BasicGuider",
             {"model": [lora_id, 0], "conditioning": [fam["cond"], 0]},
@@ -160,6 +163,8 @@ def build_tatami_prompt(
                 "latent_image": [fam["latent"], 0],
             },
         )
+        if kuda:
+            samp_id = add("EosKudaTatamiCheck", {"samples": [samp_id, 0], "calls": [lora_id, 1]})
         dec_id = add("VAEDecode", {"samples": [samp_id, 0], "vae": [fam["vae"], 0]})
         out_img_id = dec_id
         if spec["postprocess"] is not None:
@@ -334,6 +339,7 @@ def run_image(
     tile_y: bool,
     work_size: int | None,
     timeout_s: float,
+    kuda: bool = False,
 ) -> dict[str, Any]:
     src_img = Image.open(src_path).convert("RGB")
     orig_w, orig_h = src_img.size
@@ -366,6 +372,7 @@ def run_image(
         maps=maps,
         tile_x=tile_x,
         tile_y=tile_y,
+        kuda=kuda,
     )
     client_id = uuid.uuid4().hex
     queued = http_json(f"{comfy_url.rstrip('/')}/prompt", {"prompt": prompt, "client_id": client_id})
@@ -397,6 +404,15 @@ def run_image(
     }
 
     outputs_meta = hist_entry.get("outputs", {})
+    if kuda:
+        checks = [node_id for node_id, node in prompt.items() if node["class_type"] == "EosKudaTatamiCheck"]
+        counts = {}
+        for node_id, name in zip(checks, maps, strict=True):
+            record = outputs_meta.get(node_id, {})
+            counts[name] = {op: int(record.get(op, [0])[0]) for op in ("modulate", "gate")}
+            if min(counts[name].values()) <= 0:
+                raise RuntimeError(f"Missing Kuda modulation or gate calls for {name}")
+        stats["kuda"] = counts
     for sid, m in save_nodes.items():
         node_out = outputs_meta.get(sid, {})
         imgs = node_out.get("images", [])
@@ -458,6 +474,7 @@ def main() -> int:
     p.add_argument("--no-tile", action="store_true", help="Disable seamless tiling for UV atlases")
     p.add_argument("--work-size", type=int, default=512, help="Inference max dimension (multiple of 16, 0=keep native)")
     p.add_argument("--timeout", type=float, default=240.0)
+    p.add_argument("--kuda", action="store_true", help="Use the Eos Kuda custom node for Qwen-Image blocks (Linux CUDA SM80+)")
     p.add_argument("--dry-run", action="store_true", help="Validate prompt graph and exit without GPU execution")
     args = p.parse_args()
 
@@ -475,7 +492,7 @@ def main() -> int:
     tile_y = not args.no_tile
 
     if args.dry_run:
-        prompt, saves = build_tatami_prompt(inputs[0].name, f"tatami_{args.profile}", maps, tile_x=tile_x, tile_y=tile_y)
+        prompt, saves = build_tatami_prompt(inputs[0].name, f"tatami_{args.profile}", maps, tile_x=tile_x, tile_y=tile_y, kuda=args.kuda)
         print(json.dumps({"node_count": len(prompt), "save_nodes": saves, "sample_prompt": prompt}, indent=2))
         return 0
 
@@ -488,13 +505,18 @@ def main() -> int:
             print(f"Starting ComfyUI on port {port} ({args.vram_mode})...", flush=True)
             proc = start_comfy(Path(args.comfy_dir), args.comfy_py, port, args.vram_mode)
 
+        if args.kuda:
+            for node in ("EosKudaTatami", "EosKudaTatamiCheck"):
+                if node not in http_json(f"{args.comfy_url.rstrip('/')}/object_info/{node}"):
+                    raise SystemExit(f"ComfyUI is missing {node}. Install scripts/comfyui_eos_kuda and restart ComfyUI.")
+
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         all_stats = []
         work_size = args.work_size if args.work_size > 0 else None
         for ip in inputs:
             print(f"[{args.profile}] Running Comfy-Tatami on {ip.name}...", flush=True)
-            st = run_image(args.comfy_url, ip, out_dir, args.profile, maps, tile_x, tile_y, work_size, args.timeout)
+            st = run_image(args.comfy_url, ip, out_dir, args.profile, maps, tile_x, tile_y, work_size, args.timeout, kuda=args.kuda)
             all_stats.append(st)
             print(f"  done in {st['elapsed_sec']}s -> {st['comparison']}", flush=True)
 
