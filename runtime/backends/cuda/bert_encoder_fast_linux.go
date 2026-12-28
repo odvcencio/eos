@@ -511,6 +511,7 @@ type fastBERTInferenceState struct {
 	lt       *FastCublasLt
 	fk       *FastKernels
 	inferMod *fastCustomModule
+	kudaPool *fastCustomModule
 
 	useClock          uint64
 	models            map[fastBERTModelKey]*fastBERTModelResident
@@ -597,6 +598,19 @@ func getFastBERTInferenceState(rt *deviceRuntime) (*fastBERTInferenceState, erro
 		models:   map[fastBERTModelKey]*fastBERTModelResident{},
 		scratch:  map[string]fastBERTScratchSlot{},
 		graphs:   map[fastBERTGraphKey]*fastBERTGraphEntry{},
+	}
+	// Bind before graph capture and keep the module alive for every replay.
+	if os.Getenv("EOS_KUDA") == "all" {
+		ptx, err := decompressPTX(kudaReadoutPTX)
+		if err != nil {
+			created.close()
+			return nil, err
+		}
+		created.kudaPool, err = newFastCustomModule(rt, ptx, []string{"kd_masked_mean_l2"}, true)
+		if err != nil {
+			created.close()
+			return nil, fmt.Errorf("load Kuda embedding pooling: %w", err)
+		}
 	}
 	fastBERTStateMu.Lock()
 	if existing := fastBERTStateCache[rt]; existing != nil {
@@ -687,6 +701,10 @@ func (st *fastBERTInferenceState) close() {
 			st.releaseWeights(model.weights)
 			delete(st.models, k)
 		}
+	}
+	if st.kudaPool != nil {
+		st.kudaPool.Close()
+		st.kudaPool = nil
 	}
 	if st.inferMod != nil {
 		st.inferMod.Close()
@@ -1145,6 +1163,9 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 	if cfg.pooling == "cls" {
 		isCLSInt = 1
 	}
+	// TF32 matrix products leave FP32 activations. BF16 and CLS retain
+	// their existing kernels, whose inputs have different semantics.
+	useKudaPool := st.kudaPool != nil && !bf16 && cfg.pooling == "masked_mean"
 	epsF32 := float32(cfg.epsilon)
 	scale := float32(1.0 / math.Sqrt(float64(cfg.headDim)))
 	splitGrid := uint32((hiddenElements + 255) / 256)
@@ -1239,6 +1260,12 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 			}
 		}
 
+		if useKudaPool {
+			return st.kudaPool.LaunchTyped1D(stream, 0, uint32(batch), 128, []fastTypedArg{
+				fastPtrArg(hidden), fastPtrArg(maskPtr), fastPtrArg(finalBuf),
+				fastIntArg(batch), fastIntArg(tokens), fastIntArg(cfg.hidden),
+			})
+		}
 		return st.inferMod.LaunchTyped1D(stream, int(poolFn), uint32(batch), 256, []fastTypedArg{
 			fastPtrArg(hidden),
 			fastPtrArg(maskPtr),
@@ -1312,6 +1339,7 @@ func runFastBERTCUDA(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERT
 	}
 	if memory != nil {
 		*memory = backend.BERTMemoryStats{
+			KudaMaskedMean:   useKudaPool,
 			TokenTableBits:   modelRes.tokBits,
 			TokenTableBytes:  modelRes.tokBytes,
 			TokenTableMapped: modelRes.weights.mapped != nil,

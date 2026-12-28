@@ -521,6 +521,45 @@ func TestBERTCUDAExecutorLifetime(t *testing.T) {
 	}
 }
 
+func TestKudaBERTMaskedMean(t *testing.T) {
+	rt, err := newDeviceRuntime()
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer rt.close()
+	if int(rt.ptr.major) < 8 {
+		t.Skip("fast BERT needs compute capability 8.0 or later")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	for _, pooling := range []string{"masked_mean", "cls"} {
+		spec := genericBERTTestSpec{vocab: 131, maxPos: 24, typeVocab: 2, layers: 1, hidden: 128, heads: 4, intermediate: 256, pooling: pooling, batch: 3, tokens: 17, epsilon: 1e-12}
+		step, inputs := buildSyntheticBERTInputsForGenericTest(spec)
+		for _, prec := range []string{"tf32", "bf16", "fp32"} {
+			t.Setenv("EOS_BERT_CUDA_PRECISION", prec)
+			for range 2 {
+				var meta backend.BERTMemoryStats
+				_, used, err := runGenericBERTCUDAWithMeta(rt, nil, step, inputs, &meta)
+				if err != nil || used != prec {
+					t.Fatalf("%s %s used %s: %v", pooling, prec, used, err)
+				}
+				if meta.KudaMaskedMean != (prec != "bf16" && pooling == "masked_mean") {
+					t.Fatalf("%s %s Kuda pooling %t", pooling, prec, meta.KudaMaskedMean)
+				}
+			}
+		}
+	}
+	// This private runtime exercised both the fast path and the FP32
+	// kernel cache. Neither cache may keep it alive after Close.
+	rt.close()
+	bertGenericCacheMu.Lock()
+	_, kernels := bertGenericKernelCache[rt]
+	_, bindings := bertGenericBindingCache[rt]
+	bertGenericCacheMu.Unlock()
+	if kernels || bindings {
+		t.Fatal("generic BERT retained a closed runtime")
+	}
+}
+
 func TestBERTCUDATokenTableParity(t *testing.T) {
 	rt, err := newDeviceRuntime()
 	if err != nil {

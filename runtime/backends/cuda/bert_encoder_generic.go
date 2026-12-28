@@ -10,6 +10,7 @@ import "C"
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -284,6 +285,7 @@ type bertGenericCachedKernels struct {
 	warp32Attn  *auxKernel
 	genericAttn *auxKernel
 	maskedMean  *auxKernel
+	kudaPool    bool
 }
 
 type bertGenericFastBinding struct {
@@ -299,6 +301,38 @@ var (
 	bertGenericKernelCache  = map[*deviceRuntime]*bertGenericCachedKernels{}
 	bertGenericBindingCache = map[*deviceRuntime]map[string]bertGenericFastBinding{}
 )
+
+// Select once per device runtime, alongside the attention modules.
+func loadMaskedMean(rt *deviceRuntime, kuda bool) (*auxKernel, error) {
+	if !kuda {
+		return rt.compileAuxKernel(bertMaskedMeanL2KernelSource, "manta_bert_masked_mean_l2_fp32")
+	}
+	ptx, err := decompressPTX(kudaReadoutPTX)
+	if err != nil {
+		return nil, err
+	}
+	k, err := rt.compileKernel(backend.CompiledKernel{
+		Entry:  "kd_masked_mean_l2",
+		Binary: &eosartifact.KernelBinary{Format: "ptx", Data: []byte(ptx)},
+	}, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &auxKernel{ptr: k.ptr}, nil
+}
+
+func cleanupGenericBERTInferenceState(rt *deviceRuntime) {
+	bertGenericCacheMu.Lock()
+	kernels := bertGenericKernelCache[rt]
+	delete(bertGenericKernelCache, rt)
+	delete(bertGenericBindingCache, rt)
+	bertGenericCacheMu.Unlock()
+	if kernels != nil {
+		rt.destroyAuxKernel(kernels.warp32Attn)
+		rt.destroyAuxKernel(kernels.genericAttn)
+		rt.destroyAuxKernel(kernels.maskedMean)
+	}
+}
 
 func getGenericBERTKernels(rt *deviceRuntime) (*bertGenericCachedKernels, error) {
 	bertGenericCacheMu.Lock()
@@ -316,7 +350,8 @@ func getGenericBERTKernels(rt *deviceRuntime) (*bertGenericCachedKernels, error)
 		rt.destroyAuxKernel(warp32)
 		return nil, fmt.Errorf("compile generic BERT attention kernel: %w", err)
 	}
-	maskedMean, err := rt.compileAuxKernel(bertMaskedMeanL2KernelSource, "manta_bert_masked_mean_l2_fp32")
+	useKuda := os.Getenv("EOS_KUDA") == "all" && int(rt.ptr.major)*10+int(rt.ptr.minor) >= 75
+	maskedMean, err := loadMaskedMean(rt, useKuda)
 	if err != nil {
 		rt.destroyAuxKernel(warp32)
 		rt.destroyAuxKernel(generic)
@@ -326,6 +361,7 @@ func getGenericBERTKernels(rt *deviceRuntime) (*bertGenericCachedKernels, error)
 		warp32Attn:  warp32,
 		genericAttn: generic,
 		maskedMean:  maskedMean,
+		kudaPool:    useKuda,
 	}
 	bertGenericCacheMu.Lock()
 	if existing := bertGenericKernelCache[rt]; existing != nil {
@@ -395,11 +431,11 @@ func runGenericBERTCUDAWithMeta(rt *deviceRuntime, mod *eosartifact.Module, step
 		}
 	}
 
-	out, err := runGenericBERTCUDAFP32WithConfig(rt, mod, cfg, bindings, inputs)
+	out, err := runGenericBERTCUDAFP32WithConfig(rt, mod, cfg, bindings, inputs, memory)
 	return out, "fp32", err
 }
 
-func runGenericBERTCUDAFP32WithConfig(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERTConfig, bindings []genericBERTWeightBinding, inputs []*backend.Tensor) (*backend.Tensor, error) {
+func runGenericBERTCUDAFP32WithConfig(rt *deviceRuntime, mod *eosartifact.Module, cfg genericBERTConfig, bindings []genericBERTWeightBinding, inputs []*backend.Tensor, memory *backend.BERTMemoryStats) (*backend.Tensor, error) {
 
 	inputIDs, attentionMask, tokenTypeIDs := inputs[0], inputs[1], inputs[2]
 	batch, tokens := inputIDs.Shape[0], inputIDs.Shape[1]
@@ -754,6 +790,9 @@ func runGenericBERTCUDAFP32WithConfig(rt *deviceRuntime, mod *eosartifact.Module
 	out := make([]float32, finalElements)
 	if err := rt.downloadFloat32(out, finalBuf); err != nil {
 		return nil, err
+	}
+	if memory != nil {
+		memory.KudaMaskedMean = kernels.kudaPool && cfg.pooling == "masked_mean"
 	}
 	return backend.NewTensorF32([]int{batch, cfg.hidden}, out), nil
 }

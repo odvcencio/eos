@@ -29,7 +29,7 @@ func (r *RoutedQ4) nedoKernel(fn *uintptr, name string) error {
 	module := r.module
 	if r.nedoKudaModule != 0 {
 		switch name {
-		case "nedo_pack", "nedo_global_mean_infer", "nedo_history", "kd_nedo_linear":
+		case "nedo_pack", "nedo_global_mean_infer", "nedo_history", "kd_nedo_linear", "nedo_v4_pack_precond":
 			module = r.nedoKudaModule
 		}
 	}
@@ -281,7 +281,7 @@ func (p *NeDOPredictor) record(flat []float32, off nedo.WeightOffsets) error {
 	}{
 		{"nedo_v4_reduce_stats", &v4ReduceStats}, {"nedo_v4_pack_precond", &v4PackPrecond}, {"nedo_v4_norm_lap_glob_weighted", &v4NormLapGlobWeighted}, {"nedo_v4_output_newton_skip", &v4OutputNewtonSkip},
 	} {
-		if err := routedCUDAError(k.name, r.d.function(k.fn, r.module, k.name)); err != nil && isV4 {
+		if err := r.nedoKernel(k.fn, k.name); err != nil && isV4 {
 			return err
 		}
 	}

@@ -63,6 +63,8 @@ type NeuCodecCUDA struct {
 	device  int32
 	devName string
 
+	kudaModule, kudaFSQ uintptr
+
 	unpackFn, im2colFn, gemmFn, gemmTCFn, gemmTC32x64Fn, groupNormFn, layerNormFn, attnFn uintptr
 	istftFn, overlapAddFn                                                                uintptr
 	smMajor, smMinor                                                                     int
@@ -288,6 +290,17 @@ func NewNeuCodecCUDA(device int, w NeuCodecWeights) (_ *NeuCodecCUDA, setupErr e
 		if err := routedCUDAError("load NeuCodec PTX", loadPTXGZ(c.d.load, &c.module, neuCodecPTX)); err != nil {
 			return err
 		}
+		// Keep the existing projection for alternate codebooks. For eight
+		// input levels Kuda reads codes directly and fuses the first GEMM.
+		if os.Getenv("EOS_KUDA") == "all" && c.smMajor*10+c.smMinor >= 75 && c.fsq.in == 8 && c.fsq.taps == 1 && c.fsq.out > 0 &&
+			c.fsq.out <= math.MaxInt32/maxF && len(w.FSQ.Weight) == 8*c.fsq.out && (len(w.FSQ.Bias) == 0 || len(w.FSQ.Bias) == c.fsq.out) {
+			if err := routedCUDAError("load Kuda NeuCodec", loadPTXGZ(c.d.load, &c.kudaModule, kudaReadoutPTX)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("resolve Kuda NeuCodec", c.d.function(&c.kudaFSQ, c.kudaModule, "kd_neucodec_fsq")); err != nil {
+				return err
+			}
+		}
 		for _, k := range []struct {
 			name string
 			fn   *uintptr
@@ -467,13 +480,23 @@ func (c *NeuCodecCUDA) applyBlock(b neuCodecBlockDevice, frames int) error {
 	return c.applyProj(b.down, c.xBuf, c.wideBuf, frames, 0, 1)
 }
 
-func (c *NeuCodecCUDA) runSpectrumKernelsLocked(frames int) error {
+func (c *NeuCodecCUDA) projectCodes(frames int) error {
+	if c.kudaFSQ != 0 {
+		width := int32(c.fsq.out)
+		return c.launch(c.kudaFSQ, (c.fsq.out+127)/128, frames, 128,
+			unsafe.Pointer(&c.codesBuf), unsafe.Pointer(&c.fsq.weight), unsafe.Pointer(&c.fsq.bias),
+			unsafe.Pointer(&c.wideBuf), unsafe.Pointer(&width))
+	}
 	f32 := int32(frames)
 	if err := c.launch(c.unpackFn, (frames*8+127)/128, 1, 128,
 		unsafe.Pointer(&c.codesBuf), unsafe.Pointer(&c.levelsBuf), unsafe.Pointer(&f32)); err != nil {
 		return err
 	}
-	if err := c.applyProj(c.fsq, c.wideBuf, c.levelsBuf, frames, 0, 0); err != nil {
+	return c.applyProj(c.fsq, c.wideBuf, c.levelsBuf, frames, 0, 0)
+}
+
+func (c *NeuCodecCUDA) runSpectrumKernelsLocked(frames int) error {
+	if err := c.projectCodes(frames); err != nil {
 		return err
 	}
 	if err := c.applyProj(c.expand, c.hiddenBuf, c.wideBuf, frames, 0, 0); err != nil {
@@ -730,6 +753,10 @@ func (c *NeuCodecCUDA) Close() error {
 			if c.weightsAlloc != 0 {
 				inner = errors.Join(inner, routedCUDAError("free NeuCodec weights", c.d.free(c.weightsAlloc)))
 				c.weightsAlloc = 0
+			}
+			if c.kudaModule != 0 {
+				inner = errors.Join(inner, routedCUDAError("unload Kuda NeuCodec", c.d.unload(c.kudaModule)))
+				c.kudaModule, c.kudaFSQ = 0, 0
 			}
 			if c.module != 0 {
 				inner = errors.Join(inner, routedCUDAError("unload NeuCodec module", c.d.unload(c.module)))

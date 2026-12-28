@@ -211,6 +211,104 @@ func TestDecoderKudaTurboQuant(t *testing.T) {
 	}
 }
 
+func TestKudaTurboQuantGains(t *testing.T) {
+	q, k := []float32{3, 1e6, 0, 4, 0, 0}, []float32{0, 0, 1e6, 20, 0, 0}
+	if got := tqPairGains(q, k, 6); !slices.Equal(got, []float32{.5, 32, 1.0 / 32, .5, 32, 1.0 / 32}) {
+		t.Fatalf("unexpected pair gains %v", got)
+	}
+	if tqPairGains(nil, k, 6) != nil || tqPairGains(q, k[:5], 6) != nil || tqPairGains(q, k, 5) != nil {
+		t.Fatal("missing or incomplete weights must disable balancing")
+	}
+	for _, x := range []float32{float32(math.NaN()), float32(math.Inf(1))} {
+		q[4] = x
+		if tqPairGains(q, k, 6) != nil {
+			t.Fatal("non-finite gain")
+		}
+	}
+}
+
+func TestDecoderKudaTurboQuantBalanced(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	t.Setenv("EOS_KUDA_TQ_MSE", "balanced")
+	const dim = 64
+	cfg := FastDecoderConfig{VocabSize: 256, HiddenSize: 4 * dim, IntermediateSize: 8 * dim, NumHiddenLayers: 2,
+		NumAttentionHeads: 4, NumKeyValueHeads: 2, HeadDim: dim, MaxPositionEmbeddings: 128,
+		RMSNormEps: 1e-6, RopeTheta: 1e6, SlidingWindowSize: 5, GlobalLayerStride: 2}
+	layers, norm, head := syntheticDecoderWeights(cfg, "q4", 64, 42)
+	// A factor of four on Q gives a factor of two on K. The second
+	// layer has no learned scales, so it should keep ordinary MSE.
+	for i := range layers[0].QNorm {
+		layers[0].QNorm[i], layers[0].KNorm[i] = 4, 1
+	}
+	layers[1].QNorm, layers[1].KNorm = nil, nil
+	d, err := NewFastDecoderCUDA(cfg, FastDecoderLinearWeight{}, layers, norm, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	t.Setenv("EOS_KUDA_TQ_MSE", "0")
+	for _, bits := range []int{8, 4} {
+		c, err := d.newTurboQuantKVCache(32, bits, 42, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if !c.TurboQuantMSEKeys() {
+			t.Fatal("expected Kuda MSE")
+		}
+		for l := range layers {
+			key := make([]float32, c.kvDim)
+			key[0] = 3
+			key[dim/2] = 4
+			if err := c.UploadLayerKV(l, key, key, 1); err != nil {
+				t.Fatal(err)
+			}
+			var n [1]float32
+			if err := d.kernels.DownloadF32(n[:], c.tqKNorms+uint64(4*l*c.maxSeqLen*c.numKVHeads)); err != nil {
+				t.Fatal(err)
+			}
+			want := float32(5)
+			if bits == 4 && l == 0 {
+				want = 10
+			}
+			if n[0] != want {
+				t.Fatalf("layer %d bits %d imported key norm %g want %g", l, bits, n[0], want)
+			}
+		}
+		c.Reset()
+		for step, count := range []int{7, 3, 1} {
+			d.kudaSubmitted = 0
+			x := make([]float32, count*cfg.HiddenSize)
+			for i := range x {
+				x[i] = float32(i%31) * .01
+			}
+			y, _, err := d.ForwardEmbeddings(x, c, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range y {
+				if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+					t.Fatal("nonfinite logits")
+				}
+			}
+			fresh := d.kudaSubmitted&(1<<(kdOpsCount+kdPrefill)) != 0
+			if fresh != (step == 0 && bits == 4) {
+				t.Fatalf("step %d bits %d fresh prefill %t", step, bits, fresh)
+			}
+			want := uint64(1<<(kdTQBase+kdTQCombined) | 1<<(kdTQBase+kdTQAttention))
+			if fresh {
+				want |= 1 << (kdTQBase + kdTQAppend)
+			}
+			if d.kudaSubmitted&want != want {
+				t.Fatalf("step %d bits %d kernel mask %#x missing %#x", step, bits, d.kudaSubmitted, want)
+			}
+		}
+	}
+}
+
 func TestDecoderKudaTurboQuantMSE(t *testing.T) {
 	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
 		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")

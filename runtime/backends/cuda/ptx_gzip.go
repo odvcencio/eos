@@ -16,6 +16,9 @@ import (
 //go:embed kuda_looped.ptx.gz
 var kudaLoopedPTX []byte
 
+//go:embed kuda_readout.ptx.gz
+var kudaReadoutPTX []byte
+
 var ptxGzipCache sync.Map // map[*byte]string
 
 func decompressPTX(gz []byte) (string, error) {

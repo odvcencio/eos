@@ -3619,6 +3619,7 @@ type fastDecoderLayerGPU struct {
 	bv     uint64
 	wo     fastDecoderWeightGPU
 	bo     uint64
+	tqGain uint64
 	qNorm  uint64
 	kNorm  uint64
 	norm2W uint64
@@ -4589,6 +4590,7 @@ type FastDecoderCUDA struct {
 	kudaQ8        *fastCustomModule
 	kudaTQ        *fastCustomModule
 	kudaTQEnabled bool
+	kudaTQBalanced bool
 	kudaTQMSE     bool
 	kudaQ4        *fastCustomModule
 	kudaRows      *fastCustomModule
@@ -5011,6 +5013,14 @@ func NewFastDecoderCUDA(
 	if err := d.loadKudaDecoder(); err != nil {
 		return cleanupOnErr(err)
 	}
+	if d.kudaTQBalanced && cfg.kudaHeads() {
+		for i, lw := range layers {
+			gain := tqPairGains(lw.QNorm, lw.KNorm, cfg.HeadDim)
+			if d.layers[i].tqGain, err = uploadOpt(gain); err != nil {
+				return cleanupOnErr(err)
+			}
+		}
+	}
 	return d, nil
 }
 
@@ -5062,6 +5072,7 @@ func (d *FastDecoderCUDA) Close() {
 		free(&gl.bo)
 		free(&gl.qNorm)
 		free(&gl.kNorm)
+		free(&gl.tqGain)
 		free(&gl.norm2W)
 		freeWeight(&gl.wGate)
 		freeWeight(&gl.wUp)
@@ -6003,8 +6014,19 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				fastIntArg(cache.kSignStride),
 				fastIntArg(cache.vPackedStride),
 			}
+			// The first prompt already has uncompressed Q/K/V. Append to
+			// the packed cache for future steps, but avoid re-reading it
+			// for this chunk. Later chunks need the earlier cached keys.
+			fresh := uint32(0)
+			if layer.tqGain != 0 && cache.tqKuda && cache.tqBits == 4 && d.kudaAttn != nil && startPos == 0 {
+				fresh = d.cfg.kudaPrefillGrid(startPos, T, cache.maxSeqLen)
+			}
 			qjl := d.dQQJL
-			if cache.kSignStride == 0 {
+			if fresh != 0 {
+				if err := cache.launchTQ(stream, dikTQKVAppend, uint32(T*d.cfg.NumKeyValueHeads), 128, params[:appendArgs]); err != nil {
+					return nil, nil, err
+				}
+			} else if cache.kSignStride == 0 {
 				// MSE shares one grid between the KV and query blocks.
 				// kudaTurboQuant bounds T*nq by MaxUint32 / headDim.
 				qjl = 0
@@ -6038,7 +6060,11 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				}
 			}
 
-			if T == 1 && !cache.tqKuda {
+			if fresh != 0 {
+				if err := d.kudaPrefill(stream, fresh, d.dK, d.dV, startPos, T, cache.maxSeqLen, window, attnScale); err != nil {
+					return nil, nil, err
+				}
+			} else if T == 1 && !cache.tqKuda {
 				if err := d.mod.LaunchTyped1D(stream, int(dikAttnDecodeTQ), uint32(d.cfg.NumAttentionHeads), 256, []fastTypedArg{
 					fastPtrArg(d.dQRot),
 					fastPtrArg(qjl),

@@ -433,7 +433,7 @@ func (e *PretrainedBERTTextEmbedder) EncoderExecutionProvenance() PretrainedBERT
 		provenance.HostReferenceExecutionStatus = stats.hostReferenceExecutionStatus
 		if stats.genericCUDADeviceRuns > 0 && stats.hostReferenceRuns == 0 {
 			provenance.ExecutionMode = "pretrained_bert_cuda_device"
-			if stats.memory.TokenTableBits != 0 {
+			if stats.memory.TokenTableBits != 0 || stats.memory.KudaMaskedMean {
 				snapshot := stats.memory
 				provenance.BERTMemory = &snapshot
 			}

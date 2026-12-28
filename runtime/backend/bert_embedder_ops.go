@@ -13,6 +13,7 @@ import (
 // successful batch. WeightBytes, ScratchBytes and WorkspaceBytes cover the
 // encoder cache on this runtime, excluding CUDA context and driver overhead.
 type BERTMemoryStats struct {
+	KudaMaskedMean   bool `json:"kuda_masked_mean,omitempty"`
 	TokenTableBits   int  `json:"token_table_bits"`
 	TokenTableBytes  int  `json:"token_table_bytes"`
 	TokenTableMapped bool `json:"token_table_mapped"`

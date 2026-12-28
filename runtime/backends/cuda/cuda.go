@@ -453,7 +453,7 @@ func (e *executor) dispatchStep(_ context.Context, step eosartifact.Step, output
 				return backend.StepDispatchResult{}, true, err
 			}
 			meta["bert_precision"] = precision
-			if memory.TokenTableBits != 0 {
+			if memory.TokenTableBits != 0 || memory.KudaMaskedMean {
 				meta["bert_memory"] = memory
 			}
 			return backend.StepDispatchResult{

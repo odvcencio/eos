@@ -3463,6 +3463,7 @@ func (rt *deviceRuntime) close() {
 	rt.releaseAllAttentionResidentTrainHandles()
 	rt.releaseAllFFNResidentTrainHandles()
 	cleanupFastBERTInferenceState(rt)
+	cleanupGenericBERTInferenceState(rt)
 	for sig, g := range rt.graphCache {
 		g.destroy()
 		delete(rt.graphCache, sig)

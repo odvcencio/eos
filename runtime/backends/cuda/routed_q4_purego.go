@@ -68,6 +68,7 @@ type RoutedQ4 struct {
 	lib, ctx, module            uintptr
 	kuda                        kudaLooped
 	nedoKudaModule              uintptr
+	kudaSumModule, kudaSum      uintptr
 	selection                   kudaSelection
 	routes                      kudaRoutes
 	transpose                   kudaTranspose
@@ -253,6 +254,16 @@ func newRoutedQ4(device, hidden, width, topK int, stageWeights bool, cacheBytes 
 			{"eos_routed_q4_matvec", &r.matvec}, {"eos_routed_q4_swiglu", &r.swiglu}, {"eos_routed_q4_softcap_swiglu", &r.softcapSwiglu}, {"eos_routed_q4_reduce", &r.reduce},
 		} {
 			if err := routedCUDAError(kernel.name, r.d.function(kernel.fn, r.module, kernel.name)); err != nil {
+				return err
+			}
+		}
+		// Resolve before recording any graphs. The packed four-column
+		// reduction also handles the shared expert in recurrent decoding.
+		if r.kuda.standalone && r.smMajor*10+r.smMinor >= 75 && hidden%4 == 0 {
+			if err := routedCUDAError("load Kuda expert sum", loadPTXGZ(r.d.load, &r.kudaSumModule, kudaReadoutPTX)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("resolve Kuda expert sum", r.d.function(&r.kudaSum, r.kudaSumModule, "kd_expert_sum4")); err != nil {
 				return err
 			}
 		}
@@ -573,10 +584,20 @@ func (r *RoutedQ4) reduceExperts(count int) error {
 func (r *RoutedQ4) reduceExpertsWithBias(count int, bias uint64) error {
 	partial, coeff, out, hidden, n := r.partial, r.coef, r.out, int32(r.hidden), int32(count)
 	blocks, threads := (r.hidden+127)/128, 128
-	if r.hidden%4 == 0 {
-		blocks, threads = (r.hidden/4+31)/32, 32
+	fn := r.reduce
+	// The native fallback also uses one thread per channel on unaligned
+	// inputs. Launch the smaller vector grid only for aligned float4 rows.
+	if r.hidden%4 == 0 && (partial|out|bias)&15 == 0 {
+		threads = 32
+		if r.kudaSum != 0 {
+			fn = r.kudaSum
+		}
 	}
-	return r.gpuLaunch(r.reduce, blocks, 1, threads, unsafe.Pointer(&partial), unsafe.Pointer(&coeff), unsafe.Pointer(&out), unsafe.Pointer(&bias), unsafe.Pointer(&hidden), unsafe.Pointer(&n))
+	err := r.gpuLaunch(fn, blocks, 1, threads, unsafe.Pointer(&partial), unsafe.Pointer(&coeff), unsafe.Pointer(&out), unsafe.Pointer(&bias), unsafe.Pointer(&hidden), unsafe.Pointer(&n))
+	if err == nil && fn != 0 && fn == r.kudaSum {
+		r.stats.KudaExpertSum = true
+	}
+	return err
 }
 
 func (r *RoutedQ4) readExpertOutput(dst []float32, count int) error {
@@ -637,6 +658,10 @@ func (r *RoutedQ4) Close() error {
 		if r.selection.module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda selection module", r.d.unload(r.selection.module)))
 			r.selection = kudaSelection{}
+		}
+		if r.kudaSumModule != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda expert sum", r.d.unload(r.kudaSumModule)))
+			r.kudaSumModule, r.kudaSum = 0, 0
 		}
 		if r.nedoKudaModule != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda NeDO module", r.d.unload(r.nedoKudaModule)))

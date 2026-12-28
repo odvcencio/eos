@@ -65,10 +65,37 @@ func (c *FastDecoderKVCache) TurboQuantMSEKeys() bool {
 	return c.tqKMSE != 0 && c.tqKuda && c.kSignStride == 0
 }
 
-// MSE caches omit all three correction buffers. Keep their kernel
-// arguments null even for nonzero layers and imported prefix chunks.
+// tqPairGains balances the RMSNorm scales of each half-split RoPE pair.
+// Multiplying K by sqrt(q/k) and Q by its reciprocal gives the two
+// channels the same expected magnitude without changing their dot product.
+// Bound the gain for unusually small or large learned scales.
+func tqPairGains(q, k []float32, dim int) []float32 {
+	if dim <= 0 || dim%2 != 0 || len(q) < dim || len(k) < dim {
+		return nil
+	}
+	g := make([]float32, dim)
+	half := dim / 2
+	for i := 0; i < half; i++ {
+		u := math.Hypot(float64(q[i]), float64(q[i+half]))
+		v := math.Hypot(float64(k[i]), float64(k[i+half]))
+		if math.IsNaN(u+v) || math.IsInf(u+v, 0) {
+			return nil
+		}
+		scale := math.Sqrt(max(u, 0.1) / max(v, 0.1))
+		g[i] = float32(min(32, max(1.0/32, scale)))
+		g[i+half] = g[i]
+	}
+	return g
+}
+
+// Reuse the unused matrix argument for optional MSE gains. Both the
+// import and forward paths must use the same physical layer's table.
 func (c *FastDecoderKVCache) tqCorrection(layer int) (signs, residual, matrix uint64) {
 	if c.kSignStride == 0 {
+		if c.tqBits == 4 && c.parent.kudaTQBalanced {
+			physical := c.parent.cfg.LogicalPhysicalLayer(layer)
+			return 0, 0, c.parent.layers[physical].tqGain
+		}
 		return 0, 0, 0
 	}
 	heads := uint64(layer) * uint64(c.numKVHeads)
