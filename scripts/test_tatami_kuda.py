@@ -5,7 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import tatami_pbr as tatami
 
@@ -118,6 +118,28 @@ class TatamiNodeTest(unittest.TestCase):
             for p in (torch.ones(2, 5), torch.ones(2, 2, 5), torch.ones(2, 1, 10)[:, :, ::2]):
                 self.assertEqual(gate(x, x, p), "fallback")
         self.assertEqual(fallback.call_count, 3)
+
+    def test_first_launch_on_a_fresh_worker(self):
+        if (sys.platform != "linux" or torch.version.cuda is None or not torch.cuda.is_available()
+                or torch.cuda.get_device_capability()[0] < 8):
+            self.skipTest("requires a Linux CUDA SM80+ device")
+        x, y = torch.randn(2, 2, 7, 256, device="cuda", dtype=torch.bfloat16)
+        p = torch.randn(2, 1536, device="cuda", dtype=x.dtype).chunk(2, dim=-1)[1]
+        torch.cuda.synchronize()
+
+        def submit():
+            with torch.inference_mode():
+                calls = {"modulate": 0, "gate": 0}
+                a, gate = node._modulate(self.fail, calls)(x, p)
+                z = node._gate(self.fail, calls)(x, y, gate)
+                shift, scale, g = p.chunk(3, dim=-1)
+                self.assertTrue(torch.equal(a, torch.addcmul(shift[:, None], x, 1 + scale[:, None])))
+                self.assertTrue(torch.equal(z, torch.addcmul(y, g[:, None], x)))
+                self.assertEqual(calls, {"modulate": 1, "gate": 1})
+
+        for query in (node._raw_stream, None):
+            with patch.object(node, "_raw_stream", query), ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(submit).result()
 
     def test_matches_qwen_on_non_default_stream(self):
         if (sys.platform != "linux" or torch.version.cuda is None or not torch.cuda.is_available()

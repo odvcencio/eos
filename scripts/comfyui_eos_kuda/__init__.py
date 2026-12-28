@@ -93,6 +93,13 @@ def _submit(device, kind, x, params, residual):
     stream = _raw_stream(device) if _raw_stream else torch.cuda.current_stream(device).cuda_stream
     context = _state.context
     _check(lib.cuCtxGetCurrent(ct.byref(context)), "current context")
+    if not context.value:
+        # A fresh worker can report the correct ordinal before the CUDA
+        # runtime has bound its primary context to this thread.
+        torch.cuda.set_device(device)
+        _check(lib.cuCtxGetCurrent(ct.byref(context)), "initialize current context")
+        if not context.value:
+            raise RuntimeError("No CUDA context for Tatami on this thread")
     fn = _kernels(context.value)[1][kind, x.dtype]
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
     args = _state.args
