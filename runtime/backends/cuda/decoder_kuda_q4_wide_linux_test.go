@@ -41,8 +41,17 @@ func TestDecoderKudaQ4Wide(t *testing.T) {
 	// Three inactive warps in the final block still have to stage X.
 	// The final tile contains just two 32-column chunks.
 	cfg := FastDecoderConfig{VocabSize: 1025, HiddenSize: 1088, IntermediateSize: 1088, NumHiddenLayers: 1, NumAttentionHeads: 17, NumKeyValueHeads: 1, HeadDim: 64, MaxPositionEmbeddings: 128, RMSNormEps: 1e-6, RopeTheta: 1e6}
-	d := makeSyntheticDecoder(t, cfg, "q4", 64, 41)
+	// A calibrated Q8 first query must not hide a wide Q4 LM head.
+	layers, norm, head := syntheticDecoderWeights(cfg, "q4", 64, 41)
+	layers[0].QProj = makeSyntheticFastDecoderLinear(rand.New(rand.NewSource(12)), cfg.HiddenSize, cfg.HiddenSize, "q8", 64)
+	d, err := NewFastDecoderCUDA(cfg, FastDecoderLinearWeight{}, layers, norm, head)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer d.Close()
+	if d.kudaQ4 == nil || d.kudaQ8 == nil {
+		t.Fatal("mixed model needs both projection modules")
+	}
 	rng := rand.New(rand.NewSource(568))
 	upload := func(n int) uint64 {
 		v := make([]float32, n)
