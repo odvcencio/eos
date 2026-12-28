@@ -221,6 +221,12 @@ combines shared and per-layer router biases when you switch adapters.
 Check `kuda_router_bias` for this step. The workspace keeps up to 1 MiB
 of base biases on the device and falls back to host updates under memory
 pressure.
+For FP32 LoRA adapters of rank 1 through 256, `EOS_KUDA=1` can combine
+two to four updates to the query, key, value and attention gate in two
+launches. Their Q4 base projections must be ready together. Look for
+`kuda_grouped_lora` in the training JSON or `vram_stats.stats`.
+`EOS_KUDA=all` also runs eligible individual FP32 updates with Kuda
+and reports `kuda_lora`. BF16 and higher ranks use the existing kernels.
 You can resume an existing checkpoint with the switch on or off.
 To compare 20 training steps on a small synthetic model, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.

@@ -165,7 +165,7 @@ func generate(check bool) error {
 	var outputs []generatedFile
 	// Test every launch layout before replacing any checked-in artifact.
 	for _, m := range []module{
-		{"looped", []string{"--ptx-groups=5", "--ptx-rows", "--ptx-batch-rows=4", "--ptx-indexed-rows"}},
+		{"looped", []string{"--ptx-groups=5", "--ptx-rows", "--ptx-block-rows", "--ptx-batch-rows=4", "--ptx-indexed-rows"}},
 		{"selection", []string{"--ptx-split-rows"}},
 		{"routes", nil},
 		{"transpose", []string{"--ptx-split-rows"}},

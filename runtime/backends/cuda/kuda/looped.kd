@@ -365,3 +365,28 @@ func router_bias(base: []f32, first: []f32, second: []f32, out: []mut f32, count
         out[i] = v
     }
 }
+
+// Match the 256-thread first projection and the ordered rank loop in
+// the second projection. Each job owns its own rank-sized workspace.
+@fastmath
+@export("eos_lora_input")
+func lora_input(a: []f32, x: []f32, tmp: []mut f32) {
+    par for row in 0..tmp.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            sum = sum + a[row * x.len + j] * x[j]
+        }
+        tmp[row] = sum
+    }
+}
+
+@export("eos_lora_output")
+func lora_output(b: []f32, tmp: []f32, out: []mut f32, scale: f32) {
+    par for row in 0..out.len {
+        var sum: f32 = 0.0f32
+        for j in 0..tmp.len {
+            sum = sum + b[row * tmp.len + j] * tmp[j]
+        }
+        out[row] = out[row] + scale * sum
+    }
+}

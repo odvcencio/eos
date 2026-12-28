@@ -257,6 +257,12 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 		if stats.KudaAdamW {
 			report["kuda_adamw"] = true
 		}
+		if stats.KudaLoRA {
+			report["kuda_lora"] = true
+		}
+		if stats.KudaGroupedLoRA {
+			report["kuda_grouped_lora"] = true
+		}
 		if stats.KudaRouterBias {
 			report["kuda_router_bias"] = true
 		}

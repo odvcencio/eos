@@ -5,21 +5,23 @@ package cuda
 type RoutedQ4Stats struct {
 	// These flags record successful Kuda kernel submissions, including
 	// submissions during graph capture. Replay requires no host launch.
-	KudaAdvance    bool   `json:"kuda_advance,omitempty"`
-	KudaRouterBias bool   `json:"kuda_router_bias,omitempty"`
-	KudaKV         bool   `json:"kuda_kv_conv_norm,omitempty"`
-	KudaReset      bool   `json:"kuda_reset,omitempty"`
-	KudaCounters   bool   `json:"kuda_counters,omitempty"`
-	KudaCheckpoint bool   `json:"kuda_checkpoint,omitempty"`
-	KudaSConv      bool   `json:"kuda_sconv,omitempty"`
-	KudaAdamW      bool   `json:"kuda_adamw,omitempty"`
-	KudaAdamWPacks uint64 `json:"kuda_adamw_packs,omitempty"`
-	KudaGroupedRMS bool   `json:"kuda_grouped_rms,omitempty"`
-	KudaRMS        bool   `json:"kuda_rms,omitempty"`
-	KudaGroupedF32 bool   `json:"kuda_grouped_f32,omitempty"`
-	KudaGroupedQ4  bool   `json:"kuda_grouped_q4,omitempty"`
-	KudaQ4Matvec   bool   `json:"kuda_q4_matvec,omitempty"`
-	KudaF32Matvec  bool   `json:"kuda_f32_matvec,omitempty"`
+	KudaAdvance     bool   `json:"kuda_advance,omitempty"`
+	KudaLoRA        bool   `json:"kuda_lora,omitempty"`
+	KudaGroupedLoRA bool   `json:"kuda_grouped_lora,omitempty"`
+	KudaRouterBias  bool   `json:"kuda_router_bias,omitempty"`
+	KudaKV          bool   `json:"kuda_kv_conv_norm,omitempty"`
+	KudaReset       bool   `json:"kuda_reset,omitempty"`
+	KudaCounters    bool   `json:"kuda_counters,omitempty"`
+	KudaCheckpoint  bool   `json:"kuda_checkpoint,omitempty"`
+	KudaSConv       bool   `json:"kuda_sconv,omitempty"`
+	KudaAdamW       bool   `json:"kuda_adamw,omitempty"`
+	KudaAdamWPacks  uint64 `json:"kuda_adamw_packs,omitempty"`
+	KudaGroupedRMS  bool   `json:"kuda_grouped_rms,omitempty"`
+	KudaRMS         bool   `json:"kuda_rms,omitempty"`
+	KudaGroupedF32  bool   `json:"kuda_grouped_f32,omitempty"`
+	KudaGroupedQ4   bool   `json:"kuda_grouped_q4,omitempty"`
+	KudaQ4Matvec    bool   `json:"kuda_q4_matvec,omitempty"`
+	KudaF32Matvec   bool   `json:"kuda_f32_matvec,omitempty"`
 
 	// KudaRouter records device top-k selection and weight normalization.
 	KudaRouter bool `json:"kuda_router,omitempty"`
