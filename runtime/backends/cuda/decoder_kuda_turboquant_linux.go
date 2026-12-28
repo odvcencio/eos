@@ -11,6 +11,9 @@ import (
 //go:embed kuda_turboquant.ptx.gz
 var kudaTurboQuantPTX []byte
 
+//go:embed kuda_turboquant_mse.ptx.gz
+var kudaTurboQuantMSEPTX []byte
+
 const (
 	kdTQAppend = iota
 	kdTQQuery
@@ -33,16 +36,40 @@ func (d *FastDecoderCUDA) loadKudaTurboQuant() error {
 	if d.kudaTQ != nil {
 		return nil
 	}
-	ptx, err := decompressPTX(kudaTurboQuantPTX)
+	packed, prefix := kudaTurboQuantPTX, "kd_tq_"
+	if d.kudaTQMSE {
+		packed, prefix = kudaTurboQuantMSEPTX, "kd_tq_mse_"
+	}
+	ptx, err := decompressPTX(packed)
 	if err != nil {
 		return err
 	}
-	m, err := newFastCustomModule(d.rt, ptx, []string{"kd_tq_kv_append", "kd_tq_prepare_q", "kd_tq_attention"}, true)
+	m, err := newFastCustomModule(d.rt, ptx, []string{prefix + "kv_append", prefix + "prepare_q", prefix + "attention"}, true)
 	if err != nil {
 		return fmt.Errorf("load Kuda TurboQuant kernels: %w", err)
 	}
 	d.kudaTQ = m
 	return nil
+}
+
+// TurboQuantMSEKeys reports the layout of this allocated cache, including
+// when an unsupported head width fell back to the CUDA sign correction.
+func (c *FastDecoderKVCache) TurboQuantMSEKeys() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tqKMSE != 0 && c.tqKuda && c.kSignStride == 0
+}
+
+// MSE caches omit all three correction buffers. Keep their kernel
+// arguments null even for nonzero layers and imported prefix chunks.
+func (c *FastDecoderKVCache) tqCorrection(layer int) (signs, residual, matrix uint64) {
+	if c.kSignStride == 0 {
+		return 0, 0, 0
+	}
+	heads := uint64(layer) * uint64(c.numKVHeads)
+	slots := heads * uint64(c.maxSeqLen)
+	return c.tqKSigns + slots*uint64(c.kSignStride), c.tqKResNorms + slots*4,
+		c.tqSTilde + heads*uint64(c.headDim*c.headDim)*4
 }
 
 func (c *FastDecoderKVCache) launchTQ(stream uintptr, native decInferKernelKind, grid, threads uint32, args []fastTypedArg) error {

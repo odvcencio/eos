@@ -8,6 +8,8 @@ type cudaDecoderState struct{}
 
 type cudaKVCacheState struct{}
 
+func (*cudaKVCacheState) mseKeys() bool { return false }
+
 // EnableCUDA returns an error when built without linux && cgo CUDA support.
 func (m *DecoderModel) EnableCUDA() error {
 	return fmt.Errorf("CUDA decoder backend requires linux && cgo")
