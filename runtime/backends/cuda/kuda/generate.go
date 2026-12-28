@@ -20,7 +20,7 @@ import (
 
 const (
 	// The standalone generators continue to ship after the Go CLI was retired.
-	kudaVersion     = "v0.15.2-0.20261228221925-f8514d219426"
+	kudaVersion     = "v0.15.2-0.20261228223448-66f9bd3c0915"
 	compilerVersion = "v0.15.2-0.20261228111156-69635112a556"
 	compiler        = "github.com/odvcencio/kuda/cmd/kuda@" + compilerVersion
 	manifest        = "ptx_manifest.json"
@@ -303,7 +303,7 @@ func generate(check bool) error {
 		{"q8", "q8", quant, nil},
 		{"q4", "q8", quant, []string{"q4"}},
 		{"nedo", "nedo", "5be94ca41384a0defb06f71038d524e635b596e4ecd4f7dffc518b84afd811bb", nil},
-		{"readout", "readout", "9b09ed9b83d571fc882e38c81f1e85b8ce6f271bb58b89b63db98f2e1cff8dab", nil},
+		{"readout", "readout", "191a2d9a3e8bd6fb09c7e1630873b10e5fffa82c879c6321dec5f7f82ca68ff8", nil},
 		{"tq3", "tq3", tq3, nil},
 		{"tq3_tensor", "tq3", tq3, []string{"tensor"}},
 		{"rows", "rows", "d7275a19d5153a53279d53d376414e0d10d44b0955556b4c6e56ac363568bf54", nil},
