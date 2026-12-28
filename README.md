@@ -216,10 +216,15 @@ value to the current cache position. The next kernel reads that layer's
 history, respecting its sliding window. Both kernels read the position
 on the GPU so graph replay can advance without rebuilding the graph.
 
-Q8 projections, fused Q8 activation quantization, unsupported head widths
-and multi-token prefill retain their CUDA implementations. The Kuda
-attention kernels require an NVIDIA GPU with compute capability 7.5 or
-higher and a dense cache. They do not run on TurboQuant caches.
+During prompt prefill, Kuda shares each key and value load across up to
+four adjacent queries of the same head. Each query sees only its own
+causal history, including when the prompt arrives in chunks. This path
+uses the existing dense cache and needs no extra score buffer.
+
+The Kuda attention kernels require a dense cache and an NVIDIA GPU with
+compute capability 7.5 or higher. CUDA still handles prefill projections
+and cache writes, Q8 projections and fused Q8 activation quantization.
+Unsupported attention shapes and TurboQuant caches also stay on CUDA.
 
 Compare generated tokens and latency with `EOS_KUDA=0` on your device.
 Kuda Q4 projections use FP32 activations, so tokens can differ from CUDA
@@ -231,6 +236,10 @@ the benchmark with a local model file.
 EOS_TEST_KUDA_MLL="$PWD/model-q4.mll" CGO_ENABLED=1 go test ./runtime/backends/cuda \
   -run '^$' -bench '^BenchmarkDecoderKuda$' -benchtime=5x
 ```
+
+Use `-bench '^BenchmarkDecoderKudaPrefill$'` to time warm prompt
+processing at 64, 256 and 1,024 tokens, up to the model's context limit.
+Each iteration resets the cache and returns the last token's logits.
 
 ### Serve Aether Mini and Max
 

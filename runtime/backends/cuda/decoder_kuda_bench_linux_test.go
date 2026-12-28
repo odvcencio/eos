@@ -3,15 +3,14 @@
 package cuda
 
 import (
+	"fmt"
 	"os"
 	"testing"
 
 	eos "m31labs.dev/eos/runtime"
 )
 
-// Compare identical token IDs even if activation precision changes a prediction
-// or one mode would have sampled an early end-of-sequence token.
-func BenchmarkDecoderKuda(b *testing.B) {
+func benchmarkKudaModes(b *testing.B, run func(*testing.B, *eos.DecoderModel, []int32)) {
 	path := os.Getenv("EOS_TEST_KUDA_MLL")
 	if path == "" {
 		b.Skip("set EOS_TEST_KUDA_MLL to a local dense .mll model")
@@ -38,34 +37,73 @@ func BenchmarkDecoderKuda(b *testing.B) {
 			if len(ids) == 0 {
 				b.Fatal("empty token sequence")
 			}
-			const steps, warm = 64, 4
-			cache, err := m.NewKVCache(eos.KVCacheModeDense, 0, len(ids)+warm+steps)
-			if err != nil {
-				b.Fatal(err)
+			run(b, m, ids)
+		})
+	}
+}
+
+func BenchmarkDecoderKudaPrefill(b *testing.B) {
+	benchmarkKudaModes(b, func(b *testing.B, m *eos.DecoderModel, ids []int32) {
+		for _, n := range []int{64, 256, 1024} {
+			if m.Config.MaxPositionEmbeddings > 0 && n > m.Config.MaxPositionEmbeddings {
+				continue
 			}
-			defer cache.Close()
-			var logits []float32
-			step := func(i int) {
-				logits, err = m.DecodeStepInto(ids[i%len(ids)], cache, logits)
+			b.Run(fmt.Sprintf("tokens%d", n), func(b *testing.B) {
+				input := make([]int32, n)
+				for i := range input {
+					input[i] = ids[i%len(ids)]
+				}
+				cache, err := m.NewKVCache(eos.KVCacheModeDense, 0, n)
 				if err != nil {
 					b.Fatal(err)
 				}
-			}
-			for b.Loop() {
-				b.StopTimer()
-				cache.Reset()
-				if _, err = m.Prefill(ids, cache); err != nil {
+				defer cache.Close()
+				if _, err := m.Prefill(input, cache); err != nil {
 					b.Fatal(err)
 				}
-				for i := range warm {
-					step(i)
+				for b.Loop() {
+					cache.Reset()
+					if _, err := m.Prefill(input, cache); err != nil {
+						b.Fatal(err)
+					}
 				}
-				b.StartTimer()
-				for i := range steps {
-					step(warm + i)
-				}
+				b.ReportMetric(float64(n*b.N)/b.Elapsed().Seconds(), "tokens/s")
+			})
+		}
+	})
+}
+
+// Compare identical token IDs even if activation precision changes a prediction
+// or one mode would have sampled an early end-of-sequence token.
+func BenchmarkDecoderKuda(b *testing.B) {
+	benchmarkKudaModes(b, func(b *testing.B, m *eos.DecoderModel, ids []int32) {
+		const steps, warm = 64, 4
+		cache, err := m.NewKVCache(eos.KVCacheModeDense, 0, len(ids)+warm+steps)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer cache.Close()
+		var logits []float32
+		step := func(i int) {
+			logits, err = m.DecodeStepInto(ids[i%len(ids)], cache, logits)
+			if err != nil {
+				b.Fatal(err)
 			}
-			b.ReportMetric(float64(steps*b.N)/b.Elapsed().Seconds(), "tokens/s")
-		})
-	}
+		}
+		for b.Loop() {
+			b.StopTimer()
+			cache.Reset()
+			if _, err = m.Prefill(ids, cache); err != nil {
+				b.Fatal(err)
+			}
+			for i := range warm {
+				step(i)
+			}
+			b.StartTimer()
+			for i := range steps {
+				step(warm + i)
+			}
+		}
+		b.ReportMetric(float64(steps*b.N)/b.Elapsed().Seconds(), "tokens/s")
+	})
 }

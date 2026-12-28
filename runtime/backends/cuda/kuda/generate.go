@@ -131,8 +131,7 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 // Pin and verify its source before compiling it. Only regeneration needs
 // the module. The serving binary embeds the compressed result.
 func buildAttention(tmp string) ([]byte, error) {
-	const module = "github.com/odvcencio/kuda@v0.12.1-0.20261228023538-532e7e627421"
-	const expected = "0331e5fbec2755db9c1d2f379ee66e0ac542ac6feeec2491f5a32159cafcc7eb"
+	const module = "github.com/odvcencio/kuda@v0.12.1-0.20261228031641-3d3f8586c92f"
 	cmd := exec.Command("go", "mod", "download", "-json", module)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stderr = os.Stderr
@@ -144,22 +143,42 @@ func buildAttention(tmp string) ([]byte, error) {
 	if err := json.Unmarshal(info, &mod); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(filepath.Join(mod.Dir, "scripts", "ptx_decode.kd"))
+	decode, err := emitAttention(tmp, mod.Dir, "decode", "0331e5fbec2755db9c1d2f379ee66e0ac542ac6feeec2491f5a32159cafcc7eb", "both")
+	if err != nil {
+		return nil, err
+	}
+	prefill, err := emitAttention(tmp, mod.Dir, "prefill", "eb7ab3ba2595037977486df9b707b3bedb6d2de588a08c12e59cce1d4bb974bd")
+	if err != nil {
+		return nil, err
+	}
+	// Both programs can also emit standalone modules. Keep a single
+	// header and load all entries together before graph capture.
+	header := []byte(".version 6.4\n.target sm_75\n.address_size 64\n")
+	body, ok := bytes.CutPrefix(prefill, header)
+	if !ok || !bytes.HasPrefix(decode, header) {
+		return nil, fmt.Errorf("unexpected Kuda attention PTX header")
+	}
+	return append(decode, body...), nil
+}
+
+func emitAttention(tmp, dir, name, expected string, args ...string) ([]byte, error) {
+	script := "ptx_" + name + ".kd"
+	data, err := os.ReadFile(filepath.Join(dir, "scripts", script))
 	if err != nil {
 		return nil, err
 	}
 	if digest(data) != expected {
-		return nil, fmt.Errorf("unexpected Kuda decode generator digest %s", digest(data))
+		return nil, fmt.Errorf("unexpected Kuda %s generator digest %s", name, digest(data))
 	}
-	input := filepath.Join(tmp, "ptx_decode.kd")
+	input := filepath.Join(tmp, script)
 	if err := os.WriteFile(input, data, 0600); err != nil {
 		return nil, err
 	}
-	bin := filepath.Join(tmp, "emit-decode")
+	bin := filepath.Join(tmp, "emit-"+name)
 	if err := runGo("", "run", compiler, "build", "--target=native", "-o", bin, input); err != nil {
 		return nil, err
 	}
-	emit := exec.Command(bin, "both")
+	emit := exec.Command(bin, args...)
 	emit.Stderr = os.Stderr
 	return emit.Output()
 }

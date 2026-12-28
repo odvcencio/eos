@@ -25,6 +25,7 @@ const (
 const (
 	kdCache = iota
 	kdAttention
+	kdPrefill
 	kdAttnCount
 )
 
@@ -58,7 +59,7 @@ func (d *FastDecoderCUDA) loadKudaDecode() error {
 	}
 	width := strconv.Itoa(d.cfg.HeadDim)
 	d.kudaAttn, err = newFastCustomModule(d.rt, ptx, []string{
-		"kd_rope_cache_" + width, "kd_attention_" + width,
+		"kd_rope_cache_" + width, "kd_attention_" + width, "kd_prefill_" + width,
 	}, true)
 	if err != nil {
 		return fmt.Errorf("load Kuda attention kernels: %w", err)
@@ -66,7 +67,7 @@ func (d *FastDecoderCUDA) loadKudaDecode() error {
 	return nil
 }
 
-// Track submissions while building the graph, never during device replay.
+// Track direct launches and graph construction, never device replay.
 // This lets parity tests distinguish actual kernels from CUDA fallbacks.
 func (d *FastDecoderCUDA) launchKuda(stream uintptr, m *fastCustomModule, entry int, grid, threads uint32, args []fastTypedArg) error {
 	if err := m.LaunchTyped1D(stream, entry, grid, threads, args); err != nil {
@@ -119,6 +120,28 @@ func (d *FastDecoderCUDA) kudaAttend(stream uintptr, k, v uint64, capacity, wind
 	return d.launchKuda(stream, d.kudaAttn, kdAttention, uint32(nq), 256, []fastTypedArg{
 		fastPtrArg(d.dQ), fastPtrArg(k), fastPtrArg(v), fastPtrArg(d.dAttnOut), fastPtrArg(d.dPos),
 		fastIntArg(nq / nk), fastIntArg(nk), fastIntArg(capacity), fastFloatArg(scale), fastIntArg(min(window, capacity)),
+	})
+}
+
+// A block reads one KV head for four adjacent queries of the same
+// head. PTX uses 32-bit byte strides and 64-bit row addresses.
+func (c FastDecoderConfig) kudaPrefillGrid(start, count, capacity int) uint32 {
+	if !c.kudaHeads() || count < 2 || start < 0 || capacity > math.MaxInt32 || count > capacity || start > capacity-count ||
+		c.NumAttentionHeads > math.MaxUint32/(4*c.HeadDim) {
+		return 0
+	}
+	blocks := ((int64(count) + 3) / 4) * int64(c.NumAttentionHeads)
+	if blocks > math.MaxInt32 {
+		return 0
+	}
+	return uint32(blocks)
+}
+
+func (d *FastDecoderCUDA) kudaPrefill(stream uintptr, grid uint32, k, v uint64, start, count, capacity, window int, scale float32) error {
+	return d.launchKuda(stream, d.kudaAttn, kdPrefill, grid, 128, []fastTypedArg{
+		fastPtrArg(d.dQ), fastPtrArg(k), fastPtrArg(v), fastPtrArg(d.dAttnOut),
+		fastIntArg(start), fastIntArg(count), fastIntArg(d.cfg.NumAttentionHeads), fastIntArg(d.cfg.NumKeyValueHeads),
+		fastIntArg(capacity), fastFloatArg(scale), fastIntArg(min(window, capacity)),
 	})
 }
 

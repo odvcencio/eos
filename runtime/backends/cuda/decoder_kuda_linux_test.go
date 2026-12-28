@@ -51,6 +51,26 @@ func TestKudaHeadLayout(t *testing.T) {
 	}
 }
 
+func TestKudaPrefillGrid(t *testing.T) {
+	c := FastDecoderConfig{HeadDim: 128, NumAttentionHeads: 16, NumKeyValueHeads: 8}
+	for _, tc := range []struct {
+		start, count, capacity int
+		grid                   uint32
+	}{
+		{0, 1, 4, 0}, {0, 2, 4, 16}, {7, 4, 11, 16}, {7, 5, 12, 32}, {0, 1024, 1024, 4096},
+		{-1, 2, 4, 0}, {1, 4, 4, 0}, {0, 2, 0, 0}, {0, 2, 1 << 31, 0},
+		{0, math.MaxInt32, math.MaxInt32, 0}, {math.MaxInt32, 2, math.MaxInt32, 0},
+	} {
+		if got := c.kudaPrefillGrid(tc.start, tc.count, tc.capacity); got != tc.grid {
+			t.Errorf("%+v: got %d blocks", tc, got)
+		}
+	}
+	c.NumAttentionHeads = 1 << 23
+	if c.kudaPrefillGrid(0, 2, 2) != 0 {
+		t.Error("accepted overflowing query stride")
+	}
+}
+
 func TestDecoderKudaQ4Graph(t *testing.T) {
 	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
 		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
@@ -79,7 +99,8 @@ func TestDecoderKudaQ4Graph(t *testing.T) {
 
 func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorms bool) {
 	t.Helper()
-	run := func(mode string) ([]float32, uint64) {
+	run := func(t *testing.T, mode string, nativePrefill bool, steps []int) ([]float32, uint64) {
+		t.Helper()
 		t.Setenv("EOS_KUDA", mode)
 		layers, finalNorm, head := syntheticDecoderWeights(cfg, "q4", 64, 42)
 		if optionalNorms {
@@ -110,7 +131,9 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 		defer cache.Close()
 		rng := rand.New(rand.NewSource(23))
 		var all []float32
-		for step, n := range []int{3, 1, 1, 1, 1} {
+		// Cross a tile boundary with a nonzero cache offset and return
+		// to single-token graph replay after a second prompt chunk.
+		for step, n := range steps {
 			if step == 3 {
 				if err := d.SetLogitRowRange(13, 37); err != nil {
 					t.Fatal(err)
@@ -120,7 +143,12 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			for i := range x {
 				x[i] = rng.Float32() - 0.5
 			}
+			module := d.kudaAttn
+			if nativePrefill && n > 1 {
+				d.kudaAttn = nil
+			}
 			got, _, err := d.ForwardEmbeddings(x, cache, true)
+			d.kudaAttn = module
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -128,7 +156,7 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			if step >= 3 {
 				want = 37
 			}
-			if len(got) != want || step > 0 && cache.decodeGraphExec == nil {
+			if len(got) != want || n == 1 && cache.decodeGraphExec == nil {
 				t.Fatalf("step %d, logits %d, graph %v", step, len(got), cache.decodeGraphExec)
 			}
 			all = append(all, got...)
@@ -140,24 +168,48 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 				n += kdAttnCount
 			}
 			mask = (1 << n) - 1
+			if nativePrefill {
+				mask &^= 1 << (kdOpsCount + kdPrefill)
+			}
 		}
 		if d.kudaSubmitted != mask {
-			t.Fatalf("Kuda submissions %06b, want %06b", d.kudaSubmitted, mask)
+			t.Fatalf("Kuda submissions %07b, want %07b", d.kudaSubmitted, mask)
 		}
 		return all, d.WeightVRAMBytes()
 	}
-	want, wb := run("0")
-	got, gb := run("all")
-	if wb == 0 || wb != gb {
-		t.Fatalf("weight bytes %d vs %d", wb, gb)
-	}
-	var peak float64
-	for i, v := range got {
-		diff := math.Abs(float64(v - want[i]))
-		if !(diff <= 5e-4) {
-			t.Fatalf("logit %d differs: %g vs %g", i, v, want[i])
+	compare := func(t *testing.T, mode string, nativePrefill bool, steps []int) {
+		t.Helper()
+		want, wb := run(t, mode, nativePrefill, steps)
+		got, gb := run(t, "all", false, steps)
+		if wb == 0 || wb != gb {
+			t.Fatalf("weight bytes %d vs %d", wb, gb)
 		}
-		peak = max(peak, diff)
+		var peak float64
+		for i, v := range got {
+			diff := math.Abs(float64(v - want[i]))
+			if !(diff <= 5e-4) {
+				t.Fatalf("logit %d differs: %g vs %g", i, v, want[i])
+			}
+			peak = max(peak, diff)
+		}
+		t.Logf("%d logits, max absolute error %.7g, %d weight bytes", len(got), peak, gb)
 	}
-	t.Logf("%d logits, max absolute error %.7g, %d weight bytes", len(got), peak, gb)
+	t.Run("Default", func(t *testing.T) {
+		compare(t, "0", false, []int{16, 1, 1, 5, 1, 1})
+	})
+	mixed := []int{3, 1, 1, 5, 1, 1, 16, 1}
+	t.Run("FP32", func(t *testing.T) {
+		// Compare the two complete paths at matching activation precision.
+		t.Setenv("EOS_DEC_NO_TC_PREFILL", "1")
+		compare(t, "0", false, mixed)
+	})
+	if attention {
+		t.Run("TensorCorePrefill", func(t *testing.T) {
+			// FP16 projections can amplify small differences left in the
+			// cache by earlier single-token kernels. Keep decode identical
+			// and vary only the attention implementation on prompt chunks.
+			t.Setenv("EOS_DEC_NO_TC_PREFILL", "0")
+			compare(t, "all", true, mixed)
+		})
+	}
 }
