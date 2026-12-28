@@ -127,7 +127,7 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 		if (d.kudaOps != nil) != (mode == "all") {
 			t.Fatal("unexpected module selection")
 		}
-		cache, err := d.NewKVCache(32)
+		cache, err := d.NewKVCache(66)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -201,7 +201,14 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 		t.Logf("%d logits, max absolute error %.7g, %d weight bytes", len(got), peak, gb)
 	}
 	t.Run("Default", func(t *testing.T) {
-		compare(t, "0", false, []int{16, 1, 1, 5, 1, 1})
+		// Start graph replay with 56 cached tokens. As the position
+		// advances, each of eight warps gains its eighth visible row,
+		// then the first two warps have a one-row tail.
+		steps := []int{49, 1, 1, 5}
+		for range 10 {
+			steps = append(steps, 1)
+		}
+		compare(t, "0", false, steps)
 	})
 	mixed := []int{3, 1, 1, 5, 1, 1, 16, 1}
 	t.Run("FP32", func(t *testing.T) {

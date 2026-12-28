@@ -131,7 +131,7 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 // Pin and verify its source before compiling it. Only regeneration needs
 // the module. The serving binary embeds the compressed result.
 func buildAttention(tmp string) ([]byte, error) {
-	const module = "github.com/odvcencio/kuda@v0.12.1-0.20261228031641-3d3f8586c92f"
+	const module = "github.com/odvcencio/kuda@v0.12.1-0.20261228033121-bc6bc7328345"
 	cmd := exec.Command("go", "mod", "download", "-json", module)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stderr = os.Stderr
@@ -143,7 +143,7 @@ func buildAttention(tmp string) ([]byte, error) {
 	if err := json.Unmarshal(info, &mod); err != nil {
 		return nil, err
 	}
-	decode, err := emitAttention(tmp, mod.Dir, "decode", "0331e5fbec2755db9c1d2f379ee66e0ac542ac6feeec2491f5a32159cafcc7eb", "both")
+	decode, err := emitAttention(tmp, mod.Dir, "decode", "fc0968c8d32c925e7b0a49026b282f0b85cbdd28f5a52b59ff9106515a195457", "both")
 	if err != nil {
 		return nil, err
 	}

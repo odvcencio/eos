@@ -240,6 +240,9 @@ EOS_TEST_KUDA_MLL="$PWD/model-q4.mll" CGO_ENABLED=1 go test ./runtime/backends/c
 Use `-bench '^BenchmarkDecoderKudaPrefill$'` to time warm prompt
 processing at 64, 256 and 1,024 tokens, up to the model's context limit.
 Each iteration resets the cache and returns the last token's logits.
+Use `-bench '^BenchmarkDecoderKudaLongContext$'` to time 64 decode
+steps after a 1,024-token prompt and four warmup steps. The prompt and
+warmup are excluded from decode timing.
 
 ### Serve Aether Mini and Max
 
