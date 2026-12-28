@@ -5788,6 +5788,10 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 	}
 
 	layerKVBytes := uint64(cache.maxSeqLen) * uint64(d.kvDim) * 4
+	var kudaGrid uint32
+	if d.kudaAttn != nil && !cache.tqEnabled {
+		kudaGrid = d.cfg.kudaPrefillGrid(startPos, T, cache.maxSeqLen)
+	}
 	tqSlotsPerLayer := uint64(cache.maxSeqLen) * uint64(d.cfg.NumKeyValueHeads)
 	tqRotElemsPerLayer := uint64(d.cfg.NumKeyValueHeads * 3 * d.cfg.HeadDim)
 	tqSTildeElemsPerLayer := uint64(d.cfg.NumKeyValueHeads * d.cfg.HeadDim * d.cfg.HeadDim)
@@ -5996,6 +6000,10 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 					fastFloatArg(attnScale),
 					fastIntArg(window),
 				}); err != nil {
+					return nil, nil, err
+				}
+			} else if kudaGrid != 0 {
+				if err := d.kudaPrefill(stream, kudaGrid, kLayerPtr, vLayerPtr, startPos, T, cache.maxSeqLen, window, attnScale); err != nil {
 					return nil, nil, err
 				}
 			} else {
