@@ -25,6 +25,14 @@ func TestKudaLoopedModule(t *testing.T) {
 		if code == "" || !strings.Contains(code, ".visible .entry eos_adamw(") {
 			t.Fatal("missing embedded PTX")
 		}
+		if !strings.Contains(code, ".visible .entry eos_q4_matvec_batch(\n") || !strings.Contains(code, ".param .u32 kd_batch\n)") {
+			t.Fatal("missing batched vocabulary projection")
+		}
+		for _, name := range []string{"eos_q4_gate_indexed", "eos_q4_matvec_indexed"} {
+			if !strings.Contains(code, ".visible .entry "+name+"(\n") {
+				t.Fatalf("missing indexed entry %s", name)
+			}
+		}
 		// The driver copies the descriptor array by value. Check its full
 		// size even if a launch only uses two of the five slots.
 		for name, size := range map[string]uintptr{
@@ -75,9 +83,12 @@ func TestKudaLoopedModule(t *testing.T) {
 			"eos_f32_matvec_grouped":       13,
 			"eos_kv_dynamic1_rows_grouped": 14, "eos_kv_dynamic2_rows_grouped": 15,
 			"eos_kv_dynamic4_rows_grouped": 16, "eos_kv_static2_rows_grouped": 17,
-			"eos_kv_static4_rows_grouped": 18, "eos_advance": 19, "eos_router_bias_grouped": 20,
-			"eos_lora_input_block_grouped": 21, "eos_lora_output_grouped": 22,
-			"eos_lora_input_bf16_block_grouped": 23, "eos_lora_output_bf16_grouped": 24,
+			"eos_kv_static4_rows_grouped": 18, "eos_advance": 19,
+			"eos_q4_matvec_batch": 20,
+			"eos_q4_gate_indexed": 21, "eos_q4_matvec_indexed": 22,
+			"eos_router_bias_grouped":      23,
+			"eos_lora_input_block_grouped": 24, "eos_lora_output_grouped": 25,
+			"eos_lora_input_bf16_block_grouped": 26, "eos_lora_output_bf16_grouped": 27,
 		}[name]
 		return 0
 	}
@@ -92,8 +103,8 @@ func TestKudaLoopedModule(t *testing.T) {
 	want := kudaLooped{
 		enabled: true, standalone: true, module: 42,
 		sconv2: 2, sconv4: 4, adamW: 5, q4Group: 6, q4: 7, f32: 8,
-		rms4Group: 9, rms4: 10, copyGroup: 11, fillGroup: 12, f32Group: 13, kv: kudaKVKernels{14, 15, 16, 17, 18}, advance: 19, biasGroup: 20,
-		loraF32: kudaLoRAKernels{21, 22}, loraBF16: kudaLoRAKernels{23, 24},
+		rms4Group: 9, rms4: 10, copyGroup: 11, fillGroup: 12, f32Group: 13, kv: kudaKVKernels{14, 15, 16, 17, 18}, advance: 19, q4Batch: 20, q4Gate: 21, q4Indexed: 22, biasGroup: 23,
+		loraF32: kudaLoRAKernels{24, 25}, loraBF16: kudaLoRAKernels{26, 27},
 	}
 	if loads != 2 || r.kuda != want {
 		t.Fatalf("loads %d, %+v", loads, r.kuda)

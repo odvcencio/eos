@@ -1,0 +1,281 @@
+//go:build (linux && (amd64 || arm64)) || (windows && amd64)
+
+package cuda
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"slices"
+	"testing"
+	"unsafe"
+
+	"m31labs.dev/eos/runtime/backend"
+	"m31labs.dev/turboquant"
+)
+
+func TestKudaExpertDispatch(t *testing.T) {
+	const width, hidden, count = 192, 320, 3
+	const input, base, down = 0x200, 0x1000, 0x300000
+	for _, tc := range []struct {
+		name string
+		all  bool
+		fail uintptr
+		want []uintptr
+	}{
+		{"gate", false, 0, []uintptr{11, 3}},
+		{"both", true, 0, []uintptr{11, 12}},
+		{"native", true, 0, []uintptr{3, 4, 3}},
+		{"rotated", true, 0, []uintptr{6, 3, 7, 3}},
+		{"gate cap", true, 0, []uintptr{3, 5, 3}},
+		{"up cap", true, 0, []uintptr{3, 5, 3}},
+		{"unaligned input", true, 0, []uintptr{3, 4, 3}},
+		{"unaligned down", true, 0, []uintptr{11, 3}},
+		{"broadcast overflow", true, 0, []uintptr{3, 4, 3}},
+		{"hot", true, 0, nil},
+		{"backward", true, 0, []uintptr{3, 4, 3}},
+		{"failed gate", true, 11, []uintptr{11}},
+		{"failed down", true, 12, []uintptr{11, 12}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &RoutedQ4{hidden: hidden, width: width, launchStream: 17, swiglu: 4, softcapSwiglu: 5, activated: 1024, partial: 2048}
+			r.kuda = kudaLooped{enabled: true, q4Gate: 11, q4Indexed: 12, standalone: tc.all}
+			m := &ResidentExperts{r: r, matvec: 3, numExperts: 7, ids: 64, banks: [][2]uint64{{base, down}},
+				gateBytes: backend.Q4PageMatrixBytes(2*width, hidden), downBytes: backend.Q4PageMatrixBytes(hidden, width)}
+			x := uint64(input)
+			hotErr := errors.New("hot fill failed")
+			switch tc.name {
+			case "native":
+				r.kuda = kudaLooped{}
+			case "rotated":
+				m.tq3 = 1
+				m.rotate = 6
+				m.swigluRotateFn = 7
+			case "gate cap":
+				r.gateSoftcap = 1
+			case "up cap":
+				r.upSoftcap = 1
+			case "unaligned input":
+				x += 4
+			case "unaligned down":
+				m.banks[0][1]++
+			case "broadcast overflow":
+				m.gateBytes = 1 << 32
+			case "hot":
+				r.hot = &hotExperts{layers: []hotExpertLayer{{bytes: 1}}, failed: hotErr}
+			}
+			var got []uintptr
+			r.d.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args, extra unsafe.Pointer) int32 {
+				got = append(got, fn)
+				if stream != 17 || fn != 6 && gy != count || gz != 1 || fn != 6 && fn != 7 && bx != 128 || by != 1 || bz != 1 || shared != 0 {
+					t.Fatal("bad geometry or stream")
+				}
+				var ptrs []uint64
+				var dims []uint32
+				switch fn {
+				case 11:
+					ptrs = []uint64{base, base + width*hidden, base + width*hidden/2, base + width*hidden + width*hidden/16, input, r.activated}
+					pitch := uint32(m.gateBytes)
+					dims = []uint32{width, hidden / 8, count, 7, pitch, pitch, pitch, pitch, 0}
+				case 12:
+					ptrs = []uint64{down, down + width*hidden/2, r.activated, r.partial}
+					pitch := uint32(m.downBytes)
+					dims = []uint32{hidden, width / 8, count, 7, pitch, pitch, width * 4}
+				default:
+					return 0
+				}
+				if gx != (dims[0]+3)/4 {
+					t.Fatalf("grid x=%d", gx)
+				}
+				a := unsafe.Slice((*unsafe.Pointer)(args), len(ptrs)+len(dims)+1)
+				for i, v := range ptrs {
+					if *(*uint64)(a[i]) != v {
+						t.Fatalf("kernel %d pointer %d", fn, i)
+					}
+				}
+				a = a[len(ptrs):]
+				if *(*uint64)(a[2]) != m.ids {
+					t.Fatal("missing route IDs")
+				}
+				for i, v := range dims {
+					at := i
+					if i >= 2 {
+						at++
+					}
+					if *(*uint32)(a[at]) != v {
+						t.Fatalf("kernel %d scalar %d", fn, i)
+					}
+				}
+				if fn == tc.fail {
+					return 1
+				}
+				return 0
+			}
+			var err error
+			if tc.name == "backward" {
+				err = m.enqueueRouted(0, x, count)
+			} else {
+				err = m.enqueueLoopedExperts(0, x, count)
+			}
+			if !slices.Equal(got, tc.want) || (err != nil) != (tc.fail != 0 || tc.name == "hot") || (tc.name == "hot" && !errors.Is(err, hotErr)) {
+				t.Fatalf("calls %v want %v error %v", got, tc.want, err)
+			}
+			if r.stats.KudaExpertGate != (slices.Contains(tc.want, 11) && tc.fail != 11) || r.stats.KudaExpertDown != (slices.Contains(tc.want, 12) && tc.fail != 12) {
+				t.Fatal("incorrect submission flags")
+			}
+		})
+	}
+}
+
+// Make independent nonzero gate, up and down matrices for each expert.
+// The packed bank is [expert][codes followed by scales].
+func kudaExpertFixture(t testing.TB, hidden, width, topK, experts int, mode string) *ResidentExperts {
+	t.Helper()
+	if os.Getenv("EOS_TEST_LOOPED_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_LOOPED_MOE_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", mode)
+	m, err := NewResidentExperts(t.Context(), 0, hidden, width, topK, 1, experts, backend.ExpertQ4, turboquant.QuantizerSpec{},
+		func(_ int, down bool) ([]byte, error) {
+			rows, cols, seed := 2*width, hidden, uint32(5)
+			if down {
+				rows, cols, seed = hidden, width, 9
+			}
+			stride := backend.Q4PageMatrixBytes(rows, cols)
+			bank := make([]byte, experts*stride)
+			for e := range experts {
+				for i := 0; i < stride; i += 4 {
+					seed = 1664525*seed + 1013904223
+					v := seed
+					if i >= rows*cols/2 {
+						v = math.Float32bits(float32(1+seed%13) / 1024)
+					}
+					binary.LittleEndian.PutUint32(bank[e*stride+i:], v)
+				}
+			}
+			return bank, nil
+		}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := m.EnableRoutedDecodeGraph(); err != nil {
+		t.Fatal(err)
+	}
+	r := m.r
+	if err := r.withContext(func() error {
+		if err := r.loadKudaLooped(); err != nil {
+			return err
+		}
+		x := kudaValues(hidden, 19)
+		return routedCUDAError("expert input", r.d.upload(r.x, unsafe.Pointer(&x[0]), uintptr(4*len(x))))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestKudaCUDAExpertProjections(t *testing.T) {
+	// Unequal dimensions expose swapped input and output strides.
+	const hidden, width, topK = 1024, 768, 3
+	m := kudaExpertFixture(t, hidden, width, topK, 5, "all")
+	r := m.r
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.withContext(func() error {
+		graph := r.decodeGraphs
+		for _, all := range []bool{false, true} {
+			r.kuda.standalone = all
+			r.stats.KudaExpertGate, r.stats.KudaExpertDown = false, false
+			run := func() error { return m.enqueueLoopedExperts(0, r.x, topK) }
+			exec, err := graph.capture(r, run)
+			if err != nil {
+				return err
+			}
+			defer graph.release(exec)
+			if !r.stats.KudaExpertGate || r.stats.KudaExpertDown != all {
+				return fmt.Errorf("wrong graph path for all=%t", all)
+			}
+			for _, ids := range [][topK]uint32{{3, 0, 4}, {1, 4, 1}, {0, 2, 3}} {
+				if err := routedCUDAError("expert IDs", r.d.upload(m.ids, unsafe.Pointer(&ids[0]), topK*4)); err != nil {
+					return err
+				}
+				if err := m.enqueueRouted(0, r.x, topK); err != nil {
+					return err
+				}
+				want := make([]float32, topK*hidden)
+				if err := downloadLoopedTrainF32(r, want, r.partial); err != nil {
+					return err
+				}
+				if slices.Equal(want[:hidden], want[hidden:2*hidden]) {
+					return fmt.Errorf("fixture produced identical experts")
+				}
+				for _, replay := range []bool{false, true} {
+					if err := routedCUDAError("poison partial", r.d.memset32(r.partial, 0x7fc00000, topK*hidden)); err != nil {
+						return err
+					}
+					if err := routedCUDAError("poison activation", r.d.memset32(r.activated, 0x7fc00000, topK*width)); err != nil {
+						return err
+					}
+					if replay {
+						if err := routedCUDAError("replay experts", graph.launch(exec, graph.stream)); err != nil {
+							return err
+						}
+					} else if err := run(); err != nil {
+						return err
+					}
+					got := make([]float32, len(want))
+					if err := downloadLoopedTrainF32(r, got, r.partial); err != nil {
+						return err
+					}
+					for i, v := range want {
+						if !isFiniteKudaExpert(v) || math.Float32bits(v) != math.Float32bits(got[i]) {
+							return fmt.Errorf("all=%t replay=%t IDs=%v output %d: got %g want %g", all, replay, ids, i, got[i], v)
+						}
+					}
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+func isFiniteKudaExpert(v float32) bool { return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0) }
+
+func BenchmarkKudaCUDAExpertProjections(b *testing.B) {
+	const hidden, width, topK = 3584, 1024, 4
+	m := kudaExpertFixture(b, hidden, width, topK, topK, "all")
+	r := m.r
+	ld := &residentLoopedDevice{model: m}
+	for _, graph := range []bool{false, true} {
+		for _, mode := range []string{"native", "gate", "both"} {
+			b.Run(fmt.Sprintf("graph=%t/%s", graph, mode), func(b *testing.B) {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				if err := r.withContext(func() error {
+					ids := [topK]uint32{2, 0, 3, 1}
+					if err := routedCUDAError("expert IDs", r.d.upload(m.ids, unsafe.Pointer(&ids[0]), topK*4)); err != nil {
+						return err
+					}
+					r.kuda.standalone = mode == "both"
+					launch := func() error {
+						if mode == "native" {
+							return m.enqueueRouted(0, r.x, topK)
+						}
+						return m.enqueueLoopedExperts(0, r.x, topK)
+					}
+					return timeKudaLaunch(b, ld, graph, r.partial, launch)
+				}); err != nil {
+					b.Fatal(err)
+				}
+			})
+		}
+	}
+}

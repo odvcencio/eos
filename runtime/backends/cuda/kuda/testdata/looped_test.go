@@ -94,6 +94,35 @@ func TestProjections(t *testing.T) {
 	}
 }
 
+func TestExpertGate(t *testing.T) {
+	const rows, cols = 17, 40
+	gate, up := make([]uint32, rows*cols), make([]uint32, rows*cols)
+	gs, us := make([]float32, len(gate)/8), make([]float32, len(up)/8)
+	x := make([]Vec8, cols)
+	for j := range x {
+		x[j] = Vec8{1, -2, 3, -4, -5, 6, -7, 8}
+	}
+	for i := range gate {
+		gate[i] = uint32(i+3) * 2654435761
+		up[i] = uint32(i+5) * 0x37a26717
+		gs[i/8], us[i/8] = float32(i/8%5+1)/512, float32(i/8%7+1)/128
+	}
+	a, b, y := make([]float32, rows), make([]float32, rows), make([]float32, rows+1)
+	y[rows] = 123
+	EosQ4Matvec(gate, gs, x, a)
+	EosQ4Matvec(up, us, x, b)
+	EosQ4Gate(gate, gs, up, us, x, y[:rows])
+	for i, g := range a {
+		want := float64(b[i]) * float64(g) / (1 + math.Exp(-float64(g)))
+		if diff := math.Abs(float64(y[i]) - want); math.IsNaN(diff) || diff > 2e-6*math.Max(1, math.Abs(want)) {
+			t.Fatalf("row %d: got %g want %g", i, y[i], want)
+		}
+	}
+	if y[rows] != 123 {
+		t.Fatal("wrote past expert activation")
+	}
+}
+
 func TestNormalization(t *testing.T) {
 	for _, n := range []int{1, 3, 255, 256, 257, 896} {
 		x, w, y := make([]Vec4, n), make([]Vec4, n), make([]Vec4, n)

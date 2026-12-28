@@ -91,9 +91,25 @@ func loadNVRTC() (*nvrtcFuncs, error) {
 // compileNVRTCModule compiles self-contained CUDA C++ source via pure-Go libnvrtc
 // and loads the resulting PTX into the active CUDA context.
 func compileNVRTCModule(r *RoutedQ4, unitName, src string, extraOpts ...string) (uintptr, error) {
-	api, err := loadNVRTC()
+	ptx, err := compileNVRTCPTX(r, unitName, src, extraOpts...)
 	if err != nil {
 		return 0, err
+	}
+	return loadNVRTCPTX(r, unitName, ptx)
+}
+
+func loadNVRTCPTX(r *RoutedQ4, unitName, ptx string) (uintptr, error) {
+	var mod uintptr
+	if err := routedCUDAError("cuModuleLoadData(NVRTC "+unitName+")", r.d.load(&mod, ptx)); err != nil {
+		return 0, err
+	}
+	return mod, nil
+}
+
+func compileNVRTCPTX(r *RoutedQ4, unitName, src string, extraOpts ...string) (string, error) {
+	api, err := loadNVRTC()
+	if err != nil {
+		return "", err
 	}
 	archs := make([]string, 0, nvrtcMaxArchFallback+1)
 	if r.smMajor >= 7 {
@@ -105,7 +121,7 @@ func compileNVRTCModule(r *RoutedQ4, unitName, src string, extraOpts ...string) 
 	for _, archOpt := range archs {
 		var prog uintptr
 		if res := api.createProgram(&prog, src, unitName, 0, nil, nil); res != nvrtcSuccess {
-			return 0, fmt.Errorf("nvrtcCreateProgram(%s): %s", unitName, api.getErrorString(res))
+			return "", fmt.Errorf("nvrtcCreateProgram(%s): %s", unitName, api.getErrorString(res))
 		}
 		opts := make([]string, 0, 2+len(extraOpts))
 		opts = append(opts, "--std=c++14", archOpt)
@@ -137,21 +153,17 @@ func compileNVRTCModule(r *RoutedQ4, unitName, src string, extraOpts ...string) 
 		var ptxSize uintptr
 		if res := api.getPTXSize(prog, &ptxSize); res != nvrtcSuccess {
 			api.destroyProgram(&prog)
-			return 0, fmt.Errorf("nvrtcGetPTXSize(%s): %s", unitName, api.getErrorString(res))
+			return "", fmt.Errorf("nvrtcGetPTXSize(%s): %s", unitName, api.getErrorString(res))
 		}
 		ptx := make([]byte, ptxSize)
 		if res := api.getPTX(prog, &ptx[0]); res != nvrtcSuccess {
 			api.destroyProgram(&prog)
-			return 0, fmt.Errorf("nvrtcGetPTX(%s): %s", unitName, api.getErrorString(res))
+			return "", fmt.Errorf("nvrtcGetPTX(%s): %s", unitName, api.getErrorString(res))
 		}
 		api.destroyProgram(&prog)
-		var mod uintptr
-		if err := routedCUDAError("cuModuleLoadData(NVRTC "+unitName+")", r.d.load(&mod, string(ptx))); err != nil {
-			return 0, err
-		}
-		return mod, nil
+		return string(ptx), nil
 	}
-	return 0, lastErr
+	return "", lastErr
 }
 
 const deltaNetWYSource = `

@@ -19,6 +19,7 @@
 //     dynamic uses the same layout and per-lag token mapping below.
 //   RelProj: [dRel, relExtent], index j*relExtent + dist.
 
+#include <math.h>
 #include <stdint.h>
 
 static __device__ __forceinline__ float warp_sum_f(float v) {
@@ -837,20 +838,21 @@ extern "C" __global__ void eos_looped_argmax(const float* logits, int n, int* ou
     __shared__ float vals[256];
     __shared__ int idxs[256];
     int tid = (int)threadIdx.x;
-    float best = 0.0f;
+    // Empty lanes must lose even when every real value is negative.
+    // Index n breaks ties with a real -infinity in favor of the token.
+    float best = -INFINITY;
     int bestIdx = n;
     bool have = false;
     for (int i = tid; i < n; i += 256) {
         float v = (logits != 0) ? logits[i] : 0.0f;
+        // The host starts at token zero. A later NaN must not hide a
+        // higher score in this lane or in another branch of the tree.
+        if (i != 0 && isnan(v)) continue;
         if (!have || v > best || (v == best && i < bestIdx)) {
             best = v;
             bestIdx = i;
             have = true;
         }
-    }
-    if (!have) {
-        best = 0.0f;
-        bestIdx = 0;
     }
     vals[tid] = best;
     idxs[tid] = bestIdx;
@@ -1226,6 +1228,8 @@ extern "C" __global__ void eos_looped_argmax_stage1(const float* logits, int n, 
         int start = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
         for (int i = start; i < n; i += stride) {
             float v = __ldg(logits + i);
+            // Keep a NaN at token zero, ignore every later NaN.
+            if (i != 0 && isnan(v)) continue;
             if (bestIdx < 0 || v > bestVal) {
                 bestVal = v;
                 bestIdx = i;

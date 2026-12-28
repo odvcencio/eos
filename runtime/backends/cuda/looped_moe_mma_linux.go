@@ -5,30 +5,10 @@ package cuda
 import (
 	"fmt"
 	"os"
-	"sync"
 	"unsafe"
 )
 
-type loopedTCKernels struct {
-	mod       uintptr
-	convert   uintptr // eos_looped_f32_to_f16
-	gemm32x8  uintptr // eos_looped_q4_gemm_tc_m32_n8
-	gemm32x16 uintptr // eos_looped_q4_gemm_tc_m32_n16
-	gemm64x32 uintptr // eos_looped_q4_gemm_tc_m64_n32
-	failed    bool
-}
-
-type loopedTCScratch struct {
-	r     *RoutedQ4
-	xh    uint64
-	xhCap int
-}
-
-var (
-	loopedTCMu       sync.Mutex
-	loopedTCCache    = map[uintptr]loopedTCKernels{}
-	loopedTCScrCache = map[*RoutedQ4]*loopedTCScratch{}
-)
+var loopedDecodeProgram = loopedTCProgram{name: "eos_looped_q4_mma.cu", src: loopedTCSource}
 
 // Compile-time CUDA C++ source for sm_80+ Tensor Core LoopedMoE Q4 GEMM.
 // Layout matches eos_looped_q4_mmatvec_add exactly:
@@ -270,18 +250,16 @@ func loadLoopedTCKernelsLocked(r *RoutedQ4) (loopedTCKernels, bool) {
 	if r == nil || r.smMajor < 8 || os.Getenv("EOS_LOOPED_NO_TC") == "1" {
 		return loopedTCKernels{failed: true}, false
 	}
-	loopedTCMu.Lock()
-	defer loopedTCMu.Unlock()
-	if k, ok := loopedTCCache[r.module]; ok {
+	if k := r.tc.decode; k.mod != 0 || k.failed {
 		return k, !k.failed
 	}
-	mod, err := compileNVRTCModule(r, "eos_looped_q4_mma.cu", loopedTCSource)
+	mod, err := loopedDecodeProgram.load(r)
 	if err != nil {
 		if os.Getenv("EOS_LOOPED_TC_DEBUG") == "1" {
 			fmt.Fprintf(os.Stderr, "looped Q4 TC NVRTC compile failed: %v\n", err)
 		}
 		k := loopedTCKernels{failed: true}
-		loopedTCCache[r.module] = k
+		r.tc.decode = k
 		return k, false
 	}
 	var k loopedTCKernels
@@ -291,29 +269,25 @@ func loadLoopedTCKernelsLocked(r *RoutedQ4) (loopedTCKernels, bool) {
 		routedCUDAError("eos_looped_q4_gemm_tc_m32_n16", r.d.function(&k.gemm32x16, mod, "eos_looped_q4_gemm_tc_m32_n16")) != nil ||
 		routedCUDAError("eos_looped_q4_gemm_tc_m64_n32", r.d.function(&k.gemm64x32, mod, "eos_looped_q4_gemm_tc_m64_n32")) != nil {
 		k.failed = true
-		loopedTCCache[r.module] = k
+		r.tc.decode = k
 		return k, false
 	}
-	loopedTCCache[r.module] = k
+	r.tc.decode = k
 	return k, true
 }
 
 func ensureLoopedTCScratchLocked(r *RoutedQ4, xhBytes int) (uint64, error) {
 	const maxBytes = 64 << 20
-	if xhBytes > maxBytes {
-		return 0, fmt.Errorf("looped Q4 TC scratch exceeds 64 MiB (need %d)", xhBytes)
+	if xhBytes <= 0 || xhBytes > maxBytes {
+		return 0, fmt.Errorf("invalid looped Q4 TC scratch size %d (maximum 64 MiB)", xhBytes)
 	}
-	loopedTCMu.Lock()
-	sc := loopedTCScrCache[r]
-	if sc == nil {
-		sc = &loopedTCScratch{r: r}
-		loopedTCScrCache[r] = sc
-	}
-	loopedTCMu.Unlock()
+	sc := &r.tc
 	if xhBytes <= sc.xhCap {
 		return sc.xh, nil
 	}
-	nCap := 4 << 20
+	// Verification converts at most eight vectors. Start with enough
+	// space for eight 4096-wide inputs and grow for larger projections.
+	nCap := 64 << 10
 	if sc.xhCap*2 > nCap {
 		nCap = sc.xhCap * 2
 	}
