@@ -1,5 +1,8 @@
 """CPU wiring and optional live CUDA checks for the Comfy-Tatami adapter."""
+import ctypes as ct
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import unittest
 from unittest.mock import Mock
@@ -89,6 +92,33 @@ class TatamiNodeTest(unittest.TestCase):
         self.assertEqual(checked["ui"], {"modulate": [4], "gate": [2]})
         self.assertIs(checked["result"][0], samples)
 
+    def test_arguments_are_reused_only_on_the_submitting_thread(self):
+        barrier = threading.Barrier(2)
+
+        def check(value):
+            args, ptrs = node._state.args, node._state.ptrs
+            self.assertIs(args, node._state.args)
+            self.assertIs(ptrs, node._state.ptrs)
+            args.x, args.p, args.residual, args.out = value, value + 1, value + 2, value + 3
+            args.width, args.stride = 257, 1542
+            barrier.wait(timeout=5)
+            return [ctype.from_address(ptr).value for ctype, ptr in
+                    zip([ct.c_uint64] * 4 + [ct.c_uint32] * 2, ptrs, strict=True)]
+
+        values = [2**40, 2**44]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for value, result in zip(values, pool.map(check, values), strict=True):
+                self.assertEqual(result, [value, value + 1, value + 2, value + 3, 257, 1542])
+
+    def test_gate_layout(self):
+        fallback = Mock(return_value="fallback")
+        gate = node._gate(fallback, {"gate": 0})
+        x = torch.ones(2, 7, 5)
+        with torch.inference_mode():
+            for p in (torch.ones(2, 5), torch.ones(2, 2, 5), torch.ones(2, 1, 10)[:, :, ::2]):
+                self.assertEqual(gate(x, x, p), "fallback")
+        self.assertEqual(fallback.call_count, 3)
+
     def test_matches_qwen_on_non_default_stream(self):
         if (sys.platform != "linux" or torch.version.cuda is None or not torch.cuda.is_available()
                 or torch.cuda.get_device_capability()[0] < 8):
@@ -112,6 +142,21 @@ class TatamiNodeTest(unittest.TestCase):
             self.assertEqual(calls, {"modulate": 12, "gate": 12})
             self.assertFalse(node._eligible(x.transpose(1, 2), p))
             self.assertFalse(node._eligible(torch._neg_view(x), p))
+            self.assertFalse(node._eligible(g, p, gate=True))
+            self.assertFalse(node._eligible(x, g[:, :, ::2], gate=True))
+
+            # Capture and replay on a second stream after warming the module.
+            other = torch.cuda.Stream()
+            other.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(other):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=other):
+                    a, g = modulate(x, p)
+                    z = apply_gate(x, y, g)
+                x.fill_(0.75)
+                graph.replay()
+                self.assertTrue(torch.equal(a, torch.addcmul(shift[:, None], x, 1 + scale[:, None])))
+                self.assertTrue(torch.equal(z, torch.addcmul(y, gate[:, None], x)))
 
 
 if __name__ == "__main__":
