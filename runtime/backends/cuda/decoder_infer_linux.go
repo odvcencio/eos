@@ -4821,11 +4821,6 @@ func NewFastDecoderCUDA(
 		}
 		d.weightVRAMBytes += d.lmHead.vramBytes
 	}
-	d.finalNormW, err = kernels.UploadF32(finalNorm)
-	if err != nil {
-		return cleanupOnErr(err)
-	}
-	d.weightVRAMBytes += uint64(len(finalNorm)) * 4
 
 	uploadOpt := func(data []float32) (uint64, error) {
 		if len(data) == 0 {
@@ -4836,6 +4831,30 @@ func NewFastDecoderCUDA(
 			d.weightVRAMBytes += uint64(len(data)) * 4
 		}
 		return ptr, err
+	}
+
+	// Standalone CUDA RMSNorm treats a missing scale as ones. Fused
+	// residual and Kuda kernels require a readable scale vector. Keep
+	// Q/K norms optional because nil there disables normalization.
+	var ones []float32
+	uploadNorm := func(data []float32) (uint64, error) {
+		if len(data) == 0 {
+			if ones == nil {
+				ones = make([]float32, cfg.HiddenSize)
+				for i := range ones {
+					ones[i] = 1
+				}
+			}
+			data = ones
+		}
+		if len(data) < cfg.HiddenSize {
+			return 0, fmt.Errorf("RMSNorm weight has %d values, want at least %d", len(data), cfg.HiddenSize)
+		}
+		return uploadOpt(data)
+	}
+	d.finalNormW, err = uploadNorm(finalNorm)
+	if err != nil {
+		return cleanupOnErr(err)
 	}
 
 	trackLayerWeight := func(gw fastDecoderWeightGPU) {
@@ -4850,7 +4869,7 @@ func NewFastDecoderCUDA(
 
 	for i, lw := range layers {
 		gl := &d.layers[i]
-		if gl.norm1W, err = uploadOpt(lw.InputLayernorm); err != nil {
+		if gl.norm1W, err = uploadNorm(lw.InputLayernorm); err != nil {
 			return cleanupOnErr(err)
 		}
 		if gl.wq, err = uploadLinearWeightCUDA(rt, kernels, lw.QProj, d.qDim, cfg.HiddenSize); err != nil {
@@ -4881,13 +4900,16 @@ func NewFastDecoderCUDA(
 		if gl.bo, err = uploadOpt(lw.OBias); err != nil {
 			return cleanupOnErr(err)
 		}
+		if (len(lw.QNorm) > 0 && len(lw.QNorm) < cfg.HeadDim) || (len(lw.KNorm) > 0 && len(lw.KNorm) < cfg.HeadDim) {
+			return cleanupOnErr(fmt.Errorf("layer %d: Q/K norm weights shorter than head dimension %d", i, cfg.HeadDim))
+		}
 		if gl.qNorm, err = uploadOpt(lw.QNorm); err != nil {
 			return cleanupOnErr(err)
 		}
 		if gl.kNorm, err = uploadOpt(lw.KNorm); err != nil {
 			return cleanupOnErr(err)
 		}
-		if gl.norm2W, err = uploadOpt(lw.PostAttentionLayernorm); err != nil {
+		if gl.norm2W, err = uploadNorm(lw.PostAttentionLayernorm); err != nil {
 			return cleanupOnErr(err)
 		}
 		if gl.wGate, err = uploadLinearWeightCUDA(rt, kernels, lw.GateProj, cfg.IntermediateSize, cfg.HiddenSize); err != nil {
