@@ -9423,7 +9423,7 @@ func printUsage() {
 	fmt.Println("  eos omni distill --data-dir <dir> --base <focus.omni> --out-dir <dir> [--epochs 4] [--batch-size 128] [--seed 143] [--json]")
 	fmt.Println("  eos omni eval --base <focus.omni> --retdistill <retdistill.omni> --retbinary <retbinary.omni> [--interactions <retdistill-interactions.json>] [--beir-dir <dir>] [--nano-dir <dir>] [--download-beir] --out-dir <dir> [--json]")
 	fmt.Println("  eos eval-retrieval-static [--dim N] [--split test] [--top-k 100] [--turboquant-bits 0|4|5|8] [--hybrid] [--hybrid-alpha 0.5] [--max-docs N] [--max-queries N] [--batch-size 256] [--json] <static.mll> <beir-dataset-dir>")
-	fmt.Println("  eos import-lm --source <hf-snapshot-dir> --out <model.mll> [--quant f32|q8|q4] [--group-size 64] [--model-name name] [--json]")
+	fmt.Println("  eos import-lm --source <hf-snapshot-dir> --out <model.mll> [--quant f32|q8|q4] [--group-size 64] [--calibration prompts.txt --q8-budget-bytes N] [--model-name name] [--json]")
 	fmt.Println("  eos generate-lm --model <model.mll> [--prompt text | --prompt-file path] [--suffix text] [--lang go|python] [--ast-lookahead K] [--max-tokens 64] [--temperature 0] [--kv-mode dense|turboquant] [--kv-bits 4|8] [--host-only] [--json]")
 	fmt.Println("  eos recurrent-moe prepare|generate|gpu-check [options]")
 	fmt.Println("  eos train-byte-bpe --corpus <path[,path2]> --out <tokenizer.json> [--vocab-size 8192] [--min-freq 2] [--workers N] [--json]")

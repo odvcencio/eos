@@ -18,6 +18,8 @@ func runImportLM(args []string) error {
 	out := fs.String("out", "", "output sealed .mll package path")
 	quant := fs.String("quant", "q8", "2D weight quantization format: f32, q8, or q4")
 	groupSize := fs.Int("group-size", 64, "quantization group size along input dimension")
+	calibration := fs.String("calibration", "", "plain text file with one calibration prompt per line for Q4 imports")
+	budget := fs.Int64("q8-budget-bytes", 0, "extra packed weight bytes for sensitivity-selected Q8 projections")
 	modelName := fs.String("model-name", "", "optional model name to record in package metadata")
 	embedderOnly := fs.Bool("embedder-only", false, "allow missing lm_head.weight for decoder embedders (e.g., Qwen3-Embedding)")
 	jsonOut := fs.Bool("json", false, "write JSON import report")
@@ -25,13 +27,30 @@ func runImportLM(args []string) error {
 		return err
 	}
 	if *source == "" || *out == "" {
-		return fmt.Errorf("usage: eos import-lm --source <hf-snapshot-dir> --out <model.mll> [--quant f32|q8|q4] [--group-size 64] [--model-name name] [--embedder-only] [--json]")
+		return fmt.Errorf("usage: eos import-lm --source <hf-snapshot-dir> --out <model.mll> [--quant f32|q8|q4] [--group-size 64] [--calibration prompts.txt --q8-budget-bytes N] [--model-name name] [--embedder-only] [--json]")
 	}
 	weightFmt, err := eosruntime.ParseWeightQuantFormat(*quant)
 	if err != nil {
 		return err
 	}
+	var texts []string
+	if *calibration != "" {
+		raw, err := os.ReadFile(*calibration)
+		if err != nil {
+			return err
+		}
+		for _, s := range strings.Split(string(raw), "\n") {
+			if strings.TrimSpace(s) != "" {
+				texts = append(texts, strings.TrimSuffix(s, "\r"))
+			}
+		}
+		if len(texts) == 0 {
+			return fmt.Errorf("empty calibration file")
+		}
+	}
 	report, err := eosruntime.ImportPretrainedLMFromDir(eosruntime.PretrainedLMImportOptions{
+		CalibrationTexts:   texts,
+		Q8BudgetBytes:      *budget,
 		SourceDir:          *source,
 		OutPath:            *out,
 		ModelName:          *modelName,
