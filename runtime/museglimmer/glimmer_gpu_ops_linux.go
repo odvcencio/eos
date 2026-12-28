@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"m31labs.dev/eos/internal/nvrtcguard"
 )
 
 // glimmerOpsCUDASource contains self-contained (zero #include!) CUDA kernels
@@ -2496,6 +2497,7 @@ func compileGlimmerOps(d nvfp4Driver, smMajor, smMinor int) (*glimmerOps, error)
 		}
 		purego.RegisterFunc(s.p, addr)
 	}
+	nv.compile = nvrtcguard.Wrap(nv.compile)
 
 	src := append([]byte(glimmerOpsCUDASource), 0)
 	fname := []byte("glimmer_ops.cu\x00")
