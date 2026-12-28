@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"m31labs.dev/turboquant"
@@ -443,6 +444,63 @@ func TestDecoderKudaTurboQuantMixed4(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDecoderKudaTurboQuantMixed4Retry(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "turboquant")
+	t.Setenv("EOS_KUDA_TQ_MSE", "mixed4")
+	cfg := FastDecoderConfig{VocabSize: 256, HiddenSize: 256, IntermediateSize: 512, NumHiddenLayers: 2,
+		NumAttentionHeads: 4, NumKeyValueHeads: 2, HeadDim: 64, MaxPositionEmbeddings: 128, RMSNormEps: 1e-6, RopeTheta: 1e6}
+	d := makeSyntheticDecoder(t, cfg, "q4", 64, 42)
+	defer d.Close()
+	c, err := d.newTurboQuantKVCache(64, 4, 42, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	forward := func(n int) ([]float32, error) {
+		v, _, err := d.ForwardEmbeddings(kudaValues(n*cfg.HiddenSize, 17+n), c, true)
+		return v, err
+	}
+	// A failure before append must leave the existing context usable.
+	if _, err := forward(40); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forward(25); err == nil {
+		t.Fatal("expected capacity error")
+	}
+	want, err := forward(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Reset()
+	if _, err := forward(40); err != nil {
+		t.Fatal(err)
+	}
+	// Break the output projection immediately after the first ring write.
+	d.layers[0].wo.rows--
+	_, err = forward(8)
+	d.layers[0].wo.rows++
+	if err == nil || !strings.Contains(err.Error(), "linearProject dim mismatch") {
+		t.Fatalf("projection error: %v", err)
+	}
+	if _, err = forward(1); err == nil || !strings.Contains(err.Error(), "Reset") {
+		t.Fatalf("shorter retry: %v", err)
+	}
+	if err = c.UploadLayerKV(0, nil, nil, 0); err == nil || !strings.Contains(err.Error(), "Reset") {
+		t.Fatalf("partial import: %v", err)
+	}
+	c.Reset()
+	if _, err := forward(40); err != nil {
+		t.Fatal(err)
+	}
+	got, err := forward(1)
+	if err != nil || !slices.Equal(want, got) {
+		t.Fatalf("reset did not recover original logits: %v", err)
 	}
 }
 

@@ -3654,6 +3654,7 @@ type FastDecoderKVCache struct {
 	tqKResNorms    uint64
 	tqPrefixK      uint64
 	tqPrefixV      uint64
+	tqIncomplete   bool // a failed write may have overwritten recent positions
 	tqVPacked      uint64
 	tqVNorms       uint64
 	tqKPerm        uint64
@@ -3684,6 +3685,7 @@ func (c *FastDecoderKVCache) Reset() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.tqIncomplete = false
 	for i := range c.seqLens {
 		c.seqLens[i] = 0
 	}
@@ -4520,6 +4522,9 @@ func (c *FastDecoderKVCache) UploadLayerKV(layer int, keys, values []float32, se
 	if layer < 0 || layer >= c.logicalLayers {
 		return fmt.Errorf("layer %d out of range [0, %d)", layer, c.logicalLayers)
 	}
+	if c.tqIncomplete {
+		return fmt.Errorf("mixed4 KV write failed, call Reset before reuse")
+	}
 	if seqLen < 0 || seqLen > c.maxSeqLen {
 		return fmt.Errorf("seqLen %d out of range [0, %d]", seqLen, c.maxSeqLen)
 	}
@@ -4547,6 +4552,7 @@ func (c *FastDecoderKVCache) UploadLayerKV(layer int, keys, values []float32, se
 			rotElemsPerLayer := uint64(c.numKVHeads * 3 * c.headDim)
 			signs, residual, matrix := c.tqCorrection(layer)
 			stream := c.kernels.Stream()
+			c.tqIncomplete = c.tqPrefixK != 0
 			if err := c.launchTQ(stream, dikTQKVAppend, uint32(seqLen*c.numKVHeads), 128, []fastTypedArg{
 				fastPtrArg(c.tqKMSE + uint64(layer)*slotsPerLayer*uint64(c.kMSEStride)),
 				fastPtrArg(signs),
@@ -4590,6 +4596,7 @@ func (c *FastDecoderKVCache) UploadLayerKV(layer int, keys, values []float32, se
 		}
 	}
 	c.seqLens[layer] = seqLen
+	c.tqIncomplete = false
 	return nil
 }
 
@@ -5648,6 +5655,9 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 		return nil, nil, fmt.Errorf("FastDecoderKVCache is closed")
 	}
 	logical := d.cfg.LogicalLayers()
+	if cache.tqIncomplete {
+		return nil, nil, fmt.Errorf("mixed4 KV write failed, call Reset before reuse")
+	}
 	if cache.logicalLayers != logical || cache.numKVHeads != d.cfg.NumKeyValueHeads || cache.headDim != d.cfg.HeadDim {
 		return nil, nil, fmt.Errorf("FastDecoderKVCache geometry mismatch")
 	}
@@ -6045,6 +6055,10 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				fresh = d.cfg.kudaPrefillGrid(startPos, T, cache.maxSeqLen)
 			}
 			qjl := d.dQQJL
+			// A ring write can replace earlier positions before the whole
+			// forward succeeds. A shorter retry would then read future K/V.
+			// Only a complete forward or Reset makes that state usable again.
+			cache.tqIncomplete = cache.tqPrefixK != 0
 			if fresh != 0 {
 				if err := cache.launchTQ(stream, dikTQKVAppend, uint32(T*d.cfg.NumKeyValueHeads), 128, params[:appendArgs]); err != nil {
 					return nil, nil, err
@@ -6320,6 +6334,7 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 	for l := 0; l < logical; l++ {
 		cache.seqLens[l] += T
 	}
+	cache.tqIncomplete = false
 	return outLogits, outHidden, nil
 }
 

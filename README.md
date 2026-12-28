@@ -314,7 +314,9 @@ Each logical layer allocates `4 × min(capacity, 36) × head_dim` extra
 bytes per KV head. A 128-channel head with room for 512 tokens uses
 18,432 extra bytes alongside 69,632 bytes of packed data and norms.
 At short capacities the extra copies can outweigh the savings of
-4-bit packing. Eight-bit caches skip the FP16 copies.
+4-bit packing. Eight-bit caches skip the FP16 copies. If a mixed4
+write fails after updating the circular buffer, call `Reset` and
+refill the cache before retrying. The server discards failed caches.
 
 During mixed4 decode, Kuda uses 512 threads at 256 visible tokens and
 1,024 threads at 512 visible tokens. Shorter histories use 256 threads.
