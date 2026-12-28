@@ -1669,6 +1669,7 @@ import (
 	"unsafe"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
+	"m31labs.dev/eos/internal/nvrtcguard"
 	"m31labs.dev/eos/runtime/backend"
 	turboquant "m31labs.dev/turboquant"
 )
@@ -3562,7 +3563,9 @@ func (rt *deviceRuntime) compileKernel(compiled backend.CompiledKernel, shapeKin
 	} else {
 		src := C.CString(compiled.Source)
 		defer C.free(unsafe.Pointer(src))
-		rc = C.eosCudaCompileKernel(rt.ptr, src, entry, &kernel, &logStr, &errStr)
+		rc = nvrtcguard.Compile(func() C.int {
+			return C.eosCudaCompileKernel(rt.ptr, src, entry, &kernel, &logStr, &errStr)
+		})
 	}
 	logText := cStringValue(logStr)
 	if rc != 0 {
@@ -3591,7 +3594,9 @@ func (rt *deviceRuntime) compileAuxKernel(source, entry string) (*auxKernel, err
 	var kernel *C.EosCudaKernel
 	var logStr *C.char
 	var errStr *C.char
-	rc := C.eosCudaCompileKernel(rt.ptr, src, cEntry, &kernel, &logStr, &errStr)
+	rc := nvrtcguard.Compile(func() C.int {
+		return C.eosCudaCompileKernel(rt.ptr, src, cEntry, &kernel, &logStr, &errStr)
+	})
 	logText := cStringValue(logStr)
 	if rc != 0 {
 		err := cStringError(errStr)

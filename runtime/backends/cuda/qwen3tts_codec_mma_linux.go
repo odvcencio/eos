@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"m31labs.dev/eos/internal/nvrtcguard"
 )
 
 const q3tCodecTCSource = `
@@ -504,6 +505,7 @@ func loadQ3TNVRTC() (*nvrtcFuncs, error) {
 			}
 			purego.RegisterFunc(sym.fn, addr)
 		}
+		api.compileProgram = nvrtcguard.Wrap(api.compileProgram)
 		q3tNVRTCExtraAPI = api
 	})
 	return q3tNVRTCExtraAPI, q3tNVRTCExtraErr

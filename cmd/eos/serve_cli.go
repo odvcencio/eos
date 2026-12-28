@@ -1046,6 +1046,10 @@ func runServe(args []string) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
 	var listeners []net.Listener
 	if addr := strings.TrimSpace(*listenAddr); addr != "" {
 		ln, err := net.Listen("tcp", addr)
@@ -1082,8 +1086,6 @@ func runServe(args []string) error {
 		}()
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	select {
 	case <-sigCh:
 		fmt.Fprintln(os.Stderr, "eos serve shutting down...")

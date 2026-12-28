@@ -456,6 +456,8 @@ import (
 	"os"
 	"strings"
 	"unsafe"
+
+	"m31labs.dev/eos/internal/nvrtcguard"
 )
 
 const fastKernelsSource = `
@@ -2724,16 +2726,18 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 	var funcs [fkCount]C.CUfunction
 	var logStr *C.char
 	var errStr *C.char
-	rc := C.eosFastCompileModule(
-		rt.ptr,
-		cSrc,
-		(**C.char)(unsafe.Pointer(&cEntries[0])),
-		C.int(fkCount),
-		&mod,
-		(*C.CUfunction)(unsafe.Pointer(&funcs[0])),
-		&logStr,
-		&errStr,
-	)
+	rc := nvrtcguard.Compile(func() C.int {
+		return C.eosFastCompileModule(
+			rt.ptr,
+			cSrc,
+			(**C.char)(unsafe.Pointer(&cEntries[0])),
+			C.int(fkCount),
+			&mod,
+			(*C.CUfunction)(unsafe.Pointer(&funcs[0])),
+			&logStr,
+			&errStr,
+		)
+	})
 	logText := cStringValue(logStr)
 	if rc != 0 {
 		err := cStringError(errStr)
@@ -2807,7 +2811,9 @@ func newFastCustomModule(rt *deviceRuntime, src string, entryNames []string, pre
 	if precompiled {
 		rc = C.eosFastLoadPTX(rt.ptr, cSrc, entries, C.int(len(entryNames)), &mod, out, &errStr)
 	} else {
-		rc = C.eosFastCompileModule(rt.ptr, cSrc, entries, C.int(len(entryNames)), &mod, out, &logStr, &errStr)
+		rc = nvrtcguard.Compile(func() C.int {
+			return C.eosFastCompileModule(rt.ptr, cSrc, entries, C.int(len(entryNames)), &mod, out, &logStr, &errStr)
+		})
 	}
 	logText := cStringValue(logStr)
 	if rc != 0 {

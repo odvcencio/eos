@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"m31labs.dev/eos/internal/nvrtcguard"
 )
 
 const (
@@ -83,6 +84,7 @@ func loadNVRTC() (*nvrtcFuncs, error) {
 			}
 			purego.RegisterFunc(sym.fn, addr)
 		}
+		api.compileProgram = nvrtcguard.Wrap(api.compileProgram)
 		nvrtcAPI = api
 	})
 	return nvrtcAPI, nvrtcErr

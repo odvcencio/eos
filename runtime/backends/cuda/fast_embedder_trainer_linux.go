@@ -282,6 +282,8 @@ import (
 	"math/rand"
 	"strings"
 	"unsafe"
+
+	"m31labs.dev/eos/internal/nvrtcguard"
 )
 
 const embedderKernelsSource = `
@@ -634,16 +636,18 @@ func newEmbedderKernels(rt *deviceRuntime) (*embedderKernels, error) {
 	var funcs [ekCount]C.CUfunction
 	var logStr *C.char
 	var errStr *C.char
-	rc := C.eosEmbCompileModule(
-		rt.ptr,
-		cSrc,
-		(**C.char)(unsafe.Pointer(&cEntries[0])),
-		C.int(ekCount),
-		&mod,
-		(*C.CUfunction)(unsafe.Pointer(&funcs[0])),
-		&logStr,
-		&errStr,
-	)
+	rc := nvrtcguard.Compile(func() C.int {
+		return C.eosEmbCompileModule(
+			rt.ptr,
+			cSrc,
+			(**C.char)(unsafe.Pointer(&cEntries[0])),
+			C.int(ekCount),
+			&mod,
+			(*C.CUfunction)(unsafe.Pointer(&funcs[0])),
+			&logStr,
+			&errStr,
+		)
+	})
 	logText := cStringValue(logStr)
 	if rc != 0 {
 		err := cStringError(errStr)
