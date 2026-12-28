@@ -1,0 +1,71 @@
+pkg routes
+
+@fastmath
+@export("eos_route_sigmoid")
+func eos_route_sigmoid(x: []f32, bias: []f32, ids: []mut u32, weights: []mut f32, scale: f32) {
+    if x.len > 256 || ids.len > 32 || ids.len > x.len { return }
+    var total: f32 = 0.0f32
+    for t in 0..ids.len {
+        var best: usize = x.len
+        var bestKey: f32 = 0.0f32
+        var bestScore: f32 = 0.0f32
+        for j in 0..x.len {
+            var available = true
+            for u in 0..t {
+                if ids[u] == (j as u32) { available = false }
+            }
+            if available {
+                let score = 1.0f32 / (1.0f32 + math.f32_exp_approx(-x[j]))
+                let key = score + bias[j]
+                if best == x.len || key > bestKey {
+                    best = j
+                    bestKey = key
+                    bestScore = score
+                }
+            }
+        }
+        ids[t] = best as u32
+        weights[t] = bestScore
+        total = total + bestScore
+    }
+    for i in 0..ids.len {
+        weights[i] = weights[i] / (total + 1.0e-20f32) * scale
+    }
+}
+
+@fastmath
+@export("eos_route_softmax")
+func eos_route_softmax(x: []f32, bias: []f32, ids: []mut u32, weights: []mut f32, scale: f32) {
+    if x.len > 256 || ids.len > 32 || ids.len > x.len { return }
+    var mx: f32 = math.f32_from_bits(4286578688u32)
+    for i in 0..x.len {
+        if x[i] > mx { mx = x[i] }
+    }
+    var total: f32 = 0.0f32
+    for t in 0..ids.len {
+        var best: usize = x.len
+        var bestKey: f32 = 0.0f32
+        var bestScore: f32 = 0.0f32
+        for j in 0..x.len {
+            var available = true
+            for u in 0..t {
+                if ids[u] == (j as u32) { available = false }
+            }
+            if available {
+                let score = math.f32_exp_approx(x[j] - mx)
+                let key = score + bias[j]
+                if best == x.len || key > bestKey {
+                    best = j
+                    bestKey = key
+                    bestScore = score
+                }
+            }
+        }
+        ids[t] = best as u32
+        weights[t] = bestScore
+        total = total + bestScore
+    }
+    for i in 0..ids.len {
+        weights[i] = weights[i] / (total + 1.0e-20f32) * scale
+    }
+}

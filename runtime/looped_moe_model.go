@@ -120,7 +120,7 @@ type LoopedMoEDecoder struct {
 	needleSyncNeeded  bool
 	attachedLoRA      []attachedLoRAProj
 	attachedSpec      MoENeedleV3Spec
-	routerBiasByLayer map[int][]float32
+	routerBiasByLayer map[int][][]float32
 }
 
 type cachedKVEntry struct {

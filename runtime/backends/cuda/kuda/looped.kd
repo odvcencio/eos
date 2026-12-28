@@ -120,6 +120,43 @@ func q4_matvec(w: []u32, scales: []f32, x: []Vec8, out: []mut f32) {
     }
 }
 
+// Both projections use the same input. The indexed entry selects an expert
+// on device and writes one activated vector per route.
+@fastmath
+@export("eos_q4_gate")
+func q4_gate(w: []u32, scales: []f32, up: []u32, upScales: []f32, x: []Vec8, out: []mut f32) {
+    par for row in 0..out.len {
+        var gate: f32 = 0.0f32
+        var h: f32 = 0.0f32
+        for j in 0..x.len {
+            let i = row * x.len + j
+            let q = w[i]
+            let v0 = (((q & 15u32) as f32) - 8.0f32) * x[j].a
+            let v1 = ((((q >> 4u32) & 15u32) as f32) - 8.0f32) * x[j].b
+            let v2 = ((((q >> 8u32) & 15u32) as f32) - 8.0f32) * x[j].c
+            let v3 = ((((q >> 12u32) & 15u32) as f32) - 8.0f32) * x[j].d
+            let v4 = ((((q >> 16u32) & 15u32) as f32) - 8.0f32) * x[j].e
+            let v5 = ((((q >> 20u32) & 15u32) as f32) - 8.0f32) * x[j].f
+            let v6 = ((((q >> 24u32) & 15u32) as f32) - 8.0f32) * x[j].g
+            let v7 = ((((q >> 28u32) & 15u32) as f32) - 8.0f32) * x[j].h
+            let dot = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
+            let uq = up[i]
+            let u0 = (((uq & 15u32) as f32) - 8.0f32) * x[j].a
+            let u1 = ((((uq >> 4u32) & 15u32) as f32) - 8.0f32) * x[j].b
+            let u2 = ((((uq >> 8u32) & 15u32) as f32) - 8.0f32) * x[j].c
+            let u3 = ((((uq >> 12u32) & 15u32) as f32) - 8.0f32) * x[j].d
+            let u4 = ((((uq >> 16u32) & 15u32) as f32) - 8.0f32) * x[j].e
+            let u5 = ((((uq >> 20u32) & 15u32) as f32) - 8.0f32) * x[j].f
+            let u6 = ((((uq >> 24u32) & 15u32) as f32) - 8.0f32) * x[j].g
+            let u7 = ((((uq >> 28u32) & 15u32) as f32) - 8.0f32) * x[j].h
+            let upDot = u0 + u1 + u2 + u3 + u4 + u5 + u6 + u7
+            gate = gate + dot * scales[i / 8]
+            h = h + upDot * upScales[i / 8]
+        }
+        out[row] = h * (gate / (1.0f32 + math.f32_exp2_approx(gate * -1.4426950408889634f32)))
+    }
+}
+
 // One 256-thread block reduces and normalizes a vector of float4 records.
 // Pass the scalar channel count as size and the record count as the length.
 @fastmath

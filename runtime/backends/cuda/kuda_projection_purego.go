@@ -82,6 +82,20 @@ func (r *RoutedQ4) kudaQ4Matvec(a kudaQ4Projection) error {
 	return err
 }
 
+// Match --ptx-batch-rows=4 in kuda/generate.go. A warp reads and
+// unpacks each word once for up to four consecutive draft positions.
+func (r *RoutedQ4) kudaQ4Batch(a kudaQ4Projection, batch int) error {
+	const width = 4
+	count := uint32(batch)
+	err := r.gpuLaunch(r.kuda.q4Batch, (int(a.rows)+3)/4, (batch+width-1)/width, 128,
+		unsafe.Pointer(&a.codes), unsafe.Pointer(&a.scales), unsafe.Pointer(&a.input), unsafe.Pointer(&a.output),
+		unsafe.Pointer(&a.rows), unsafe.Pointer(&a.words), unsafe.Pointer(&count))
+	if err == nil {
+		r.stats.KudaVerifyQ4 = true
+	}
+	return err
+}
+
 func (r *RoutedQ4) kudaF32Matvec(a kudaF32Projection) error {
 	err := r.gpuLaunch(r.kuda.f32, (int(a.rows)+3)/4, 1, 128, unsafe.Pointer(&a.weights), unsafe.Pointer(&a.input), unsafe.Pointer(&a.output), unsafe.Pointer(&a.rows), unsafe.Pointer(&a.blocks))
 	if err == nil {

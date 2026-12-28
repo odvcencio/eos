@@ -248,6 +248,12 @@ func runMoETrainLoRA(ctx context.Context, args []string) error {
 	}
 	if opened.gpu != nil {
 		stats := opened.gpu.Stats()
+		if stats.KudaRouter {
+			report["kuda_router"] = true
+		}
+		if stats.KudaQ4Transpose {
+			report["kuda_q4_transpose"] = true
+		}
 		if stats.KudaAdamW {
 			report["kuda_adamw"] = true
 		}
