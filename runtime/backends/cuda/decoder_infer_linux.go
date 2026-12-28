@@ -4538,6 +4538,7 @@ type FastDecoderCUDA struct {
 	lt      *FastCublasLt
 	kernels *FastKernels
 	mod     *fastCustomModule
+	kudaQ4  *fastCustomModule
 
 	embedTokens        fastDecoderWeightGPU
 	lmHead             fastDecoderWeightGPU
@@ -4931,6 +4932,9 @@ func NewFastDecoderCUDA(
 		return cleanupOnErr(err)
 	}
 	d.dQXCap = qxCap
+	if err := d.loadKudaQ4(); err != nil {
+		return cleanupOnErr(err)
+	}
 	return d, nil
 }
 
@@ -5024,6 +5028,8 @@ func (d *FastDecoderCUDA) Close() {
 	d.hLogits, d.hLogitsBytes = nil, 0
 	d.hHidden, d.hHiddenBytes = nil, 0
 
+	d.kudaQ4.Close()
+	d.kudaQ4 = nil
 	if d.mod != nil {
 		d.mod.Close()
 		d.mod = nil
@@ -5262,6 +5268,9 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 				fastIntArg(w.groupSize),
 			})
 		case "q4":
+			if d.canKudaQ4(w, x, bias, out) {
+				return d.kudaMatvec(stream, w, x, out)
+			}
 			if outDim >= 1024 && (inDim&15) == 0 && w.groupSize >= 16 && (w.groupSize&(w.groupSize-1)) == 0 &&
 				(w.dataPtr&3) == 0 && (x&15) == 0 {
 				gx2 := uint32((outDim + 7) / 8)
@@ -6140,7 +6149,9 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 	noLoRA := len(d.activeLoRAs) == 0
 	qkvGrid2 := uint32((d.qDim + 2*d.kvDim + 7) / 8)
 	mlpGrid2 := uint32((inter + 7) / 8)
-	useQ4DP4A := noLoRA && d.dQXCap > 0 && hidden >= 1024 && (hidden&63) == 0 && (d.qDim&63) == 0 && (inter&63) == 0 &&
+	// Kuda consumes FP32 activations. Keep the fused normalization and
+	// activation quantization path paired with its DP4A consumers.
+	useQ4DP4A := d.kudaQ4 == nil && noLoRA && d.dQXCap > 0 && hidden >= 1024 && (hidden&63) == 0 && (d.qDim&63) == 0 && (inter&63) == 0 &&
 		d.qDim >= 1024 && d.kvDim >= 1024 && inter >= 1024 &&
 		d.layers[0].wq.format == "q4" && d.layers[0].wq.groupSize == 64 &&
 		((d.layers[0].wq.dataPtr | d.layers[0].wk.dataPtr | d.layers[0].wv.dataPtr) & 15) == 0
@@ -6235,7 +6246,8 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				return err
 			}
 			fusedQKV = true
-		} else if noLoRA && (d.qDim&1) == 0 && (d.kvDim&1) == 0 && (hidden&15) == 0 && (d.dXNorm&15) == 0 &&
+		} else if noLoRA && !d.canKudaQ4(layer.wq, d.dXNorm, layer.bq, d.dQ) &&
+			(d.qDim&1) == 0 && (d.kvDim&1) == 0 && (hidden&15) == 0 && (d.dXNorm&15) == 0 &&
 			layer.wq.rows == d.qDim && layer.wk.rows == d.kvDim && layer.wv.rows == d.kvDim &&
 			layer.wq.cols == hidden && layer.wk.cols == hidden && layer.wv.cols == hidden &&
 			layer.wq.format == layer.wk.format && layer.wq.format == layer.wv.format &&
@@ -6435,7 +6447,13 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 		}
 
 		fusedMLP := false
-		if useQ4DP4A {
+		if noLoRA && d.canKudaQ4(layer.wGate, d.dXNorm, 0, d.dGate) &&
+			layer.wUp.kudaQ4Weight() && layer.wGate.rows == layer.wUp.rows && layer.wGate.cols == layer.wUp.cols {
+			if err := d.kudaSwiGLU(stream, layer.wGate, layer.wUp); err != nil {
+				return err
+			}
+			fusedMLP = true
+		} else if useQ4DP4A {
 			if err := d.mod.LaunchTyped1D(stream, int(dikGemvGateUpSwiGLUQ4DP4A), mlpGrid2, 128, []fastTypedArg{
 				fastPtrArg(layer.wGate.dataPtr), fastPtrArg(layer.wGate.scalesPtr),
 				fastPtrArg(layer.wUp.dataPtr), fastPtrArg(layer.wUp.scalesPtr),
