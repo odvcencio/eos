@@ -233,8 +233,18 @@ projections for Q4, Q8 and FP32 weights. They convert operands to FP16
 in the kernel and accumulate in FP32. The input width must be a multiple
 of 64 and the output width a multiple of 16. Set `EOS_DEC_NO_TC_PREFILL=1`
 to disable Tensor Core prefill in both modes. Unsupported projections
-use the existing CUDA path. TurboQuant caches and unsupported attention
-shapes keep their CUDA cache and attention kernels.
+use the existing CUDA path.
+
+To use a compressed KV cache, add `--kv-mode turboquant --kv-bits 4`
+or `--kv-mode turboquant --kv-bits 8` to `generate-lm`. For head widths
+64 and 128, Kuda packs keys and values, rotates queries and computes
+causal attention directly on packed data. This includes imported cache
+rows, prompt chunks and single-token decode. The cache stays compressed
+between steps. The existing CUDA kernels handle other head widths.
+Use `EOS_KUDA=turboquant` to switch only these cache kernels and keep
+CUDA projections. Compare against the same cache precision. Small
+projection differences can change which codes a compressed cache stores
+and affect later token choices.
 
 Compare generated tokens and latency with `EOS_KUDA=0` on your device.
 Kuda Q4 projections use FP32 activations, so tokens can differ from CUDA

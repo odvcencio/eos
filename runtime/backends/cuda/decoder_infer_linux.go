@@ -3642,6 +3642,7 @@ type FastDecoderKVCache struct {
 	vCache        uint64
 
 	tqEnabled      bool
+	tqKuda         bool
 	tqBits         int
 	kMSEStride     int
 	kSignStride    int
@@ -4167,6 +4168,12 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 		return fmt.Errorf("CUDA TurboQuant KV cache requires head_dim in [2, 512], got %d", c.headDim)
 	}
 
+	useKuda := d.kudaTQEnabled && d.cfg.kudaTurboQuant(c.maxSeqLen)
+	if useKuda {
+		if err := d.loadKudaTurboQuant(); err != nil {
+			return err
+		}
+	}
 	rawKMSEBytes, rawKSignBytes := turboquant.IPQuantizedSizes(c.headDim, bits)
 	rawVBytes := turboquant.PackedSize(c.headDim, bits)
 	// Pad kMSEStride by at least +1 byte (and 4-byte align) so 16-bit unaligned reads never cross buffer end.
@@ -4227,7 +4234,14 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 					rowOrig[i] = float32(float64(vecJ[i]-baseVec[i]) / twoScale)
 				}
 				applyTQHost3RoundsFwd(rowRot, rowOrig, work, kRounds)
-				copy(sTildeHost[sBase+j*c.headDim:sBase+(j+1)*c.headDim], rowRot)
+				if useKuda {
+					// Lanes project adjacent outputs j at the same input i.
+					for i, value := range rowRot {
+						sTildeHost[sBase+i*c.headDim+j] = value
+					}
+				} else {
+					copy(sTildeHost[sBase+j*c.headDim:sBase+(j+1)*c.headDim], rowRot)
+				}
 			}
 		}
 	}
@@ -4344,6 +4358,7 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 		c.vCache = 0
 	}
 
+	c.tqKuda = useKuda
 	c.tqEnabled = true
 	c.tqBits = bits
 	c.kMSEStride = kMSEStride
@@ -4480,7 +4495,7 @@ func (c *FastDecoderKVCache) UploadLayerKV(layer int, keys, values []float32, se
 			slotsPerLayer := uint64(c.maxSeqLen) * uint64(c.numKVHeads)
 			rotElemsPerLayer := uint64(c.numKVHeads * 3 * c.headDim)
 			stream := c.kernels.Stream()
-			if err := c.parent.mod.LaunchTyped1D(stream, int(dikTQKVAppend), uint32(seqLen*c.numKVHeads), 128, []fastTypedArg{
+			if err := c.launchTQ(stream, dikTQKVAppend, uint32(seqLen*c.numKVHeads), 128, []fastTypedArg{
 				fastPtrArg(c.tqKMSE + uint64(layer)*slotsPerLayer*uint64(c.kMSEStride)),
 				fastPtrArg(c.tqKSigns + uint64(layer)*slotsPerLayer*uint64(c.kSignStride)),
 				fastPtrArg(c.tqKNorms + uint64(layer)*slotsPerLayer*4),
@@ -4543,6 +4558,8 @@ type FastDecoderCUDA struct {
 	kudaAttn      *fastCustomModule
 	kudaTC        *fastCustomModule
 	kudaQ8        *fastCustomModule
+	kudaTQ        *fastCustomModule
+	kudaTQEnabled bool
 	kudaSubmitted uint32
 
 	embedTokens        fastDecoderWeightGPU
@@ -5055,6 +5072,8 @@ func (d *FastDecoderCUDA) Close() {
 	d.hLogits, d.hLogitsBytes = nil, 0
 	d.hHidden, d.hHiddenBytes = nil, 0
 
+	d.kudaTQ.Close()
+	d.kudaTQ = nil
 	d.kudaTC.Close()
 	d.kudaTC = nil
 	d.kudaQ8.Close()
@@ -5513,6 +5532,11 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
+	// TurboQuant's matrix layout and modules belong to the decoder
+	// that enabled it. Only its mutex protects launches and module unload.
+	if cache.tqEnabled && cache.parent != d {
+		return nil, nil, fmt.Errorf("TurboQuant KV cache belongs to another decoder")
+	}
 	if (!cache.tqEnabled && (cache.kCache == 0 || cache.vCache == 0)) || (cache.tqEnabled && cache.tqKMSE == 0) {
 		return nil, nil, fmt.Errorf("FastDecoderKVCache is closed")
 	}
@@ -5873,7 +5897,7 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 			vS1Layer := cache.tqVS1 + uint64(l)*tqRotElemsPerLayer*4
 			vS2Layer := cache.tqVS2 + uint64(l)*tqRotElemsPerLayer*4
 
-			if err := d.mod.LaunchTyped1D(stream, int(dikTQKVAppend), uint32(T*d.cfg.NumKeyValueHeads), 128, []fastTypedArg{
+			if err := cache.launchTQ(stream, dikTQKVAppend, uint32(T*d.cfg.NumKeyValueHeads), 128, []fastTypedArg{
 				fastPtrArg(kMSELayer),
 				fastPtrArg(kSignsLayer),
 				fastPtrArg(kNormsLayer),
@@ -5903,7 +5927,7 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				return nil, nil, err
 			}
 
-			if err := d.mod.LaunchTyped1D(stream, int(dikTQPrepareQ), uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
+			if err := cache.launchTQ(stream, dikTQPrepareQ, uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
 				fastPtrArg(d.dQ),
 				fastPtrArg(d.dQRot),
 				fastPtrArg(d.dQQJL),
@@ -5920,7 +5944,7 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				return nil, nil, err
 			}
 
-			if T == 1 {
+			if T == 1 && !cache.tqKuda {
 				if err := d.mod.LaunchTyped1D(stream, int(dikAttnDecodeTQ), uint32(d.cfg.NumAttentionHeads), 256, []fastTypedArg{
 					fastPtrArg(d.dQRot),
 					fastPtrArg(d.dQQJL),
@@ -5949,7 +5973,12 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 					return nil, nil, err
 				}
 			} else {
-				if err := d.mod.LaunchTyped1D(stream, int(dikAttnPrefillTQ), uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
+				// Kuda uses the prefill ABI for both prompt chunks and decode.
+				threads := uint32(128)
+				if T == 1 {
+					threads = 256
+				}
+				if err := cache.launchTQ(stream, dikAttnPrefillTQ, uint32(T*d.cfg.NumAttentionHeads), threads, []fastTypedArg{
 					fastPtrArg(d.dQRot),
 					fastPtrArg(d.dQQJL),
 					fastPtrArg(kMSELayer),
