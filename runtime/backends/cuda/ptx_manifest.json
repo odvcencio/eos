@@ -33,11 +33,18 @@
       "recurrent_moe_vocab_greedy.cuh": "53ed11f6d384a752fcf1ea4bb8795d158b919bcbb27028e415ca0cfafde783b6"
     }
   },
+  "kuda_attention.ptx.gz": {
+    "ptx_gz_sha256": "241fd7b13abba23126b12b1ce40a6388d75c7103bd495fbc048fa525b9f80f55",
+    "ptx_sha256": "9bbec64fb7950598593f52ff9fb7c0cee0b4725f7ad92d0fa97984ec0ceaa245",
+    "source": "kuda/generate.go",
+    "source_sha256": "2809be855701ec98ad5cf16ec90f62328aa60df0b987c02e7fb3c25683694a2e",
+    "headers": {}
+  },
   "kuda_looped.ptx.gz": {
-    "ptx_gz_sha256": "96eefe3d00bfca9e63476d27a1896e94c891d8309cc4ba7ba1dd5fe8fb5d3513",
-    "ptx_sha256": "5268a8894f9f53c0218b1a572f43f4caacf78c1dcddac0dd3ab111387fffcdcc",
+    "ptx_gz_sha256": "ae8d0fc5ef8bc063d226433b758c1219d48d2d38fc54a6064b997056da7c57c7",
+    "ptx_sha256": "3930ff839f502bff4c2eee98d648a433b3b9979615305b1de1271d2960158da6",
     "source": "kuda/looped.kd",
-    "source_sha256": "50fce624e14a2ff596dc1db75840c4712fc1de2f1dd7ecc23274b8210faf7daf",
+    "source_sha256": "64468519b85db66d7c5b7138cfcc2e21015026ce9510e48a0b47d6609b05c658",
     "headers": {}
   },
   "kuda_routes.ptx.gz": {

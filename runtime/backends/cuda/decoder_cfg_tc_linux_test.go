@@ -109,8 +109,7 @@ func makeSyntheticFastDecoderLinear(rng *rand.Rand, rows, cols int, format strin
 	}
 }
 
-func makeSyntheticDecoder(t *testing.T, cfg FastDecoderConfig, format string, groupSize int, seed int64) *FastDecoderCUDA {
-	t.Helper()
+func syntheticDecoderWeights(cfg FastDecoderConfig, format string, groupSize int, seed int64) ([]FastDecoderLayerWeights, []float32, FastDecoderLinearWeight) {
 	rng := rand.New(rand.NewSource(seed))
 	h := cfg.HiddenSize
 	inter := cfg.IntermediateSize
@@ -143,6 +142,12 @@ func makeSyntheticDecoder(t *testing.T, cfg FastDecoderConfig, format string, gr
 	}
 	finalNorm := ones(h)
 	lmHead := makeSyntheticFastDecoderLinear(rng, cfg.VocabSize, h, format, groupSize)
+	return layers, finalNorm, lmHead
+}
+
+func makeSyntheticDecoder(t *testing.T, cfg FastDecoderConfig, format string, groupSize int, seed int64) *FastDecoderCUDA {
+	t.Helper()
+	layers, finalNorm, lmHead := syntheticDecoderWeights(cfg, format, groupSize, seed)
 	dec, err := NewFastDecoderCUDA(cfg, FastDecoderLinearWeight{}, layers, finalNorm, lmHead)
 	if err != nil {
 		t.Fatalf("NewFastDecoderCUDA(%s): %v", format, err)

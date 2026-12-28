@@ -15,7 +15,7 @@ func TestDecoderKudaQ4Eligibility(t *testing.T) {
 	if d.canKudaQ4(w, 16, 0, 4) {
 		t.Fatal("missing module")
 	}
-	d.kudaQ4 = &fastCustomModule{}
+	d.kudaOps = &fastCustomModule{}
 	if !d.canKudaQ4(w, 16, 0, 4) || d.canKudaQ4(w, 16, 8, 4) || d.canKudaQ4(w, 20, 0, 4) || d.canKudaQ4(w, 16, 0, 5) {
 		t.Fatal("unexpected bias or alignment decision")
 	}
@@ -35,6 +35,22 @@ func TestDecoderKudaQ4Eligibility(t *testing.T) {
 	}
 }
 
+func TestKudaHeadLayout(t *testing.T) {
+	for _, tc := range []struct {
+		width, q, kv int
+		ok           bool
+	}{
+		{64, 20, 4, true}, {128, 16, 8, true}, {64, 4, 4, true}, {128, 4, 1, true},
+		{96, 16, 8, false}, {128, 0, 1, false}, {64, 4, 0, false}, {64, 3, 2, false},
+		{64, math.MaxInt32, 1, false}, {128, 1 << 24, 1 << 24, false},
+	} {
+		cfg := FastDecoderConfig{HeadDim: tc.width, NumAttentionHeads: tc.q, NumKeyValueHeads: tc.kv}
+		if cfg.kudaHeads() != tc.ok {
+			t.Errorf("unexpected head eligibility for %+v", tc)
+		}
+	}
+}
+
 func TestDecoderKudaQ4Graph(t *testing.T) {
 	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
 		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
@@ -45,11 +61,46 @@ func TestDecoderKudaQ4Graph(t *testing.T) {
 		NumAttentionHeads: 4, NumKeyValueHeads: 2, HeadDim: 64,
 		MaxPositionEmbeddings: 128, RMSNormEps: 1e-6, RopeTheta: 1e6,
 	}
+	t.Run("full64", func(t *testing.T) { checkKudaGraph(t, cfg, true, false) })
+	t.Run("optionalNorms", func(t *testing.T) { checkKudaGraph(t, cfg, true, true) })
+	t.Run("looped128", func(t *testing.T) {
+		c := cfg
+		c.HeadDim = 128
+		c.LoopEnd, c.LoopPasses = 2, 2
+		c.SlidingWindowSize, c.GlobalLayerStride = 2, 2
+		checkKudaGraph(t, c, true, false)
+	})
+	t.Run("fallback32", func(t *testing.T) {
+		c := cfg
+		c.HeadDim = 32
+		checkKudaGraph(t, c, false, false)
+	})
+}
+
+func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorms bool) {
+	t.Helper()
 	run := func(mode string) ([]float32, uint64) {
 		t.Setenv("EOS_KUDA", mode)
-		d := makeSyntheticDecoder(t, cfg, "q4", 64, 42)
+		layers, finalNorm, head := syntheticDecoderWeights(cfg, "q4", 64, 42)
+		if optionalNorms {
+			// Compare absent weights with explicit unit scales on CUDA.
+			for i := range layers {
+				layers[i].QNorm, layers[i].KNorm = nil, nil
+				for j := range layers[i].InputLayernorm {
+					layers[i].InputLayernorm[j] = 1
+					layers[i].PostAttentionLayernorm[j] = 1
+				}
+				if mode == "all" {
+					layers[i].InputLayernorm, layers[i].PostAttentionLayernorm = nil, nil
+				}
+			}
+		}
+		d, err := NewFastDecoderCUDA(cfg, FastDecoderLinearWeight{}, layers, finalNorm, head)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer d.Close()
-		if (d.kudaQ4 != nil) != (mode == "all") {
+		if (d.kudaOps != nil) != (mode == "all") {
 			t.Fatal("unexpected module selection")
 		}
 		cache, err := d.NewKVCache(32)
@@ -81,6 +132,17 @@ func TestDecoderKudaQ4Graph(t *testing.T) {
 				t.Fatalf("step %d, logits %d, graph %v", step, len(got), cache.decodeGraphExec)
 			}
 			all = append(all, got...)
+		}
+		var mask uint8
+		if mode == "all" {
+			n := kdOpsCount
+			if attention {
+				n += kdAttnCount
+			}
+			mask = (1 << n) - 1
+		}
+		if d.kudaSubmitted != mask {
+			t.Fatalf("Kuda submissions %06b, want %06b", d.kudaSubmitted, mask)
 		}
 		return all, d.WeightVRAMBytes()
 	}

@@ -136,6 +136,16 @@ func TestNormalization(t *testing.T) {
 				t.Fatalf("length %d row %d got %v", n, i, v)
 			}
 		}
+		delta := make([]Vec4, n)
+		for i := range delta {
+			delta[i] = Vec4{-3, -1, 3, 1}
+		}
+		EosAddRms4(x, delta, w, y, float32(n*4), 12)
+		for i, v := range y {
+			if x[i] != (Vec4{-2, -2, 2, 2}) || v != (Vec4{-0.5, -1, 1.5, 2}) {
+				t.Fatalf("residual length %d row %d got %v, normalized %v", n, i, x[i], v)
+			}
+		}
 		clear(x)
 		EosRms4(x, w, y, float32(n*4), 0)
 		for i, v := range y {

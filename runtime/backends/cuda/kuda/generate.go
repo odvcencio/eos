@@ -123,7 +123,49 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 	if err != nil {
 		return generatedFile{}, err
 	}
-	artifact := "kuda_" + m.name + ".ptx.gz"
+	return packModule(m.name, input, ptx, entries)
+}
+
+// The standalone KudaScript generator emits position-dependent GPU
+// operations outside the expression subset of the elementwise PTX target.
+// Pin and verify its source before compiling it. Only regeneration needs
+// the module. The serving binary embeds the compressed result.
+func buildAttention(tmp string) ([]byte, error) {
+	const module = "github.com/odvcencio/kuda@v0.12.1-0.20261228023538-532e7e627421"
+	const expected = "0331e5fbec2755db9c1d2f379ee66e0ac542ac6feeec2491f5a32159cafcc7eb"
+	cmd := exec.Command("go", "mod", "download", "-json", module)
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	cmd.Stderr = os.Stderr
+	info, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", module, err)
+	}
+	var mod struct{ Dir string }
+	if err := json.Unmarshal(info, &mod); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(mod.Dir, "scripts", "ptx_decode.kd"))
+	if err != nil {
+		return nil, err
+	}
+	if digest(data) != expected {
+		return nil, fmt.Errorf("unexpected Kuda decode generator digest %s", digest(data))
+	}
+	input := filepath.Join(tmp, "ptx_decode.kd")
+	if err := os.WriteFile(input, data, 0600); err != nil {
+		return nil, err
+	}
+	bin := filepath.Join(tmp, "emit-decode")
+	if err := runGo("", "run", compiler, "build", "--target=native", "-o", bin, input); err != nil {
+		return nil, err
+	}
+	emit := exec.Command(bin, "both")
+	emit.Stderr = os.Stderr
+	return emit.Output()
+}
+
+func packModule(name string, input generatedFile, ptx []byte, entries map[string]json.RawMessage) (generatedFile, error) {
+	artifact := "kuda_" + name + ".ptx.gz"
 	packed, err := packPTX(artifact, ptx, entries[artifact])
 	if err != nil {
 		return generatedFile{}, err
@@ -183,6 +225,23 @@ func generate(check bool) error {
 		inputs = append(inputs, in)
 		outputs = append(outputs, out)
 	}
+	// The source pin, its checksum and the requested kernel set are here.
+	const recipe = "kuda/generate.go"
+	code, err := os.ReadFile(recipe)
+	if err != nil {
+		return err
+	}
+	in := generatedFile{recipe, code}
+	inputs = append(inputs, in)
+	ptx, err := buildAttention(tmp)
+	if err != nil {
+		return fmt.Errorf("generate Kuda attention: %w", err)
+	}
+	out, err := packModule("attention", in, ptx, entries)
+	if err != nil {
+		return err
+	}
+	outputs = append(outputs, out)
 	data, err = json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return err

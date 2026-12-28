@@ -195,7 +195,7 @@ The CLI reports `bert_memory` for the fast path. A running server exposes the sa
 
 Add `weight_bytes`, `scratch_bytes` and `workspace_bytes` to count the retained GPU buffers. The token table is already included in either GPU weights or pinned host memory. Driver, allocator and library overhead are outside this count.
 
-### Try packed Q4 decoding with Kuda
+### Try dense decoding with Kuda
 
 ```sh
 EOS_KUDA=all eos generate-lm --backend cuda --model model-q4.mll --prompt "The capital of France is"
@@ -209,10 +209,28 @@ bias-free attention projections, feed-forward projections and the output
 head with 64-value groups and widths divisible by 64. Compatible gate
 and up projections share one kernel when no adapter is active.
 
-Q8 matrices, unsupported layouts and multi-token block projections keep
-the existing CUDA paths. Kuda uses FP32 activations, so results can differ
-from the default CUDA path that quantizes activations for DP4A. Compare
-generated tokens and latency with `EOS_KUDA=0` on your device.
+For dense caches, Kuda also handles aligned RMS normalization and fused
+residual addition. With head width 64 or 128, one kernel applies optional
+query and key normalization, rotates the heads and writes the new key and
+value to the current cache position. The next kernel reads that layer's
+history, respecting its sliding window. Both kernels read the position
+on the GPU so graph replay can advance without rebuilding the graph.
+
+Q8 projections, fused Q8 activation quantization, unsupported head widths
+and multi-token prefill retain their CUDA implementations. The Kuda
+attention kernels require an NVIDIA GPU with compute capability 7.5 or
+higher and a dense cache. They do not run on TurboQuant caches.
+
+Compare generated tokens and latency with `EOS_KUDA=0` on your device.
+Kuda Q4 projections use FP32 activations, so tokens can differ from CUDA
+when it quantizes activations for DP4A. To time the same 64 decode steps
+in both modes, excluding model load, prefill and four warmup steps, run
+the benchmark with a local model file.
+
+```sh
+EOS_TEST_KUDA_MLL="$PWD/model-q4.mll" CGO_ENABLED=1 go test ./runtime/backends/cuda \
+  -run '^$' -bench '^BenchmarkDecoderKuda$' -benchtime=5x
+```
 
 ### Serve Aether Mini and Max
 

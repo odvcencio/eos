@@ -4538,7 +4538,10 @@ type FastDecoderCUDA struct {
 	lt      *FastCublasLt
 	kernels *FastKernels
 	mod     *fastCustomModule
-	kudaQ4  *fastCustomModule
+
+	kudaOps       *fastCustomModule
+	kudaAttn      *fastCustomModule
+	kudaSubmitted uint8
 
 	embedTokens        fastDecoderWeightGPU
 	lmHead             fastDecoderWeightGPU
@@ -4818,11 +4821,6 @@ func NewFastDecoderCUDA(
 		}
 		d.weightVRAMBytes += d.lmHead.vramBytes
 	}
-	d.finalNormW, err = kernels.UploadF32(finalNorm)
-	if err != nil {
-		return cleanupOnErr(err)
-	}
-	d.weightVRAMBytes += uint64(len(finalNorm)) * 4
 
 	uploadOpt := func(data []float32) (uint64, error) {
 		if len(data) == 0 {
@@ -4833,6 +4831,30 @@ func NewFastDecoderCUDA(
 			d.weightVRAMBytes += uint64(len(data)) * 4
 		}
 		return ptr, err
+	}
+
+	// Standalone CUDA RMSNorm treats a missing scale as ones. Fused
+	// residual and Kuda kernels require a readable scale vector. Keep
+	// Q/K norms optional because nil there disables normalization.
+	var ones []float32
+	uploadNorm := func(data []float32) (uint64, error) {
+		if len(data) == 0 {
+			if ones == nil {
+				ones = make([]float32, cfg.HiddenSize)
+				for i := range ones {
+					ones[i] = 1
+				}
+			}
+			data = ones
+		}
+		if len(data) < cfg.HiddenSize {
+			return 0, fmt.Errorf("RMSNorm weight has %d values, want at least %d", len(data), cfg.HiddenSize)
+		}
+		return uploadOpt(data)
+	}
+	d.finalNormW, err = uploadNorm(finalNorm)
+	if err != nil {
+		return cleanupOnErr(err)
 	}
 
 	trackLayerWeight := func(gw fastDecoderWeightGPU) {
@@ -4847,7 +4869,7 @@ func NewFastDecoderCUDA(
 
 	for i, lw := range layers {
 		gl := &d.layers[i]
-		if gl.norm1W, err = uploadOpt(lw.InputLayernorm); err != nil {
+		if gl.norm1W, err = uploadNorm(lw.InputLayernorm); err != nil {
 			return cleanupOnErr(err)
 		}
 		if gl.wq, err = uploadLinearWeightCUDA(rt, kernels, lw.QProj, d.qDim, cfg.HiddenSize); err != nil {
@@ -4878,13 +4900,16 @@ func NewFastDecoderCUDA(
 		if gl.bo, err = uploadOpt(lw.OBias); err != nil {
 			return cleanupOnErr(err)
 		}
+		if (len(lw.QNorm) > 0 && len(lw.QNorm) < cfg.HeadDim) || (len(lw.KNorm) > 0 && len(lw.KNorm) < cfg.HeadDim) {
+			return cleanupOnErr(fmt.Errorf("layer %d: Q/K norm weights shorter than head dimension %d", i, cfg.HeadDim))
+		}
 		if gl.qNorm, err = uploadOpt(lw.QNorm); err != nil {
 			return cleanupOnErr(err)
 		}
 		if gl.kNorm, err = uploadOpt(lw.KNorm); err != nil {
 			return cleanupOnErr(err)
 		}
-		if gl.norm2W, err = uploadOpt(lw.PostAttentionLayernorm); err != nil {
+		if gl.norm2W, err = uploadNorm(lw.PostAttentionLayernorm); err != nil {
 			return cleanupOnErr(err)
 		}
 		if gl.wGate, err = uploadLinearWeightCUDA(rt, kernels, lw.GateProj, cfg.IntermediateSize, cfg.HiddenSize); err != nil {
@@ -4932,7 +4957,7 @@ func NewFastDecoderCUDA(
 		return cleanupOnErr(err)
 	}
 	d.dQXCap = qxCap
-	if err := d.loadKudaQ4(); err != nil {
+	if err := d.loadKudaDecode(); err != nil {
 		return cleanupOnErr(err)
 	}
 	return d, nil
@@ -5028,8 +5053,10 @@ func (d *FastDecoderCUDA) Close() {
 	d.hLogits, d.hLogitsBytes = nil, 0
 	d.hHidden, d.hHiddenBytes = nil, 0
 
-	d.kudaQ4.Close()
-	d.kudaQ4 = nil
+	d.kudaAttn.Close()
+	d.kudaAttn = nil
+	d.kudaOps.Close()
+	d.kudaOps = nil
 	if d.mod != nil {
 		d.mod.Close()
 		d.mod = nil
@@ -6151,7 +6178,8 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 	mlpGrid2 := uint32((inter + 7) / 8)
 	// Kuda consumes FP32 activations. Keep the fused normalization and
 	// activation quantization path paired with its DP4A consumers.
-	useQ4DP4A := d.kudaQ4 == nil && noLoRA && d.dQXCap > 0 && hidden >= 1024 && (hidden&63) == 0 && (d.qDim&63) == 0 && (inter&63) == 0 &&
+	useKudaAttention := d.kudaAttn != nil && cache.maxSeqLen > 0 && cache.maxSeqLen <= math.MaxInt32
+	useQ4DP4A := d.kudaOps == nil && noLoRA && d.dQXCap > 0 && hidden >= 1024 && (hidden&63) == 0 && (d.qDim&63) == 0 && (inter&63) == 0 &&
 		d.qDim >= 1024 && d.kvDim >= 1024 && inter >= 1024 &&
 		d.layers[0].wq.format == "q4" && d.layers[0].wq.groupSize == 64 &&
 		((d.layers[0].wq.dataPtr | d.layers[0].wk.dataPtr | d.layers[0].wv.dataPtr) & 15) == 0
@@ -6208,7 +6236,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 		window := d.cfg.WindowForLayer(l)
 
 		if !fusedPrevAddNorm {
-			if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm1W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
+			if err := d.decodeNorm(stream, 0, layer.norm1W, d.dXNorm); err != nil {
 				return err
 			}
 			if useQ4DP4A {
@@ -6314,7 +6342,11 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 
 		kLayerPtr := cache.kCache + uint64(l)*layerKVBytes
 		vLayerPtr := cache.vCache + uint64(l)*layerKVBytes
-		if canFuseQKRoPEKV && noLoRA {
+		if useKudaAttention {
+			if err := d.kudaAppend(stream, layer, kLayerPtr, vLayerPtr, cache.maxSeqLen); err != nil {
+				return err
+			}
+		} else if canFuseQKRoPEKV && noLoRA {
 			if err := d.mod.LaunchTyped1D(stream, int(dikQKNormRoPEKVF32), qkFusedGrid, 128, []fastTypedArg{
 				fastPtrArg(d.dQ), fastPtrArg(d.dK), fastPtrArg(d.dV),
 				fastPtrArg(kLayerPtr), fastPtrArg(vLayerPtr),
@@ -6356,8 +6388,13 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			}
 		}
 
-		attnQuantized := useQ8DP4A && d.cfg.HeadDim == 128
-		if attnQuantized {
+		// Only native fused attention writes the quantized activation.
+		attnQuantized := !useKudaAttention && useQ8DP4A && d.cfg.HeadDim == 128
+		if useKudaAttention {
+			if err := d.kudaAttend(stream, kLayerPtr, vLayerPtr, cache.maxSeqLen, window, attnScale); err != nil {
+				return err
+			}
+		} else if attnQuantized {
 			if err := d.mod.LaunchTyped1D(stream, int(dikAttnDecodePosQ8F32), uint32(d.cfg.NumAttentionHeads), 256, []fastTypedArg{
 				fastPtrArg(d.dQ), fastPtrArg(kLayerPtr), fastPtrArg(vLayerPtr), fastPtrArg(d.dAttnOut),
 				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
@@ -6431,17 +6468,14 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				return err
 			}
 		} else if noLoRA {
-			if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormF32), 1, 256, []fastTypedArg{
-				fastPtrArg(d.dX), fastPtrArg(d.dOOut), fastPtrArg(layer.norm2W), fastPtrArg(d.dXNorm),
-				fastIntArg(hidden), fastFloatArg(eps),
-			}); err != nil {
+			if err := d.decodeNorm(stream, d.dOOut, layer.norm2W, d.dXNorm); err != nil {
 				return err
 			}
 		} else {
 			if err := d.kernels.AddInplace(stream, d.dX, d.dOOut, hidden, false); err != nil {
 				return err
 			}
-			if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm2W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
+			if err := d.decodeNorm(stream, 0, layer.norm2W, d.dXNorm); err != nil {
 				return err
 			}
 		}
@@ -6609,24 +6643,15 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				fusedPrevAddNorm = true
 			}
 		} else if noLoRA {
+			weight, dst := d.finalNormW, d.dLastNorm
 			if l+1 < logical {
-				nextLayer := &d.layers[d.cfg.LogicalPhysicalLayer(l+1)]
-				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormF32), 1, 256, []fastTypedArg{
-					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(nextLayer.norm1W), fastPtrArg(d.dXNorm),
-					fastIntArg(hidden), fastFloatArg(eps),
-				}); err != nil {
-					return err
-				}
-				fusedPrevAddNorm = true
-			} else {
-				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormF32), 1, 256, []fastTypedArg{
-					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(d.finalNormW), fastPtrArg(d.dLastNorm),
-					fastIntArg(hidden), fastFloatArg(eps),
-				}); err != nil {
-					return err
-				}
-				fusedPrevAddNorm = true
+				weight = d.layers[d.cfg.LogicalPhysicalLayer(l+1)].norm1W
+				dst = d.dXNorm
 			}
+			if err := d.decodeNorm(stream, d.dDown, weight, dst); err != nil {
+				return err
+			}
+			fusedPrevAddNorm = true
 		} else {
 			if err := d.kernels.AddInplace(stream, d.dX, d.dDown, hidden, false); err != nil {
 				return err
@@ -6636,7 +6661,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 	}
 
 	if !fusedPrevAddNorm {
-		if err := d.kernels.RMSNormFwd(stream, d.dX, d.finalNormW, d.dLastNorm, 0, 1, hidden, eps, false); err != nil {
+		if err := d.decodeNorm(stream, 0, d.finalNormW, d.dLastNorm); err != nil {
 			return err
 		}
 	}
