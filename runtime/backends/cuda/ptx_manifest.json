@@ -34,10 +34,10 @@
     }
   },
   "kuda_looped.ptx.gz": {
-    "ptx_gz_sha256": "96ba69ca355e300b8b7e2534330ddc7425ab5aba723fd246006b3cbd67ecda54",
-    "ptx_sha256": "b20502cb1872648d97b72a87cc247ca2021f152b71b90af4598f11b9469ecea5",
+    "ptx_gz_sha256": "54c4038db2dd35e9e89a3bdae5190b12f107ab1bcf38eee6461d4b3cb056d289",
+    "ptx_sha256": "1580177a2313423915a108f5b724ed29800fe592d904b5246dd818fc111ed406",
     "source": "kuda/looped.kd",
-    "source_sha256": "49798c8a565e5109c8b4c81f18b86f5dd8935e81249c346a21af91e420f18e32",
+    "source_sha256": "4ff0edf3248e8b78ab152e205be1f1e9ad098d435fc34524c16be96e06808da1",
     "headers": {}
   },
   "kuda_routes.ptx.gz": {

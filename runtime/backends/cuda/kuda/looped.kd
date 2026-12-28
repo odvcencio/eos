@@ -349,3 +349,19 @@ func advance(counter: []mut u32) {
         counter[i] = counter[i] + 1u32
     }
 }
+
+// Add the optional shared and layer deltas in adapter order. With no
+// deltas the base is copied exactly, including the sign of zero.
+@export("eos_router_bias")
+func router_bias(base: []f32, first: []f32, second: []f32, out: []mut f32, count: f32) {
+    par for i in 0..out.len {
+        var v: f32 = base[i]
+        if count > 0.0f32 {
+            v = v + first[i]
+        }
+        if count > 1.0f32 {
+            v = v + second[i]
+        }
+        out[i] = v
+    }
+}

@@ -212,3 +212,16 @@ func TestAdvance(t *testing.T) {
 		t.Fatalf("incremented words %x", counter)
 	}
 }
+
+func TestRouterBias(t *testing.T) {
+	base := []float32{1 << 24, math.Float32frombits(1 << 31)}
+	first := []float32{-1 << 24, 0}
+	second := []float32{1, -1}
+	for n, want := range [][]float32{base, {0, 0}, {1, -1}} {
+		out := []float32{99, 99, 99}
+		EosRouterBias(base, first, second, out[:2], float32(n))
+		if math.Float32bits(out[0]) != math.Float32bits(want[0]) || math.Float32bits(out[1]) != math.Float32bits(want[1]) || out[2] != 99 {
+			t.Fatalf("count=%d got %v want %v", n, out, want)
+		}
+	}
+}

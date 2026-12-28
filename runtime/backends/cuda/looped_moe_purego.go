@@ -297,6 +297,7 @@ type loopedLayerDev struct {
 	mlpNorm, mlpQuery            uint64
 	routerBiasHost               []float32
 	routerBiasEff                uint64
+	routerBiasCached             bool
 	attnQueries                  uint64
 	attnQueryCount               int
 	ctrl                         [4]loopedGateDev
@@ -419,11 +420,12 @@ type residentLoopedDevice struct {
 	maxHeads, maxRelDim int
 	maxDyn, maxGateCols int
 
-	active     *loopedLoRAHandleImpl
-	handles    []*loopedLoRAHandleImpl
-	loraUpload []byte
-	kvBytes    uint64
-	pos        int
+	active      *loopedLoRAHandleImpl
+	handles     []*loopedLoRAHandleImpl
+	loraUpload  []byte
+	routerBases uint64
+	kvBytes     uint64
+	pos         int
 }
 
 func (ld *residentLoopedDevice) allocBytes(n int) (uint64, error) {
@@ -1064,17 +1066,9 @@ func (m *ResidentExperts) LoadLoopedDenseLayer(w backend.LoopedLayerDenseWeights
 				return fmt.Errorf("looped router bias has %d values, want %d", len(w.RouterBias), ld.numExperts)
 			}
 			layer.routerBiasHost = append([]float32(nil), w.RouterBias...)
-			effBias := append([]float32(nil), w.RouterBias...)
-			if ld.active != nil && !ld.active.released {
-				for i := range ld.active.projs {
-					p := &ld.active.projs[i]
-					if p.target == backend.MoETargetRouterBias && p.hasBias && (p.layer == w.Layer || p.layer < 0) && len(p.biasHost) == len(effBias) {
-						for j := range effBias {
-							effBias[j] += p.biasHost[j]
-						}
-					}
-				}
-			}
+			var scratch [2]*loopedLoRAProjDev
+			deltas := ld.active.routerDeltas(w.Layer, len(w.RouterBias), scratch[:0])
+			effBias := effectiveRouterBias(w.RouterBias, deltas)
 			if layer.routerBiasEff, err = ld.uploadF32Slice(effBias); err != nil {
 				return err
 			}
@@ -1320,43 +1314,6 @@ func (h *loopedLoRAHandleImpl) Release() error {
 		}
 	}
 	return errors.Join(err, h.freeAllocsLocked())
-}
-
-func (ld *residentLoopedDevice) refreshRouterBiasLocked() error {
-	r := ld.model.r
-	if r.lib == 0 {
-		return nil
-	}
-	return r.withContext(func() error {
-		for li := range ld.layers {
-			layer := &ld.layers[li]
-			if layer.routerBiasEff == 0 || len(layer.routerBiasHost) == 0 {
-				continue
-			}
-			eff := append([]float32(nil), layer.routerBiasHost...)
-			if ld.active != nil && !ld.active.released {
-				for i := range ld.active.projs {
-					p := &ld.active.projs[i]
-					if p.target != backend.MoETargetRouterBias || !p.hasBias {
-						continue
-					}
-					if p.layer != li && p.layer >= 0 {
-						continue
-					}
-					if len(p.biasHost) != len(eff) {
-						continue
-					}
-					for j := range eff {
-						eff[j] += p.biasHost[j]
-					}
-				}
-			}
-			if err := ld.uploadF32(layer.routerBiasEff, eff); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
 }
 
 func (ld *residentLoopedDevice) findLoRA(layer int, target backend.MoENeedleTarget) *loopedLoRAProjDev {

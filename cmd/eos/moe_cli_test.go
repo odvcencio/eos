@@ -415,19 +415,20 @@ func trainMoEKudaFixture(t testing.TB, dir, corpus, out, ckpt, steps, resume str
 		"--seq-len", "16", "--lambda-kl", "0", "--corpus", corpus, "--out", out,
 		"--id", "kuda-test", "--ckpt", ckpt, "--json")
 	var report struct {
-		Elapsed   float64 `json:"elapsed_seconds"`
-		Backend   string  `json:"backend"`
-		Kuda      bool    `json:"kuda_adamw"`
-		Transpose bool    `json:"kuda_q4_transpose"`
-		Router    bool    `json:"kuda_router"`
-		Packs     int     `json:"kuda_adamw_packs"`
-		LoRAPacks int     `json:"kuda_lora_packs"`
+		Elapsed    float64 `json:"elapsed_seconds"`
+		Backend    string  `json:"backend"`
+		Kuda       bool    `json:"kuda_adamw"`
+		Transpose  bool    `json:"kuda_q4_transpose"`
+		Router     bool    `json:"kuda_router"`
+		RouterBias bool    `json:"kuda_router_bias"`
+		Packs      int     `json:"kuda_adamw_packs"`
+		LoRAPacks  int     `json:"kuda_lora_packs"`
 	}
 	if err := json.Unmarshal([]byte(raw), &report); err != nil {
 		t.Fatal(err)
 	}
 	wantKuda := wantPacks > 0
-	if report.Backend != "cuda" || report.Kuda != wantKuda || report.Transpose != wantKuda || report.Router != (os.Getenv("EOS_KUDA") == "all") ||
+	if report.Backend != "cuda" || report.Kuda != wantKuda || report.Transpose != wantKuda || report.RouterBias != wantKuda || report.Router != (os.Getenv("EOS_KUDA") == "all") ||
 		report.Packs != wantPacks || (report.LoRAPacks > 0) != wantKuda {
 		t.Fatalf("expected %d packed updates and Kuda transpose=%t: %s", wantPacks, wantKuda, raw)
 	}
