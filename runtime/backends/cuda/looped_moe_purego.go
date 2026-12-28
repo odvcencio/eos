@@ -1219,18 +1219,21 @@ type loopedLoRAKey struct {
 }
 
 type loopedLoRAProjDev struct {
-	layer    int
-	target   backend.MoENeedleTarget
-	inDim    int
-	outDim   int
-	rank     int
-	scale    float32
-	isBF16   bool
-	aPtr     uint64
-	bPtr     uint64
-	biasPtr  uint64
-	biasHost []float32
-	hasBias  bool
+	layer          int
+	target         backend.MoENeedleTarget
+	inDim          int
+	outDim         int
+	rank           int
+	scale          float32
+	isBF16         bool
+	isQ4           bool
+	aScale, bScale uint64
+	paddedInput    uint64
+	aPtr           uint64
+	bPtr           uint64
+	biasPtr        uint64
+	biasHost       []float32
+	hasBias        bool
 }
 
 // Holds one resident looped adapter.
@@ -1347,7 +1350,7 @@ func (m *ResidentExperts) LoadLoopedLoRA(weights backend.MoELoRAWeights) (backen
 		return nil, fmt.Errorf("resident CUDA workspace is closed")
 	}
 	h := &loopedLoRAHandleImpl{model: m, id: weights.AdapterID, digest: weights.Digest}
-	tensors, err := h.prepareTensors(weights.Projections)
+	tensors, err := h.prepareTensors(weights.Projections, r.kuda.enabled && r.kuda.loraQ4.input != 0 && r.kuda.loraQ4.output != 0)
 	if err != nil {
 		return nil, err
 	}
@@ -1473,7 +1476,7 @@ func (ld *residentLoopedDevice) ensureScratchLocked() error {
 	}
 	if ld.loraTmp == 0 {
 		slots := 1
-		if ld.model.r.kuda.loraF32.input != 0 || ld.model.r.kuda.loraBF16.input != 0 {
+		if ld.model.r.kuda.loraF32.input != 0 || ld.model.r.kuda.loraBF16.input != 0 || ld.model.r.kuda.loraQ4.input != 0 {
 			slots = kudaLoRAProjections
 		}
 		p, err := ld.allocBytes(slots * kudaLoRAMaxRank * 4)
@@ -1550,13 +1553,34 @@ func (ld *residentLoopedDevice) launchF32Matvec(weight, x, dst uint64, rows, col
 	return r.gpuLaunch(ld.kF32Matvec, (rows+3)/4, 1, 128, unsafe.Pointer(&weight), unsafe.Pointer(&x), unsafe.Pointer(&dst), unsafe.Pointer(&bias), unsafe.Pointer(&rr), unsafe.Pointer(&cc), unsafe.Pointer(&ac))
 }
 
-func (ld *residentLoopedDevice) launchLoRA(x, a, b, dst uint64, inDim, outDim, rank int, scale float32, isBF16 bool) error {
+func (ld *residentLoopedDevice) launchLoRA(x, dst uint64, p *loopedLoRAProjDev) error {
 	r := ld.model.r
-	if r.kuda.standalone {
-		if used, err := ld.kudaSingleLoRA(x, a, b, dst, inDim, outDim, rank, scale, isBF16); used {
-			return err
+	if p.isQ4 || r.kuda.standalone {
+		batch := r.kuda.loraBatch(p)
+		input := x
+		if p.isQ4 && p.inDim%64 != 0 {
+			input = p.paddedInput
+		}
+		if batch.add(ld.loraTmp, input, dst, p) {
+			if input != x {
+				if err := ld.copyFloats(input, x, p.inDim); err != nil {
+					return err
+				}
+			}
+			if p.isQ4 && p.rank%8 != 0 {
+				// The output reads a whole word. The previous job may
+				// have left non-finite values beyond the current rank.
+				if err := ld.zeroWords(ld.loraTmp+uint64(4*p.rank), 8-p.rank%8); err != nil {
+					return err
+				}
+			}
+			return batch.launch(r)
+		}
+		if p.isQ4 {
+			return fmt.Errorf("cannot launch packed Q4 LoRA for %s", p.target)
 		}
 	}
+	a, b, inDim, outDim, rank, scale, isBF16 := p.aPtr, p.bPtr, p.inDim, p.outDim, p.rank, p.scale, p.isBF16
 	ib, ob, rk, sc := int32(inDim), int32(outDim), int32(rank), scale
 	var bf int32
 	if isBF16 {
@@ -1908,7 +1932,7 @@ func (ld *residentLoopedDevice) applyLoRA(layer int, target backend.MoENeedleTar
 		if p.inDim != inDim || p.outDim != outDim {
 			return fmt.Errorf("looped LoRA %s dims %dx%d do not match %dx%d", target, p.inDim, p.outDim, inDim, outDim)
 		}
-		if err := ld.launchLoRA(x, p.aPtr, p.bPtr, dst, inDim, outDim, p.rank, p.scale, p.isBF16); err != nil {
+		if err := ld.launchLoRA(x, dst, p); err != nil {
 			return err
 		}
 	}
@@ -1963,7 +1987,7 @@ func (ld *residentLoopedDevice) msgGateFor(layerIdx, ctrlIdx int, layer *loopedL
 		if p.outDim != gateInputLen {
 			return fmt.Errorf("looped LoRA %s output %d does not match gate size %d", target, p.outDim, gateInputLen)
 		}
-		if err := ld.launchLoRA(xPtr, p.aPtr, p.bPtr, dstLoRA, p.inDim, p.outDim, p.rank, p.scale, p.isBF16); err != nil {
+		if err := ld.launchLoRA(xPtr, dstLoRA, p); err != nil {
 			return err
 		}
 		if p.hasBias && p.biasPtr != 0 {

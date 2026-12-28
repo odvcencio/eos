@@ -25,7 +25,7 @@ type kudaLooped struct {
 	rms4Group, rms4                     uintptr
 	copyGroup, fillGroup, advance       uintptr
 	biasGroup                           uintptr
-	loraF32, loraBF16                   kudaLoRAKernels
+	loraF32, loraBF16, loraQ4           kudaLoRAKernels
 	mix2, mix4                          uintptr
 	standalone                          bool
 }
@@ -65,6 +65,8 @@ func (r *RoutedQ4) loadKudaLooped() error {
 		{"eos_lora_output_grouped", &k.loraF32.output},
 		{"eos_lora_input_bf16_block_grouped", &k.loraBF16.input},
 		{"eos_lora_output_bf16_grouped", &k.loraBF16.output},
+		{"eos_lora_input_q4_block_grouped", &k.loraQ4.input},
+		{"eos_lora_output_q4_grouped", &k.loraQ4.output},
 		{"eos_kv_dynamic1_rows_grouped", &k.kv.dynamic1},
 		{"eos_kv_dynamic2_rows_grouped", &k.kv.dynamic2},
 		{"eos_kv_dynamic4_rows_grouped", &k.kv.dynamic4},

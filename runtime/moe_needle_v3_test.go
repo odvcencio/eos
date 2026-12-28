@@ -544,6 +544,22 @@ func TestMoENeedleV3Q4QuantizeAndMerge(t *testing.T) {
 	if lqp.DType != "q4" || lqp.InDim != cols || lqp.OutDim != rows || lqp.Rank != rank || len(lqp.AF32) != rank*cols || len(lqp.BF32) != rows*rank {
 		t.Fatalf("reloaded q4 attn_out header/payload wrong: dtype=%q in=%d out=%d rank=%d alen=%d blen=%d", lqp.DType, lqp.InDim, lqp.OutDim, lqp.Rank, len(lqp.AF32), len(lqp.BF32))
 	}
+	for _, p := range []backend.MoELoRAProjection{qp, lqp} {
+		packed := p.PackedQ4
+		if packed == nil || len(packed.A) != rank*((cols+1)/2) || len(packed.B) != rows*((rank+1)/2) || len(packed.AScales) != rank || len(packed.BScales) != rows {
+			t.Fatal("missing packed v3 Q4 matrices")
+		}
+		a, err := v3DecodeQ4Matrix(packed.A, packed.AScales, rank, cols)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := v3DecodeQ4Matrix(packed.B, packed.BScales, rows, rank)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v3TestAssertF32Equal(t, "packed A", a, p.AF32)
+		v3TestAssertF32Equal(t, "packed B", b, p.BF32)
+	}
 	if cos := loopedCosine(lqp.AF32, qp.AF32); cos < 0.98 {
 		t.Fatalf("reloaded q4 A vs quantized A cosine = %.6f, want > 0.98", cos)
 	}
