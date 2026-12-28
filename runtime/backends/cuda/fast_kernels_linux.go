@@ -36,6 +36,44 @@ static char* eosFastKrnDupNvrtcError(const char* prefix, nvrtcResult res) {
 	return out;
 }
 
+static int eosFastLoadPTX(
+	EosCudaRuntime* rt,
+	const char* ptx,
+	const char* const* entries,
+	int numEntries,
+	CUmodule* outModule,
+	CUfunction* outFuncs,
+	char** err
+) {
+	if (rt == NULL || rt->ctx == NULL) {
+		*err = strdup("eosFastLoadPTX: nil runtime");
+		return 1;
+	}
+	CUresult cuRes = cuCtxSetCurrent(rt->ctx);
+	if (cuRes != CUDA_SUCCESS) {
+		*err = eosFastKrnDupCuError("cuCtxSetCurrent", cuRes);
+		return 1;
+	}
+	CUmodule mod = NULL;
+	cuRes = cuModuleLoadDataEx(&mod, ptx, 0, NULL, NULL);
+	if (cuRes != CUDA_SUCCESS) {
+		*err = eosFastKrnDupCuError("cuModuleLoadDataEx", cuRes);
+		return 1;
+	}
+	for (int i = 0; i < numEntries; ++i) {
+		cuRes = cuModuleGetFunction(&outFuncs[i], mod, entries[i]);
+		if (cuRes != CUDA_SUCCESS) {
+			cuModuleUnload(mod);
+			char buf[256];
+			snprintf(buf, sizeof(buf), "cuModuleGetFunction(%s)", entries[i]);
+			*err = eosFastKrnDupCuError(buf, cuRes);
+			return 1;
+		}
+	}
+	*outModule = mod;
+	return 0;
+}
+
 static int eosFastCompileModule(
 	EosCudaRuntime* rt,
 	const char* src,
@@ -93,31 +131,9 @@ static int eosFastCompileModule(
 		*err = eosFastKrnDupNvrtcError("nvrtcGetPTX", nvRes);
 		return 1;
 	}
-	CUresult cuRes = cuCtxSetCurrent(rt->ctx);
-	if (cuRes != CUDA_SUCCESS) {
-		free(ptx);
-		*err = eosFastKrnDupCuError("cuCtxSetCurrent", cuRes);
-		return 1;
-	}
-	CUmodule mod = NULL;
-	cuRes = cuModuleLoadDataEx(&mod, ptx, 0, NULL, NULL);
+	int rc = eosFastLoadPTX(rt, ptx, entries, numEntries, outModule, outFuncs, err);
 	free(ptx);
-	if (cuRes != CUDA_SUCCESS) {
-		*err = eosFastKrnDupCuError("cuModuleLoadDataEx", cuRes);
-		return 1;
-	}
-	for (int i = 0; i < numEntries; ++i) {
-		cuRes = cuModuleGetFunction(&outFuncs[i], mod, entries[i]);
-		if (cuRes != CUDA_SUCCESS) {
-			cuModuleUnload(mod);
-			char buf[256];
-			snprintf(buf, sizeof(buf), "cuModuleGetFunction(%s)", entries[i]);
-			*err = eosFastKrnDupCuError(buf, cuRes);
-			return 1;
-		}
-	}
-	*outModule = mod;
-	return 0;
+	return rc;
 }
 
 static void eosFastUnloadModule(EosCudaRuntime* rt, CUmodule mod) {
@@ -2757,6 +2773,12 @@ type fastCustomModule struct {
 }
 
 func compileFastCustomModule(rt *deviceRuntime, src string, entryNames []string) (*fastCustomModule, error) {
+	return newFastCustomModule(rt, src, entryNames, false)
+}
+
+// Precompiled PTX goes straight to the driver. Both paths resolve the
+// complete entry list in the decoder's context before graph capture.
+func newFastCustomModule(rt *deviceRuntime, src string, entryNames []string, precompiled bool) (*fastCustomModule, error) {
 	if rt == nil || rt.ptr == nil {
 		return nil, fmt.Errorf("compileFastCustomModule: runtime is not initialized")
 	}
@@ -2779,16 +2801,14 @@ func compileFastCustomModule(rt *deviceRuntime, src string, entryNames []string)
 	var mod C.CUmodule
 	funcs := make([]C.CUfunction, len(entryNames))
 	var logStr, errStr *C.char
-	rc := C.eosFastCompileModule(
-		rt.ptr,
-		cSrc,
-		(**C.char)(unsafe.Pointer(&cEntries[0])),
-		C.int(len(entryNames)),
-		&mod,
-		(*C.CUfunction)(unsafe.Pointer(&funcs[0])),
-		&logStr,
-		&errStr,
-	)
+	entries := (**C.char)(unsafe.Pointer(&cEntries[0]))
+	out := (*C.CUfunction)(unsafe.Pointer(&funcs[0]))
+	var rc C.int
+	if precompiled {
+		rc = C.eosFastLoadPTX(rt.ptr, cSrc, entries, C.int(len(entryNames)), &mod, out, &errStr)
+	} else {
+		rc = C.eosFastCompileModule(rt.ptr, cSrc, entries, C.int(len(entryNames)), &mod, out, &logStr, &errStr)
+	}
 	logText := cStringValue(logStr)
 	if rc != 0 {
 		err := cStringError(errStr)

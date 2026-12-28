@@ -3,15 +3,12 @@
 package cuda
 
 import (
-	_ "embed"
 	"errors"
 	"math"
 	"unsafe"
 )
 
 //go:generate go run kuda/generate.go
-//go:embed kuda_looped.ptx.gz
-var kudaLoopedPTX []byte
 
 // The workspace owns one module, shared by training and inference. Resolve
 // functions before graph capture so replay never depends on a lazy lookup.

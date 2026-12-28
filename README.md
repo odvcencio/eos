@@ -173,6 +173,25 @@ The CLI reports `bert_memory` for the fast path. A running server exposes the sa
 
 Add `weight_bytes`, `scratch_bytes` and `workspace_bytes` to count the retained GPU buffers. The token table is already included in either GPU weights or pinned host memory. Driver, allocator and library overhead are outside this count.
 
+### Try packed Q4 decoding with Kuda
+
+```sh
+EOS_KUDA=all eos generate-lm --backend cuda --model model-q4.mll --prompt "The capital of France is"
+EOS_KUDA=all eos serve --lm-backend cuda --lm local=model-q4.mll --listen 127.0.0.1:8080
+```
+
+On Linux with the CUDA-enabled CGo decoder, `EOS_KUDA=all` loads Kuda
+kernels before graph capture. Single-token decoding reads packed Q4
+matrices and their scales directly from GPU memory. This includes
+bias-free attention projections, feed-forward projections and the output
+head with 64-value groups and widths divisible by 64. Compatible gate
+and up projections share one kernel when no adapter is active.
+
+Q8 matrices, unsupported layouts and multi-token block projections keep
+the existing CUDA paths. Kuda uses FP32 activations, so results can differ
+from the default CUDA path that quantizes activations for DP4A. Compare
+generated tokens and latency with `EOS_KUDA=0` on your device.
+
 ### Serve Aether Mini and Max
 
 ```sh

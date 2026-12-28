@@ -1,16 +1,20 @@
-//go:build (linux && (amd64 || arm64)) || (windows && amd64)
+//go:build (linux && (amd64 || arm64 || cgo)) || (windows && amd64)
 
 package cuda
 
 import (
 	"bytes"
 	"compress/gzip"
+	_ "embed"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"sync"
 	"unsafe"
 )
+
+//go:embed kuda_looped.ptx.gz
+var kudaLoopedPTX []byte
 
 var ptxGzipCache sync.Map // map[*byte]string
 
