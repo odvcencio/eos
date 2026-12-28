@@ -352,6 +352,9 @@ func TestDecoderKudaTurboQuantMixed4(t *testing.T) {
 				if bits == 4 {
 					size += heads * 5 * dim * 4
 				}
+				if (c.TurboQuantPrefixTokens() == 4) != (bits == 4) {
+					t.Fatalf("bits=%d prefix=%d", bits, c.TurboQuantPrefixTokens())
+				}
 				if !c.TurboQuantMSEKeys() || c.StorageBytes() != uint64(size) || (c.tqPrefixK != 0) != (bits == 4) || (c.tqPrefixV != 0) != (bits == 4) {
 					t.Fatalf("bits=%d cache=%d want=%d", bits, c.StorageBytes(), size)
 				}

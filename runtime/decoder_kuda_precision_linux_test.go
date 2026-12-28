@@ -107,11 +107,39 @@ func TestDecoderKudaQ4Precision(t *testing.T) {
 
 type mseTestCache struct {
 	backend.FastDecoderKVCache
-	size uint64
+	size   uint64
+	prefix int
 }
 
 func (c mseTestCache) TurboQuantMSEKeys() bool { return true }
 func (c mseTestCache) StorageBytes() uint64    { return c.size }
+
+func (c mseTestCache) TurboQuantPrefixTokens() int { return c.prefix }
+
+func TestDecoderKudaMixedLiveBytes(t *testing.T) {
+	const dim, heads, capacity = 128, 2, 32
+	for _, bits := range []int{4, 8} {
+		entry := 2*dim*bits/8 + 8
+		allocated := heads * capacity * entry
+		prefix := 0
+		if bits == 4 {
+			prefix = 4
+			allocated += heads * 5 * dim * 4
+		}
+		cache := DecoderKVCache{mode: KVCacheModeTurboQuant, headDim: dim, tqBits: bits, numKVHeads: heads, numLayers: 1,
+			cudaKV: &cudaKVCacheState{cache: mseTestCache{size: uint64(allocated), prefix: prefix}}}
+		for _, tc := range []struct{ length, window, visible, protected int }{
+			{0, 0, 0, 0}, {1, 0, 1, 1}, {4, 0, 4, 4}, {32, 0, 32, 4}, {6, 4, 4, 2}, {8, 4, 4, 0}, {2, 1, 1, 1},
+		} {
+			cache.seqLens = []int{tc.length}
+			cache.layerWindows = []int{tc.window}
+			want := uint64(heads * (tc.visible*entry + min(tc.protected, prefix)*dim*4))
+			if cache.LiveBytes() != want || cache.StorageBytes() != uint64(allocated) {
+				t.Fatalf("bits=%d length=%d window=%d live=%d want=%d storage=%d want=%d", bits, tc.length, tc.window, cache.LiveBytes(), want, cache.StorageBytes(), allocated)
+			}
+		}
+	}
+}
 
 func TestDecoderKudaMSELiveBytes(t *testing.T) {
 	const capacity, heads, layers = 32, 2, 2

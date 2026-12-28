@@ -17,9 +17,11 @@ var kudaTurboQuantMSEPTX []byte
 //go:embed kuda_turboquant_mixed4.ptx.gz
 var kudaTurboQuantMixedPTX []byte
 
+const tqPrefixTokens = 4
+
 // Each logical KV head owns four prefix slots and one decode slot.
 // Keys and values each use this many bytes for normalized FP16 vectors.
-func tqPrefixBytes(dim int) int { return 5 * dim * 2 }
+func tqPrefixBytes(dim int) int { return (tqPrefixTokens + 1) * dim * 2 }
 
 const (
 	kdTQAppend = iota
@@ -92,6 +94,17 @@ func (c *FastDecoderKVCache) TurboQuantMSEKeys() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.tqKMSE != 0 && c.tqKuda && c.kSignStride == 0
+}
+
+// TurboQuantPrefixTokens reports the persistent FP16 prefix capacity.
+// The fifth slot is temporary workspace, not another cached position.
+func (c *FastDecoderKVCache) TurboQuantPrefixTokens() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tqPrefixK == 0 {
+		return 0
+	}
+	return tqPrefixTokens
 }
 
 // tqPairGains balances the RMSNorm scales of each half-split RoPE pair.

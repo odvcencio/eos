@@ -197,39 +197,39 @@ func TestKudaCUDAResidentVocab(t *testing.T) {
 		scales[i] = float32(1+i%31) / 1024
 	}
 	input := kudaValues(hidden, 19)
-	var want []float32
-	var token int32
-	for _, mode := range []string{"0", "1", "all"} {
+	run := func(t *testing.T, mode string) ([]float32, int32) {
+		t.Helper()
+		t.Setenv("EOS_KUDA", mode)
+		m, err := NewResidentExperts(t.Context(), 0, hidden, width, 1, 1, 2, backend.ExpertQ4, turboquant.QuantizerSpec{}, func(_ int, down bool) ([]byte, error) {
+			if down {
+				return make([]byte, 2*backend.Q4PageMatrixBytes(hidden, width)), nil
+			}
+			return make([]byte, 2*backend.Q4PageMatrixBytes(2*width, hidden)), nil
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		if err := m.LoadQ4VocabHead(rows, hidden, codes, scales); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]float32, rows)
+		if err := m.ForwardVocabHead(got, input); err != nil {
+			t.Fatal(err)
+		}
+		id, err := m.ForwardGreedyVocabHead(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if used := m.Stats().KudaQ4Matvec; used != (mode == "all" && m.r.smMajor*10+m.r.smMinor >= 75) {
+			t.Fatalf("Kuda dispatch=%t", used)
+		}
+		return got, id
+	}
+	want, token := run(t, "0")
+	for _, mode := range []string{"1", "all"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv("EOS_KUDA", mode)
-			m, err := NewResidentExperts(t.Context(), 0, hidden, width, 1, 1, 2, backend.ExpertQ4, turboquant.QuantizerSpec{}, func(_ int, down bool) ([]byte, error) {
-				if down {
-					return make([]byte, 2*backend.Q4PageMatrixBytes(hidden, width)), nil
-				}
-				return make([]byte, 2*backend.Q4PageMatrixBytes(2*width, hidden)), nil
-			}, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer m.Close()
-			if err := m.LoadQ4VocabHead(rows, hidden, codes, scales); err != nil {
-				t.Fatal(err)
-			}
-			got := make([]float32, rows)
-			if err := m.ForwardVocabHead(got, input); err != nil {
-				t.Fatal(err)
-			}
-			id, err := m.ForwardGreedyVocabHead(input)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if used := m.Stats().KudaQ4Matvec; used != (mode == "all" && m.r.smMajor*10+m.r.smMinor >= 75) {
-				t.Fatalf("Kuda dispatch=%t", used)
-			}
-			if mode == "0" {
-				want, token = got, id
-				return
-			}
+			got, id := run(t, mode)
 			if id != token {
 				t.Fatalf("token %d, want %d", id, token)
 			}
