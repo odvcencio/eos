@@ -127,6 +127,28 @@ eos generate-lm --backend metal --model model-q4.mll --prompt "The capital of Fr
 eos serve --lm-backend vulkan --lm local=model-q4.mll --listen 127.0.0.1:8080
 ```
 
+For a mixed Q4/Q8 package, give the importer a few representative prompts
+(one per nonempty line) and a budget for extra packed weights. This example
+allows up to 16 MiB for Q8 upgrades.
+
+```bash
+eos import-lm --source ./snapshot --out ./mixed.mll --quant q4 --group-size 64 \
+  --calibration prompts.txt --q8-budget-bytes 16777216 --json
+```
+
+Calibration runs the Q4 decoder on CPU with a fresh context for each prompt.
+It measures input activations and ranks whole attention and feed-forward
+matrices by estimated reduction in relative output error per extra byte.
+It weights that estimate by the number of remaining blocks so errors
+earlier in the model get more weight. This is an experimental heuristic.
+The importer rereads the original safetensors to quantize selected matrices
+to Q8. Embeddings and the output head stay Q4. Allow host memory for both
+packed copies during import.
+
+The JSON report lists the selected matrices and the extra bytes for their
+codes and scales. Package metadata, runtime buffers and the KV cache are
+outside that budget. Check quality on separate prompts before serving.
+
 ### Reuse embeddings for repeated inputs
 
 ```sh

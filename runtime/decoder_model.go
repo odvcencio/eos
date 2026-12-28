@@ -1090,6 +1090,10 @@ func (m *DecoderModel) forwardTokenInto(token int32, cache *DecoderKVCache, comp
 }
 
 func (m *DecoderModel) forwardTokenSubset(token int32, cache *DecoderKVCache, layerIndices []int, computeLogits bool, dst []float32) ([]float32, error) {
+	return m.forwardObservedToken(token, cache, layerIndices, computeLogits, dst, nil)
+}
+
+func (m *DecoderModel) forwardObservedToken(token int32, cache *DecoderKVCache, layerIndices []int, computeLogits bool, dst []float32, moments lmInputMoments) ([]float32, error) {
 	if token < 0 || int(token) >= m.Config.VocabSize {
 		return nil, fmt.Errorf("token ID %d out of vocab range [0, %d)", token, m.Config.VocabSize)
 	}
@@ -1137,6 +1141,7 @@ func (m *DecoderModel) forwardTokenSubset(token int32, cache *DecoderKVCache, la
 
 		// Attention block
 		rmsNormInto(xNorm, x, layer.InputLayernorm, eps)
+		moments.observe(xNorm, layer.QProj, layer.KProj, layer.VProj)
 		layer.QProj.MatVec(q, xNorm, layer.QBias)
 		for i := range loras {
 			applyLoRACPU(q, xNorm, loras[i].Layers[physIdx].QProj, loras[i].Scale)
@@ -1179,6 +1184,7 @@ func (m *DecoderModel) forwardTokenSubset(token int32, cache *DecoderKVCache, la
 			}
 		}
 
+		moments.observe(attnOut, layer.OProj)
 		layer.OProj.MatVec(oOut, attnOut, layer.OBias)
 		for i := range loras {
 			applyLoRACPU(oOut, attnOut, loras[i].Layers[physIdx].OProj, loras[i].Scale)
@@ -1189,6 +1195,7 @@ func (m *DecoderModel) forwardTokenSubset(token int32, cache *DecoderKVCache, la
 
 		// SwiGLU MLP block
 		rmsNormInto(xNorm, x, layer.PostAttentionLayernorm, eps)
+		moments.observe(xNorm, layer.GateProj, layer.UpProj)
 		layer.GateProj.MatVec(gate, xNorm, nil)
 		for i := range loras {
 			applyLoRACPU(gate, xNorm, loras[i].Layers[physIdx].GateProj, loras[i].Scale)
@@ -1202,6 +1209,7 @@ func (m *DecoderModel) forwardTokenSubset(token int32, cache *DecoderKVCache, la
 			silu := g / (1.0 + float32(math.Exp(float64(-g))))
 			gate[i] = silu * up[i]
 		}
+		moments.observe(gate, layer.DownProj)
 		layer.DownProj.MatVec(down, gate, nil)
 		for i := range loras {
 			applyLoRACPU(down, gate, loras[i].Layers[physIdx].DownProj, loras[i].Scale)

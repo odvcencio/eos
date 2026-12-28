@@ -32,6 +32,10 @@ type PretrainedLMImportOptions struct {
 	WeightFormat       WeightQuantFormat
 	GroupSize          int
 	AllowMissingLMHead bool
+	// Set both fields for a calibrated Q4 import with selected Q8
+	// projections. Each text starts a fresh context.
+	CalibrationTexts []string
+	Q8BudgetBytes    int64
 }
 
 // PretrainedLMImportReport summarizes a completed HF safetensors -> .mll import.
@@ -49,6 +53,8 @@ type PretrainedLMImportReport struct {
 	IdentitySHA256 string            `json:"identity_sha256"`
 	WeightsSHA256  string            `json:"weights_sha256"`
 	Config         DecoderConfig     `json:"config"`
+
+	Precision *LMPrecisionReport `json:"precision,omitempty"`
 }
 
 // PretrainedLMPackage holds a source-free loaded causal LM runtime, tokenizer, and verified metadata.
@@ -164,7 +170,8 @@ func ImportPretrainedLMFromDir(opts PretrainedLMImportOptions) (PretrainedLMImpo
 	if err != nil {
 		return PretrainedLMImportReport{}, fmt.Errorf("read tokenizer.json: %w", err)
 	}
-	if _, err := LoadHFBPETokenizerFromBytes(tokenizerJSON); err != nil {
+	tok, err := LoadHFBPETokenizerFromBytes(tokenizerJSON)
+	if err != nil {
 		return PretrainedLMImportReport{}, fmt.Errorf("validate tokenizer.json: %w", err)
 	}
 	tokenizerConfigJSON, err := readOptionalPretrainedBERTPackageFile(opts.SourceDir, "tokenizer_config.json")
@@ -186,6 +193,19 @@ func ImportPretrainedLMFromDir(opts PretrainedLMImportOptions) (PretrainedLMImpo
 		return PretrainedLMImportReport{}, err
 	}
 
+	var prompts [][]int32
+	if opts.Q8BudgetBytes != 0 || len(opts.CalibrationTexts) != 0 {
+		if opts.Q8BudgetBytes <= 0 || format != WeightFormatQ4 || len(opts.CalibrationTexts) == 0 {
+			return PretrainedLMImportReport{}, fmt.Errorf("calibration requires Q4, a positive Q8 byte budget and at least one prompt")
+		}
+		for i, s := range opts.CalibrationTexts {
+			tokens := tok.Encode(s)
+			if strings.TrimSpace(s) == "" || len(tokens) == 0 || len(tokens) > cfg.MaxPositionEmbeddings {
+				return PretrainedLMImportReport{}, fmt.Errorf("calibration prompt %d must contain 1 to %d tokens", i+1, cfg.MaxPositionEmbeddings)
+			}
+			prompts = append(prompts, tokens)
+		}
+	}
 	tensorDir := filepath.Dir(collection.Path)
 	builder := newPretrainedLMPayloadBuilder(format, groupSize)
 
@@ -320,7 +340,17 @@ func ImportPretrainedLMFromDir(opts PretrainedLMImportOptions) (PretrainedLMImpo
 	if modelName == "" {
 		modelName = filepath.Base(filepath.Clean(opts.SourceDir))
 	}
-	return sealAndWritePretrainedLMPackage(
+	var precision *LMPrecisionReport
+	if len(prompts) > 0 {
+		builder, precision, err = calibrateLM(builder, cfg, prompts, opts.Q8BudgetBytes, loadTensorF32)
+		if err != nil {
+			return PretrainedLMImportReport{}, fmt.Errorf("calibrate LM: %w", err)
+		}
+		if len(precision.Q8Projections) > 0 {
+			format = "mixed"
+		}
+	}
+	report, err := sealAndWritePretrainedLMPackage(
 		opts.SourceDir,
 		opts.OutPath,
 		modelName,
@@ -334,6 +364,8 @@ func ImportPretrainedLMFromDir(opts PretrainedLMImportOptions) (PretrainedLMImpo
 		generationConfigJSON,
 		builder,
 	)
+	report.Precision = precision
+	return report, err
 }
 
 // ExportDecoderModelToMLL packages an in-memory or trained causal decoder weight map
