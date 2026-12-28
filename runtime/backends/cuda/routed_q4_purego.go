@@ -584,12 +584,14 @@ func (r *RoutedQ4) reduceExperts(count int) error {
 func (r *RoutedQ4) reduceExpertsWithBias(count int, bias uint64) error {
 	partial, coeff, out, hidden, n := r.partial, r.coef, r.out, int32(r.hidden), int32(count)
 	blocks, threads := (r.hidden+127)/128, 128
-	if r.hidden%4 == 0 {
-		blocks, threads = (r.hidden/4+31)/32, 32
-	}
 	fn := r.reduce
-	if r.kudaSum != 0 && r.hidden%4 == 0 && (partial|out|bias)&15 == 0 {
-		fn = r.kudaSum
+	// The native fallback also uses one thread per channel on unaligned
+	// inputs. Launch the smaller vector grid only for aligned float4 rows.
+	if r.hidden%4 == 0 && (partial|out|bias)&15 == 0 {
+		threads = 32
+		if r.kudaSum != 0 {
+			fn = r.kudaSum
+		}
 	}
 	err := r.gpuLaunch(fn, blocks, 1, threads, unsafe.Pointer(&partial), unsafe.Pointer(&coeff), unsafe.Pointer(&out), unsafe.Pointer(&bias), unsafe.Pointer(&hidden), unsafe.Pointer(&n))
 	if err == nil && fn != 0 && fn == r.kudaSum {

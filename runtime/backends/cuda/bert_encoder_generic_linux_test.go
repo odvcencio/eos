@@ -548,6 +548,16 @@ func TestKudaBERTMaskedMean(t *testing.T) {
 			}
 		}
 	}
+	// This private runtime exercised both the fast path and the FP32
+	// kernel cache. Neither cache may keep it alive after Close.
+	rt.close()
+	bertGenericCacheMu.Lock()
+	_, kernels := bertGenericKernelCache[rt]
+	_, bindings := bertGenericBindingCache[rt]
+	bertGenericCacheMu.Unlock()
+	if kernels || bindings {
+		t.Fatal("generic BERT retained a closed runtime")
+	}
 }
 
 func TestBERTCUDATokenTableParity(t *testing.T) {

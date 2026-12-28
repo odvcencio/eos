@@ -321,6 +321,19 @@ func loadMaskedMean(rt *deviceRuntime, kuda bool) (*auxKernel, error) {
 	return &auxKernel{ptr: k.ptr}, nil
 }
 
+func cleanupGenericBERTInferenceState(rt *deviceRuntime) {
+	bertGenericCacheMu.Lock()
+	kernels := bertGenericKernelCache[rt]
+	delete(bertGenericKernelCache, rt)
+	delete(bertGenericBindingCache, rt)
+	bertGenericCacheMu.Unlock()
+	if kernels != nil {
+		rt.destroyAuxKernel(kernels.warp32Attn)
+		rt.destroyAuxKernel(kernels.genericAttn)
+		rt.destroyAuxKernel(kernels.maskedMean)
+	}
+}
+
 func getGenericBERTKernels(rt *deviceRuntime) (*bertGenericCachedKernels, error) {
 	bertGenericCacheMu.Lock()
 	cached := bertGenericKernelCache[rt]

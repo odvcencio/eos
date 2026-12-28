@@ -25,10 +25,10 @@ model=/path/to/eos-nedo-96-fp16.mll
 Set `EOS_KUDA=all` on the same command to run the Kuda kernels for
 feature packing, global channel means and solver history updates. The
 v4 predictor also uses Kuda for its five-channel direction head when
-residual skip is active. Preconditioned v4 features still use the CUDA
-packer. The rest of the graph, including the wide dense layers, uses
-the same CUDA kernels in both modes. Set `EOS_KUDA=0` for a comparison
-with the same checkpoint, mesh and step counts.
+residual skip is active. With curvature preconditioning, Kuda packs the
+v4 history and diagonal features. The remaining operations, including the
+wide dense layers, use the same CUDA kernels in both modes. Set
+`EOS_KUDA=0` to compare the same checkpoint, mesh and step counts.
 
 The built-in mesh is a vertical square cloth pinned at its upper corners.
 `--side 64` creates 4,096 vertices. For a custom mesh replace `--side`

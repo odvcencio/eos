@@ -49,6 +49,29 @@ func TestKudaNeDOPredictor(t *testing.T) {
 				if (p.r.nedoKudaModule != 0) != (mode == "all") {
 					t.Fatal("unexpected NeDO module")
 				}
+				if cfg.CurvaturePrecond {
+					// Both modules export the same symbol. Check the function used
+					// by the graph, since parity alone cannot identify the packer.
+					module := p.r.module
+					if mode == "all" {
+						module = p.r.nedoKudaModule
+					}
+					var want uintptr
+					if err := p.r.withContext(func() error {
+						return routedCUDAError("resolve v4 packer", p.r.d.function(&want, module, "nedo_v4_pack_precond"))
+					}); err != nil {
+						t.Fatal(err)
+					}
+					calls := 0
+					p.network(func(fn uintptr, gx, gy, threads int, args ...uint64) {
+						if fn == want {
+							calls++
+						}
+					})
+					if calls != 1 {
+						t.Fatalf("EOS_KUDA=%s: expected one v4 pack from the selected module, got %d", mode, calls)
+					}
+				}
 				dst := make([]float32, 3*n)
 				scale, err := p.Predict(dst, grad, state)
 				if err != nil {

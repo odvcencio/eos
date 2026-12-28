@@ -24,7 +24,7 @@ func TestKudaExpertSumDispatch(t *testing.T) {
 		var called uintptr
 		r.d.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args, extra unsafe.Pointer) int32 {
 			called = fn
-			if stream != 11 || gx != uint32((tc.width+127)/128) || (fn == 2 && bx != 32) {
+			if stream != 11 || gx != uint32((tc.width+127)/128) || (fn == 2 && bx != 32) || (fn == 1 && bx != 128) {
 				t.Fatal("wrong stream or grid")
 			}
 			p := unsafe.Slice((*unsafe.Pointer)(args), 6)
@@ -59,7 +59,11 @@ func TestKudaExpertSumCUDA(t *testing.T) {
 		}
 		err = r.withContext(func() error {
 			rng := rand.New(rand.NewSource(43))
-			for ptr, n := range map[uint64]int{r.partial: count * hidden, r.coef: count, r.x: hidden} {
+			for _, buf := range []struct {
+				ptr uint64
+				n   int
+			}{{r.partial, count * hidden}, {r.x, hidden + 1}, {r.coef, count}} {
+				ptr, n := buf.ptr, buf.n
 				v := make([]float32, n)
 				for i := range v {
 					v[i] = rng.Float32() - .5
@@ -69,16 +73,22 @@ func TestKudaExpertSumCUDA(t *testing.T) {
 				}
 			}
 			sum := r.kudaSum
-			for _, bias := range []uint64{0, r.x} {
+			for _, bias := range []uint64{0, r.x, r.x + 4} {
 				for _, n := range []int{1, 3, count} {
 					var ref []float32
 					for _, fn := range []uintptr{0, sum} {
 						r.stats.KudaExpertSum = false
 						r.kudaSum = fn
+						// Poison all rows before the fallback, including the tail.
+						if fn != 0 && bias == r.x+4 {
+							if err := routedCUDAError("overwrite output", r.d.copyAsync(r.out, r.x, uintptr(hidden*4), 0)); err != nil {
+								return err
+							}
+						}
 						if err := r.reduceExpertsWithBias(n, bias); err != nil {
 							return err
 						}
-						if r.stats.KudaExpertSum != (fn != 0) {
+						if r.stats.KudaExpertSum != (fn != 0 && bias&15 == 0) {
 							t.Fatal("wrong reduction path")
 						}
 						dst := make([]float32, hidden)
