@@ -32,6 +32,7 @@ type RoutedQ4Stats struct {
 	// Cache flags distinguish device LRU planning, page fills and projections.
 	KudaHotPlan   bool `json:"kuda_hot_plan,omitempty"`
 	KudaHotFill   bool `json:"kuda_hot_fill,omitempty"`
+	KudaQ4Cached  bool `json:"kuda_q4_cached,omitempty"`
 	KudaTQ3Cached bool `json:"kuda_tq3_cached,omitempty"`
 
 	// TQ3 tracks the rotated gate/up and down matvecs independently.

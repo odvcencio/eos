@@ -27,6 +27,7 @@ type ResidentExperts struct {
 	uvaBanks                     [][2]bool
 	numExperts                   int
 	gateBytes, downBytes         int
+	kudaQ4                       uintptr
 	kudaTQ3, kudaTQ3Staged       uintptr
 	matvec, rotate, swigluRotateFn, rotateOnlyFn uintptr
 	softcapSwigluRotateFn        uintptr
@@ -290,6 +291,11 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 	if err := r.withContext(func() error {
 		if err := routedCUDAError("load resident expert matvec", r.d.function(&m.matvec, r.module, "eos_resident_expert_matvec")); err != nil {
 			return err
+		}
+		if packing == backend.ExpertQ4 && r.kudaSumModule != 0 {
+			if err := routedCUDAError("resolve Kuda Q4 expert projection", r.d.function(&m.kudaQ4, r.kudaSumModule, "kd_expert_q4")); err != nil {
+				return err
+			}
 		}
 		if packing == backend.ExpertTQ3 {
 			if r.kudaSumModule != 0 {
@@ -785,18 +791,30 @@ func (m *ResidentExperts) ForwardResident(layer int, dst, input []float32, route
 // enqueueRouted consumes the resident route ID and coefficient buffers. The
 // activation can come from an upload or the preceding device operator.
 func (m *ResidentExperts) enqueueRouted(layer int, input uint64, count int) error {
+	return m.enqueueRoutedMode(layer, input, count, false)
+}
+
+// Backpropagation needs both projections in gateOut to differentiate SwiGLU.
+func (m *ResidentExperts) enqueueRoutedMode(layer int, input uint64, count int, keepGate bool) error {
 	if h := m.r.hot; h != nil && h.layers[layer].bytes != 0 {
 		if h.failed != nil {
 			return h.failed
 		}
 		// A failed fill may have updated tags without populating the payload.
 		err := h.planAndFill(m, layer, count)
+		var submitted bool
 		if err == nil {
+			submitted, err = m.enqueueKudaQ4(m.banks[layer], input, count, h, layer, keepGate)
+		}
+		if err == nil && !submitted {
 			err = m.routedProjections(input, count, func(col int, x, out uint64, rows, cols, stride, inputStride int) error {
 				return h.multiply(m, layer, col, x, out, rows, cols, stride, inputStride, count)
 			})
 		}
 		h.failed = err
+		return err
+	}
+	if submitted, err := m.enqueueKudaQ4(m.banks[layer], input, count, nil, layer, keepGate); submitted {
 		return err
 	}
 	var mapped [2]bool

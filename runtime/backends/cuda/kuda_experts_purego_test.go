@@ -115,7 +115,7 @@ func TestKudaExpertDispatch(t *testing.T) {
 			}
 			var err error
 			if tc.name == "backward" {
-				err = m.enqueueRouted(0, x, count)
+				err = m.enqueueRoutedMode(0, x, count, true)
 			} else {
 				err = m.enqueueLoopedExperts(0, x, count)
 			}
@@ -242,6 +242,61 @@ func TestKudaCUDAResidentVocab(t *testing.T) {
 	}
 }
 
+// Backward consumes the unmodified gate/up matrix. Softcaps also require
+// the original pair. Poison it on each run to catch an accidental fusion.
+func TestKudaQ4GateStateCUDA(t *testing.T) {
+	const hidden, width, top = 320, 192, 3
+	m := kudaExpertFixture(t, hidden, width, top, 5, "all")
+	r := m.r
+	if m.kudaQ4 == 0 {
+		t.Skip("requires SM75")
+	}
+	if err := r.withContext(func() error {
+		ids := [top]uint32{3, 1, 3}
+		if err := routedCUDAError("expert IDs", r.d.upload(m.ids, unsafe.Pointer(&ids[0]), top*4)); err != nil {
+			return err
+		}
+		for _, keep := range []bool{true, false} {
+			if !keep {
+				r.gateSoftcap, r.upSoftcap = 0.6, 0.8
+			}
+			var want []float32
+			for _, on := range []bool{false, true} {
+				r.kuda.standalone = on
+				r.stats.KudaExpertGate, r.stats.KudaExpertDown = false, false
+				if err := routedCUDAError("poison gate/up", r.d.memset32(r.gateOut, 0x7fc00000, top*2*width)); err != nil {
+					return err
+				}
+				if err := m.enqueueRoutedMode(0, r.x, top, keep); err != nil {
+					return err
+				}
+				if r.stats.KudaExpertGate || r.stats.KudaExpertDown != on {
+					return fmt.Errorf("wrong dispatch for keep=%t", keep)
+				}
+				got := make([]float32, top*(2*width+hidden))
+				if err := downloadLoopedTrainF32(r, got[:top*2*width], r.gateOut); err != nil {
+					return err
+				}
+				if err := downloadLoopedTrainF32(r, got[top*2*width:], r.partial); err != nil {
+					return err
+				}
+				if !on {
+					want = got
+					continue
+				}
+				for i, v := range got {
+					if !isFiniteKudaExpert(v) || math.Float32bits(v) != math.Float32bits(want[i]) {
+						return fmt.Errorf("keep=%t at %d: got %g want %g", keep, i, v, want[i])
+					}
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestKudaCUDAExpertProjections(t *testing.T) {
 	// Unequal dimensions expose swapped input and output strides.
 	const hidden, width, topK = 1024, 768, 3
@@ -267,7 +322,11 @@ func TestKudaCUDAExpertProjections(t *testing.T) {
 				if err := routedCUDAError("expert IDs", r.d.upload(m.ids, unsafe.Pointer(&ids[0]), topK*4)); err != nil {
 					return err
 				}
-				if err := m.enqueueRouted(0, r.x, topK); err != nil {
+				// Keep the CUDA reference independent of the paired Q4 kernel.
+				r.kuda.standalone = false
+				err := m.enqueueRouted(0, r.x, topK)
+				r.kuda.standalone = all
+				if err != nil {
 					return err
 				}
 				want := make([]float32, topK*hidden)

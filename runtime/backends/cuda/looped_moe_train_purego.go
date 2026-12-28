@@ -844,7 +844,7 @@ func (m *ResidentExperts) BackwardResident(layer int, dx, dWeights, input, dOut 
 		if err := uploadLoopedTrainF32(r, td.expDOutBuf, dOut); err != nil {
 			return err
 		}
-		if err := m.enqueueRouted(layer, r.x, count); err != nil {
+		if err := m.enqueueRoutedMode(layer, r.x, count, true); err != nil {
 			return err
 		}
 		if wantWeights {
