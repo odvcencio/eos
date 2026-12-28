@@ -208,7 +208,16 @@ histories. This works for one-, two- and four-tap full attention with grouped
 controls and two- or four-tap sliding attention. Check `kuda_kv_conv_norm`
 under `vram_stats.stats` for this step. The other steps report `kuda_grouped_rms`,
 `kuda_grouped_q4`, `kuda_grouped_f32` and `kuda_sconv`.
-Full traces retain the separate attention result. The same switch enables Kuda
+Full traces retain the separate attention result.
+
+When a layer has no `mlp_parallel` adapter, Eos can combine the weighted
+expert outputs, the two- or four-tap convolution and the residual addition
+in one direct launch. Use `EOS_KUDA=all` to try this fusion during CUDA
+graph replay too. Check `kuda_expert_mix` under `vram_stats.stats` for
+at least one fused launch. An adapter that needs the weighted sum still
+runs before the convolution.
+
+The same switch enables Kuda
 AdamW for `eos moe train-lora --backend cuda`. The optimizer combines up to
 65,536 parameters per update with 1 MiB of reusable device storage. Larger
 tensors keep their separate updates. Check `kuda_adamw` and `kuda_adamw_packs`

@@ -487,6 +487,7 @@ func TestMoEKudaCUDA(t *testing.T) {
 					GroupedRMS bool `json:"kuda_grouped_rms"`
 					GroupedF32 bool `json:"kuda_grouped_f32"`
 					KV         bool `json:"kuda_kv_conv_norm"`
+					Mix        bool `json:"kuda_expert_mix"`
 					Advance    bool `json:"kuda_advance"`
 					Router     bool `json:"kuda_router"`
 					ExpertGate bool `json:"kuda_expert_gate"`
@@ -507,6 +508,13 @@ func TestMoEKudaCUDA(t *testing.T) {
 			stats.Advance != wantKuda || stats.RMS != all ||
 			stats.ExpertGate != wantKuda || stats.ExpertDown != all || stats.Router != all {
 			t.Fatalf("Kuda=%s, submitted kernels %+v", mode, stats)
+		}
+		// The default can mix direct launches with captured graphs. Only
+		// the direct path and all mode require a fused expert mix.
+		if !wantKuda || all || os.Getenv("EOS_LOOPED_NO_GRAPH") == "1" {
+			if stats.Mix != wantKuda {
+				t.Fatalf("Kuda=%s, expert mix=%t, want %t", mode, stats.Mix, wantKuda)
+			}
 		}
 		out := filepath.Join(dir, "model"+mode+".eosn")
 		ckpt := filepath.Join(dir, "step"+mode+".eosckpt")

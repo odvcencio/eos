@@ -2506,7 +2506,6 @@ func (ld *residentLoopedDevice) forwardLayerGPU(l, pass int, msgPtr uint64, hasM
 
 func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64, hasMsg, captureFull, captureAttn bool, out *backend.LoopedLayerTraceData, copies *loopedTraceCopies) error {
 	m := ld.model
-	r := ld.model.r
 	layer := &ld.layers[l]
 	slotIdx := loopedLogicalSlot(l, pass, ld.loopStart, ld.loopEnd, ld.passes)
 	slot := &ld.slots[slotIdx]
@@ -2777,13 +2776,7 @@ func (ld *residentLoopedDevice) forwardLayerGPUTrace(l, pass int, msgPtr uint64,
 	if err := m.enqueueLoopedExperts(l, ld.mlpNormed, ld.topK); err != nil {
 		return err
 	}
-	if err := r.reduceExperts(ld.topK); err != nil {
-		return err
-	}
-	if err := ld.applyLoRA(l, backend.MoETargetMLPParallel, ld.mlpNormed, r.out, hidden, hidden); err != nil {
-		return err
-	}
-	if err := ld.launchSConvAdd(r.out, layer.mlpSconv, slot.postMLPConv, residualPtr, ld.postMLP, ld.hNext, hidden, layer.convKernel, false); err != nil {
+	if err := ld.finishLoopedExperts(l, layer, slot, residualPtr); err != nil {
 		return err
 	}
 	if boundary {
