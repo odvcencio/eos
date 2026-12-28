@@ -11,6 +11,10 @@ import (
 	"m31labs.dev/turboquant"
 )
 
+type cudaTurboQuantAllocator interface {
+	NewTurboQuantKVCache(maxSeqLen, bits int, seed int64, windows []int) (backend.FastDecoderKVCache, error)
+}
+
 type cudaTurboQuantKVCache interface {
 	EnableTurboQuant(bits int, seed int64, layerWindows []int) error
 }
@@ -317,6 +321,30 @@ func (m *DecoderModel) shouldUseCUDA(override *bool, cache *DecoderKVCache) bool
 	return active
 }
 
+func allocateCUDAKVCache(eng backend.FastDecoderCUDA, cache *DecoderKVCache, maxSeq int) (backend.FastDecoderKVCache, error) {
+	if cache.Mode() != KVCacheModeTurboQuant {
+		return eng.NewKVCache(maxSeq)
+	}
+	if allocator, ok := eng.(cudaTurboQuantAllocator); ok {
+		return allocator.NewTurboQuantKVCache(maxSeq, cache.tqBits, cache.seed, cache.layerWindows)
+	}
+	// Older providers can only convert an empty dense cache in place.
+	gpuKV, err := eng.NewKVCache(maxSeq)
+	if err != nil {
+		return nil, err
+	}
+	tqKV, ok := gpuKV.(cudaTurboQuantKVCache)
+	if !ok {
+		gpuKV.Close()
+		return nil, fmt.Errorf("CUDA backend does not support TurboQuant KV cache")
+	}
+	if err := tqKV.EnableTurboQuant(cache.tqBits, cache.seed, cache.layerWindows); err != nil {
+		gpuKV.Close()
+		return nil, err
+	}
+	return gpuKV, nil
+}
+
 func (m *DecoderModel) ensureCUDAKVCache(eng backend.FastDecoderCUDA, cache *DecoderKVCache) (backend.FastDecoderKVCache, error) {
 	if cache.cudaKV != nil && cache.cudaKV.cache != nil {
 		return cache.cudaKV.cache, nil
@@ -325,20 +353,11 @@ func (m *DecoderModel) ensureCUDAKVCache(eng backend.FastDecoderCUDA, cache *Dec
 	if maxSeq <= 0 {
 		maxSeq = m.Config.MaxPositionEmbeddings
 	}
-	gpuKV, err := eng.NewKVCache(maxSeq)
+	gpuKV, err := allocateCUDAKVCache(eng, cache, maxSeq)
 	if err != nil {
 		return nil, err
 	}
 	if cache.Mode() == KVCacheModeTurboQuant {
-		tqKV, ok := gpuKV.(cudaTurboQuantKVCache)
-		if !ok {
-			gpuKV.Close()
-			return nil, fmt.Errorf("CUDA backend does not support TurboQuant KV cache")
-		}
-		if err := tqKV.EnableTurboQuant(cache.tqBits, cache.seed, cache.layerWindows); err != nil {
-			gpuKV.Close()
-			return nil, err
-		}
 		kvDim := cache.numKVHeads * cache.headDim
 		for l := 0; l < cache.numLayers; l++ {
 			seqLen := cache.seqLens[l]

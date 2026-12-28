@@ -1399,6 +1399,13 @@ type GenerateResult struct {
 	KVCompression   float64            `json:"kv_compression"`
 }
 
+func (opts GenerateOptions) maxNewTokens() int {
+	if opts.MaxNewTokens <= 0 {
+		return 64
+	}
+	return opts.MaxNewTokens
+}
+
 // Generate runs prefill + autoregressive token-by-token decoding with sampling and stop hooks.
 func (m *DecoderModel) Generate(promptTokens []int32, opts GenerateOptions) (GenerateResult, error) {
 	if m == nil {
@@ -1407,10 +1414,7 @@ func (m *DecoderModel) Generate(promptTokens []int32, opts GenerateOptions) (Gen
 	if len(promptTokens) == 0 {
 		return GenerateResult{}, fmt.Errorf("Generate requires non-empty promptTokens")
 	}
-	maxNew := opts.MaxNewTokens
-	if maxNew <= 0 {
-		maxNew = 64
-	}
+	maxNew := opts.maxNewTokens()
 
 	tok := opts.Tokenizer
 	if tok == nil {

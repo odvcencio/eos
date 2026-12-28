@@ -255,6 +255,14 @@ CUDA projections. Compare against the same cache precision. Small
 projection differences can change which codes a compressed cache stores
 and affect later token choices.
 
+For CUDA serving, include `"kv_mode":"turboquant","kv_bits":4` or
+`"kv_mode":"turboquant","kv_bits":8` in a completion or chat request.
+Eos allocates the compressed cache directly. Between requests, each
+model can keep one cache with up to 64 MiB of packed entries plus its
+quantization tables. Eos resets all sequence lengths after each request.
+Switching precision, asking for more capacity or switching to dense
+attention releases the previous cache.
+
 Compare generated tokens and latency with `EOS_KUDA=0` on your device.
 Floating-point reduction order and the use of FP32 activations in the
 batch APIs can affect token choices. To time the same 64 decode steps

@@ -75,11 +75,18 @@ type embedServerModelSlot struct {
 	totalNanos atomic.Int64
 }
 
-type embedServerLMSlot struct {
-	alias string
-	pkg   *PretrainedLMPackage
+// Aliases of the same decoder share its lock and device cache. Keep
+// tokenizers, request counts and other alias-specific data on the slot.
+type embedServerDecoder struct {
+	mu      sync.Mutex
+	closed  bool
+	tqCache *DecoderKVCache
+}
 
-	mu                sync.Mutex
+type embedServerLMSlot struct {
+	*embedServerDecoder
+	alias             string
+	pkg               *PretrainedLMPackage
 	cachedBackendName string
 	requests          atomic.Int64
 	tokensOut         atomic.Int64
@@ -267,6 +274,7 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 	}
 
 	lmSlots := make(map[string]*embedServerLMSlot, len(lmAliases))
+	decoders := make(map[*DecoderModel]*embedServerDecoder, len(lmAliases))
 	for _, alias := range lmAliases {
 		pkg := cfg.LMs[alias]
 		if pkg == nil {
@@ -278,10 +286,14 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 		if pkg.Tokenizer == nil {
 			return nil, fmt.Errorf("LM %q tokenizer is nil", alias)
 		}
+		if decoders[pkg.Model] == nil {
+			decoders[pkg.Model] = &embedServerDecoder{}
+		}
 		lmSlots[alias] = &embedServerLMSlot{
-			alias:             alias,
-			pkg:               pkg,
-			cachedBackendName: pkg.Model.BackendName(),
+			embedServerDecoder: decoders[pkg.Model],
+			alias:              alias,
+			pkg:                pkg,
+			cachedBackendName:  pkg.Model.BackendName(),
 		}
 	}
 
@@ -402,7 +414,11 @@ func (s *EmbedServer) Close() error {
 		for _, alias := range s.lmOrdered {
 			slot := s.lms[alias]
 			slot.mu.Lock()
-			slot.pkg.Model.Close()
+			if !slot.closed {
+				slot.closed = true
+				slot.dropTurboQuantCache()
+				slot.pkg.Model.Close()
+			}
 			slot.mu.Unlock()
 		}
 		for _, slot := range s.upstreamLMs {
@@ -623,7 +639,7 @@ func (slot *embedServerLMSlot) generate(ctx context.Context, promptIDs []int32, 
 		slot.errors.Add(1)
 		return GenerateResult{}, 0, err
 	}
-	res, err := slot.pkg.Model.Generate(promptIDs, opts)
+	res, err := slot.generateLocked(promptIDs, opts)
 	slot.mu.Unlock()
 
 	elapsed := time.Since(start)
@@ -634,6 +650,53 @@ func (slot *embedServerLMSlot) generate(ctx context.Context, promptIDs []int32, 
 	}
 	slot.tokensOut.Add(int64(len(res.GeneratedTokens)))
 	return res, elapsed, nil
+}
+
+func (slot *embedServerLMSlot) dropTurboQuantCache() {
+	slot.tqCache.Close()
+	slot.tqCache = nil
+}
+
+// The decoder lock serializes all aliases. Reuse quantization tables and
+// device buffers, clearing all sequence lengths before releasing the lock.
+// An incompatible request frees the old allocation before reserving a new one.
+func (slot *embedServerLMSlot) generateLocked(promptIDs []int32, opts GenerateOptions) (GenerateResult, error) {
+	if slot.closed {
+		return GenerateResult{}, fmt.Errorf("embed server stopped")
+	}
+	model := slot.pkg.Model
+	if slot.cachedBackendName != "cuda" || opts.KVCacheMode != KVCacheModeTurboQuant ||
+		opts.KVCache != nil || (opts.UseCUDA != nil && !*opts.UseCUDA) || len(promptIDs) == 0 {
+		slot.dropTurboQuantCache()
+		return model.Generate(promptIDs, opts)
+	}
+
+	bits := opts.TurboQuantBits
+	if bits == 0 {
+		bits = 4
+	}
+	need := len(promptIDs) + opts.maxNewTokens()
+	if need <= 0 {
+		return GenerateResult{}, fmt.Errorf("TurboQuant request length overflow")
+	}
+	if c := slot.tqCache; c == nil || c.TurboQuantBits() != bits || c.MaxSeqLen() < need {
+		slot.dropTurboQuantCache()
+		cache, err := model.NewKVCache(KVCacheModeTurboQuant, bits, need)
+		if err != nil {
+			return GenerateResult{}, err
+		}
+		slot.tqCache = cache
+	}
+	opts.KVCache = slot.tqCache
+	result, err := model.Generate(promptIDs, opts)
+	// Bound idle packed K/V per model. Tables are fixed by the model geometry.
+	const maxIdlePackedBytes = 64 << 20
+	if err != nil || slot.tqCache.StorageBytes() > maxIdlePackedBytes {
+		slot.dropTurboQuantCache()
+	} else {
+		slot.tqCache.Reset()
+	}
+	return result, err
 }
 
 // Handler returns the HTTP handler exposing OpenAI, Ollama, info, and health endpoints.
