@@ -29,6 +29,11 @@ type RoutedQ4Stats struct {
 	// KudaRouter records device top-k selection and weight normalization.
 	KudaRouter bool `json:"kuda_router,omitempty"`
 
+	// TQ3 tracks the rotated gate/up and down matvecs independently.
+	KudaTQ3Staged bool `json:"kuda_tq3_staged,omitempty"`
+	KudaTQ3Gate bool `json:"kuda_tq3_gate,omitempty"`
+	KudaTQ3Down bool `json:"kuda_tq3_down,omitempty"`
+
 	// KudaExpertGate includes SwiGLU. The down projection can run separately.
 	KudaExpertGate bool `json:"kuda_expert_gate,omitempty"`
 	KudaExpertDown bool `json:"kuda_expert_down,omitempty"`

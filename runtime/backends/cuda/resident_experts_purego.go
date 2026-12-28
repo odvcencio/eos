@@ -27,6 +27,7 @@ type ResidentExperts struct {
 	uvaBanks                     [][2]bool
 	numExperts                   int
 	gateBytes, downBytes         int
+	kudaTQ3, kudaTQ3Staged       uintptr
 	matvec, rotate, swigluRotateFn, rotateOnlyFn uintptr
 	softcapSwigluRotateFn        uintptr
 	ids, centroids               uint64
@@ -291,6 +292,14 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 			return err
 		}
 		if packing == backend.ExpertTQ3 {
+			if r.kudaSumModule != 0 {
+				if err := routedCUDAError("resolve staged Kuda TQ3 expert projection", r.d.function(&m.kudaTQ3Staged, r.kudaSumModule, "kd_expert_tq3_staged")); err != nil {
+					return err
+				}
+				if err := routedCUDAError("resolve Kuda TQ3 expert projection", r.d.function(&m.kudaTQ3, r.kudaSumModule, "kd_expert_tq3")); err != nil {
+					return err
+				}
+			}
 			if err := m.setRotation(spec); err != nil {
 				return err
 			}
@@ -677,9 +686,35 @@ func (m *ResidentExperts) swigluRotate(gateUp, out uint64, cols, count int) erro
 		unsafe.Pointer(&width), unsafe.Pointer(&rounds))
 }
 
-func (m *ResidentExperts) multiply(bank, input, out uint64, rows, cols, stride, inputStride, count int) error {
+func (m *ResidentExperts) multiply(bank, input, out uint64, rows, cols, stride, inputStride, count int, mapped bool) error {
 	r32, c32, b32, i32 := int32(rows), int32(cols), int32(stride), int32(inputStride)
 	ids, centroids, tq3 := m.ids, m.centroids, m.tq3
+	// Small register loads are expensive over PCIe. Use a vectorized
+	// tile on mapped banks, falling back to CUDA for partial tiles.
+	fn := m.kudaTQ3
+	if mapped {
+		fn = m.kudaTQ3Staged
+		if cols%512 != 0 || bank%16 != 0 || stride%16 != 0 {
+			fn = 0
+		}
+	}
+	if fn != 0 && m.canKudaTQ3(bank, input, out, rows, cols, stride, inputStride, count) {
+		n := uint32(m.numExperts)
+		if err := m.r.gpuLaunch(fn, rows/8, count, 128, unsafe.Pointer(&bank), unsafe.Pointer(&input), unsafe.Pointer(&out),
+			unsafe.Pointer(&ids), unsafe.Pointer(&centroids), unsafe.Pointer(&tq3), unsafe.Pointer(&r32), unsafe.Pointer(&c32),
+			unsafe.Pointer(&b32), unsafe.Pointer(&i32), unsafe.Pointer(&n)); err != nil {
+			return err
+		}
+		if mapped {
+			m.r.stats.KudaTQ3Staged = true
+		}
+		if inputStride == 0 {
+			m.r.stats.KudaTQ3Gate = true
+		} else {
+			m.r.stats.KudaTQ3Down = true
+		}
+		return nil
+	}
 	rowsPerBlock := 4
 	if tq3 != 0 {
 		rowsPerBlock = 8
@@ -751,12 +786,16 @@ func (m *ResidentExperts) enqueueRouted(layer int, input uint64, count int) erro
 		h.failed = err
 		return err
 	}
-	return m.enqueueRoutedBanks(m.banks[layer], input, count)
+	var mapped [2]bool
+	if len(m.uvaBanks) != 0 {
+		mapped = m.uvaBanks[layer]
+	}
+	return m.enqueueRoutedBanks(m.banks[layer], input, count, mapped)
 }
 
-func (m *ResidentExperts) enqueueRoutedBanks(banks [2]uint64, input uint64, count int) error {
+func (m *ResidentExperts) enqueueRoutedBanks(banks [2]uint64, input uint64, count int, mapped [2]bool) error {
 	return m.routedProjections(input, count, func(col int, x, out uint64, rows, cols, stride, inputStride int) error {
-		return m.multiply(banks[col], x, out, rows, cols, stride, inputStride, count)
+		return m.multiply(banks[col], x, out, rows, cols, stride, inputStride, count, mapped[col])
 	})
 }
 
