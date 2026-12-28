@@ -170,7 +170,8 @@ func TestDecoderKudaTurboQuant(t *testing.T) {
 						}
 						logits = append(logits, y...)
 					}
-					if useKuda && d.kudaSubmitted&mask != mask {
+					const separate = (1<<kdTQAppend | 1<<kdTQQuery | 1<<kdTQAttention) << kdTQBase
+					if useKuda && d.kudaSubmitted&mask != separate {
 						t.Fatalf("missing Kuda kernels %b", d.kudaSubmitted)
 					}
 					var packed []uint32
@@ -292,7 +293,9 @@ func TestDecoderKudaTurboQuantMSE(t *testing.T) {
 					}
 				}
 				const mask = (1<<kdTQCount - 1) << kdTQBase
-				if d.kudaSubmitted&mask != mask {
+				// Import uses append alone. The forward passes combine KV and Q.
+				const want = (1<<kdTQAppend | 1<<kdTQCombined | 1<<kdTQAttention) << kdTQBase
+				if d.kudaSubmitted&mask != want {
 					t.Fatalf("missing MSE launches %x", d.kudaSubmitted)
 				}
 			})

@@ -5340,8 +5340,12 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 		return fmt.Errorf("linearProject dim mismatch: weight [%d, %d], want [%d, %d]", w.rows, w.cols, outDim, inDim)
 	}
 	if t == 1 {
-		if d.canKudaQ4Wide(w, x, bias, out) {
-			return d.launchKuda(stream, d.kudaQ4, kdMV, uint32((w.rows+3)/4), 128, []fastTypedArg{
+		if d.canKudaQ4FP32(w, x, bias, out) {
+			entry := kdMV
+			if w.rows < 1024 {
+				entry = kdQ4Narrow
+			}
+			return d.launchKuda(stream, d.kudaQ4, entry, uint32((w.rows+3)/4), 128, []fastTypedArg{
 				fastPtrArg(w.dataPtr), fastPtrArg(w.scalesPtr), fastPtrArg(x), fastPtrArg(bias),
 				fastPtrArg(out), fastIntArg(w.rows), fastIntArg(w.cols),
 			})
@@ -5971,7 +5975,8 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 			vS1Layer := cache.tqVS1 + uint64(l)*tqRotElemsPerLayer*4
 			vS2Layer := cache.tqVS2 + uint64(l)*tqRotElemsPerLayer*4
 
-			if err := cache.launchTQ(stream, dikTQKVAppend, uint32(T*d.cfg.NumKeyValueHeads), 128, []fastTypedArg{
+			const appendArgs = 25
+			params := [appendArgs + 4]fastTypedArg{
 				fastPtrArg(kMSELayer),
 				fastPtrArg(kSignsLayer),
 				fastPtrArg(kNormsLayer),
@@ -5997,29 +6002,40 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				fastIntArg(cache.kMSEStride),
 				fastIntArg(cache.kSignStride),
 				fastIntArg(cache.vPackedStride),
-			}); err != nil {
-				return nil, nil, err
 			}
-
 			qjl := d.dQQJL
 			if cache.kSignStride == 0 {
+				// MSE shares one grid between the KV and query blocks.
+				// kudaTurboQuant bounds T*nq by MaxUint32 / headDim.
 				qjl = 0
-			}
-			if err := cache.launchTQ(stream, dikTQPrepareQ, uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
-				fastPtrArg(d.dQ),
-				fastPtrArg(d.dQRot),
-				fastPtrArg(qjl),
-				fastPtrArg(kPermLayer),
-				fastPtrArg(kS1Layer),
-				fastPtrArg(kS2Layer),
-				fastPtrArg(sTildeLayer),
-				fastIntArg(T),
-				fastIntArg(d.cfg.NumAttentionHeads),
-				fastIntArg(d.cfg.NumKeyValueHeads),
-				fastIntArg(d.cfg.HeadDim),
-				fastFloatArg(attnScale),
-			}); err != nil {
-				return nil, nil, err
+				params[appendArgs] = fastPtrArg(d.dQ)
+				params[appendArgs+1] = fastPtrArg(d.dQRot)
+				params[appendArgs+2] = fastIntArg(d.cfg.NumAttentionHeads)
+				params[appendArgs+3] = fastFloatArg(attnScale)
+				grid := uint32(T * (d.cfg.NumKeyValueHeads + d.cfg.NumAttentionHeads))
+				if err := d.launchKuda(stream, d.kudaTQ, kdTQCombined, grid, uint32(cache.headDim), params[:]); err != nil {
+					return nil, nil, err
+				}
+			} else {
+				if err := cache.launchTQ(stream, dikTQKVAppend, uint32(T*d.cfg.NumKeyValueHeads), 128, params[:appendArgs]); err != nil {
+					return nil, nil, err
+				}
+				if err := cache.launchTQ(stream, dikTQPrepareQ, uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
+					fastPtrArg(d.dQ),
+					fastPtrArg(d.dQRot),
+					fastPtrArg(qjl),
+					fastPtrArg(kPermLayer),
+					fastPtrArg(kS1Layer),
+					fastPtrArg(kS2Layer),
+					fastPtrArg(sTildeLayer),
+					fastIntArg(T),
+					fastIntArg(d.cfg.NumAttentionHeads),
+					fastIntArg(d.cfg.NumKeyValueHeads),
+					fastIntArg(d.cfg.HeadDim),
+					fastFloatArg(attnScale),
+				}); err != nil {
+					return nil, nil, err
+				}
 			}
 
 			if T == 1 && !cache.tqKuda {

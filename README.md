@@ -254,11 +254,12 @@ Use `EOS_KUDA=turboquant` to switch only these cache kernels and keep
 CUDA projections.
 
 For single-token TurboQuant decode with FP32 activations, aligned Q4
-projections with 64-value groups and at least 1,024 rows follow CUDA's
-accumulation order. Each lane adds four eight-value dot products before
-scaling the sum. With no active adapters, Kuda can launch query, key and value
-together, and gate and up together. Each projection in a group must
-meet the same requirements. Otherwise Eos runs them separately.
+projections with 64-value groups follow CUDA's accumulation order.
+Each lane handles eight columns for projections with fewer than 1,024
+rows. For larger projections it adds four eight-value dot products
+before scaling the sum. With no active adapters, Kuda can launch query,
+key and value together, and gate and up together. Each projection in a
+group needs at least 1,024 rows. Otherwise Eos runs them separately.
 
 Compare against the same cache precision. Small
 projection differences can change which codes a compressed cache stores
@@ -281,7 +282,8 @@ channels per head on the Linux CUDA decoder. The decoder keeps the
 same layout until it closes. Other head widths use CUDA's usual format.
 
 MSE spends all 4 or 8 bits on the key's centroid index. It skips the
-residual sign projection and its matrix. For example, a 128-channel
+residual sign projection and its matrix. One kernel packs new keys and
+values and rotates the queries. For example, a 128-channel
 head at 4 bits stores 136 bytes per token for keys, values and norms.
 The default format stores 144 bytes and estimates inner products with
 a separate sign correction. MSE trades that unbiased estimate for lower

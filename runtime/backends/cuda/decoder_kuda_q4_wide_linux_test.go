@@ -20,6 +20,13 @@ func TestKudaQ4WideEligibility(t *testing.T) {
 		d.canKudaQ4Wide(w, 0, 0, 4) || d.canKudaQ4Wide(w, 20, 0, 4) || d.canKudaQ4Wide(w, 16, 1, 4) || d.canKudaQ4Wide(w, 16, 4, 0) {
 		t.Fatal("input, bias or output eligibility")
 	}
+	// A narrow output still qualifies for the word-at-a-time kernel,
+	// but cannot be grouped with wide matrices.
+	narrow := w
+	narrow.rows = 257
+	if !d.canKudaQ4FP32(narrow, 16, 0, 4) || d.canKudaQ4Wide(narrow, 16, 0, 4) {
+		t.Fatal("expected only the narrow Q4 kernel")
+	}
 	for _, change := range []func(*fastDecoderWeightGPU){
 		func(w *fastDecoderWeightGPU) { w.rows = 1023 }, func(w *fastDecoderWeightGPU) { w.cols = 1056 },
 		func(w *fastDecoderWeightGPU) { w.groupSize = 32 }, func(w *fastDecoderWeightGPU) { w.dataPtr = 4 },
@@ -68,9 +75,9 @@ func TestDecoderKudaQ4Wide(t *testing.T) {
 	defer d.kernels.Free(x)
 	bias := upload(cfg.VocabSize)
 	defer d.kernels.Free(bias)
-	run := func(kuda bool, b uint64) []float32 {
-		ops, rows, q4 := d.kudaOps, d.kudaRows, d.kudaQ4
-		defer func() { d.kudaOps, d.kudaRows, d.kudaQ4 = ops, rows, q4 }()
+	run := func(kuda bool, b uint64, rows, entry int) []float32 {
+		ops, rowModule, q4 := d.kudaOps, d.kudaRows, d.kudaQ4
+		defer func() { d.kudaOps, d.kudaRows, d.kudaQ4 = ops, rowModule, q4 }()
 		if !kuda {
 			d.kudaOps, d.kudaRows, d.kudaQ4 = nil, nil, nil
 		}
@@ -80,26 +87,30 @@ func TestDecoderKudaQ4Wide(t *testing.T) {
 		}
 		defer d.kernels.Free(out)
 		d.kudaSubmitted = 0
-		if err := d.linearProject(d.kernels.Stream(), x, d.lmHead, b, out, 1, cfg.VocabSize, cfg.HiddenSize); err != nil {
+		w := d.lmHead
+		w.rows = rows
+		if err := d.linearProject(d.kernels.Stream(), x, w, b, out, 1, rows, cfg.HiddenSize); err != nil {
 			t.Fatal(err)
 		}
 		if err := d.kernels.Sync(); err != nil {
 			t.Fatal(err)
 		}
-		if kuda && d.kudaSubmitted != 1<<(kdQ4Base+kdMV) {
-			t.Fatalf("expected wide kernel, submissions %x", d.kudaSubmitted)
+		if kuda && d.kudaSubmitted != 1<<(kdQ4Base+entry) {
+			t.Fatalf("expected entry %d, submissions %x", entry, d.kudaSubmitted)
 		}
-		y := make([]float32, cfg.VocabSize)
+		y := make([]float32, rows)
 		if err := d.kernels.DownloadF32(y, out); err != nil {
 			t.Fatal(err)
 		}
 		return y
 	}
-	for _, b := range []uint64{0, bias} {
-		want, got := run(false, b), run(true, b)
-		for i, v := range want {
-			if math.Float32bits(v) != math.Float32bits(got[i]) {
-				t.Fatalf("row %d got %g want %g", i, got[i], v)
+	for _, tc := range []struct{ rows, entry int }{{257, kdQ4Narrow}, {1023, kdQ4Narrow}, {1024, kdMV}, {1025, kdMV}} {
+		for _, b := range []uint64{0, bias} {
+			want, got := run(false, b, tc.rows, tc.entry), run(true, b, tc.rows, tc.entry)
+			for i, v := range want {
+				if math.Float32bits(v) != math.Float32bits(got[i]) {
+					t.Fatalf("row %d got %g want %g", i, got[i], v)
+				}
 			}
 		}
 	}

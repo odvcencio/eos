@@ -339,7 +339,8 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 				n += kdAttnCount
 			}
 			// The full 1024-row LM head uses the wide FP32 reduction.
-			mask = (1<<n - 1) | 1<<(kdQ4Base+kdMV)
+			// Smaller outputs, including sliced logits, use the eight-column kernel.
+			mask = (1<<n-1)&^(1<<kdMatvec) | 1<<(kdQ4Base+kdMV) | 1<<(kdQ4Base+kdQ4Narrow)
 			for _, count := range steps {
 				if count > 1 && (count < 16 || d.rt.ptr.major < 8 || os.Getenv("EOS_DEC_NO_TC_PREFILL") == "1") {
 					mask |= 1 << (kdRowsBase + kdRowsQ4 + 2)
