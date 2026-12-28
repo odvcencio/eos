@@ -12,6 +12,7 @@ import (
 // The device owns all tags and LRU links. Never mix this directory with the
 // host cache for the same slab, even when an operator needs a scalar fallback.
 type deviceQ4Cache struct {
+	decode                                     *q4DecodePager
 	plan, project, sum                         uintptr
 	state, slots, requests, hostIDs, activated uint64
 	capacity, populated, maxTokens             int

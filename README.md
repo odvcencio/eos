@@ -389,22 +389,37 @@ EOS_KUDA=all eos serve --lm-backend cuda --max-length 256 \
 The budget covers packed gate/up and down weights. Leave room for the
 other weights, working buffers and KV cache. Reduce the budget if loading
 runs out of VRAM. The default of zero keeps paging disabled. Paging uses
-serial decode and disables graph capture.
+serial decode.
 
 With `EOS_KUDA=all` on SM75 or newer, Kuda keeps the expert directory
 and least recently used order on the GPU for caches up to 8,192 slots,
 256 experts per layer and 65,535 layers. Kuda groups prompt routes to
-project and sum multiple tokens at once. The CPU checks a miss count per
-group at each layer and reads back only the missing expert IDs and their
-destination slots. Eos loads up to four missing experts at once within
-8 MiB of staging space or one larger page. Changing prompts can still
-trigger many disk reads. Larger directories use the CPU cache manager.
+project and sum multiple tokens at once. During prompt processing the
+CPU checks a miss count per group at each layer. Larger directories use
+the CPU cache manager.
+
+For eight routes per token and packed pages up to 2 MiB each, the
+resident server reserves eight pages of mapped, pinned host memory.
+During decode, a cached layer proceeds entirely on the GPU. Only misses
+notify a CPU worker, which reads up to four experts concurrently into
+the mapped buffers. Kuda copies these pages to their assigned slots.
+The worker polls during each token. A failed read or a GPU wait over
+500 ms invalidates the token and cache directory.
+
+Eos automatically uses graph replay when mapped decode and the CUDA
+graph driver are available. It rebuilds an empty directory before
+capturing a graph. If mapped staging is unavailable, Eos keeps
+synchronous paging. Changing prompts can still trigger many disk reads.
 
 Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
 `cache_hits`, `cache_misses` and `cache_evictions`. After a request,
 `kuda_q4_paged` confirms that Kuda ran both expert projections.
 `kuda_q4_plans` counts GPU cache lookups by group and
 `kuda_q4_plan_routes` counts individual expert selections.
+`kuda_q4_decode_plans` counts layers using mapped decode.
+`kuda_q4_decode_fills` counts how many of those layers requested pages.
+`kuda_top8_tokens` counts normalized eight-of-256 selections across layers.
+`routed_decode_graph_replays` counts tokens executed by graph replay.
 `kuda_q4_batch_tokens` and `kuda_router_bf16_tokens` count tokens
 across layers. The Kuda BF16 router handles aligned 2,048-wide inputs
 of up to 31 tokens. It uses four warps per score through 16 tokens

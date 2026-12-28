@@ -83,9 +83,9 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		if prefill.hostOnly || gpuBackend != "cuda" || storage != "disk" || packing != backend.ExpertQ4 || dense != eos.WeightFormatQ4 || profileMode != "resident" {
 			return eos.RecurrentMoEServerModel{}, fmt.Errorf("paged Q4 requires CUDA, disk storage, Q4 experts, Q4 dense weights and the resident profile")
 		}
-		if prefill.decodeGraph || prefill.expertUVALayers > 0 || prefill.expertUVABanks != 0 || prefill.expertTile > 4 || prefill.bankPool != nil ||
+		if prefill.expertUVALayers > 0 || prefill.expertUVABanks != 0 || prefill.expertTile > 4 || prefill.bankPool != nil ||
 			prefill.promptLookup || prefill.mtpCache != "" || prefill.dflashDir != "" {
-			return eos.RecurrentMoEServerModel{}, fmt.Errorf("paged Q4 does not support decode graphs, UVA, tiled TQ3, shared banks or speculation")
+			return eos.RecurrentMoEServerModel{}, fmt.Errorf("paged Q4 does not support UVA, tiled TQ3, shared banks or speculation")
 		}
 	}
 	allStagesDefault := head == "cpu" && prefill.shared == "cpu" && prefill.router == "cpu" &&
@@ -143,9 +143,11 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		if prefill.resident == "cpu" {
 			prefill.resident = gpuBackend
 		}
-		prefill.decodeGraph = !pagedQ4
 		prefill.deviceReadout = true
-		fmt.Fprintf(os.Stderr, "RecurrentMoE resident profile active on %s (block=%d, tile=%d, decode_graph=%t, device_readout=true)\n", gpuBackend, prefill.block, max(4, prefill.expertTile), prefill.decodeGraph)
+		if !pagedQ4 {
+			prefill.decodeGraph = true
+			fmt.Fprintf(os.Stderr, "RecurrentMoE resident profile active on %s (block=%d, tile=%d, decode_graph=true, device_readout=true)\n", gpuBackend, prefill.block, max(4, prefill.expertTile))
+		}
 	}
 	if normalizeRecurrentMoEStage(head) == "" {
 		return eos.RecurrentMoEServerModel{}, fmt.Errorf("RecurrentMoE vocabulary head must be cpu, gpu, cuda, metal, or vulkan")
@@ -264,6 +266,23 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		}
 		// The immutable disk reader opens independent files for every page.
 		resident.EnablePagedQ4ReadAhead()
+		mapped, stageErr := resident.EnablePagedQ4Decode(source.ReadQ4ExpertInto)
+		if stageErr != nil {
+			fmt.Fprintf(os.Stderr, "Q4 decode using synchronous paging: %v\n", stageErr)
+		}
+		graph := false
+		if mapped || prefill.decodeGraph {
+			if err := resident.EnableRoutedDecodeGraph(); err != nil {
+				if prefill.decodeGraph {
+					_ = resident.Close()
+					return eos.RecurrentMoEServerModel{}, fmt.Errorf("enable paged Q4 decode graph: %w", err)
+				}
+				fmt.Fprintf(os.Stderr, "Q4 decode graph unavailable: %v\n", err)
+			} else {
+				graph = true
+			}
+		}
+		fmt.Fprintf(os.Stderr, "RecurrentMoE paged Q4 resident profile (block=%d, mapped_decode=%t, decode_graph=%t, device_readout=true)\n", prefill.block, mapped, graph)
 		stats := resident.Stats()
 		fmt.Fprintf(os.Stderr, "Paging %d bytes of Q4 experts through %d CUDA slots (%d bytes)\n", size, stats.CacheSlots, stats.CacheBytes)
 		moe.Resident = resident

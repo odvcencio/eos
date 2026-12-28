@@ -805,6 +805,9 @@ func (m *ResidentExperts) enqueueRouted(layer int, input uint64, count int) erro
 func (m *ResidentExperts) enqueueRoutedMode(layer int, input uint64, count int, keepGate bool) error {
 	if m.paged != nil {
 		if m.paged.device != nil {
+			if p := m.paged.device.decode; p != nil && p.active {
+				return p.enqueue(m, layer, input)
+			}
 			if err := m.planDeviceQ4(layer, m.ids, m.r.cache.ids, count, count); err != nil {
 				return err
 			}
