@@ -52,6 +52,14 @@ func (d *FastDecoderCUDA) loadKudaTurboQuant() error {
 	return nil
 }
 
+// TurboQuantMSEKeys reports the layout of this allocated cache, including
+// when an unsupported head width fell back to the CUDA sign correction.
+func (c *FastDecoderKVCache) TurboQuantMSEKeys() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tqKMSE != 0 && c.tqKuda && c.kSignStride == 0
+}
+
 // MSE caches omit all three correction buffers. Keep their kernel
 // arguments null even for nonzero layers and imported prefix chunks.
 func (c *FastDecoderKVCache) tqCorrection(layer int) (signs, residual, matrix uint64) {

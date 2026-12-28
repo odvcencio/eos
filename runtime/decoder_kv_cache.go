@@ -888,6 +888,10 @@ func (c *DecoderKVCache) LiveBytes() uint64 {
 			keyMSELen, keySignLen := turboquant.IPQuantizedSizes(c.headDim, c.tqBits)
 			valLen := turboquant.PackedSize(c.headDim, c.tqBits)
 			perEntry := uint64(keyMSELen + keySignLen + valLen + 12)
+			if c.cudaKV.mseKeys() {
+				// Two full-width code vectors and their two FP32 norms.
+				perEntry = uint64(2*valLen + 8)
+			}
 			for l := 0; l < c.numLayers; l++ {
 				n := c.seqLens[l]
 				if len(c.layerWindows) > l && c.layerWindows[l] > 0 && n > c.layerWindows[l] {

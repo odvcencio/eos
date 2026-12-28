@@ -136,7 +136,7 @@ func TestDecoderKudaTurboQuant(t *testing.T) {
 					if c.kCache != 0 || c.vCache != 0 {
 						t.Fatal("retained dense slabs")
 					}
-					if c.tqKuda != useKuda {
+					if c.tqKuda != useKuda || c.TurboQuantMSEKeys() {
 						t.Fatal("unexpected cache backend")
 					}
 					rng := rand.New(rand.NewSource(93))
@@ -235,7 +235,7 @@ func TestDecoderKudaTurboQuantMSE(t *testing.T) {
 				}
 				defer c.Close()
 				stride := dim * bits / 8
-				if !c.tqKuda || c.kMSEStride != stride || c.vPackedStride != stride || c.kSignStride != 0 ||
+				if !c.TurboQuantMSEKeys() || c.kMSEStride != stride || c.vPackedStride != stride || c.kSignStride != 0 ||
 					c.tqKSigns != 0 || c.tqKResNorms != 0 || c.tqSTilde != 0 {
 					t.Fatal("expected only full-width K/V indices and norms")
 				}

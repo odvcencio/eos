@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"m31labs.dev/eos/runtime/backend"
 	_ "m31labs.dev/eos/runtime/backends/cuda"
 )
 
@@ -101,5 +102,43 @@ func TestDecoderKudaQ4Precision(t *testing.T) {
 			}
 			t.Logf("%d matching top tokens, peak absolute logit error %g", len(got), peak)
 		})
+	}
+}
+
+type mseTestCache struct {
+	backend.FastDecoderKVCache
+	size uint64
+}
+
+func (c mseTestCache) TurboQuantMSEKeys() bool { return true }
+func (c mseTestCache) StorageBytes() uint64    { return c.size }
+
+func TestDecoderKudaMSELiveBytes(t *testing.T) {
+	const capacity, heads, layers = 32, 2, 2
+	for _, dim := range []int{64, 128} {
+		for _, bits := range []int{4, 8} {
+			entry := 2*dim*bits/8 + 8
+			allocated := uint64(layers * heads * capacity * entry)
+			c := DecoderKVCache{
+				mode: KVCacheModeTurboQuant, headDim: dim, tqBits: bits, numKVHeads: heads, numLayers: layers,
+				seqLens: []int{capacity, capacity},
+				cudaKV:  &cudaKVCacheState{cache: mseTestCache{size: allocated}},
+			}
+			if c.LiveBytes() != allocated || c.LiveBytes() != c.StorageBytes() {
+				t.Fatalf("dim=%d bits=%d live=%d allocated=%d", dim, bits, c.LiveBytes(), c.StorageBytes())
+			}
+			if r := float64(2*dim*4) / float64(entry); c.CompressionRatio() != r {
+				t.Fatalf("compression %g want %g", c.CompressionRatio(), r)
+			}
+			c.layerWindows = []int{0, 5}
+			if want := uint64((capacity + 5) * heads * entry); c.LiveBytes() != want {
+				t.Fatalf("window live=%d want=%d", c.LiveBytes(), want)
+			}
+			// Other CUDA providers keep the original sign correction accounting.
+			c.cudaKV = &cudaKVCacheState{}
+			if want := uint64((capacity + 5) * heads * (entry + 4)); c.LiveBytes() != want {
+				t.Fatalf("default live=%d want=%d", c.LiveBytes(), want)
+			}
+		}
 	}
 }

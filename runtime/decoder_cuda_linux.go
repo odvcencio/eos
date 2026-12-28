@@ -517,6 +517,11 @@ func (c *DecoderKVCache) closeCUDA() {
 	}
 }
 
+func (s *cudaKVCacheState) mseKeys() bool {
+	layout, ok := s.cache.(interface{ TurboQuantMSEKeys() bool })
+	return ok && layout.TurboQuantMSEKeys()
+}
+
 func (c *DecoderKVCache) cudaStorageBytes() uint64 {
 	if c != nil && c.cudaKV != nil && c.cudaKV.cache != nil {
 		return c.cudaKV.cache.StorageBytes()
