@@ -4135,8 +4135,8 @@ func extractTQCentroids(dim, bitWidth int) []float32 {
 }
 
 // EnableTurboQuant switches a newly created FastDecoderKVCache from dense FP32 storage
-// to device-resident TurboQuant KV storage (3-bit MSE + 1-bit QJL keys, 4-bit MSE values
-// when bits == 4, or 7-bit MSE + 1-bit QJL keys and 8-bit MSE values when bits == 8).
+// to device-resident TurboQuant KV storage. By default each key uses one bit
+// for residual signs. Kuda MSE uses the full bit width for key centroids.
 func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows []int) error {
 	if c == nil || c.parent == nil {
 		return fmt.Errorf("nil FastDecoderKVCache")
@@ -4169,6 +4169,7 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	}
 
 	useKuda := d.kudaTQEnabled && d.cfg.kudaTurboQuant(c.maxSeqLen)
+	mse := useKuda && d.kudaTQMSE
 	if useKuda {
 		if err := d.loadKudaTurboQuant(); err != nil {
 			return err
@@ -4183,6 +4184,11 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	// Validate the request before multiplying dimensions or allocating tables.
 	// Both CUDA and Kuda use signed 32-bit positions.
 	bytesPerSlot := kMSEStride + kSignStride + vPackedStride + 12
+	if mse {
+		// Each code fits in one byte. Only the K and V norms remain.
+		kMSEStride, kSignStride = vPackedStride, 0
+		bytesPerSlot = kMSEStride + vPackedStride + 8
+	}
 	if c.maxSeqLen <= 0 || c.maxSeqLen > math.MaxInt32 || c.logicalLayers <= 0 || c.numKVHeads <= 0 ||
 		c.maxSeqLen > math.MaxInt/bytesPerSlot/c.logicalLayers/c.numKVHeads {
 		return fmt.Errorf("invalid CUDA TurboQuant cache capacity %d", c.maxSeqLen)
@@ -4196,10 +4202,13 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	vPermHost := make([]int16, rotElems)
 	vS1Host := make([]float32, rotElems)
 	vS2Host := make([]float32, rotElems)
-	sTildeHost := make([]float32, totalHeads*c.headDim*c.headDim)
-
-	cKHost := extractTQCentroids(c.headDim, bits-1)
 	cVHost := extractTQCentroids(c.headDim, bits)
+	cKHost := cVHost
+	var sTildeHost []float32
+	if !mse {
+		sTildeHost = make([]float32, totalHeads*c.headDim*c.headDim)
+		cKHost = extractTQCentroids(c.headDim, bits-1)
+	}
 
 	rowOrig := make([]float32, c.headDim)
 	rowRot := make([]float32, c.headDim)
@@ -4224,6 +4233,9 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 				copy(vS2Host[dstOff:dstOff+c.headDim], vRounds[r].signs2)
 			}
 
+			if mse {
+				continue
+			}
 			keyQ := turboquant.NewIPHadamardWithSeed(c.headDim, bits, headSeed)
 			qx := turboquant.IPQuantized{
 				MSE:     make([]byte, rawKMSEBytes),
@@ -4294,20 +4306,26 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	if err != nil {
 		return cleanup(err)
 	}
-	tqKSigns, err := allocBytes(totalSlots * kSignStride)
-	if err != nil {
-		return cleanup(err)
+	var tqKSigns uint64
+	if !mse {
+		tqKSigns, err = allocBytes(totalSlots * kSignStride)
+		if err != nil {
+			return cleanup(err)
+		}
 	}
 	tqKNorms, err := c.kernels.AllocF32(max(1, totalSlots))
 	if err != nil {
 		return cleanup(err)
 	}
 	allocated = append(allocated, tqKNorms)
-	tqKResNorms, err := c.kernels.AllocF32(max(1, totalSlots))
-	if err != nil {
-		return cleanup(err)
+	var tqKResNorms uint64
+	if !mse {
+		tqKResNorms, err = c.kernels.AllocF32(max(1, totalSlots))
+		if err != nil {
+			return cleanup(err)
+		}
+		allocated = append(allocated, tqKResNorms)
 	}
-	allocated = append(allocated, tqKResNorms)
 	tqVPacked, err := allocBytes(totalSlots * vPackedStride)
 	if err != nil {
 		return cleanup(err)
@@ -4330,9 +4348,12 @@ func (c *FastDecoderKVCache) EnableTurboQuant(bits int, seed int64, layerWindows
 	if err != nil {
 		return cleanup(err)
 	}
-	tqSTilde, err := uploadF32(sTildeHost)
-	if err != nil {
-		return cleanup(err)
+	var tqSTilde uint64
+	if !mse {
+		tqSTilde, err = uploadF32(sTildeHost)
+		if err != nil {
+			return cleanup(err)
+		}
 	}
 	tqVPerm, err := uploadI16(vPermHost)
 	if err != nil {
@@ -4501,12 +4522,13 @@ func (c *FastDecoderKVCache) UploadLayerKV(layer int, keys, values []float32, se
 
 			slotsPerLayer := uint64(c.maxSeqLen) * uint64(c.numKVHeads)
 			rotElemsPerLayer := uint64(c.numKVHeads * 3 * c.headDim)
+			signs, residual, matrix := c.tqCorrection(layer)
 			stream := c.kernels.Stream()
 			if err := c.launchTQ(stream, dikTQKVAppend, uint32(seqLen*c.numKVHeads), 128, []fastTypedArg{
 				fastPtrArg(c.tqKMSE + uint64(layer)*slotsPerLayer*uint64(c.kMSEStride)),
-				fastPtrArg(c.tqKSigns + uint64(layer)*slotsPerLayer*uint64(c.kSignStride)),
+				fastPtrArg(signs),
 				fastPtrArg(c.tqKNorms + uint64(layer)*slotsPerLayer*4),
-				fastPtrArg(c.tqKResNorms + uint64(layer)*slotsPerLayer*4),
+				fastPtrArg(residual),
 				fastPtrArg(c.tqVPacked + uint64(layer)*slotsPerLayer*uint64(c.vPackedStride)),
 				fastPtrArg(c.tqVNorms + uint64(layer)*slotsPerLayer*4),
 				fastPtrArg(kTmp),
@@ -4514,7 +4536,7 @@ func (c *FastDecoderKVCache) UploadLayerKV(layer int, keys, values []float32, se
 				fastPtrArg(c.tqKPerm + uint64(layer)*rotElemsPerLayer*2),
 				fastPtrArg(c.tqKS1 + uint64(layer)*rotElemsPerLayer*4),
 				fastPtrArg(c.tqKS2 + uint64(layer)*rotElemsPerLayer*4),
-				fastPtrArg(c.tqSTilde + uint64(layer)*uint64(c.numKVHeads*c.headDim*c.headDim)*4),
+				fastPtrArg(matrix),
 				fastPtrArg(c.tqVPerm + uint64(layer)*rotElemsPerLayer*2),
 				fastPtrArg(c.tqVS1 + uint64(layer)*rotElemsPerLayer*4),
 				fastPtrArg(c.tqVS2 + uint64(layer)*rotElemsPerLayer*4),
@@ -4567,6 +4589,7 @@ type FastDecoderCUDA struct {
 	kudaQ8        *fastCustomModule
 	kudaTQ        *fastCustomModule
 	kudaTQEnabled bool
+	kudaTQMSE     bool
 	kudaQ4        *fastCustomModule
 	kudaRows      *fastCustomModule
 	kudaSubmitted uint64
@@ -5870,7 +5893,6 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 	}
 	tqSlotsPerLayer := uint64(cache.maxSeqLen) * uint64(d.cfg.NumKeyValueHeads)
 	tqRotElemsPerLayer := uint64(d.cfg.NumKeyValueHeads * 3 * d.cfg.HeadDim)
-	tqSTildeElemsPerLayer := uint64(d.cfg.NumKeyValueHeads * d.cfg.HeadDim * d.cfg.HeadDim)
 
 	for l := 0; l < logical; l++ {
 		physIdx := d.cfg.LogicalPhysicalLayer(l)
@@ -5938,15 +5960,13 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 
 		if cache.tqEnabled {
 			kMSELayer := cache.tqKMSE + uint64(l)*tqSlotsPerLayer*uint64(cache.kMSEStride)
-			kSignsLayer := cache.tqKSigns + uint64(l)*tqSlotsPerLayer*uint64(cache.kSignStride)
+			kSignsLayer, kResNormsLayer, sTildeLayer := cache.tqCorrection(l)
 			kNormsLayer := cache.tqKNorms + uint64(l)*tqSlotsPerLayer*4
-			kResNormsLayer := cache.tqKResNorms + uint64(l)*tqSlotsPerLayer*4
 			vPackedLayer := cache.tqVPacked + uint64(l)*tqSlotsPerLayer*uint64(cache.vPackedStride)
 			vNormsLayer := cache.tqVNorms + uint64(l)*tqSlotsPerLayer*4
 			kPermLayer := cache.tqKPerm + uint64(l)*tqRotElemsPerLayer*2
 			kS1Layer := cache.tqKS1 + uint64(l)*tqRotElemsPerLayer*4
 			kS2Layer := cache.tqKS2 + uint64(l)*tqRotElemsPerLayer*4
-			sTildeLayer := cache.tqSTilde + uint64(l)*tqSTildeElemsPerLayer*4
 			vPermLayer := cache.tqVPerm + uint64(l)*tqRotElemsPerLayer*2
 			vS1Layer := cache.tqVS1 + uint64(l)*tqRotElemsPerLayer*4
 			vS2Layer := cache.tqVS2 + uint64(l)*tqRotElemsPerLayer*4
@@ -5981,10 +6001,14 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				return nil, nil, err
 			}
 
+			qjl := d.dQQJL
+			if cache.kSignStride == 0 {
+				qjl = 0
+			}
 			if err := cache.launchTQ(stream, dikTQPrepareQ, uint32(T*d.cfg.NumAttentionHeads), 128, []fastTypedArg{
 				fastPtrArg(d.dQ),
 				fastPtrArg(d.dQRot),
-				fastPtrArg(d.dQQJL),
+				fastPtrArg(qjl),
 				fastPtrArg(kPermLayer),
 				fastPtrArg(kS1Layer),
 				fastPtrArg(kS2Layer),
@@ -6001,7 +6025,7 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 			if T == 1 && !cache.tqKuda {
 				if err := d.mod.LaunchTyped1D(stream, int(dikAttnDecodeTQ), uint32(d.cfg.NumAttentionHeads), 256, []fastTypedArg{
 					fastPtrArg(d.dQRot),
-					fastPtrArg(d.dQQJL),
+					fastPtrArg(qjl),
 					fastPtrArg(kMSELayer),
 					fastPtrArg(kSignsLayer),
 					fastPtrArg(kNormsLayer),
@@ -6034,7 +6058,7 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				}
 				if err := cache.launchTQ(stream, dikAttnPrefillTQ, uint32(T*d.cfg.NumAttentionHeads), threads, []fastTypedArg{
 					fastPtrArg(d.dQRot),
-					fastPtrArg(d.dQQJL),
+					fastPtrArg(qjl),
 					fastPtrArg(kMSELayer),
 					fastPtrArg(kSignsLayer),
 					fastPtrArg(kNormsLayer),

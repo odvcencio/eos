@@ -19,6 +19,7 @@ func TestDecoderKudaQ4Precision(t *testing.T) {
 	if path == "" {
 		t.Skip("set EOS_TEST_KUDA_Q4_MODEL to a local Qwen3-0.6B Q4 .mll on a CUDA device")
 	}
+	t.Setenv("EOS_KUDA_TQ_MSE", "0")
 	const prompt, steps = 512, 36
 	var tokens []int32
 	run := func(t *testing.T, mode string, bits int) [][]float32 {

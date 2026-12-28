@@ -46,6 +46,8 @@ func (c FastDecoderConfig) kudaHeads() bool {
 func (d *FastDecoderCUDA) loadKudaDecoder() error {
 	mode := os.Getenv("EOS_KUDA")
 	d.kudaTQEnabled = mode == "all" || mode == "turboquant"
+	// A decoder's loaded module must agree with every cache it owns.
+	d.kudaTQMSE = d.kudaTQEnabled && os.Getenv("EOS_KUDA_TQ_MSE") == "1"
 	if mode != "all" {
 		return nil
 	}

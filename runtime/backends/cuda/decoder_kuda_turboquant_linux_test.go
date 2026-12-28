@@ -3,12 +3,15 @@
 package cuda
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"slices"
 	"testing"
+
+	"m31labs.dev/turboquant"
 )
 
 func TestKudaTurboQuantLayout(t *testing.T) {
@@ -87,6 +90,7 @@ func TestDecoderKudaTurboQuantOwnership(t *testing.T) {
 }
 
 func TestDecoderKudaTurboQuant(t *testing.T) {
+	t.Setenv("EOS_KUDA_TQ_MSE", "0")
 	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
 		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
 	}
@@ -201,6 +205,96 @@ func TestDecoderKudaTurboQuant(t *testing.T) {
 					peak = max(peak, diff)
 				}
 				t.Logf("%d cache bytes compared, peak logit error %g", 4*len(got), peak)
+			})
+		}
+	}
+}
+
+func TestDecoderKudaTurboQuantMSE(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "turboquant")
+	for _, dim := range []int{64, 128} {
+		for _, bits := range []int{4, 8} {
+			t.Run(fmt.Sprintf("D%d/B%d", dim, bits), func(t *testing.T) {
+				t.Setenv("EOS_KUDA_TQ_MSE", "1")
+				cfg := FastDecoderConfig{
+					VocabSize: 256, HiddenSize: 4 * dim, IntermediateSize: 8 * dim, NumHiddenLayers: 2,
+					NumAttentionHeads: 4, NumKeyValueHeads: 2, HeadDim: dim, MaxPositionEmbeddings: 128,
+					RMSNormEps: 1e-6, RopeTheta: 1e6, SlidingWindowSize: 5, GlobalLayerStride: 2,
+				}
+				d := makeSyntheticDecoder(t, cfg, "q4", 64, 42)
+				defer d.Close()
+				// Layout belongs to the decoder, even before lazy module load.
+				t.Setenv("EOS_KUDA_TQ_MSE", "0")
+				const capacity, seed = 32, 42
+				c, err := d.newTurboQuantKVCache(capacity, bits, seed, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				stride := dim * bits / 8
+				if !c.tqKuda || c.kMSEStride != stride || c.vPackedStride != stride || c.kSignStride != 0 ||
+					c.tqKSigns != 0 || c.tqKResNorms != 0 || c.tqSTilde != 0 {
+					t.Fatal("expected only full-width K/V indices and norms")
+				}
+				if want := uint64(capacity * cfg.NumHiddenLayers * cfg.NumKeyValueHeads * (stride*2 + 8)); c.StorageBytes() != want {
+					t.Fatalf("cache bytes %d, want %d", c.StorageBytes(), want)
+				}
+				rng := rand.New(rand.NewSource(91))
+				values := func(n int) []float32 {
+					x := make([]float32, n)
+					for i := range x {
+						x[i] = rng.Float32() - .5
+					}
+					return x
+				}
+				// Check the first key of each layer against the scalar MSE codec.
+				for layer := 0; layer < cfg.NumHiddenLayers; layer++ {
+					key := values(3 * c.kvDim)
+					if err := c.UploadLayerKV(layer, key, values(len(key)), 3); err != nil {
+						t.Fatal(err)
+					}
+					headSeed := int64(seed) ^ int64(uint64(layer+1)*0x9e3779b97f4a7c15)
+					firstHead := uint64(1)
+					headSeed ^= int64(firstHead * 0xbf58476d1ce4e5b9)
+					ref, norm := turboquant.NewHadamardWithSeed(dim, bits, headSeed).Quantize(key[:dim])
+					word := make([]float32, stride/4)
+					slot := uint64(layer * capacity * cfg.NumKeyValueHeads)
+					if err := d.kernels.DownloadF32(word, c.tqKMSE+slot*uint64(stride)); err != nil {
+						t.Fatal(err)
+					}
+					for i, v := range word {
+						if math.Float32bits(v) != binary.LittleEndian.Uint32(ref[4*i:]) {
+							t.Fatalf("layer %d packed key differs at word %d", layer, i)
+						}
+					}
+					if err := d.kernels.DownloadF32(word[:1], c.tqKNorms+4*slot); err != nil {
+						t.Fatal(err)
+					}
+					if !(math.Abs(float64(word[0]-norm)) < 1e-5) {
+						t.Fatalf("key norm %g want %g", word[0], norm)
+					}
+				}
+				for _, n := range []int{17, 1, 5, 1} {
+					y, _, err := d.ForwardEmbeddings(values(n*cfg.HiddenSize), c, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(y) != cfg.VocabSize {
+						t.Fatal("missing logits")
+					}
+					for _, v := range y {
+						if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+							t.Fatalf("invalid logit %g", v)
+						}
+					}
+				}
+				const mask = (1<<kdTQCount - 1) << kdTQBase
+				if d.kudaSubmitted&mask != mask {
+					t.Fatalf("missing MSE launches %x", d.kudaSubmitted)
+				}
 			})
 		}
 	}

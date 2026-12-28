@@ -274,6 +274,20 @@ EOS_TEST_KUDA_Q4_MODEL=/path/to/qwen3-0.6b-q4.mll CGO_ENABLED=1 \
   go test -v -count=1 -run '^TestDecoderKudaQ4Precision$' ./runtime
 ```
 
+To try mean squared error (MSE) quantization for keys, set
+`EOS_KUDA_TQ_MSE=1` alongside `EOS_KUDA=all` or `EOS_KUDA=turboquant`
+before starting Eos. This affects TurboQuant caches with 64 or 128
+channels per head on the Linux CUDA decoder. The decoder keeps the
+same layout until it closes. Other head widths use CUDA's usual format.
+
+MSE spends all 4 or 8 bits on the key's centroid index. It skips the
+residual sign projection and its matrix. For example, a 128-channel
+head at 4 bits stores 136 bytes per token for keys, values and norms.
+The default format stores 144 bytes and estimates inner products with
+a separate sign correction. MSE trades that unbiased estimate for lower
+reconstruction error. Output tokens can change. Try 8 bits first when
+accuracy matters, and compare with a dense cache on your prompts.
+
 For CUDA serving, include `"kv_mode":"turboquant","kv_bits":4` or
 `"kv_mode":"turboquant","kv_bits":8` in a completion or chat request.
 Eos allocates the compressed cache directly. Between requests, each
