@@ -269,12 +269,18 @@ func generate(check bool) error {
 	outputs = append(outputs, out)
 	// Tensor Core instructions need SM 8.0. Keep them separate so older
 	// devices can still load the SM 7.5 attention and Q8 modules.
-	for _, gen := range []struct{ name, digest string }{
-		{"projection", "95a97d5639da2db98e9de1cc13bb688fd26e5ff7cbbd4c98cc353740c3285adc"},
-		{"q8", "4cbf48885dcf862ec1dfdba31842d695bcabdbb814321b0f2ef96b6786d0027a"},
-		{"turboquant", "56ef1255bb251468c149cb441ddb0aa4a4152922fad01874a98bfb91cb194c63"},
+	const quant = "4cbf48885dcf862ec1dfdba31842d695bcabdbb814321b0f2ef96b6786d0027a"
+	for _, gen := range []struct {
+		name, script, digest string
+		args                 []string
+	}{
+		{"projection", "projection", "95a97d5639da2db98e9de1cc13bb688fd26e5ff7cbbd4c98cc353740c3285adc", nil},
+		{"q8", "q8", quant, nil},
+		{"q4", "q8", quant, []string{"q4"}},
+		{"rows", "rows", "d7275a19d5153a53279d53d376414e0d10d44b0955556b4c6e56ac363568bf54", nil},
+		{"turboquant", "turboquant", "56ef1255bb251468c149cb441ddb0aa4a4152922fad01874a98bfb91cb194c63", nil},
 	} {
-		ptx, err := emitPTX(tmp, dir, gen.name, gen.digest)
+		ptx, err := emitPTX(tmp, dir, gen.script, gen.digest, gen.args...)
 		if err != nil {
 			return fmt.Errorf("generate Kuda %s: %w", gen.name, err)
 		}

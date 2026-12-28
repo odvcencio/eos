@@ -1469,6 +1469,9 @@ func (d *FastDecoderCUDA) forwardEmbeddingsBatchOpts(
 	}
 
 	launchGemm := func(w fastDecoderWeightGPU, x, bias, out uint64, outDim, inDim int) error {
+		if d.kudaRows != nil {
+			return d.kudaProject(stream, x, w, bias, out, bucketB)
+		}
 		gx := uint32((outDim + 3) / 4)
 		// Fast vectorized paths when dims/alignments allow.
 		isPow2OrPerRow := func(gs int) bool {
@@ -1645,7 +1648,7 @@ func (d *FastDecoderCUDA) forwardEmbeddingsBatchOpts(
 			isPow2OrPerRow := func(gs int) bool {
 				return gs >= hidden || (gs > 0 && (gs&(gs-1)) == 0)
 			}
-			if layer.wGate.format == layer.wUp.format && layer.wGate.groupSize == layer.wUp.groupSize &&
+			if d.kudaRows == nil && layer.wGate.format == layer.wUp.format && layer.wGate.groupSize == layer.wUp.groupSize &&
 				isPow2OrPerRow(layer.wGate.groupSize) && (d.dXNorm&15) == 0 {
 				gxM := uint32((inter + 3) / 4)
 				if layer.wGate.format == "q4" && (hidden&255) == 0 && (layer.wGate.groupSize&7) == 0 &&

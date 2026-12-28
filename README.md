@@ -222,18 +222,27 @@ dense cache at the current offset. Kuda shares each key and value load
 across up to four adjacent queries of the same head. Each query sees
 only its own causal history. This path needs no extra score buffer.
 
-Kuda also reads signed Q8 weights in groups of 64. It supports separate
-and fused projections with FP32 activations. When the decoder selects
-integer dot products (DP4A), Kuda quantizes activations on the GPU and
-can combine this step with the residual addition and RMS normalization.
+Kuda reads signed Q8 weights in groups of 64 and runs Q4 and Q8
+integer dot products (DP4A) for eligible single-token graphs. It
+quantizes activations on the GPU and can combine this step with residual
+addition and RMS normalization. Q4 uses separate even and odd lanes and
+corrects for the zero point using the original activation sums.
+
+For short prompts and independent decode slots, Kuda shares a weight
+load across up to four rows of activations. Q4
+and Q8 weights stay packed even with bias, ragged widths or partial
+scale groups. These kernels also accept FP32 weights. Independent slots
+use dense KV caches and CUDA for attention and normalization. Two-branch
+guidance uses Kuda attention at head widths 64 and 128. It records
+separate Kuda DP4A launches for eligible quantized projections.
 
 Use an NVIDIA GPU with compute capability 7.5 or higher. On 8.0 or
 higher, prompts of at least 16 tokens can use Kuda Tensor Core
 projections for Q4, Q8 and FP32 weights. They convert operands to FP16
 in the kernel and accumulate in FP32. The input width must be a multiple
 of 64 and the output width a multiple of 16. Set `EOS_DEC_NO_TC_PREFILL=1`
-to disable Tensor Core prefill in both modes. Unsupported projections
-use the existing CUDA path.
+to disable Tensor Core prefill in both modes. Kuda uses row projections
+when a projection does not fit a Tensor Core tile.
 
 To use a compressed KV cache, add `--kv-mode turboquant --kv-bits 4`
 or `--kv-mode turboquant --kv-bits 8` to `generate-lm`. For head widths
@@ -247,8 +256,8 @@ projection differences can change which codes a compressed cache stores
 and affect later token choices.
 
 Compare generated tokens and latency with `EOS_KUDA=0` on your device.
-Kuda Q4 projections use FP32 activations, so tokens can differ from CUDA
-when it quantizes activations for DP4A. To time the same 64 decode steps
+Floating-point reduction order and the use of FP32 activations in the
+batch APIs can affect token choices. To time the same 64 decode steps
 in both modes, excluding model load, prefill and four warmup steps, run
 the benchmark with a local model file.
 

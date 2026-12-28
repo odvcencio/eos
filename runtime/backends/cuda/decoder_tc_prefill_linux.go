@@ -2063,6 +2063,9 @@ func (d *FastDecoderCUDA) tryTCPrefill(stream uintptr, x uint64, w fastDecoderWe
 			})
 		}
 	}
+	if d.kudaRows != nil {
+		return false, nil // linearProject will read the original packed weights.
+	}
 	var major, minor C.int
 	if C.eosDecGetSM(d.rt.ptr, &major, &minor) != 0 || int(major) < 8 {
 		return false, nil
@@ -2371,6 +2374,17 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 
 	// Generic B=2 linear helper (reads weights ONCE for both branches).
 	launchGemvB2 := func(in0, in1 uint64, w fastDecoderWeightGPU, bias, o0, o1 uint64, outDim, inDim int) error {
+		if d.kudaRows != nil {
+			// Per-layer scratch is contiguous. The two final logit buffers
+			// are separate allocations, so project those independently.
+			if in1 == in0+uint64(4*inDim) && o1 == o0+uint64(4*outDim) {
+				return d.kudaProject(stream, in0, w, bias, o0, 2)
+			}
+			if err := d.linearProject(stream, in0, w, bias, o0, 1, outDim, inDim); err != nil {
+				return err
+			}
+			return d.linearProject(stream, in1, w, bias, o1, 1, outDim, inDim)
+		}
 		gx := uint32((outDim + 7) / 8)
 		switch w.format {
 		case "f32":
@@ -2395,7 +2409,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 
 	quantQ4B2 := func(src0, src1 uint64, cols int) error {
 		gx := uint32(((cols >> 6) * 2 + 3) / 4)
-		return st.mod.LaunchTyped1D(stream, int(db2QuantXQ464), gx, 128, []fastTypedArg{
+		return d.launchDualDot(st, stream, db2QuantXQ464, gx, 128, []fastTypedArg{
 			fastPtrArg(src0), fastPtrArg(src1),
 			fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 			fastPtrArg(st.dQXE1), fastPtrArg(st.dQXO1), fastPtrArg(st.dQXS1), fastPtrArg(st.dQXSum1),
@@ -2404,7 +2418,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 	}
 	quantQ8B2 := func(src0, src1 uint64, cols int) error {
 		gx := uint32(((cols >> 6) * 2 + 3) / 4)
-		return st.mod.LaunchTyped1D(stream, int(db2QuantXQ864), gx, 128, []fastTypedArg{
+		return d.launchDualDot(st, stream, db2QuantXQ864, gx, 128, []fastTypedArg{
 			fastPtrArg(src0), fastPtrArg(src1),
 			fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 			fastPtrArg(st.dQX81), fastPtrArg(st.dQXS1),
@@ -2426,7 +2440,16 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 		window := d.cfg.WindowForLayer(l)
 
 		if !fusedPrevAddNorm {
-			if err := st.mod.LaunchTyped1D(stream, int(db2RMSNormF32), 2, 256, []fastTypedArg{
+			if d.kudaOps != nil && hidden%4 == 0 && eps > 0 {
+				for branch, src := range []uint64{x0,x1} {
+					if err := d.launchKuda(stream, d.kudaOps, kdNorm, 1, 256, []fastTypedArg{
+						fastPtrArg(src), fastPtrArg(layer.norm1W), fastPtrArg(xn0+uint64(branch*hidden*4)),
+						fastFloatArg(float32(hidden)), fastFloatArg(eps), fastIntArg(hidden/4),
+					}); err != nil {
+						return err
+					}
+				}
+			} else if err := st.mod.LaunchTyped1D(stream, int(db2RMSNormF32), 2, 256, []fastTypedArg{
 				fastPtrArg(x0), fastPtrArg(x1), fastPtrArg(layer.norm1W),
 				fastPtrArg(xn0), fastPtrArg(xn1), fastIntArg(hidden), fastFloatArg(eps),
 			}); err != nil {
@@ -2444,7 +2467,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 		}
 
 		if useQ4DP4A {
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvQKVQ4DP4A), qkvGrid, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvQKVQ4DP4A, qkvGrid, 128, []fastTypedArg{
 				fastPtrArg(layer.wq.dataPtr), fastPtrArg(layer.wq.scalesPtr), fastPtrArg(layer.bq),
 				fastPtrArg(layer.wk.dataPtr), fastPtrArg(layer.wk.scalesPtr), fastPtrArg(layer.bk),
 				fastPtrArg(layer.wv.dataPtr), fastPtrArg(layer.wv.scalesPtr), fastPtrArg(layer.bv),
@@ -2457,7 +2480,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 				return err
 			}
 		} else if useQ8DP4A {
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvQKVQ8DP4A), qkvGrid, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvQKVQ8DP4A, qkvGrid, 128, []fastTypedArg{
 				fastPtrArg(layer.wq.dataPtr), fastPtrArg(layer.wq.scalesPtr), fastPtrArg(layer.bq),
 				fastPtrArg(layer.wk.dataPtr), fastPtrArg(layer.wk.scalesPtr), fastPtrArg(layer.bk),
 				fastPtrArg(layer.wv.dataPtr), fastPtrArg(layer.wv.scalesPtr), fastPtrArg(layer.bv),
@@ -2486,7 +2509,15 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 		kLayer1 := cache1.kCache + uint64(l)*layerKVBytes1
 		vLayer1 := cache1.vCache + uint64(l)*layerKVBytes1
 
-		if err := st.mod.LaunchTyped1D(stream, int(db2QKNormRoPEKV), qkGrid, 128, []fastTypedArg{
+		useKudaAttention := d.kudaAttn != nil && cache0.maxSeqLen <= math.MaxInt32 && cache1.maxSeqLen <= math.MaxInt32
+		if useKudaAttention {
+			if err := d.kudaAppendAt(stream, layer, q0, k0, v0, d.dPos, kLayer0, vLayer0, cache0.maxSeqLen); err != nil {
+				return err
+			}
+			if err := d.kudaAppendAt(stream, layer, q1, k1, v1, st.dPos1, kLayer1, vLayer1, cache1.maxSeqLen); err != nil {
+				return err
+			}
+		} else if err := st.mod.LaunchTyped1D(stream, int(db2QKNormRoPEKV), qkGrid, 128, []fastTypedArg{
 			fastPtrArg(q0), fastPtrArg(k0), fastPtrArg(v0), fastPtrArg(kLayer0), fastPtrArg(vLayer0),
 			fastPtrArg(q1), fastPtrArg(k1), fastPtrArg(v1), fastPtrArg(kLayer1), fastPtrArg(vLayer1),
 			fastPtrArg(layer.qNorm), fastPtrArg(layer.kNorm),
@@ -2497,8 +2528,15 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 			return err
 		}
 
-		attnQuantized := useQ8DP4A && d.cfg.HeadDim == 128
-		if attnQuantized {
+		attnQuantized := !useKudaAttention && useQ8DP4A && d.cfg.HeadDim == 128
+		if useKudaAttention {
+			if err := d.kudaAttendAt(stream, q0, ao0, d.dPos, kLayer0, vLayer0, cache0.maxSeqLen, window, attnScale); err != nil {
+				return err
+			}
+			if err := d.kudaAttendAt(stream, q1, ao1, st.dPos1, kLayer1, vLayer1, cache1.maxSeqLen, window, attnScale); err != nil {
+				return err
+			}
+		} else if attnQuantized {
 			if err := st.mod.LaunchTyped1D(stream, int(db2AttnDecodePosQ8F32), uint32(2*d.cfg.NumAttentionHeads), 256, []fastTypedArg{
 				fastPtrArg(q0), fastPtrArg(kLayer0), fastPtrArg(vLayer0), fastPtrArg(ao0),
 				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS), fastPtrArg(d.dPos),
@@ -2524,7 +2562,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 			if err := quantQ4B2(ao0, ao1, d.qDim); err != nil {
 				return err
 			}
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvQ4DP4A), hGrid, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvQ4DP4A, hGrid, 128, []fastTypedArg{
 				fastPtrArg(layer.wo.dataPtr), fastPtrArg(layer.wo.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 				fastPtrArg(st.dQXE1), fastPtrArg(st.dQXO1), fastPtrArg(st.dQXS1), fastPtrArg(st.dQXSum1),
@@ -2533,7 +2571,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 			}); err != nil {
 				return err
 			}
-			if err := st.mod.LaunchTyped1D(stream, int(db2AddRMSNormQ4F32), 2, 256, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2AddRMSNormQ4F32, 2, 256, []fastTypedArg{
 				fastPtrArg(x0), fastPtrArg(oo0), fastPtrArg(x1), fastPtrArg(oo1),
 				fastPtrArg(layer.norm2W), fastPtrArg(xn0), fastPtrArg(xn1),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
@@ -2548,7 +2586,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 					return err
 				}
 			}
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvQ8DP4A), hGrid, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvQ8DP4A, hGrid, 128, []fastTypedArg{
 				fastPtrArg(layer.wo.dataPtr), fastPtrArg(layer.wo.scalesPtr),
 				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 				fastPtrArg(st.dQX81), fastPtrArg(st.dQXS1),
@@ -2557,7 +2595,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 			}); err != nil {
 				return err
 			}
-			if err := st.mod.LaunchTyped1D(stream, int(db2AddRMSNormQ8F32), 2, 256, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2AddRMSNormQ8F32, 2, 256, []fastTypedArg{
 				fastPtrArg(x0), fastPtrArg(oo0), fastPtrArg(x1), fastPtrArg(oo1),
 				fastPtrArg(layer.norm2W), fastPtrArg(xn0), fastPtrArg(xn1),
 				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
@@ -2581,7 +2619,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 
 		// MLP
 		if useQ4DP4A {
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvGateUpQ4DP4A), mlpGrid, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvGateUpQ4DP4A, mlpGrid, 128, []fastTypedArg{
 				fastPtrArg(layer.wGate.dataPtr), fastPtrArg(layer.wGate.scalesPtr),
 				fastPtrArg(layer.wUp.dataPtr), fastPtrArg(layer.wUp.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
@@ -2594,7 +2632,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 			if err := quantQ4B2(g0, g1, inter); err != nil {
 				return err
 			}
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvQ4DP4A), hGrid, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvQ4DP4A, hGrid, 128, []fastTypedArg{
 				fastPtrArg(layer.wDown.dataPtr), fastPtrArg(layer.wDown.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 				fastPtrArg(st.dQXE1), fastPtrArg(st.dQXO1), fastPtrArg(st.dQXS1), fastPtrArg(st.dQXSum1),
@@ -2604,7 +2642,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 				return err
 			}
 		} else if useQ8DP4A {
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvGateUpQ8DP4A), mlpGrid, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvGateUpQ8DP4A, mlpGrid, 128, []fastTypedArg{
 				fastPtrArg(layer.wGate.dataPtr), fastPtrArg(layer.wGate.scalesPtr),
 				fastPtrArg(layer.wUp.dataPtr), fastPtrArg(layer.wUp.scalesPtr),
 				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
@@ -2617,7 +2655,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 			if err := quantQ8B2(g0, g1, inter); err != nil {
 				return err
 			}
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvQ8DP4A), hGrid, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvQ8DP4A, hGrid, 128, []fastTypedArg{
 				fastPtrArg(layer.wDown.dataPtr), fastPtrArg(layer.wDown.scalesPtr),
 				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 				fastPtrArg(st.dQX81), fastPtrArg(st.dQXS1),
@@ -2654,7 +2692,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 			dst0, dst1 = d.dLastNorm, st.dLastNorm1
 		}
 		if useQ4DP4A {
-			if err := st.mod.LaunchTyped1D(stream, int(db2AddRMSNormQ4F32), 2, 256, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2AddRMSNormQ4F32, 2, 256, []fastTypedArg{
 				fastPtrArg(x0), fastPtrArg(dn0), fastPtrArg(x1), fastPtrArg(dn1),
 				fastPtrArg(nextNorm), fastPtrArg(dst0), fastPtrArg(dst1),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
@@ -2664,7 +2702,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 				return err
 			}
 		} else if useQ8DP4A {
-			if err := st.mod.LaunchTyped1D(stream, int(db2AddRMSNormQ8F32), 2, 256, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2AddRMSNormQ8F32, 2, 256, []fastTypedArg{
 				fastPtrArg(x0), fastPtrArg(dn0), fastPtrArg(x1), fastPtrArg(dn1),
 				fastPtrArg(nextNorm), fastPtrArg(dst0), fastPtrArg(dst1),
 				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
@@ -2688,7 +2726,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 	if computeLogits {
 		if useQ4DP4A && lmHead.format == "q4" && lmHead.groupSize == 64 && (lmHead.dataPtr&15) == 0 && (lmHead.cols&63) == 0 {
 			gxL := uint32((outWidth + 7) / 8)
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvQ4DP4A), gxL, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvQ4DP4A, gxL, 128, []fastTypedArg{
 				fastPtrArg(lmHead.dataPtr), fastPtrArg(lmHead.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 				fastPtrArg(st.dQXE1), fastPtrArg(st.dQXO1), fastPtrArg(st.dQXS1), fastPtrArg(st.dQXSum1),
@@ -2699,7 +2737,7 @@ func (d *FastDecoderCUDA) ForwardEmbeddingsDual(
 			}
 		} else if useQ8DP4A && lmHead.format == "q8" && lmHead.groupSize == 64 && (lmHead.dataPtr&15) == 0 && (lmHead.cols&63) == 0 {
 			gxL := uint32((outWidth + 7) / 8)
-			if err := st.mod.LaunchTyped1D(stream, int(db2GemvQ8DP4A), gxL, 128, []fastTypedArg{
+			if err := d.launchDualDot(st, stream, db2GemvQ8DP4A, gxL, 128, []fastTypedArg{
 				fastPtrArg(lmHead.dataPtr), fastPtrArg(lmHead.scalesPtr),
 				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
 				fastPtrArg(st.dQX81), fastPtrArg(st.dQXS1),

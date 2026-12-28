@@ -4560,7 +4560,9 @@ type FastDecoderCUDA struct {
 	kudaQ8        *fastCustomModule
 	kudaTQ        *fastCustomModule
 	kudaTQEnabled bool
-	kudaSubmitted uint32
+	kudaQ4        *fastCustomModule
+	kudaRows      *fastCustomModule
+	kudaSubmitted uint64
 
 	embedTokens        fastDecoderWeightGPU
 	lmHead             fastDecoderWeightGPU
@@ -5072,6 +5074,10 @@ func (d *FastDecoderCUDA) Close() {
 	d.hLogits, d.hLogitsBytes = nil, 0
 	d.hHidden, d.hHiddenBytes = nil, 0
 
+	d.kudaQ4.Close()
+	d.kudaQ4 = nil
+	d.kudaRows.Close()
+	d.kudaRows = nil
 	d.kudaTQ.Close()
 	d.kudaTQ = nil
 	d.kudaTC.Close()
@@ -5283,6 +5289,9 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 		return fmt.Errorf("linearProject dim mismatch: weight [%d, %d], want [%d, %d]", w.rows, w.cols, outDim, inDim)
 	}
 	if t == 1 {
+		if d.kudaRows != nil && !d.canKudaQ4(w, x, bias, out) && !d.canKudaQ8(w, x) {
+			return d.kudaProject(stream, x, w, bias, out, t)
+		}
 		gx := uint32((outDim + 3) / 4)
 		switch w.format {
 		case "f32":
@@ -5356,6 +5365,9 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 		return err
 	}
 
+	if d.kudaRows != nil {
+		return d.kudaProject(stream, x, w, bias, out, t)
+	}
 	wF32Ptr := w.dataPtr
 	if w.format != "f32" {
 		needElems := outDim * inDim
@@ -6227,10 +6239,10 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 	noLoRA := len(d.activeLoRAs) == 0
 	qkvGrid2 := uint32((d.qDim + 2*d.kvDim + 7) / 8)
 	mlpGrid2 := uint32((inter + 7) / 8)
-	// Kuda consumes FP32 activations. Keep the fused normalization and
-	// activation quantization path paired with its DP4A consumers.
+	// Keep fused normalization and activation quantization paired
+	// with the DP4A projections for both graph backends.
 	useKudaAttention := d.kudaAttn != nil && cache.maxSeqLen > 0 && cache.maxSeqLen <= math.MaxInt32
-	useQ4DP4A := d.kudaOps == nil && noLoRA && d.dQXCap > 0 && hidden >= 1024 && (hidden&63) == 0 && (d.qDim&63) == 0 && (inter&63) == 0 &&
+	useQ4DP4A := noLoRA && d.dQXCap > 0 && hidden >= 1024 && (hidden&63) == 0 && (d.qDim&63) == 0 && (inter&63) == 0 &&
 		d.qDim >= 1024 && d.kvDim >= 1024 && inter >= 1024 &&
 		d.layers[0].wq.format == "q4" && d.layers[0].wq.groupSize == 64 &&
 		((d.layers[0].wq.dataPtr | d.layers[0].wk.dataPtr | d.layers[0].wv.dataPtr) & 15) == 0
@@ -6266,7 +6278,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 	}
 	quantQ4X := func(src uint64, cols int) error {
 		gx := uint32(((cols >> 6) + 3) / 4)
-		return d.mod.LaunchTyped1D(stream, int(dikQuantXQ464), gx, 128, []fastTypedArg{
+		return d.launchQ4(stream, dikQuantXQ464, gx, 128, []fastTypedArg{
 			fastPtrArg(src), fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 			fastIntArg(cols),
 		})
@@ -6302,7 +6314,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 		}
 		fusedQKV := false
 		if useQ4DP4A {
-			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQKVQ4DP4A), qkvGrid2, 128, []fastTypedArg{
+			if err := d.launchQ4(stream, dikGemvQKVQ4DP4A, qkvGrid2, 128, []fastTypedArg{
 				fastPtrArg(layer.wq.dataPtr), fastPtrArg(layer.wq.scalesPtr), fastPtrArg(layer.bq),
 				fastPtrArg(layer.wk.dataPtr), fastPtrArg(layer.wk.scalesPtr), fastPtrArg(layer.bk),
 				fastPtrArg(layer.wv.dataPtr), fastPtrArg(layer.wv.scalesPtr), fastPtrArg(layer.bv),
@@ -6325,7 +6337,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				return err
 			}
 			fusedQKV = true
-		} else if noLoRA && !d.canKudaQ4(layer.wq, d.dXNorm, layer.bq, d.dQ) &&
+		} else if noLoRA && (d.kudaRows == nil || d.canKudaQ8(layer.wq, d.dXNorm)) &&
 			(d.qDim&1) == 0 && (d.kvDim&1) == 0 && (hidden&15) == 0 && (d.dXNorm&15) == 0 &&
 			layer.wq.rows == d.qDim && layer.wk.rows == d.kvDim && layer.wv.rows == d.kvDim &&
 			layer.wq.cols == hidden && layer.wk.cols == hidden && layer.wv.cols == hidden &&
@@ -6468,7 +6480,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				return err
 			}
 			gxO := uint32((hidden + 3) / 4)
-			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ4DP4A), gxO, 128, []fastTypedArg{
+			if err := d.launchQ4(stream, dikGemvQ4DP4A, gxO, 128, []fastTypedArg{
 				fastPtrArg(layer.wo.dataPtr), fastPtrArg(layer.wo.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 				fastPtrArg(layer.bo), fastPtrArg(d.dOOut),
@@ -6503,7 +6515,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			}
 		}
 		if useQ4DP4A {
-			if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ4F32), 1, 256, []fastTypedArg{
+			if err := d.launchQ4(stream, dikAddRMSNormQ4F32, 1, 256, []fastTypedArg{
 				fastPtrArg(d.dX), fastPtrArg(d.dOOut), fastPtrArg(layer.norm2W), fastPtrArg(d.dXNorm),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 				fastIntArg(hidden), fastFloatArg(eps),
@@ -6532,14 +6544,14 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 		}
 
 		fusedMLP := false
-		if noLoRA && d.canKudaQ4(layer.wGate, d.dXNorm, 0, d.dGate) &&
+		if !useQ4DP4A && noLoRA && d.canKudaQ4(layer.wGate, d.dXNorm, 0, d.dGate) &&
 			layer.wUp.kudaQ4Weight() && layer.wGate.rows == layer.wUp.rows && layer.wGate.cols == layer.wUp.cols {
 			if err := d.kudaSwiGLU(stream, layer.wGate, layer.wUp); err != nil {
 				return err
 			}
 			fusedMLP = true
 		} else if useQ4DP4A {
-			if err := d.mod.LaunchTyped1D(stream, int(dikGemvGateUpSwiGLUQ4DP4A), mlpGrid2, 128, []fastTypedArg{
+			if err := d.launchQ4(stream, dikGemvGateUpSwiGLUQ4DP4A, mlpGrid2, 128, []fastTypedArg{
 				fastPtrArg(layer.wGate.dataPtr), fastPtrArg(layer.wGate.scalesPtr),
 				fastPtrArg(layer.wUp.dataPtr), fastPtrArg(layer.wUp.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
@@ -6558,7 +6570,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				return err
 			}
 			fusedMLP = true
-		} else if noLoRA && (hidden&15) == 0 && (d.dXNorm&15) == 0 &&
+		} else if noLoRA && (d.kudaRows == nil || d.canKudaQ8(layer.wGate, d.dXNorm)) && (hidden&15) == 0 && (d.dXNorm&15) == 0 &&
 			layer.wGate.rows == inter && layer.wUp.rows == inter &&
 			layer.wGate.cols == hidden && layer.wUp.cols == hidden &&
 			layer.wGate.format == layer.wUp.format && layer.wGate.groupSize == layer.wUp.groupSize &&
@@ -6619,7 +6631,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				return err
 			}
 			gxD := uint32((hidden + 3) / 4)
-			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ4DP4A), gxD, 128, []fastTypedArg{
+			if err := d.launchQ4(stream, dikGemvQ4DP4A, gxD, 128, []fastTypedArg{
 				fastPtrArg(layer.wDown.dataPtr), fastPtrArg(layer.wDown.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 				fastPtrArg(0), fastPtrArg(d.dDown),
@@ -6654,7 +6666,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 		if useQ4DP4A {
 			if l+1 < logical {
 				nextLayer := &d.layers[d.cfg.LogicalPhysicalLayer(l+1)]
-				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ4F32), 1, 256, []fastTypedArg{
+				if err := d.launchQ4(stream, dikAddRMSNormQ4F32, 1, 256, []fastTypedArg{
 					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(nextLayer.norm1W), fastPtrArg(d.dXNorm),
 					fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 					fastIntArg(hidden), fastFloatArg(eps),
@@ -6663,7 +6675,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 				}
 				fusedPrevAddNorm = true
 			} else {
-				if err := d.mod.LaunchTyped1D(stream, int(dikAddRMSNormQ4F32), 1, 256, []fastTypedArg{
+				if err := d.launchQ4(stream, dikAddRMSNormQ4F32, 1, 256, []fastTypedArg{
 					fastPtrArg(d.dX), fastPtrArg(d.dDown), fastPtrArg(d.finalNormW), fastPtrArg(d.dLastNorm),
 					fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 					fastIntArg(hidden), fastFloatArg(eps),
@@ -6720,7 +6732,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 		lmHead, outWidth := d.activeLMHeadLocked()
 		if useQ4DP4A && lmHead.format == "q4" && lmHead.groupSize == 64 && (lmHead.dataPtr&15) == 0 && (lmHead.cols&63) == 0 {
 			gxL := uint32((outWidth + 3) / 4)
-			if err := d.mod.LaunchTyped1D(stream, int(dikGemvQ4DP4A), gxL, 128, []fastTypedArg{
+			if err := d.launchQ4(stream, dikGemvQ4DP4A, gxL, 128, []fastTypedArg{
 				fastPtrArg(lmHead.dataPtr), fastPtrArg(lmHead.scalesPtr),
 				fastPtrArg(d.dQXE), fastPtrArg(d.dQXO), fastPtrArg(d.dQXS), fastPtrArg(d.dQXSum),
 				fastPtrArg(0), fastPtrArg(d.dLogits),
