@@ -137,6 +137,7 @@ func TestDecoderKudaProjections(t *testing.T) {
 	large := small
 	large.HiddenSize, large.IntermediateSize = 1024, 1536
 	large.NumAttentionHeads, large.NumKeyValueHeads, large.HeadDim = 8, 8, 128
+	const dp4a = 1<<kdQuant | 1<<kdNormQuant | 1<<kdDot | 1<<kdQKVDot | 1<<kdGateDot
 	for _, tc := range []struct {
 		name, format string
 		cfg          FastDecoderConfig
@@ -145,14 +146,20 @@ func TestDecoderKudaProjections(t *testing.T) {
 	}{
 		{"FP32", "f32", small, 17, kdTCF32, 0},
 		{"Q8FP32", "q8", small, 33, kdTCQ8, 1<<kdMV | 1<<kdMV4 | 1<<kdQKV | 1<<kdGateFP},
-		{"Q8DP4A", "q8", large, 385, kdTCQ8 + kdTCLarge, 1<<kdQuant | 1<<kdNormQuant | 1<<kdDot | 1<<kdQKVDot | 1<<kdGateDot},
+		{"Q8DP4A", "q8", large, 385, kdTCQ8 + kdTCLarge, dp4a},
+		{"Q8NoTensorCores", "q8", large, 17, -1, dp4a},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.entry < 0 {
+				t.Setenv("EOS_DEC_NO_TC_PREFILL", "1")
+			}
 			run := func(native bool) []float32 {
 				d := makeSyntheticDecoder(t, tc.cfg, tc.format, 64, 42)
 				defer d.Close()
-				if d.rt.ptr.major < 8 {
-					t.Skip("Tensor Core prefill requires SM 8.0 or newer")
+				// SM 7.5 supports Q8 graph decode without Tensor Core prefill.
+				useTC := tc.entry >= 0 && d.rt.ptr.major >= 8
+				if !useTC && tc.format == "f32" {
+					t.Skip("FP32 projection comparison requires SM 8.0 or newer")
 				}
 				if (d.kudaQ8 != nil) != (tc.format == "q8") {
 					t.Fatal("unexpected Q8 module selection")
@@ -186,11 +193,16 @@ func TestDecoderKudaProjections(t *testing.T) {
 					all = append(all, y...)
 				}
 				if native {
-					if d.b2tc == nil {
-						t.Fatal("missing native Tensor Core projection")
+					if (d.b2tc != nil) != useTC {
+						t.Fatalf("native Tensor Core projection, expected enabled=%v", useTC)
 					}
 				} else {
-					want := uint32(1)<<(kdTCBase+tc.entry) | tc.q8<<kdQ8Base | 1<<(kdOpsCount+kdAppend)
+					want := tc.q8<<kdQ8Base | 1<<(kdOpsCount+kdAppend)
+					if useTC {
+						want |= 1 << (kdTCBase + tc.entry)
+					} else if d.kudaSubmitted&((1<<kdTCCount-1)<<kdTCBase) != 0 {
+						t.Fatal("unexpected Kuda Tensor Core projection")
+					}
 					if d.b2tc != nil || d.kudaSubmitted&want != want {
 						t.Fatalf("Kuda submissions %b, need %b, CUDA projection fallback %v", d.kudaSubmitted, want, d.b2tc != nil)
 					}
