@@ -111,12 +111,13 @@ type expertSlot struct {
 }
 
 type routedQ4Cache struct {
-	readAhead bool
-	entries   map[expertKey]*list.Element
-	lru       list.List
-	free      []int32
-	ids       uint64  // Device array of slot indices in route order.
-	matvec    uintptr // eos_resident_expert_matvec in Q4 mode.
+	router2048 uintptr
+	readAhead  bool
+	entries    map[expertKey]*list.Element
+	lru        list.List
+	free       []int32
+	ids        uint64  // Device array of slot indices in route order.
+	matvec     uintptr // eos_resident_expert_matvec in Q4 mode.
 }
 
 func NewRoutedQ4(device, hidden, width, topK int) (*RoutedQ4, error) {
@@ -464,16 +465,21 @@ func (r *RoutedQ4) uploadPage(slot int32, page backend.Q4ExpertPage) error {
 	return nil
 }
 
+const maxQ4Reads = 4
+
+func (r *RoutedQ4) q4ReadLimit() int {
+	if !r.cache.readAhead {
+		return 1
+	}
+	return min(maxQ4Reads, max(1, (8<<20)/(r.gateBytes+r.downBytes)))
+}
+
 // Read a bounded window of distinct misses. Only the submitting thread
 // touches the LRU or CUDA. Keep the original route order for uploads,
 // eviction, and reporting the first error.
 func (r *RoutedQ4) readQ4Misses(pages []backend.Q4ExpertPage, read func(int, int) (backend.Q4ExpertPage, error)) error {
-	const maxReads = 4
-	limit := 1
-	if r.cache.readAhead {
-		limit = min(maxReads, max(1, (8<<20)/(r.gateBytes+r.downBytes)))
-	}
-	var pending [maxReads]*backend.Q4ExpertPage
+	limit := r.q4ReadLimit()
+	var pending [maxQ4Reads]*backend.Q4ExpertPage
 	// The caller has already identified the first miss.
 	pending[0] = &pages[0]
 	n := 1
@@ -491,7 +497,12 @@ next:
 		pending[n] = p
 		n++
 	}
-	var errs [maxReads]error
+	return r.readQ4Window(pending[:n], read)
+}
+
+func (r *RoutedQ4) readQ4Window(pending []*backend.Q4ExpertPage, read func(int, int) (backend.Q4ExpertPage, error)) error {
+	n := len(pending)
+	var errs [maxQ4Reads]error
 	load := func(i int) {
 		p := pending[i]
 		page, err := read(p.Layer, p.Expert)
@@ -647,7 +658,11 @@ func (r *RoutedQ4) reduceExperts(count int) error {
 }
 
 func (r *RoutedQ4) reduceExpertsWithBias(count int, bias uint64) error {
-	partial, coeff, out, hidden, n := r.partial, r.coef, r.out, int32(r.hidden), int32(count)
+	return r.sumExpertRows(r.partial, r.coef, r.out, bias, count)
+}
+
+func (r *RoutedQ4) sumExpertRows(partial, coeff, out, bias uint64, count int) error {
+	hidden, n := int32(r.hidden), int32(count)
 	blocks, threads := (r.hidden+127)/128, 128
 	fn := r.reduce
 	// The native fallback also uses one thread per channel on unaligned
