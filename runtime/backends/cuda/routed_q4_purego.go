@@ -111,11 +111,12 @@ type expertSlot struct {
 }
 
 type routedQ4Cache struct {
-	entries map[expertKey]*list.Element
-	lru     list.List
-	free    []int32
-	ids     uint64  // Device array of slot indices in route order.
-	matvec  uintptr // eos_resident_expert_matvec in Q4 mode.
+	readAhead bool
+	entries   map[expertKey]*list.Element
+	lru       list.List
+	free      []int32
+	ids       uint64  // Device array of slot indices in route order.
+	matvec    uintptr // eos_resident_expert_matvec in Q4 mode.
 }
 
 func NewRoutedQ4(device, hidden, width, topK int) (*RoutedQ4, error) {
@@ -463,6 +464,59 @@ func (r *RoutedQ4) uploadPage(slot int32, page backend.Q4ExpertPage) error {
 	return nil
 }
 
+// Read a bounded window of distinct misses. Only the submitting thread
+// touches the LRU or CUDA. Keep the original route order for uploads,
+// eviction, and reporting the first error.
+func (r *RoutedQ4) readQ4Misses(pages []backend.Q4ExpertPage, read func(int, int) (backend.Q4ExpertPage, error)) error {
+	const maxReads = 4
+	limit := 1
+	if r.cache.readAhead {
+		limit = min(maxReads, max(1, (8<<20)/(r.gateBytes+r.downBytes)))
+	}
+	var pending [maxReads]*backend.Q4ExpertPage
+	// The caller has already identified the first miss.
+	pending[0] = &pages[0]
+	n := 1
+next:
+	for i := 1; i < len(pages) && n < limit; i++ {
+		p := &pages[i]
+		if r.cache.entries[expertKey{p.Layer, p.Expert}] != nil {
+			continue
+		}
+		for _, prev := range pending[:n] {
+			if prev.Layer == p.Layer && prev.Expert == p.Expert {
+				continue next
+			}
+		}
+		pending[n] = p
+		n++
+	}
+	var errs [maxReads]error
+	load := func(i int) {
+		p := pending[i]
+		page, err := read(p.Layer, p.Expert)
+		if err != nil {
+			errs[i] = fmt.Errorf("read Q4 layer %d expert %d: %w", p.Layer, p.Expert, err)
+		} else if len(page.GateUp) != r.gateBytes || len(page.Down) != r.downBytes {
+			errs[i] = fmt.Errorf("invalid Q4 page size at layer %d expert %d", p.Layer, p.Expert)
+		} else {
+			p.GateUp, p.Down = page.GateUp, page.Down
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 1; i < n; i++ {
+		wg.Go(func() { load(i) })
+	}
+	load(0)
+	wg.Wait()
+	for _, err := range errs[:n] {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *RoutedQ4) preparePages(pages []backend.Q4ExpertPage, read func(int, int) (backend.Q4ExpertPage, error)) error {
 	c := r.cache
 	if c == nil {
@@ -491,14 +545,14 @@ func (r *RoutedQ4) preparePages(pages []backend.Q4ExpertPage, read func(int, int
 			continue
 		}
 		if read != nil {
-			var err error
-			page, err = read(key.layer, key.expert)
-			if err != nil {
-				return fmt.Errorf("read Q4 layer %d expert %d: %w", key.layer, key.expert, err)
+			if page.GateUp == nil {
+				if err := r.readQ4Misses(pages[i:], read); err != nil {
+					return err
+				}
+				page = pages[i]
 			}
-			if len(page.GateUp) != r.gateBytes || len(page.Down) != r.downBytes {
-				return fmt.Errorf("invalid Q4 page size at layer %d expert %d", key.layer, key.expert)
-			}
+			// Drop the staging references before starting the next window.
+			pages[i].GateUp, pages[i].Down = nil, nil
 		}
 		r.stats.CacheMisses++
 		var slot int32

@@ -262,6 +262,8 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		if err != nil {
 			return eos.RecurrentMoEServerModel{}, err
 		}
+		// The immutable disk reader opens independent files for every page.
+		resident.EnablePagedQ4ReadAhead()
 		stats := resident.Stats()
 		fmt.Fprintf(os.Stderr, "Paging %d bytes of Q4 experts through %d CUDA slots (%d bytes)\n", size, stats.CacheSlots, stats.CacheBytes)
 		moe.Resident = resident
