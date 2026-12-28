@@ -67,6 +67,7 @@ type RoutedQ4 struct {
 	d                           routedQ4Driver
 	lib, ctx, module            uintptr
 	kuda                        kudaLooped
+	nedoKudaModule              uintptr
 	selection                   kudaSelection
 	routes                      kudaRoutes
 	transpose                   kudaTranspose
@@ -636,6 +637,10 @@ func (r *RoutedQ4) Close() error {
 		if r.selection.module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda selection module", r.d.unload(r.selection.module)))
 			r.selection = kudaSelection{}
+		}
+		if r.nedoKudaModule != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda NeDO module", r.d.unload(r.nedoKudaModule)))
+			r.nedoKudaModule = 0
 		}
 		if r.kuda.module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda looped module", r.d.unload(r.kuda.module)))

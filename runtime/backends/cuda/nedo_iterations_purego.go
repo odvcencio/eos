@@ -89,7 +89,7 @@ func (g *NeDOSolver) recordIterations(data uint64, indices uint64, elastic func(
 		{"nedo_correction", &correction},
 		{"nedo_history", &history},
 	} {
-		if err := routedCUDAError(fn.name, r.d.function(fn.ptr, r.module, fn.name)); err != nil {
+		if err := r.nedoKernel(fn.ptr, fn.name); err != nil {
 			return err
 		}
 	}
