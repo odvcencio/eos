@@ -231,6 +231,40 @@ You can resume an existing checkpoint with the switch on or off.
 To compare 20 training steps on a small synthetic model, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMoEKudaTrainingCUDA$' ./cmd/eos`.
 
+With 32 to 256 experts, `EOS_KUDA=1` also runs the
+[router](runtime/backends/cuda/kuda/routes.kd) in one CUDA warp. It
+selects up to 32 experts by sigmoid or softmax score plus bias, then
+normalizes the original scores. `EOS_KUDA=all` also enables this path
+below 32 experts. Larger routers keep the existing CUDA kernel.
+Check `kuda_router` in `vram_stats.stats` or the training JSON.
+Approximate exponentials can affect close rankings across devices.
+
+To time a router that selects eight of 128 experts, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDARouter$' -benchtime=128x ./runtime/backends/cuda`.
+
+For resident Q4 experts, `EOS_KUDA=1` uses the router's device IDs to
+compute the gate and up projections together. Each warp applies SwiGLU
+before storing its output. This saves a launch and avoids storing
+and rereading the two projection results. Check `kuda_expert_gate` in
+`vram_stats.stats`. `EOS_KUDA=all` also tries the indexed down projection
+(`kuda_expert_down`). Softcapped activations, rotated TQ3 weights, layers
+using the hot expert cache and the backward pass keep their existing paths.
+
+To compare the three paths on a synthetic layer with 3,584 input channels
+and four active experts of width 1,024, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAExpertProjections$' -benchtime=64x ./runtime/backends/cuda`.
+The benchmark reports direct launches and CUDA Graph replay separately.
+
+For Q4 vocabulary and attention gradients, `EOS_KUDA=1` also loads the
+[transpose kernel](runtime/backends/cuda/kuda/transpose.kd) on first use.
+Check `kuda_q4_transpose` in the training JSON. Through 256 input values,
+the kernel follows the native four-way summation order. Larger products
+use parallel reductions that can change rounding and checkpoint bytes.
+Split reductions reuse a 2 MiB buffer and sum partial results in a fixed
+order. Eligible Tensor Core batches keep their existing path.
+To compare native and Kuda launches with weights on the GPU, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAQ4Transpose$' -benchtime=32x ./runtime/backends/cuda`.
+
 With `EOS_KUDA=1`, resetting the model between requests batches the writes
 that clear convolution history, token counters and cached positions.
 Check `kuda_reset` in the CUDA executor statistics.
@@ -250,6 +284,25 @@ own buffer. The CUDA executor reports `kuda_checkpoint` and `kuda_counters`
 when it submits these kernels. To time restore alone and save plus restore,
 run `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDACheckpoint$' ./runtime/backends/cuda`.
 
+For speculative verification, `EOS_KUDA=1` shares Q4 vocabulary weights
+across up to four draft positions per warp when the vocabulary has at
+least 16,384 rows. Eligible batches of eight still use Tensor Cores first.
+Check `kuda_verify_q4` in the CUDA executor statistics to see whether
+the shared projection ran. `EOS_KUDA=all` also tries it on smaller vocabularies.
+To compare it with the native scalar path, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAVerifyQ4$' ./runtime/backends/cuda`.
+
+After projection, `EOS_KUDA=1` selects the highest-scoring
+token for each draft position in a batch. The verifier applies the vocabulary
+adapter and softcap before selection. Equal scores keep the first token.
+The verifier loads its own [selection kernels](runtime/backends/cuda/kuda/selection.kd)
+on first use. Vocabularies larger than 16,384 tokens use two launches and
+4 KiB of scratch for up to eight draft positions. Check `kuda_verify_argmax`
+in the CUDA executor statistics. Use `EOS_KUDA=all` to try the same kernels
+for single-token greedy decoding, reported as `kuda_argmax`.
+To compare verify and rewind with per-row and batched selection, run
+`EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDAVerifyArgmax$' ./runtime/backends/cuda`.
+
 `EOS_KUDA=all` also enables individual aligned Q4 and float32 matrix-vector
 products (`kuda_q4_matvec` and `kuda_f32_matvec`) and weighted RMS normalization
 (`kuda_rms`). Individual launches can be slower on some shapes. The kernels
@@ -257,13 +310,13 @@ use parallel sums with `@fastmath`, so compare token IDs
 as well as timing. Unsupported layouts use the existing kernels. The device
 workspace reads the switch when it opens. Leave it unset to use the defaults.
 
-The Go binary embeds the [Kuda kernels](runtime/backends/cuda/kuda/looped.kd) as
-compressed PTX. Normal builds need no Kuda compiler or CUDA toolkit. To rebuild
-the module and its manifest entry on Linux, run
+The Go binary embeds the selection, transpose and [model kernels](runtime/backends/cuda/kuda/looped.kd)
+as compressed PTX. Normal builds need no Kuda compiler or CUDA toolkit. To rebuild
+all modules and their manifest entries on Linux, run
 `CGO_ENABLED=0 go generate -run 'kuda/generate.go' ./runtime/backends/cuda`.
 The generator uses a pinned compiler through `go run`. Before replacing any
-embedded files, it builds a pure Go package from the same source and checks
-convolution history, projections, normalization, AdamW and word transfers.
+embedded files, it builds pure Go packages from the same sources and checks
+selection, convolution history, projections, gradients, normalization, AdamW and word transfers.
 To run those checks and verify the embedded files on a CPU, use
 `(cd runtime/backends/cuda && CGO_ENABLED=0 go run kuda/generate.go -check)`.
 On a CUDA machine,

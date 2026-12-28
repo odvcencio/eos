@@ -73,8 +73,8 @@ func testLoopedCUDAVerifyBlock(t *testing.T, kuda bool) {
 				if err != nil || rewind == nil {
 					t.Fatalf("verify block at %d failed or unavailable: %v", seq.pos, err)
 				}
-				if m.Stats().KudaCheckpoint != kuda {
-					t.Fatalf("unexpected verifier backup path at %d", seq.pos)
+				if stats := m.Stats(); stats.KudaCheckpoint != kuda || stats.KudaVerifyArgmax != kuda || stats.KudaArgmax {
+					t.Fatalf("unexpected verifier path at %d, stats %+v", seq.pos, stats)
 				}
 				if !slices.Equal(want, got) || !bytes.Equal(final, snapshot()) {
 					t.Fatalf("block at %d changed state or choices: got %v, want %v", seq.pos, got, want)

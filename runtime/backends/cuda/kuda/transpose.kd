@@ -1,0 +1,18 @@
+pkg transpose
+
+@fastmath
+@export("eos_q4_transpose")
+func q4_transpose(packed: []u32, scales: []f32, x: []f32, out: []mut f32) {
+    par for row in 0..out.len {
+        var sum: f32 = 0.0f32
+        for j in 0..x.len {
+            let i = j * out.len + row
+            let q = packed[i / 8]
+            let shift = ((i % 8) as u32) * 4u32
+            let v = (((q >> shift) & 15u32) as f32) - 8.0f32
+            let xs = x[j] * scales[i / 64]
+            sum = sum + v * xs
+        }
+        out[row] = sum
+    }
+}

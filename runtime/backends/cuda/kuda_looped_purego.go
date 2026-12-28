@@ -16,16 +16,17 @@ var kudaLoopedPTX []byte
 // The workspace owns one module, shared by training and inference. Resolve
 // functions before graph capture so replay never depends on a lazy lookup.
 type kudaLooped struct {
-	kv                            kudaKVKernels
-	enabled                       bool
-	module                        uintptr
-	sconv2, sconv4, adamW         uintptr
-	q4Group, q4, f32Group, f32    uintptr
-	rms4Group, rms4               uintptr
-	copyGroup, fillGroup, advance uintptr
-	biasGroup                     uintptr
-	loraInput, loraOutput         uintptr
-	standalone                    bool
+	kv                                  kudaKVKernels
+	enabled                             bool
+	module                              uintptr
+	sconv2, sconv4, adamW               uintptr
+	q4Group, q4, q4Batch, f32Group, f32 uintptr
+	q4Gate, q4Indexed                   uintptr
+	rms4Group, rms4                     uintptr
+	copyGroup, fillGroup, advance       uintptr
+	biasGroup                           uintptr
+	loraInput, loraOutput               uintptr
+	standalone                          bool
 }
 
 // Callers hold r.mu with the workspace's CUDA context current.
@@ -46,6 +47,9 @@ func (r *RoutedQ4) loadKudaLooped() error {
 		{"eos_adamw", &k.adamW},
 		{"eos_q4_matvec_grouped", &k.q4Group},
 		{"eos_q4_matvec", &k.q4},
+		{"eos_q4_matvec_batch", &k.q4Batch},
+		{"eos_q4_gate_indexed", &k.q4Gate},
+		{"eos_q4_matvec_indexed", &k.q4Indexed},
 		{"eos_f32_matvec_grouped", &k.f32Group},
 		{"eos_f32_matvec", &k.f32},
 		{"eos_rms4_grouped", &k.rms4Group},
@@ -117,10 +121,5 @@ func (m *ResidentExperts) adamWKernelLocked() (*loopedTrainDevice, uintptr, erro
 	if err := r.loadKudaLooped(); err != nil {
 		return nil, 0, err
 	}
-	td := m.loopedTrainDevice()
-	if td == nil {
-		td = &loopedTrainDevice{}
-		setLoopedTrainDevice(m, td)
-	}
-	return td, r.kuda.adamW, nil
+	return m.loopedTrainBuffersLocked(), r.kuda.adamW, nil
 }

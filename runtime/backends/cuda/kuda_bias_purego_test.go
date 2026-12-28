@@ -187,3 +187,89 @@ func BenchmarkKudaCUDARouterSwitch(b *testing.B) {
 		})
 	}
 }
+
+// The router graph captures the address of the effective bias. It must
+// observe adapter changes without capturing adapter-owned pointers.
+func TestKudaCUDARouterBiasReplay(t *testing.T) {
+	const width = 65
+	ld := kudaRouterFixture(t, width, 1)
+	m := ld.model
+	r := m.r
+	g := r.decodeGraphs
+	inContext := func(fn func() error) {
+		t.Helper()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if err := r.withContext(fn); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	layer := &ld.layers[0]
+	layer.routerBiasHost = make([]float32, width)
+	layer.routerBiasHost[3] = 1
+	var exec uintptr
+	inContext(func() (err error) {
+		layer.routerBiasEff, err = ld.uploadF32Slice(layer.routerBiasHost)
+		if err != nil {
+			return err
+		}
+		if err = ld.uploadF32(ld.routerBuf, make([]float32, width)); err != nil {
+			return err
+		}
+		exec, err = g.capture(r, func() error {
+			return ld.launchBiasedTopK(ld.routerBuf, layer.routerBiasEff)
+		})
+		return err
+	})
+	defer inContext(func() error { return g.release(exec) })
+
+	adapter := func(id int) backend.MoELoRAHandle {
+		t.Helper()
+		delta := make([]float32, width)
+		delta[id] = 2
+		h, err := m.LoadLoopedLoRA(backend.MoELoRAWeights{Projections: []backend.MoELoRAProjection{{
+			Target: backend.MoETargetRouterBias, Layer: 0, OutDim: width, DType: "bias", BiasDelta: delta,
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	a, b := adapter(32), adapter(64)
+	defer a.Release()
+	defer b.Release()
+	check := func(want uint32) {
+		t.Helper()
+		var id uint32
+		inContext(func() error {
+			if err := routedCUDAError("replay router", g.launch(exec, g.stream)); err != nil {
+				return err
+			}
+			if err := routedCUDAError("wait for router", r.d.streamSync(g.stream)); err != nil {
+				return err
+			}
+			return routedCUDAError("read expert ID", r.d.download(unsafe.Pointer(&id), m.ids, 4))
+		})
+		if id != want {
+			t.Fatalf("replayed expert ID %d, want %d", id, want)
+		}
+	}
+	check(3)
+	for _, step := range []struct {
+		handle backend.MoELoRAHandle
+		want   uint32
+	}{{a, 32}, {b, 64}, {nil, 3}, {a, 32}} {
+		if err := m.SetActiveLoopedLoRA(step.handle); err != nil {
+			t.Fatal(err)
+		}
+		check(step.want)
+	}
+	if err := a.Release(); err != nil {
+		t.Fatal(err)
+	}
+	check(3)
+	if stats := r.Stats(); !stats.KudaRouter || !stats.KudaRouterBias {
+		t.Fatal("expected both Kuda router kernels")
+	}
+}
