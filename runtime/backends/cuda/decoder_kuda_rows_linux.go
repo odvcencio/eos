@@ -17,16 +17,20 @@ var kudaRowsPTX []byte
 const (
 	kdQ4Base   = kdTQBase + kdTQCount
 	kdQ4Multi  = kdMV + 1
-	kdRowsBase = kdQ4Base + kdQ4Multi + 1
+	kdQ4Narrow = kdQ4Multi + 1
+	kdRowsBase = kdQ4Base + kdQ4Narrow + 1
 	kdRowsQ4   = 0
 	kdRowsQ8   = 3
 	kdRowsF32  = 6
 )
 
-// Match the wide CUDA FP32 reduction before a KV quantization boundary.
-// The two paths group scales per 32 input columns, even for odd row counts.
+// Match CUDA's choice of 8 or 32 columns per lane before quantizing KV.
 func (d *FastDecoderCUDA) canKudaQ4Wide(w fastDecoderWeightGPU, x, bias, out uint64) bool {
-	return d.kudaQ4 != nil && w.kudaQ4Weight() && w.rows >= 1024 &&
+	return w.rows >= 1024 && d.canKudaQ4FP32(w, x, bias, out)
+}
+
+func (d *FastDecoderCUDA) canKudaQ4FP32(w fastDecoderWeightGPU, x, bias, out uint64) bool {
+	return d.kudaQ4 != nil && w.kudaQ4Weight() &&
 		x != 0 && out != 0 && (x|w.dataPtr)&15 == 0 && (bias|out)&3 == 0
 }
 

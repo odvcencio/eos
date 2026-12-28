@@ -254,11 +254,12 @@ Use `EOS_KUDA=turboquant` to switch only these cache kernels and keep
 CUDA projections.
 
 For single-token TurboQuant decode with FP32 activations, aligned Q4
-projections with 64-value groups and at least 1,024 rows follow CUDA's
-accumulation order. Each lane adds four eight-value dot products before
-scaling the sum. With no active adapters, Kuda can launch query, key and value
-together, and gate and up together. Each projection in a group must
-meet the same requirements. Otherwise Eos runs them separately.
+projections with 64-value groups follow CUDA's accumulation order.
+Each lane handles eight columns for projections with fewer than 1,024
+rows. For larger projections it adds four eight-value dot products
+before scaling the sum. With no active adapters, Kuda can launch query,
+key and value together, and gate and up together. Each projection in a
+group needs at least 1,024 rows. Otherwise Eos runs them separately.
 
 Compare against the same cache precision. Small
 projection differences can change which codes a compressed cache stores
