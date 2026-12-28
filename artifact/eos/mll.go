@@ -331,7 +331,7 @@ func OpenMLLMetadataFile(path string) (MLLMetadata, error) {
 	if err != nil {
 		return MLLMetadata{}, err
 	}
-	body, err := index.ReadSection(MLLTagXMTA)
+	body, err := index.ReadVerifiedSection(MLLTagXMTA)
 	if err != nil {
 		return MLLMetadata{}, fmt.Errorf("read MLL metadata section: %w", err)
 	}
