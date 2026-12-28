@@ -59,8 +59,89 @@ func (m *ResidentExperts) launchKudaTQ3(fn uintptr, bank, input, out, ids uint64
 	return nil
 }
 
-// The backward pass calls enqueueRouted directly. It needs both projections
-// in gateOut to differentiate SwiGLU. Forward only needs the activation.
+// The gate and up rows share an input. Preserve both raw projections when
+// training needs gateOut, or when the activation uses a softcap.
+func (m *ResidentExperts) enqueueKudaQ4(banks [2]uint64, input uint64, count int, h *hotExperts, layer int, keepGate bool) (bool, error) {
+	r := m.r
+	if !r.kuda.standalone || m.kudaQ4 == 0 || m.tq3 != 0 || m.numExperts <= 0 || m.numExperts > 65536 ||
+		count <= 0 || count > r.topK || count > 65535 || m.ids == 0 || m.ids%4 != 0 ||
+		r.width <= 0 || r.width > math.MaxInt32/2 || r.hidden <= 0 || r.hidden > math.MaxInt32 ||
+		(2*r.width) > math.MaxInt32/count || r.hidden > math.MaxInt32/count {
+		return false, nil
+	}
+	const (
+		signedSlots uint32 = 1
+		swiglu      uint32 = 2
+	)
+	ids := [2]uint64{m.ids, m.ids}
+	limit := [2]uint32{uint32(m.numExperts), uint32(m.numExperts)}
+	var modes [2]uint32
+	if h != nil {
+		if h.slots < int32(count) || int(h.slots) > m.numExperts || h.routes == 0 || h.routes%4 != 0 {
+			return false, nil
+		}
+		for col, cache := range h.layers[layer].banks {
+			if cache != 0 {
+				banks[col], ids[col], limit[col], modes[col] = cache, h.routes, uint32(h.slots), signedSlots
+			}
+		}
+	}
+	gateOut := r.gateOut
+	if !keepGate && r.gateSoftcap == 0 && r.upSoftcap == 0 {
+		modes[0] |= swiglu
+		gateOut = r.activated
+	}
+	// Validate both matrices before submitting either projection.
+	if _, ok := m.kudaBank(banks[0], input, gateOut, 2*r.width, r.hidden, m.gateBytes); !ok {
+		return false, nil
+	}
+	if _, ok := m.kudaBank(banks[1], r.activated, r.partial, r.hidden, r.width, m.downBytes); !ok {
+		return false, nil
+	}
+	project := func(col int, x, out uint64, rows, cols, pitch, step int) error {
+		if modes[col]&signedSlots != 0 {
+			if err := routedCUDAError("wait for Kuda Q4 hot bank", h.driver.waitEvent(r.launchStream, h.done[col], 0)); err != nil {
+				return err
+			}
+		}
+		nr, nc, bytes, stride := uint32(rows), uint32(cols), uint32(pitch), uint32(step)
+		// Uncached host memory favors aligned vector reads over PCIe.
+		// A hot bank has already been copied to device memory.
+		fn := m.kudaQ4
+		mapped := h == nil && len(m.uvaBanks) != 0 && m.uvaBanks[layer][col] &&
+			m.kudaQ4Mapped != 0 && cols%2048 == 0 && banks[col]%16 == 0 && pitch%16 == 0
+		if mapped {
+			fn = m.kudaQ4Mapped
+		}
+		if err := r.gpuLaunch(fn, (rows+7)/8, count, 128,
+			unsafe.Pointer(&banks[col]), unsafe.Pointer(&x), unsafe.Pointer(&out), unsafe.Pointer(&ids[col]),
+			unsafe.Pointer(&nr), unsafe.Pointer(&nc), unsafe.Pointer(&bytes), unsafe.Pointer(&stride),
+			unsafe.Pointer(&limit[col]), unsafe.Pointer(&modes[col])); err != nil {
+			return err
+		}
+		if modes[col]&signedSlots != 0 {
+			r.stats.KudaQ4Cached = true
+		} else if mapped {
+			r.stats.KudaQ4Mapped = true
+		}
+		return nil
+	}
+	if err := project(0, input, gateOut, 2*r.width, r.hidden, m.gateBytes, 0); err != nil {
+		return true, err
+	}
+	if modes[0]&swiglu != 0 {
+		r.stats.KudaExpertGate = true
+	} else if err := r.activate(count); err != nil {
+		return true, err
+	}
+	if err := project(1, r.activated, r.partial, r.hidden, r.width, m.downBytes, r.width); err != nil {
+		return true, err
+	}
+	r.stats.KudaExpertDown = true
+	return true, nil
+}
+
+// The looped forward pass only needs the activation.
 func (m *ResidentExperts) enqueueLoopedExperts(layer int, input uint64, count int) error {
 	r := m.r
 	if r.kuda.q4Gate == 0 || m.tq3 != 0 || r.gateSoftcap != 0 || r.upSoftcap != 0 ||

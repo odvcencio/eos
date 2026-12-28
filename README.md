@@ -405,9 +405,20 @@ count to compare CUDA at the same memory budget.
   per layer. Larger caches retain the CUDA planner.
 - `kuda_hot_fill` records the Kuda page copy kernel for Q4 and TQ3. Use
   `cache_hits`, `cache_misses` and `expert_bytes_uploaded` to measure reuse.
-- `kuda_tq3_cached` records a single eligible TQ3 projection over both
-  hits and misses after its cache bank is ready. Q4 and incompatible
-  TQ3 layouts retain separate CUDA projections for hits and misses.
+- `kuda_q4_cached` and `kuda_tq3_cached` record a single eligible
+  projection over hits and misses after its bank is ready. Unsupported
+  layouts keep separate CUDA projections for hits and misses.
+
+For group-64 Q4 experts, `EOS_KUDA=all` pairs rows that share the same
+input. It uses the router's IDs for direct banks and signed slot IDs for
+cached banks. Forward decode applies SwiGLU in the gate/up kernel and
+writes only the activation. Check `kuda_expert_gate` and `kuda_expert_down`.
+Softcapped activations and the backward pass keep the two raw projections.
+For uncached host-mapped banks with a multiple of 2,048 columns and
+16-byte alignment, `kuda_q4_mapped` records vector reads through shared
+memory. Narrow rows and banks in VRAM use the direct paired kernel.
+At 2,048 × 512 each Q4 down page takes 576 KiB. Sixteen slots require
+9 MiB per mapped down bank, plus metadata.
 
 For Max, `EOS_KUDA=all` also enables 128-channel input rotation and fused
 SwiGLU plus rotation. Softcapped activations retain the CUDA implementation.
@@ -512,13 +523,13 @@ Approximate exponentials can affect close rankings across devices.
 To time a router that selects eight of 128 experts, run
 `EOS_TEST_LOOPED_MOE_CUDA=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkKudaCUDARouter$' -benchtime=128x ./runtime/backends/cuda`.
 
-For resident Q4 experts, `EOS_KUDA=1` uses the router's device IDs to
+For looped resident Q4 experts, `EOS_KUDA=1` uses the router's device IDs to
 compute the gate and up projections together. Each warp applies SwiGLU
 before storing its output. This saves a launch and avoids storing
 and rereading the two projection results. Check `kuda_expert_gate` in
 `vram_stats.stats`. `EOS_KUDA=all` also tries the indexed down projection
-(`kuda_expert_down`). Softcapped activations, rotated TQ3 weights, layers
-using the hot expert cache and the backward pass keep their existing paths.
+(`kuda_expert_down`). The paired Q4 kernel described above handles eligible
+hot caches under `EOS_KUDA=all`. Rotated TQ3 weights use their own kernels.
 
 To compare the three paths on a synthetic layer with 3,584 input channels
 and four active experts of width 1,024, run
@@ -584,8 +595,13 @@ The Go binary embeds the selection, transpose and [model kernels](runtime/backen
 as compressed PTX. Normal builds need no Kuda compiler or CUDA toolkit. To rebuild
 all modules and their manifest entries on Linux, run
 `CGO_ENABLED=0 go generate -run 'kuda/generate.go' ./runtime/backends/cuda`.
-The generator uses a pinned compiler through `go run`. Before replacing any
-embedded files, it builds pure Go packages from the same sources and checks
+The generator pins the standalone KudaScript sources separately from the
+compiler used through `go run`. To compile those standalone generators with
+a self-hosted Kuda binary and compare their output, run
+`(cd runtime/backends/cuda && go run kuda/generate.go -native-kuda kuda -check)`.
+Omit `-check` to regenerate the files. Both modes still use the pinned
+compiler for the local model kernels and CPU checks. Before replacing any
+embedded files, Eos builds pure Go packages from the local sources and checks
 selection, convolution history, projections, gradients, normalization, AdamW and word transfers.
 To run those checks and verify the embedded files on a CPU, use
 `(cd runtime/backends/cuda && CGO_ENABLED=0 go run kuda/generate.go -check)`.
