@@ -20,7 +20,10 @@ import (
 
 const (
 	// The standalone generators continue to ship after the Go CLI was retired.
-	kudaVersion     = "v0.16.1-0.20261229014704-ab252bb0b837"
+	kudaVersion = "v0.16.1-0.20261229014704-ab252bb0b837"
+	// Pin decode separately. Updating the readout generator would also
+	// change the expert projection images, which have their own tests.
+	decodeVersion   = "v0.17.1-0.20261229074340-ebb98ecb93ea"
 	compilerVersion = "v0.15.2-0.20261228111156-69635112a556"
 	compiler        = "github.com/odvcencio/kuda/cmd/kuda@" + compilerVersion
 	manifest        = "ptx_manifest.json"
@@ -133,8 +136,8 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 
 // Only regeneration downloads Kuda. Check the digest of each standalone
 // program before compiling it and embed only the resulting PTX.
-func kudaSourceDir() (string, error) {
-	const module = "github.com/odvcencio/kuda@" + kudaVersion
+func kudaSourceDir(version string) (string, error) {
+	module := "github.com/odvcencio/kuda@" + version
 	cmd := exec.Command("go", "mod", "download", "-json", module)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stderr = os.Stderr
@@ -157,7 +160,13 @@ type generators struct {
 }
 
 func (g generators) buildAttention() ([]byte, error) {
-	decode, err := g.emitPTX("decode", "a4e486c25c504da0ffa54f23cd017a499223f0ceeac91973f6f67a378163d451", "both")
+	decodeGen := g
+	var err error
+	decodeGen.dir, err = kudaSourceDir(decodeVersion)
+	if err != nil {
+		return nil, err
+	}
+	decode, err := decodeGen.emitPTX("decode", "84bfd9fd931f2798c94f7708287985646137b5f181baefe09cb317de8efc075f", "both")
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +285,7 @@ func generate(check bool) error {
 	}
 	in := generatedFile{recipe, code}
 	inputs = append(inputs, in)
-	dir, err := kudaSourceDir()
+	dir, err := kudaSourceDir(kudaVersion)
 	if err != nil {
 		return err
 	}
