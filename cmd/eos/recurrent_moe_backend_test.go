@@ -189,12 +189,16 @@ func TestServeRecurrentMoEPagedQ4(t *testing.T) {
 	if _, err := captureRunOutputAndError(t, args); err == nil || !strings.Contains(err.Error(), "paged Q4 does not support") {
 		t.Fatalf("expected paged Q4 UVA validation, got %v", err)
 	}
+	args = append(base, "--recurrent-moe-max-batch", "2", "--recurrent-moe-kv-format", "q4", "--recurrent-moe-expert-uva-banks", "1")
+	if _, err := captureRunOutputAndError(t, args); err == nil || !strings.Contains(err.Error(), "paged Q4 does not support") {
+		t.Fatalf("explicit paged Q4 batch should reach UVA validation, got %v", err)
+	}
 	for _, tc := range []struct{ flag, value, want string }{
 		{"--recurrent-moe-q4-cache-mib", "-1", "nonnegative MiB"},
 		{"--recurrent-moe-q4-cache-mib", "8796093022208", "nonnegative MiB"},
 		{"--recurrent-moe-profile", "auto", "paged Q4 requires"},
 		{"--recurrent-moe-expert-storage", "gpu", "paged Q4 requires"},
-		{"--recurrent-moe-max-batch", "2", "serial decode"},
+		{"--recurrent-moe-max-batch", "17", "between 0 and 16"},
 		{"--recurrent-moe-expert-uva-banks", "1", "paged Q4 does not support"},
 		{"--recurrent-moe-dense-format", "q8", "paged Q4 requires"},
 		{"--lm-backend", "cpu", "paged Q4 requires"},

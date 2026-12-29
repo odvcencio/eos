@@ -32,7 +32,8 @@ type RecurrentMoEServerModel struct {
 	SharedPrefix bool
 	ExpertStats  func() any
 	CloseDevice  func() error
-	// MaxBatch bounds concurrent resident decode sequences (0 = auto, 1 = serial).
+	// MaxBatch bounds concurrent resident decode sequences. Zero selects
+	// serial for paged CUDA and auto otherwise. One always selects serial.
 	MaxBatch int
 	// InterleavePrefill enables running decode steps between prefill blocks (default off).
 	InterleavePrefill bool
@@ -572,6 +573,9 @@ func openRecurrentMoELMSlots(models map[string]RecurrentMoEServerModel) (map[str
 		if strings.TrimSpace(alias) == "" || model.Decoder == nil || model.Tokenizer == nil || model.ActiveBackend == "" || model.PromptCacheBytes < 0 {
 			return nil, fmt.Errorf("invalid native RecurrentMoE LM configuration for %q", alias)
 		}
+		if model.ActiveBackend == "cuda_paged" && model.MaxBatch == 0 {
+			model.MaxBatch = 1
+		}
 		if model.MaxContext <= 0 {
 			model.MaxContext = 4096
 		}
@@ -591,16 +595,21 @@ func openRecurrentMoELMSlots(models map[string]RecurrentMoEServerModel) (map[str
 			slot.shared = &recurrentMoESharedPrefix{active: slot.active, members: make(chan struct{}, 2)}
 		}
 		if !model.ContinuationCache && !model.SharedPrefix && model.MaxBatch != 1 {
-			if batchExec := model.Decoder.batchExecutor(); batchExec != nil {
-				maxBatch := batchExec.MaxResidentBatch()
-				if model.MaxBatch > 0 {
-					maxBatch = min(maxBatch, model.MaxBatch)
-				}
-				if maxBatch > 1 {
-					sched := newRecurrentMoEBatchScheduler(model.Decoder, batchExec, maxBatch, model.InterleavePrefill, &slot.promptCache)
-					slot.batch = sched
-					model.Decoder.batch = sched
-				}
+			batchExec := model.Decoder.batchExecutor()
+			maxBatch := 1
+			if batchExec != nil {
+				maxBatch = batchExec.MaxResidentBatch()
+			}
+			if model.ActiveBackend == "cuda_paged" && model.MaxBatch > 1 && model.MaxBatch > maxBatch {
+				return nil, fmt.Errorf("paged CUDA decode for %q requested batch %d, mapped backend supports %d", alias, model.MaxBatch, maxBatch)
+			}
+			if model.MaxBatch > 0 {
+				maxBatch = min(maxBatch, model.MaxBatch)
+			}
+			if maxBatch > 1 {
+				sched := newRecurrentMoEBatchScheduler(model.Decoder, batchExec, maxBatch, model.InterleavePrefill, &slot.promptCache)
+				slot.batch = sched
+				model.Decoder.batch = sched
 			}
 		}
 		slots[alias] = slot

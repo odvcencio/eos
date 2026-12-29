@@ -15,6 +15,44 @@ import (
 	"time"
 )
 
+func TestRecurrentMoEServePagedBatchCapacity(t *testing.T) {
+	fb := &fakeRecurrentMoEBatchBackend{maxBatch: 4, vocabSize: 6, eosToken: 5}
+	decoder, tok := newFakeRecurrentMoEBatchTestModel(t, fb)
+	open := func(n int) (map[string]*recurrentMoELMSlot, error) {
+		return openRecurrentMoELMSlots(map[string]RecurrentMoEServerModel{
+			"max": {Decoder: decoder, Tokenizer: tok, ActiveBackend: "cuda_paged", MaxBatch: n},
+		})
+	}
+	auto, err := open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sched := auto["max"].batch; sched != nil {
+		sched.close()
+		t.Fatal("paged CUDA must default to serial serving")
+	}
+	if _, err := open(5); err == nil || !strings.Contains(err.Error(), "mapped backend supports 4") {
+		t.Fatalf("batch above mapped capacity: %v", err)
+	}
+	decoder.deviceReadout = false
+	if _, err := open(2); err == nil || !strings.Contains(err.Error(), "mapped backend supports 1") {
+		t.Fatalf("missing batch executor: %v", err)
+	}
+	decoder.deviceReadout = true
+	slots, err := open(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched := slots["max"].batch
+	if sched == nil {
+		t.Fatal("expected an active batch scheduler")
+	}
+	defer sched.close()
+	if decoder.batch != sched || sched.maxBatch != 2 {
+		t.Fatalf("decoder scheduler attached=%t, limit=%d", decoder.batch == sched, sched.maxBatch)
+	}
+}
+
 func TestRecurrentMoEServeFlushesBeforeNextToken(t *testing.T) {
 	tok, err := LoadHFBPETokenizerFromBytes([]byte(`{"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}`))
 	if err != nil {
