@@ -503,3 +503,55 @@ func TestDecoderKudaQ8Attention(t *testing.T) {
 		t.Fatalf("unexpected tiny or zero scale %v, zero bytes %08x", tiny[2][:2], math.Float32bits(tiny[1][16]))
 	}
 }
+
+// Keep all switches together here. A projection-only comparison would
+// miss a different RMS reduction or rotary rounding feeding the quantizer.
+func TestDecoderKudaQ8Replay(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	// Q8 DP4A needs at least 1,024 columns in both Q and KV.
+	const steps = 65
+	cfg := FastDecoderConfig{
+		VocabSize: 1024, HiddenSize: 1024, IntermediateSize: 1536, NumHiddenLayers: 2,
+		NumAttentionHeads: 8, NumKeyValueHeads: 8, HeadDim: 128,
+		MaxPositionEmbeddings: 128, RMSNormEps: 1e-6, RopeTheta: 1e6,
+	}
+	run := func(mode string) []float32 {
+		t.Helper()
+		t.Setenv("EOS_KUDA", mode)
+		d := makeSyntheticDecoder(t, cfg, "q8", 64, 42)
+		defer d.Close()
+		cache, err := d.NewKVCache(steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cache.Close()
+		rng := rand.New(rand.NewSource(23))
+		x := make([]float32, cfg.HiddenSize)
+		var scores []float32
+		for range steps {
+			for i := range x {
+				x[i] = rng.Float32() - 0.5
+			}
+			y, _, err := d.ForwardEmbeddings(x, cache, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(y) != cfg.VocabSize || cache.decodeGraphExec == nil {
+				t.Fatalf("mode %s got %d scores, graph %v", mode, len(y), cache.decodeGraphExec)
+			}
+			scores = append(scores, y...)
+		}
+		if (d.kudaSubmitted&(1<<(kdOpsCount+kdAttentionQ8)) != 0) != (mode == "all") {
+			t.Fatalf("mode %s unexpected attention dispatch %b", mode, d.kudaSubmitted)
+		}
+		return scores
+	}
+	want, got := run("0"), run("all")
+	for i, v := range want {
+		if math.Float32bits(v) != math.Float32bits(got[i]) || math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("step %d logit %d CUDA %g Kuda %g", i/cfg.VocabSize, i%cfg.VocabSize, v, got[i])
+		}
+	}
+}
