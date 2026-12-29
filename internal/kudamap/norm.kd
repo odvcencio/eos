@@ -24,6 +24,38 @@ func reduce_warps(pair: bool, start: u32) uses /io/stdout:wo {
     }
 }
 
+func reduce_warps_f64(start: u32) uses /io/stdout:wo {
+    var mask: u32 = start
+    while mask != 0 {
+        line("    mov.b64 {%dlo, %dhi}, %dsum;")
+        println("    shfl.sync.bfly.b32 %dlo, %dlo, {}, 31, 0xffffffff;", mask)
+        println("    shfl.sync.bfly.b32 %dhi, %dhi, {}, 31, 0xffffffff;", mask)
+        line("    mov.b64 %dtmp, {%dlo, %dhi};")
+        line("    add.rn.f64 %dsum, %dsum, %dtmp;")
+        mask >>= 1
+    }
+}
+
+func blockSumF64(partials: str) uses /io/stdout:wo {
+    reduce_warps_f64(16)
+    line("    mov.u32 %lane, %laneid;")
+    line("    shr.u32 %warp, %thread, 5;")
+    println("    mov.u32 %addr, {};", partials)
+    line("""
+            mad.lo.u32 %slot, %warp, 8, %addr;
+            setp.eq.u32 %p, %lane, 0;
+            @%p st.shared.f64 [%slot], %dsum;
+            bar.sync 0;
+            shr.u32 %warp, %step, 5;
+            and.b32 %lane, %lane, 7;
+            setp.lt.u32 %p, %lane, %warp;
+            mad.lo.u32 %slot, %lane, 8, %addr;
+            mov.f64 %dsum, 0d0000000000000000;
+            @%p ld.shared.f64 %dsum, [%slot];
+    """)
+    reduce_warps_f64(4)
+}
+
 func blockSum(partials: str, pair: bool) uses /io/stdout:wo {
     reduce_warps(pair, 16)
     line("    mov.u32 %lane, %laneid;")
@@ -241,9 +273,10 @@ func training_row(packed: bool, backward: bool, centered: bool) uses /io/stdout:
         {
             .shared .align 4 .f32 partials[16];
             .reg .pred %p, %nan, %weighted, %biased, %dw, %db;
-            .reg .u32 %thread, %row, %col, %cols, %step, %lane, %warp, %addr, %slot, %bits, %hi, %t;
+            .reg .u32 %thread, %row, %col, %cols, %step, %lane, %warp, %addr, %slot, %bits, %hi, %t, %dlo, %dhi;
             .reg .u64 %x, %weight, %bias, %out, %saved, %base, %ptr, %dy, %gw, %gb;
             .reg .f32 %v, %w, %b, %sum, %dot, %tmp, %aux, %inv, %mean, %eps, %width, %g, %dxhat, %xhat;
+            .reg .f64 %dsum, %dtmp, %dwidth;
             mov.u32 %row, %ctaid.x;
             ld.param.u32 %t, [ROWS];
             setp.ge.u32 %p, %row, %t;
@@ -305,14 +338,19 @@ func save_stat(param: str, value: str) uses /io/stdout:wo {
 // Stream one column per thread at a time to bound the register count.
 func layer_pass(stage: u32, packed: bool, bytes: usize) uses /io/stdout:wo {
     line("    mov.u32 %col, %thread;")
-    line("    mov.f32 %sum, 0f00000000;")
+    if stage == 0 {
+        line("    mov.f64 %dsum, 0d0000000000000000;")
+    } else {
+        line("    mov.f32 %sum, 0f00000000;")
+    }
     println("PASS{}:", stage)
     line("    setp.ge.u32 %p, %col, %cols;")
     println("    @%p bra END{};", stage)
     address("%x", bytes)
     load("%ptr", "%v", packed, false)
     if stage == 0 {
-        line("    add.rn.f32 %sum, %sum, %v;")
+        line("    cvt.f64.f32 %dtmp, %v;")
+        line("    add.rn.f64 %dsum, %dsum, %dtmp;")
     } else {
         line("    sub.rn.f32 %v, %v, %mean;")
         if stage == 1 {
@@ -353,10 +391,13 @@ func layer(name: str, packed: bool) uses /io/stdout:wo {
             .param .u64 OUT, .param .u64 MEAN, .param .u64 INV,
     """)
     training_row(packed, false, true)
+    line("    .shared .align 8 .f64 dpartials[8];")
     line("    .shared .align 4 .f32 variance[8];")
     layer_pass(0, packed, bytes)
-    blockSum("partials", false)
-    line("    div.rn.f32 %mean, %sum, %width;")
+    blockSumF64("dpartials")
+    line("    cvt.rn.f64.u32 %dwidth, %cols;")
+    line("    div.rn.f64 %dsum, %dsum, %dwidth;")
+    line("    cvt.rn.f32.f64 %mean, %dsum;")
     layer_pass(1, packed, bytes)
     blockSum("variance", false)
     line("""
@@ -433,9 +474,10 @@ func backward(name: str, packed: bool, centered: bool) uses /io/stdout:wo {
     """)
     grad_inputs(packed, centered, bytes)
     if centered {
-        // Preserve CUDA's single rounding of dy * weight - mean(dxhat).
-        line("    neg.f32 %tmp, %dot;")
-        line("    fma.rn.f32 %dxhat, %g, %w, %tmp;")
+        // Match ACCUM's rounded dy * weight before subtracting mean(dxhat) so
+        // width-1 LayerNorm yields an exact zero gradient.
+        line("    mul.rn.f32 %dxhat, %g, %w;")
+        line("    sub.rn.f32 %dxhat, %dxhat, %dot;")
         line("    neg.f32 %tmp, %xhat;")
         line("    fma.rn.f32 %v, %tmp, %sum, %dxhat;")
     } else {
@@ -467,10 +509,11 @@ func portable(name: str, centered: bool) uses /io/stdout:wo {
             .param .u64 X, .param .u64 OUT, .param .u32 ROWS, .param .u32 COLS)
         {
             .reg .pred %p, %nan;
-            .reg .u32 %row, %col, %cols, %step, %lane, %block;
+            .reg .u32 %row, %col, %cols, %step, %lane, %block, %dlo, %dhi;
             .reg .u64 %x, %out, %base, %ptr;
             .reg .f32 %v, %sum, %tmp, %inv, %scale, %otmp;
             .reg .f32 %mean, %width, %aux;
+            .reg .f64 %dsum, %dtmp, %dwidth;
             mov.u32 %row, %tid.x;
             mov.u32 %step, %ntid.x;
             mov.u32 %block, %ctaid.x;
@@ -490,6 +533,7 @@ func portable(name: str, centered: bool) uses /io/stdout:wo {
             mov.u32 %lane, %laneid;
             mov.u32 %col, %lane;
             mov.f32 %sum, 0f00000000;
+            mov.f64 %dsum, 0d0000000000000000;
         LOOP:
             setp.ge.u32 %p, %col, %cols;
             @%p bra REDUCE;
@@ -497,7 +541,8 @@ func portable(name: str, centered: bool) uses /io/stdout:wo {
             ld.global.f32 %v, [%ptr];
     """)
     if centered {
-        line("    add.rn.f32 %sum, %sum, %v;")
+        line("    cvt.f64.f32 %dtmp, %v;")
+        line("    add.rn.f64 %dsum, %dsum, %dtmp;")
     } else {
         line("    fma.rn.f32 %sum, %v, %v, %sum;")
     }
@@ -506,11 +551,13 @@ func portable(name: str, centered: bool) uses /io/stdout:wo {
             bra LOOP;
         REDUCE:
     """)
-    reduce_warps(false, 16)
     if centered {
+        reduce_warps_f64(16)
         line("""
+                cvt.rn.f64.u32 %dwidth, %cols;
+                div.rn.f64 %dsum, %dsum, %dwidth;
+                cvt.rn.f32.f64 %mean, %dsum;
                 cvt.rn.f32.u32 %width, %cols;
-                div.rn.f32 %mean, %sum, %width;
                 mov.f32 %sum, 0f00000000;
                 mov.u32 %col, %lane;
             VAR:
@@ -531,6 +578,7 @@ func portable(name: str, centered: bool) uses /io/stdout:wo {
                 rsqrt.approx.f32 %inv, %sum;
         """)
     } else {
+        reduce_warps(false, 16)
         line("""
                 testp.finite.f32 %p, %sum;
                 @!%p bra SCALED;

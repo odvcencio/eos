@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"testing"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
@@ -565,8 +566,17 @@ func TestKudaNormGradCUDAParity(t *testing.T) {
 							}
 							for i, v := range x {
 								tol := 0.0
+								if !bf {
+									// Kuda uses FP64 mean accumulation and matched mul.rn/sub.rn
+									// rounding in LayerNorm backward (avoiding constant-row drift
+									// and width-1 dx residual vs CUDA's FP32 reduction/FMA).
+									tol = 2e-6 * (1 + math.Abs(float64(v)))
+								}
 								if atomic && rows > 1 {
 									tol = 2e-6 * (1 + math.Abs(float64(v)))
+								}
+								if name == "dx" && center && cols == 1 && i < rows*cols && y[i] != 0 {
+									t.Fatalf("width-1 LayerNorm dx[%d] = %g, want 0", i, y[i])
 								}
 								if diff := math.Abs(float64(y[i]) - float64(v)); !(diff <= tol) {
 									t.Fatalf("%s[%d] centered=%v scale=%v bias=%v CUDA %g Kuda %g diff %g", name, i, center, scale, bias, v, y[i], diff)
@@ -625,5 +635,84 @@ func BenchmarkKudaNormTraining(b *testing.B) {
 				})
 			}
 		})
+	}
+}
+
+func TestKudaLayerNormPrecisionAndGuards(t *testing.T) {
+	// Reject nondivisible Q/KV head layouts during decoder construction.
+	if _, err := NewFastDecoderCUDA(FastDecoderConfig{
+		VocabSize: 16, HiddenSize: 128 * 9, IntermediateSize: 128, NumHiddenLayers: 1,
+		NumAttentionHeads: 9, NumKeyValueHeads: 8, HeadDim: 128,
+	}, FastDecoderLinearWeight{}, nil, nil, FastDecoderLinearWeight{}); err == nil || !strings.Contains(err.Error(), "divisible") {
+		t.Fatalf("expected nondivisible head error, got %v", err)
+	}
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	k := kudaNormKernels(t, "all")
+	stream := k.Stream()
+	// Constant row [1, 4096] of 1024.00390625 must center to exact zero.
+	const cols = 4096
+	constVal := float32(1024.00390625)
+	row := make([]float32, cols)
+	for i := range row {
+		row[i] = constVal
+	}
+	x := normUpload(t, k, row, false)
+	out := normUpload(t, k, make([]float32, cols), false)
+	mean := normUpload(t, k, make([]float32, 1), false)
+	inv := normUpload(t, k, make([]float32, 1), false)
+	if err := k.LayerNormFwd(stream, x, 0, 0, out, mean, inv, 1, cols, 1e-5, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	gotOut := make([]float32, cols)
+	gotMean := make([]float32, 1)
+	if err := k.DownloadF32(gotOut, out); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.DownloadF32(gotMean, mean); err != nil {
+		t.Fatal(err)
+	}
+	if gotMean[0] != constVal {
+		t.Fatalf("constant row mean = %g, want %g", gotMean[0], constVal)
+	}
+	for i, v := range gotOut {
+		if v != 0 {
+			t.Fatalf("constant row out[%d] = %g, want 0", i, v)
+		}
+	}
+	// Width-1 LayerNorm backward with dy=3, w=1.1f, eps=1e-5 must yield dx=0.
+	x1 := normUpload(t, k, []float32{2.0}, false)
+	w1 := normUpload(t, k, []float32{1.1}, false)
+	dy1 := normUpload(t, k, []float32{3.0}, false)
+	y1 := normUpload(t, k, make([]float32, 1), false)
+	dx1 := normUpload(t, k, make([]float32, 1), false)
+	m1 := normUpload(t, k, make([]float32, 1), false)
+	iv1 := normUpload(t, k, make([]float32, 1), false)
+	if err := k.LayerNormFwd(stream, x1, w1, 0, y1, m1, iv1, 1, 1, 1e-5, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.LayerNormBwd(stream, dy1, x1, w1, m1, iv1, dx1, 0, 0, 1, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	gotDX := make([]float32, 1)
+	if err := k.DownloadF32(gotDX, dx1); err != nil {
+		t.Fatal(err)
+	}
+	if gotDX[0] != 0 {
+		t.Fatalf("width-1 LayerNorm dx = %g, want 0", gotDX[0])
+	}
+	// Dense KV cache from another decoder must be rejected.
+	dA := &FastDecoderCUDA{}
+	dB := &FastDecoderCUDA{}
+	c := &FastDecoderKVCache{parent: dA, kCache: 1, vCache: 1, logicalLayers: 1, numKVHeads: 1, headDim: 2, seqLens: []int{0}}
+	if _, _, err := dB.forwardCore(nil, []float32{0}, c, false, false, nil); err == nil || !strings.Contains(err.Error(), "another decoder") {
+		t.Fatalf("expected cross-decoder KV cache error, got %v", err)
 	}
 }
