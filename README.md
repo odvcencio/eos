@@ -443,7 +443,21 @@ length, the worker can read up to four pages for the next layer.
 Only a matching layer, expert and page position can reuse a successful
 read. The GPU still decides every cache admission. Unused reads cost
 host bandwidth and can slow serving, especially on new prompts.
-Both options default to off.
+To overlap confirmed reads as well, set `EOS_KUDA_Q4_STAGE=1` with
+`EOS_KUDA_Q4_PIPELINE=1`. For prefill groups of at least eight tokens,
+Kuda previews the layer's planned misses. The host can start the next
+eight reads while it finishes the current eight. Eos checks the layer,
+window, slots and expert IDs again before acknowledging each read.
+On the auxiliary stream, every route using a resident page or one of
+the first 32 fills can run early. The remaining routes run after the
+copies finish. Eos sums the results once in the original order.
+
+Staging uses one more eight-page bank, for 24 pinned pages in total
+or 32 with prediction. It also reserves one preview word per route
+per layer and two slot words per route on the GPU. For Max at 64
+tokens these arrays use 80 KiB of pinned memory and 4 KiB of VRAM.
+The extra reads in flight can contend for storage bandwidth. All three
+options default to off.
 
 A mapped group can contain up to 64 tokens and needs eight cache slots
 per token. Larger prompts run in blocks. If a block exceeds the slot
@@ -468,6 +482,10 @@ Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
 `kuda_q4_group_fills` counts windows that requested pages.
 `kuda_q4_pipeline_plans` counts multi-token pipeline plans.
 `kuda_q4_prefix_forks` counts prefill layers that used a second stream.
+`kuda_q4_stage_plans` counts plans with a fill preview.
+`kuda_q4_early_reads` counts confirmed pages whose reads were queued
+before their demand windows. Some reads may still be running when
+the GPU needs them.
 Compare `kuda_q4_prefetch_used` with `kuda_q4_prefetch_reads` to see
 how many speculative reads replaced a demand read. Only demanded
 pages contribute to `expert_bytes_uploaded`.

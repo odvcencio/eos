@@ -187,7 +187,7 @@ func (g generators) extendReadout(readout []byte) ([]byte, error) {
 		args                    []string
 	}{
 		{"v0.16.1-0.20261229023713-15008bb23a2a", "readout", "60a9f3958c788a36dd313d28eb0b41b2ef5bd1c5ea14e6efdbd93515f2db99d4", []string{"segmented"}},
-		{"v0.16.1-0.20261229031900-f704e49d6877", "paging", "83a06e91ab281aee3579301a13bce299353fd62a669a86be7d52dd1bc58d865f", nil},
+		{"v0.16.1-0.20261229044126-be601390257a", "paging", "0fce5a53be7aeeda06a2d4e2a14b2312a0b11dd4918dff693f2b466197ca30ae", nil},
 	} {
 		dir, err := kudaSourceDir(part.version)
 		if err != nil {

@@ -17,6 +17,11 @@ import (
 type q4DecodePager struct {
 	plan, scatter, request uintptr
 	pipeline               uintptr
+	split                  uintptr
+	masks, previewAddr     uint64
+	preview                []uint32
+	pending                *q4PendingWindow
+	earlyReads             int
 	predictor              *q4Predictor
 	forks                  int
 	window                 uint64
@@ -74,12 +79,28 @@ func (m *ResidentExperts) EnablePagedQ4Decode(read func(layer, expert int, gate,
 				pages = 24
 			}
 		}
+		previewWords := 0
+		if p.pipeline != 0 && d.maxTokens >= 8 && os.Getenv("EOS_KUDA_Q4_STAGE") == "1" {
+			if err := routedCUDAError("kd_q4_stage_routes", r.d.function(&p.split, r.kudaSumModule, "kd_q4_stage_routes")); err != nil {
+				return err
+			}
+			if err := r.allocate(&p.masks, 2*d.maxTokens*8*4, false); err != nil {
+				return err
+			}
+			pages += 8
+			previewWords = d.maxTokens * 8 * len(m.banks)
+		}
 		var host unsafe.Pointer
-		if err := r.allocatePinnedUVA(&host, &p.addr, 128+pages*page); err != nil {
+		if err := r.allocatePinnedUVA(&host, &p.addr, 128+pages*page+previewWords*4); err != nil {
 			return err
 		}
 		p.control = (*[32]uint32)(host)
 		p.stage = unsafe.Slice((*byte)(unsafe.Add(host, 128)), pages*page)
+		if previewWords != 0 {
+			offset := 128 + pages*page
+			p.previewAddr = p.addr + uint64(offset)
+			p.preview = unsafe.Slice((*uint32)(unsafe.Add(host, offset)), previewWords)
+		}
 		return nil
 	}); err != nil {
 		return false, err
@@ -120,12 +141,17 @@ func (p *q4DecodePager) startWorker(m *ResidentExperts, tokens int, prefill bool
 	p.groupTokens, p.prefill = tokens, prefill
 	clear(p.control[:])
 	p.active = true
-	p.misses, p.exchanges, p.forks = 0, 0, 0
+	p.misses, p.exchanges, p.forks, p.earlyReads = 0, 0, 0, 0
 	p.stop.Store(false)
 	go func() { p.done <- p.service(m) }()
 }
 
 func (p *q4DecodePager) service(m *ResidentExperts) error {
+	fill := p.fill
+	if p.staging() {
+		fill = p.fillStaged
+		defer p.drainPending()
+	}
 	var last uint32
 	for !p.stop.Load() {
 		word := atomic.LoadUint32(&p.control[0])
@@ -145,7 +171,7 @@ func (p *q4DecodePager) service(m *ResidentExperts) error {
 			atomic.StoreUint32(&p.control[16], ^uint32(0))
 			return fmt.Errorf("invalid Q4 decode publication %#x", word)
 		}
-		if err := p.fill(m, layer, window, n); err != nil {
+		if err := fill(m, layer, window, n); err != nil {
 			atomic.StoreUint32(&p.control[16], ^uint32(0))
 			return err
 		}
@@ -169,9 +195,13 @@ func (p *q4DecodePager) service(m *ResidentExperts) error {
 }
 
 func (p *q4DecodePager) fill(m *ResidentExperts, layer, window, n int) error {
+	return p.fillRequests(m, layer, window, p.control[2:2+n])
+}
+
+func (p *q4DecodePager) fillRequests(m *ResidentExperts, layer, window int, requests []uint32) error {
 	var ids [8]int
-	for i := range n {
-		req := p.control[2+i]
+	n := len(requests)
+	for i, req := range requests {
 		ids[i] = int(req & 65535)
 		if ids[i] >= m.numExperts || int(req>>16) >= m.paged.device.capacity {
 			return fmt.Errorf("invalid Q4 decode request %#x", req)
@@ -310,6 +340,10 @@ func (p *q4DecodePager) finish(m *ResidentExperts, err error) error {
 		if p.pipeline != 0 && p.groupTokens > 1 {
 			r.stats.KudaQ4PipelinePlans += uint64(plans)
 			r.stats.KudaQ4PrefixForks += uint64(p.forks)
+			if p.staging() {
+				r.stats.KudaQ4StagePlans += uint64(plans)
+				r.stats.KudaQ4EarlyReads += uint64(p.earlyReads)
+			}
 		}
 		r.stats.KudaQ4GroupFills += uint64(p.exchanges)
 	}
