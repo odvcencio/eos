@@ -639,7 +639,7 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 			// buffer dedup, without mutating shared structs or tensors.
 			if kind == eosartifact.BackendCUDA && tensor != nil {
 				switch kernel.DirectKernelOp() {
-				case "binary_add", "binary_sub", "binary_mul", "binary_div", "normalize", "rmsnorm":
+				case "binary_add", "binary_sub", "binary_mul", "binary_div", "normalize", "rmsnorm", "layernorm":
 					want := ""
 					if i < len(step.Outputs) {
 						if binding, ok := entryOutputByName(entry, step.Outputs[i]); ok && binding.Type.Tensor != nil {
