@@ -36,3 +36,10 @@ type Device interface {
 type FusedAttentionDevice interface {
 	SupportsFusedAttention(headDim int) bool
 }
+
+// PackedPrefillDevice can project multiple token-major rows in one dispatch
+// and write residual sums and SwiGLU directly from the projection kernel.
+// The scheduler also requires fused attention and group-64 Q4/Q8 layers.
+type PackedPrefillDevice interface {
+	SupportsPackedPrefill() bool
+}
