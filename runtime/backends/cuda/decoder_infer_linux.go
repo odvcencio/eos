@@ -6466,7 +6466,14 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 		window := d.cfg.WindowForLayer(l)
 
 		if !fusedPrevAddNorm {
-			if err := d.decodeNorm(stream, 0, layer.norm1W, d.dXNorm); err != nil {
+			// The Q8 quantizer can amplify a one-ulp change in the input
+			// norm. Use the same lane order as the reference. RMSNormFwd
+			// resolves to Kuda's row kernel when EOS_KUDA=all.
+			if useQ8DP4A {
+				if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm1W, d.dXNorm, 0, 1, hidden, eps, false); err != nil {
+					return err
+				}
+			} else if err := d.decodeNorm(stream, 0, layer.norm1W, d.dXNorm); err != nil {
 				return err
 			}
 			if useQ4DP4A {
@@ -6618,9 +6625,13 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			}
 		}
 
-		// Only native fused attention writes the quantized activation.
-		attnQuantized := !useKudaAttention && useQ8DP4A && d.cfg.HeadDim == 128
-		if useKudaAttention {
+		// Both fused kernels produce the packed input for the output projection.
+		attnQuantized := useQ8DP4A && d.cfg.HeadDim == 128
+		if useKudaAttention && attnQuantized {
+			if err := d.kudaAttendQ8(stream, kLayerPtr, vLayerPtr, cache.maxSeqLen, window, attnScale); err != nil {
+				return err
+			}
+		} else if useKudaAttention {
 			if err := d.kudaAttend(stream, kLayerPtr, vLayerPtr, cache.maxSeqLen, window, attnScale); err != nil {
 				return err
 			}
