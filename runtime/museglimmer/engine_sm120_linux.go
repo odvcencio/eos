@@ -53,6 +53,9 @@ type GenerateStats struct {
 	KudaMMA             bool    `json:"kuda_mma,omitempty"`
 	KudaFlashPrefill    bool    `json:"kuda_flash_prefill,omitempty"`
 	KudaAttention       bool    `json:"kuda_attention,omitempty"`
+	KudaVocab           bool    `json:"kuda_vocab,omitempty"`
+	KudaSplitMerge      bool    `json:"kuda_split_merge,omitempty"`
+	KudaKVAppend        bool    `json:"kuda_kv_append,omitempty"`
 	DeviceName          string  `json:"device_name"`
 	GPULayers           int     `json:"gpu_layers"`
 	TQ3Layers           int     `json:"tq3_layers,omitempty"`
