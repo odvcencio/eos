@@ -311,6 +311,88 @@ func TestKudaQ4GroupPagerPipelineBoundariesCUDA(t *testing.T) {
 	}
 }
 
+func TestKudaQ4GroupPagerFillWindowBound(t *testing.T) {
+	for _, tc := range []struct{ tokens, experts, want int }{
+		{64, 256, 32}, {64, 129, 17}, {64, 8, 1}, {17, 256, 17},
+	} {
+		for _, pipeline := range []bool{false, true} {
+			m, p := testQ4GroupPager(t, tc.tokens)
+			m.numExperts = tc.experts
+			steps, copies := 0, 0
+			wantSteps := tc.want
+			if pipeline {
+				p.pipeline = 7
+				wantSteps++ // Step zero publishes without copying.
+			}
+			d := m.paged.device
+			m.r.d.launch = func(fn uintptr, _, _, _, _, _, _, _ uint32, _ uintptr, args, _ unsafe.Pointer) int32 {
+				switch fn {
+				case d.plan:
+					ptrs := unsafe.Slice((*unsafe.Pointer)(args), 10)
+					if *(*uint32)(ptrs[7]) != uint32(tc.tokens*8) {
+						t.Fatal("truncated routes")
+					}
+				case p.pipeline, p.request:
+					ptrs := unsafe.Slice((*unsafe.Pointer)(args), 6)
+					if *(*uint32)(ptrs[4]) != uint32(tc.tokens*8) || *(*uint32)(ptrs[5]) != uint32(steps) {
+						t.Fatal("wrong route count or step")
+					}
+					steps++
+				case p.scatter:
+					copies++
+				}
+				return 0
+			}
+			p.startGroup(m, tc.tokens)
+			err := m.enqueueDeviceQ4Block(0, tc.tokens, 16, 32, false)
+			if err = finishQ4Pager(t, p, m, err); err != nil {
+				t.Fatal(err)
+			}
+			if steps != wantSteps || copies != tc.want {
+				t.Fatalf("tokens=%d experts=%d pipeline=%v got %d steps, %d copies", tc.tokens, tc.experts, pipeline, steps, copies)
+			}
+		}
+	}
+}
+
+func TestKudaQ4GroupPagerFillWindowCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("requires CUDA")
+	}
+	const hidden, width, top, tokens, layers = 256, 128, 8, 16, 4
+	t.Setenv("EOS_KUDA", "all")
+	t.Setenv("EOS_KUDA_Q4_PIPELINE", "1")
+	t.Setenv("EOS_KUDA_Q4_STAGE", "1")
+	t.Setenv("EOS_RECURRENT_MOE_GRAPH_FORK", "1")
+	for _, experts := range []int{32, 33} {
+		// Reach the maximum distinct count, including a one-page tail
+		// just beyond the prefix, then reuse those slots across tokens.
+		m := newPagedBatchTestExperts(t, hidden, width, top, layers, experts, tokens)
+		control := newPagedBatchTestExperts(t, hidden, width, top, layers, experts, tokens)
+		if err := m.EnableRoutedDecodeGraph(); err != nil {
+			t.Fatal(err)
+		}
+		p := m.paged.device.decode
+		in := kudaValues(tokens*hidden, 33)
+		got, want := make([]float32, len(in)), make([]float32, len(in))
+		routes := make([]backend.ExpertRoute, top*tokens)
+		for i := range routes {
+			routes[i] = backend.ExpertRoute{Expert: i % experts, Weight: .125}
+		}
+		if err := control.ForwardResidentBlock(0, want, in, routes); err != nil {
+			t.Fatal(err)
+		}
+		p.startWorker(m, tokens, true)
+		if err := p.finish(m, m.ForwardResidentBlock(0, got, in, routes)); err != nil {
+			t.Fatal(err)
+		}
+		stats := m.Stats()
+		if !slices.Equal(got, want) || stats.CacheMisses != uint64(experts) || stats.KudaQ4GroupFills != uint64((experts+7)/8) || stats.KudaQ4PrefixForks != uint64(experts-32) {
+			t.Fatalf("experts=%d misses=%d fills=%d forks=%d", experts, stats.CacheMisses, stats.KudaQ4GroupFills, stats.KudaQ4PrefixForks)
+		}
+	}
+}
+
 func TestKudaQ4GroupPagerPipelineSubmissionError(t *testing.T) {
 	m, p := testQ4GroupPager(t, 8)
 	r, d := m.r, m.paged.device

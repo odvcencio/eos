@@ -159,6 +159,22 @@ func (p *q4DecodePager) prefetch(m *ResidentExperts, layer int) {
 	}
 }
 
+func (q *q4Predictor) matches(layer, window, i, id int) bool {
+	return q != nil && window == 0 && i < len(q.staged) && q.inflight[i] && q.staged[i] == q4Key(layer, id)
+}
+
+func (q *q4Predictor) hasInflight() bool {
+	if q == nil {
+		return false
+	}
+	for _, busy := range q.inflight {
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
 // takePrefetch copies a completed matching prediction into the demand staging
 // slot. Returns false immediately on a miss, on failure, or if a matching
 // read exceeds q4PrefetchWaitBudget (leaving its isolated buffer untouched).
