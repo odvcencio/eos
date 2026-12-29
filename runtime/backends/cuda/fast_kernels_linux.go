@@ -2707,7 +2707,24 @@ var kudaNormEntries = [...]struct {
 }
 
 // Each complete tile assigns this many columns per thread in a 256-thread block.
-var kudaRMSTiles = [...]int{3, 4, 6, 8, 12, 16}
+var kudaRMSTiles = [...]int{3, 4, 6, 8, 12, 16, 20, 24, 32}
+
+// Short kernels require an exact width. Wider kernels cache the largest
+// complete prefix that fits, then stream the remaining columns.
+func kudaRMSTile(cols int) int {
+	if cols < 4096 {
+		if cols%256 != 0 {
+			return 0
+		}
+		return cols / 256
+	}
+	for i := len(kudaRMSTiles) - 1; i >= 0; i-- {
+		if lanes := kudaRMSTiles[i]; cols >= lanes*256 {
+			return lanes
+		}
+	}
+	return 0
+}
 
 // FastKernels owns the CUDA modules used for training and inference.
 type FastKernels struct {
@@ -2716,7 +2733,7 @@ type FastKernels struct {
 	module   C.CUmodule
 	maps     *fastCustomModule
 	funcs    [fkCount]C.CUfunction
-	rmsTiles [17]C.CUfunction
+	rmsTiles [33]C.CUfunction
 }
 
 // NewFastKernels compiles all warp-level training/inference kernels via NVRTC in a single pass.
@@ -3228,7 +3245,7 @@ func (k *FastKernels) RMSNormBwd(stream uintptr, gradOut, x, weight, invRms, gra
 	fn := k.funcs[fkRMSNormBwdF32]
 	if bf16 {
 		fn = k.funcs[fkRMSNormBwdBF16]
-		if lanes := d / 256; d%256 == 0 && lanes < len(k.rmsTiles) && k.rmsTiles[lanes] != nil {
+		if lanes := kudaRMSTile(d); k.rmsTiles[lanes] != nil {
 			fn = k.rmsTiles[lanes]
 		}
 	}
