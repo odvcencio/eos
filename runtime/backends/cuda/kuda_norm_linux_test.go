@@ -378,4 +378,88 @@ func TestRowWiseStorageGuards(t *testing.T) {
 	if err != nil || len(result) != 1 || !empty.EqualShape(result[0]) {
 		t.Fatalf("empty row result: %v %v", result, err)
 	}
+	// Warp-per-row CUDA kernel must reject shapes whose row*32 exceeds 32-bit launch math.
+	warpProg := &backend.NativeKernelProgram{Compiled: backend.CompiledKernel{Source: "/* eos:warp_per_row */"}}
+	oversizedRows := &backend.Tensor{DType: "f32", Shape: []int{134217729, 1}, F32: []float32{}}
+	if _, err := rt.runRowWiseKernel(nil, eosartifact.Kernel{}, warpProg, []*backend.Tensor{oversizedRows}); err == nil {
+		t.Fatal("accepted oversized warp-per-row shape")
+	}
+	oversizedRows.Shape = []int{math.MaxInt32/32 + 1, 1}
+	if _, err := rt.runRowWiseKernel(nil, eosartifact.Kernel{}, warpProg, []*backend.Tensor{oversizedRows}); err == nil {
+		t.Fatal("accepted warp-per-row row count > MaxInt32/32")
+	}
+}
+
+func TestKudaNormalizeExtremeValuesCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	h := float32(math.Ldexp(1, 64) - math.Ldexp(1, 40))
+	s := float32(5 * math.Ldexp(1, 49))
+	const cols = 8
+	rows := [][]float32{
+		{h, s, s, s, 0, 0, s, 0},
+		{math.MaxFloat32, math.MaxFloat32, math.MaxFloat32, math.MaxFloat32, 0, 0, 0, 0},
+		{1e-25, 0, 0, 0, 0, 0, 0, 0},
+		{0, 0, 0, 0, 0, 0, 0, 0},
+		{float32(math.Inf(1)), 1, 0, 0, 0, 0, 0, 0},
+		{float32(math.NaN()), 1, 2, 3, 0, 0, 0, 0},
+	}
+	src := fmt.Sprintf("pipeline n(x: f32[R, C]) -> f32[R, C] { return normalize(x) }\n")
+	b, err := compiler.Build([]byte(src), compiler.Options{ModuleName: "kuda_norm_extreme", KudaPTX: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat := make([]float32, len(rows)*cols)
+	for r, row := range rows {
+		copy(flat[r*cols:], row)
+	}
+	exec, err := New().Load(context.Background(), b.Artifact, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := exec.Run(context.Background(), backend.Request{
+		Entry:  "n",
+		Inputs: map[string]any{"x": backend.NewTensorF32([]int{len(rows), cols}, flat)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *backend.Tensor
+	for _, v := range res.Outputs {
+		got = v.Data.(*backend.Tensor)
+	}
+	if got == nil {
+		t.Fatal("missing normalize output")
+	}
+	// Row 0: [H, s, s, s, 0, 0, s, 0] -> out[0] ~= 1.
+	if diff := math.Abs(float64(got.F32[0]) - 1.0); !(diff <= 1e-5) {
+		t.Fatalf("overflow row out[0] = %g, want ~1", got.F32[0])
+	}
+	// Row 1: [FLT_MAX x4, 0 x4] -> out[0..3] = 0.5.
+	for c := range 4 {
+		if diff := math.Abs(float64(got.F32[cols+c]) - 0.5); !(diff <= 1e-6) {
+			t.Fatalf("maxfloat row out[%d] = %g, want 0.5", c, got.F32[cols+c])
+		}
+	}
+	// Row 2: subnormal [1e-25, 0...] -> out[0] = 1.
+	if diff := math.Abs(float64(got.F32[2*cols]) - 1.0); !(diff <= 1e-6) {
+		t.Fatalf("subnormal row out[0] = %g, want 1", got.F32[2*cols])
+	}
+	// Row 3: all zeros -> all zeros.
+	for c := range cols {
+		if got.F32[3*cols+c] != 0 {
+			t.Fatalf("zero row out[%d] = %g, want 0", c, got.F32[3*cols+c])
+		}
+	}
+	// Row 4: [+Inf, 1, 0...] -> [NaN, 0, 0...].
+	if !math.IsNaN(float64(got.F32[4*cols])) || got.F32[4*cols+1] != 0 {
+		t.Fatalf("inf row = %v, want [NaN, 0...]", got.F32[4*cols:5*cols])
+	}
+	// Row 5: [NaN, 1, 2, 3...] -> all NaN.
+	for c := range cols {
+		if !math.IsNaN(float64(got.F32[5*cols+c])) {
+			t.Fatalf("nan row out[%d] = %g, want NaN", c, got.F32[5*cols+c])
+		}
+	}
 }

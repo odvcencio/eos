@@ -343,6 +343,9 @@ func DecodeMLL(data []byte) (*Module, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := reader.Validate(); err != nil {
+		return nil, fmt.Errorf("validate MLL container: %w", err)
+	}
 	body, ok := reader.Section(MLLTagXMTA)
 	if !ok {
 		return nil, fmt.Errorf("mll artifact missing XMTA metadata section")

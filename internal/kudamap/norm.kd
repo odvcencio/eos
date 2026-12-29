@@ -210,10 +210,10 @@ func portable() uses /io/stdout:wo {
         .visible .entry eos_normalize(
             .param .u64 X, .param .u64 OUT, .param .u32 ROWS, .param .u32 COLS)
         {
-            .reg .pred %p;
+            .reg .pred %p, %nan;
             .reg .u32 %row, %col, %cols, %step, %lane, %block;
             .reg .u64 %x, %out, %base, %ptr;
-            .reg .f32 %v, %sum, %tmp, %inv;
+            .reg .f32 %v, %sum, %tmp, %inv, %scale, %otmp;
             mov.u32 %row, %tid.x;
             mov.u32 %step, %ntid.x;
             mov.u32 %block, %ctaid.x;
@@ -245,9 +245,11 @@ func portable() uses /io/stdout:wo {
     """)
     warpSum()
     line("""
+            testp.finite.f32 %p, %sum;
+            @!%p bra SCALED;
+            setp.lt.f32 %p, %sum, 0f00800000;
+            @%p bra SCALED;
             sqrt.rn.f32 %sum, %sum;
-            setp.eq.f32 %p, %sum, 0f00000000;
-            selp.f32 %sum, 0f3f800000, %sum, %p;
             div.rn.f32 %inv, 0f3f800000, %sum;
             mov.u32 %col, %lane;
         WRITE:
@@ -259,6 +261,83 @@ func portable() uses /io/stdout:wo {
             mad.wide.u32 %ptr, %col, 4, %out;
             st.global.f32 [%ptr], %v;
             add.u32 %col, %col, 32;
+            bra WRITE;
+        SCALED:
+            mov.f32 %scale, 0f00000000;
+            setp.ne.f32 %nan, %scale, %scale;
+            mov.u32 %col, %lane;
+        MAXLOOP:
+            setp.ge.u32 %p, %col, %cols;
+            @%p bra MAXRED;
+            mad.wide.u32 %ptr, %col, 4, %x;
+            ld.global.f32 %v, [%ptr];
+            setp.neu.f32 %p, %v, %v;
+            or.pred %nan, %nan, %p;
+            abs.f32 %v, %v;
+            max.f32 %scale, %scale, %v;
+            add.u32 %col, %col, 32;
+            bra MAXLOOP;
+        MAXRED:
+            vote.sync.any.pred %nan, %nan, 0xffffffff;
+    """)
+    var maxMask: u32 = 16
+    while maxMask != 0 {
+        println("            shfl.sync.bfly.b32 %otmp, %scale, {}, 31, 0xffffffff;", maxMask)
+        line("            max.f32 %scale, %scale, %otmp;")
+        maxMask >>= 1
+    }
+    line("""
+            @%nan bra WRITE_NAN;
+            setp.eq.f32 %p, %scale, 0f00000000;
+            @%p bra WRITE_ZERO;
+            testp.finite.f32 %p, %scale;
+            @!%p bra WRITE_INF;
+            mov.f32 %sum, 0f00000000;
+            mov.u32 %col, %lane;
+        SLOOP:
+            setp.ge.u32 %p, %col, %cols;
+            @%p bra SREDUCE;
+            mad.wide.u32 %ptr, %col, 4, %x;
+            ld.global.f32 %v, [%ptr];
+            div.rn.f32 %v, %v, %scale;
+            fma.rn.f32 %sum, %v, %v, %sum;
+            add.u32 %col, %col, 32;
+            bra SLOOP;
+        SREDUCE:
+    """)
+    warpSum()
+    line("""
+            sqrt.rn.f32 %sum, %sum;
+            div.rn.f32 %inv, 0f3f800000, %sum;
+            mov.u32 %col, %lane;
+        SWRITE:
+            setp.ge.u32 %p, %col, %cols;
+            @%p ret;
+            mad.wide.u32 %ptr, %col, 4, %x;
+            ld.global.f32 %v, [%ptr];
+            div.rn.f32 %v, %v, %scale;
+            mul.rn.f32 %v, %v, %inv;
+            mad.wide.u32 %ptr, %col, 4, %out;
+            st.global.f32 [%ptr], %v;
+            add.u32 %col, %col, 32;
+            bra SWRITE;
+        WRITE_NAN:
+            mov.f32 %inv, 0f7fc00000;
+            mov.u32 %col, %lane;
+        NWRITE:
+            setp.ge.u32 %p, %col, %cols;
+            @%p ret;
+            mad.wide.u32 %ptr, %col, 4, %out;
+            st.global.f32 [%ptr], %inv;
+            add.u32 %col, %col, 32;
+            bra NWRITE;
+        WRITE_ZERO:
+            mov.f32 %inv, 0f3f800000;
+            mov.u32 %col, %lane;
+            bra WRITE;
+        WRITE_INF:
+            mov.f32 %inv, 0f00000000;
+            mov.u32 %col, %lane;
             bra WRITE;
         }
     """)

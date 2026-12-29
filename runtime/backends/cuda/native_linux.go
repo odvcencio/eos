@@ -3664,6 +3664,10 @@ func (rt *deviceRuntime) runRowWiseKernel(deviceKernel *deviceKernel, kernel eos
 	if rows == 0 || cols == 0 {
 		return []*backend.Tensor{newOutputTensor(kernel, outShape, nil)}, nil
 	}
+	warpPerRow := prog != nil && strings.Contains(prog.Compiled.Source, "/* eos:warp_per_row */")
+	if warpPerRow && (rows > math.MaxInt32/32 || cols > math.MaxInt32-31) {
+		return nil, fmt.Errorf("kernel %q shape [%d, %d] exceeds warp-per-row 32-bit launch limit", kernel.Name, rows, cols)
+	}
 	inBuf, err := rt.uploadFloat32(in.F32)
 	if err != nil {
 		return nil, err
@@ -3679,7 +3683,7 @@ func (rt *deviceRuntime) runRowWiseKernel(deviceKernel *deviceKernel, kernel eos
 	colsArg := C.int(cols)
 	block := C.uint(firstIntValue(prog.LaunchConfig["launch_block_size"], 128))
 	threads := rows
-	if strings.Contains(prog.Compiled.Source, "/* eos:warp_per_row */") {
+	if warpPerRow {
 		if block < 32 || block%32 != 0 {
 			block = 128
 		}
