@@ -149,8 +149,9 @@ func (p *q4DecodePager) startWorker(m *ResidentExperts, tokens int, prefill bool
 func (p *q4DecodePager) service(m *ResidentExperts) error {
 	fill := p.fill
 	if p.staging() {
-		fill = p.fillStaged
-		defer p.drainPending()
+		queue := &q4StageQueue{pager: p}
+		defer queue.close()
+		fill = queue.fill
 	}
 	var last uint32
 	for !p.stop.Load() {
@@ -194,26 +195,35 @@ func (p *q4DecodePager) service(m *ResidentExperts) error {
 	return nil
 }
 
-func (p *q4DecodePager) fill(m *ResidentExperts, layer, window, n int) error {
-	return p.fillRequests(m, layer, window, p.control[2:2+n])
-}
-
-func (p *q4DecodePager) fillRequests(m *ResidentExperts, layer, window int, requests []uint32) error {
-	var ids [8]int
-	n := len(requests)
-	for i, req := range requests {
-		ids[i] = int(req & 65535)
-		if ids[i] >= m.numExperts || int(req>>16) >= m.paged.device.capacity {
+func checkQ4Requests(m *ResidentExperts, requests []uint32) error {
+	for _, req := range requests {
+		if int(req&65535) >= m.numExperts || int(req>>16) >= m.paged.device.capacity {
 			return fmt.Errorf("invalid Q4 decode request %#x", req)
 		}
 	}
+	return nil
+}
+
+// A guess can never change the plan. Reuse only a completed read for
+// exactly this layer, ID and position in the first window.
+func (p *q4DecodePager) predicted(layer, window, i, id int) bool {
+	if q := p.predictor; q != nil && window == 0 && i < len(q.staged) && q.staged[i] == q4Key(layer, id) {
+		q.used++
+		return true
+	}
+	return false
+}
+
+func (p *q4DecodePager) fill(m *ResidentExperts, layer, window, n int) error {
+	requests := p.control[2 : 2+n]
+	if err := checkQ4Requests(m, requests); err != nil {
+		return err
+	}
 	var errs [8]error
 	var wg sync.WaitGroup
-	// A guess can never change the plan. Reuse only a completed read
-	// for exactly this layer, ID and position in the first window.
 	// Use the worker itself for the last read, including single misses.
 	for i := n - 1; i >= 0; i-- {
-		id := ids[i]
+		id := int(requests[i] & 65535)
 		if p.takePrefetch(m, layer, window, i, id) {
 			continue
 		}
@@ -226,7 +236,7 @@ func (p *q4DecodePager) fillRequests(m *ResidentExperts, layer, window int, requ
 	wg.Wait()
 	for i, err := range errs[:n] {
 		if err != nil {
-			return fmt.Errorf("read Q4 layer %d expert %d: %w", layer, ids[i], err)
+			return fmt.Errorf("read Q4 layer %d expert %d: %w", layer, requests[i]&65535, err)
 		}
 	}
 	return nil
