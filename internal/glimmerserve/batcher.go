@@ -109,6 +109,7 @@ type serveBatcher struct {
 	activeSlots            atomic.Int64
 	queuedReqs             atomic.Int64
 	batchedSteps           atomic.Int64
+	interleavedSteps       atomic.Int64
 	disaggPrefillsOK       atomic.Int64
 	disaggPrefillsFallback atomic.Int64
 	disaggBytesRx          atomic.Int64
@@ -301,6 +302,7 @@ func (s *serveBatcher) stats() map[string]any {
 		"active_slots":             s.activeSlots.Load(),
 		"queued_requests":          s.queuedReqs.Load(),
 		"total_batched_steps":      s.batchedSteps.Load(),
+		"interleaved_steps":        s.interleavedSteps.Load(),
 		"continuous_batching":      s.batchEng != nil,
 		"chunked_prefill":          s.mixedEng != nil,
 		"prefix_blit":              s.copier != nil,
@@ -1020,7 +1022,8 @@ func (s *serveBatcher) loop() {
 				}
 
 				// 2) Distribute remaining budget across ready prefilling slots.
-				remBudget := budget - len(rowSlots)
+				decodeRows := len(rowSlots)
+				remBudget := budget - decodeRows
 				type prefCand struct {
 					a        *activeSlotState
 					maxChunk int
@@ -1131,6 +1134,10 @@ func (s *serveBatcher) loop() {
 					}
 					active = active[:0]
 					continue
+				}
+
+				if decodeRows > 0 && decodeRows < len(rowSlots) {
+					s.interleavedSteps.Add(1)
 				}
 
 				// Pass 1: commit seqLens, record active prefixes, and unblock waiting siblings
