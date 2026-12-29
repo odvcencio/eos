@@ -11,6 +11,8 @@ import (
 
 //go:generate kuda build --target=ptx maps.kd maps.ptx
 
+//go:generate kuda build --target=ptx gelu.kd gelu.ptx
+
 //go:generate sh -c "kuda run norm.kd > norm.ptx.tmp && mv norm.ptx.tmp norm.ptx"
 
 //go:embed maps.ptx
@@ -19,13 +21,15 @@ var maps string
 //go:embed norm.ptx
 var norms string
 
-// Both generators target PTX 6.5 for SM 75. Each entry owns its constants
-// and shared storage, so the two images need just one module header.
+//go:embed gelu.ptx
+var activations string
+
+// All entries target SM 75 and own their constants and shared storage.
 const marker = ".visible .entry "
 
 const header = ".version 6.5\n.target sm_75\n.address_size 64\n"
 
-var module = maps + strings.TrimPrefix(norms, header)
+var module = maps + strings.TrimPrefix(norms, header) + strings.TrimPrefix(activations, header)
 
 // Module returns all entries for a single driver load before graph capture.
 func Module() string { return module }

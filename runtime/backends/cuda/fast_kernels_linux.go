@@ -2703,6 +2703,8 @@ var kudaNormEntries = [...]struct {
 	{fkResidualRMSNormFwdF32, "eos_add_rms_f32"}, {fkResidualRMSNormFwdBF16, "eos_add_rms_bf16"},
 	{fkLayerNormFwdF32, "eos_layer_f32"}, {fkLayerNormFwdBF16, "eos_layer_bf16"},
 	{fkLayerNormBwdF32, "eos_layer_grad_f32"}, {fkLayerNormBwdBF16, "eos_layer_grad_bf16"},
+	{fkGELUFwdF32, "eos_gelu"}, {fkGELUFwdBF16, "eos_gelu_bf16"},
+	{fkGELUBwdF32, "eos_gelu_grad"}, {fkGELUBwdBF16, "eos_gelu_grad_bf16"},
 	{fkRMSNormBwdF32, "eos_rms_grad_f32"}, {fkRMSNormBwdBF16, "eos_rms_grad_bf16"},
 }
 
@@ -2801,7 +2803,7 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 		maps, err := newFastCustomModule(rt, kudamap.Module(), names, true)
 		if err != nil {
 			k.Close()
-			return nil, fmt.Errorf("load Kuda residuals and normalization: %w", err)
+			return nil, fmt.Errorf("load Kuda residuals, activations and normalization: %w", err)
 		}
 		k.maps = maps
 		for i, entry := range kudaNormEntries {
@@ -3346,6 +3348,9 @@ func (k *FastKernels) GELUFwd(stream uintptr, in, out uint64, n int, bf16 bool) 
 	if n <= 0 {
 		return nil
 	}
+	if n > math.MaxInt32-255 {
+		return fmt.Errorf("GELU element count %d exceeds int32 launch range", n)
+	}
 	fk := fkGELUFwdF32
 	if bf16 {
 		fk = fkGELUFwdBF16
@@ -3360,6 +3365,9 @@ func (k *FastKernels) GELUFwd(stream uintptr, in, out uint64, n int, bf16 bool) 
 func (k *FastKernels) GELUBwd(stream uintptr, gradOut, preAct, gradIn uint64, n int, bf16 bool) error {
 	if n <= 0 {
 		return nil
+	}
+	if n > math.MaxInt32-255 {
+		return fmt.Errorf("GELU element count %d exceeds int32 launch range", n)
 	}
 	fk := fkGELUBwdF32
 	if bf16 {

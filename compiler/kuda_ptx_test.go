@@ -136,3 +136,42 @@ func TestKudaPTXNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestKudaPTXGELU(t *testing.T) {
+	const src = "pipeline act(x: f32[D]) -> f32[D] { return gelu(x) }\n"
+	const half = "pipeline halfact(x: f16[B,T,D]) -> f16[B,T,D] { return gelu(x) }\n"
+	for _, on := range []bool{false, true} {
+		b, err := Build([]byte(src+half), Options{KudaPTX: on})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, k := range b.Artifact.Kernels {
+			for _, v := range k.Variants {
+				if !on || v.Backend != eosartifact.BackendCUDA {
+					if v.Binary != nil {
+						t.Fatalf("unexpected image: %s", v.Entry)
+					}
+					continue
+				}
+				if k.DirectKernelOp() != "gelu" || v.Binary == nil || v.Binary.Toolchain != "kuda" || v.Binary.SourceSHA256 != v.ABI.SourceSHA256 {
+					t.Fatalf("missing GELU image %s", v.Entry)
+				}
+				code := string(v.Binary.Data)
+				if !strings.HasPrefix(code, ".version 6.5\n.target sm_75\n") || strings.Count(code, ".visible .entry ") != 1 || !strings.Contains(code, ".visible .entry "+v.Entry+"(") || strings.Count(code, "ex2.approx.f32") != 1 || strings.Contains(code, ".param .u64 ptr2") {
+					t.Fatalf("wrong GELU ABI for %s", v.Entry)
+				}
+				found = true
+			}
+		}
+		if found != on {
+			t.Fatalf("KudaPTX=%t found=%t", on, found)
+		}
+	}
+	const ints = "pipeline integers(x: i32[D]) -> i32[D] { return gelu(x) }\n"
+	for _, s := range []string{ints, src + ints, ints + src} {
+		if _, err := Build([]byte(s), Options{KudaPTX: true}); err == nil || !strings.Contains(err.Error(), "Kuda PTX") {
+			t.Fatalf("expected integer rejection, got %v", err)
+		}
+	}
+}
