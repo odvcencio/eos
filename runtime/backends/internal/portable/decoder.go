@@ -222,24 +222,38 @@ func (d *decoder) NewCache(capacity int) (backend.PortableDecoderCache, error) {
 	if kvSize > math.MaxInt32 {
 		return nil, fmt.Errorf("portable decoder KV buffer exceeds 2 GiB")
 	}
+	residual, up := cfg.HiddenSize, cfg.IntermediateSize
+	if d.packedPrefill {
+		residual, up = 0, 0
+	}
+	rowWords := 2*uint64(cfg.HiddenSize) + 2*uint64(q) + 2*uint64(kv) + uint64(cfg.IntermediateSize) + uint64(residual) + uint64(up)
+	fixedWords := scoreWords + uint64(cfg.VocabSize)
+	if 4*(rowWords+fixedWords) > math.MaxInt32 {
+		return nil, fmt.Errorf("portable decoder scratch exceeds 2 GiB")
+	}
+	// Reserve the fixed KV planes before sizing the variable prompt chunk.
+	// Otherwise a large scratch allocation can crowd out the last KV layer.
+	for i := range d.layerOrder {
+		kvBuf, err := d.device.Allocate(int(kvSize))
+		if err != nil {
+			c.closeLocked()
+			return nil, fmt.Errorf("allocate decoder KV layer %d: %w", i, err)
+		}
+		c.storage = append(c.storage, kvBuf)
+		c.kvBytes += kvSize
+		d.stats.KVBytes += kvSize
+	}
 	for {
 		n := c.batch
-		residual, up := cfg.HiddenSize, cfg.IntermediateSize
-		if d.packedPrefill {
-			residual, up = 0, 0
-		}
-		rowWords := 2*uint64(cfg.HiddenSize) + 2*uint64(q) + 2*uint64(kv) + uint64(cfg.IntermediateSize) + uint64(residual) + uint64(up)
-		size := 4 * (uint64(n)*rowWords + scoreWords + uint64(cfg.VocabSize))
+		size := 4 * (uint64(n)*rowWords + fixedWords)
 		if size > math.MaxInt32 {
-			if n == 1 {
-				return nil, fmt.Errorf("portable decoder scratch exceeds 2 GiB")
-			}
 			c.batch /= 2
 			continue
 		}
 		buf, err := d.device.Allocate(int(size))
 		if err != nil {
 			if n == 1 {
+				c.closeLocked()
 				return nil, fmt.Errorf("allocate decoder scratch: %w", err)
 			}
 			c.batch /= 2
@@ -259,15 +273,7 @@ func (d *decoder) NewCache(capacity int) (backend.PortableDecoderCache, error) {
 	d.stats.ScratchBytes += c.scratchSize
 	c.groups = append(c.groups, Group{d.embedWeights, c.scratchBuf, c.scratchBuf})
 	for i, physical := range d.layerOrder {
-		kvBuf, err := d.device.Allocate(int(kvSize))
-		if err != nil {
-			c.closeLocked()
-			return nil, fmt.Errorf("allocate decoder KV layer %d: %w", i, err)
-		}
-		c.storage = append(c.storage, kvBuf)
-		c.kvBytes += kvSize
-		d.stats.KVBytes += kvSize
-		c.groups = append(c.groups, Group{d.layers[physical].weights, c.scratchBuf, kvBuf})
+		c.groups = append(c.groups, Group{d.layers[physical].weights, c.scratchBuf, c.storage[i]})
 	}
 	head := d.headWeights
 	if head == nil {
@@ -380,13 +386,12 @@ func (c *cache) Close() {
 }
 
 func (c *cache) closeLocked() {
-	if c.scratchBuf == nil {
-		return
-	}
 	for _, buf := range c.storage {
 		buf.Close()
 	}
-	c.scratchBuf.Close()
+	if c.scratchBuf != nil {
+		c.scratchBuf.Close()
+	}
 	c.owner.stats.KVBytes -= c.kvBytes
 	c.owner.stats.ScratchBytes -= c.scratchSize
 	c.kvBytes, c.scratchSize = 0, 0

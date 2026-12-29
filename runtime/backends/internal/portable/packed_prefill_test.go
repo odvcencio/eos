@@ -10,14 +10,16 @@ import (
 type batchTestDevice struct {
 	fusedTestDevice
 	maxBytes int
+	used     int
 	plans    [][]Dispatch
 }
 
 func (*batchTestDevice) SupportsPackedPrefill() bool { return true }
 func (d *batchTestDevice) Allocate(size int) (Buffer, error) {
-	if d.maxBytes > 0 && size > d.maxBytes {
+	if d.maxBytes > 0 && d.used+size > d.maxBytes {
 		return nil, errors.New("device budget")
 	}
+	d.used += size
 	return d.testDevice.Allocate(size)
 }
 func (d *batchTestDevice) Execute(_ []Group, plan []Dispatch, _ uint32, _ []float32) error {
@@ -40,8 +42,10 @@ func TestPackedPrefillPlan(t *testing.T) {
 		packed       bool
 	}{
 		{"full", 0, 16, true},
-		// The KV planes occupy 24*2*64 words. Eight rows fit but 16 do not.
-		{"limited", 15000, 8, true},
+		// 16 rows alone fit, but only eight fit alongside the 12,288-byte KV cache.
+		{"limited", 30000, 8, true},
+		{"one", 15000, 1, true},
+		{"no-scratch", 13000, 0, true},
 		{"unsupported", 0, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -56,7 +60,16 @@ func TestPackedPrefillPlan(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer dec.Close()
+			before := len(device.buffers)
 			cacheHandle, err := dec.NewCache(24)
+			if tc.chunk == 0 {
+				stats := dec.Stats()
+				if err == nil || stats.KVBytes != 0 || stats.ScratchBytes != 0 ||
+					len(device.buffers) != before+1 || !device.buffers[before].closed {
+					t.Fatalf("failed allocation leaked a KV buffer or accounting: %v, %+v", err, stats)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,7 +97,7 @@ func TestPackedPrefillPlan(t *testing.T) {
 			if c.scratchSize != uint64(4*(7*width*tc.chunk+8)) {
 				t.Fatalf("scratch %d", c.scratchSize)
 			}
-			if len(device.plans) != 1+16/tc.chunk {
+			if len(device.plans) != (19+tc.chunk-1)/tc.chunk {
 				t.Fatalf("plans %d", len(device.plans))
 			}
 			for i, plan := range device.plans {
