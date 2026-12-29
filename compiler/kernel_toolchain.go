@@ -254,6 +254,9 @@ func sealKudaMaps(mod *eosartifact.Module) error {
 			if v.Type.Tensor == nil || !kudaMapDType(v.Type.Tensor.DType) {
 				return fmt.Errorf("kernel %q: Kuda PTX requires f16 or f32 tensor inputs and output", kernel.Name)
 			}
+			if rank := len(v.Type.Tensor.Shape); name == "normalize" && rank != 2 && rank != 3 {
+				return fmt.Errorf("kernel %q: Kuda PTX normalization requires a rank-2 or rank-3 tensor, got rank %d", kernel.Name, rank)
+			}
 		}
 		for i := range kernel.Variants {
 			v := &kernel.Variants[i]

@@ -223,13 +223,13 @@ static int eosFastLaunchTyped1D(
 }
 
 static int eosFastLaunchF32ToBF16(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t src, uint64_t dst, int n, char** err) {
-	unsigned int grid = (unsigned int)((n + 255) / 256);
+	unsigned int grid = ((unsigned int)n + 255u) / 256u;
 	void* args[] = {&src, &dst, &n};
 	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
 }
 
 static int eosFastLaunchBF16ToF32(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t src, uint64_t dst, int n, char** err) {
-	unsigned int grid = (unsigned int)((n + 255) / 256);
+	unsigned int grid = ((unsigned int)n + 255u) / 256u;
 	void* args[] = {&src, &dst, &n};
 	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
 }
@@ -2981,6 +2981,9 @@ func (k *FastKernels) F32ToBF16(stream uintptr, src, dst uint64, n int) error {
 	if n <= 0 {
 		return nil
 	}
+	if n > math.MaxInt32 {
+		return fmt.Errorf("element count %d exceeds int32", n)
+	}
 	var errStr *C.char
 	if C.eosFastLaunchF32ToBF16(k.rt.ptr, C.uint64_t(stream), k.funcs[fkF32ToBF16], C.uint64_t(src), C.uint64_t(dst), C.int(n), &errStr) != 0 {
 		return cStringError(errStr)
@@ -2991,6 +2994,9 @@ func (k *FastKernels) F32ToBF16(stream uintptr, src, dst uint64, n int) error {
 func (k *FastKernels) BF16ToF32(stream uintptr, src, dst uint64, n int) error {
 	if n <= 0 {
 		return nil
+	}
+	if n > math.MaxInt32 {
+		return fmt.Errorf("element count %d exceeds int32", n)
 	}
 	var errStr *C.char
 	if C.eosFastLaunchBF16ToF32(k.rt.ptr, C.uint64_t(stream), k.funcs[fkBF16ToF32], C.uint64_t(src), C.uint64_t(dst), C.int(n), &errStr) != 0 {
@@ -3150,9 +3156,22 @@ func (k *FastKernels) EmbedScatterBwd(stream uintptr, tokens, gradOut, gradTable
 	return nil
 }
 
+// Both paths use the same signed 32-bit launch arguments. The CUDA
+// reference also indexes rows with row*d and advances columns by up to
+// 256 lanes. Validate positive dimensions before either path narrows them.
+func checkRMSNormShape(rows, d int) error {
+	if d > math.MaxInt32-255 || rows > math.MaxInt32/d {
+		return fmt.Errorf("RMSNorm shape [%d,%d] exceeds int32 indexing", rows, d)
+	}
+	return nil
+}
+
 func (k *FastKernels) RMSNormFwd(stream uintptr, x, weight, out, invRmsOut uint64, rows, d int, eps float32, bf16 bool) error {
-	if rows <= 0 {
+	if rows <= 0 || d <= 0 {
 		return nil
+	}
+	if err := checkRMSNormShape(rows, d); err != nil {
+		return err
 	}
 	fk := fkRMSNormFwdF32
 	if bf16 {
@@ -3168,6 +3187,9 @@ func (k *FastKernels) RMSNormFwd(stream uintptr, x, weight, out, invRmsOut uint6
 func (k *FastKernels) ResidualRMSNormFwd(stream uintptr, x, residual, weight, resOut, normOut, invRmsOut uint64, rows, d int, eps float32, bf16 bool) error {
 	if rows <= 0 || d <= 0 {
 		return nil
+	}
+	if err := checkRMSNormShape(rows, d); err != nil {
+		return err
 	}
 	fk := fkResidualRMSNormFwdF32
 	if bf16 {
