@@ -5947,8 +5947,12 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 		layer := &d.layers[physIdx]
 		window := d.cfg.WindowForLayer(l)
 
-		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm1W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
-			return nil, nil, err
+		// After the first layer the fused down-projection residual has
+		// already prepared this layer's input, including shared layers.
+		if l == 0 || d.kernels.maps == nil {
+			if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm1W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
+				return nil, nil, err
+			}
 		}
 		if grouped, err := d.projectKudaQ4Group(stream, T,
 			kudaWideOutput{&layer.wq, d.qDim, layer.bq, d.dQ},
@@ -6235,13 +6239,18 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				return nil, nil, err
 			}
 		}
-		if err := d.kernels.AddInplace(stream, d.dX, d.dOOut, T*hidden, false); err != nil {
-			return nil, nil, err
-		}
-
 		// SwiGLU MLP
-		if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm2W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
-			return nil, nil, err
+		if d.kernels.maps != nil {
+			if err := d.kernels.ResidualRMSNormFwd(stream, d.dX, d.dOOut, layer.norm2W, d.dX, d.dXNorm, 0, T, hidden, eps, false); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			if err := d.kernels.AddInplace(stream, d.dX, d.dOOut, T*hidden, false); err != nil {
+				return nil, nil, err
+			}
+			if err := d.kernels.RMSNormFwd(stream, d.dX, layer.norm2W, d.dXNorm, 0, T, hidden, eps, false); err != nil {
+				return nil, nil, err
+			}
 		}
 		if grouped, err := d.projectKudaQ4Group(stream, T,
 			kudaWideOutput{&layer.wGate, inter, 0, d.dGate},
@@ -6280,7 +6289,12 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 				return nil, nil, err
 			}
 		}
-		if err := d.kernels.AddInplace(stream, d.dX, d.dDown, T*hidden, false); err != nil {
+		if d.kernels.maps != nil && l+1 < logical {
+			next := &d.layers[d.cfg.LogicalPhysicalLayer(l+1)]
+			if err := d.kernels.ResidualRMSNormFwd(stream, d.dX, d.dDown, next.norm1W, d.dX, d.dXNorm, 0, T, hidden, eps, false); err != nil {
+				return nil, nil, err
+			}
+		} else if err := d.kernels.AddInplace(stream, d.dX, d.dDown, T*hidden, false); err != nil {
 			return nil, nil, err
 		}
 	}

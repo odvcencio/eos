@@ -861,6 +861,9 @@ func inferSemanticCallType(call *syntax.CallExpr, callable *syntax.CallableDecl,
 			diags = append(diags, diagnosticError(call.Span, "%s requires a tensor input", call.Callee))
 			return hir.Type{}, diags
 		}
+		if env.kudaPTX && (call.Callee == "normalize" || call.Callee == "rmsnorm") && args[0].Tensor != nil && !kudaMapDType(args[0].Tensor.DType) {
+			diags = append(diags, diagnosticError(call.Span, "Kuda PTX requires f16 or f32 tensor normalization, got %s", args[0].Tensor.DType))
+		}
 		return args[0], diags
 	case "dot", "cosine", "l2_distance":
 		if len(args) != 2 {
