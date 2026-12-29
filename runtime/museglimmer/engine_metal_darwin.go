@@ -1800,8 +1800,11 @@ static int gm_step_slots_mixed_impl(EosGlimmerMetalEngine *e, const int *slots, 
             // supply parallelism, so avoid the merge on short contexts.
             int minLen = e->slotSplitMinLen;
             int parts = e->slotSplits;
-            if (e->kudaDecode && nQ == 32 && nKV == 2 && B <= 8 && parts == 32) {
-                minLen = B <= 4 ? 64 : (l->isQ4KV ? 256 : 128);
+            // Q4 full-attention layers can amplify a change in reduction
+            // order in earlier FP16 sliding layers. Preserve the original
+            // partition schedule for the entire mixed-cache model.
+            if (e->kudaDecode && e->fullKVBits == 16 && nQ == 32 && nKV == 2 && B <= 8 && parts == 32) {
+                minLen = B <= 4 ? 64 : 128;
                 parts = maxActiveLen < 320 || (B > 4 && maxActiveLen < 1024) ? 8 : 16;
             }
             const int useSplitK = B <= gmMaxVerify && maxActiveLen >= minLen && parts > 1;

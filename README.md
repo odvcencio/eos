@@ -82,6 +82,29 @@ Muse Glimmer serving supports OpenAI-compatible SSE streaming, tool calling (wit
 python3 scripts/bench_serving.py --url http://127.0.0.1:8080/v1 --concurrency 4 --max-tokens 96
 ```
 
+On Apple Silicon, run the 6,656-wide Glimmer 30B model with Kuda on Metal.
+
+```sh
+EOS_KUDA=all eos-glimmer serve --model /path/to/muse-glimmer-1.5-30b-nvfp4 \
+  --addr 127.0.0.1:8080 --kv-bits 16 --max-ctx 16384 --max-batch 8 --slot-prefill
+```
+
+Check `engine.kuda_nvfp4`, `engine.kuda_attention` and `engine.kuda_norm_pair`
+on `/v1/stats`. These flags report the available projection, attention and
+normalization paths. Large matrix multiplies and FlashAttention prefill
+still use the native Metal kernels. For Q4 KV, Kuda keeps the original
+attention partition order across full and sliding layers.
+
+Metal divides the context budget among slots. The example gives each
+request 2,048 positions. Paged slots use complete 16-token pages. When
+a prompt and its requested output need more than one slot, the server
+waits for active requests to finish and uses the full cache exclusively.
+A request that exceeds the full budget returns HTTP 400. Set `max_tokens`
+to the output length you need to keep shorter requests eligible for batching.
+
+For speculative decoding, add `--dflash /path/to/dflash2 --dflash-mode gpu`.
+To enable reasoning for an individual chat request, set `"reasoning_effort": "low"`.
+
 Verified live measurements (`muse-glimmer-1.5-30b-nvfp4`, `eos serve` / `eos-glimmer serve`, plus kernel parity benches):
 
 | Hardware / Backend | Workload | Result | Notes |

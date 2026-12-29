@@ -119,7 +119,9 @@ kernel void glimmer_metal_embed_norm_prenorm(
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float wSum[16];
+    // SIMD group zero may begin the next reduction before the other
+    // groups have read the first result. Give each pass its own storage.
+    threadgroup float wSum[16], nextSum[16];
     uint nu = uint(n);
     float sum = 0.0f;
     for (uint i = tid; i < nu; i += tsize) {
@@ -133,7 +135,7 @@ kernel void glimmer_metal_embed_norm_prenorm(
         x[i] = v;
         sum2 = fma(v, v, sum2);
     }
-    float inv2 = rsqrt(glimmer_tg_sum_512(sum2, tid, tsize, sg, lane, wSum) / float(nu) + eps);
+    float inv2 = rsqrt(glimmer_tg_sum_512(sum2, tid, tsize, sg, lane, nextSum) / float(nu) + eps);
     for (uint i = tid; i < nu; i += tsize) {
         float o = x[i] * inv2 * (1.0f + wNext[i]);
         out[i] = o;
@@ -160,7 +162,9 @@ kernel void glimmer_metal_postnorm_add_prenorm(
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float wSum[16];
+    // SIMD group zero may begin the next reduction before the other
+    // groups have read the first result. Give each pass its own storage.
+    threadgroup float wSum[16], nextSum[16];
     uint nu = uint(n);
     if (tsize == 512u && nu <= 512u * 14u) {
         float inR[14];
@@ -184,7 +188,7 @@ kernel void glimmer_metal_postnorm_add_prenorm(
             sumNext = fma(r, r, sumNext);
             k++;
         }
-        float invPre = rsqrt(glimmer_tg_sum_512(sumNext, tid, tsize, sg, lane, wSum) / float(nu) + preEps);
+        float invPre = rsqrt(glimmer_tg_sum_512(sumNext, tid, tsize, sg, lane, nextSum) / float(nu) + preEps);
         k = 0u;
         for (uint i = tid; i < nu; i += 512u) {
             float wn = wNext[i];
@@ -209,7 +213,7 @@ kernel void glimmer_metal_postnorm_add_prenorm(
         residual[i] = r;
         sumNext = fma(r, r, sumNext);
     }
-    float invPre = rsqrt(glimmer_tg_sum_512(sumNext, tid, tsize, sg, lane, wSum) / float(nu) + preEps);
+    float invPre = rsqrt(glimmer_tg_sum_512(sumNext, tid, tsize, sg, lane, nextSum) / float(nu) + preEps);
     for (uint i = tid; i < nu; i += tsize) {
         float wn = wNext[i];
         float sc = (addOneNext != 0) ? (1.0f + wn) : wn;
