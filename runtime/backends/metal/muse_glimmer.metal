@@ -381,6 +381,9 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_s1(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
+#ifdef KD_GLIMMER_VOCAB
+        kd_vocab_finish<1>(sVal, sIdx, blockBestVal, blockBestIdx, 4, 0, tg, ntg);
+#else
         float bv = sVal[0];
         int bi = sIdx[0];
         for (uint i = 1u; i < 4u; ++i) {
@@ -391,6 +394,7 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_s1(
         }
         blockBestVal[tg] = bv;
         blockBestIdx[tg] = bi;
+#endif
     }
 }
 
@@ -408,6 +412,16 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_s2(
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
+#ifdef KD_GLIMMER_VOCAB
+    threadgroup KdWinner winners[16];
+    KdWinner best = kd_glimmer_vocab<true>(blockBestVal, blockBestIdx, numBlocks,
+        0, 1, winners, tid, tsize, sg, lane);
+    if (tid == 0) {
+        float v = best.value * outMult;
+        outBestID[0] = best.id == 0x7fffffff ? 0 : best.id;
+        outBestVal[0] = softcap > 0 ? softcap * tanh(v / softcap) : v;
+    }
+#else
     threadgroup float sVal[512];
     threadgroup int sIdx[512];
     float bv = -1e30f;
@@ -442,6 +456,7 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_s2(
         outBestID[0] = (sIdx[0] == 0x7fffffff) ? 0 : sIdx[0];
         outBestVal[0] = v;
     }
+#endif
 }
 
 // 9) Zero-barrier 1-simdgroup-per-head QK-norm + half-split RoPE + FP16 KV append.
@@ -468,6 +483,11 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_dev(
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
     int pos = dState[0];
+#ifdef KD_GLIMMER_CACHE
+    ulong row = pos % maxSlots;
+    kd_glimmer_append(KdHalfWriter{kCache, vCache}, q, k, v,
+        ropeTable, maxRoPEPos, pos, row, nQ, nKV, ropeTheta, qkScale, eps, bid, lane);
+#else
     bool isQ = (int(bid) < nQ);
     int head = isQ ? int(bid) : (int(bid) - nQ);
     int off = head * headDim;
@@ -518,6 +538,7 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_dev(
         *reinterpret_cast<device half2*>(vCache + cBase + i0) = half2(half(vlo.x), half(vlo.y));
         *reinterpret_cast<device half2*>(vCache + cBase + j0) = half2(half(vhi.x), half(vhi.y));
     }
+#endif
 }
 
 // 10) Split-KV, 4-Q-Heads-per-TG Flash-Decoding (ZERO threadgroup_barrier in KV loop!).
@@ -604,7 +625,7 @@ kernel void glimmer_metal_gqa_decode_split_dev(
 }
 
 // 11) Split-KV merge + sigmoid output gate (+ optional half outH).
-// Grid: nQ, Threads/TG: headDim (128).
+// Grid: nQ, Threads/TG: 32 with Kuda, headDim (128) with native Metal.
 kernel void glimmer_metal_gqa_decode_merge_gate_dev(
     device const float* partialM     [[buffer(0)]],
     device const float* partialL     [[buffer(1)]],
@@ -618,6 +639,10 @@ kernel void glimmer_metal_gqa_decode_merge_gate_dev(
     uint qh                          [[threadgroup_position_in_grid]],
     uint d                           [[thread_position_in_threadgroup]]
 ) {
+#ifdef KD_GLIMMER_CACHE
+    kd_glimmer_merge(partialM, partialL, partialO, gate, out, outH, writeH,
+        qh, numSplits, d);
+#else
     int baseS = int(qh) * numSplits;
     float mMax = -1e30f;
     for (int s = 0; s < numSplits; ++s) {
@@ -641,6 +666,7 @@ kernel void glimmer_metal_gqa_decode_merge_gate_dev(
     float res = a / (1.0f + exp(-g));
     out[qOff] = res;
     if (writeH != 0) outH[qOff] = half(res);
+#endif
 }
 
 // 12) Batched embed lookup (B <= 8).
@@ -942,6 +968,12 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_batch_dev(
     int b = int(tg.y);
     if (b >= dVerifyState[1]) return;
     int pos = dVerifyState[0] + b;
+#ifdef KD_GLIMMER_CACHE
+    ulong qOff = ulong(b) * nQ * headDim, kvOff = ulong(b) * nKV * headDim;
+    ulong row = pos % maxSlots;
+    kd_glimmer_append(KdHalfWriter{kCache, vCache}, q + qOff, k + kvOff, v + kvOff,
+        ropeTable, maxRoPEPos, pos, row, nQ, nKV, ropeTheta, qkScale, eps, tg.x, lane);
+#else
     int bid = int(tg.x);
     bool isQ = (bid < nQ);
     int head = isQ ? bid : (bid - nQ);
@@ -993,6 +1025,7 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_batch_dev(
         *reinterpret_cast<device half2*>(vCache + cBase + i0) = half2(half(vlo.x), half(vlo.y));
         *reinterpret_cast<device half2*>(vCache + cBase + j0) = half2(half(vhi.x), half(vhi.y));
     }
+#endif
 }
 
 // 19) Batched causal GQA + output gate (+ optional half outH, skips b >= dVerifyState[1]).
@@ -1077,6 +1110,16 @@ kernel void glimmer_metal_argmax_batch_s1(
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
+#ifdef KD_GLIMMER_VOCAB
+    threadgroup KdWinner winners[8];
+    KdWinner best = kd_glimmer_vocab<false>(logits + ulong(tg.y) * vocab, nullptr, vocab,
+        tg.x, ntg.x, winners, tid2.x, tsize2.x, sg, lane);
+    if (tid2.x == 0) {
+        ulong i = ulong(tg.y) * ntg.x + tg.x;
+        blockBestVal[i] = best.value;
+        blockBestIdx[i] = best.id;
+    }
+#else
     uint tid = tid2.x;
     uint tsize = tsize2.x;
     threadgroup float sVal[256];
@@ -1112,6 +1155,7 @@ kernel void glimmer_metal_argmax_batch_s1(
         blockBestVal[outOff] = sVal[0];
         blockBestIdx[outOff] = sIdx[0];
     }
+#endif
 }
 
 // 21) 2-stage multi-block batch argmax stage 2. Grid: (B), Threads/TG: 64.
@@ -1126,6 +1170,13 @@ kernel void glimmer_metal_argmax_batch_s2(
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
+#ifdef KD_GLIMMER_VOCAB
+    threadgroup KdWinner winners[2];
+    ulong base = ulong(b) * numBlocks;
+    KdWinner best = kd_glimmer_vocab<true>(blockBestVal + base, blockBestIdx + base,
+        numBlocks, 0, 1, winners, tid, tsize, sg, lane);
+    if (tid == 0) outBestIDs[b] = best.id == 0x7fffffff ? 0 : best.id;
+#else
     threadgroup float sVal[64];
     threadgroup int sIdx[64];
     ulong base = (ulong)b * uint(numBlocks);
@@ -1156,6 +1207,7 @@ kernel void glimmer_metal_argmax_batch_s2(
     if (tid == 0u) {
         outBestIDs[b] = (sIdx[0] == 0x7fffffff) ? 0 : sIdx[0];
     }
+#endif
 }
 
 // ============================================================================
@@ -1199,6 +1251,10 @@ inline void glimmer_append_q4_head(
     float ropeTheta, float qkScale, float eps,
     uint bid, uint lane, threadgroup float* sK, threadgroup float* sV
 ) {
+#ifdef KD_GLIMMER_CACHE
+    kd_glimmer_append(KdQ4Writer{kCodes, kScales, vCodes, vScales}, q, k, v,
+        ropeTable, maxRoPEPos, pos, pos % maxSlots, nQ, nKV, ropeTheta, qkScale, eps, bid, lane);
+#else
     bool isQ = (int(bid) < nQ);
     int head = isQ ? int(bid) : (int(bid) - nQ);
     int off = head * headDim;
@@ -1262,6 +1318,7 @@ inline void glimmer_append_q4_head(
             vScales[sBase] = vsOut;
         }
     }
+#endif
 }
 
 // 22) QK-norm + RoPE + Q4 KV append (1 simdgroup/head, zero CTA barriers).
@@ -1771,6 +1828,10 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_s1_h(
     threadgroup int sIdx[8];
     for (uint i = tid; i < 256u; i += tsize) sLut[i] = lut256[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef KD_GLIMMER_VOCAB
+    kd_vocab_project<1, 2, true, 1>(KdGlimmerMatrix{wCodes, wScales, wGlobalScale},
+        x, vocab, cols, blockBestVal, blockBestIdx, sLut, sVal, sIdx, tg, ntg, sg, nSG, lane);
+#else
     uint stride = (ntg * nSG) << 1;
     uint vu = uint(vocab);
     float bestV = -1e30f;
@@ -1799,6 +1860,7 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_s1_h(
         blockBestVal[tg] = bv;
         blockBestIdx[tg] = bi;
     }
+#endif
 }
 
 // Exact branchless FP16 E2M1x4 ALU unpack (zero sLut TG bank conflicts, bit-exact for all 16 values!).
@@ -2736,6 +2798,9 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_b8_mma(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u && lane < bu) {
+#ifdef KD_GLIMMER_VOCAB
+        kd_vocab_finish<8>(sBestV[0], sBestI[0], blockBestVal, blockBestIdx, 4, lane, tg, ntg);
+#else
         float fv = sBestV[0][lane];
         int fi = sBestI[0][lane];
         for (uint s = 1u; s < 4u; ++s) {
@@ -2749,6 +2814,7 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_b8_mma(
         ulong outOff = (ulong)lane * ntg + tg;
         blockBestVal[outOff] = fv;
         blockBestIdx[outOff] = fi;
+#endif
     }
 }
 
@@ -4096,6 +4162,12 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_slots(
     int b = int(tg.y);
     int slotIdx = dSlotMeta[b * 2 + 0];
     int pos = dSlotMeta[b * 2 + 1];
+#ifdef KD_GLIMMER_CACHE
+    ulong qOff = ulong(b) * nQ * headDim, kvOff = ulong(b) * nKV * headDim;
+    ulong row = ulong(slotIdx) * slotCap + pos % slotCap;
+    kd_glimmer_append(KdHalfWriter{kCache, vCache}, q + qOff, k + kvOff, v + kvOff,
+        ropeTable, maxRoPEPos, pos, row, nQ, nKV, ropeTheta, qkScale, eps, tg.x, lane);
+#else
     int bid = int(tg.x);
     bool isQ = (bid < nQ);
     int head = isQ ? bid : (bid - nQ);
@@ -4147,6 +4219,7 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_slots(
         *reinterpret_cast<device half2*>(vCache + cBase + i0) = half2(half(vlo.x), half(vlo.y));
         *reinterpret_cast<device half2*>(vCache + cBase + j0) = half2(half(vhi.x), half(vhi.y));
     }
+#endif
 }
 
 kernel void glimmer_metal_gqa_decode_gate_slots(
@@ -4489,7 +4562,7 @@ kernel void glimmer_metal_gqa_decode_split_q4_slots(
 }
 
 // Multi-slot Split-KV merge + sigmoid output gate (+ optional half outH).
-// Grid: (nQ, B), Threads/TG: headDim (128).
+// Grid: (nQ, B), Threads/TG: 32 with Kuda, headDim (128) with native Metal.
 kernel void glimmer_metal_gqa_decode_merge_gate_slots(
     device const float* partialM     [[buffer(0)]],
     device const float* partialL     [[buffer(1)]],
@@ -4504,6 +4577,10 @@ kernel void glimmer_metal_gqa_decode_merge_gate_slots(
     uint2 tg                         [[threadgroup_position_in_grid]],
     uint d                           [[thread_index_in_threadgroup]]
 ) {
+#ifdef KD_GLIMMER_CACHE
+    kd_glimmer_merge(partialM, partialL, partialO, gate, out, outH, writeH,
+        ulong(tg.y) * nQ + tg.x, numSplits, d);
+#else
     int qh = int(tg.x);
     int b = int(tg.y);
     int baseS = (b * nQ + qh) * numSplits;
@@ -4529,6 +4606,7 @@ kernel void glimmer_metal_gqa_decode_merge_gate_slots(
     float res = a / (1.0f + exp(-g));
     out[qOff] = res;
     if (writeH != 0) outH[qOff] = half(res);
+#endif
 }
 
 // =============================================================================
@@ -5092,6 +5170,10 @@ inline void glimmer_lmhead_bN_u2_2r_impl(
     threadgroup const half2* sLut, threadgroup float sBestV[8][8], threadgroup int sBestI[8][8],
     uint tg, uint ntg, uint sg, uint nSG, uint lane
 ) {
+#ifdef KD_GLIMMER_VOCAB
+    kd_vocab_project<EXACT_B, 2, false, 8>(KdGlimmerMatrix{wCodes, wScales, wGlobalScale},
+        x, vu, cols, blockBestVal, blockBestIdx, sLut, sBestV[0], sBestI[0], tg, ntg, sg, nSG, lane);
+#else
     float bv[EXACT_B]; int bi[EXACT_B];
     #pragma unroll
     for (uint b = 0u; b < EXACT_B; ++b) { bv[b] = -1e30f; bi[b] = 0x7fffffff; }
@@ -5133,6 +5215,7 @@ inline void glimmer_lmhead_bN_u2_2r_impl(
         blockBestVal[outOff] = fv;
         blockBestIdx[outOff] = fi;
     }
+#endif
 }
 
 template <uint EXACT_B>
@@ -5143,6 +5226,10 @@ inline void glimmer_lmhead_bN_u2_4r_impl(
     threadgroup const half2* sLut, threadgroup float sBestV[8][8], threadgroup int sBestI[8][8],
     uint tg, uint ntg, uint sg, uint nSG, uint lane
 ) {
+#ifdef KD_GLIMMER_VOCAB
+    kd_vocab_project<EXACT_B, 4, false, 8>(KdGlimmerMatrix{wCodes, wScales, wGlobalScale},
+        x, vu, cols, blockBestVal, blockBestIdx, sLut, sBestV[0], sBestI[0], tg, ntg, sg, nSG, lane);
+#else
     float bv[EXACT_B]; int bi[EXACT_B];
     #pragma unroll
     for (uint b = 0u; b < EXACT_B; ++b) { bv[b] = -1e30f; bi[b] = 0x7fffffff; }
@@ -5188,6 +5275,7 @@ inline void glimmer_lmhead_bN_u2_4r_impl(
         blockBestVal[outOff] = fv;
         blockBestIdx[outOff] = fi;
     }
+#endif
 }
 
 // B=1..5 register-tiled 2-row/sg (16 rows/TG @ 8 warps).
@@ -5390,6 +5478,10 @@ inline void glimmer_append_q4_head_phys(
     float ropeTheta, float qkScale, float eps,
     uint bid, uint lane, threadgroup float* sK, threadgroup float* sV
 ) {
+#ifdef KD_GLIMMER_CACHE
+    kd_glimmer_append(KdQ4Writer{kCodes, kScales, vCodes, vScales}, q, k, v,
+        ropeTable, maxRoPEPos, pos, physRow, nQ, nKV, ropeTheta, qkScale, eps, bid, lane);
+#else
     bool isQ = (int(bid) < nQ);
     int head = isQ ? int(bid) : (int(bid) - nQ);
     int off = head * headDim;
@@ -5452,6 +5544,7 @@ inline void glimmer_append_q4_head_phys(
             vScales[sBase] = vsOut;
         }
     }
+#endif
 }
 
 kernel void glimmer_metal_qk_norm_rope_kv_append_paged(
@@ -5477,6 +5570,12 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_paged(
     int b = int(tg.y);
     int slotIdx = dSlotMeta[b * 2 + 0];
     int pos = dSlotMeta[b * 2 + 1];
+#ifdef KD_GLIMMER_CACHE
+    ulong qOff = ulong(b) * nQ * headDim, kvOff = ulong(b) * nKV * headDim;
+    ulong row = (ulong(blockTable[slotIdx * maxBlocksPerSlot + (pos >> 4)]) << 4) + (pos & 15);
+    kd_glimmer_append(KdHalfWriter{kCache, vCache}, q + qOff, k + kvOff, v + kvOff,
+        ropeTable, maxRoPEPos, pos, row, nQ, nKV, ropeTheta, qkScale, eps, tg.x, lane);
+#else
     int bid = int(tg.x);
     bool isQ = (bid < nQ);
     int head = isQ ? bid : (bid - nQ);
@@ -5529,6 +5628,7 @@ kernel void glimmer_metal_qk_norm_rope_kv_append_paged(
         *reinterpret_cast<device half2*>(vCache + cBase + i0) = half2(half(vlo.x), half(vlo.y));
         *reinterpret_cast<device half2*>(vCache + cBase + j0) = half2(half(vhi.x), half(vhi.y));
     }
+#endif
 }
 
 kernel void glimmer_metal_gqa_decode_gate_paged(

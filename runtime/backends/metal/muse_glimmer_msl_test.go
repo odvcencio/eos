@@ -90,15 +90,25 @@ func TestMuseGlimmerMetalBatchBindings(t *testing.T) {
 
 func TestKudaGlimmerMetalModule(t *testing.T) {
 	stock, kd := MuseGlimmerMetalSource(), KudaGlimmerMetalSource()
-	for _, def := range []string{"#define KD_GLIMMER_MMA", "#define KD_GLIMMER_FLASH", "#define KD_GLIMMER_NVFP4", "#define KD_GLIMMER_ATTENTION", "kernel void kd_glimmer_norm_pair("} {
+	for _, def := range []string{"#define KD_GLIMMER_CACHE", "#define KD_GLIMMER_VOCAB", "#define KD_GLIMMER_MMA", "#define KD_GLIMMER_FLASH", "#define KD_GLIMMER_NVFP4", "#define KD_GLIMMER_ATTENTION", "kernel void kd_glimmer_norm_pair("} {
 		if strings.Contains(stock, def) || strings.Count(kd, def) != 1 {
 			t.Errorf("unexpected module selection for %s", def)
 		}
 	}
-	for _, name := range []string{"kd_glimmer_project", "kd_glimmer_swiglu", "kd_glimmer_attend", "kd_glimmer_mma", "kd_glimmer_panel", "kd_glimmer_flash"} {
+	for _, name := range []string{"kd_glimmer_project", "kd_glimmer_swiglu", "kd_glimmer_attend", "kd_glimmer_mma", "kd_glimmer_panel", "kd_glimmer_flash", "kd_vocab_project"} {
 		def, use := strings.Index(kd, "void "+name+"("), strings.Index(kd, name+"<")
 		if def < 0 || use < def {
 			t.Errorf("missing or misplaced implementation for %s", name)
+		}
+	}
+	for call, want := range map[string]int{
+		"kd_glimmer_append(": 6, // Four FP16 routes and two shared Q4 helpers.
+		"kd_glimmer_merge(":  2,
+		"kd_glimmer_vocab<":  3,
+		"kd_vocab_project<":  3,
+	} {
+		if got := strings.Count(stock, call); got != want {
+			t.Errorf("%s has %d call sites, want %d", call, got, want)
 		}
 	}
 }
