@@ -4541,6 +4541,11 @@ func (e *MetalEngine) SlotContextCap() int {
 	if e == nil || e.eng == nil {
 		return 0
 	}
+	// The physical stride may end with a partial page. Keep that
+	// storage for linear generation, but never admit it via the page table.
+	if e.eng.usePagedKV != 0 {
+		return int(e.eng.maxBlocksPerSlot) * PagedKVBlockSize
+	}
 	return int(e.eng.slotCapFull)
 }
 
@@ -4733,7 +4738,7 @@ func (e *MetalEngine) ResetSlot(slot int) {
 func (e *MetalEngine) SetSlotSeqLen(slot, seqLen int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if slot >= 0 && slot < len(e.slotSeqLens) && seqLen >= 0 && (e.eng == nil || seqLen <= int(e.eng.slotCapFull)) {
+	if slot >= 0 && slot < len(e.slotSeqLens) && seqLen >= 0 && (e.eng == nil || seqLen <= e.SlotContextCap()) {
 		e.slotSeqLens[slot] = seqLen
 		if e.radixKV != nil {
 			e.radixKV.SetSlotLen(slot, seqLen)
@@ -4986,7 +4991,7 @@ func (e *MetalEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, ove
 		return 0, fmt.Errorf("MetalEngine is closed")
 	}
 	maxSlots := int(e.eng.maxBatchSlots)
-	slotCapFull := int(e.eng.slotCapFull)
+	slotCapFull := e.SlotContextCap()
 	slotCapSlide := int(e.eng.slotCapSlide)
 	sw := int(e.eng.slidingWindow)
 	if slot < 0 || slot >= maxSlots {
@@ -5127,7 +5132,7 @@ func (e *MetalEngine) StepBatchSlots(slots []int, tokenIDs []int) ([]int, error)
 		return nil, fmt.Errorf("MetalEngine is closed")
 	}
 	maxSlots := int(e.eng.maxBatchSlots)
-	slotCapFull := int(e.eng.slotCapFull)
+	slotCapFull := e.SlotContextCap()
 	if len(slots) > maxSlots {
 		return nil, fmt.Errorf("Metal batch %d exceeds maxBatchSlots %d", len(slots), maxSlots)
 	}
@@ -5202,7 +5207,7 @@ func (e *MetalEngine) StepSpecBatchSlots(slots, positions, tokenIDs []int) ([]in
 		return nil, fmt.Errorf("untuned Metal spec batch %d exceeds 8", n)
 	}
 	maxSlots := int(e.eng.maxBatchSlots)
-	slotCapFull := int(e.eng.slotCapFull)
+	slotCapFull := e.SlotContextCap()
 	type slotPos struct{ slot, pos int }
 	seen := make(map[slotPos]bool, n)
 	cSlots := make([]C.int, n)
@@ -5302,7 +5307,7 @@ func (e *MetalEngine) StepMixedBatchSlots(slots, positions, tokenIDs, logitRows 
 		return nil, fmt.Errorf("Metal mixed batch %d exceeds %d", n, maxB)
 	}
 	maxSlots := int(e.eng.maxBatchSlots)
-	slotCapFull := int(e.eng.slotCapFull)
+	slotCapFull := e.SlotContextCap()
 	slotCapSlide := int(e.eng.slotCapSlide)
 	sw := int(e.eng.slidingWindow)
 	type slotPos struct{ slot, pos int }
@@ -5440,7 +5445,7 @@ func (e *MetalEngine) CopySlotPrefix(dstSlot, srcSlot, prefixLen int) error {
 		return fmt.Errorf("MetalEngine is closed")
 	}
 	maxSlots := int(e.eng.maxBatchSlots)
-	slotCapFull := int(e.eng.slotCapFull)
+	slotCapFull := e.SlotContextCap()
 	slotCapSlide := int(e.eng.slotCapSlide)
 	sw := int(e.eng.slidingWindow)
 	if dstSlot < 0 || dstSlot >= maxSlots || srcSlot < 0 || srcSlot >= maxSlots {

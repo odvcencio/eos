@@ -154,3 +154,23 @@ func TestKudaGlimmerAttention(t *testing.T) {
 		}
 	}
 }
+
+func TestMetalSlotCapExcludesPartialPages(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	// A 4096-token budget divided among three slots has an even
+	// stride of 1364. Only 85 complete pages fit per slot.
+	for _, paged := range []bool{false, true} {
+		e := openMetalPagedTestEngine(t, 16, 3, 1364, paged)
+		want := 1364
+		if paged {
+			want = 1360
+		}
+		got, stride, total := e.SlotContextCap(), int(e.eng.slotCapFull), int(e.eng.maxFullSlots)
+		_ = e.Close()
+		if got != want || stride != 1364 || total != 4092 {
+			t.Fatalf("paged=%t cap=%d stride=%d total=%d", paged, got, stride, total)
+		}
+	}
+}

@@ -1343,17 +1343,18 @@ func TestMultiSlotSpecWorksPastSlidingRingCap(t *testing.T) {
 
 type fullCacheEngine struct{ *mockBatchEngine }
 
-func (*fullCacheEngine) SlotContextCap() int     { return 8 }
-func (*fullCacheEngine) GenerateSlidingCap() int { return 32 }
+func (*fullCacheEngine) SlotContextCap() int     { return 1360 }
+func (*fullCacheEngine) GenerateSlidingCap() int { return 4092 }
 
 func TestBatcherUsesFullCacheForOversizeMetalRequests(t *testing.T) {
-	eng := &fullCacheEngine{&mockBatchEngine{maxSlots: 4}}
-	b := newServeBatcher(eng, 4)
+	eng := &fullCacheEngine{&mockBatchEngine{maxSlots: 3}}
+	b := newServeBatcher(eng, 3)
 	defer b.close()
 	for _, tc := range []struct{ prompt, tokens, calls int }{
-		{6, 3, 0}, // final prediction requires no additional KV position
-		{6, 4, 1},
-		{9, 1, 2},
+		{1360, 1, 0}, // final prediction requires no additional KV position
+		{1358, 3, 0},
+		{1358, 4, 1},
+		{1361, 1, 2},
 		{2, 4, 2}, // resume batched serving
 	} {
 		res := b.submit(&batchRequest{promptIDs: make([]int, tc.prompt), maxTokens: tc.tokens, temperature: 0.4, topP: 0.85})
