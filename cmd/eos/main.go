@@ -357,6 +357,7 @@ func runCompile(args []string) error {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
 	bundleDir := fs.String("bundle", "", "write inspection bundle sidecar directory")
 	validateKernels := fs.Bool("validate-kernels", false, "record Prism kernel source validation status in the bundle manifest")
+	kudaPTX := fs.Bool("kuda-ptx", false, "embed Kuda PTX for direct +, -, * and / kernels (CUDA sm_75+)")
 	offlineBackend := fs.String("offline-backend", "", "offline-compile kernel variants for cuda or metal")
 	offlineTool := fs.String("offline-tool", "", "offline kernel compiler (default: nvcc or xcrun)")
 	offlineArch := fs.String("offline-arch", "", "CUDA SM architecture such as sm_90")
@@ -365,7 +366,7 @@ func runCompile(args []string) error {
 		return err
 	}
 	if fs.NArg() == 0 || fs.Arg(0) == "" {
-		return fmt.Errorf("usage: eos compile [--bundle dir] [--validate-kernels] [--offline-backend cuda --offline-arch sm_90] <source.eos> [output.mll]")
+		return fmt.Errorf("usage: eos compile [--bundle dir] [--validate-kernels] [--kuda-ptx | --offline-backend cuda --offline-arch sm_90] <source.eos> [output.mll]")
 	}
 	srcPath := fs.Arg(0)
 	outPath := defaultArtifactPath(srcPath)
@@ -378,7 +379,10 @@ func runCompile(args []string) error {
 		return err
 	}
 	moduleName := strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
-	bundle, err := compiler.Build(src, compiler.Options{ModuleName: moduleName})
+	if *kudaPTX && (*offlineBackend != "" || *offlineArch != "" || *offlineFormat != "" || *offlineTool != "") {
+		return fmt.Errorf("--kuda-ptx cannot be combined with --offline-* flags")
+	}
+	bundle, err := compiler.Build(src, compiler.Options{ModuleName: moduleName, KudaPTX: *kudaPTX})
 	if err != nil {
 		return attachSource(srcPath, src, err)
 	}

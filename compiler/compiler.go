@@ -16,6 +16,8 @@ import (
 type Options struct {
 	ModuleName string
 	Preset     Preset
+	// KudaPTX embeds Kuda-built CUDA images for direct pointwise arithmetic.
+	KudaPTX bool
 }
 
 // Preset selects a built-in bootstrap module shape.
@@ -65,6 +67,7 @@ func Build(src []byte, opts Options) (*Bundle, error) {
 		return nil, &DiagnosticsError{Diagnostics: diags}
 	}
 	env := newModuleTypeEnv(file)
+	env.kudaPTX = opts.KudaPTX
 	if sema := semanticDiagnosticsWithEnv(file, env); len(sema) > 0 {
 		return nil, &DiagnosticsError{Diagnostics: sema}
 	}
@@ -80,6 +83,11 @@ func Build(src []byte, opts Options) (*Bundle, error) {
 		return nil, err
 	}
 
+	if opts.KudaPTX {
+		if err := sealKudaMaps(a); err != nil {
+			return nil, err
+		}
+	}
 	if err := a.Validate(); err != nil {
 		return nil, err
 	}
@@ -2136,6 +2144,7 @@ func strconvSafeName(in string) string {
 }
 
 type moduleTypeEnv struct {
+	kudaPTX   bool
 	params    map[string]hir.Type
 	callables map[string]*syntax.CallableDecl
 	consts    map[string]string
@@ -2299,7 +2308,11 @@ func inferBinaryExprPlan(e *syntax.BinaryExpr, output string, callable *syntax.C
 		return leftType, steps, buffers, newKernels, nil
 	}
 	name := binaryKernelName(e.Op)
-	steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: name, Kernel: name, Inputs: []string{leftName, rightName}, Outputs: []string{output}})
+	var attrs map[string]string
+	if leftType.Tensor != nil && leftType.Tensor.DType != "" {
+		attrs = map[string]string{"dtype": leftType.Tensor.DType}
+	}
+	steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: name, Kernel: name, Inputs: []string{leftName, rightName}, Outputs: []string{output}, Attributes: attrs})
 	buffers = appendIfMissingBuffer(buffers, bufferForValue(output, leftType, false))
 	newKernels = appendKernelsIfMissing(newKernels, synthesizeBinaryKernel(e, leftType, env, consts))
 	return leftType, steps, buffers, newKernels, nil

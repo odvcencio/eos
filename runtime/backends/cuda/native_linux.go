@@ -3054,6 +3054,7 @@ type deviceRuntime struct {
 	geluForwardKernel           *auxKernel
 	geluBackwardKernel          *auxKernel
 	matMulStats                 backend.MatMulAcceleratorStats
+	deviceKernels               []*deviceKernel
 	graphCache                  map[string]*cudaGraph
 	profileEventMu              sync.Mutex
 	profileEvents               map[string]*C.EosCudaProfileEventPair
@@ -3461,6 +3462,13 @@ func (rt *deviceRuntime) close() {
 	rt.geluForwardKernel = nil
 	rt.destroyAuxKernel(rt.geluBackwardKernel)
 	rt.geluBackwardKernel = nil
+	for _, k := range rt.deviceKernels {
+		if k != nil && k.ptr != nil {
+			C.eosCudaKernelDestroy(k.ptr)
+			k.ptr = nil
+		}
+	}
+	rt.deviceKernels = nil
 	rt.releaseAllAttentionResidentTrainHandles()
 	rt.releaseAllFFNResidentTrainHandles()
 	cleanupFastBERTInferenceState(rt)
@@ -3538,6 +3546,7 @@ func (rt *deviceRuntime) attachDeviceExecution(prog *backend.NativeKernelProgram
 	if err != nil {
 		return err
 	}
+	rt.deviceKernels = append(rt.deviceKernels, deviceKernel)
 	prog.LaunchConfig["device_execution"] = true
 	prog.LaunchConfig["execution_mode"] = "cuda_device"
 	prog.LaunchConfig["launch_compiler"] = compiledKernelCompiler(prog.Compiled)
@@ -3748,7 +3757,16 @@ func (rt *deviceRuntime) runElementWiseKernel(deviceKernel *deviceKernel, kernel
 	if lhs == nil || rhs == nil || !lhs.EqualShape(rhs) {
 		return nil, fmt.Errorf("kernel %q expected matching input shapes", kernel.Name)
 	}
-	elements := lhs.Elements()
+	elements, err := checkedProduct(fmt.Sprintf("kernel %q element-wise input", kernel.Name), lhs.Shape...)
+	if err != nil {
+		return nil, err
+	}
+	if elements > math.MaxInt32 || len(lhs.F32) != elements || len(rhs.F32) != elements {
+		return nil, fmt.Errorf("kernel %q expected matching float buffers and a 32-bit element count", kernel.Name)
+	}
+	if elements == 0 {
+		return []*backend.Tensor{newOutputTensor(kernel, append([]int(nil), lhs.Shape...), nil)}, nil
+	}
 	lhsBuf, err := rt.uploadFloat32(lhs.F32)
 	if err != nil {
 		return nil, err

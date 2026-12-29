@@ -135,6 +135,32 @@ func TestRunKernelsValidateRecordsPrismChecks(t *testing.T) {
 	}
 }
 
+func TestRunCompileKudaPTX(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "residual.eos")
+	out := filepath.Join(dir, "residual.mll")
+	if err := os.WriteFile(source, []byte("pipeline residual(x: f32[T, D], delta: f32[T, D]) -> f32[T, D] { return x + delta }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCompile([]string{"--kuda-ptx", "--offline-backend", "cuda", source, out}); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("incompatible flags: %v", err)
+	}
+	if err := runCompile([]string{"--kuda-ptx", source, out}); err != nil {
+		t.Fatal(err)
+	}
+	mod, err := eosartifact.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kernel := range mod.Kernels {
+		for _, v := range kernel.Variants {
+			if v.Backend == eosartifact.BackendCUDA && v.Binary != nil && v.Binary.Toolchain == "kuda" {
+				return
+			}
+		}
+	}
+	t.Fatal("no sealed Kuda image")
+}
 func TestRunCompileBundleWritesInspectionArtifacts(t *testing.T) {
 	dir := t.TempDir()
 	srcPath := copyExampleFile(t, dir, "embed.eos")

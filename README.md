@@ -882,6 +882,39 @@ eos run embed.mll embed
 
 Or run built-in demos: `eos demo tiny_embed`, `eos demo tiny_decode`, `eos demo tiny_score`, `eos demo tiny_rerank`, `eos demo tiny_select`.
 
+#### Embed Kuda arithmetic in a portable model
+
+Save this pipeline as `residual.eos` and run
+`eos compile --kuda-ptx residual.eos residual.mll`.
+
+```eos
+pipeline residual(x: f32[T, D], delta: f32[T, D]) -> f32[T, D] {
+    return x + delta
+}
+```
+
+On a CUDA device with compute capability 7.5 or later, Eos loads the
+embedded PTX for direct elementwise `+`, `-`, `*` and `/` kernels. The
+compiler records each image and its source digest in the existing `.mll`
+CUDA variant. Other operations and other backends keep their usual paths.
+Use `f16` or `f32` when both operands are tensors. The flag rejects
+integer tensor pairs even in a second pipeline. Scalar operations keep
+their existing path. The flag also fails when no kernel qualifies or
+when combined with `--offline-*`.
+The compiled images run independently of `EOS_KUDA`. Omit `--kuda-ptx` to
+build the usual source variants.
+
+For dense inference and training, `EOS_KUDA=all` also selects Kuda FP32
+residual additions in the shared Linux CUDA runtime, including in-place
+updates. Existing model files work without recompilation. BF16 additions
+and fused normalization kernels keep their existing implementations.
+
+To edit the arithmetic, change `internal/kudamap/maps.kd` and run
+`go generate ./internal/kudamap` with a self-hosted Kuda compiler that
+lists `ptx` in `kuda targets`. Eos builds and serves with the checked-in
+image. To verify it, run
+`EOS_TEST_KUDA_BIN="$(command -v kuda)" go test -count=1 ./internal/kudamap`.
+
 ---
 
 ## Architecture & Backends

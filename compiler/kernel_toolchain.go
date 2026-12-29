@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
+	"m31labs.dev/eos/internal/kudamap"
 )
 
 // KernelToolchainOptions selects an offline compiler for one backend. The
@@ -229,4 +230,42 @@ func normalizeCUDAArch(raw string) (string, error) {
 		return "", fmt.Errorf("CUDA architecture %q must be numeric (for example sm_90)", raw)
 	}
 	return arch, nil
+}
+
+// Both storage types use the CUDA launcher's float32 buffers.
+func kudaMapDType(dtype string) bool { return dtype == "f16" || dtype == "f32" }
+
+// Seal only the direct, ordered two-input operations whose CUDA ABI is
+// (lhs, rhs, output, elements). Leave other variants source-backed.
+func sealKudaMaps(mod *eosartifact.Module) error {
+	count := 0
+	for _, kernel := range mod.Kernels {
+		op := kernel.DirectKernelOp()
+		switch op {
+		case "binary_add", "binary_sub", "binary_mul", "binary_div":
+		default:
+			continue
+		}
+		for _, v := range [...]eosartifact.ValueBinding{kernel.Inputs[0], kernel.Inputs[1], kernel.Outputs[0]} {
+			if v.Type.Tensor == nil || !kudaMapDType(v.Type.Tensor.DType) {
+				return fmt.Errorf("kernel %q: Kuda PTX requires f16 or f32 tensor inputs and output", kernel.Name)
+			}
+		}
+		for i := range kernel.Variants {
+			v := &kernel.Variants[i]
+			if v.Backend != eosartifact.BackendCUDA {
+				continue
+			}
+			image, err := kudamap.Binary(strings.TrimPrefix(op, "binary_"), v.Entry)
+			if err != nil {
+				return fmt.Errorf("kernel %q: %w", kernel.Name, err)
+			}
+			v.Binary = kernelBinary("ptx", "75", "kuda", v.Source, image)
+			count++
+		}
+	}
+	if count == 0 {
+		return fmt.Errorf("Kuda PTX requires a direct elementwise +, -, * or / kernel")
+	}
+	return nil
 }

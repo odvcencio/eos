@@ -2,6 +2,9 @@ package cuda
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -94,8 +97,9 @@ func (b *Backend) LoadWithCacheKey(ctx context.Context, mod *eosartifact.Module,
 }
 
 func (b *Backend) load(_ context.Context, mod *eosartifact.Module, weights map[string]backend.WeightBinding, cacheKey string) (backend.Executor, error) {
-	if cacheKey != "" {
-		if cached, ok := b.cachedLoad(cacheKey); ok {
+	effectiveKey := moduleCacheKey(cacheKey, mod)
+	if effectiveKey != "" {
+		if cached, ok := b.cachedLoad(effectiveKey); ok {
 			return &executor{module: mod, weights: weights, compiled: cached.compiled, native: cached.native, device: cached.device, residentMatMulParams: cloneBoolMap(cached.residentMatMulParams)}, nil
 		}
 	}
@@ -131,10 +135,27 @@ func (b *Backend) load(_ context.Context, mod *eosartifact.Module, weights map[s
 		}
 		return nil, err
 	}
-	if cacheKey != "" {
-		b.storeCachedLoad(cacheKey, cachedLoad{compiled: compiled, native: native, device: device, residentMatMulParams: cloneBoolMap(residentMatMulParams)})
+	if effectiveKey != "" {
+		b.storeCachedLoad(effectiveKey, cachedLoad{compiled: compiled, native: native, device: device, residentMatMulParams: cloneBoolMap(residentMatMulParams)})
 	}
-	return &executor{module: mod, weights: weights, compiled: compiled, native: native, device: device, ownsDevice: cacheKey == "", residentMatMulParams: residentMatMulParams}, nil
+	return &executor{module: mod, weights: weights, compiled: compiled, native: native, device: device, ownsDevice: effectiveKey == "", residentMatMulParams: residentMatMulParams}, nil
+}
+
+// moduleCacheKey binds the caller's cache key to the encoded module digest so
+// a replaced module sharing a stale manifest cannot replay cached kernels.
+func moduleCacheKey(cacheKey string, mod *eosartifact.Module) string {
+	if cacheKey == "" || mod == nil {
+		return ""
+	}
+	data, err := eosartifact.EncodeMLL(mod)
+	if err != nil {
+		data, err = json.Marshal(mod)
+		if err != nil {
+			return ""
+		}
+	}
+	sum := sha256.Sum256(data)
+	return cacheKey + ":mll:" + hex.EncodeToString(sum[:])
 }
 
 func (b *Backend) cachedLoad(cacheKey string) (cachedLoad, bool) {

@@ -241,13 +241,15 @@ static int eosFastLaunchZeroF32(EosCudaRuntime* rt, uint64_t stream, CUfunction 
 }
 
 static int eosFastLaunchAdd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t a, uint64_t b, uint64_t out, int n, char** err) {
-	unsigned int grid = (unsigned int)((n + 255) / 256);
+	if (n <= 0) return 0;
+	unsigned int grid = (unsigned int)(((uint64_t)(unsigned int)n + 255u) / 256u);
 	void* args[] = {&a, &b, &out, &n};
 	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
 }
 
 static int eosFastLaunchAddInplace(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t dst, uint64_t src, int n, char** err) {
-	unsigned int grid = (unsigned int)((n + 255) / 256);
+	if (n <= 0) return 0;
+	unsigned int grid = (unsigned int)(((uint64_t)(unsigned int)n + 255u) / 256u);
 	void* args[] = {&dst, &src, &n};
 	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
 }
@@ -453,10 +455,12 @@ import "C"
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"unsafe"
 
+	"m31labs.dev/eos/internal/kudamap"
 	"m31labs.dev/eos/internal/nvrtcguard"
 )
 
@@ -2686,11 +2690,12 @@ var fastKernelEntryNames = [fkCount]string{
 	fkAdamWSlabStep:         "eos_fast_adamw_slab_step",
 }
 
-// FastKernels holds the single NVRTC-compiled module and all warp-level CUDA kernels.
+// FastKernels owns the CUDA modules used for training and inference.
 type FastKernels struct {
 	rt     *deviceRuntime
 	ownsRT bool
 	module C.CUmodule
+	maps   *fastCustomModule
 	funcs  [fkCount]C.CUfunction
 }
 
@@ -2762,12 +2767,23 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 		}
 	}
 
-	return &FastKernels{
-		rt:     rt,
-		ownsRT: ownsRT,
-		module: mod,
-		funcs:  funcs,
-	}, nil
+	k := &FastKernels{rt: rt, ownsRT: ownsRT, module: mod, funcs: funcs}
+	// Resolve before graph capture. The Kuda entries have the same pointer
+	// order and shared count as the existing FP32 launches, including in-place.
+	if os.Getenv("EOS_KUDA") == "all" && supportsKudaPTX(int(rt.ptr.major), int(rt.ptr.minor)) {
+		maps, err := newFastCustomModule(rt, kudamap.Module(), []string{"eos_add", "eos_add_inplace"}, true)
+		if err != nil {
+			k.Close()
+			return nil, fmt.Errorf("load Kuda FP32 residuals: %w", err)
+		}
+		k.maps = maps
+		k.funcs[fkAddF32], k.funcs[fkAddInplaceF32] = maps.funcs[0], maps.funcs[1]
+	}
+	return k, nil
+}
+
+func supportsKudaPTX(major, minor int) bool {
+	return major > 7 || (major == 7 && minor >= 5)
 }
 
 type fastCustomModule struct {
@@ -2879,6 +2895,8 @@ func (k *FastKernels) Close() {
 	if k == nil {
 		return
 	}
+	k.maps.Close()
+	k.maps = nil
 	if k.module != nil && k.rt != nil && k.rt.ptr != nil {
 		C.eosFastUnloadModule(k.rt.ptr, k.module)
 		k.module = nil
@@ -2977,6 +2995,9 @@ func (k *FastKernels) Add(stream uintptr, a, b, out uint64, n int, bf16 bool) er
 	if n <= 0 {
 		return nil
 	}
+	if n > math.MaxInt32 {
+		return fmt.Errorf("Add element count %d exceeds int32 limit", n)
+	}
 	fk := fkAddF32
 	if bf16 {
 		fk = fkAddBF16
@@ -2991,6 +3012,9 @@ func (k *FastKernels) Add(stream uintptr, a, b, out uint64, n int, bf16 bool) er
 func (k *FastKernels) AddInplace(stream uintptr, dst, src uint64, n int, bf16 bool) error {
 	if n <= 0 {
 		return nil
+	}
+	if n > math.MaxInt32 {
+		return fmt.Errorf("AddInplace element count %d exceeds int32 limit", n)
 	}
 	fk := fkAddInplaceF32
 	if bf16 {

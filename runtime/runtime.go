@@ -2,8 +2,11 @@ package eosruntime
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	eosartifact "m31labs.dev/eos/artifact/eos"
@@ -198,7 +201,11 @@ func warnBackendFallback(mod *eosartifact.Module, failures []backendLoadFailure,
 
 // LoadFile reads a serialized .mll artifact and loads it.
 func (rt *Runtime) LoadFile(ctx context.Context, path string, opts ...LoadOption) (*Program, error) {
-	mod, err := eosartifact.ReadFile(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	mod, err := eosartifact.DecodeMLL(data)
 	if err != nil {
 		return nil, err
 	}
@@ -208,9 +215,35 @@ func (rt *Runtime) LoadFile(ctx context.Context, path string, opts ...LoadOption
 		if err != nil {
 			return nil, err
 		}
+		if err := verifyManifestArtifactBytes(manifest, path, data); err != nil {
+			return nil, err
+		}
 		opts = append(opts, WithPackageManifest(manifest))
 	}
 	return rt.Load(ctx, mod, opts...)
+}
+
+func verifyManifestArtifactBytes(manifest PackageManifest, path string, data []byte) error {
+	if err := manifest.Validate(); err != nil {
+		return err
+	}
+	for _, item := range manifest.Files {
+		if item.Role != "artifact" {
+			continue
+		}
+		if filepath.Base(path) != item.Path {
+			return fmt.Errorf("package file %q path = %q, want %q", item.Role, filepath.Base(path), item.Path)
+		}
+		if int64(len(data)) != item.Bytes {
+			return fmt.Errorf("package file %q size mismatch: got %d want %d", item.Role, len(data), item.Bytes)
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != item.SHA256 {
+			return fmt.Errorf("package file %q sha256 mismatch", item.Role)
+		}
+		return nil
+	}
+	return nil
 }
 
 // Backend reports the selected backend.
