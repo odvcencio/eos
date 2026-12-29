@@ -23,7 +23,7 @@ const (
 	kudaVersion = "v0.16.1-0.20261229014704-ab252bb0b837"
 	// Pin decode and rows separately. Updating the readout generator would also
 	// change the expert projection images, which have their own tests.
-	decodeVersion   = "v0.18.1-0.20261229112046-00c10d59e9a2"
+	decodeVersion   = "v0.18.1-0.20261229114728-ecca31f5e763"
 	compilerVersion = "v0.15.2-0.20261228111156-69635112a556"
 	compiler        = "github.com/odvcencio/kuda/cmd/kuda@" + compilerVersion
 	manifest        = "ptx_manifest.json"
@@ -331,12 +331,17 @@ func generate(check bool) error {
 	outputs = append(outputs, out)
 	// Tensor Core instructions need SM 8.0. Keep them separate so older
 	// devices can still load the SM 7.5 attention and Q8 modules.
-	const rows = "8fa8e01fe8b11cfb6e3f0e3c95aac11ef34c97d667f2ee325282ebca842e4433"
+	const rows = "1a2f0a8bb031ed8d8a999d44a4d728884376b17a145bf31b996447a65c2338b6"
 	metal, err := decodeGen.emitShader("rows", rows, "metal")
 	if err != nil {
 		return fmt.Errorf("generate Kuda Metal projections: %w", err)
 	}
 	outputs = append(outputs, generatedFile{"../metal/kuda_rows.metal", metal})
+	decoder, err := decodeGen.emitShader("rows", rows, "metal-decoder")
+	if err != nil {
+		return fmt.Errorf("generate Kuda Metal decoder: %w", err)
+	}
+	outputs = append(outputs, generatedFile{"../metal/kuda_decoder.metal", decoder})
 	const readout = "53042c06c2f4627e7d05fbadd46734a3a66caaa6a2f3aaca60495c03d083cef3"
 	const quant = "981ea5ce3b1c012e2336dc911c9a29f78b776a41b0d477a035b3dd2de877ebee"
 	const tq3 = "ccc6890260376fbb47513f2b7114067a75d9c77a59a63b2ba18d39b004a04996"
