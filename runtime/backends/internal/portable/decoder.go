@@ -50,6 +50,8 @@ type decoder struct {
 	layerOrder     []int
 	caches         map[*cache]struct{}
 	stats          backend.PortableDecoderStats
+	decodeBuf      Buffer
+	decodeBytes    uint64
 }
 
 type scratch struct {
@@ -176,7 +178,7 @@ func (d *decoder) loadLayer(w backend.FastDecoderLayerWeights, invFreq []float32
 		if err != nil {
 			return layer{}, fmt.Errorf("%s: %w", p.name, err)
 		}
-		if (m.format != formatQ4 && m.format != formatQ8) || m.groupSize != 64 || m.cols%64 != 0 {
+		if !m.packed() {
 			d.packedPrefill = false
 		}
 		*p.dst = m
@@ -206,7 +208,7 @@ func (d *decoder) NewCache(capacity int) (backend.PortableDecoderCache, error) {
 	}
 	c := &cache{owner: d, capacity: capacity}
 	cfg := d.cfg
-	q, kv := cfg.NumAttentionHeads*cfg.HeadDim, cfg.NumKeyValueHeads*cfg.HeadDim
+	kv := cfg.NumKeyValueHeads * cfg.HeadDim
 	uintCapacity := uint64(capacity)
 	kvSize := uint64(kv) * uintCapacity * 2 * 4
 	var scoreWords uint64
@@ -222,19 +224,13 @@ func (d *decoder) NewCache(capacity int) (backend.PortableDecoderCache, error) {
 	if kvSize > math.MaxInt32 {
 		return nil, fmt.Errorf("portable decoder KV buffer exceeds 2 GiB")
 	}
-	residual, up := cfg.HiddenSize, cfg.IntermediateSize
-	if d.packedPrefill {
-		residual, up = 0, 0
-	}
-	rowWords := 2*uint64(cfg.HiddenSize) + 2*uint64(q) + 2*uint64(kv) + uint64(cfg.IntermediateSize) + uint64(residual) + uint64(up)
-	fixedWords := scoreWords + uint64(cfg.VocabSize)
-	if 4*(rowWords+fixedWords) > math.MaxInt32 {
+	if _, size := d.scratchPlan(1, 1, scoreWords); size > math.MaxInt32 {
 		return nil, fmt.Errorf("portable decoder scratch exceeds 2 GiB")
 	}
 	// Reserve the fixed KV planes before sizing the variable prompt chunk.
 	// Otherwise a large scratch allocation can crowd out the last KV layer.
 	for i := range d.layerOrder {
-		kvBuf, err := d.device.Allocate(int(kvSize))
+		kvBuf, err := d.allocateCache(int(kvSize))
 		if err != nil {
 			c.closeLocked()
 			return nil, fmt.Errorf("allocate decoder KV layer %d: %w", i, err)
@@ -245,12 +241,12 @@ func (d *decoder) NewCache(capacity int) (backend.PortableDecoderCache, error) {
 	}
 	for {
 		n := c.batch
-		size := 4 * (uint64(n)*rowWords + fixedWords)
+		layout, size := d.scratchPlan(n, 1, scoreWords)
 		if size > math.MaxInt32 {
 			c.batch /= 2
 			continue
 		}
-		buf, err := d.device.Allocate(int(size))
+		buf, err := d.allocateCache(int(size))
 		if err != nil {
 			if n == 1 {
 				c.closeLocked()
@@ -261,13 +257,7 @@ func (d *decoder) NewCache(capacity int) (backend.PortableDecoderCache, error) {
 		}
 		c.scratchBuf = buf
 		c.scratchSize = size
-		var offset uint32
-		alloc := func(words int) uint32 { start := offset; offset += uint32(words); return start }
-		c.scratch = scratch{
-			x: alloc(n * cfg.HiddenSize), norm: alloc(n * cfg.HiddenSize), q: alloc(n * q), k: alloc(n * kv), v: alloc(n * kv), attn: alloc(n * q),
-			residual: alloc(residual), gate: alloc(n * cfg.IntermediateSize), up: alloc(up),
-			scores: alloc(int(scoreWords)), logits: alloc(cfg.VocabSize),
-		}
+		c.scratch = layout
 		break
 	}
 	d.stats.ScratchBytes += c.scratchSize
@@ -323,7 +313,7 @@ func (d *decoder) Forward(tokens []int32, storage backend.PortableDecoderCache, 
 		}
 		var out []float32
 		if end == len(tokens) {
-			commands = d.outputCommands(commands, c, last, logits)
+			commands = d.outputCommands(commands, c, last, 1, logits)
 			out = result
 		}
 		if err := d.device.Execute(c.groups, commands, resultOffset, out); err != nil {
@@ -397,4 +387,7 @@ func (c *cache) closeLocked() {
 	c.kvBytes, c.scratchSize = 0, 0
 	c.scratchBuf, c.storage, c.groups = nil, nil, nil
 	delete(c.owner.caches, c)
+	if len(c.owner.caches) == 0 {
+		c.owner.releaseDecodeBuf()
+	}
 }
