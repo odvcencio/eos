@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,6 +42,7 @@ type recurrentMoEPrefillConfig struct {
 	expertUVALayers                                                int
 	expertUVABanks                                                 int
 	q4CacheBytes                                                   int64
+	q4CachePolicy                                                  string
 }
 
 func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.OpenOptions, alias, format, storage, denseName, head string, device, limit, normBytes int,
@@ -260,13 +262,16 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		if err != nil {
 			return eos.RecurrentMoEServerModel{}, err
 		}
-		resident, err := cuda.NewPagedQ4Experts(ctx, device, cfg.HiddenSize, cfg.ExpertWidth, cfg.ExpertsPerToken, cfg.NumLayers, cfg.NumExperts, read, prefill.q4CacheBytes, prefill.block)
+		resident, err := cuda.NewPagedQ4ExpertsWithPolicy(ctx, device, cfg.HiddenSize, cfg.ExpertWidth, cfg.ExpertsPerToken, cfg.NumLayers, cfg.NumExperts, read, prefill.q4CacheBytes, prefill.block, prefill.q4CachePolicy)
 		if err != nil {
 			return eos.RecurrentMoEServerModel{}, err
 		}
-		// The immutable disk reader opens independent files for every page.
 		resident.EnablePagedQ4ReadAhead()
-		mapped, stageErr := resident.EnablePagedQ4Decode(source.ReadQ4ExpertInto)
+		// Select the reader during setup, before any pager worker can start.
+		readPage := source.ReadQ4ExpertInto
+		mapped, stageErr := resident.EnablePagedQ4Decode(func(layer, id int, gate, down []byte) error {
+			return readPage(layer, id, gate, down)
+		})
 		if stageErr != nil {
 			fmt.Fprintf(os.Stderr, "Q4 decode using synchronous paging: %v\n", stageErr)
 		}
@@ -289,6 +294,18 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		vocabHead, deltaNet, residual = resident, resident, resident
 		indexed, decode, routedDecode = resident, resident, resident
 		model.ActiveBackend, model.CloseDevice = "cuda_paged", resident.Close
+		if mapped {
+			files, err := source.OpenQ4ExpertFiles()
+			if err != nil {
+				return eos.RecurrentMoEServerModel{}, errors.Join(fmt.Errorf("open mapped Q4 expert files: %w", err), resident.Close())
+			}
+			if files != nil {
+				readPage = files.ReadInto
+				model.CloseDevice = func() error {
+					return errors.Join(resident.Close(), files.Close())
+				}
+			}
+		}
 		model.ExpertStats = func() any { return resident.Stats() }
 	} else if storage == "gpu" {
 		read, size, err := source.ExpertBanks(packing)

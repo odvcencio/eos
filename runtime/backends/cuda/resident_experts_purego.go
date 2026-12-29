@@ -268,6 +268,9 @@ func newResidentExperts(ctx context.Context, device, hidden, width, topK, layers
 	if (read == nil && paged == nil) || layers < 1 || experts < topK || experts > 65536 || hidden%packing.GroupSize() != 0 || width%packing.GroupSize() != 0 {
 		return nil, fmt.Errorf("invalid resident expert bank geometry")
 	}
+	if paged != nil && paged.segmented && (layers > 65535 || experts > 256) {
+		return nil, fmt.Errorf("segmented Q4 eviction requires up to 65535 layers and 256 experts")
+	}
 	if tqNormBytes != 0 && tqNormBytes != 1 && tqNormBytes != 4 {
 		return nil, fmt.Errorf("TQ3 norms must be auto, one byte, or four bytes")
 	}

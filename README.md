@@ -400,19 +400,32 @@ decoder. Tree search with intermediate self-verification needs an
 additional slot for a probe. Draft verification remains disabled.
 
 With `EOS_KUDA=all` on SM75 or newer, Kuda keeps the expert directory
-and least recently used order on the GPU for caches up to 8,192 slots,
+and eviction order on the GPU for caches up to 8,192 slots,
 256 experts per layer and 65,535 layers. Kuda groups prompt routes to
 project and sum multiple tokens at once. Larger directories use the CPU
 cache manager.
 
+The default policy evicts the least recently used expert (LRU). To
+protect frequently reused experts during long prompts, try
+`--recurrent-moe-q4-cache-policy segmented`. This requires a Kuda device
+directory with more than 512 slots. A miss loads a page into a
+probationary list. Reuse promotes it to a protected list. Once that
+list fills, its oldest page moves back to the probationary list.
+Eos reserves at least 512 slots or one eighth of the cache (rounded
+down), whichever is larger, for probationary pages. Compare
+`cache_misses` and `expert_bytes_uploaded` on your workload. Prompts that
+use different experts each time can favor `lru`.
+
 For eight routes per token and packed pages up to 2 MiB each, the
 resident server reserves eight pages of mapped, pinned host memory.
 During prefill and decode, a cached layer proceeds entirely on the GPU.
-Only misses notify a CPU worker, which reads up to four experts at a
-time. Kuda copies each window of up to eight pages into the GPU cache
-before reusing the buffers. The worker polls while the group runs. A
-failed read or a GPU wait over 500 ms invalidates the group and cache
-directory.
+Only misses notify a CPU worker, which reads up to eight experts at a
+time. For immutable checkpoints with up to 64 layers, the mapped reader
+keeps two bank files open per layer. It opens files on demand for larger
+models or if the OS descriptor limit prevents keeping all banks open.
+Kuda copies each window into the GPU cache before reusing the buffers.
+The worker polls while the group runs. A failed read or a GPU wait
+over 500 ms invalidates the group and cache directory.
 
 A mapped group can contain up to 64 tokens and needs eight cache slots
 per token. Larger prompts run in blocks. If a block exceeds the slot
@@ -428,6 +441,7 @@ synchronous paging. Changing prompts can still trigger many disk reads.
 Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
 `cache_hits`, `cache_misses` and `cache_evictions`. After a request,
 `kuda_q4_paged` confirms that Kuda ran both expert projections.
+`kuda_q4_segmented` confirms that segmented eviction is active.
 `kuda_q4_plans` counts GPU cache lookups by group and
 `kuda_q4_plan_routes` counts individual expert selections.
 `kuda_q4_decode_plans` counts layers using mapped decode.

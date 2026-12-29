@@ -43,9 +43,13 @@ func (m *ResidentExperts) EnablePagedQ4Decode(read func(layer, expert int, gate,
 	if read == nil || d.decode != nil {
 		return false, fmt.Errorf("paged Q4 decode requires a reader and a new pager")
 	}
+	plan := "kd_q4_decode_plan"
+	if m.paged.segmented {
+		plan = "kd_q4_segmented_decode_plan"
+	}
 	p := &q4DecodePager{read: read, done: make(chan error, 1)}
 	if err := r.withContext(func() error {
-		for _, k := range []prefillKernel{{"kd_q4_decode_plan", &p.plan}, {"kd_q4_page_copy", &p.scatter}, {"kd_q4_group_request", &p.request}} {
+		for _, k := range []prefillKernel{{plan, &p.plan}, {"kd_q4_page_copy", &p.scatter}, {"kd_q4_group_request", &p.request}} {
 			if err := routedCUDAError(k.name, r.d.function(k.ptr, r.kudaSumModule, k.name)); err != nil {
 				return err
 			}
@@ -142,18 +146,17 @@ func (p *q4DecodePager) fill(m *ResidentExperts, layer, n int) error {
 		page := p.stage[i*size : (i+1)*size : (i+1)*size]
 		errs[i] = p.read(layer, ids[i], page[:r.gateBytes:r.gateBytes], page[r.gateBytes:])
 	}
-	for start := 0; start < n; start += maxQ4Reads {
-		end := min(n, start+maxQ4Reads)
-		var wg sync.WaitGroup
-		for i := start + 1; i < end; i++ {
-			wg.Go(func() { load(i) })
-		}
-		load(start)
-		wg.Wait()
-		for i := start; i < end; i++ {
-			if errs[i] != nil {
-				return fmt.Errorf("read Q4 layer %d expert %d: %w", layer, ids[i], errs[i])
-			}
+	// All eight mapped pages already have disjoint storage. Start the
+	// entire window together and join every reader before acknowledging.
+	var wg sync.WaitGroup
+	for i := 1; i < n; i++ {
+		wg.Go(func() { load(i) })
+	}
+	load(0)
+	wg.Wait()
+	for i, err := range errs[:n] {
+		if err != nil {
+			return fmt.Errorf("read Q4 layer %d expert %d: %w", layer, ids[i], err)
 		}
 	}
 	return nil

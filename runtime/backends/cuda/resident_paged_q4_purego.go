@@ -13,25 +13,42 @@ import (
 )
 
 type pagedQ4 struct {
-	read   func(layer, expert int) (backend.Q4ExpertPage, error)
-	budget int64
-	block  int
-	ids    []uint32
-	device *deviceQ4Cache
+	read      func(layer, expert int) (backend.Q4ExpertPage, error)
+	budget    int64
+	block     int
+	ids       []uint32
+	device    *deviceQ4Cache
+	segmented bool
 }
 
 // NewPagedQ4Experts keeps the dense stack and a bounded cache of Q4 experts
 // on the device. The reader must supply immutable pages for the model lifetime.
-// Resolving cache misses requires a host boundary at every routed layer.
+// This entry point uses least-recently-used eviction.
 func NewPagedQ4Experts(ctx context.Context, device, hidden, width, topK, layers, experts int,
 	read func(layer, expert int) (backend.Q4ExpertPage, error), cacheBytes int64, block int) (*ResidentExperts, error) {
+	return NewPagedQ4ExpertsWithPolicy(ctx, device, hidden, width, topK, layers, experts, read, cacheBytes, block, "lru")
+}
+
+// NewPagedQ4ExpertsWithPolicy accepts "lru" (also the empty default) or
+// "segmented". The segmented policy requires a Kuda device directory.
+func NewPagedQ4ExpertsWithPolicy(ctx context.Context, device, hidden, width, topK, layers, experts int,
+	read func(layer, expert int) (backend.Q4ExpertPage, error), cacheBytes int64, block int, policy string) (*ResidentExperts, error) {
+	if policy != "" && policy != "lru" && policy != "segmented" {
+		return nil, fmt.Errorf("unknown Q4 cache policy %q", policy)
+	}
 	if read == nil || cacheBytes <= 0 || block < 2 || block > backend.MaxResidentExpertPrefillBlock {
 		return nil, fmt.Errorf("paged Q4 requires a page reader, a positive cache budget and a block size from 2 to %d", backend.MaxResidentExpertPrefillBlock)
+	}
+	if layers < 1 || experts < topK || experts > 65536 {
+		return nil, fmt.Errorf("invalid paged Q4 expert geometry: layers=%d experts=%d topK=%d", layers, experts, topK)
+	}
+	if policy == "segmented" && (layers > 65535 || experts > 256) {
+		return nil, fmt.Errorf("segmented Q4 eviction requires up to 65535 layers and 256 experts (got layers=%d experts=%d)", layers, experts)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p := &pagedQ4{read: read, budget: cacheBytes, block: block}
+	p := &pagedQ4{segmented: policy == "segmented", read: read, budget: cacheBytes, block: block}
 	return newResidentExperts(ctx, device, hidden, width, topK, layers, experts, backend.ExpertQ4, turboquant.QuantizerSpec{}, nil, 0, 0, 0, nil, p)
 }
 
