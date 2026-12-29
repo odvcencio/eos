@@ -4272,6 +4272,9 @@ func takeCErr(ce *C.char) error {
 // MetalEngine runs Muse Glimmer 1.5 NVFP4 weights natively on Apple Silicon Metal
 // using shared buffers and one command buffer per step.
 type MetalEngine struct {
+	// Writers hold mu and briefly take statsMu to publish changes. Readers
+	// can then sample stats even from an OnToken callback that holds mu.
+	statsMu        sync.Mutex
 	mixedFlashRows atomic.Uint64
 
 	mu     sync.Mutex
@@ -4602,7 +4605,9 @@ func OpenMetalEngineWithOptions(modelDir string, opts SM120Options) (*MetalEngin
 func (e *MetalEngine) Config() Config { return e.cfg }
 
 func (e *MetalEngine) Stats() GenerateStats {
+	e.statsMu.Lock()
 	st := e.stats
+	e.statsMu.Unlock()
 	st.KudaMixedFlashRows = e.mixedFlashRows.Load()
 	return st
 }
@@ -4650,7 +4655,7 @@ func (e *MetalEngine) GenerateSlidingCap() int {
 	if e == nil {
 		return 0
 	}
-	return e.stats.MaxFullSlots
+	return e.Stats().MaxFullSlots
 }
 
 func (e *MetalEngine) clearSlotsLocked() {
@@ -5658,8 +5663,10 @@ func (e *MetalEngine) AttachDFlash2GPU(d *RealDFlash2Drafter, mode string) error
 			}
 		}
 	}
+	e.statsMu.Lock()
 	e.stats.DFlashMode = "metal-gpu"
 	e.stats.GPUUsedMiB += float64(eng.MetalBytes()) / (1024 * 1024)
+	e.statsMu.Unlock()
 	return nil
 }
 
@@ -5869,7 +5876,7 @@ func (e *MetalEngine) ForwardTokenGreedy(tokenID int) (int, error) {
 
 func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, GenerateStats, error) {
 	if len(promptIDs) == 0 {
-		return nil, e.stats, fmt.Errorf("promptIDs is empty")
+		return nil, e.Stats(), fmt.Errorf("promptIDs is empty")
 	}
 	maxTok := opts.MaxTokens
 	if maxTok <= 0 {
@@ -5924,7 +5931,9 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		}
 	}
 	e.seqLen = lcp
+	e.statsMu.Lock()
 	e.stats.PrefixCachedTokens = lcp
+	e.statsMu.Unlock()
 	if lcp == 0 {
 		e.lastKVTokens = nil
 	}
@@ -6313,7 +6322,9 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	} else {
 		st.MeanCommitsPerRound = 0
 	}
+	e.statsMu.Lock()
 	e.stats = st
+	e.statsMu.Unlock()
 	return gen, st, nil
 }
 

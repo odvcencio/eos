@@ -4,6 +4,7 @@ package museglimmer
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -25,9 +26,14 @@ func TestKudaGlimmerMixedFlash(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("KV%d/paged=%t/sliding=%t", tc.bits, tc.paged, tc.sliding), func(t *testing.T) {
 			t.Setenv("EOS_PAGED_KV", map[bool]string{false: "0", true: "1"}[tc.paged])
-			const width = 16 * 128
+			kvHeads := 1
+			if tc.paged {
+				// Exercise the two KV heads and 32 query heads of Glimmer 30B.
+				kvHeads = 2
+			}
+			width := 16 * kvHeads * 128
 			makeEngine := func(slots int) *MetalEngine {
-				e, err := newSyntheticMetalSlotEngine(1, 6656, 256, 16, 1, 128, 256, 197, tc.bits, slots, 16, tc.sliding)
+				e, err := newSyntheticMetalSlotEngine(1, 6656, 256, 16*kvHeads, kvHeads, 128, 256, 197, tc.bits, slots, 16, tc.sliding)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -133,5 +139,48 @@ func TestKudaGlimmerCacheOnlyPrefill(t *testing.T) {
 	}
 	if a, b := run("0"), run("all"); !slices.Equal(a, b) {
 		t.Fatalf("native %v, Kuda %v", a, b)
+	}
+}
+
+func TestMetalGlimmerConcurrentStats(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	e, err := OpenMetalEngineWithOptions(metalTestCheckpoint(t), SM120Options{FullKVBits: 4, MaxFullSlots: 96})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = e.Stats()
+				_ = e.GenerateSlidingCap()
+				runtime.Gosched()
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	callbacks := 0
+	opts := GenerateOptions{MaxTokens: 5, OnToken: func(int) {
+		// Generate holds the engine lock throughout the callback.
+		if st := e.Stats(); st.MaxFullSlots != 96 {
+			t.Fatalf("unexpected context capacity %d", st.MaxFullSlots)
+		}
+		callbacks++
+	}}
+	gen, _, err := e.Generate([]int{1, 2, 3}, opts)
+	if err != nil || callbacks != len(gen) || callbacks == 0 || e.Stats().GeneratedTokens != len(gen) {
+		t.Fatalf("generated %v, callbacks %d, error %v", gen, callbacks, err)
 	}
 }
