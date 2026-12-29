@@ -23,7 +23,7 @@ const (
 	kudaVersion = "v0.16.1-0.20261229014704-ab252bb0b837"
 	// Pin decode and rows separately. Updating the readout generator would also
 	// change the expert projection images, which have their own tests.
-	decodeVersion   = "v0.19.1-0.20261229190940-075a43583be6"
+	decodeVersion   = "v0.20.1-0.20261229195547-8f2c47deff04"
 	compilerVersion = "v0.15.2-0.20261228111156-69635112a556"
 	compiler        = "github.com/odvcencio/kuda/cmd/kuda@" + compilerVersion
 	manifest        = "ptx_manifest.json"
@@ -331,7 +331,7 @@ func generate(check bool) error {
 	outputs = append(outputs, out)
 	// Tensor Core instructions need SM 8.0. Keep them separate so older
 	// devices can still load the SM 7.5 attention and Q8 modules.
-	const rows = "5b606c807a623760e5858cb803cab1442a1d4c1a489de43262c4268a931b36a1"
+	const rows = "07c6a9d5b555390661460df236ddc4704fa4a69d18da701c315601dc0205a388"
 	metal, err := decodeGen.emitShader("rows", rows, "metal")
 	if err != nil {
 		return fmt.Errorf("generate Kuda Metal projections: %w", err)
@@ -342,6 +342,11 @@ func generate(check bool) error {
 		return fmt.Errorf("generate Kuda Metal decoder: %w", err)
 	}
 	outputs = append(outputs, generatedFile{"../metal/kuda_decoder.metal", decoder})
+	glimmer, err := decodeGen.emitShader("rows", rows, "metal-glimmer")
+	if err != nil {
+		return fmt.Errorf("generate Kuda Glimmer norms: %w", err)
+	}
+	outputs = append(outputs, generatedFile{"../metal/kuda_glimmer.metal", glimmer})
 	const readout = "53042c06c2f4627e7d05fbadd46734a3a66caaa6a2f3aaca60495c03d083cef3"
 	const quant = "981ea5ce3b1c012e2336dc911c9a29f78b776a41b0d477a035b3dd2de877ebee"
 	const tq3 = "ccc6890260376fbb47513f2b7114067a75d9c77a59a63b2ba18d39b004a04996"

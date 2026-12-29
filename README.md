@@ -220,14 +220,29 @@ The attention output and down projections add directly to the residual
 stream. The up projection applies SwiGLU against the gate output. These
 stores also run during single-token decode.
 
-The decoder reserves temporary activations for the chunk and one logits
+For prefill the decoder reserves temporary activations and one logits
 row. If that allocation fails, it halves the chunk size and retries down
 to one token. Models with other projection layouts keep the single-token
 schedule. Floating-point reduction order can affect the last bits of logits.
 
+When the output head also uses complete group-64 Q4 or Q8 weights,
+`eos serve` can decode up to eight requests in one Metal submission.
+Each request has its own KV cache, position, sampling and stop rules.
+The projections share weights and the decoder downloads one logits row
+per request. The decoder releases the shared scratch when the last cache
+closes. If batch scratch cannot be reserved, the server runs those steps
+individually.
+
+Use `--batch-size 1` to serialize requests or `--batch-size 4` to cap
+active requests at four per decoder, including aliases. A single active
+request skips the wait. For concurrent requests, `--max-batch-wait` sets
+the grouping window (default 200 µs on this path). See `decode_batches`
+and `decode_rows` under `lms` on `/v1/info` for completed groups and
+the number of tokens processed in those groups.
+
 ```sh
 EOS_KUDA=all eos generate-lm --backend metal --model model-mixed.mll --prompt "The capital of France is"
-EOS_KUDA=all eos serve --lm-backend metal --lm local=model-mixed.mll --listen 127.0.0.1:8080
+EOS_KUDA=all eos serve --lm-backend metal --lm local=model-mixed.mll --batch-size 8 --listen 127.0.0.1:8080
 EOS_TEST_KUDA_METAL=1 CGO_ENABLED=1 go test ./runtime/backends/metal -run TestKudaMetal
 ```
 
@@ -864,6 +879,18 @@ For a CUDA server with four concurrent requests and a 12 GiB VRAM budget, try
 ```sh
 go run ./cmd/eos-glimmer serve --model "$glimmer" --vram-gb 12 --kv-bits 4 \
   --max-batch 4 --max-ctx 8192 --slot-prefill --prefill-batch 128 --pin-spill-mib 3000
+```
+
+For Glimmer 30B on Apple Silicon, set `EOS_KUDA=all` to fuse the
+6,656-wide embedding and residual normalization passes with the next
+projection's input normalization. The kernel handles prompt tiles,
+verification and concurrent decode slots. The final vocabulary readout
+keeps its own normalization. Check `engine.kuda_norm_pair` on `/v1/stats`
+to confirm that the server selected the kernel.
+
+```sh
+EOS_KUDA=all eos-glimmer serve --model "$glimmer" --addr 127.0.0.1:8080 \
+  --max-batch 8 --max-ctx 8192 --slot-prefill --kv-bits 16
 ```
 
 `--slot-prefill` processes prompt tokens in groups inside each request's KV cache. The server reserves an explicit `--max-ctx` before placing weights. The example keeps 2,048 tokens of full attention per request, including the reply. Larger contexts can move more layers to host memory. With automatic sizing, check `max_full_slots` and `max_batch_slots` at `/v1/stats` to see how much context each request gets. The server falls back to one token at a time when the full-attention cache wraps. Tiled prefill can change rounding and token choices compared with serial prefill.
