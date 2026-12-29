@@ -403,6 +403,20 @@ func (s *serveBatcher) loop() {
 		}
 	}
 
+	// Some engines can dedicate their full cache to a single generation.
+	// The first output comes from prefill, so only maxTokens-1 more
+	// positions must fit in the serving slot. Avoid adding untrusted sizes.
+	slotLimit := 0
+	if single, ok := s.eng.(interface{ GenerateSlidingCap() int }); ok {
+		if n := s.batchEng.SlotContextCap(); n > 0 && single.GenerateSlidingCap() > n {
+			slotLimit = n
+		}
+	}
+	exclusive := func(req *batchRequest) bool {
+		return req.constraint != nil || (slotLimit > 0 &&
+			(len(req.promptIDs) > slotLimit || req.maxTokens-1 > slotLimit-len(req.promptIDs)))
+	}
+
 	freeSlots := make([]int, s.maxBatch)
 	for i := 0; i < s.maxBatch; i++ {
 		freeSlots[i] = i
@@ -702,9 +716,9 @@ func (s *serveBatcher) loop() {
 				draining = false
 			}
 		}
-		// Grammar-constrained requests require full-vocab logits in Generate.
+		// Grammar-constrained requests need full logits. Long requests need the full cache.
 		// Wait for any active multi-slot decodes to finish first so slot KV stays isolated.
-		if len(pending) > 0 && pending[0].constraint != nil {
+		if len(pending) > 0 && exclusive(pending[0]) {
 			if len(active) == 0 {
 				req := pending[0]
 				pending = pending[1:]
@@ -715,13 +729,19 @@ func (s *serveBatcher) loop() {
 				if s.slotPrefixes != nil {
 					s.slotPrefixes.ClearAll()
 				}
+				temperature := req.temperature
+				if req.constraint != nil {
+					temperature = 0
+				}
+				speculate := s.drafter != nil && temperature == 0 && req.constraint == nil && len(req.overrides) == 0
 				s.activeSlots.Add(1)
 				toks, st, err := s.eng.Generate(req.promptIDs, museglimmer.GenerateOptions{
 					MaxTokens:          req.maxTokens,
-					Temperature:        0,
+					Temperature:        temperature,
 					TopP:               req.topP,
 					StopIDs:            req.stopIDs,
-					SpeculateLookup:    false,
+					SpeculateLookup:    speculate,
+					Drafter:            drafterFor(s.drafter, req.constraint),
 					ReusePrefix:        true,
 					EmbeddingOverrides: req.overrides,
 					Constraint:         req.constraint,
@@ -737,7 +757,7 @@ func (s *serveBatcher) loop() {
 		// and no concurrent slots are active, route through speculative Generate
 		// while it fits within the engine's single-sequence ring cap; longer prompts
 		// use a warm serving slot so ring slack preserves multi-turn prefix reuse.
-		useSingleSpec := len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0 && pending[0].constraint == nil && len(pending[0].overrides) == 0
+		useSingleSpec := len(active) == 0 && len(pending) == 1 && s.drafter != nil && pending[0].temperature == 0 && !exclusive(pending[0]) && len(pending[0].overrides) == 0
 		if useSingleSpec && s.slotPrefixes != nil && len(pending[0].overrides) == 0 && len(freeSlots) > 0 {
 			syncCaps()
 			if best, reuse := s.slotPrefixes.AcquireBestSlot(freeSlots, pending[0].promptIDs); best >= 0 && reuse >= 64 {
@@ -811,14 +831,14 @@ func (s *serveBatcher) loop() {
 			req.done <- batchResult{tokens: toks, stats: st, err: err}
 			continue
 		}
-		// Admit as many pending requests as we have free KV slots (holding back constrained requests).
+		// Admit as many pending requests as we have free KV slots (holding back exclusive requests).
 		if s.mixedEng != nil {
-			for len(pending) > 0 && pending[0].constraint == nil && pending[0].cancelled() {
+			for len(pending) > 0 && pending[0].cancelled() {
 				req := pending[0]
 				pending = pending[1:]
 				req.done <- batchResult{}
 			}
-			for len(pending) > 0 && len(freeSlots) > 0 && pending[0].constraint == nil {
+			for len(pending) > 0 && len(freeSlots) > 0 && !exclusive(pending[0]) {
 				req := pending[0]
 				pending = pending[1:]
 				if req.cancelled() {
@@ -871,7 +891,7 @@ func (s *serveBatcher) loop() {
 					minLen := len(req.promptIDs)
 					for idx := 0; idx < len(pending) && len(matched) < len(freeSlots)-1; idx++ {
 						cand := pending[idx]
-						if cand.constraint != nil {
+						if exclusive(cand) {
 							break
 						}
 						if cand.cancelled() || len(cand.overrides) > 0 || len(cand.promptIDs) <= 64 {
@@ -916,7 +936,7 @@ func (s *serveBatcher) loop() {
 				admitMixed(req, nil, 0)
 			}
 		} else {
-			for len(pending) > 0 && len(freeSlots) > 0 && pending[0].constraint == nil {
+			for len(pending) > 0 && len(freeSlots) > 0 && !exclusive(pending[0]) {
 				req := pending[0]
 				pending = pending[1:]
 				if req.cancelled() {

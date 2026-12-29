@@ -38,7 +38,7 @@ func (e *MetalEngine) ExportSlotKV(slot int, firstTok int) (*SlotKVSnapshot, err
 	if slot < 0 || slot >= maxSlots {
 		return nil, fmt.Errorf("ExportSlotKV: slot %d out of range [0,%d)", slot, maxSlots)
 	}
-	slotCapFull := int(e.eng.slotCapFull)
+	slotCapFull := e.SlotContextCap()
 	slotCapSlide := int(e.eng.slotCapSlide)
 	sw := int(e.eng.slidingWindow)
 	nLayers := int(e.eng.numLayers)
@@ -231,7 +231,7 @@ func (e *MetalEngine) ImportSlotKV(slot int, snap *SlotKVSnapshot) error {
 	if slot < 0 || slot >= maxSlots {
 		return fmt.Errorf("ImportSlotKV: slot %d out of range [0,%d)", slot, maxSlots)
 	}
-	slotCapFull := int(e.eng.slotCapFull)
+	slotCapFull := e.SlotContextCap()
 	slotCapSlide := int(e.eng.slotCapSlide)
 	nLayers := int(e.eng.numLayers)
 	nKV := int(e.eng.nKV)
@@ -265,6 +265,18 @@ func (e *MetalEngine) ImportSlotKV(slot int, snap *SlotKVSnapshot) error {
 		return nil
 	}
 
+	// Reject incompatible layouts before releasing any existing pages.
+	for li, ls := range snap.Layers {
+		isSliding, isQ4 := layers[li].isSliding != 0, layers[li].isQ4KV != 0
+		if ls.IsSliding != isSliding || ls.IsQ4KV != isQ4 {
+			return fmt.Errorf("ImportSlotKV: layer %d type mismatch (slide=%v/%v q4=%v/%v)",
+				li, ls.IsSliding, isSliding, ls.IsQ4KV, isQ4)
+		}
+		if isSliding && SlidingTailCount(snap.SeqLen, snap.SlidingWindow) != SlidingTailCount(snap.SeqLen, int(e.eng.slidingWindow)) {
+			return fmt.Errorf("ImportSlotKV: layer %d sliding tail length mismatch", li)
+		}
+	}
+
 	if e.radixKV != nil {
 		e.radixKV.ReleaseSlot(slot)
 		if snap.SeqLen > 0 {
@@ -281,10 +293,6 @@ func (e *MetalEngine) ImportSlotKV(slot int, snap *SlotKVSnapshot) error {
 		ls := snap.Layers[li]
 		isSliding := l.isSliding != 0
 		isQ4 := l.isQ4KV != 0
-		if ls.IsSliding != isSliding || ls.IsQ4KV != isQ4 {
-			return fmt.Errorf("ImportSlotKV: layer %d type mismatch (slide=%v/%v q4=%v/%v)",
-				li, ls.IsSliding, isSliding, ls.IsQ4KV, isQ4)
-		}
 		if snap.SeqLen == 0 {
 			continue
 		}

@@ -592,3 +592,28 @@ func (m *RadixKVManager) Stats() PagedKVStats {
 	defer m.mu.Unlock()
 	return m.stats
 }
+
+// invalidatePages forgets pinned and cached pages before a linear writer
+// takes over the KV storage. Keep the allocation and cumulative counters.
+func (m *RadixKVManager) invalidatePages() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.freeList) == m.numBlocks {
+		return false
+	}
+	clear(m.refcount)
+	clear(m.inRadix)
+	clear(m.radixNodes)
+	clear(m.slotLen)
+	for i := range m.slotTables {
+		m.slotTables[i] = m.slotTables[i][:0]
+	}
+	m.freeList = m.freeList[:m.numBlocks]
+	for i := range m.freeList {
+		m.freeList[i] = int32(m.numBlocks - 1 - i)
+	}
+	m.root = &radixNode{block: -1}
+	m.lruHead, m.lruTail = nil, nil
+	m.stats.UsedBlocks, m.stats.CachedRadixBlocks = 0, 0
+	return true
+}

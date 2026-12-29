@@ -78,6 +78,8 @@ inline float glimmer_tg_sum_512(float v, uint tid, uint tsize, uint sg, uint lan
     return tot;
 }
 
+// EOS_KUDA_GLIMMER
+
 // 1) Direct GPU NVFP4 embedding lookup (tokenID = dState[2]).
 // Grid: ceil((cols/16) / 64) threadgroups of 64 threads.
 kernel void glimmer_metal_embed_dequant(
@@ -117,7 +119,9 @@ kernel void glimmer_metal_embed_norm_prenorm(
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float wSum[16];
+    // SIMD group zero may begin the next reduction before the other
+    // groups have read the first result. Give each pass its own storage.
+    threadgroup float wSum[16], nextSum[16];
     uint nu = uint(n);
     float sum = 0.0f;
     for (uint i = tid; i < nu; i += tsize) {
@@ -131,7 +135,7 @@ kernel void glimmer_metal_embed_norm_prenorm(
         x[i] = v;
         sum2 = fma(v, v, sum2);
     }
-    float inv2 = rsqrt(glimmer_tg_sum_512(sum2, tid, tsize, sg, lane, wSum) / float(nu) + eps);
+    float inv2 = rsqrt(glimmer_tg_sum_512(sum2, tid, tsize, sg, lane, nextSum) / float(nu) + eps);
     for (uint i = tid; i < nu; i += tsize) {
         float o = x[i] * inv2 * (1.0f + wNext[i]);
         out[i] = o;
@@ -158,7 +162,9 @@ kernel void glimmer_metal_postnorm_add_prenorm(
     uint sg                          [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float wSum[16];
+    // SIMD group zero may begin the next reduction before the other
+    // groups have read the first result. Give each pass its own storage.
+    threadgroup float wSum[16], nextSum[16];
     uint nu = uint(n);
     if (tsize == 512u && nu <= 512u * 14u) {
         float inR[14];
@@ -182,7 +188,7 @@ kernel void glimmer_metal_postnorm_add_prenorm(
             sumNext = fma(r, r, sumNext);
             k++;
         }
-        float invPre = rsqrt(glimmer_tg_sum_512(sumNext, tid, tsize, sg, lane, wSum) / float(nu) + preEps);
+        float invPre = rsqrt(glimmer_tg_sum_512(sumNext, tid, tsize, sg, lane, nextSum) / float(nu) + preEps);
         k = 0u;
         for (uint i = tid; i < nu; i += 512u) {
             float wn = wNext[i];
@@ -207,7 +213,7 @@ kernel void glimmer_metal_postnorm_add_prenorm(
         residual[i] = r;
         sumNext = fma(r, r, sumNext);
     }
-    float invPre = rsqrt(glimmer_tg_sum_512(sumNext, tid, tsize, sg, lane, wSum) / float(nu) + preEps);
+    float invPre = rsqrt(glimmer_tg_sum_512(sumNext, tid, tsize, sg, lane, nextSum) / float(nu) + preEps);
     for (uint i = tid; i < nu; i += tsize) {
         float wn = wNext[i];
         float sc = (addOneNext != 0) ? (1.0f + wn) : wn;
@@ -569,6 +575,11 @@ kernel void glimmer_metal_gqa_decode_split_dev(
     float l = 0.0f;
     float4 acc = float4(0.0f);
 
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerHalf cache = {kCache, vCache, uint(kvDim), uint(kvOff)};
+    kd_glimmer_attend<false>(cache, qv, uint(startPos + sStart), uint(sEnd - sStart),
+        0, uint(maxSlots), nullptr, m, l, acc);
+#else
     for (int i = sStart; i < sEnd; ++i) {
         int pos = startPos + i;
         int slot = pos % maxSlots;
@@ -583,6 +594,7 @@ kernel void glimmer_metal_gqa_decode_split_dev(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
 
     if (lane == 0u) {
         partialM[pIdx] = m;
@@ -1024,6 +1036,11 @@ kernel void glimmer_metal_gqa_prefill_gate_batch_dev(
     float m = -1e30f;
     float l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerHalf cache = {kCache, vCache, uint(kvDim), uint(kvOff)};
+    kd_glimmer_attend<false>(cache, qv, uint(startPos), uint(activeLen),
+        0, uint(maxSlots), nullptr, m, l, acc);
+#else
     for (int i = 0; i < activeLen; ++i) {
         int pos = startPos + i;
         int slot = pos % maxSlots;
@@ -1038,6 +1055,7 @@ kernel void glimmer_metal_gqa_prefill_gate_batch_dev(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
 
     float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
@@ -1329,6 +1347,11 @@ kernel void glimmer_metal_gqa_decode_split_q4_dev(
     float l = 0.0f;
     float4 acc = float4(0.0f);
 
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerQ4 cache = {kCodes, kScales, vCodes, vScales, uint(nKV), uint(kvh), lane};
+    kd_glimmer_attend<false>(cache, qv, uint(startPos + sStart), uint(sEnd - sStart),
+        0, uint(maxSlots), nullptr, m, l, acc);
+#else
     for (int i = sStart; i < sEnd; ++i) {
         int slot = (startPos + i) % maxSlots;
         ulong cb = ulong(slot) * codeStride + kcOff;
@@ -1345,6 +1368,7 @@ kernel void glimmer_metal_gqa_decode_split_q4_dev(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
 
     if (lane == 0u) {
         partialM[pIdx] = m;
@@ -1360,18 +1384,26 @@ kernel void glimmer_metal_gqa_decode_split_q4_dev(
 
 // Exact branchless IEEE/NVIDIA FP8 E4M3FN -> FP16 decode.
 inline half glimmer_decode_ue4m3_h(uchar raw) {
+#ifdef KD_GLIMMER_NVFP4
+    return kd_glimmer_scale(raw);
+#else
     uint b = uint(raw & 0x7fu);
     half norm = as_type<half>(ushort((b << 7) + 0x2000u));
     half sub = half(b) * (1.0h / 512.0h);
     return select(select(norm, sub, b < 8u), 0.0h, b == 0x7fu);
+#endif
 }
 
 inline void glimmer_store_e2m1_16_slut(threadgroup half* dst, uint2 pk, half sc, threadgroup const half2* sLut) {
+#ifdef KD_GLIMMER_NVFP4
+    kd_glimmer_stage(dst, pk, sc, sLut);
+#else
     threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
     d4[0] = half4(sLut[pk.x & 255u], sLut[(pk.x >> 8) & 255u]) * sc;
     d4[1] = half4(sLut[(pk.x >> 16) & 255u], sLut[pk.x >> 24]) * sc;
     d4[2] = half4(sLut[pk.y & 255u], sLut[(pk.y >> 8) & 255u]) * sc;
     d4[3] = half4(sLut[(pk.y >> 16) & 255u], sLut[pk.y >> 24]) * sc;
+#endif
 }
 
 inline float glimmer_nvfp4_gemv_row_h(
@@ -1384,6 +1416,12 @@ inline float glimmer_nvfp4_gemv_row_h(
     uint cols,
     uint lane
 ) {
+#ifdef KD_GLIMMER_NVFP4
+    float tile[1];
+    kd_glimmer_project<1, 1, false, true>(wCodes, wScales, wGlobalScale, nullptr, nullptr, 0.0f,
+        x, sLut, row, cols, lane, tile);
+    return tile[0];
+#else
     uint groups = cols >> 4;
     device const uchar* rowC = wCodes + (ulong)row * (cols >> 1);
     device const uchar* rowS = wScales + (ulong)row * groups;
@@ -1401,6 +1439,7 @@ inline float glimmer_nvfp4_gemv_row_h(
         acc += float(s * sc);
     }
     return simd_sum(acc) * wGlobalScale;
+#endif
 }
 
 // Dual-row helper sharing each half4 x load across 2 rows of the same matrix (TG sLut[256]).
@@ -1415,6 +1454,12 @@ inline float2 glimmer_nvfp4_gemv_2row_h(
     uint cols,
     uint lane
 ) {
+#ifdef KD_GLIMMER_NVFP4
+    float tile[2];
+    kd_glimmer_project<1, 2, false, true>(wCodes, wScales, wGlobalScale, nullptr, nullptr, 0.0f,
+        x, sLut, row0, cols, lane, tile);
+    return float2(tile[0], tile[1]);
+#else
     uint groups = cols >> 4;
     uint cs = cols >> 1;
     device const uchar* rC0 = wCodes + (ulong)row0 * cs;
@@ -1443,6 +1488,7 @@ inline float2 glimmer_nvfp4_gemv_2row_h(
         acc1 += float(s1 * sc1);
     }
     return float2(simd_sum(acc0) * wGlobalScale, simd_sum(acc1) * wGlobalScale);
+#endif
 }
 
 // 24) Fast FP32 -> FP16 activation conversion for tuned Metal 4 kernels.
@@ -1598,6 +1644,14 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_gemv_h(
     uint iu = uint(inter);
     uint r0 = (tg * nSG + sg) << 1;
     if (r0 >= iu) return;
+#ifdef KD_GLIMMER_NVFP4
+    if (r0 + 1u < iu)
+        kd_glimmer_swiglu<1, 2, true>(gC, gS, gScale, uC, uS, uScale,
+            x, sLut, r0, uint(cols), lane, iu, out, outH, writeH);
+    else
+        kd_glimmer_swiglu<1, 1, true>(gC, gS, gScale, uC, uS, uScale,
+            x, sLut, r0, uint(cols), lane, iu, out, outH, writeH);
+#else
     uint groups = uint(cols) >> 4;
     uint cs = uint(cols) >> 1;
     device const half4* x4 = reinterpret_cast<device const half4*>(x);
@@ -1690,6 +1744,7 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_gemv_h(
         out[r0] = o;
         if (writeH != 0) outH[r0] = half(o);
     }
+#endif
 }
 
 // 28) Tuned 2-stage persistent-grid lm_head + greedy argmax (2 rows/sg, TG sLut[256]).
@@ -3514,6 +3569,11 @@ kernel void glimmer_metal_gqa_prefill_gate_q4_batch_dev(
     float4 qv = *reinterpret_cast<device const float4*>(q + qOff) * attnScale;
     float m = -1e30f, l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerQ4 cache = {kCodes, kScales, vCodes, vScales, uint(nKV), uint(kvh), lane};
+    kd_glimmer_attend<false>(cache, qv, uint(startPos), uint(activeLen),
+        0, uint(maxSlots), nullptr, m, l, acc);
+#else
     for (int i = 0; i < activeLen; ++i) {
         int slot = (startPos + i) % maxSlots;
         ulong kv = (ulong)slot * uint(nKV) + uint(kvh);
@@ -3531,6 +3591,7 @@ kernel void glimmer_metal_gqa_prefill_gate_q4_batch_dev(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
     float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
     float4 res = (acc * invL) / (1.0f + exp(-gv));
@@ -4025,6 +4086,11 @@ kernel void glimmer_metal_gqa_decode_gate_slots(
     float m = -1e30f;
     float l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerHalf cache = {kCache, vCache, uint(kvDim), uint(kvOff)};
+    kd_glimmer_attend<false>(cache, qv, uint(startPos), uint(activeLen),
+        baseSlot, uint(slotCap), nullptr, m, l, acc);
+#else
     for (int i = 0; i < activeLen; ++i) {
         int row = (startPos + i) % slotCap;
         ulong base = (baseSlot + uint(row)) * uint(kvDim) + uint(kvOff);
@@ -4038,6 +4104,7 @@ kernel void glimmer_metal_gqa_decode_gate_slots(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
 
     float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
@@ -4114,6 +4181,11 @@ kernel void glimmer_metal_gqa_decode_gate_q4_slots(
     ulong baseSlot = (ulong)slotIdx * uint(slotCap);
     float m = -1e30f, l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerQ4 cache = {kCodes, kScales, vCodes, vScales, uint(nKV), uint(kvh), lane};
+    kd_glimmer_attend<false>(cache, qv, uint(startPos), uint(activeLen),
+        baseSlot, uint(slotCap), nullptr, m, l, acc);
+#else
     for (int i = 0; i < activeLen; ++i) {
         int row = (startPos + i) % slotCap;
         ulong kv = (baseSlot + uint(row)) * uint(nKV) + uint(kvh);
@@ -4131,6 +4203,7 @@ kernel void glimmer_metal_gqa_decode_gate_q4_slots(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
     float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
     float4 res = (acc * invL) / (1.0f + exp(-gv));
@@ -4196,6 +4269,11 @@ kernel void glimmer_metal_gqa_decode_split_slots(
     float m = -1e30f;
     float l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerHalf cache = {kCache, vCache, uint(kvDim), uint(kvOff)};
+    kd_glimmer_attend<false>(cache, qv, uint(startPos + sStart), uint(sEnd - sStart),
+        baseSlot, uint(slotCap), nullptr, m, l, acc);
+#else
     for (int i = sStart; i < sEnd; ++i) {
         int row = (startPos + i) % slotCap;
         ulong base = (baseSlot + uint(row)) * uint(kvDim) + uint(kvOff);
@@ -4209,6 +4287,7 @@ kernel void glimmer_metal_gqa_decode_split_slots(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
 
     if (lane == 0u) {
         partialM[pIdx] = m;
@@ -4276,6 +4355,11 @@ kernel void glimmer_metal_gqa_decode_split_q4_slots(
     float m = -1e30f;
     float l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerQ4 cache = {kCodes, kScales, vCodes, vScales, uint(nKV), uint(kvh), lane};
+    kd_glimmer_attend<false>(cache, qv, uint(startPos + sStart), uint(sEnd - sStart),
+        baseSlot, uint(slotCap), nullptr, m, l, acc);
+#else
     for (int i = sStart; i < sEnd; ++i) {
         int row = (startPos + i) % slotCap;
         ulong cb = (baseSlot + uint(row)) * codeStride + kcOff;
@@ -4292,6 +4376,7 @@ kernel void glimmer_metal_gqa_decode_split_q4_slots(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
 
     if (lane == 0u) {
         partialM[pIdx] = m;
@@ -4355,6 +4440,15 @@ inline void glimmer_nvfp4_gemv_bN_u2_1row_h(
     device const half* x, threadgroup const half2* sLut,
     uint row, uint cols, uint lane, thread float* outB
 ) {
+#ifdef KD_GLIMMER_NVFP4
+    float tile[1 * EXACT_B];
+    kd_glimmer_project<EXACT_B, 1, false, false>(wCodes, wScales, wGlobalScale, nullptr, nullptr, 0.0f,
+        x, sLut, row, cols, lane, tile);
+    #pragma unroll
+    for (uint b = 0; b < EXACT_B; ++b) {
+        outB[b] = tile[b];
+    }
+#else
     uint groups = cols >> 4;
     uint cols8 = cols >> 3;
     device const uchar* rowC = wCodes + (ulong)row * (cols >> 1);
@@ -4389,6 +4483,7 @@ inline void glimmer_nvfp4_gemv_bN_u2_1row_h(
     }
     #pragma unroll
     for (uint b = 0u; b < EXACT_B; ++b) outB[b] = simd_sum(acc[b]) * wGlobalScale;
+#endif
 }
 
 template <uint EXACT_B>
@@ -4398,6 +4493,16 @@ inline void glimmer_nvfp4_gemv_bN_u2_2row_h(
     uint row0, uint row1, uint cols, uint lane,
     thread float* outB0, thread float* outB1
 ) {
+#ifdef KD_GLIMMER_NVFP4
+    float tile[2 * EXACT_B];
+    kd_glimmer_project<EXACT_B, 2, false, false>(wCodes, wScales, wGlobalScale, nullptr, nullptr, 0.0f,
+        x, sLut, row0, cols, lane, tile);
+    #pragma unroll
+    for (uint b = 0; b < EXACT_B; ++b) {
+        outB0[b] = tile[0 * EXACT_B + b];
+        outB1[b] = tile[1 * EXACT_B + b];
+    }
+#else
     uint groups = cols >> 4;
     uint cs = cols >> 1;
     uint cols8 = cols >> 3;
@@ -4450,6 +4555,7 @@ inline void glimmer_nvfp4_gemv_bN_u2_2row_h(
         outB0[b] = simd_sum(f0[b]) * wGlobalScale;
         outB1[b] = simd_sum(f1[b]) * wGlobalScale;
     }
+#endif
 }
 
 template <uint EXACT_B>
@@ -4459,6 +4565,18 @@ inline void glimmer_nvfp4_gemv_bN_u2_4row_h(
     uint row0, uint cols, uint lane,
     thread float* outB0, thread float* outB1, thread float* outB2, thread float* outB3
 ) {
+#ifdef KD_GLIMMER_NVFP4
+    float tile[4 * EXACT_B];
+    kd_glimmer_project<EXACT_B, 4, false, false>(wCodes, wScales, wGlobalScale, nullptr, nullptr, 0.0f,
+        x, sLut, row0, cols, lane, tile);
+    #pragma unroll
+    for (uint b = 0; b < EXACT_B; ++b) {
+        outB0[b] = tile[0 * EXACT_B + b];
+        outB1[b] = tile[1 * EXACT_B + b];
+        outB2[b] = tile[2 * EXACT_B + b];
+        outB3[b] = tile[3 * EXACT_B + b];
+    }
+#else
     uint groups = cols >> 4;
     uint cs = cols >> 1;
     uint cols8 = cols >> 3;
@@ -4530,6 +4648,7 @@ inline void glimmer_nvfp4_gemv_bN_u2_4row_h(
         outB2[b] = simd_sum(f2[b]) * wGlobalScale;
         outB3[b] = simd_sum(f3[b]) * wGlobalScale;
     }
+#endif
 }
 
 template <uint EXACT_B>
@@ -4539,6 +4658,10 @@ inline void glimmer_nvfp4_gu_bN_u2_1row_h(
     device const half* x, device float* out, device half* outH, int writeH,
     threadgroup const half2* sLut, uint row, uint inter, uint cols, uint lane
 ) {
+#ifdef KD_GLIMMER_NVFP4
+    kd_glimmer_swiglu<EXACT_B, 1, false>(gC, gS, gScale, uC, uS, uScale,
+        x, sLut, row, cols, lane, inter, out, outH, writeH);
+#else
     uint groups = cols >> 4;
     uint cols8 = cols >> 3;
     ulong cOff = (ulong)row * (cols >> 1), sOff = (ulong)row * groups;
@@ -4595,6 +4718,7 @@ inline void glimmer_nvfp4_gu_bN_u2_1row_h(
             if (writeH != 0) outH[idx] = half(o);
         }
     }
+#endif
 }
 
 template <uint EXACT_B>
@@ -4604,6 +4728,10 @@ inline void glimmer_nvfp4_gu_bN_u2_2row_h(
     device const half* x, device float* out, device half* outH, int writeH,
     threadgroup const half2* sLut, uint row0, uint row1, uint inter, uint cols, uint lane
 ) {
+#ifdef KD_GLIMMER_NVFP4
+    kd_glimmer_swiglu<EXACT_B, 2, false>(gC, gS, gScale, uC, uS, uScale,
+        x, sLut, row0, cols, lane, inter, out, outH, writeH);
+#else
     uint groups = cols >> 4;
     uint cs = cols >> 1;
     uint cols8 = cols >> 3;
@@ -4684,6 +4812,7 @@ inline void glimmer_nvfp4_gu_bN_u2_2row_h(
             if (writeH != 0) { outH[idx0] = half(o0); outH[idx1] = half(o1); }
         }
     }
+#endif
 }
 
 template <uint EXACT_B>
@@ -5341,6 +5470,11 @@ kernel void glimmer_metal_gqa_decode_gate_paged(
     float m = -1e30f;
     float l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerHalf cache = {kCache, vCache, uint(kvDim), uint(kvOff)};
+    kd_glimmer_attend<true>(cache, qv, uint(startPos), uint(activeLen),
+        0, uint(slotCap), bt, m, l, acc);
+#else
     for (int i = 0; i < activeLen; ++i) {
         int p = startPos + i;
         int physRow = (bt[p >> 4] << 4) + (p & 15);
@@ -5355,6 +5489,7 @@ kernel void glimmer_metal_gqa_decode_gate_paged(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
 
     float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
@@ -5421,6 +5556,11 @@ kernel void glimmer_metal_gqa_decode_split_paged(
     float m = -1e30f;
     float l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerHalf cache = {kCache, vCache, uint(kvDim), uint(kvOff)};
+    kd_glimmer_attend<true>(cache, qv, uint(startPos + sStart), uint(sEnd - sStart),
+        0, uint(slotCap), bt, m, l, acc);
+#else
     for (int i = sStart; i < sEnd; ++i) {
         int p = startPos + i;
         int physRow = (bt[p >> 4] << 4) + (p & 15);
@@ -5435,6 +5575,7 @@ kernel void glimmer_metal_gqa_decode_split_paged(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
 
     if (lane == 0u) {
         partialM[pIdx] = m;
@@ -5512,6 +5653,11 @@ kernel void glimmer_metal_gqa_decode_gate_q4_paged(
     device const int* bt = blockTable + slotIdx * maxBlocksPerSlot;
     float m = -1e30f, l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerQ4 cache = {kCodes, kScales, vCodes, vScales, uint(nKV), uint(kvh), lane};
+    kd_glimmer_attend<true>(cache, qv, uint(startPos), uint(activeLen),
+        0, uint(slotCap), bt, m, l, acc);
+#else
     for (int i = 0; i < activeLen; ++i) {
         int p = startPos + i;
         int physRow = (bt[p >> 4] << 4) + (p & 15);
@@ -5530,6 +5676,7 @@ kernel void glimmer_metal_gqa_decode_gate_q4_paged(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
     float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float4 gv = *reinterpret_cast<device const float4*>(gate + qOff);
     float4 res = (acc * invL) / (1.0f + exp(-gv));
@@ -5596,6 +5743,11 @@ kernel void glimmer_metal_gqa_decode_split_q4_paged(
     float m = -1e30f;
     float l = 0.0f;
     float4 acc = float4(0.0f);
+#ifdef KD_GLIMMER_ATTENTION
+    KdGlimmerQ4 cache = {kCodes, kScales, vCodes, vScales, uint(nKV), uint(kvh), lane};
+    kd_glimmer_attend<true>(cache, qv, uint(startPos + sStart), uint(sEnd - sStart),
+        0, uint(slotCap), bt, m, l, acc);
+#else
     for (int i = sStart; i < sEnd; ++i) {
         int p = startPos + i;
         int physRow = (bt[p >> 4] << 4) + (p & 15);
@@ -5613,6 +5765,7 @@ kernel void glimmer_metal_gqa_decode_split_q4_paged(
         acc = acc * alpha + beta * vf;
         m = newM;
     }
+#endif
 
     if (lane == 0u) {
         partialM[pIdx] = m;

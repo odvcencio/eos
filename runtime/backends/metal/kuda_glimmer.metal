@@ -58,3 +58,171 @@
             else out[base + i] = v;
         }
     }
+    #define KD_GLIMMER_NVFP4 1
+    inline half kd_glimmer_scale(uchar raw) {
+        uint b = uint(raw & 127u);
+        half normal = as_type<half>(ushort((b << 7) + 0x2000u));
+        half sub = half(b) * (1.0h / 512.0h);
+        return select(select(normal, sub, b < 8u), 0.0h, b == 127u);
+    }
+
+    inline half4 kd_glimmer_unpack(uint bits, threadgroup const half2 *lut) {
+        return half4(lut[bits & 255u], lut[(bits >> 8) & 255u]);
+    }
+
+    // MMA loads the same packed E2M1 tile into threadgroup memory.
+    inline void kd_glimmer_stage(threadgroup half *dst, uint2 codes, half scale,
+                                 threadgroup const half2 *lut) {
+        threadgroup half4 *w = reinterpret_cast<threadgroup half4 *>(dst);
+        w[0] = kd_glimmer_unpack(codes.x, lut) * scale;
+        w[1] = kd_glimmer_unpack(codes.x >> 16, lut) * scale;
+        w[2] = kd_glimmer_unpack(codes.y, lut) * scale;
+        w[3] = kd_glimmer_unpack(codes.y >> 16, lut) * scale;
+    }
+
+    // Each SIMD lane reads a 16-weight group. Rows is the number of
+    // adjacent rows per matrix. In paired mode, outputs alternate G,U.
+    template <uint B, uint Rows, bool Paired, bool Whole>
+    inline void kd_glimmer_project(
+        device const uchar *codes, device const uchar *scales, float scale,
+        device const uchar *up, device const uchar *upScales, float upScale,
+        device const half *x, threadgroup const half2 *lut,
+        uint row, uint cols, uint lane, thread float *out) {
+        constexpr uint N = Paired ? 2 * Rows : Rows;
+        const uint groups = cols >> 4;
+        device const uint4 *inputs = reinterpret_cast<device const uint4 *>(x);
+        float sums[N][B] = {};
+        for (uint g = lane; g < groups; g += 32u) {
+            uint2 packed[N];
+            half factors[N];
+            #pragma unroll
+            for (uint r = 0; r < N; ++r) {
+                bool u = Paired && (r & 1u);
+                ulong i = ulong(row + (Paired ? r / 2 : r)) * groups + g;
+                packed[r] = reinterpret_cast<device const uint2 *>(u ? up : codes)[i];
+                factors[r] = kd_glimmer_scale((u ? upScales : scales)[i]);
+            }
+            if (Whole) {
+                // GEMV rounds the entire group to half before scaling.
+                uint4 lo = inputs[2 * g], hi = inputs[2 * g + 1];
+                #pragma unroll
+                for (uint r = 0; r < N; ++r) {
+                    uint2 p = packed[r];
+                    half dot16 = dot(kd_glimmer_unpack(p.x, lut), as_type<half4>(lo.xy))
+                               + dot(kd_glimmer_unpack(p.x >> 16, lut), as_type<half4>(lo.zw))
+                               + dot(kd_glimmer_unpack(p.y, lut), as_type<half4>(hi.xy))
+                               + dot(kd_glimmer_unpack(p.y >> 16, lut), as_type<half4>(hi.zw));
+                    sums[r][0] += float(dot16 * factors[r]);
+                }
+            } else {
+                // Batch GEMV rounds and scales each eight-weight half.
+                #pragma unroll
+                for (uint part = 0; part < 2; ++part) {
+                    half4 lo[N], hi[N];
+                    #pragma unroll
+                    for (uint r = 0; r < N; ++r) {
+                        uint p = packed[r][part];
+                        lo[r] = kd_glimmer_unpack(p, lut);
+                        hi[r] = kd_glimmer_unpack(p >> 16, lut);
+                    }
+                    #pragma unroll
+                    for (uint b = 0; b < B; ++b) {
+                        uint4 v = inputs[ulong(b) * (cols >> 3) + 2 * g + part];
+                        half4 a = as_type<half4>(v.xy), c = as_type<half4>(v.zw);
+                        #pragma unroll
+                        for (uint r = 0; r < N; ++r) {
+                            sums[r][b] += float((dot(lo[r], a) + dot(hi[r], c)) * factors[r]);
+                        }
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < N; ++r) {
+            #pragma unroll
+            for (uint b = 0; b < B; ++b) {
+                out[r * B + b] = simd_sum(sums[r][b]) * (Paired && (r & 1u) ? upScale : scale);
+            }
+        }
+    }
+
+    template <uint B, uint Rows, bool Whole>
+    inline void kd_glimmer_swiglu(
+        device const uchar *gC, device const uchar *gS, float gs,
+        device const uchar *uC, device const uchar *uS, float us,
+        device const half *x, threadgroup const half2 *lut, uint row, uint cols,
+        uint lane, uint inter, device float *out, device half *outH, int writeH) {
+        float tile[2 * Rows * B];
+        kd_glimmer_project<B, Rows, true, Whole>(gC, gS, gs, uC, uS, us, x, lut, row, cols, lane, tile);
+        if (lane != 0u) return;
+        #pragma unroll
+        for (uint r = 0; r < Rows; ++r) {
+            #pragma unroll
+            for (uint b = 0; b < B; ++b) {
+                float g = tile[2 * r * B + b], u = tile[(2 * r + 1) * B + b];
+                float v = (g / (1.0f + exp(-g))) * u;
+                ulong i = ulong(b) * inter + row + r;
+                out[i] = v;
+                if (writeH) outH[i] = half(v);
+            }
+        }
+    }
+    #define KD_GLIMMER_ATTENTION 1
+    struct KdGlimmerHalf {
+        device const half *keys;
+        device const half *values;
+        uint stride, offset;
+    };
+
+    struct KdGlimmerQ4 {
+        device const uchar *keys;
+        device const ushort *keyScale;
+        device const uchar *values;
+        device const ushort *valueScale;
+        uint heads, head, lane;
+    };
+
+    inline float4 kd_glimmer_q4(device const uchar *codes, half scale) {
+        ushort p = *reinterpret_cast<device const ushort *>(codes);
+        uint4 n = (uint4(p) >> uint4(0, 4, 8, 12)) & 15u;
+        return (float4(n) - 8.0f) * float(scale);
+    }
+
+    inline void kd_glimmer_kv(KdGlimmerHalf cache, ulong row, thread float4 &k, thread float4 &v) {
+        ulong i = row * cache.stride + cache.offset;
+        k = float4(*reinterpret_cast<device const half4 *>(cache.keys + i));
+        v = float4(*reinterpret_cast<device const half4 *>(cache.values + i));
+    }
+
+    inline void kd_glimmer_kv(KdGlimmerQ4 cache, ulong row, thread float4 &k, thread float4 &v) {
+        ulong h = row * cache.heads + cache.head;
+        ulong c = h * 64u + 2u * cache.lane;
+        ulong s = h * 8u + (cache.lane >> 2);
+        k = kd_glimmer_q4(cache.keys + c, as_type<half>(cache.keyScale[s]));
+        v = kd_glimmer_q4(cache.values + c, as_type<half>(cache.valueScale[s]));
+    }
+
+    template <bool Paged, typename Cache>
+    inline void kd_glimmer_attend(Cache cache, float4 q, uint start, uint count,
+                                  ulong base, uint capacity, device const int *pages,
+                                  thread float &m, thread float &l, thread float4 &acc) {
+        // Never read a page or a partial for an empty split.
+        uint pos = Paged ? start : start % capacity;
+        while (count != 0u) {
+            uint span = min(count, Paged ? 16u - (pos & 15u) : capacity - pos);
+            ulong row = Paged ? (ulong(pages[pos >> 4]) << 4) + (pos & 15u) : base + pos;
+            #pragma unroll 2
+            for (uint i = 0; i < span; ++i) {
+                float4 k, v;
+                kd_glimmer_kv(cache, row + i, k, v);
+                float score = simd_sum(dot(q, k));
+                float next = max(score, m);
+                float a = exp(m - next), b = exp(score - next);
+                l = l * a + b;
+                acc = acc * a + b * v;
+                m = next;
+            }
+            count -= span;
+            pos = Paged ? pos + span : 0u;
+        }
+    }

@@ -573,6 +573,10 @@ func newServeMuxWithDrafter(modelID string, eng GlimmerEngine, tok *eosruntime.H
 
 func newServeMuxAndBatcher(modelID string, eng GlimmerEngine, tok *eosruntime.HFBPETokenizer, maxBatch int, modelDir string, drafter museglimmer.TokenDrafter) (*http.ServeMux, *serveBatcher) {
 	batcher := newServeBatcherWithDrafter(eng, maxBatch, drafter)
+	fullLimit := 0
+	if single, ok := eng.(interface{ GenerateSlidingCap() int }); ok {
+		fullLimit = single.GenerateSlidingCap()
+	}
 	var visionOnce sync.Once
 	var visionTower *museglimmer.RealVisionTower
 	var visionErr error
@@ -744,9 +748,6 @@ func newServeMuxAndBatcher(modelID string, eng GlimmerEngine, tok *eosruntime.HF
 		if req.MaxTokens <= 0 && req.MaxCompletionTokens > 0 {
 			req.MaxTokens = req.MaxCompletionTokens
 		}
-		if req.MaxTokens <= 0 {
-			req.MaxTokens = 2048
-		}
 		var overrides map[int][]float32
 		var imageEmbeds [][][]float32
 		imgTok := 200092
@@ -805,6 +806,17 @@ func newServeMuxAndBatcher(modelID string, eng GlimmerEngine, tok *eosruntime.HF
 				promptIDs = append(promptIDs, imgTok)
 			}
 			nextImg++
+		}
+		if fullLimit > 0 {
+			if len(promptIDs) > fullLimit || (req.MaxTokens > 0 && req.MaxTokens-1 > fullLimit-len(promptIDs)) {
+				http.Error(w, fmt.Sprintf("prompt and requested output exceed the %d-token KV cache", fullLimit), http.StatusBadRequest)
+				return
+			}
+			if req.MaxTokens <= 0 {
+				req.MaxTokens = min(2048, fullLimit-len(promptIDs)+1)
+			}
+		} else if req.MaxTokens <= 0 {
+			req.MaxTokens = 2048
 		}
 		created := time.Now().Unix()
 		reqCtx, cancelReq := context.WithCancel(r.Context())

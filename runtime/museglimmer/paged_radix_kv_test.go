@@ -209,3 +209,34 @@ func TestRadixKVManager_FullRadixHitAfterReleaseAndFinalTokenGuard(t *testing.T)
 		t.Fatalf("expected UsedBlocks=3 after dedup, got %+v", m.Stats())
 	}
 }
+
+func TestRadixInvalidateBeforeLinearGeneration(t *testing.T) {
+	m := NewRadixKVManager(2, 8, 4)
+	prompt := make([]int, 2*PagedKVBlockSize+1)
+	for i := range prompt {
+		prompt[i] = i + 1
+	}
+	for _, pinned := range []bool{false, true} {
+		if _, err := m.EnsureBlocksForWrite(0, len(prompt)); err != nil {
+			t.Fatal(err)
+		}
+		m.CommitRadixBlocks(0, prompt)
+		m.ReleaseSlot(0)
+		if n, _ := m.MatchAndPin(1, prompt); n != len(prompt)-1 {
+			t.Fatalf("setup matched %d tokens", n)
+		}
+		if !pinned {
+			m.ReleaseSlot(1)
+		}
+		before := m.Stats()
+		if !m.invalidatePages() || m.invalidatePages() {
+			t.Fatal("expected one invalidation")
+		}
+		if n, _ := m.MatchAndPin(1, prompt); n != 0 {
+			t.Fatal("reused a page overwritten by linear generation")
+		}
+		if st := m.Stats(); st.CachedRadixBlocks != 0 || st.UsedBlocks != 0 || st.ZeroCopyHits != before.ZeroCopyHits {
+			t.Fatalf("unexpected counters %+v", st)
+		}
+	}
+}
