@@ -693,10 +693,7 @@ func (b *RecurrentMoEDelegateBackend) RunDelegate(
 		}
 	}
 	exec := b.model.batchExecutor()
-	maxBatch := 1
-	if exec != nil {
-		maxBatch = exec.MaxResidentBatch()
-	}
+	maxBatch := b.model.parallelBatchLimit(exec)
 	samples := req.Candidates
 	if samples <= 0 {
 		samples = min(8, maxBatch) // Astra's default B=8 heterogeneous ensemble!

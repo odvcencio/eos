@@ -394,7 +394,9 @@ Paged Q4 serves one sequence at a time by default. To decode two requests
 together, set `--recurrent-moe-max-batch 2` in the command above and send
 two requests at once. Each sequence needs its own KV and recurrent state.
 Choose a batch size that fits the GPU. Eos rejects paged batches above the
-mapped backend's limit. Draft verification remains disabled.
+mapped backend's limit. The same limit applies to parallel reasoning
+branches. Tree search with intermediate self-verification needs an
+additional slot for a probe. Draft verification remains disabled.
 
 With `EOS_KUDA=all` on SM75 or newer, Kuda keeps the expert directory
 and least recently used order on the GPU for caches up to 8,192 slots,

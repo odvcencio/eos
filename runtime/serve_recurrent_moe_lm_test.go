@@ -53,6 +53,78 @@ func TestRecurrentMoEServePagedBatchCapacity(t *testing.T) {
 	}
 }
 
+func TestRecurrentMoEServePagedForkLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		maxBatch, samples, status, branches int
+		completion                          bool
+	}{
+		{"serial-default", 0, 0, 400, 0, false},
+		{"serial-explicit", 1, 4, 400, 0, true},
+		{"reason-default", 2, 0, 200, 2, false},
+		{"reason-excess", 2, 4, 400, 0, false},
+		{"completion-default", 2, 0, 200, 2, true},
+		{"completion-clamp", 2, 4, 200, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb := &fakeTTCBatchBackend{maxBatch: 8}
+			decoder, tok := newFakeTTCTestModel(t, fb)
+			slots, err := openRecurrentMoELMSlots(map[string]RecurrentMoEServerModel{
+				"max": {Decoder: decoder, Tokenizer: tok, ActiveBackend: "cuda_paged", MaxBatch: tc.maxBatch},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			slot := slots["max"]
+			defer slot.close()
+			server := &EmbedServer{recurrentMoELMs: slots, defaultAlias: "max"}
+			rec := httptest.NewRecorder()
+			body, _ := json.Marshal(map[string]any{"model": "max", "prompt": "abc", "max_tokens": 4, "samples": tc.samples, "verifier": "logprob"})
+			req := httptest.NewRequest("POST", "/v1/reason", strings.NewReader(string(body)))
+			if tc.completion {
+				server.handleRecurrentMoECompletionTTC(rec, req, "max", slot, false, tok.Encode("abc"), recurrentMoECompletionRequest{Samples: tc.samples, Verifier: "logprob"}, 4, nil, nil)
+			} else {
+				server.handleRecurrentMoEReason(rec, req)
+			}
+			if rec.Code != tc.status {
+				t.Fatalf("status=%d want %d, body %s", rec.Code, tc.status, rec.Body.String())
+			}
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
+			if fb.cloneCalls != max(0, tc.branches-1) || fb.maxObservedBatch > tc.branches || (tc.branches == 0 && fb.prefillCalls != 0) {
+				t.Fatalf("clones=%d observed=%d prefills=%d, expected %d branches", fb.cloneCalls, fb.maxObservedBatch, fb.prefillCalls, tc.branches)
+			}
+		})
+	}
+}
+
+func TestRecurrentMoEServePagedProbeBudget(t *testing.T) {
+	fb := &fakeTTCBatchBackend{maxBatch: 8}
+	decoder, tok := newFakeTTCTestModel(t, fb)
+	decoder.pagedBatchLimit.Store(2)
+	opts := RecurrentMoETTCOptions{Tokenizer: tok, Mode: RecurrentMoETTCTreeSearch, MaxNewTokens: 24, StepTokens: 8, StepVerifier: RecurrentMoETTCVerifySelf}
+	if _, err := decoder.GenerateTTC(context.Background(), tok.Encode("abc"), opts); err == nil || !strings.Contains(err.Error(), "at least 3") || fb.prefillCalls != 0 {
+		t.Fatalf("probe exceeded paged capacity, err=%v prefills=%d", err, fb.prefillCalls)
+	}
+	decoder.pagedBatchLimit.Store(3)
+	result, err := decoder.GenerateTTC(context.Background(), tok.Encode("abc"), opts)
+	if err != nil || result.Stats.Samples != 2 || fb.cloneCalls > 2 {
+		t.Fatalf("expected two candidates and at most one probe, err=%v samples=%d clones=%d", err, result.Stats.Samples, fb.cloneCalls)
+	}
+}
+
+func TestRecurrentMoEServePagedStartupAtomic(t *testing.T) {
+	d, tok := newFakeTTCTestModel(t, &fakeTTCBatchBackend{maxBatch: 4})
+	other, _ := newFakeTTCTestModel(t, &fakeTTCBatchBackend{maxBatch: 1})
+	_, err := openRecurrentMoELMSlots(map[string]RecurrentMoEServerModel{
+		"valid":   {Decoder: d, Tokenizer: tok, ActiveBackend: "cuda_paged", MaxBatch: 2},
+		"invalid": {Decoder: other, Tokenizer: tok, ActiveBackend: "cuda_paged", MaxBatch: 2},
+	})
+	if err == nil || d.batch != nil || d.pagedBatchLimit.Load() != 0 || other.batch != nil || other.pagedBatchLimit.Load() != 0 {
+		t.Fatalf("partial server startup changed a decoder, err=%v", err)
+	}
+}
+
 func TestRecurrentMoEServeFlushesBeforeNextToken(t *testing.T) {
 	tok, err := LoadHFBPETokenizerFromBytes([]byte(`{"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}`))
 	if err != nil {

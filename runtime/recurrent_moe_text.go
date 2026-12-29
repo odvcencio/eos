@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"m31labs.dev/eos/runtime/backend"
 )
@@ -104,6 +105,7 @@ type RecurrentMoETextModel struct {
 	dflashMaskEmb      []float32
 	dflashMaskErr      error
 	residentMaxContext int
+	pagedBatchLimit    atomic.Int32 // server budget for both scheduled and directly forked states
 	batch              *recurrentMoEBatchScheduler
 }
 
@@ -212,6 +214,19 @@ func (m *RecurrentMoETextModel) batchExecutor() backend.RecurrentMoEBatchExecuto
 		return exec
 	}
 	return nil
+}
+
+// Parallel reasoning and delegate requests can bypass the serving scheduler.
+// Apply the same paged state budget before allocating any branches.
+func (m *RecurrentMoETextModel) parallelBatchLimit(exec backend.RecurrentMoEBatchExecutor) int {
+	if exec == nil {
+		return 1
+	}
+	limit := exec.MaxResidentBatch()
+	if budget := int(m.pagedBatchLimit.Load()); budget > 0 {
+		limit = min(limit, budget)
+	}
+	return limit
 }
 
 type recurrentMoEFP16StateSetter interface {
