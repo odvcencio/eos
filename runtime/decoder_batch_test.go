@@ -22,6 +22,7 @@ func (*serveBatchCache) StorageBytes() uint64 { return 0 }
 func (c *serveBatchCache) Close()             { c.closed.Store(true) }
 
 type serveBatchFake struct {
+	cancel   context.CancelFunc
 	arrivals atomic.Int32
 	ready    chan struct{}
 	resume   chan struct{}
@@ -43,6 +44,9 @@ func (f *serveBatchFake) logits(id int32) []float32 {
 }
 func (f *serveBatchFake) Forward(ids []int32, cache backend.PortableDecoderCache, _ bool) ([]float32, error) {
 	c := cache.(*serveBatchCache)
+	if f.cancel != nil {
+		f.cancel()
+	}
 	if len(ids) == 2 {
 		c.id = ids[0]
 		if f.arrivals.Add(1) == 2 {
@@ -158,5 +162,25 @@ func TestServeDecodeQueue(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestServeDecodeCanceledDuringSoloStep(t *testing.T) {
+	pkg := loadSyntheticTestLMPackage(t, "solo")
+	m := pkg.Model
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &serveBatchFake{cancel: cancel, width: m.Config.VocabSize}
+	m.portable = &portableDecoderState{kind: art.BackendMetal, engine: f}
+	defer m.Close()
+	cache, err := m.NewKVCache(KVCacheModeDense, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	q := newDecodeQueue(m, 2, time.Second)
+	q.slots <- struct{}{}
+	if _, err := q.step(ctx, 1, cache); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation lost during final scalar step: %v", err)
 	}
 }

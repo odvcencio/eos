@@ -6328,9 +6328,16 @@ func newSyntheticMetalEngine(numLayers, hidden, inter, nQ, nKV, headDim, vocab i
 	layersSlice := unsafe.Slice(e.eng.layers, numLayers)
 	qDim := nQ * headDim
 	kvDim := nKV * headDim
+	// Separate norms expose accidental swaps across layers and FFN/attention.
+	// Keep the synthetic projection weight stream independent.
+	norms := make([]float32, 4*hidden)
+	normRNG := rand.New(rand.NewSource(seed + 1))
 	for li := 0; li < numLayers; li++ {
+		for i := range norms {
+			norms[i] = float32(normRNG.NormFloat64() * 0.05)
+		}
 		if C.gm_set_layer_meta(e.eng, C.int(li),
-			(*C.float)(&normBuf[0]), (*C.float)(&normBuf[0]), (*C.float)(&normBuf[0]), (*C.float)(&normBuf[0]),
+			(*C.float)(&norms[0]), (*C.float)(&norms[hidden]), (*C.float)(&norms[2*hidden]), (*C.float)(&norms[3*hidden]),
 			C.int(1), C.float(500000.0), &cerr) != 0 {
 			_ = e.Close()
 			return nil, takeCErr(cerr)

@@ -52,7 +52,11 @@ func (q *decodeQueue) step(ctx context.Context, token int32, cache *DecoderKVCac
 		return nil, err
 	}
 	if len(q.slots) == 1 {
-		return q.model.DecodeStep(token, cache)
+		logits, err := q.model.DecodeStep(token, cache)
+		if canceled := ctx.Err(); canceled != nil {
+			return nil, canceled
+		}
+		return logits, err
 	}
 	r := &decodeRow{token: token, cache: cache, done: make(chan struct{})}
 	q.mu.Lock()
