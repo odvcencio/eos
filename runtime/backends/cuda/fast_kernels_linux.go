@@ -2706,13 +2706,17 @@ var kudaNormEntries = [...]struct {
 	{fkRMSNormBwdF32, "eos_rms_grad_f32"}, {fkRMSNormBwdBF16, "eos_rms_grad_bf16"},
 }
 
+// Each complete tile assigns this many columns per thread in a 256-thread block.
+var kudaRMSTiles = [...]int{3, 4, 6, 8, 12, 16}
+
 // FastKernels owns the CUDA modules used for training and inference.
 type FastKernels struct {
-	rt     *deviceRuntime
-	ownsRT bool
-	module C.CUmodule
-	maps   *fastCustomModule
-	funcs  [fkCount]C.CUfunction
+	rt       *deviceRuntime
+	ownsRT   bool
+	module   C.CUmodule
+	maps     *fastCustomModule
+	funcs    [fkCount]C.CUfunction
+	rmsTiles [17]C.CUfunction
 }
 
 // NewFastKernels compiles all warp-level training/inference kernels via NVRTC in a single pass.
@@ -2787,9 +2791,12 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 	// Keep the original launch ABI, including optional weights and saved
 	// inverse RMS. Resolve once before any stream enters graph capture.
 	if os.Getenv("EOS_KUDA") == "all" && supportsKudaPTX(int(rt.ptr.major), int(rt.ptr.minor)) {
-		names := make([]string, len(kudaNormEntries))
+		names := make([]string, len(kudaNormEntries), len(kudaNormEntries)+len(kudaRMSTiles))
 		for i, entry := range kudaNormEntries {
 			names[i] = entry.name
+		}
+		for _, lanes := range kudaRMSTiles {
+			names = append(names, fmt.Sprintf("eos_rms_grad_bf16_%d", lanes*256))
 		}
 		maps, err := newFastCustomModule(rt, kudamap.Module(), names, true)
 		if err != nil {
@@ -2799,6 +2806,9 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 		k.maps = maps
 		for i, entry := range kudaNormEntries {
 			k.funcs[entry.kind] = maps.funcs[i]
+		}
+		for i, lanes := range kudaRMSTiles {
+			k.rmsTiles[lanes] = maps.funcs[len(kudaNormEntries)+i]
 		}
 	}
 	return k, nil
@@ -3219,12 +3229,15 @@ func (k *FastKernels) RMSNormBwd(stream uintptr, gradOut, x, weight, invRms, gra
 	if invRms == 0 {
 		return fmt.Errorf("RMSNorm backward requires saved inverse RMS")
 	}
-	fk := fkRMSNormBwdF32
+	fn := k.funcs[fkRMSNormBwdF32]
 	if bf16 {
-		fk = fkRMSNormBwdBF16
+		fn = k.funcs[fkRMSNormBwdBF16]
+		if lanes := d / 256; d%256 == 0 && lanes < len(k.rmsTiles) && k.rmsTiles[lanes] != nil {
+			fn = k.rmsTiles[lanes]
+		}
 	}
 	var errStr *C.char
-	if C.eosFastLaunchRMSNormBwd(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(gradOut), C.uint64_t(x), C.uint64_t(weight), C.uint64_t(invRms), C.uint64_t(gradIn), C.uint64_t(gradWeight), C.int(rows), C.int(d), &errStr) != 0 {
+	if C.eosFastLaunchRMSNormBwd(k.rt.ptr, C.uint64_t(stream), fn, C.uint64_t(gradOut), C.uint64_t(x), C.uint64_t(weight), C.uint64_t(invRms), C.uint64_t(gradIn), C.uint64_t(gradWeight), C.int(rows), C.int(d), &errStr) != 0 {
 		return cStringError(errStr)
 	}
 	return nil

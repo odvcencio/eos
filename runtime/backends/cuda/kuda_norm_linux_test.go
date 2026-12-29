@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -28,6 +29,11 @@ func kudaNormKernels(t testing.TB, mode string) *FastKernels {
 	t.Cleanup(k.Close)
 	if (k.maps != nil) != (mode == "all") {
 		t.Fatal("unexpected Kuda dispatch")
+	}
+	for _, lanes := range kudaRMSTiles {
+		if (k.rmsTiles[lanes] != nil) != (mode == "all") {
+			t.Fatalf("unexpected tile dispatch at %d columns", lanes*256)
+		}
 	}
 	if k.maps != nil {
 		for i, e := range kudaNormEntries {
@@ -491,7 +497,7 @@ func TestKudaNormalizeExtremeValuesCUDA(t *testing.T) {
 // several rows only the atomic parameter sums can vary across launches.
 func TestKudaNormGradCUDAParity(t *testing.T) {
 	cuda, kuda := kudaNormKernels(t, "0"), kudaNormKernels(t, "all")
-	for _, cols := range []int{1, 31, 64, 65, 127, 128, 129, 256, 513, 1024, 1025, 4097} {
+	for _, cols := range []int{1, 31, 64, 65, 127, 128, 129, 256, 513, 767, 768, 769, 1023, 1024, 1025, 1536, 2048, 3072, 4096, 4097, 5120} {
 		for _, bf := range []bool{false, true} {
 			for _, rows := range []int{1, 5} {
 				t.Run(fmt.Sprintf("rows%d/cols%d/bf16=%t", rows, cols, bf), func(t *testing.T) {
@@ -714,5 +720,55 @@ func TestKudaLayerNormPrecisionAndGuards(t *testing.T) {
 	c := &FastDecoderKVCache{parent: dA, kCache: 1, vCache: 1, logicalLayers: 1, numKVHeads: 1, headDim: 2, seqLens: []int{0}}
 	if _, _, err := dB.forwardCore(nil, []float32{0}, c, false, false, nil); err == nil || !strings.Contains(err.Error(), "another decoder") {
 		t.Fatalf("expected cross-decoder KV cache error, got %v", err)
+	}
+}
+
+// Capture a chain so that host submission latency is amortized across
+// kernels. Report elapsed time per backward pass as well as per replay.
+func BenchmarkKudaBF16RMSNormGraph(b *testing.B) {
+	const rows, chain = 128, 64
+	for _, mode := range []string{"0", "all"} {
+		b.Run(mode, func(b *testing.B) {
+			k := kudaNormKernels(b, mode)
+			check := func(err error) {
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			for _, cols := range []int{768, 1024, 1536, 2048, 3072, 4096, 4097} {
+				b.Run(fmt.Sprintf("cols%d", cols), func(b *testing.B) {
+					x, dy, w, dx, tmp, inv := normFixture(b, k, rows, cols, true)
+					dw := normUpload(b, k, make([]float32, cols), false)
+					stream := k.Stream()
+					check(k.RMSNormFwd(stream, x, w, tmp, inv, rows, cols, 1e-5, true))
+					check(k.Sync())
+					// CUDA requires thread-local capture to end on the initiating thread.
+					runtime.LockOSThread()
+					defer runtime.UnlockOSThread()
+					check(k.rt.beginCapture())
+					var launchErr error
+					for range chain {
+						launchErr = k.RMSNormBwd(stream, dy, x, w, inv, dx, dw, rows, cols, true)
+						if launchErr != nil {
+							break
+						}
+					}
+					graph, err := k.rt.endCapture()
+					if graph != nil {
+						defer graph.destroy()
+					}
+					check(launchErr)
+					check(err)
+					check(k.rt.launchGraph(graph))
+					b.ResetTimer()
+					for range b.N {
+						check(k.rt.launchGraphNoSync(graph))
+					}
+					check(k.Sync())
+					b.StopTimer()
+					b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/chain, "ns/pass")
+				})
+			}
+		})
 	}
 }
