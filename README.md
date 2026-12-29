@@ -202,14 +202,23 @@ EOS_KUDA=all eos generate-lm --backend cuda --model model-q4.mll --prompt "The c
 EOS_KUDA=all eos serve --lm-backend cuda --lm local=model-q8.mll --listen 127.0.0.1:8080
 ```
 
-On Apple Silicon, `EOS_KUDA=all` enables Kuda-generated Metal row
-projections for group-64 Q4 and Q8 weights with complete scale groups.
-Four 32-lane SIMD groups process four rows per block. Partial scale groups,
-FP32 weights and unsupported device widths use the portable decoder kernel.
+On Apple Silicon, `EOS_KUDA=all` enables Kuda-generated Metal kernels for
+RMSNorm and packed group-64 Q4 and Q8 projections. Four 32-lane SIMD groups
+process four matrix rows per block. Partial scale groups, FP32 weights and
+unsupported device widths use the portable projection kernel.
+
+For 64- and 128-wide attention heads, Kuda also combines optional Q/K
+normalization, rotary embeddings and key/value cache writes in one dispatch.
+A second dispatch computes attention directly from the active cache window.
+This saves three dispatches per layer and removes the temporary score buffer
+(four bytes per query head per cache slot). The KV cache stays in FP32.
+Other head widths and devices without 256-thread groups use portable attention.
+The online softmax reduction can change the last few bits of the logits.
 
 ```sh
 EOS_KUDA=all eos generate-lm --backend metal --model model-mixed.mll --prompt "The capital of France is"
-EOS_TEST_KUDA_METAL=1 CGO_ENABLED=1 go test ./runtime/backends/metal -run TestKudaMetalRows
+EOS_KUDA=all eos serve --lm-backend metal --lm local=model-mixed.mll --listen 127.0.0.1:8080
+EOS_TEST_KUDA_METAL=1 CGO_ENABLED=1 go test ./runtime/backends/metal -run TestKudaMetal
 ```
 
 On Linux with the CUDA-enabled CGo decoder, `EOS_KUDA=all` loads Kuda

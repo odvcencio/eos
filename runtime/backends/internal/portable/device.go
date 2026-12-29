@@ -29,3 +29,10 @@ type Device interface {
 	Execute(groups []Group, dispatches []Dispatch, outputOffset uint32, output []float32) error
 	Close()
 }
+
+// FusedAttentionDevice can execute opNormKV and opFusedAttention together.
+// This is selected once before allocating caches. The fused path does not
+// allocate score scratch, so both operations must work at every position.
+type FusedAttentionDevice interface {
+	SupportsFusedAttention(headDim int) bool
+}
