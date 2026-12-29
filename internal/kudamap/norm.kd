@@ -384,6 +384,69 @@ func grad_inputs(packed: bool, centered: bool, bytes: usize) uses /io/stdout:wo 
     line("    mul.rn.f32 %xhat, %xhat, %inv;")
 }
 
+func grad_write(packed: bool, centered: bool, bytes: usize) uses /io/stdout:wo {
+    if centered {
+        // Preserve CUDA's single rounding of dy * weight - mean(dxhat).
+        line("    neg.f32 %tmp, %dot;")
+        line("    fma.rn.f32 %dxhat, %g, %w, %tmp;")
+        line("    neg.f32 %tmp, %xhat;")
+        line("    fma.rn.f32 %v, %tmp, %sum, %dxhat;")
+    } else {
+        line("    neg.f32 %tmp, %xhat;")
+        line("    @%weighted mul.rn.f32 %tmp, %tmp, %sum;")
+        line("    @%weighted fma.rn.f32 %v, %g, %w, %tmp;")
+        line("    @!%weighted fma.rn.f32 %v, %tmp, %sum, %g;")
+    }
+    line("    mul.rn.f32 %v, %inv, %v;")
+    address("%out", bytes)
+    store("%ptr", packed, false)
+    address("%gw", 4)
+    line("    mul.rn.f32 %tmp, %g, %xhat;")
+    line("    @%dw red.global.add.f32 [%ptr], %tmp;")
+    if centered {
+        address("%gb", 4)
+        line("    @%db red.global.add.f32 [%ptr], %g;")
+    }
+}
+
+// Keep xhat, dy and weight in registers across the block reduction. Each
+// width gets its own entry so a short or uneven row never has to reserve
+// the registers for a 4096-column tile. Keep the strided reduction order.
+func rms_tile(lanes: u32) uses /io/stdout:wo {
+    let cols = lanes * 256
+    println(".visible .entry eos_rms_grad_bf16_{}(", cols)
+    line("    .param .u64 DY, .param .u64 X, .param .u64 WEIGHT,")
+    line("    .param .u64 INV, .param .u64 OUT, .param .u64 DW,")
+    training_row(true, true, false)
+    println("    .reg .f32 %cx<{}>, %cg<{}>, %cw<{}>;", lanes, lanes, lanes)
+    line("    setp.ne.u32 %p, %step, 256;")
+    println("    setp.ne.or.u32 %p, %cols, {}, %p;", cols)
+    line("    @%p ret;")
+    line("    mov.f32 %sum, 0f00000000;")
+    line("    mov.u32 %col, %thread;")
+    for i in 0..lanes {
+        grad_inputs(true, false, 2)
+        line("    mul.rn.f32 %dxhat, %g, %w;")
+        line("    fma.rn.f32 %sum, %dxhat, %xhat, %sum;")
+        println("    mov.f32 %cx{}, %xhat;", i)
+        println("    mov.f32 %cg{}, %g;", i)
+        println("    mov.f32 %cw{}, %w;", i)
+        line("    add.u32 %col, %col, %step;")
+    }
+    blockSum("partials", false)
+    line("    div.rn.f32 %sum, %sum, %width;")
+    line("    mov.u32 %col, %thread;")
+    for i in 0..lanes {
+        println("    mov.f32 %xhat, %cx{};", i)
+        println("    mov.f32 %g, %cg{};", i)
+        println("    mov.f32 %w, %cw{};", i)
+        grad_write(true, false, 2)
+        line("    add.u32 %col, %col, %step;")
+    }
+    line("    ret;")
+    line("}")
+}
+
 // Each thread owns one strided set of columns. The final pass writes
 // input gradients and accumulates optional parameter gradients across rows.
 func backward(name: str, packed: bool, centered: bool) uses /io/stdout:wo {
@@ -432,28 +495,7 @@ func backward(name: str, packed: bool, centered: bool) uses /io/stdout:wo {
             @%p ret;
     """)
     grad_inputs(packed, centered, bytes)
-    if centered {
-        // Preserve CUDA's single rounding of dy * weight - mean(dxhat).
-        line("    neg.f32 %tmp, %dot;")
-        line("    fma.rn.f32 %dxhat, %g, %w, %tmp;")
-        line("    neg.f32 %tmp, %xhat;")
-        line("    fma.rn.f32 %v, %tmp, %sum, %dxhat;")
-    } else {
-        line("    neg.f32 %tmp, %xhat;")
-        line("    @%weighted mul.rn.f32 %tmp, %tmp, %sum;")
-        line("    @%weighted fma.rn.f32 %v, %g, %w, %tmp;")
-        line("    @!%weighted fma.rn.f32 %v, %tmp, %sum, %g;")
-    }
-    line("    mul.rn.f32 %v, %inv, %v;")
-    address("%out", bytes)
-    store("%ptr", packed, false)
-    address("%gw", 4)
-    line("    mul.rn.f32 %tmp, %g, %xhat;")
-    line("    @%dw red.global.add.f32 [%ptr], %tmp;")
-    if centered {
-        address("%gb", 4)
-        line("    @%db red.global.add.f32 [%ptr], %g;")
-    }
+    grad_write(packed, centered, bytes)
     line("    add.u32 %col, %col, %step;")
     line("    bra GRAD;")
     line("}")
@@ -571,6 +613,10 @@ func main() uses /io/stdout:wo {
     backward("eos_layer_grad_bf16", true, true)
     backward("eos_rms_grad_f32", false, false)
     backward("eos_rms_grad_bf16", true, false)
+    let tiles: [6]u32 = [3, 4, 6, 8, 12, 16]
+    for lanes in tiles {
+        rms_tile(lanes)
+    }
     portable("eos_normalize", false)
     portable("eos_layernorm", true)
 }
