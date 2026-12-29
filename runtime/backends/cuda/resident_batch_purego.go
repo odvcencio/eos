@@ -66,7 +66,7 @@ func (m *ResidentExperts) MaxResidentBatch() int {
 	r := m.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.lib == 0 || r.decodeGraphs == nil || m.prefill == nil || m.residual == nil || m.delta == nil ||
+	if r.lib == 0 || !m.supportsBatchGraphsLocked() || m.prefill == nil || m.residual == nil || m.delta == nil ||
 		m.indexed == nil || m.shared == nil || m.prefill.router == nil || m.greedyReadout.down == 0 ||
 		m.vocabWeights == 0 || m.prefill.tokens < 2 || m.indexed.shape.width != 256 {
 		return 1
@@ -597,7 +597,7 @@ func (m *ResidentExperts) StepResidentBatch(items []backend.RecurrentMoEBatchSte
 	r := m.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.lib == 0 || r.decodeGraphs == nil || m.prefill == nil || m.prefillStack == nil || m.routedDecode == nil ||
+	if r.lib == 0 || !m.supportsBatchGraphsLocked() || m.prefill == nil || m.prefillStack == nil || m.routedDecode == nil ||
 		m.delta == nil || m.indexed == nil || m.residual == nil || m.greedyReadout.down == 0 || m.vocabWeights == 0 {
 		return nil, fmt.Errorf("CUDA resident batch decode is unavailable")
 	}

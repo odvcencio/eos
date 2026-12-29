@@ -3,11 +3,14 @@ package moecheckpoint
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -163,5 +166,63 @@ func TestPackedExpertsReturnOnlyRequestedPage(t *testing.T) {
 				t.Fatal("out of range expert request succeeded")
 			}
 		})
+	}
+}
+
+func TestReadQ4ExpertInto(t *testing.T) {
+	s := RecurrentSource{Dir: t.TempDir(), Config: eos.RecurrentMoETextConfig{NumLayers: 2, NumExperts: 3, HiddenSize: 128, ExpertWidth: 64}}
+	gateSize := backend.Q4PageMatrixBytes(128, 128)
+	downSize := backend.Q4PageMatrixBytes(128, 64)
+	for layer := range s.Config.NumLayers {
+		for bank, size := range []int{gateSize, downSize} {
+			var raw []byte
+			for id := range s.Config.NumExperts {
+				raw = append(raw, bytes.Repeat([]byte{byte(10*layer + 3*bank + id + 1)}, size)...)
+			}
+			if err := os.WriteFile(s.bank(layer, bank == 1).path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	for layer := range s.Config.NumLayers {
+		for id := range s.Config.NumExperts {
+			wg.Go(func() {
+				buf := make([]byte, gateSize+downSize)
+				if err := s.ReadQ4ExpertInto(layer, id, buf[:gateSize], buf[gateSize:]); err != nil {
+					t.Error(err)
+					return
+				}
+				want := byte(10*layer + id + 1)
+				if !bytes.Equal(buf[:gateSize], bytes.Repeat([]byte{want}, gateSize)) ||
+					!bytes.Equal(buf[gateSize:], bytes.Repeat([]byte{want + 3}, downSize)) {
+					t.Errorf("wrong expert page at layer %d expert %d", layer, id)
+				}
+			})
+		}
+	}
+	wg.Wait()
+
+	gate, down := make([]byte, gateSize), make([]byte, downSize)
+	for _, tc := range []struct{ layer, id, gate, down int }{
+		{-1, 0, gateSize, downSize}, {2, 0, gateSize, downSize},
+		{0, -1, gateSize, downSize}, {0, 3, gateSize, downSize},
+		{0, 0, gateSize - 1, downSize}, {0, 0, gateSize, downSize + 1},
+	} {
+		if err := s.ReadQ4ExpertInto(tc.layer, tc.id, make([]byte, tc.gate), make([]byte, tc.down)); err == nil {
+			t.Errorf("accepted invalid request %+v", tc)
+		}
+	}
+
+	if err := os.Truncate(s.bank(1, true).path, int64(3*downSize-1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReadQ4ExpertInto(1, 2, gate, down); !errors.Is(err, io.EOF) {
+		t.Fatalf("truncated down page returned %v, want EOF", err)
+	}
+	s.Config.HiddenSize++
+	if err := s.ReadQ4ExpertInto(0, 0, gate, down); err == nil {
+		t.Fatal("accepted misaligned Q4 dimensions")
 	}
 }

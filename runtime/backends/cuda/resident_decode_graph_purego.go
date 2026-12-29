@@ -54,13 +54,19 @@ func (r *RoutedQ4) graphDriver() (*routedDecodeGraphs, error) {
 	return g, nil
 }
 
+// Only serial decode starts a worker to service mapped Q4 page faults.
+// Batch and draft graphs cannot run with a paged expert bank.
+func (m *ResidentExperts) supportsBatchGraphsLocked() bool {
+	return m.paged == nil && m.r.decodeGraphs != nil
+}
+
 func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
-	if m.paged != nil {
-		return fmt.Errorf("paged Q4 does not support decode graph capture")
-	}
 	r := m.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if m.paged != nil && (m.paged.device == nil || m.paged.device.decode == nil) {
+		return fmt.Errorf("paged Q4 capture requires mapped decode staging")
+	}
 	if r.lib == 0 {
 		return fmt.Errorf("CUDA resident experts are closed")
 	}
@@ -78,6 +84,11 @@ func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
 		// on the legacy stream that supply and receive each token.
 		if err := routedCUDAError("create routed decode stream", g.createStream(&g.stream, 0)); err != nil {
 			return err
+		}
+		// Paging uses one ordered stream for the planner, stage and slabs.
+		// Speculative decoding and its auxiliary streams are disabled here.
+		if m.paged != nil {
+			return nil
 		}
 		// Multi-stream MoE fork-join adds ~60 MiB of CUDA graph driver memory;
 		// auto-enabled on Linux when >= 512 MiB free VRAM headroom exists (kill switch: EOS_RECURRENT_MOE_GRAPH_FORK=0).

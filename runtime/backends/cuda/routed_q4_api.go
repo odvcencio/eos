@@ -34,6 +34,9 @@ type RoutedQ4Stats struct {
 	KudaHotFill          bool   `json:"kuda_hot_fill,omitempty"`
 	KudaQ4Cached         bool   `json:"kuda_q4_cached,omitempty"`
 	KudaQ4Paged          bool   `json:"kuda_q4_paged,omitempty"`
+	KudaTop8Tokens       uint64 `json:"kuda_top8_tokens,omitempty"`
+	KudaQ4DecodePlans    uint64 `json:"kuda_q4_decode_plans,omitempty"`
+	KudaQ4DecodeFills    uint64 `json:"kuda_q4_decode_fills,omitempty"`
 	KudaQ4Plans          uint64 `json:"kuda_q4_plans,omitempty"`
 	KudaQ4PlanRoutes     uint64 `json:"kuda_q4_plan_routes,omitempty"`
 	KudaQ4BatchTokens    uint64 `json:"kuda_q4_batch_tokens,omitempty"`

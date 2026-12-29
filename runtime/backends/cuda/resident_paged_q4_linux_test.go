@@ -390,3 +390,102 @@ func TestKudaQ4PagedRouterCUDA(t *testing.T) {
 		t.Fatalf("Kuda router tokens %d, want %d", n, wantTokens)
 	}
 }
+
+// Drive the same planner and projection sequence used inside a decode token.
+// The reader deliberately fails after a partial fill. The next token must
+// reload even the previously cached pages.
+func TestKudaQ4PagerMappedCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("requires CUDA")
+	}
+	const hidden, width, top, experts = 256, 128, 8, 16
+	packing := backend.ExpertQ4
+	gate, down := packing.MatrixBytes(2*width, hidden), packing.MatrixBytes(hidden, width)
+	bank := hotTestReader(packing, hidden, width, experts)
+	g, _ := bank(0, false)
+	d, _ := bank(0, true)
+	read := func(layer, id int) (backend.Q4ExpertPage, error) {
+		return backend.Q4ExpertPage{GateUp: g[id*gate : (id+1)*gate], Down: d[id*down : (id+1)*down]}, nil
+	}
+	t.Setenv("EOS_KUDA", "0")
+	control, err := NewResidentExperts(context.Background(), 0, hidden, width, top, 1, experts, packing, turboquant.QuantizerSpec{}, bank, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	if control.r.smMajor*10+control.r.smMinor < 75 {
+		t.Skip("requires SM75")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	m, err := NewPagedQ4Experts(context.Background(), 0, hidden, width, top, 1, experts, read, int64(top*(gate+down)), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	var reads atomic.Int32
+	injected := errors.New("injected read failure")
+	fail := false
+	ok, err := m.EnablePagedQ4Decode(func(layer, id int, a, b []byte) error {
+		reads.Add(1)
+		page, _ := read(layer, id)
+		copy(a, page.GateUp)
+		if fail && id == 9 {
+			return injected
+		}
+		copy(b, page.Down)
+		return nil
+	})
+	if err != nil || !ok {
+		t.Fatalf("enable staging: %v %v", ok, err)
+	}
+	r, p := m.r, m.paged.device.decode
+	original := r.d.download
+	downloads := 0
+	r.d.download = func(ptr unsafe.Pointer, src uint64, n uintptr) int32 {
+		downloads++
+		return original(ptr, src, n)
+	}
+	defer func() { r.d.download = original }()
+	x := kudaValues(hidden, 23)
+	got, want := make([]float32, hidden), make([]float32, hidden)
+	routes := make([]backend.ExpertRoute, top)
+	for i, start := range []int{0, 0, 8, 0, 8, 8, 4} {
+		fail = i == 2
+		reads.Store(0)
+		downloads = 0
+		for j := range routes {
+			routes[j] = backend.ExpertRoute{Expert: start + j, Weight: .125}
+		}
+		if err := control.ForwardResident(0, want, x, routes); err != nil {
+			t.Fatal(err)
+		}
+		p.start(m)
+		err := m.ForwardResident(0, got, x, routes)
+		if err != nil {
+			t.Fatal(p.finish(m, err))
+		}
+		err = p.finish(m, nil)
+		if downloads != 1 {
+			t.Fatalf("step %d: got %d downloads, want output only", i, downloads)
+		}
+		if fail {
+			if !errors.Is(err, injected) || m.paged.device.populated != 0 {
+				t.Fatalf("invalid retry state: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("step %d: wrong expert output", i)
+		}
+		if n := reads.Load(); n != []int32{8, 0, 0, 8, 8, 0, 4}[i] {
+			t.Fatalf("step %d: %d reads", i, n)
+		}
+	}
+	s := m.Stats()
+	if s.KudaQ4DecodePlans != 6 || s.KudaQ4DecodeFills != 4 || s.CacheMisses != 28 || s.CacheHits != 20 || s.CacheEvictions != 12 || s.ExpertBytesUploaded != 28*uint64(gate+down) {
+		t.Fatalf("plans=%d fills=%d hits=%d misses=%d evictions=%d", s.KudaQ4DecodePlans, s.KudaQ4DecodeFills, s.CacheHits, s.CacheMisses, s.CacheEvictions)
+	}
+}

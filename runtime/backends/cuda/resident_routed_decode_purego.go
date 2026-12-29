@@ -40,7 +40,7 @@ func selectSwiGLURotateKernel(rotation bool, gateCap, upCap float32, plain, soft
 }
 
 type residentRoutedDecode struct {
-	selectRoutes, selectTop8                      uintptr
+	selectRoutes, selectTop8, kudaTop8            uintptr
 	buffer                                        uint64
 	streamWords, rotaryWords, pleOffset, kvOffset int
 	pleLayers                                     []int
@@ -48,13 +48,14 @@ type residentRoutedDecode struct {
 }
 
 type residentRoutedDecodeState struct {
-	history       []uint64
-	allocation    uint64
-	bytes         int
-	indexedCount  int
-	normalize     int32
-	idxScoresAddr uint64
-	graphExec     [2]uintptr
+	history              []uint64
+	allocation           uint64
+	bytes                int
+	indexedCount         int
+	normalize            int32
+	idxScoresAddr        uint64
+	graphExec            [2]uintptr
+	graphBF16, graphTop8 [2]uint64
 }
 
 func (s *deltaNetDecodeSession) StartRoutedDecode(ple []backend.RecurrentMoEDecodePLEBoundary, normalizeTopK bool) (bool, error) {
@@ -160,6 +161,12 @@ func (m *ResidentExperts) newRoutedDecode(pleLayers []int, indexed bool) error {
 		prefillKernel{"eos_rmoe_route_top8", &q.selectTop8}); err != nil {
 		return err
 	}
+	// Paged prefill and decode both use the unpacked, normalized selector.
+	if m.paged != nil && r.kudaSumModule != 0 && m.numExperts == 256 && r.topK == 8 {
+		if err := routedCUDAError("kd_route_top8", r.d.function(&q.kudaTop8, r.kudaSumModule, "kd_route_top8")); err != nil {
+			return err
+		}
+	}
 	if err := r.allocate(&q.buffer, 4*words, true); err != nil {
 		return err
 	}
@@ -173,6 +180,15 @@ func (m *ResidentExperts) enqueueRouteSelection(layer, tokens int, normalize int
 	threads := 1 << bits.Len(uint(m.numExperts-1))
 	kernel, shared := q.selectRoutes, 8*threads
 	if experts == 256 && top == 8 && normalize != 0 {
+		if q.kudaTop8 != 0 {
+			if err := r.gpuLaunch(q.kudaTop8, tokens, 1, threads,
+				unsafe.Pointer(&scores), unsafe.Pointer(&weights), unsafe.Pointer(&ids), unsafe.Pointer(&status),
+				unsafe.Pointer(&index)); err != nil {
+				return err
+			}
+			r.stats.KudaTop8Tokens += uint64(tokens)
+			return nil
+		}
 		kernel, shared = q.selectTop8, 0
 	}
 	return r.gpuLaunchShared(kernel, tokens, 1, threads, shared,
@@ -227,7 +243,7 @@ func (s *deltaNetDecodeSession) forwardRoutedDecodeToken(streams, rotary []float
 		copy(q.host[q.pleOffset+i*len(input):], input)
 	}
 	started := time.Now()
-	if err := r.withContext(func() error {
+	if err := r.withContext(func() (err error) {
 		if err := s.syncPingPongToPrimary(); err != nil {
 			return err
 		}
@@ -263,6 +279,11 @@ func (s *deltaNetDecodeSession) forwardRoutedDecodeToken(streams, rotary []float
 		}
 		if err := r.uploadPrefillVectors(prefillVector{&q.buffer, q.host}); err != nil {
 			return err
+		}
+		if m.paged != nil && m.paged.device != nil && m.paged.device.decode != nil {
+			pager := m.paged.device.decode
+			pager.start(m)
+			defer func() { err = pager.finish(m, err) }()
 		}
 		if err := s.submitRoutedDecode(choice != nil); err != nil {
 			return err
@@ -331,7 +352,9 @@ func (s *deltaNetDecodeSession) forwardRoutedDecodeToken(streams, rotary []float
 func (s *deltaNetDecodeSession) submitRoutedDecode(readout bool) error {
 	r := s.model.r
 	g := r.decodeGraphs
-	if g == nil {
+	// Never capture a one-shot reset. The first uncached token rebuilds
+	// the directory, including after a failed read in another session.
+	if g == nil || (s.model.paged != nil && s.model.paged.device.populated == 0) {
 		return s.enqueueRoutedDecode(false, readout)
 	}
 	mode := 0
@@ -340,7 +363,11 @@ func (s *deltaNetDecodeSession) submitRoutedDecode(readout bool) error {
 	}
 	if s.routed.graphExec[mode] == 0 {
 		started := time.Now()
+		bf16, top8 := r.stats.KudaRouterBF16Tokens, r.stats.KudaTop8Tokens
 		exec, err := g.capture(r, func() error { return s.enqueueRoutedDecode(true, readout) })
+		s.routed.graphBF16[mode] = r.stats.KudaRouterBF16Tokens - bf16
+		s.routed.graphTop8[mode] = r.stats.KudaTop8Tokens - top8
+		r.stats.KudaRouterBF16Tokens, r.stats.KudaTop8Tokens = bf16, top8
 		s.routed.graphExec[mode] = exec
 		if err != nil {
 			return err
@@ -351,6 +378,8 @@ func (s *deltaNetDecodeSession) submitRoutedDecode(readout bool) error {
 	if err := routedCUDAError("replay routed decode graph", g.launch(s.routed.graphExec[mode], g.stream)); err != nil {
 		return err
 	}
+	r.stats.KudaRouterBF16Tokens += s.routed.graphBF16[mode]
+	r.stats.KudaTop8Tokens += s.routed.graphTop8[mode]
 	r.stats.RoutedDecodeGraphReplays++
 	return nil
 }

@@ -3,6 +3,7 @@ package moecheckpoint
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -446,24 +447,61 @@ func (s *RecurrentSource) openExpertPages(packing backend.ExpertPacking) (eos.Re
 		if layer < 0 || layer >= s.Config.NumLayers || id < 0 || id >= s.Config.NumExperts {
 			return backend.Q4ExpertPage{}, fmt.Errorf("invalid RecurrentMoE expert %d in layer %d", id, layer)
 		}
-		gateUp, err := recurrentReadExpertPage(s.packedBank(layer, false, packing).path, id, gateBytes)
-		if err != nil {
+		page := backend.Q4ExpertPage{GateUp: make([]byte, gateBytes), Down: make([]byte, downBytes)}
+		if err := s.readExpertInto(packing, layer, id, page.GateUp, page.Down); err != nil {
 			return backend.Q4ExpertPage{}, err
 		}
-		down, err := recurrentReadExpertPage(s.packedBank(layer, true, packing).path, id, downBytes)
-		return backend.Q4ExpertPage{GateUp: gateUp, Down: down}, err
+		return page, nil
 	}
 	return read, total, nil
 }
 
-func (s *RecurrentSource) expertLayout(packing backend.ExpertPacking) (gateBytes, downBytes int, total int64, err error) {
-	cfg := s.Config
+// ReadQ4ExpertInto reads one prepared Q4 expert directly into caller-owned
+// staging buffers. Concurrent reads must use disjoint buffers. Discard both
+// buffers on error because either matrix may have been partially read.
+func (s *RecurrentSource) ReadQ4ExpertInto(layer, id int, gateUp, down []byte) error {
+	if layer < 0 || layer >= s.Config.NumLayers || id < 0 || id >= s.Config.NumExperts {
+		return fmt.Errorf("invalid RecurrentMoE expert %d in layer %d", id, layer)
+	}
+	gateBytes, downBytes, err := s.expertPageSizes(backend.ExpertQ4)
+	if err != nil {
+		return err
+	}
+	if len(gateUp) != gateBytes || len(down) != downBytes {
+		return fmt.Errorf("Q4 expert buffers have %d and %d bytes, want %d and %d", len(gateUp), len(down), gateBytes, downBytes)
+	}
+	return s.readExpertInto(backend.ExpertQ4, layer, id, gateUp, down)
+}
+
+func (s *RecurrentSource) readExpertInto(packing backend.ExpertPacking, layer, id int, gateUp, down []byte) error {
+	if err := recurrentReadExpertPage(s.packedBank(layer, false, packing).path, id, gateUp); err != nil {
+		return err
+	}
+	return recurrentReadExpertPage(s.packedBank(layer, true, packing).path, id, down)
+}
+
+// Size one expert without scanning or opening every bank on each miss.
+func (s *RecurrentSource) expertPageSizes(packing backend.ExpertPacking) (gateBytes, downBytes int, err error) {
+	cfg := &s.Config
 	if cfg.NumLayers <= 0 || cfg.NumExperts <= 0 || cfg.HiddenSize <= 0 || cfg.ExpertWidth <= 0 ||
-		cfg.HiddenSize%packing.GroupSize() != 0 || cfg.ExpertWidth%packing.GroupSize() != 0 {
-		return 0, 0, 0, fmt.Errorf("invalid packed RecurrentMoE expert dimensions")
+		cfg.HiddenSize%packing.GroupSize() != 0 || cfg.ExpertWidth%packing.GroupSize() != 0 ||
+		cfg.ExpertWidth > math.MaxInt/2/cfg.HiddenSize {
+		return 0, 0, fmt.Errorf("invalid packed RecurrentMoE expert dimensions")
 	}
 	gateBytes = packing.MatrixBytes(2*cfg.ExpertWidth, cfg.HiddenSize)
 	downBytes = packing.MatrixBytes(cfg.HiddenSize, cfg.ExpertWidth)
+	if int64(cfg.NumExperts) > math.MaxInt64/int64(cfg.NumLayers)/int64(gateBytes+downBytes) {
+		return 0, 0, fmt.Errorf("packed RecurrentMoE expert byte count overflows int64")
+	}
+	return gateBytes, downBytes, nil
+}
+
+func (s *RecurrentSource) expertLayout(packing backend.ExpertPacking) (gateBytes, downBytes int, total int64, err error) {
+	gateBytes, downBytes, err = s.expertPageSizes(packing)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	cfg := &s.Config
 	for layer := range cfg.NumLayers {
 		if !recurrentSameSize(s.packedBank(layer, false, packing).path, int64(cfg.NumExperts)*int64(gateBytes)) ||
 			!recurrentSameSize(s.packedBank(layer, true, packing).path, int64(cfg.NumExperts)*int64(downBytes)) {
@@ -491,17 +529,16 @@ func (s *RecurrentSource) ExpertBanks(packing backend.ExpertPacking) (backend.Ex
 	}, total, nil
 }
 
-func recurrentReadExpertPage(path string, id, size int) ([]byte, error) {
+func recurrentReadExpertPage(path string, id int, page []byte) error {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer file.Close()
-	page := make([]byte, size)
-	if _, err := file.ReadAt(page, int64(id)*int64(size)); err != nil {
-		return nil, fmt.Errorf("read packed expert from %s: %w", filepath.Base(path), err)
+	if _, err := file.ReadAt(page, int64(id)*int64(len(page))); err != nil {
+		return fmt.Errorf("read packed expert from %s: %w", filepath.Base(path), err)
 	}
-	return page, nil
+	return nil
 }
 
 // PackSelected fetches and packs one expert for the checkpoint diagnostic.

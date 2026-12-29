@@ -161,3 +161,133 @@ func TestRecurrentMoECUDAWarpRouteSelectionMatchesSort(t *testing.T) {
 		})
 	}
 }
+
+func TestKudaTop8Dispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		experts, top int
+		normalize    int32
+		kernel, want uintptr
+		fail         bool
+	}{
+		{"normalized", 256, 8, 1, 3, 3, false},
+		{"disabled", 256, 8, 1, 0, 2, false},
+		{"whole-distribution", 256, 8, 0, 3, 1, false},
+		{"fewer-experts", 128, 8, 1, 3, 1, false},
+		{"fewer-routes", 256, 4, 1, 3, 1, false},
+		{"launch-failure", 256, 8, 1, 3, 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &RoutedQ4{topK: tc.top}
+			m := &ResidentExperts{r: r, numExperts: tc.experts, routedDecode: &residentRoutedDecode{
+				selectRoutes: 1, selectTop8: 2, kudaTop8: tc.kernel,
+			}}
+			calls := 0
+			r.d.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args, extra unsafe.Pointer) int32 {
+				calls++
+				if fn != tc.want || gx != 13 || gy != 1 || gz != 1 || bx != uint32(tc.experts) || by != 1 || bz != 1 {
+					t.Fatalf("unexpected kernel %d grid (%d,%d,%d) block (%d,%d,%d)", fn, gx, gy, gz, bx, by, bz)
+				}
+				if fn == 3 {
+					p := unsafe.Slice((*unsafe.Pointer)(args), 5)
+					if shared != 0 || *(*uint32)(p[4]) != 39 {
+						t.Fatal("unexpected Kuda shared memory or layer")
+					}
+				}
+				if tc.fail {
+					return 1
+				}
+				return 0
+			}
+			err := m.enqueueRouteSelection(39, 13, tc.normalize, 1, 2, 3, 4)
+			var want uint64
+			if tc.want == 3 && !tc.fail {
+				want = 13
+			}
+			if calls != 1 || (err != nil) != tc.fail || r.stats.KudaTop8Tokens != want {
+				t.Fatalf("launches=%d error=%v Kuda tokens=%d, want %d", calls, err, r.stats.KudaTop8Tokens, want)
+			}
+		})
+	}
+}
+
+func TestKudaTop8CUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	const experts, top, tokens, layer = 256, 8, 64, 39
+	r, err := newRoutedWorkspace(0, 128, 128, top, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	if r.smMajor*10+r.smMinor < 75 {
+		t.Skip("requires SM75")
+	}
+	m := &ResidentExperts{r: r, paged: &pagedQ4{}, numExperts: experts, residual: &residentResidualMix{streams: 1}}
+	var input, output uint64
+	if err := r.withContext(func() error {
+		if err := m.newRoutedDecode(nil, false); err != nil {
+			return err
+		}
+		return r.allocatePrefillBuffers(prefillBuffer{&input, tokens * experts}, prefillBuffer{&output, 2*tokens*top + 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q := m.routedDecode
+	kernel := q.kudaTop8
+	if kernel == 0 {
+		t.Fatal("Kuda top-eight selector unavailable")
+	}
+	scores := kudaValues(tokens*experts, 39)
+	clear(scores[:experts]) // Equal scores must select the eight smallest IDs.
+	for i := range experts {
+		scores[experts+i] = float32(i / 32) // All winners in the same warp.
+		scores[2*experts+i] = -float32(i * 15)
+	}
+	scores[3*experts+116] = float32(math.NaN())
+	scores[4*experts+9] = float32(math.Inf(1))
+	scores[5*experts+82] = float32(math.Inf(-1))
+	for _, n := range []int{1, 3, tokens} {
+		words := 2 * n * top
+		ids := output + uint64(4*n*top)
+		status := output + uint64(4*words)
+		var rows [2][]uint32
+		for i, fn := range []uintptr{0, kernel} {
+			q.kudaTop8 = fn
+			rows[i] = make([]uint32, words+1)
+			// Overwrite both buffers so missed writes cannot reuse the CUDA result.
+			poison := make([]float32, words+1)
+			for j := range poison {
+				poison[j] = math.Float32frombits(decodeRouterOK)
+			}
+			if err := r.withContext(func() error {
+				if err := r.uploadPrefillVectors(prefillVector{&input, scores}, prefillVector{&output, poison}); err != nil {
+					return err
+				}
+				if err := m.enqueueRouteSelection(layer, n, 1, input, output, ids, status); err != nil {
+					return err
+				}
+				return routedCUDAError("read top-eight routes", r.d.download(unsafe.Pointer(&rows[i][0]), output, uintptr(len(rows[i])*4)))
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for j, want := range rows[0] {
+			if got := rows[1][j]; got != want {
+				t.Fatalf("tokens=%d word=%d Kuda=%#x CUDA=%#x", n, j, got, want)
+			}
+		}
+		wantStatus := uint32(decodeRouterOK)
+		if n == tokens {
+			wantStatus = layer*experts + 9
+		}
+		if rows[1][words] != wantStatus {
+			t.Fatalf("status=%d, want %d", rows[1][words], wantStatus)
+		}
+	}
+	if r.stats.KudaTop8Tokens != 1+3+tokens {
+		t.Fatalf("counted %d Kuda top-eight tokens", r.stats.KudaTop8Tokens)
+	}
+}
