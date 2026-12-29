@@ -113,6 +113,29 @@ func TestRecurrentMoEServePagedProbeBudget(t *testing.T) {
 	}
 }
 
+func TestRecurrentMoEServePagedDuplicateDecoder(t *testing.T) {
+	for _, tc := range []struct {
+		backend string
+		limit   int
+	}{
+		{"cuda_paged", 2},
+		{"cuda_paged", 1},
+		{"cuda", 2},
+	} {
+		d, tok := newFakeTTCTestModel(t, &fakeTTCBatchBackend{maxBatch: 4})
+		slots, err := openRecurrentMoELMSlots(map[string]RecurrentMoEServerModel{
+			"max":   {Decoder: d, Tokenizer: tok, ActiveBackend: "cuda_paged", MaxBatch: 2},
+			"alias": {Decoder: d, Tokenizer: tok, ActiveBackend: tc.backend, MaxBatch: tc.limit},
+		})
+		for _, slot := range slots {
+			slot.close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "cannot be shared") || d.batch != nil || d.pagedBatchLimit.Load() != 0 {
+			t.Fatalf("duplicate %s alias with limit %d changed the decoder or was accepted: %v", tc.backend, tc.limit, err)
+		}
+	}
+}
+
 func TestRecurrentMoEServePagedStartupAtomic(t *testing.T) {
 	d, tok := newFakeTTCTestModel(t, &fakeTTCBatchBackend{maxBatch: 4})
 	other, _ := newFakeTTCTestModel(t, &fakeTTCBatchBackend{maxBatch: 1})

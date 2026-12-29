@@ -395,7 +395,8 @@ together, set `--recurrent-moe-max-batch 2` in the command above and send
 two requests at once. Each sequence needs its own KV and recurrent state.
 Choose a batch size that fits the GPU. Eos rejects paged batches above the
 mapped backend's limit. The same limit applies to parallel reasoning
-branches. Tree search with intermediate self-verification needs an
+branches. Each independently scheduled model needs its own paged
+decoder. Tree search with intermediate self-verification needs an
 additional slot for a probe. Draft verification remains disabled.
 
 With `EOS_KUDA=all` on SM75 or newer, Kuda keeps the expert directory
