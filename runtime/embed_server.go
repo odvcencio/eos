@@ -78,7 +78,8 @@ type embedServerModelSlot struct {
 // Aliases of the same decoder share its lock and device cache. Keep
 // tokenizers, request counts and other alias-specific data on the slot.
 type embedServerDecoder struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
+	decode  *decodeQueue
 	closed  bool
 	tqCache *DecoderKVCache
 }
@@ -287,7 +288,7 @@ func NewEmbedServer(ctx context.Context, cfg EmbedServerConfig) (*EmbedServer, e
 			return nil, fmt.Errorf("LM %q tokenizer is nil", alias)
 		}
 		if decoders[pkg.Model] == nil {
-			decoders[pkg.Model] = &embedServerDecoder{}
+			decoders[pkg.Model] = &embedServerDecoder{decode: newDecodeQueue(pkg.Model, maxBatchSize, cfg.MaxBatchWait)}
 		}
 		lmSlots[alias] = &embedServerLMSlot{
 			embedServerDecoder: decoders[pkg.Model],
@@ -632,16 +633,7 @@ func (slot *embedServerLMSlot) generate(ctx context.Context, promptIDs []int32, 
 	start := time.Now()
 	slot.requests.Add(1)
 
-	slot.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		slot.mu.Unlock()
-		slot.totalNanos.Add(time.Since(start).Nanoseconds())
-		slot.errors.Add(1)
-		return GenerateResult{}, 0, err
-	}
-	res, err := slot.generateLocked(promptIDs, opts)
-	slot.mu.Unlock()
-
+	res, err := slot.runGeneration(ctx, promptIDs, opts)
 	elapsed := time.Since(start)
 	slot.totalNanos.Add(elapsed.Nanoseconds())
 	if err != nil {
@@ -650,6 +642,34 @@ func (slot *embedServerLMSlot) generate(ctx context.Context, promptIDs []int32, 
 	}
 	slot.tokensOut.Add(int64(len(res.GeneratedTokens)))
 	return res, elapsed, nil
+}
+
+func (slot *embedServerLMSlot) runGeneration(ctx context.Context, promptIDs []int32, opts GenerateOptions) (GenerateResult, error) {
+	if q := slot.decode; q != nil && opts.KVCache == nil && (opts.KVCacheMode == "" || opts.KVCacheMode == KVCacheModeDense) && (opts.UseCUDA == nil || !*opts.UseCUDA) {
+		select {
+		case q.slots <- struct{}{}:
+			defer func() { <-q.slots }()
+		case <-ctx.Done():
+			return GenerateResult{}, ctx.Err()
+		}
+		slot.mu.RLock()
+		defer slot.mu.RUnlock()
+		if slot.closed {
+			return GenerateResult{}, fmt.Errorf("embed server stopped")
+		}
+		if err := ctx.Err(); err != nil {
+			return GenerateResult{}, err
+		}
+		return slot.pkg.Model.generateWithStep(promptIDs, opts, func(token int32, cache *DecoderKVCache) ([]float32, error) {
+			return q.step(ctx, token, cache)
+		})
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return GenerateResult{}, err
+	}
+	return slot.generateLocked(promptIDs, opts)
 }
 
 func (slot *embedServerLMSlot) dropTurboQuantCache() {
@@ -887,6 +907,8 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 		Errors            int64             `json:"errors"`
 		MeanLatencyMS     float64           `json:"mean_latency_ms"`
 		ExpertStorage     string            `json:"expert_storage,omitempty"`
+		DecodeBatches     uint64            `json:"decode_batches,omitempty"`
+		DecodeRows        uint64            `json:"decode_rows,omitempty"`
 		ExpertStats       any               `json:"expert_stats,omitempty"`
 	}
 	out := make([]modelInfoPayload, 0, len(s.ordered))
@@ -998,7 +1020,7 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 		if reqs > 0 {
 			meanMS = float64(slot.totalNanos.Load()) / float64(reqs) / 1e6
 		}
-		lmOut = append(lmOut, lmInfoPayload{
+		info := lmInfoPayload{
 			Alias:             alias,
 			ModelName:         slot.pkg.ModelName,
 			Architecture:      slot.pkg.Architecture,
@@ -1015,7 +1037,12 @@ func (s *EmbedServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 			GeneratedTokens:   slot.tokensOut.Load(),
 			Errors:            slot.errors.Load(),
 			MeanLatencyMS:     meanMS,
-		})
+		}
+		if q := slot.decode; q != nil {
+			info.DecodeBatches = q.batches.Load()
+			info.DecodeRows = q.rows.Load()
+		}
+		lmOut = append(lmOut, info)
 	}
 	writeJSONResponse(w, http.StatusOK, map[string]any{
 		"schema":        "eos.embed_server_info.v1",
