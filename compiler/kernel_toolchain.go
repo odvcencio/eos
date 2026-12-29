@@ -244,7 +244,7 @@ func sealKudaMaps(mod *eosartifact.Module) error {
 		op := kernel.DirectKernelOp()
 		name := strings.TrimPrefix(op, "binary_")
 		switch op {
-		case "binary_add", "binary_sub", "binary_mul", "binary_div":
+		case "binary_add", "binary_sub", "binary_mul", "binary_div", "gelu":
 		case "normalize", "rmsnorm":
 			name = "normalize"
 		case "layernorm":
@@ -274,7 +274,7 @@ func sealKudaMaps(mod *eosartifact.Module) error {
 		}
 	}
 	if count == 0 {
-		return fmt.Errorf("Kuda PTX requires a direct elementwise +, -, *, /, normalize, rmsnorm or layernorm kernel")
+		return fmt.Errorf("Kuda PTX requires a direct elementwise +, -, *, /, gelu, normalize, rmsnorm or layernorm kernel")
 	}
 	return nil
 }

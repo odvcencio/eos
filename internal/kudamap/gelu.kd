@@ -1,0 +1,39 @@
+pkg maps
+
+// The portable GELU and the training kernel use the tanh approximation.
+// Keep the training expression in the same order as the CUDA fallback.
+func eos_gelu(x: []f32, dst: []mut f32) {
+    par for i in 0..dst.len {
+        let v = x[i]
+        let t = tanh(0.7978845608f32 * (v + 0.044715f32 * v * v * v))
+        dst[i] = 0.5f32 * v * (1.0f32 + t)
+    }
+}
+
+func eos_gelu_bf16(x: []u16, dst: []mut u16) {
+    par for i in 0..dst.len {
+        let v = math.bf16_from_bits(x[i])
+        let t = tanh(0.7978845608f32 * (v + 0.044715f32 * v * v * v))
+        dst[i] = math.bf16_bits(0.5f32 * v * (1.0f32 + t))
+    }
+}
+
+func eos_gelu_grad(dy: []f32, x: []f32, dst: []mut f32) {
+    par for i in 0..dst.len {
+        let v = x[i]
+        let t = tanh(0.7978845608f32 * (v + 0.044715f32 * v * v * v))
+        let slope = 0.7978845608f32 * (1.0f32 + (3.0f32 * 0.044715f32) * v * v)
+        let grad = 0.5f32 * (1.0f32 + t) + 0.5f32 * v * (1.0f32 - t * t) * slope
+        dst[i] = dy[i] * grad
+    }
+}
+
+func eos_gelu_grad_bf16(dy: []u16, x: []u16, dst: []mut u16) {
+    par for i in 0..dst.len {
+        let v = math.bf16_from_bits(x[i])
+        let t = tanh(0.7978845608f32 * (v + 0.044715f32 * v * v * v))
+        let slope = 0.7978845608f32 * (1.0f32 + (3.0f32 * 0.044715f32) * v * v)
+        let grad = 0.5f32 * (1.0f32 + t) + 0.5f32 * v * (1.0f32 - t * t) * slope
+        dst[i] = math.bf16_bits(math.bf16_from_bits(dy[i]) * grad)
+    }
+}

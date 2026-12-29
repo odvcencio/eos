@@ -908,7 +908,7 @@ eos run embed.mll embed
 
 Or run built-in demos: `eos demo tiny_embed`, `eos demo tiny_decode`, `eos demo tiny_score`, `eos demo tiny_rerank`, `eos demo tiny_select`.
 
-#### Embed Kuda arithmetic and normalization in a portable model
+#### Embed Kuda arithmetic, GELU and normalization in a portable model
 
 Save this pipeline as `residual.eos` and run
 `eos compile --kuda-ptx residual.eos residual.mll`.
@@ -921,13 +921,17 @@ pipeline residual(x: f32[T, D], delta: f32[T, D]) -> f32[T, D] {
 ```
 
 On NVIDIA devices with compute capability 7.5 or later, Eos loads the
-embedded PTX for direct elementwise `+`, `-`, `*`, `/` and three normalization
+embedded PTX for direct elementwise `+`, `-`, `*`, `/`, `gelu` and three normalization
 kernels. The example stores two kernels. In portable pipelines, `normalize`
 and `rmsnorm` divide each row by its L2 norm, leaving zero rows unchanged.
 `layernorm` subtracts the row mean and divides by `sqrt(variance + 1e-5)`.
 It has no learned scale or bias. Kuda accepts rank-2 and rank-3 tensors
 for these operations and uses one warp per row. Both `f16` and `f32`
 tensors use the existing FP32 computation buffers.
+
+`gelu(x)` uses the tanh approximation. The Kuda kernel evaluates `tanh`
+once per element and reuses it in the derivative. Small rounding differences from the CPU and
+CUDA implementations are possible. Exact BERT GELU uses a separate kernel.
 
 Each image and its source digest use the existing `.mll` CUDA variant.
 Other operations and backends keep their usual paths. The flag rejects
@@ -939,7 +943,7 @@ or when combined with `--offline-*`. Embedded images run independently of
 
 Set `EOS_KUDA=all` on Linux to use Kuda for FP32 and BF16 residual
 additions, BF16 conversion, and the forward and backward passes of
-RMSNorm and LayerNorm on the same NVIDIA devices. Existing decoder
+RMSNorm, LayerNorm and tanh GELU on the same NVIDIA devices. Existing decoder
 packages work without recompilation.
 During dense prefill Eos combines the attention residual with the MLP
 normalization, and the MLP residual with the next layer's normalization.
@@ -948,14 +952,19 @@ The last layer still normalizes only the last token for the output head.
 Weighted RMSNorm uses `x / sqrt(mean(x²) + epsilon)` and an optional
 scale. Fused BF16 addition rounds the saved residual to BF16 before
 accumulating its squared values in FP32. Training can save the inverse RMS
-for the backward pass. LayerNorm accepts optional scale and bias and
+for the backward pass. At widths 768, 1024, 1536, 2048, 3072 and 4096,
+BF16 RMSNorm backward keeps each thread's inputs in registers across the
+row reduction. Other widths use the general Kuda loop.
+
+LayerNorm accepts optional scale and bias and
 can save the row mean and inverse standard deviation. Both backward
 kernels accumulate parameter gradients in FP32. The order of atomic
 updates across rows can change the last few bits of those gradients.
 
-To change these kernels, edit `internal/kudamap/maps.kd` or
+To change these kernels, edit `internal/kudamap/maps.kd`, `internal/kudamap/gelu.kd` or
 `internal/kudamap/norm.kd`. Run `go generate ./internal/kudamap` with a
-self-hosted Kuda compiler that supports `--target=ptx`, `math.bf16_bits`
+self-hosted Kuda compiler that supports `--target=ptx` with lane-local `let`,
+`tanh`, `f32` coefficients, `math.bf16_bits`
 and `math.bf16_from_bits`. Eos builds and serves with the checked-in images.
 Verify them with
 `EOS_TEST_KUDA_BIN="$(command -v kuda)" go test -count=1 ./internal/kudamap`.
