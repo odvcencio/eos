@@ -231,11 +231,11 @@ launch. It writes FP32 values, signed bytes and one scale per 64 values.
 Q4 uses separate even and odd lanes and
 corrects for the zero point using the original activation sums.
 
-For short prompts and independent decode slots, Kuda shares a weight
-load across up to four rows of activations. Q4
-and Q8 weights stay packed even with bias, ragged widths or partial
-scale groups. These kernels also accept FP32 weights. Independent slots
-use dense KV caches and CUDA for attention and normalization. Two-branch
+Kuda row projections share a weight load across up to four rows of
+activations for short prompts and independent decode slots. These
+projections keep Q4 and Q8 weights packed even with bias, ragged widths
+or partial scale groups. They also accept FP32 weights. Independent
+slots use dense KV caches and CUDA for attention and normalization. Two-branch
 guidance uses Kuda attention at head widths 64 and 128. It records
 separate Kuda DP4A launches for eligible quantized projections.
 
@@ -244,8 +244,17 @@ higher, prompts of at least 16 tokens can use Kuda Tensor Core
 projections for Q4, Q8 and FP32 weights. They convert operands to FP16
 in the kernel and accumulate in FP32. The input width must be a multiple
 of 64 and the output width a multiple of 16. Set `EOS_DEC_NO_TC_PREFILL=1`
-to disable Tensor Core prefill in both modes. Kuda uses row projections
-when a projection does not fit a Tensor Core tile.
+to disable Tensor Core prefill in both modes. Kuda usually uses row
+projections when a projection does not fit a Tensor Core tile.
+
+For models that use Q8 DP4A decode without LoRA, even a small rounding
+difference during prefill can change how the next step quantizes activations.
+For multi-token prompts without a Tensor Core projection, Kuda expands
+group-64 Q8 weights to FP32, cuBLASLt performs the same pedantic FP32
+multiply as the CUDA backend, and Kuda adds any bias. This also applies
+to prompts of 2–15 tokens. The reusable scratch buffer needs four bytes
+per weight in the largest quantized layer matrix. Single-token decode
+and independent slots keep their packed weights.
 
 To use a compressed KV cache, add `--kv-mode turboquant --kv-bits 4`
 or `--kv-mode turboquant --kv-bits 8` to `generate-lm`. For head widths
@@ -892,9 +901,11 @@ The last layer still normalizes only the last token for the output head.
 Weighted RMSNorm uses `x / sqrt(mean(x²) + epsilon)` and an optional
 scale. Fused BF16 addition rounds the saved residual to BF16 before
 accumulating its squared values in FP32. Training can save the inverse RMS
-for the backward pass. At widths 768, 1024, 1536, 2048, 3072 and 4096,
+for the backward pass. At widths 768, 1024, 1536, 2048 and 3072,
 BF16 RMSNorm backward keeps each thread's inputs in registers across the
-row reduction. Other widths use the general Kuda loop.
+row reduction. Other widths below 4096 use the general Kuda loop.
+For wider rows, Kuda caches the first 4096, 5120, 6144 or 8192 columns,
+choosing the largest count that fits. It streams the remaining columns.
 
 LayerNorm accepts optional scale and bias and
 can save the row mean and inverse standard deviation. Both backward

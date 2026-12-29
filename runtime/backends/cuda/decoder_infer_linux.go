@@ -4844,6 +4844,24 @@ func NewFastDecoderCUDA(
 	if len(layers) != cfg.NumHiddenLayers {
 		return nil, fmt.Errorf("layers len = %d, want %d", len(layers), cfg.NumHiddenLayers)
 	}
+	// Both packed projections and the FP32 bias pass read one value per
+	// output row. Validate direct callers before allocating device memory.
+	qDim, kvDim := cfg.NumAttentionHeads*cfg.HeadDim, cfg.NumKeyValueHeads*cfg.HeadDim
+	for i := range layers {
+		l := &layers[i]
+		for _, b := range [...]struct {
+			name string
+			data []float32
+			rows int
+		}{
+			{"Q", l.QBias, qDim}, {"K", l.KBias, kvDim},
+			{"V", l.VBias, kvDim}, {"O", l.OBias, cfg.HiddenSize},
+		} {
+			if n := len(b.data); n != 0 && n < b.rows {
+				return nil, fmt.Errorf("layer %d: %s bias has %d values, want at least %d", i, b.name, n, b.rows)
+			}
+		}
+	}
 
 	rt, err := newDeviceRuntime()
 	if err != nil {
@@ -4873,8 +4891,8 @@ func NewFastDecoderCUDA(
 
 	d := &FastDecoderCUDA{
 		cfg:       cfg,
-		qDim:      cfg.NumAttentionHeads * cfg.HeadDim,
-		kvDim:     cfg.NumKeyValueHeads * cfg.HeadDim,
+		qDim:      qDim,
+		kvDim:     kvDim,
 		rt:        rt,
 		lt:        lt,
 		kernels:   kernels,

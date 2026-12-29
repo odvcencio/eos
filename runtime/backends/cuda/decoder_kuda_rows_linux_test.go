@@ -106,6 +106,30 @@ func TestDecoderKudaBatch(t *testing.T) {
 	}
 }
 
+func TestDecoderProjectionBiasLength(t *testing.T) {
+	cfg := FastDecoderConfig{HiddenSize: 384, IntermediateSize: 768, NumHiddenLayers: 1,
+		NumAttentionHeads: 8, NumKeyValueHeads: 2, HeadDim: 64}
+	for _, tc := range []struct {
+		name string
+		rows int
+	}{
+		{"Q", 512}, {"K", 128}, {"V", 128}, {"O", 384},
+	} {
+		l := FastDecoderLayerWeights{QBias: make([]float32, 512), KBias: make([]float32, 128),
+			VBias: make([]float32, 128), OBias: make([]float32, 384)}
+		fields := map[string]*[]float32{"Q": &l.QBias, "K": &l.KBias, "V": &l.VBias, "O": &l.OBias}
+		*fields[tc.name] = make([]float32, tc.rows-1)
+		d, err := NewFastDecoderCUDA(cfg, FastDecoderLinearWeight{}, []FastDecoderLayerWeights{l}, nil, FastDecoderLinearWeight{})
+		if d != nil {
+			d.Close()
+		}
+		want := fmt.Sprintf("layer 0: %s bias has %d values, want at least %d", tc.name, tc.rows-1, tc.rows)
+		if err == nil || err.Error() != want {
+			t.Fatalf("got %v, want %s", err, want)
+		}
+	}
+}
+
 func TestKudaExpandQ8Eligibility(t *testing.T) {
 	d := &FastDecoderCUDA{}
 	w := fastDecoderWeightGPU{format: "q8", groupSize: 64, rows: 257, cols: 1088, dataPtr: 16, scalesPtr: 4}
