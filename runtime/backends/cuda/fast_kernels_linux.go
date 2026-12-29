@@ -2709,10 +2709,11 @@ var kudaNormEntries = [...]struct {
 }
 
 // Each complete tile assigns this many columns per thread in a 256-thread block.
-var kudaRMSTiles = [...]int{3, 4, 6, 8, 12, 16, 20, 24, 32}
+var kudaRMSTiles = [...]int{3, 4, 6, 8, 12, 16, 20, 24, 32, 48}
 
-// Short kernels require an exact width. Wider kernels cache the largest
-// complete prefix that fits, then stream the remaining columns.
+// Short kernels require an exact width. Keep the register-only kernels
+// through 16K columns. Above that, spend 40 KiB of shared memory to
+// avoid rereading a further 4096 columns after the block reduction.
 func kudaRMSTile(cols int) int {
 	if cols < 4096 {
 		if cols%256 != 0 {
@@ -2721,7 +2722,11 @@ func kudaRMSTile(cols int) int {
 		return cols / 256
 	}
 	for i := len(kudaRMSTiles) - 1; i >= 0; i-- {
-		if lanes := kudaRMSTiles[i]; cols >= lanes*256 {
+		lanes := kudaRMSTiles[i]
+		if lanes == 48 && cols <= 16384 {
+			continue
+		}
+		if cols >= lanes*256 {
 			return lanes
 		}
 	}
@@ -2735,7 +2740,7 @@ type FastKernels struct {
 	module   C.CUmodule
 	maps     *fastCustomModule
 	funcs    [fkCount]C.CUfunction
-	rmsTiles [33]C.CUfunction
+	rmsTiles [49]C.CUfunction
 }
 
 // NewFastKernels compiles all warp-level training/inference kernels via NVRTC in a single pass.
