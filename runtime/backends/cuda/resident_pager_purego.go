@@ -204,16 +204,6 @@ func checkQ4Requests(m *ResidentExperts, requests []uint32) error {
 	return nil
 }
 
-// A guess can never change the plan. Reuse only a completed read for
-// exactly this layer, ID and position in the first window.
-func (p *q4DecodePager) predicted(layer, window, i, id int) bool {
-	if q := p.predictor; q != nil && window == 0 && i < len(q.staged) && q.staged[i] == q4Key(layer, id) {
-		q.used++
-		return true
-	}
-	return false
-}
-
 func (p *q4DecodePager) fill(m *ResidentExperts, layer, window, n int) error {
 	requests := p.control[2 : 2+n]
 	if err := checkQ4Requests(m, requests); err != nil {
@@ -276,7 +266,8 @@ func (p *q4DecodePager) enqueueGroup(m *ResidentExperts, layer, tokens int, ids,
 		return err
 	}
 	index, count := uint32(layer), uint32(tokens*8)
-	for window := uint32(0); window < uint32(tokens); window++ {
+	windows := m.q4FillWindows(tokens)
+	for window := uint32(0); window < windows; window++ {
 		if err := r.gpuLaunch(p.request, 1, 1, 1, unsafe.Pointer(&d.requests), unsafe.Pointer(&p.window),
 			unsafe.Pointer(&p.addr), unsafe.Pointer(&index), unsafe.Pointer(&count), unsafe.Pointer(&window)); err != nil {
 			return err

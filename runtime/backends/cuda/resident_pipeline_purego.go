@@ -29,6 +29,13 @@ func (p *q4DecodePager) bank(layer, window int) int {
 	return window & 1
 }
 
+// Both Kuda planners retain each resolved page for the whole group.
+// Duplicate routes share a slot, so a layer can request at most one
+// fill per expert. Bound launches without reading the plan back.
+func (m *ResidentExperts) q4FillWindows(tokens int) uint32 {
+	return uint32(min(tokens, (m.numExperts+7)/8))
+}
+
 // A plan lists missing pages in token order. After copying four windows
 // the first four tokens must be resident, even if all 32 routes missed.
 // Their slots stay protected until the whole group has been consumed.
@@ -50,8 +57,9 @@ func (p *q4DecodePager) enqueuePipeline(m *ResidentExperts, layer, tokens int, i
 	}
 	// Keep captured batch decode on its original stream. Only ordinary
 	// prefill can borrow the auxiliary stream and its two events.
-	fork := p.prefill && tokens >= 2*prefix && r.launchStream == 0 && g != nil && g.pagedAux && g.auxStream != 0
-	for step := uint32(0); step <= uint32(tokens); step++ {
+	windows := m.q4FillWindows(tokens)
+	fork := windows > prefix && p.prefill && tokens >= 2*prefix && r.launchStream == 0 && g != nil && g.pagedAux && g.auxStream != 0
+	for step := uint32(0); step <= windows; step++ {
 		if err := r.gpuLaunch(p.pipeline, 1, 1, 1, unsafe.Pointer(&d.requests), unsafe.Pointer(&p.window),
 			unsafe.Pointer(&p.addr), unsafe.Pointer(&index), unsafe.Pointer(&count), unsafe.Pointer(&step)); err != nil {
 			return err
