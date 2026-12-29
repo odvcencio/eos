@@ -530,7 +530,11 @@ func BenchmarkKudaNormTraining(b *testing.B) {
 							check(k.Sync())
 						})
 					}
-					measure("LayerNormFwd", func() error { return k.LayerNormFwd(stream, x, w, g, y, mean, inv, rows, cols, 1e-5, bf) })
+					forward := func() error { return k.LayerNormFwd(stream, x, w, g, y, mean, inv, rows, cols, 1e-5, bf) }
+					// A -bench filter may select only LayerNormBwd. Populate
+					// its saved statistics outside either timed sub-benchmark.
+					check(forward())
+					measure("LayerNormFwd", forward)
 					measure("LayerNormBwd", func() error { return k.LayerNormBwd(stream, g, x, w, mean, inv, dx, dw, db, rows, cols, bf) })
 					check(k.RMSNormFwd(stream, x, w, y, inv, rows, cols, 1e-5, bf))
 					measure("RMSNormBwd", func() error { return k.RMSNormBwd(stream, g, x, w, inv, dx, dw, rows, cols, bf) })
