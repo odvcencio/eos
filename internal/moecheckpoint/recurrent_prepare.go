@@ -535,8 +535,12 @@ func recurrentReadExpertPage(path string, id int, page []byte) error {
 		return err
 	}
 	defer file.Close()
+	return readExpertFileAt(file, id, page)
+}
+
+func readExpertFileAt(file *os.File, id int, page []byte) error {
 	if _, err := file.ReadAt(page, int64(id)*int64(len(page))); err != nil {
-		return fmt.Errorf("read packed expert from %s: %w", filepath.Base(path), err)
+		return fmt.Errorf("read packed expert from %s: %w", filepath.Base(file.Name()), err)
 	}
 	return nil
 }

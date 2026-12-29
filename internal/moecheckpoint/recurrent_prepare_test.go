@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -169,7 +170,8 @@ func TestPackedExpertsReturnOnlyRequestedPage(t *testing.T) {
 	}
 }
 
-func TestReadQ4ExpertInto(t *testing.T) {
+func newQ4ExpertTestSource(t *testing.T) *RecurrentSource {
+	t.Helper()
 	s := RecurrentSource{Dir: t.TempDir(), Config: eos.RecurrentMoETextConfig{NumLayers: 2, NumExperts: 3, HiddenSize: 128, ExpertWidth: 64}}
 	gateSize := backend.Q4PageMatrixBytes(128, 128)
 	downSize := backend.Q4PageMatrixBytes(128, 64)
@@ -184,13 +186,43 @@ func TestReadQ4ExpertInto(t *testing.T) {
 			}
 		}
 	}
+	return &s
+}
 
+func TestReadQ4ExpertInto(t *testing.T) {
+	s := newQ4ExpertTestSource(t)
+	checkQ4ExpertReader(t, s, s.ReadQ4ExpertInto)
+	s.Config.HiddenSize++
+	gate := make([]byte, backend.Q4PageMatrixBytes(128, 128))
+	down := make([]byte, backend.Q4PageMatrixBytes(128, 64))
+	if err := s.ReadQ4ExpertInto(0, 0, gate, down); err == nil {
+		t.Fatal("accepted misaligned Q4 dimensions")
+	}
+	if _, err := s.OpenQ4ExpertFiles(); err == nil {
+		t.Fatal("opened files for misaligned Q4 dimensions")
+	}
+}
+
+func TestQ4ExpertFilesReadInto(t *testing.T) {
+	s := newQ4ExpertTestSource(t)
+	files, err := s.OpenQ4ExpertFiles()
+	if err != nil || files == nil {
+		t.Fatalf("open Q4 expert files = %v, %v", files, err)
+	}
+	defer files.Close()
+	checkQ4ExpertReader(t, s, files.ReadInto)
+}
+
+func checkQ4ExpertReader(t *testing.T, s *RecurrentSource, read func(int, int, []byte, []byte) error) {
+	t.Helper()
+	gateSize := backend.Q4PageMatrixBytes(128, 128)
+	downSize := backend.Q4PageMatrixBytes(128, 64)
 	var wg sync.WaitGroup
 	for layer := range s.Config.NumLayers {
 		for id := range s.Config.NumExperts {
 			wg.Go(func() {
 				buf := make([]byte, gateSize+downSize)
-				if err := s.ReadQ4ExpertInto(layer, id, buf[:gateSize], buf[gateSize:]); err != nil {
+				if err := read(layer, id, buf[:gateSize], buf[gateSize:]); err != nil {
 					t.Error(err)
 					return
 				}
@@ -210,7 +242,7 @@ func TestReadQ4ExpertInto(t *testing.T) {
 		{0, -1, gateSize, downSize}, {0, 3, gateSize, downSize},
 		{0, 0, gateSize - 1, downSize}, {0, 0, gateSize, downSize + 1},
 	} {
-		if err := s.ReadQ4ExpertInto(tc.layer, tc.id, make([]byte, tc.gate), make([]byte, tc.down)); err == nil {
+		if err := read(tc.layer, tc.id, make([]byte, tc.gate), make([]byte, tc.down)); err == nil {
 			t.Errorf("accepted invalid request %+v", tc)
 		}
 	}
@@ -218,11 +250,79 @@ func TestReadQ4ExpertInto(t *testing.T) {
 	if err := os.Truncate(s.bank(1, true).path, int64(3*downSize-1)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReadQ4ExpertInto(1, 2, gate, down); !errors.Is(err, io.EOF) {
+	if err := read(1, 2, gate, down); !errors.Is(err, io.EOF) {
 		t.Fatalf("truncated down page returned %v, want EOF", err)
 	}
-	s.Config.HiddenSize++
-	if err := s.ReadQ4ExpertInto(0, 0, gate, down); err == nil {
-		t.Fatal("accepted misaligned Q4 dimensions")
+}
+
+func TestQ4ExpertFilesLifetime(t *testing.T) {
+	s := newQ4ExpertTestSource(t)
+	b, err := s.OpenQ4ExpertFiles()
+	if err != nil || b == nil {
+		t.Fatalf("open Q4 expert files = %v, %v", b, err)
+	}
+	defer b.Close()
+	gate, down := make([]byte, b.gateBytes), make([]byte, b.downBytes)
+	s.Dir = t.TempDir()
+	s.Config.NumExperts = 0
+	if err := b.ReadInto(1, 2, gate, down); err != nil || gate[0] != 13 || down[0] != 16 {
+		t.Fatalf("reader lost its original bank layout: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ReadInto(1, 2, gate, down); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("read after close = %v", err)
+	}
+	for _, f := range b.files {
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("file %s left open: %v", f.Name(), err)
+		}
+	}
+}
+
+func TestOpenQ4ExpertFilesFallback(t *testing.T) {
+	s := newQ4ExpertTestSource(t)
+	for _, tc := range []struct {
+		name     string
+		fail     error
+		fallback bool
+	}{
+		{"process-limit", syscall.EMFILE, true},
+		{"system-limit", syscall.ENFILE, true},
+		{"missing", os.ErrNotExist, false},
+		{"wrong-size", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opened []*os.File
+			files, err := s.openQ4ExpertFiles(func(path string) (*os.File, error) {
+				if len(opened) == 3 {
+					if tc.fail != nil {
+						return nil, &os.PathError{Op: "open", Path: path, Err: tc.fail}
+					}
+					path = s.bank(1, false).path // gate size differs from down
+				}
+				f, err := os.Open(path)
+				if err == nil {
+					opened = append(opened, f)
+				}
+				return f, err
+			})
+			if files != nil || (err == nil) != tc.fallback || len(opened) < 3 {
+				t.Fatalf("open got files=%v, err=%v, opened=%d", files, err, len(opened))
+			}
+			for _, f := range opened {
+				if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("partial open leaked %s: %v", f.Name(), err)
+				}
+			}
+		})
+	}
+	s.Config.NumLayers = maxOpenQ4Layers + 1
+	if files, err := s.OpenQ4ExpertFiles(); files != nil || err != nil {
+		t.Fatalf("oversize bank set: %v, %v", files, err)
 	}
 }

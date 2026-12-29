@@ -842,6 +842,7 @@ func runServe(args []string) error {
 		case "all":
 			model.Decoder.SetFP16State(true, true)
 		}
+		openedRecurrentMoE[alias] = model
 		if kvFormatMode != "" {
 			if err := model.Decoder.SetKVFormat(kvFormatMode); err != nil {
 				closeOpened()
@@ -854,7 +855,6 @@ func runServe(args []string) error {
 			fmt.Fprintf(os.Stderr, "RecurrentMoE resident context: max=%d tokens, kv_format=%s (%.2f KiB/tok), gpu_sparse_indexer=true\n",
 				model.Decoder.MaxResidentContext(), kvFmt, kvKiBPerTok)
 		}
-		openedRecurrentMoE[alias] = model
 		recurrentMoERevisionValue := recurrentMoEOpenOpts.Revision
 		if recurrentMoERevisionValue == "" && (*recurrentMoEEvidenceAdapter != "" || *recurrentMoESemanticAdapter != "" || *recurrentMoETraceIn != "") {
 			src, err := moecheckpoint.OpenRecurrent(ctx, recurrentMoEOpenOpts)
