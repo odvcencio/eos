@@ -133,8 +133,8 @@ func (m module) build(tmp string, input generatedFile, entries map[string]json.R
 
 // Only regeneration downloads Kuda. Check the digest of each standalone
 // program before compiling it and embed only the resulting PTX.
-func kudaSourceDir() (string, error) {
-	const module = "github.com/odvcencio/kuda@" + kudaVersion
+func kudaSourceDir(version string) (string, error) {
+	module := "github.com/odvcencio/kuda@" + version
 	cmd := exec.Command("go", "mod", "download", "-json", module)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stderr = os.Stderr
@@ -167,12 +167,33 @@ func (g generators) buildAttention() ([]byte, error) {
 	}
 	// Both programs can also emit standalone modules. Keep a single
 	// header and load all entries together before graph capture.
+	return joinSM75(decode, prefill)
+}
+
+func joinSM75(first, second []byte) ([]byte, error) {
 	header := []byte(".version 6.4\n.target sm_75\n.address_size 64\n")
-	body, ok := bytes.CutPrefix(prefill, header)
-	if !ok || !bytes.HasPrefix(decode, header) {
-		return nil, fmt.Errorf("unexpected Kuda attention PTX header")
+	body, ok := bytes.CutPrefix(second, header)
+	if !ok || !bytes.HasPrefix(first, header) {
+		return nil, fmt.Errorf("unexpected Kuda SM75 PTX header")
 	}
-	return append(decode, body...), nil
+	return append(first, body...), nil
+}
+
+// The segmented planners are published independently of the readout
+// and BF16 router kernels. Both revisions use scripts/ptx_readout.kd.
+func (g generators) addSegmentedPlans(readout []byte) ([]byte, error) {
+	const version = "v0.16.1-0.20261229023713-15008bb23a2a"
+	const source = "60a9f3958c788a36dd313d28eb0b41b2ef5bd1c5ea14e6efdbd93515f2db99d4"
+	dir, err := kudaSourceDir(version)
+	if err != nil {
+		return nil, err
+	}
+	g.dir = dir
+	plans, err := g.emitPTX("readout", source, "segmented")
+	if err != nil {
+		return nil, err
+	}
+	return joinSM75(readout, plans)
 }
 
 func (g generators) emitPTX(name, expected string, args ...string) ([]byte, error) {
@@ -186,11 +207,11 @@ func (g generators) emitPTX(name, expected string, args ...string) ([]byte, erro
 	}
 	bin, ok := g.bins[expected]
 	if !ok {
-		input := filepath.Join(g.tmp, script)
+		input := filepath.Join(g.tmp, expected+"-"+script)
 		if err := os.WriteFile(input, data, 0600); err != nil {
 			return nil, err
 		}
-		bin = filepath.Join(g.tmp, "emit-"+name)
+		bin = filepath.Join(g.tmp, "emit-"+name+"-"+expected)
 		if *nativeKuda != "" {
 			cmd := exec.Command(*nativeKuda, "build", "--target=native", "-o", bin, input)
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -276,7 +297,7 @@ func generate(check bool) error {
 	}
 	in := generatedFile{recipe, code}
 	inputs = append(inputs, in)
-	dir, err := kudaSourceDir()
+	dir, err := kudaSourceDir(kudaVersion)
 	if err != nil {
 		return err
 	}
@@ -316,6 +337,12 @@ func generate(check bool) error {
 		ptx, err := g.emitPTX(gen.script, gen.digest, gen.args...)
 		if err != nil {
 			return fmt.Errorf("generate Kuda %s: %w", gen.name, err)
+		}
+		if gen.name == "readout" {
+			ptx, err = g.addSegmentedPlans(ptx)
+			if err != nil {
+				return fmt.Errorf("generate Kuda segmented Q4 planners: %w", err)
+			}
 		}
 		out, err := packModule(gen.name, in, ptx, entries)
 		if err != nil {
