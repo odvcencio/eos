@@ -1,0 +1,353 @@
+// Emit one CTA per decoder/training row and one warp per portable .mll row.
+// The block reduction follows the existing CTA geometry and addition order.
+pkg norm
+
+func line(s: str) uses /io/stdout:wo {
+    println("{}", s)
+}
+
+func warpSum() uses /io/stdout:wo {
+    var mask: u32 = 16
+    while mask != 0 {
+        println("    shfl.sync.bfly.b32 %tmp, %sum, {}, 31, 0xffffffff;", mask)
+        line("    add.rn.f32 %sum, %sum, %tmp;")
+        mask >>= 1
+    }
+}
+
+// Every warp reads the same partials, avoiding a second block barrier.
+// No shared location is overwritten until the block exits.
+func blockSum() uses /io/stdout:wo {
+    warpSum()
+    line("""
+            mov.u32 %lane, %laneid;
+            shr.u32 %warp, %thread, 5;
+            mov.u32 %addr, sums;
+            mad.lo.u32 %slot, %warp, 4, %addr;
+            setp.eq.u32 %p, %lane, 0;
+            @%p st.shared.f32 [%slot], %sum;
+            bar.sync 0;
+            shr.u32 %warp, %step, 5;
+            setp.lt.u32 %p, %lane, %warp;
+            mad.lo.u32 %slot, %lane, 4, %addr;
+            mov.f32 %sum, 0f00000000;
+            @%p ld.shared.f32 %sum, [%slot];
+    """)
+    warpSum()
+}
+
+// Widen before addition. BF16 storage rounds *before* the sum of squares.
+// The integer sequence matches math.bf16_bits, including signed NaNs.
+func load(ptr: str, value: str, packed: bool, optional: bool) uses /io/stdout:wo {
+    var predicate = ""
+    if optional {
+        predicate = "@%weighted "
+        line("    mov.f32 %w, 0f3f800000;")
+    }
+    if packed {
+        println("    {}ld.global.u16 %bits, [{}];", predicate, ptr)
+        println("    {}shl.b32 %bits, %bits, 16;", predicate)
+        println("    {}mov.b32 {}, %bits;", predicate, value)
+    } else {
+        println("    {}ld.global.f32 {}, [{}];", predicate, value, ptr)
+    }
+}
+
+func store(ptr: str, packed: bool, reload: bool) uses /io/stdout:wo {
+    if !packed {
+        println("    st.global.f32 [{}], %v;", ptr)
+        return
+    }
+    line("""
+            mov.b32 %bits, %v;
+            shr.u32 %hi, %bits, 16;
+            and.b32 %t, %bits, 0x7fffffff;
+            setp.gt.u32 %nan, %t, 0x7f800000;
+            and.b32 %t, %hi, 1;
+            add.u32 %t, %t, 32767;
+            add.u32 %bits, %bits, %t;
+            shr.u32 %bits, %bits, 16;
+            or.b32 %hi, %hi, 64;
+            selp.u32 %bits, %hi, %bits, %nan;
+    """)
+    println("    st.global.u16 [{}], %bits;", ptr)
+    if reload {
+        line("    shl.b32 %bits, %bits, 16;")
+        line("    mov.b32 %v, %bits;")
+    }
+}
+
+func address(base: str, bytes: usize) uses /io/stdout:wo {
+    println("    mad.wide.u32 %ptr, %col, {}, {};", bytes, base)
+}
+
+// Hold the first four elements per lane in registers. The wide-row tail
+// rereads exactly the values saved to the residual output in pass one.
+func pass(first: bool, packed: bool, fused: bool, bytes: usize) uses /io/stdout:wo {
+    line("    mov.u32 %col, %thread;")
+    for i in 0..5 {
+        if i == 4 {
+            if first {
+                line("SUM_TAIL:")
+            } else {
+                line("SCALE_TAIL:")
+            }
+        }
+        line("    setp.ge.u32 %p, %col, %cols;")
+        if first {
+            line("    @%p bra REDUCE;")
+            address("%x", bytes)
+            load("%ptr", "%v", packed, false)
+            if fused {
+                address("%delta", bytes)
+                load("%ptr", "%tmp", packed, false)
+                line("    add.rn.f32 %v, %v, %tmp;")
+                address("%res", bytes)
+                store("%ptr", packed, true)
+            }
+            if i < 4 {
+                println("    mov.f32 %keep{}, %v;", i)
+            }
+            line("    fma.rn.f32 %sum, %v, %v, %sum;")
+        } else {
+            line("    @%p ret;")
+            if i < 4 {
+                println("    mov.f32 %v, %keep{};", i)
+            } else {
+                if fused {
+                    address("%res", bytes)
+                } else {
+                    address("%x", bytes)
+                }
+                load("%ptr", "%v", packed, false)
+            }
+            address("%weight", bytes)
+            load("%ptr", "%w", packed, true)
+            line("    mul.rn.f32 %v, %v, %inv;")
+            line("    mul.rn.f32 %v, %v, %w;")
+            address("%out", bytes)
+            store("%ptr", packed, false)
+        }
+        line("    add.u32 %col, %col, %step;")
+    }
+    if first {
+        line("    bra SUM_TAIL;")
+    } else {
+        line("    bra SCALE_TAIL;")
+    }
+}
+
+func rms(name: str, packed: bool, fused: bool) uses /io/stdout:wo {
+    var bytes: usize = 4
+    if packed {
+        bytes = 2
+    }
+    println(".visible .entry {}(", name)
+    if fused {
+        line("    .param .u64 X, .param .u64 DELTA, .param .u64 WEIGHT, .param .u64 RES,")
+    } else {
+        line("    .param .u64 X, .param .u64 WEIGHT,")
+    }
+    line("""
+            .param .u64 OUT, .param .u64 INV, .param .u32 ROWS, .param .u32 COLS, .param .f32 EPS)
+        .maxntid 256, 1, 1
+        {
+            .shared .align 4 .f32 sums[8];
+            .reg .pred %p, %nan, %weighted;
+            .reg .u32 %thread, %row, %col, %cols, %step, %lane, %warp, %addr, %slot, %bits, %hi, %t;
+            .reg .u64 %x, %delta, %weight, %res, %out, %saved, %base, %ptr;
+            .reg .f32 %v, %w, %sum, %tmp, %keep<4>, %inv, %eps;
+            mov.u32 %row, %ctaid.x;
+            ld.param.u32 %t, [ROWS];
+            setp.ge.u32 %p, %row, %t;
+            @%p ret;
+            ld.param.u32 %cols, [COLS];
+            setp.eq.u32 %p, %cols, 0;
+            @%p ret;
+            mov.u32 %thread, %tid.x;
+            mov.u32 %step, %ntid.x;
+            ld.param.u64 %x, [X];
+            ld.param.u64 %weight, [WEIGHT];
+            ld.param.u64 %out, [OUT];
+            ld.param.u64 %saved, [INV];
+            ld.param.f32 %eps, [EPS];
+            mul.wide.u32 %base, %row, %cols;
+    """)
+    println("    mul.lo.u64 %base, %base, {};", bytes)
+    line("    add.u64 %x, %x, %base;")
+    line("    add.u64 %out, %out, %base;")
+    if fused {
+        line("""
+                ld.param.u64 %delta, [DELTA];
+                ld.param.u64 %res, [RES];
+                add.u64 %delta, %delta, %base;
+                add.u64 %res, %res, %base;
+        """)
+    }
+    line("    mov.f32 %sum, 0f00000000;")
+    pass(true, packed, fused, bytes)
+    line("REDUCE:")
+    blockSum()
+    line("""
+            cvt.rn.f32.u32 %tmp, %cols;
+            div.rn.f32 %sum, %sum, %tmp;
+            add.rn.f32 %sum, %sum, %eps;
+            rsqrt.approx.f32 %inv, %sum;
+            setp.ne.u64 %p, %saved, 0;
+            setp.eq.and.u32 %p, %thread, 0, %p;
+            mad.wide.u32 %saved, %row, 4, %saved;
+            @%p st.global.f32 [%saved], %inv;
+            setp.ne.u64 %weighted, %weight, 0;
+    """)
+    pass(false, packed, fused, bytes)
+    line("}")
+}
+
+// The portable normalize and rmsnorm operators both implement unweighted
+// L2 normalization. A zero row must stay zero. No epsilon or RMS divisor.
+func portable() uses /io/stdout:wo {
+    line("""
+        .visible .entry eos_normalize(
+            .param .u64 X, .param .u64 OUT, .param .u32 ROWS, .param .u32 COLS)
+        {
+            .reg .pred %p, %nan;
+            .reg .u32 %row, %col, %cols, %step, %lane, %block;
+            .reg .u64 %x, %out, %base, %ptr;
+            .reg .f32 %v, %sum, %tmp, %inv, %scale, %otmp;
+            mov.u32 %row, %tid.x;
+            mov.u32 %step, %ntid.x;
+            mov.u32 %block, %ctaid.x;
+            shr.u32 %row, %row, 5;
+            shr.u32 %step, %step, 5;
+            mad.lo.u32 %row, %block, %step, %row;
+            ld.param.u32 %cols, [ROWS];
+            setp.ge.u32 %p, %row, %cols;
+            @%p ret;
+            ld.param.u32 %cols, [COLS];
+            ld.param.u64 %x, [X];
+            ld.param.u64 %out, [OUT];
+            mul.wide.u32 %base, %row, %cols;
+            shl.b64 %base, %base, 2;
+            add.u64 %x, %x, %base;
+            add.u64 %out, %out, %base;
+            mov.u32 %lane, %laneid;
+            mov.u32 %col, %lane;
+            mov.f32 %sum, 0f00000000;
+        LOOP:
+            setp.ge.u32 %p, %col, %cols;
+            @%p bra REDUCE;
+            mad.wide.u32 %ptr, %col, 4, %x;
+            ld.global.f32 %v, [%ptr];
+            fma.rn.f32 %sum, %v, %v, %sum;
+            add.u32 %col, %col, 32;
+            bra LOOP;
+        REDUCE:
+    """)
+    warpSum()
+    line("""
+            testp.finite.f32 %p, %sum;
+            @!%p bra SCALED;
+            setp.lt.f32 %p, %sum, 0f00800000;
+            @%p bra SCALED;
+            sqrt.rn.f32 %sum, %sum;
+            div.rn.f32 %inv, 0f3f800000, %sum;
+            mov.u32 %col, %lane;
+        WRITE:
+            setp.ge.u32 %p, %col, %cols;
+            @%p ret;
+            mad.wide.u32 %ptr, %col, 4, %x;
+            ld.global.f32 %v, [%ptr];
+            mul.rn.f32 %v, %v, %inv;
+            mad.wide.u32 %ptr, %col, 4, %out;
+            st.global.f32 [%ptr], %v;
+            add.u32 %col, %col, 32;
+            bra WRITE;
+        SCALED:
+            mov.f32 %scale, 0f00000000;
+            setp.ne.f32 %nan, %scale, %scale;
+            mov.u32 %col, %lane;
+        MAXLOOP:
+            setp.ge.u32 %p, %col, %cols;
+            @%p bra MAXRED;
+            mad.wide.u32 %ptr, %col, 4, %x;
+            ld.global.f32 %v, [%ptr];
+            setp.neu.f32 %p, %v, %v;
+            or.pred %nan, %nan, %p;
+            abs.f32 %v, %v;
+            max.f32 %scale, %scale, %v;
+            add.u32 %col, %col, 32;
+            bra MAXLOOP;
+        MAXRED:
+            vote.sync.any.pred %nan, %nan, 0xffffffff;
+    """)
+    var maxMask: u32 = 16
+    while maxMask != 0 {
+        println("            shfl.sync.bfly.b32 %otmp, %scale, {}, 31, 0xffffffff;", maxMask)
+        line("            max.f32 %scale, %scale, %otmp;")
+        maxMask >>= 1
+    }
+    line("""
+            @%nan bra WRITE_NAN;
+            setp.eq.f32 %p, %scale, 0f00000000;
+            @%p bra WRITE_ZERO;
+            testp.finite.f32 %p, %scale;
+            @!%p bra WRITE_INF;
+            mov.f32 %sum, 0f00000000;
+            mov.u32 %col, %lane;
+        SLOOP:
+            setp.ge.u32 %p, %col, %cols;
+            @%p bra SREDUCE;
+            mad.wide.u32 %ptr, %col, 4, %x;
+            ld.global.f32 %v, [%ptr];
+            div.rn.f32 %v, %v, %scale;
+            fma.rn.f32 %sum, %v, %v, %sum;
+            add.u32 %col, %col, 32;
+            bra SLOOP;
+        SREDUCE:
+    """)
+    warpSum()
+    line("""
+            sqrt.rn.f32 %sum, %sum;
+            div.rn.f32 %inv, 0f3f800000, %sum;
+            mov.u32 %col, %lane;
+        SWRITE:
+            setp.ge.u32 %p, %col, %cols;
+            @%p ret;
+            mad.wide.u32 %ptr, %col, 4, %x;
+            ld.global.f32 %v, [%ptr];
+            div.rn.f32 %v, %v, %scale;
+            mul.rn.f32 %v, %v, %inv;
+            mad.wide.u32 %ptr, %col, 4, %out;
+            st.global.f32 [%ptr], %v;
+            add.u32 %col, %col, 32;
+            bra SWRITE;
+        WRITE_NAN:
+            mov.f32 %inv, 0f7fc00000;
+            mov.u32 %col, %lane;
+        NWRITE:
+            setp.ge.u32 %p, %col, %cols;
+            @%p ret;
+            mad.wide.u32 %ptr, %col, 4, %out;
+            st.global.f32 [%ptr], %inv;
+            add.u32 %col, %col, 32;
+            bra NWRITE;
+        WRITE_ZERO:
+            mov.f32 %inv, 0f3f800000;
+            mov.u32 %col, %lane;
+            bra WRITE;
+        WRITE_INF:
+            mov.f32 %inv, 0f00000000;
+            mov.u32 %col, %lane;
+            bra WRITE;
+        }
+    """)
+}
+
+func main() uses /io/stdout:wo {
+    line(".version 6.5\n.target sm_75\n.address_size 64")
+    rms("eos_rms_f32", false, false)
+    rms("eos_rms_bf16", true, false)
+    rms("eos_add_rms_f32", false, true)
+    rms("eos_add_rms_bf16", true, true)
+    portable()
+}

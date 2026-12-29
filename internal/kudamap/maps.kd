@@ -27,6 +27,30 @@ func eos_div(a: []f32, b: []f32, dst: []mut f32) {
 
 func eos_add_inplace(dst: []mut f32, delta: []f32) {
     par for i in 0..dst.len {
-        dst[i] = dst[i] + delta[i]
+        dst[i] += delta[i]
+    }
+}
+
+func eos_f32_to_bf16(x: []f32, dst: []mut u16) {
+    par for i in 0..dst.len {
+        dst[i] = math.bf16_bits(x[i])
+    }
+}
+
+func eos_bf16_to_f32(x: []u16, dst: []mut f32) {
+    par for i in 0..dst.len {
+        dst[i] = math.bf16_from_bits(x[i])
+    }
+}
+
+func eos_add_bf16(a: []u16, b: []u16, dst: []mut u16) {
+    par for i in 0..dst.len {
+        dst[i] = math.bf16_bits(math.bf16_from_bits(a[i]) + math.bf16_from_bits(b[i]))
+    }
+}
+
+func eos_add_inplace_bf16(dst: []mut u16, delta: []u16) {
+    par for i in 0..dst.len {
+        dst[i] = math.bf16_bits(math.bf16_from_bits(dst[i]) + math.bf16_from_bits(delta[i]))
     }
 }

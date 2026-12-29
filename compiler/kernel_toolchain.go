@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -235,20 +236,26 @@ func normalizeCUDAArch(raw string) (string, error) {
 // Both storage types use the CUDA launcher's float32 buffers.
 func kudaMapDType(dtype string) bool { return dtype == "f16" || dtype == "f32" }
 
-// Seal only the direct, ordered two-input operations whose CUDA ABI is
-// (lhs, rhs, output, elements). Leave other variants source-backed.
+// Seal direct maps and the portable one-warp L2 operations. The latter
+// use (input, output, rows, cols), unlike weighted decoder RMSNorm.
 func sealKudaMaps(mod *eosartifact.Module) error {
 	count := 0
 	for _, kernel := range mod.Kernels {
 		op := kernel.DirectKernelOp()
+		name := strings.TrimPrefix(op, "binary_")
 		switch op {
 		case "binary_add", "binary_sub", "binary_mul", "binary_div":
+		case "normalize", "rmsnorm":
+			name = "normalize"
 		default:
 			continue
 		}
-		for _, v := range [...]eosartifact.ValueBinding{kernel.Inputs[0], kernel.Inputs[1], kernel.Outputs[0]} {
+		for _, v := range slices.Concat(kernel.Inputs, kernel.Outputs) {
 			if v.Type.Tensor == nil || !kudaMapDType(v.Type.Tensor.DType) {
 				return fmt.Errorf("kernel %q: Kuda PTX requires f16 or f32 tensor inputs and output", kernel.Name)
+			}
+			if rank := len(v.Type.Tensor.Shape); name == "normalize" && rank != 2 && rank != 3 {
+				return fmt.Errorf("kernel %q: Kuda PTX normalization requires a rank-2 or rank-3 tensor, got rank %d", kernel.Name, rank)
 			}
 		}
 		for i := range kernel.Variants {
@@ -256,7 +263,7 @@ func sealKudaMaps(mod *eosartifact.Module) error {
 			if v.Backend != eosartifact.BackendCUDA {
 				continue
 			}
-			image, err := kudamap.Binary(strings.TrimPrefix(op, "binary_"), v.Entry)
+			image, err := kudamap.Binary(name, v.Entry)
 			if err != nil {
 				return fmt.Errorf("kernel %q: %w", kernel.Name, err)
 			}
@@ -265,7 +272,7 @@ func sealKudaMaps(mod *eosartifact.Module) error {
 		}
 	}
 	if count == 0 {
-		return fmt.Errorf("Kuda PTX requires a direct elementwise +, -, * or / kernel")
+		return fmt.Errorf("Kuda PTX requires a direct elementwise +, -, *, /, normalize or rmsnorm kernel")
 	}
 	return nil
 }

@@ -1,4 +1,4 @@
-// Package kudamap shares Kuda's compiled pointwise kernels between the
+// Package kudamap shares Kuda's pointwise and row kernels between the
 // offline .mll compiler and the CUDA training and inference runtime.
 package kudamap
 
@@ -11,8 +11,21 @@ import (
 
 //go:generate kuda build --target=ptx maps.kd maps.ptx
 
+//go:generate sh -c "kuda run norm.kd > norm.ptx.tmp && mv norm.ptx.tmp norm.ptx"
+
 //go:embed maps.ptx
-var module string
+var maps string
+
+//go:embed norm.ptx
+var norms string
+
+// Both generators target PTX 6.5 for SM 75. Each entry owns its constants
+// and shared storage, so the two images need just one module header.
+const marker = ".visible .entry "
+
+const header = ".version 6.5\n.target sm_75\n.address_size 64\n"
+
+var module = maps + strings.TrimPrefix(norms, header)
 
 // Module returns all entries for a single driver load before graph capture.
 func Module() string { return module }
@@ -22,11 +35,9 @@ var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*$`)
 // Binary links one entry under the name used by the artifact's CUDA ABI.
 // Kuda's map target emits self-contained entries with no module-level data.
 func Binary(op, entry string) ([]byte, error) {
-	if !identifier.MatchString(entry) {
+	if entry == "_" || !identifier.MatchString(entry) {
 		return nil, fmt.Errorf("invalid Kuda PTX entry %q", entry)
 	}
-	const marker = ".visible .entry "
-	header, _, _ := strings.Cut(module, marker)
 	_, body, found := strings.Cut(module, marker+"eos_"+op+"(")
 	if !found {
 		return nil, fmt.Errorf("missing Kuda PTX for %q", op)

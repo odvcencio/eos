@@ -632,14 +632,14 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 		values := make([]Value, 0, len(result.Outputs))
 		for i, tensor := range result.Outputs {
 			value := makeTensorValue(mod, entry, step, i, tensor, bindings, kind, result.VariantEntry, result.SourceHash, result.Metadata)
-			// CUDA shares a binary kernel across f16 and f32 pipelines. Both
+			// CUDA shares a kernel across f16 and f32 pipelines. Both
 			// use float buffers, even when an f16 parameter receives f32 data.
 			// Resolve the expected dtype from entry-scoped metadata (entry
 			// output, step attribute, or entry input) rather than module-wide
 			// buffer dedup, without mutating shared structs or tensors.
 			if kind == eosartifact.BackendCUDA && tensor != nil {
 				switch kernel.DirectKernelOp() {
-				case "binary_add", "binary_sub", "binary_mul", "binary_div":
+				case "binary_add", "binary_sub", "binary_mul", "binary_div", "normalize", "rmsnorm":
 					want := ""
 					if i < len(step.Outputs) {
 						if binding, ok := entryOutputByName(entry, step.Outputs[i]); ok && binding.Type.Tensor != nil {

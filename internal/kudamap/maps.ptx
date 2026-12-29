@@ -168,3 +168,182 @@
     st.global.f32 [%addr0], %v0;
     ret;
 }
+
+.visible .entry eos_f32_to_bf16(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    .reg .u64 %narrow;
+    .reg .u32 %bits, %high, %temp;
+    .reg .pred %nan;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    shl.b64 %narrow, %i, 1;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %offset;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %narrow;
+    ld.global.f32 %v0, [%addr0];
+    mov.b32 %bits, %v0;
+    shr.u32 %high, %bits, 16;
+    and.b32 %temp, %bits, 0x7fffffff;
+    setp.gt.u32 %nan, %temp, 0x7f800000;
+    and.b32 %temp, %high, 1;
+    add.u32 %temp, %temp, 32767;
+    add.u32 %bits, %bits, %temp;
+    shr.u32 %bits, %bits, 16;
+    or.b32 %high, %high, 64;
+    selp.u32 %bits, %high, %bits, %nan;
+    st.global.u16 [%addr1], %bits;
+    ret;
+}
+
+.visible .entry eos_bf16_to_f32(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    .reg .u64 %narrow;
+    .reg .u32 %bits, %high, %temp;
+    .reg .pred %nan;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    shl.b64 %narrow, %i, 1;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %narrow;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %offset;
+    ld.global.u16 %bits, [%addr0];
+    shl.b32 %bits, %bits, 16;
+    mov.b32 %v0, %bits;
+    st.global.f32 [%addr1], %v0;
+    ret;
+}
+
+.visible .entry eos_add_bf16(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u64 ptr2,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    .reg .u64 %narrow;
+    .reg .u32 %bits, %high, %temp;
+    .reg .pred %nan;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    shl.b64 %narrow, %i, 1;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %narrow;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %narrow;
+    ld.param.u64 %addr2, [ptr2];
+    add.u64 %addr2, %addr2, %narrow;
+    ld.global.u16 %bits, [%addr0];
+    shl.b32 %bits, %bits, 16;
+    mov.b32 %v0, %bits;
+    ld.global.u16 %bits, [%addr1];
+    shl.b32 %bits, %bits, 16;
+    mov.b32 %v1, %bits;
+    add.rn.f32 %v0, %v0, %v1;
+    mov.b32 %bits, %v0;
+    shr.u32 %high, %bits, 16;
+    and.b32 %temp, %bits, 0x7fffffff;
+    setp.gt.u32 %nan, %temp, 0x7f800000;
+    and.b32 %temp, %high, 1;
+    add.u32 %temp, %temp, 32767;
+    add.u32 %bits, %bits, %temp;
+    shr.u32 %bits, %bits, 16;
+    or.b32 %high, %high, 64;
+    selp.u32 %bits, %high, %bits, %nan;
+    st.global.u16 [%addr2], %bits;
+    ret;
+}
+
+.visible .entry eos_add_inplace_bf16(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    .reg .u64 %narrow;
+    .reg .u32 %bits, %high, %temp;
+    .reg .pred %nan;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    shl.b64 %narrow, %i, 1;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %narrow;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %narrow;
+    ld.global.u16 %bits, [%addr0];
+    shl.b32 %bits, %bits, 16;
+    mov.b32 %v0, %bits;
+    ld.global.u16 %bits, [%addr1];
+    shl.b32 %bits, %bits, 16;
+    mov.b32 %v1, %bits;
+    add.rn.f32 %v0, %v0, %v1;
+    mov.b32 %bits, %v0;
+    shr.u32 %high, %bits, 16;
+    and.b32 %temp, %bits, 0x7fffffff;
+    setp.gt.u32 %nan, %temp, 0x7f800000;
+    and.b32 %temp, %high, 1;
+    add.u32 %temp, %temp, 32767;
+    add.u32 %bits, %bits, %temp;
+    shr.u32 %bits, %bits, 16;
+    or.b32 %high, %high, 64;
+    selp.u32 %bits, %high, %bits, %nan;
+    st.global.u16 [%addr0], %bits;
+    ret;
+}

@@ -16,7 +16,7 @@ import (
 type Options struct {
 	ModuleName string
 	Preset     Preset
-	// KudaPTX embeds Kuda-built CUDA images for direct pointwise arithmetic.
+	// KudaPTX embeds Kuda-built CUDA images for direct arithmetic and L2 normalization.
 	KudaPTX bool
 }
 
