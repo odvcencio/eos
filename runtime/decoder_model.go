@@ -1408,6 +1408,10 @@ func (opts GenerateOptions) maxNewTokens() int {
 
 // Generate runs prefill + autoregressive token-by-token decoding with sampling and stop hooks.
 func (m *DecoderModel) Generate(promptTokens []int32, opts GenerateOptions) (GenerateResult, error) {
+	return m.generateWithStep(promptTokens, opts, nil)
+}
+
+func (m *DecoderModel) generateWithStep(promptTokens []int32, opts GenerateOptions, stepToken func(int32, *DecoderKVCache) ([]float32, error)) (GenerateResult, error) {
 	if m == nil {
 		return GenerateResult{}, fmt.Errorf("nil decoder model")
 	}
@@ -1527,7 +1531,11 @@ func (m *DecoderModel) Generate(promptTokens []int32, opts GenerateOptions) (Gen
 			stopReason = "max_seq_len"
 			break
 		}
-		logits, err = m.runDecoderTokens([]int32{nextID}, cache, useCUDA)
+		if stepToken != nil {
+			logits, err = stepToken(nextID, cache)
+		} else {
+			logits, err = m.runDecoderTokens([]int32{nextID}, cache, useCUDA)
+		}
 		if err != nil {
 			return GenerateResult{}, err
 		}

@@ -70,6 +70,9 @@ func TestKudaMetalPrefill(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer dec.Close()
+				t.Run("independent-decode", func(t *testing.T) {
+					checkMetalDecodeBatch(t, dec.(backend.PortableBatchDecoder))
+				})
 				newCache := func() backend.PortableDecoderCache {
 					c, err := dec.NewCache(64)
 					if err != nil {
@@ -172,5 +175,58 @@ func TestKudaMetalElements(t *testing.T) {
 			}
 			checkMetalFloats(t, "embedding", got, want)
 		})
+	}
+}
+
+// Exercise different positions, capacities, window boundaries and row orders.
+// After a request leaves the group, scalar decode must still see its own KV.
+func checkMetalDecodeBatch(t *testing.T, d backend.PortableBatchDecoder) {
+	const n = 8
+	var joined, serial [n]backend.PortableDecoderCache
+	forward := func(c backend.PortableDecoderCache, tokens ...int32) []float32 {
+		t.Helper()
+		row, err := d.Forward(tokens, c, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	for i := range n {
+		prefix := make([]int32, 2*i+1)
+		for j := range prefix {
+			prefix[j] = int32((j + i) % 23)
+		}
+		for _, group := range []*[n]backend.PortableDecoderCache{&joined, &serial} {
+			c, err := d.NewCache(2*i + 9)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			group[i] = c
+			forward(c, prefix...)
+		}
+	}
+	for step, indices := range [][]int{{0, 1, 2, 3, 4, 5, 6, 7}, {5, 2, 7}, {6, 2}, {7, 3, 1, 0, 4}} {
+		var group []backend.PortableDecoderCache
+		var tokens []int32
+		for _, i := range indices {
+			group = append(group, joined[i])
+			tokens = append(tokens, int32((step+3*i)%23))
+		}
+		before := d.Stats()
+		out, err := d.DecodeBatch(tokens, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after := d.Stats()
+		if after.Submissions != before.Submissions+1 || after.DecodeBatches != before.DecodeBatches+1 || after.DecodeRows != before.DecodeRows+uint64(len(group)) {
+			t.Fatalf("batch stats %+v -> %+v", before, after)
+		}
+		for j, i := range indices {
+			checkMetalFloats(t, fmt.Sprintf("step %d cache %d", step, i), out[j], forward(serial[i], tokens[j]))
+		}
+	}
+	for i := range n {
+		checkMetalFloats(t, "after batch", forward(joined[i], 11), forward(serial[i], 11))
 	}
 }

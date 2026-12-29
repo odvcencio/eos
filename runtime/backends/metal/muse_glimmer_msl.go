@@ -5,6 +5,12 @@ import _ "embed"
 //go:embed muse_glimmer.metal
 var museGlimmerMetalSource string
 
+//go:embed kuda_glimmer.metal
+var kudaGlimmerSource string
+
+// KudaGlimmerMetalSource adds the row fusion kernel to the stock library.
+func KudaGlimmerMetalSource() string { return museGlimmerMetalSource + "\n" + kudaGlimmerSource }
+
 func MuseGlimmerMetalSource() string { return museGlimmerMetalSource }
 
 func MuseGlimmerMetalKernels() []MetalKernelSpec {

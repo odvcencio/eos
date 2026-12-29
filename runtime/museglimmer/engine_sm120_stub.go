@@ -21,6 +21,7 @@ type GenerateOptions struct {
 
 // GenerateStats summarizes VRAM placement and throughput for a generation run.
 type GenerateStats struct {
+	KudaNormPair        bool    `json:"kuda_norm_pair,omitempty"`
 	DeviceName          string  `json:"device_name"`
 	GPULayers           int     `json:"gpu_layers"`
 	TQ3Layers           int     `json:"tq3_layers,omitempty"`

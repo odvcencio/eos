@@ -12,6 +12,7 @@ type batchTestDevice struct {
 	maxBytes int
 	used     int
 	plans    [][]Dispatch
+	fail     bool
 }
 
 func (*batchTestDevice) SupportsPackedPrefill() bool { return true }
@@ -23,11 +24,14 @@ func (d *batchTestDevice) Allocate(size int) (Buffer, error) {
 	return d.testDevice.Allocate(size)
 }
 func (d *batchTestDevice) Execute(_ []Group, plan []Dispatch, _ uint32, _ []float32) error {
+	if d.fail {
+		return errors.New("submit failed")
+	}
 	d.plans = append(d.plans, append([]Dispatch(nil), plan...))
 	return nil
 }
 
-func TestPackedPrefillPlan(t *testing.T) {
+func packedFixture() (backend.FastDecoderConfig, backend.FastDecoderLinearWeight, backend.FastDecoderLayerWeights, []float32) {
 	const width = 64
 	cfg := backend.FastDecoderConfig{HiddenSize: width, IntermediateSize: width, VocabSize: 8, NumAttentionHeads: 1, NumKeyValueHeads: 1, HeadDim: width, NumHiddenLayers: 1, MaxPositionEmbeddings: 24, RopeTheta: 10000, RMSNormEps: 1e-5, TieWordEmbeddings: true, SlidingWindowSize: 5}
 	matrix := func(rows int) backend.FastDecoderLinearWeight {
@@ -36,6 +40,12 @@ func TestPackedPrefillPlan(t *testing.T) {
 	v := matrix(width)
 	norm := make([]float32, width)
 	layer := backend.FastDecoderLayerWeights{InputLayernorm: norm, PostAttentionLayernorm: norm, QProj: v, KProj: v, VProj: v, OProj: v, GateProj: v, UpProj: v, DownProj: v}
+	return cfg, matrix(8), layer, norm
+}
+
+func TestPackedPrefillPlan(t *testing.T) {
+	const width = 64
+	cfg, embed, layer, norm := packedFixture()
 	for _, tc := range []struct {
 		name         string
 		limit, chunk int
@@ -55,7 +65,7 @@ func TestPackedPrefillPlan(t *testing.T) {
 				l.DownProj.Scales = make([]float32, width*2)
 			}
 			device := &batchTestDevice{maxBytes: tc.limit}
-			dec, err := New(device, cfg, matrix(8), []backend.FastDecoderLayerWeights{l}, norm, backend.FastDecoderLinearWeight{})
+			dec, err := New(device, cfg, embed, []backend.FastDecoderLayerWeights{l}, norm, backend.FastDecoderLinearWeight{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -148,5 +158,65 @@ func TestPackedPrefillPlan(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPackedDecodeCommit(t *testing.T) {
+	cfg, embed, layer, norm := packedFixture()
+	dev := &batchTestDevice{}
+	dec, err := New(dev, cfg, embed, []backend.FastDecoderLayerWeights{layer}, norm, backend.FastDecoderLinearWeight{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	batch := dec.(backend.PortableBatchDecoder)
+	alloc := func(n int) *cache {
+		c, err := dec.NewCache(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.(*cache)
+	}
+	a, b := alloc(3), alloc(1)
+	stores := []backend.PortableDecoderCache{a, b}
+	step := func() error {
+		_, err := batch.DecodeBatch([]int32{2, 3}, stores)
+		return err
+	}
+	if _, err := batch.DecodeBatch([]int32{2, 3}, []backend.PortableDecoderCache{a, a}); err == nil {
+		t.Fatal("duplicate cache")
+	}
+	if _, err := batch.DecodeBatch([]int32{2, -1}, stores); err == nil {
+		t.Fatal("invalid token")
+	}
+	dev.maxBytes = dev.used
+	if err := step(); !errors.Is(err, backend.ErrDecodeBatchUnavailable) {
+		t.Fatal(err)
+	}
+	dev.maxBytes = 0
+	dev.fail = true
+	if err := step(); err == nil || errors.Is(err, backend.ErrDecodeBatchUnavailable) {
+		t.Fatalf("submit error: %v", err)
+	}
+	if a.position != 0 || b.position != 0 || dec.Stats().DecodeRows != 0 {
+		t.Fatal("advanced on failure")
+	}
+	dev.fail = false
+	if err := step(); err != nil {
+		t.Fatal(err)
+	}
+	if err := step(); err == nil {
+		t.Fatal("full second cache accepted")
+	}
+	if a.position != 1 || b.position != 1 || dec.Stats().DecodeRows != 2 {
+		t.Fatal("non-atomic position update")
+	}
+	b.Close()
+	if err := step(); err == nil {
+		t.Fatal("closed peer")
+	}
+	a.Close()
+	if st := dec.Stats(); st.ScratchBytes != 0 || st.KVBytes != 0 {
+		t.Fatalf("leaked buffers: %+v", st)
 	}
 }
