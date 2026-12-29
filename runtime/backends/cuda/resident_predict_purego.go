@@ -4,8 +4,13 @@ package cuda
 
 import (
 	"slices"
-	"sync"
+	"time"
 )
+
+// How long a demand read waits for an already-started matching speculative
+// read before falling back to its own direct read. Kept far below the GPU's
+// 500 ms mailbox deadline so a stalled guess can never expire demand paging.
+const q4PrefetchWaitBudget = 50 * time.Millisecond
 
 // The CPU sees only demand misses. Retain their order for a bounded
 // sample of prefill blocks, without storing input tokens or activations.
@@ -23,9 +28,14 @@ type q4Predictor struct {
 
 	// This approximate view only filters guesses. Synchronous fallback
 	// fills may bypass it. Only the device planner can admit or evict.
-	slots       []uint32
-	resident    map[uint32]bool
+	slots    []uint32
+	resident map[uint32]bool
+	// Owned heap buffers keep stalled speculative goroutines isolated from
+	// pinned CUDA memory (p.stage) and mailbox control words.
 	staged      [4]uint32
+	buf         [4][]byte
+	done        [4]chan bool
+	inflight    [4]bool
 	reads, used int
 }
 
@@ -35,12 +45,27 @@ func (q *q4Predictor) begin(m *ResidentExperts, tokens int) {
 		q.slots = make([]uint32, d.capacity)
 		q.resident = make(map[uint32]bool, d.capacity)
 	}
+	q.drainCompleted()
 	q.seen, q.reads, q.used = 0, 0, 0
 	clear(q.staged[:])
 	clear(q.scores[:])
 	q.current = q4Block{}
 	if tokens > 1 {
 		q.current = q4Block{tokens: tokens, layers: make([][]uint8, len(m.banks))}
+	}
+}
+
+func (q *q4Predictor) drainCompleted() {
+	for i := range q.inflight {
+		if !q.inflight[i] || q.done[i] == nil {
+			continue
+		}
+		select {
+		case <-q.done[i]:
+			q.inflight[i] = false
+			q.staged[i] = 0
+		default:
+		}
 	}
 }
 
@@ -95,30 +120,71 @@ func (q *q4Predictor) predict(layer int) []uint8 {
 	return q.history[best].layers[layer]
 }
 
-// The next layer owns a separate first bank. Read at most four pages
-// directly into their predicted positions while the GPU finishes the
-// current layer. A failed or misplaced read is retried on demand.
+// Read at most four predicted pages asynchronously into isolated heap buffers.
+// The mailbox worker never blocks on speculative reads, and stalled reads
+// never touch pinned staging memory or prevent finish from returning.
 func (p *q4DecodePager) prefetch(m *ResidentExperts, layer int) {
 	q := p.predictor
-	clear(q.staged[:])
-	var wg sync.WaitGroup
-	count := 0
+	q.drainCompleted()
+	r := m.r
+	gateBytes, downBytes := r.gateBytes, r.downBytes
+	size := gateBytes + downBytes
+	read := p.read
+	slot := 0
 	for _, id := range q.predict(layer) {
 		key := q4Key(layer, int(id))
 		if q.resident[key] {
 			continue
 		}
-		i := count
-		count++
-		wg.Go(func() {
-			if p.readPage(m, layer, 0, i, int(id)) == nil {
-				q.staged[i] = key
-			}
-		})
-		if count == len(q.staged) {
+		for slot < len(q.staged) && q.inflight[slot] {
+			slot++
+		}
+		if slot == len(q.staged) {
 			break
 		}
+		i := slot
+		slot++
+		if len(q.buf[i]) != size {
+			q.buf[i] = make([]byte, size)
+		}
+		done := make(chan bool, 1)
+		q.done[i] = done
+		q.staged[i] = key
+		q.inflight[i] = true
+		q.reads++
+		buf := q.buf[i]
+		go func() {
+			done <- read(layer, int(id), buf[:gateBytes:gateBytes], buf[gateBytes:]) == nil
+		}()
 	}
-	wg.Wait()
-	q.reads += count
+}
+
+// takePrefetch copies a completed matching prediction into the demand staging
+// slot. Returns false immediately on a miss, on failure, or if a matching
+// read exceeds q4PrefetchWaitBudget (leaving its isolated buffer untouched).
+func (p *q4DecodePager) takePrefetch(m *ResidentExperts, layer, window, i, id int) bool {
+	q := p.predictor
+	if q == nil || window != 0 || i >= len(q.staged) || !q.inflight[i] || q.staged[i] != q4Key(layer, id) {
+		return false
+	}
+	timer := time.NewTimer(q4PrefetchWaitBudget)
+	defer timer.Stop()
+	select {
+	case ok := <-q.done[i]:
+		q.inflight[i] = false
+		q.staged[i] = 0
+		if !ok {
+			return false
+		}
+		r := m.r
+		size := r.gateBytes + r.downBytes
+		offset := (p.bank(layer, window)*8 + i) * size
+		copy(p.stage[offset:offset+size], q.buf[i])
+		q.used++
+		return true
+	case <-timer.C:
+		// Leave inflight=true so the stalled goroutine keeps exclusive
+		// ownership of q.buf[i] until it eventually finishes.
+		return false
+	}
 }

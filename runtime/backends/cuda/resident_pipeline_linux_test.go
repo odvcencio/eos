@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"m31labs.dev/eos/runtime/backend"
@@ -35,6 +36,11 @@ func TestKudaQ4GroupPagerPrediction(t *testing.T) {
 		return nil
 	}
 	p.startWorker(m, 3, true)
+	defer func() {
+		if p.active {
+			_ = finishQ4Pager(t, p, m, nil)
+		}
+	}()
 	publish := func(layer, window, left int, ids ...int) {
 		t.Helper()
 		p.control[10] = uint32(left)
@@ -73,6 +79,68 @@ func TestKudaQ4GroupPagerPrediction(t *testing.T) {
 	}
 	if q.next != 2 || q.reads != 0 || q.used != 0 {
 		t.Fatal("batch polluted prediction history")
+	}
+}
+
+func TestKudaQ4GroupPagerBlockedPrediction(t *testing.T) {
+	m, p := testQ4GroupPager(t, 3)
+	p.pipeline = 7
+	p.stage = make([]byte, 24*48)
+	q := &q4Predictor{}
+	p.predictor = q
+	prev := q4Block{tokens: 3, layers: make([][]uint8, len(m.banks))}
+	prev.layers[0] = []uint8{7, 8, 9}
+	prev.layers[1] = []uint8{10, 11}
+	q.history[0] = prev
+	q.next = 1
+	release := make(chan struct{})
+	defer close(release)
+	var blocked atomic.Int32
+	p.read = func(layer, id int, gate, down []byte) error {
+		if layer == 1 && id == 11 && blocked.Add(1) == 1 {
+			<-release
+		}
+		gate[0], down[0] = byte(layer), byte(id)
+		return nil
+	}
+	p.startWorker(m, 3, true)
+	defer func() {
+		if p.active {
+			_ = finishQ4Pager(t, p, m, nil)
+		}
+	}()
+	publish := func(layer, window, left int, ids ...int) {
+		t.Helper()
+		p.control[10] = uint32(left)
+		for i, id := range ids {
+			p.control[2+i] = uint32((window*8+i)<<16 | id)
+		}
+		word := q4GroupWord(layer, window, len(ids))
+		if err := publishQ4(p, word, word); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Triggers async prefetch for layer 1 experts 10 and 11 (11 blocks).
+	publish(0, 0, 3, 7, 8, 9)
+	start := time.Now()
+	// Demand layer 1 expert 42 (misprediction) and 11 (matching blocked read).
+	// Neither should hang past the fallback budget, and finish must return
+	// immediately while the stalled speculative goroutine is still blocked.
+	publish(1, 0, 2, 42, 11)
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("blocked prediction stalled demand for %v", elapsed)
+	}
+	if err := finishQ4Pager(t, p, m, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.stage[2*8*48+32]; got != 42 {
+		t.Fatalf("mispredicted slot 0 holds %d, want 42", got)
+	}
+	if got := p.stage[(2*8+1)*48+32]; got != 11 {
+		t.Fatalf("fallback slot 1 holds %d, want 11", got)
+	}
+	if !q.inflight[1] {
+		t.Fatal("stalled speculative buffer slot was prematurely marked idle")
 	}
 }
 
@@ -138,21 +206,30 @@ func TestKudaQ4GroupPagerPipelineCUDA(t *testing.T) {
 			}
 		}
 		p.startWorker(m, tokens, true)
+		var submitErr error
+		failedLayer := false
 		for layer := range 2 {
 			if err := m.ForwardResidentBlock(layer, got, input, routes); err != nil {
-				t.Fatal(p.finish(m, err))
+				submitErr = err
+				failedLayer = true
+				break
 			}
 			if pass == 2 {
 				break
 			}
 			if err := control.ForwardResidentBlock(layer, want, input, routes); err != nil {
-				t.Fatal(err)
+				submitErr = p.finish(m, err)
+				t.Fatalf("control layer %d: %v", layer, submitErr)
 			}
 			if !slices.Equal(got, want) {
+				_ = p.finish(m, nil)
 				t.Fatalf("pass %d layer %d differs from synchronous Q4", pass, layer)
 			}
 		}
-		err := p.finish(m, nil)
+		err := p.finish(m, submitErr)
+		if failedLayer {
+			t.Fatal(err)
+		}
 		if pass == 2 {
 			if !errors.Is(err, failed) || m.paged.device.populated != 0 {
 				t.Fatalf("failure did not reset directory: %v", err)
@@ -164,6 +241,73 @@ func TestKudaQ4GroupPagerPipelineCUDA(t *testing.T) {
 	s := m.Stats()
 	if s.KudaQ4PrefixForks != 6 || s.KudaQ4PipelinePlans != 6 || s.KudaQ4PrefetchUsed < 4 || s.CacheMisses != 6*64 {
 		t.Fatalf("forks=%d plans=%d reused=%d misses=%d", s.KudaQ4PrefixForks, s.KudaQ4PipelinePlans, s.KudaQ4PrefetchUsed, s.CacheMisses)
+	}
+}
+
+// Covers mixed cache hits, partial final windows, hit-only layers, and
+// nonuniform route weights on the pipelined group pager.
+func TestKudaQ4GroupPagerPipelineBoundariesCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("requires CUDA")
+	}
+	const hidden, width, tokens, top = 256, 128, 8, 8
+	t.Setenv("EOS_KUDA", "all")
+	t.Setenv("EOS_KUDA_Q4_PIPELINE", "0")
+	control := newPagedBatchTestExperts(t, hidden, width, top, 3, 128, tokens)
+	t.Setenv("EOS_KUDA_Q4_PIPELINE", "1")
+	t.Setenv("EOS_KUDA_Q4_PREDICT", "1")
+	t.Setenv("EOS_RECURRENT_MOE_GRAPH_FORK", "1")
+	m := newPagedBatchTestExperts(t, hidden, width, top, 3, 128, tokens)
+	if err := m.EnableRoutedDecodeGraph(); err != nil {
+		t.Fatal(err)
+	}
+	p := m.paged.device.decode
+	input := kudaValues(tokens*hidden, 41)
+	got, want := make([]float32, len(input)), make([]float32, len(input))
+	makeRoutes := func(experts []int) []backend.ExpertRoute {
+		routes := make([]backend.ExpertRoute, tokens*top)
+		for i := range routes {
+			routes[i] = backend.ExpertRoute{
+				Expert: experts[i%len(experts)],
+				Weight: 0.05 + 0.01*float32((i%7)+1),
+			}
+		}
+		return routes
+	}
+	// Warm layer 1 completely so pass 1 hits a hit-only layer.
+	warm := make([]int, 8)
+	for i := range warm {
+		warm[i] = i
+	}
+	// Mix cached experts (0..7) with 11 new experts for a partial final window.
+	mixed := make([]int, 19)
+	for i := range mixed {
+		mixed[i] = i
+	}
+	allLayers := [][]backend.ExpertRoute{
+		makeRoutes(mixed),
+		makeRoutes(warm),
+		makeRoutes(mixed[:13]),
+	}
+	// Warm layer 1 after starting at layer 0 so the cold directory reset runs.
+	for pass := range 2 {
+		p.startWorker(m, tokens, true)
+		for layer, routes := range allLayers {
+			if err := m.ForwardResidentBlock(layer, got, input, routes); err != nil {
+				t.Fatal(p.finish(m, err))
+			}
+			if err := control.ForwardResidentBlock(layer, want, input, routes); err != nil {
+				_ = p.finish(m, err)
+				t.Fatalf("control pass %d layer %d: %v", pass, layer, err)
+			}
+			if !slices.Equal(got, want) {
+				_ = p.finish(m, nil)
+				t.Fatalf("pass %d layer %d boundary output mismatch (got[0]=%v want[0]=%v)", pass, layer, got[0], want[0])
+			}
+		}
+		if err := p.finish(m, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

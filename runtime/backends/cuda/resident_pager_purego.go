@@ -184,8 +184,7 @@ func (p *q4DecodePager) fill(m *ResidentExperts, layer, window, n int) error {
 	// Use the worker itself for the last read, including single misses.
 	for i := n - 1; i >= 0; i-- {
 		id := ids[i]
-		if q := p.predictor; q != nil && window == 0 && i < len(q.staged) && q.staged[i] == q4Key(layer, id) {
-			q.used++
+		if p.takePrefetch(m, layer, window, i, id) {
 			continue
 		}
 		if i == 0 {
