@@ -125,7 +125,7 @@ static int eos_metal_decoder_execute(eos_metal_decoder *decoder, const eos_metal
                 next = decoder->rows;
                 groupsX = (step->x + 3) / 4;
                 threads = 128;
-            } else if ((decoder->norm && p->op == 2 && !p->b && p->weights) || p->op == 9) {
+            } else if ((decoder->norm && p->op == 2 && !p->b) || p->op == 9) {
                 next = decoder->norm;
                 threads = 32;
             } else if (p->op == 10) {

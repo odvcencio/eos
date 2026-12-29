@@ -8,11 +8,13 @@
         bool rotate = p.op == 9;
         bool key = rotate && block.x >= p.d;
         uint head = key ? block.x - p.d : block.x;
+        if (rotate && (p.a >= p.f || (key && head >= p.e))) return;
         uint width = p.width;
         uint src = (key ? p.dst : p.src) + head * width;
         uint weights = key ? p.scales : p.weights;
         float inv = 1.0f;
-        if (weights != 0) {
+        // Only rotary Q/K normalization treats offset zero as optional.
+        if (!rotate || weights != 0) {
             float lo = 0.0f, hi = 0.0f;
             for (uint i = lane; i < width; i += 64) {
                 float x = s[src + i];
@@ -73,6 +75,7 @@
                                    uint simd [[simdgroup_index_in_threadgroup]],
                                    uint3 block [[threadgroup_position_in_grid]]) {
         if ((p.width != 64 && p.width != 128) || p.c == 0 || p.a == 0) return;
+        if (p.e >= p.f || p.c > p.f - p.e) return;
         constexpr uint groups = 8;
         threadgroup float4 values[groups * 32];
         threadgroup float2 stats[groups];

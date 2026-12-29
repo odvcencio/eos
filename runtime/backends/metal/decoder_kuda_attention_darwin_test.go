@@ -51,6 +51,47 @@ func TestKudaMetalDecoder(t *testing.T) {
 	if stock.SupportsFusedAttention(128) || fast.SupportsFusedAttention(96) || !fast.SupportsFusedAttention(64) || !fast.SupportsFusedAttention(128) {
 		t.Fatal("incorrect attention capabilities")
 	}
+	t.Run("RMSNormAtZero", func(t *testing.T) {
+		// Standalone dense rows can start at the first weight word.
+		// Only the optional rotary weights treat zero as a sentinel.
+		s := metalFixture(t, fast, []float32{3, 4, 0, 0})
+		groups := []portable.Group{{Weights: metalFixture(t, fast, []float32{2, 3}), Scratch: s, KV: s}}
+		cmd := portable.Dispatch{X: 1, Y: 1, Params: portable.Params{Op: 2, Width: 2, Dst: 2, C: math.Float32bits(0.5)}}
+		got := make([]float32, 2)
+		if err := fast.Execute(groups, []portable.Dispatch{cmd}, 2, got); err != nil {
+			t.Fatal(err)
+		}
+		inv := float32(1 / math.Sqrt(13))
+		checkMetalFloats(t, "RMSNorm offset zero", got, []float32{6 * inv, 12 * inv})
+	})
+	t.Run("cacheBounds", func(t *testing.T) {
+		// Back the invalid logical slots with extra physical memory so a
+		// missing check changes a canary instead of touching unallocated data.
+		const width = 64
+		scratch := make([]float32, 4*width)
+		slots := make([]float32, 8*width)
+		for i := range slots {
+			slots[i] = 17
+		}
+		weights := make([]float32, 1+width/2)
+		g := portable.Group{Weights: metalFixture(t, fast, weights), Scratch: metalFixture(t, fast, scratch), KV: metalFixture(t, fast, slots)}
+		groups := []portable.Group{g, g}
+		groups[0].Scratch = g.KV
+		invalid := portable.Dispatch{X: 2, Y: 1, Set: 1, Params: portable.Params{Op: 9, Width: width, Dst: width, A: 2, B: 1, D: 1, E: 1, F: 2, G: 2 * width}}
+		got := make([]float32, len(slots))
+		if err := fast.Execute(groups, []portable.Dispatch{invalid}, 0, got); err != nil {
+			t.Fatal(err)
+		}
+		checkMetalFloats(t, "KV capacity guard", got, slots)
+		groups[0] = g
+		for _, window := range [][2]uint32{{2, 1}, {1, 2}} {
+			cmd := portable.Dispatch{X: 1, Y: 1, Params: portable.Params{Op: 10, Width: width, Dst: width, A: 1, B: width, C: window[1], E: window[0], F: 2}}
+			if err := fast.Execute(groups, []portable.Dispatch{cmd}, width, got[:width]); err != nil {
+				t.Fatal(err)
+			}
+			checkMetalFloats(t, "window guard", got[:width], scratch[:width])
+		}
+	})
 	// RMSNorm uses two 32-lane partial sums even for incomplete stripes.
 	for _, width := range []int{1, 31, 32, 63, 65, 129, 1024, 4097} {
 		t.Run(fmt.Sprintf("rms/%d", width), func(t *testing.T) {
