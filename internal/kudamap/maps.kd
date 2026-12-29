@@ -1,0 +1,32 @@
+pkg maps
+
+// The CUDA launcher passes one device pointer per slice and a shared u32 count.
+func eos_add(a: []f32, b: []f32, dst: []mut f32) {
+    par for i in 0..dst.len {
+        dst[i] = a[i] + b[i]
+    }
+}
+
+func eos_sub(a: []f32, b: []f32, dst: []mut f32) {
+    par for i in 0..dst.len {
+        dst[i] = a[i] - b[i]
+    }
+}
+
+func eos_mul(a: []f32, b: []f32, dst: []mut f32) {
+    par for i in 0..dst.len {
+        dst[i] = a[i] * b[i]
+    }
+}
+
+func eos_div(a: []f32, b: []f32, dst: []mut f32) {
+    par for i in 0..dst.len {
+        dst[i] = a[i] / b[i]
+    }
+}
+
+func eos_add_inplace(dst: []mut f32, delta: []f32) {
+    par for i in 0..dst.len {
+        dst[i] = dst[i] + delta[i]
+    }
+}

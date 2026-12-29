@@ -457,6 +457,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"m31labs.dev/eos/internal/kudamap"
 	"m31labs.dev/eos/internal/nvrtcguard"
 )
 
@@ -2686,11 +2687,12 @@ var fastKernelEntryNames = [fkCount]string{
 	fkAdamWSlabStep:         "eos_fast_adamw_slab_step",
 }
 
-// FastKernels holds the single NVRTC-compiled module and all warp-level CUDA kernels.
+// FastKernels owns the CUDA modules used for training and inference.
 type FastKernels struct {
 	rt     *deviceRuntime
 	ownsRT bool
 	module C.CUmodule
+	maps   *fastCustomModule
 	funcs  [fkCount]C.CUfunction
 }
 
@@ -2762,12 +2764,19 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 		}
 	}
 
-	return &FastKernels{
-		rt:     rt,
-		ownsRT: ownsRT,
-		module: mod,
-		funcs:  funcs,
-	}, nil
+	k := &FastKernels{rt: rt, ownsRT: ownsRT, module: mod, funcs: funcs}
+	// Resolve before graph capture. The Kuda entries have the same pointer
+	// order and shared count as the existing FP32 launches, including in-place.
+	if os.Getenv("EOS_KUDA") == "all" && (rt.ptr.major > 7 || rt.ptr.major == 7 && rt.ptr.minor >= 5) {
+		maps, err := newFastCustomModule(rt, kudamap.Module(), []string{"eos_add", "eos_add_inplace"}, true)
+		if err != nil {
+			k.Close()
+			return nil, fmt.Errorf("load Kuda FP32 residuals: %w", err)
+		}
+		k.maps = maps
+		k.funcs[fkAddF32], k.funcs[fkAddInplaceF32] = maps.funcs[0], maps.funcs[1]
+	}
+	return k, nil
 }
 
 type fastCustomModule struct {
@@ -2879,6 +2888,8 @@ func (k *FastKernels) Close() {
 	if k == nil {
 		return
 	}
+	k.maps.Close()
+	k.maps = nil
 	if k.module != nil && k.rt != nil && k.rt.ptr != nil {
 		C.eosFastUnloadModule(k.rt.ptr, k.module)
 		k.module = nil

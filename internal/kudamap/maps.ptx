@@ -1,0 +1,170 @@
+.version 6.5
+.target sm_75
+.address_size 64
+
+.visible .entry eos_add(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u64 ptr2,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %offset;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %offset;
+    ld.param.u64 %addr2, [ptr2];
+    add.u64 %addr2, %addr2, %offset;
+    ld.global.f32 %v0, [%addr0];
+    ld.global.f32 %v1, [%addr1];
+    add.rn.f32 %v0, %v0, %v1;
+    st.global.f32 [%addr2], %v0;
+    ret;
+}
+
+.visible .entry eos_sub(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u64 ptr2,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %offset;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %offset;
+    ld.param.u64 %addr2, [ptr2];
+    add.u64 %addr2, %addr2, %offset;
+    ld.global.f32 %v0, [%addr0];
+    ld.global.f32 %v1, [%addr1];
+    sub.rn.f32 %v0, %v0, %v1;
+    st.global.f32 [%addr2], %v0;
+    ret;
+}
+
+.visible .entry eos_mul(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u64 ptr2,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %offset;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %offset;
+    ld.param.u64 %addr2, [ptr2];
+    add.u64 %addr2, %addr2, %offset;
+    ld.global.f32 %v0, [%addr0];
+    ld.global.f32 %v1, [%addr1];
+    mul.rn.f32 %v0, %v0, %v1;
+    st.global.f32 [%addr2], %v0;
+    ret;
+}
+
+.visible .entry eos_div(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u64 ptr2,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %offset;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %offset;
+    ld.param.u64 %addr2, [ptr2];
+    add.u64 %addr2, %addr2, %offset;
+    ld.global.f32 %v0, [%addr0];
+    ld.global.f32 %v1, [%addr1];
+    div.rn.f32 %v0, %v0, %v1;
+    st.global.f32 [%addr2], %v0;
+    ret;
+}
+
+.visible .entry eos_add_inplace(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %offset;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %offset;
+    ld.global.f32 %v0, [%addr0];
+    ld.global.f32 %v1, [%addr1];
+    add.rn.f32 %v0, %v0, %v1;
+    st.global.f32 [%addr0], %v0;
+    ret;
+}

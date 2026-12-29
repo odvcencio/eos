@@ -16,6 +16,8 @@ import (
 type Options struct {
 	ModuleName string
 	Preset     Preset
+	// KudaPTX embeds Kuda-built CUDA images for direct pointwise arithmetic.
+	KudaPTX bool
 }
 
 // Preset selects a built-in bootstrap module shape.
@@ -80,6 +82,11 @@ func Build(src []byte, opts Options) (*Bundle, error) {
 		return nil, err
 	}
 
+	if opts.KudaPTX {
+		if err := sealKudaMaps(a); err != nil {
+			return nil, err
+		}
+	}
 	if err := a.Validate(); err != nil {
 		return nil, err
 	}

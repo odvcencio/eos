@@ -1,0 +1,66 @@
+package compiler
+
+import (
+	"strings"
+	"testing"
+
+	eosartifact "m31labs.dev/eos/artifact/eos"
+)
+
+func TestKudaPTXRoundTrip(t *testing.T) {
+	const src = `
+pipeline maps(a: f32[T, D], b: f32[T, D]) -> f32[T, D] {
+    let sum = a + b
+    let diff = sum - b
+    let product = diff * a
+    return softmax(product / b)
+}
+`
+	for _, on := range []bool{false, true} {
+		bundle, err := Build([]byte(src), Options{ModuleName: "maps", KudaPTX: on})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := eosartifact.EncodeMLL(bundle.Artifact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mod, err := eosartifact.DecodeMLL(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mod.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]bool{}
+		for _, k := range mod.Kernels {
+			op := k.DirectKernelOp()
+			for _, v := range k.Variants {
+				b := v.Binary
+				if !on || v.Backend != eosartifact.BackendCUDA || op == "softmax" {
+					if b != nil {
+						t.Fatalf("unexpected offline binary for %s %s", v.Backend, op)
+					}
+					continue
+				}
+				if b == nil || b.Format != "ptx" || b.Toolchain != "kuda" || b.Arch != "75" || b.SourceSHA256 != v.ABI.SourceSHA256 {
+					t.Fatalf("invalid Kuda image for %s", op)
+				}
+				code := string(b.Data)
+				if strings.Count(code, ".visible .entry ") != 1 || !strings.Contains(code, ".visible .entry "+v.Entry+"(") || !strings.Contains(code, strings.TrimPrefix(op, "binary_")+".rn.f32 ") {
+					t.Fatalf("wrong image for %s: %s", op, code)
+				}
+				seen[op] = true
+			}
+		}
+		if on && len(seen) != 4 {
+			t.Fatalf("sealed operations %v", seen)
+		}
+	}
+}
+
+func TestKudaPTXRejectsNoMatches(t *testing.T) {
+	if _, err := Build(nil, Options{Preset: PresetTinyEmbed, KudaPTX: true}); err == nil || !strings.Contains(err.Error(), "requires a direct") {
+		t.Fatalf("expected explicit failure, got %v", err)
+	}
+}

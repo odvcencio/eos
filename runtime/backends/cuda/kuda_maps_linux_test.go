@@ -1,0 +1,144 @@
+//go:build linux && cgo
+
+package cuda
+
+import (
+	"context"
+	"math"
+	"os"
+	"testing"
+
+	eosartifact "m31labs.dev/eos/artifact/eos"
+	"m31labs.dev/eos/compiler"
+	"m31labs.dev/eos/runtime/backend"
+)
+
+func TestKudaMLLArithmetic(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	// The sealed image must execute even with runtime Kuda overrides off.
+	t.Setenv("EOS_KUDA", "0")
+	const src = `
+pipeline sum(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a + b }
+pipeline diff(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a - b }
+pipeline product(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a * b }
+pipeline quotient(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a / b }
+`
+	bundle, err := compiler.Build([]byte(src), compiler.Options{ModuleName: "arithmetic", KudaPTX: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := eosartifact.EncodeMLL(bundle.Artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := eosartifact.DecodeMLL(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	exec, err := New().Load(ctx, mod, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exec.(*executor).Close()
+	const n = 513
+	a, b := make([]float32, n), make([]float32, n)
+	for i := range a {
+		a[i] = float32(i-300) / 9
+		b[i] = float32(1+i%13) / 7
+	}
+	for name, fn := range map[string]func(float32, float32) float32{
+		"sum":      func(a, b float32) float32 { return a + b },
+		"diff":     func(a, b float32) float32 { return a - b },
+		"product":  func(a, b float32) float32 { return a * b },
+		"quotient": func(a, b float32) float32 { return a / b },
+	} {
+		res, err := exec.Run(ctx, backend.Request{Entry: name, Inputs: map[string]any{
+			"a": backend.NewTensorF32([]int{1, n}, a), "b": backend.NewTensorF32([]int{1, n}, b),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Outputs) != 1 {
+			t.Fatalf("%s outputs %d", name, len(res.Outputs))
+		}
+		for _, v := range res.Outputs {
+			if v.Metadata["device_execution"] != true || v.Metadata["launch_compiler"] != "offline_ptx" {
+				t.Fatalf("%s did not launch offline PTX: %v", name, v.Metadata)
+			}
+			got := v.Data.(*backend.Tensor).F32
+			if len(got) != n {
+				t.Fatalf("%s length %d", name, len(got))
+			}
+			for i, x := range got {
+				if want := fn(a[i], b[i]); math.Float32bits(x) != math.Float32bits(want) {
+					t.Fatalf("%s[%d] got %g want %g", name, i, x, want)
+				}
+			}
+		}
+	}
+}
+
+func TestKudaResidualMaps(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	for _, mode := range []string{"0", "all"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("EOS_KUDA", mode)
+			k, err := NewFastKernels(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.Close()
+			if (k.maps != nil) != (mode == "all") {
+				t.Fatal("unexpected Kuda module selection")
+			}
+			if k.maps != nil && (k.funcs[fkAddF32] != k.maps.funcs[0] || k.funcs[fkAddInplaceF32] != k.maps.funcs[1]) {
+				t.Fatal("FP32 residuals still use NVRTC")
+			}
+			const n = 513
+			a, b := make([]float32, n+1), make([]float32, n+1)
+			for i := range a {
+				a[i] = float32(i - 127)
+				b[i] = float32(i+1) / 16
+			}
+			x, err := k.UploadF32(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.Free(x)
+			y, err := k.UploadF32(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.Free(y)
+			dst, err := k.UploadF32(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.Free(dst)
+			if err := k.Add(k.Stream(), x, y, dst, n, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := k.AddInplace(k.Stream(), dst, y, n, false); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]float32, n+1)
+			if err := k.DownloadF32(got, dst); err != nil {
+				t.Fatal(err)
+			}
+			for i, v := range got {
+				want := a[i]
+				if i < n {
+					want += 2 * b[i]
+				}
+				if v != want {
+					t.Fatalf("residual[%d] = %g want %g", i, v, want)
+				}
+			}
+		})
+	}
+}
