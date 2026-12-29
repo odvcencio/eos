@@ -37,7 +37,7 @@ func TestFusedAttentionPlan(t *testing.T) {
 		}
 		t.Cleanup(storage.Close)
 		c := storage.(*cache)
-		return c, c.owner.tokenCommands(nil, c, 1, capacity-1)
+		return c, c.owner.chunkCommands(nil, c, []int32{1}, capacity-1)
 	}
 	regular, old := makePlan(&testDevice{})
 	fused, commands := makePlan(&fusedTestDevice{})

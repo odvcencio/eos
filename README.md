@@ -203,17 +203,27 @@ EOS_KUDA=all eos serve --lm-backend cuda --lm local=model-q8.mll --listen 127.0.
 ```
 
 On Apple Silicon, `EOS_KUDA=all` enables Kuda-generated Metal kernels for
-RMSNorm and packed group-64 Q4 and Q8 projections. Four 32-lane SIMD groups
-process four matrix rows per block. Partial scale groups, FP32 weights and
-unsupported device widths use the portable projection kernel.
+embedding lookup, RMSNorm, packed projections, residual addition, SwiGLU
+and final logit softcapping. Existing `.mll` files work unchanged.
 
-For 64- and 128-wide attention heads, Kuda also combines optional Q/K
-normalization, rotary embeddings and key/value cache writes in one dispatch.
-A second dispatch computes attention directly from the active cache window.
-This saves three dispatches per layer and removes the temporary score buffer
-(four bytes per query head per cache slot). The KV cache stays in FP32.
-Other head widths and devices without 256-thread groups use portable attention.
-The online softmax reduction can change the last few bits of the logits.
+For 64- and 128-wide attention heads, one dispatch combines optional Q/K
+normalization, rotary embeddings and KV writes. A second dispatch computes
+attention over the active window. This removes the score buffer and keeps
+the KV cache in FP32. Other head widths and devices without 256-thread
+groups use portable attention.
+
+When all seven layer projections use complete 64-weight groups of Q4 or
+Q8 and the device supports these kernels, prefill processes up to 16
+consecutive tokens of one prompt per layer. Four tokens share each packed
+weight read. Each query sees only its own causal prefix and sliding window.
+The attention output and down projections add directly to the residual
+stream. The up projection applies SwiGLU against the gate output. These
+stores also run during single-token decode.
+
+The decoder reserves temporary activations for the chunk and one logits
+row. If that allocation fails, it halves the chunk size and retries down
+to one token. Models with other projection layouts keep the single-token
+schedule. Floating-point reduction order can affect the last bits of logits.
 
 ```sh
 EOS_KUDA=all eos generate-lm --backend metal --model model-mixed.mll --prompt "The capital of France is"

@@ -10,7 +10,7 @@ package metal
 #include "../internal/portable/dispatch.h"
 
 typedef struct {
-    void *device, *queue, *pipeline, *rows, *norm, *attention, *readback;
+    void *device, *queue, *pipeline, *rows, *prefill, *elements, *norm, *attention, *readback;
     void *last_pipeline; // borrowed from the retained pipelines above
 } eos_metal_decoder;
 
@@ -52,12 +52,14 @@ static eos_metal_decoder *eos_metal_decoder_create(const char *source, const cha
             *err = decoder_error(error, "unsupported Metal decoder pipeline");
             return NULL;
         }
-        id<MTLComputePipelineState> rows = nil, norm = nil, attention = nil;
+        id<MTLComputePipelineState> rows = nil, prefill = nil, elements = nil, norm = nil, attention = nil;
         if (kudaSource && pipeline.threadExecutionWidth == 32) {
             NSError *kudaError = nil;
             id<MTLLibrary> kudaLib = [device newLibraryWithSource:[NSString stringWithUTF8String:kudaSource] options:nil error:&kudaError];
             if (kudaLib) {
                 rows = decoder_kuda_pipeline(device, kudaLib, @"kd_metal_rows", 128);
+                prefill = decoder_kuda_pipeline(device, kudaLib, @"kd_metal_prefill", 128);
+                elements = decoder_kuda_pipeline(device, kudaLib, @"kd_metal_elements", 64);
                 norm = decoder_kuda_pipeline(device, kudaLib, @"kd_metal_norm_kv", 32);
                 attention = decoder_kuda_pipeline(device, kudaLib, @"kd_metal_attention", 256);
             }
@@ -72,6 +74,8 @@ static eos_metal_decoder *eos_metal_decoder_create(const char *source, const cha
         decoder->pipeline = (__bridge_retained void *)pipeline;
         decoder->rows = (__bridge_retained void *)rows;
         decoder->norm = (__bridge_retained void *)norm;
+        decoder->prefill = (__bridge_retained void *)prefill;
+        decoder->elements = (__bridge_retained void *)elements;
         decoder->attention = (__bridge_retained void *)attention;
         return decoder;
     }
@@ -85,6 +89,8 @@ static void eos_metal_decoder_close(eos_metal_decoder *decoder) {
     eos_metal_decoder_release(decoder->readback);
     eos_metal_decoder_release(decoder->attention);
     eos_metal_decoder_release(decoder->norm);
+    eos_metal_decoder_release(decoder->prefill);
+    eos_metal_decoder_release(decoder->elements);
     eos_metal_decoder_release(decoder->rows);
     eos_metal_decoder_release(decoder->pipeline);
     eos_metal_decoder_release(decoder->queue);
@@ -118,13 +124,16 @@ static int eos_metal_decoder_execute(eos_metal_decoder *decoder, const eos_metal
             const eos_decoder_dispatch *step = &commands[i];
             const eos_decoder_params *p = &step->params;
             void *next = decoder->pipeline;
-            uint32_t groupsX = step->x, threads = 64;
+            uint32_t groupsX = step->x, groupsZ = 1, threads = 64;
             // Op numbers follow the shared portable decoder schedule.
             if (decoder->rows && p->op == 1 && (p->format == 1 || p->format == 2)
                     && p->group_size == 64 && p->width > 0 && p->width % 64 == 0) {
-                next = decoder->rows;
+                next = p->c > 1 ? decoder->prefill : decoder->rows;
+                if (p->c > 1) groupsZ = (p->c + 3) / 4;
                 groupsX = (step->x + 3) / 4;
                 threads = 128;
+            } else if (decoder->elements && (p->op == 0 || p->op == 6 || p->op == 7 || p->op == 8)) {
+                next = decoder->elements;
             } else if ((decoder->norm && p->op == 2 && !p->b) || p->op == 9) {
                 next = decoder->norm;
                 threads = 32;
@@ -149,7 +158,7 @@ static int eos_metal_decoder_execute(eos_metal_decoder *decoder, const eos_metal
                 lastSet = step->set;
             }
             [compute setBytes:&step->params length:sizeof(step->params) atIndex:3];
-            [compute dispatchThreadgroups:MTLSizeMake(groupsX, step->y, 1)
+            [compute dispatchThreadgroups:MTLSizeMake(groupsX, step->y, groupsZ)
                    threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             if (i+1 < count) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
@@ -248,6 +257,10 @@ func metalDecoderError(failure *C.char) error {
 
 func (d *decoderDevice) SupportsFusedAttention(headDim int) bool {
 	return d.native.norm != nil && d.native.attention != nil && (headDim == 64 || headDim == 128)
+}
+
+func (d *decoderDevice) SupportsPackedPrefill() bool {
+	return d.native.rows != nil && d.native.prefill != nil && d.native.elements != nil
 }
 
 func (d *decoderDevice) Upload(data []byte) (portable.Buffer, error) {
