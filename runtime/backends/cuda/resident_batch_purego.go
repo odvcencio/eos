@@ -22,6 +22,10 @@ const (
 	batchModeCount
 )
 
+type residentBatchKudaCounts struct {
+	bf16, top8, q4 uint64
+}
+
 type residentBatchState struct {
 	allocation        uint64
 	bytes             int
@@ -58,6 +62,7 @@ type residentBatchState struct {
 	idxScoresAddr     uint64
 	isDelta           []bool
 	graphs            [2][batchModeCount][residentBatchMaxTokens + 1]uintptr
+	graphCounts       [2][batchModeCount][residentBatchMaxTokens + 1]residentBatchKudaCounts
 }
 
 // MaxResidentBatch reports the maximum concurrent decode batch size supported
@@ -66,15 +71,30 @@ func (m *ResidentExperts) MaxResidentBatch() int {
 	r := m.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.lib == 0 || !m.supportsBatchGraphsLocked() || m.prefill == nil || m.residual == nil || m.delta == nil ||
+	return max(1, m.residentBatchLimitLocked())
+}
+
+// A zero limit means even a singleton must use the serial decoder.
+func (m *ResidentExperts) residentBatchLimitLocked() int {
+	if m.r.lib == 0 || (m.paged == nil && !m.supportsBatchGraphsLocked()) || m.prefill == nil || m.residual == nil || m.delta == nil ||
 		m.indexed == nil || m.shared == nil || m.prefill.router == nil || m.greedyReadout.down == 0 ||
-		m.vocabWeights == 0 || m.prefill.tokens < 2 || m.indexed.shape.width != 256 {
-		return 1
+		m.vocabWeights == 0 || m.indexed.shape.heads < 1 || m.indexed.shape.width != 256 {
+		return 0
 	}
 	s := m.indexed.shape
 	perSeqWords := s.heads * indexedAttentionDecodeSplits * (s.width + 2)
 	maxByScratch := m.indexed.intermediateWords / perSeqWords
-	return max(1, min(residentBatchMaxTokens, m.prefill.tokens, maxByScratch))
+	limit := min(residentBatchMaxTokens, m.prefill.tokens, maxByScratch)
+	if m.paged != nil {
+		if m.paged.device == nil || !backend.Q4MatVecQuantizesInput(s.output(), backend.RoutedQ4GroupSize) {
+			return 0
+		}
+		limit = min(limit, m.paged.device.maxTokens, m.indexed.tokens, m.delta.tokens, m.residual.tokens)
+		if m.mappedGroupPager(limit) == nil {
+			return 0
+		}
+	}
+	return limit
 }
 
 // SupportsCompactReadout reports whether on-GPU SkipReadout, Top-64 + online-softmax
@@ -370,6 +390,22 @@ func (m *ResidentExperts) enqueueBatchGraph(st *residentBatchState, batch int, m
 			if err := mix.forwardDecodeAfterInject(r, mix.layers[layer][1], f.streams, update, mix.injection, mix.mixed, mix.injection); err != nil {
 				return err
 			}
+			if m.paged != nil {
+				if err := m.enqueueBatchRoutes(layer, 1, st.normalize, mix.mixed, statusAddr); err != nil {
+					return err
+				}
+				if err := m.enqueueDeviceQ4Block(layer, 1, mix.mixed, f.ids, true); err != nil {
+					return err
+				}
+				if loraActive {
+					if err := m.enqueueBatchLoRAF32(m.shared.act, m.shared.weight, m.prefill.out, loraTablesAddr, loraMidAddr,
+						layer*backend.RecurrentMoELoRATargetCount+backend.RecurrentMoELoRATargetSharedDown, m.shared.width, r.hidden, 1); err != nil {
+						return err
+					}
+				}
+				pendingUpdate = m.prefill.out
+				continue
+			}
 			forked := r.decodeGraphs.canFork(r) && m.shared.canFork(layer, 1)
 			if forked {
 				if err := r.decodeGraphs.fork(r, func() error {
@@ -498,7 +534,7 @@ func (m *ResidentExperts) enqueueBatchGraph(st *residentBatchState, batch int, m
 		if err := mix.injectBeforeMix(r, mix.layers[layer][1], f.streams, update, batch); err != nil {
 			return err
 		}
-		forked := r.decodeGraphs.canFork(r) && m.shared.canFork(layer, batch)
+		forked := m.paged == nil && r.decodeGraphs.canFork(r) && m.shared.canFork(layer, batch)
 		if forked {
 			if err := r.decodeGraphs.fork(r, func() error {
 				if err := m.shared.forwardStore(r, layer, batch, mix.mixed); err != nil {
@@ -516,11 +552,20 @@ func (m *ResidentExperts) enqueueBatchGraph(st *residentBatchState, batch int, m
 		if err := m.enqueueBatchRoutes(layer, batch, st.normalize, mix.mixed, statusAddr); err != nil {
 			return err
 		}
-		routes := batch * r.topK
-		tile := m.prefill.batchRouteTile(batch)
-		groups := (routes + (tile-1)*min(m.numExperts, routes)) / tile
-		if err := m.enqueuePrefillExpertsWithBias(layer, batch, mix.mixed, groups, f.active, !forked, forked); err != nil {
-			return err
+		if m.paged != nil {
+			if err := m.enqueueDeviceQ4Block(layer, batch, mix.mixed, f.ids, false); err != nil {
+				return err
+			}
+			if err := m.shared.forwardPagedBatch(r, layer, batch, mix.mixed, m.prefill.out); err != nil {
+				return err
+			}
+		} else {
+			routes := batch * r.topK
+			tile := m.prefill.batchRouteTile(batch)
+			groups := (routes + (tile-1)*min(m.numExperts, routes)) / tile
+			if err := m.enqueuePrefillExpertsWithBias(layer, batch, mix.mixed, groups, f.active, !forked, forked); err != nil {
+				return err
+			}
 		}
 		if !forked && loraActive {
 			if err := m.enqueueBatchLoRAF32(m.shared.act, m.shared.weight, m.prefill.out, loraTablesAddr, loraMidAddr,
@@ -587,8 +632,44 @@ func (m *ResidentExperts) enqueueBatchGraph(st *residentBatchState, batch int, m
 	return nil
 }
 
+func (m *ResidentExperts) submitBatch(st *residentBatchState, batch int, mode residentBatchGraphMode, loraIdx int) error {
+	r := m.r
+	g := r.decodeGraphs
+	// Never capture or replay across a one-shot directory reset.
+	if g == nil || (m.paged != nil && m.paged.device.populated == 0) {
+		return m.enqueueBatchGraph(st, batch, mode, loraIdx == 1)
+	}
+	exec := &st.graphs[loraIdx][mode][batch]
+	counts := &st.graphCounts[loraIdx][mode][batch]
+	if *exec == 0 {
+		started := time.Now()
+		bf16, top8, q4 := r.stats.KudaRouterBF16Tokens, r.stats.KudaTop8Tokens, r.stats.KudaQ4BatchTokens
+		handle, err := g.capture(r, func() error {
+			return m.enqueueBatchGraph(st, batch, mode, loraIdx == 1)
+		})
+		counts.bf16 = r.stats.KudaRouterBF16Tokens - bf16
+		counts.top8 = r.stats.KudaTop8Tokens - top8
+		counts.q4 = r.stats.KudaQ4BatchTokens - q4
+		r.stats.KudaRouterBF16Tokens, r.stats.KudaTop8Tokens, r.stats.KudaQ4BatchTokens = bf16, top8, q4
+		if err != nil {
+			return err
+		}
+		*exec = handle
+		r.stats.RoutedDecodeGraphCaptures++
+		r.stats.RoutedDecodeGraphCaptureNanos += uint64(time.Since(started))
+	}
+	if err := routedCUDAError("launch RecurrentMoE batch graph", g.launch(*exec, g.stream)); err != nil {
+		return err
+	}
+	r.stats.KudaRouterBF16Tokens += counts.bf16
+	r.stats.KudaTop8Tokens += counts.top8
+	r.stats.KudaQ4BatchTokens += counts.q4
+	r.stats.RoutedDecodeGraphReplays++
+	return nil
+}
+
 // StepResidentBatch advances 1..MaxResidentBatch independent sequences by one
-// token in a single CUDA-graphed forward pass.
+// token in a single batched forward pass.
 func (m *ResidentExperts) StepResidentBatch(items []backend.RecurrentMoEBatchStepItem) ([]backend.RecurrentMoEBatchStepResult, error) {
 	batch := len(items)
 	if batch < 1 || batch > residentBatchMaxTokens {
@@ -597,8 +678,7 @@ func (m *ResidentExperts) StepResidentBatch(items []backend.RecurrentMoEBatchSte
 	r := m.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.lib == 0 || !m.supportsBatchGraphsLocked() || m.prefill == nil || m.prefillStack == nil || m.routedDecode == nil ||
-		m.delta == nil || m.indexed == nil || m.residual == nil || m.greedyReadout.down == 0 || m.vocabWeights == 0 {
+	if batch > m.residentBatchLimitLocked() || m.prefillStack == nil || m.routedDecode == nil {
 		return nil, fmt.Errorf("CUDA resident batch decode is unavailable")
 	}
 	q := m.routedDecode
@@ -653,7 +733,7 @@ func (m *ResidentExperts) StepResidentBatch(items []backend.RecurrentMoEBatchSte
 
 	started := time.Now()
 	var results []backend.RecurrentMoEBatchStepResult
-	if err := r.withContext(func() error {
+	if err := r.withContext(func() (err error) {
 		if err := m.flushPendingDFlashLocked(); err != nil {
 			return err
 		}
@@ -769,16 +849,12 @@ func (m *ResidentExperts) StepResidentBatch(items []backend.RecurrentMoEBatchSte
 			r.d.upload(st.allocation, unsafe.Pointer(&st.hostStaging[0]), uintptr(4*uploadWords))); err != nil {
 			return err
 		}
-		if st.graphs[loraIdx][mode][batch] == 0 {
-			exec, err := r.decodeGraphs.capture(r, func() error {
-				return m.enqueueBatchGraph(st, batch, mode, loraIdx == 1)
-			})
-			if err != nil {
-				return err
-			}
-			st.graphs[loraIdx][mode][batch] = exec
+		if m.paged != nil {
+			pager := m.mappedGroupPager(batch)
+			pager.startGroup(m, batch)
+			defer func() { err = pager.finish(m, err) }()
 		}
-		if err := routedCUDAError("launch RecurrentMoE batch graph", r.decodeGraphs.launch(st.graphs[loraIdx][mode][batch], r.decodeGraphs.stream)); err != nil {
+		if err := m.submitBatch(st, batch, mode, loraIdx); err != nil {
 			return err
 		}
 		var control [2 + 2*residentBatchMaxTokens]int32
@@ -920,13 +996,19 @@ func (m *ResidentExperts) StepResidentBatch(items []backend.RecurrentMoEBatchSte
 	elapsed := uint64(time.Since(started))
 	layers := uint64(len(m.banks))
 	n := uint64(batch)
+	if m.paged != nil && batch > 1 {
+		r.stats.KudaQ4BatchDecodeSteps++
+		r.stats.KudaQ4BatchDecodeTokens += n
+	}
 	r.stats.RoutedDecodeTokens += n
+	r.stats.RoutedDecodeLayers += layers * n
 	r.stats.RoutedDecodeNanos += elapsed
 	r.stats.RoutedDecodePLECalls += n * uint64(len(q.pleLayers))
 	r.stats.ExpertBatches += layers * n
 	r.stats.ExpertEvaluations += layers * n * uint64(r.topK)
 	r.stats.SharedExpertTokens += layers * n
 	if mode != batchModeAdvance {
+		r.stats.RoutedDecodeReadoutTokens += n
 		r.stats.VocabHeadEvaluations += n
 		r.stats.VocabHeadGreedyEvaluations += n
 	}

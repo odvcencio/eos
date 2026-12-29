@@ -156,7 +156,7 @@ func runServe(args []string) error {
 	recurrentMoESharedPrefix := fs.Bool("recurrent-moe-shared-prefix", false, "interleave two agents on one persistent resident prefix (requires --recurrent-moe-continuation-cache)")
 	recurrentMoEContinuationCache := fs.Bool("recurrent-moe-continuation-cache", false, "move the last resident session to the next matching turn without cloning (serial, requires a positive prefix cache budget)")
 	recurrentMoEPrefixCache := fs.Int("recurrent-moe-prefix-cache-mib", 0, "host MiB for RecurrentMoE prompt-state reuse (0 disables it)")
-	recurrentMoEMaxBatch := fs.Int("recurrent-moe-max-batch", 0, "maximum concurrent RecurrentMoE decode sequences (0 = auto up to backend limit, 1 = serial)")
+	recurrentMoEMaxBatch := fs.Int("recurrent-moe-max-batch", 0, "maximum concurrent RecurrentMoE decode sequences (0 = auto, serial for paged Q4, 1 = serial)")
 	recurrentMoEInterleavePrefill := fs.Bool("recurrent-moe-interleave-prefill", false, "advance active decodes between prompt blocks to shorten stalls at the cost of prompt latency")
 	recurrentMoEFP16State := fs.String("recurrent-moe-fp16-state", "", "FP16 decode state storage: off, kv, delta, or all (empty keeps env/default)")
 	recurrentMoEKVFormat := fs.String("recurrent-moe-kv-format", "", "RecurrentMoE GPU KV cache quantization format: fp32, fp16, q8, or q4 (empty keeps env/default)")
@@ -555,13 +555,9 @@ func runServe(args []string) error {
 	if *recurrentMoEQ4Cache < 0 || *recurrentMoEQ4Cache > math.MaxInt64>>20 || (*recurrentMoEQ4Cache != 0 && *recurrentMoECache == "") {
 		return fmt.Errorf("--recurrent-moe-q4-cache-mib requires a checkpoint and a valid nonnegative MiB budget")
 	}
-	if pagedQ4 {
-		if *recurrentMoEMaxBatch > 1 {
-			return fmt.Errorf("paged Q4 requires serial decode")
-		}
-		if *recurrentMoEMaxBatch == 0 {
-			*recurrentMoEMaxBatch = 1
-		}
+	if pagedQ4 && *recurrentMoEMaxBatch == 0 {
+		// Concurrent sessions each need private KV and recurrent state.
+		*recurrentMoEMaxBatch = 1
 	}
 	profileModeEarly := strings.ToLower(strings.TrimSpace(*recurrentMoEProfile))
 	allStagesDefaultEarly := *recurrentMoEHead == "cpu" && *recurrentMoEShared == "cpu" && *recurrentMoERouterPrefill == "cpu" &&

@@ -32,7 +32,8 @@ type RecurrentMoEServerModel struct {
 	SharedPrefix bool
 	ExpertStats  func() any
 	CloseDevice  func() error
-	// MaxBatch bounds concurrent resident decode sequences (0 = auto, 1 = serial).
+	// MaxBatch bounds concurrent resident decode sequences. Zero selects
+	// serial for paged CUDA and auto otherwise. One always selects serial.
 	MaxBatch int
 	// InterleavePrefill enables running decode steps between prefill blocks (default off).
 	InterleavePrefill bool
@@ -101,6 +102,9 @@ func (s *recurrentMoELMSlot) close() error {
 		s.encoded.Store(nil)
 	}
 	s.promptCache.close()
+	if s.model.ActiveBackend == "cuda_paged" && s.model.Decoder != nil {
+		s.model.Decoder.pagedBatchLimit.Store(0)
+	}
 	if s.model.CloseDevice != nil {
 		return s.model.CloseDevice()
 	}
@@ -568,9 +572,20 @@ func writeRecurrentMoEEvent(w http.ResponseWriter, event any) error {
 
 func openRecurrentMoELMSlots(models map[string]RecurrentMoEServerModel) (map[string]*recurrentMoELMSlot, error) {
 	slots := make(map[string]*recurrentMoELMSlot, len(models))
+	var start []func()
+	backends := make(map[*RecurrentMoETextModel]string)
 	for alias, model := range models {
 		if strings.TrimSpace(alias) == "" || model.Decoder == nil || model.Tokenizer == nil || model.ActiveBackend == "" || model.PromptCacheBytes < 0 {
 			return nil, fmt.Errorf("invalid native RecurrentMoE LM configuration for %q", alias)
+		}
+		// Each slot owns a scheduler and prompt cache. Independent slots
+		// cannot share a paged decoder's budget, even with equal limits.
+		if prev, seen := backends[model.Decoder]; seen && (prev == "cuda_paged" || model.ActiveBackend == "cuda_paged") {
+			return nil, fmt.Errorf("paged CUDA decoder for %q cannot be shared across model slots", alias)
+		}
+		backends[model.Decoder] = model.ActiveBackend
+		if model.ActiveBackend == "cuda_paged" {
+			model.MaxBatch = max(1, model.MaxBatch)
 		}
 		if model.MaxContext <= 0 {
 			model.MaxContext = 4096
@@ -591,19 +606,35 @@ func openRecurrentMoELMSlots(models map[string]RecurrentMoEServerModel) (map[str
 			slot.shared = &recurrentMoESharedPrefix{active: slot.active, members: make(chan struct{}, 2)}
 		}
 		if !model.ContinuationCache && !model.SharedPrefix && model.MaxBatch != 1 {
-			if batchExec := model.Decoder.batchExecutor(); batchExec != nil {
-				maxBatch := batchExec.MaxResidentBatch()
-				if model.MaxBatch > 0 {
-					maxBatch = min(maxBatch, model.MaxBatch)
-				}
-				if maxBatch > 1 {
+			batchExec := model.Decoder.batchExecutor()
+			maxBatch := 1
+			if batchExec != nil {
+				maxBatch = batchExec.MaxResidentBatch()
+			}
+			if model.ActiveBackend == "cuda_paged" && model.MaxBatch > 1 && model.MaxBatch > maxBatch {
+				return nil, fmt.Errorf("paged CUDA decode for %q requested batch %d, mapped backend supports %d", alias, model.MaxBatch, maxBatch)
+			}
+			if model.MaxBatch > 0 {
+				maxBatch = min(maxBatch, model.MaxBatch)
+			}
+			if maxBatch > 1 {
+				start = append(start, func() {
 					sched := newRecurrentMoEBatchScheduler(model.Decoder, batchExec, maxBatch, model.InterleavePrefill, &slot.promptCache)
 					slot.batch = sched
 					model.Decoder.batch = sched
-				}
+				})
 			}
 		}
 		slots[alias] = slot
+	}
+	// Validate every alias before changing a decoder or starting a worker.
+	for _, slot := range slots {
+		if model := slot.model; model.ActiveBackend == "cuda_paged" {
+			model.Decoder.pagedBatchLimit.Store(int32(model.MaxBatch))
+		}
+	}
+	for _, launch := range start {
+		launch()
 	}
 	return slots, nil
 }

@@ -231,7 +231,7 @@ func (s *EmbedServer) handleRecurrentMoECompletionTTCWithProfile(w http.Response
 	}
 	applyRecurrentMoETTCProfileDefaults(&opts, profile, req.IncludeGreedyAnchor != nil)
 	if batchExec := slot.model.Decoder.batchExecutor(); batchExec != nil {
-		maxB := batchExec.MaxResidentBatch()
+		maxB := slot.model.Decoder.parallelBatchLimit(batchExec)
 		if opts.Samples > maxB && maxB >= 2 {
 			opts.Samples = maxB
 		}
@@ -285,7 +285,8 @@ func (s *EmbedServer) executeRecurrentMoETTC(w http.ResponseWriter, r *http.Requ
 		}
 		status := http.StatusInternalServerError
 		msg := err.Error()
-		if strings.Contains(msg, "unsupported RecurrentMoE TTC") || strings.Contains(msg, "must be in") || strings.Contains(msg, "exceeds max context") {
+		if strings.Contains(msg, "requires a resident batch executor") || strings.Contains(msg, "paged tree self-verification requires") ||
+			strings.Contains(msg, "unsupported RecurrentMoE TTC") || strings.Contains(msg, "must be in") || strings.Contains(msg, "exceeds max context") {
 			status = http.StatusBadRequest
 		}
 		writeJSONError(w, status, msg)

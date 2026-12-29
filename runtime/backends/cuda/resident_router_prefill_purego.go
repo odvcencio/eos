@@ -3,12 +3,16 @@
 package cuda
 
 import (
+	_ "embed"
 	"errors"
 	"fmt"
 	"unsafe"
 
 	"m31labs.dev/eos/runtime/backend"
 )
+
+//go:embed kuda_router.ptx.gz
+var kudaRouterPTX []byte
 
 type residentPrefillRouter struct {
 	weights     []uint64
@@ -55,6 +59,19 @@ func newResidentPrefillRouter(r *RoutedQ4, layers, experts, tokens int) (*reside
 		prefillKernel{"eos_rmoe_router_project_batch", &q.projectBatch},
 		prefillKernel{"eos_rmoe_router_gemm", &q.projectGEMM}); err != nil {
 		return nil, err
+	}
+	// A driver can load the SM75 CUDA fallback even on a newer device.
+	// Only replace the GEMM when the reference also uses BF16 Tensor Cores.
+	if c := r.cache; c != nil && c.router2048 != 0 && c.routerModule == 0 && r.hidden == 2048 && tokens >= 32 && r.densePrefillSM80 {
+		if err := routedCUDAError("load Kuda BF16 router", loadPTXGZ(r.d.load, &c.routerModule, kudaRouterPTX)); err != nil {
+			return nil, err
+		}
+		const name = "kd_router_bf16_2048_tensor"
+		if err := routedCUDAError(name, r.d.function(&c.routerTensor, c.routerModule, name)); err != nil {
+			r.d.unload(c.routerModule)
+			c.routerModule, c.routerTensor = 0, 0
+			return nil, err
+		}
 	}
 	if err := r.allocate(&q.output, len(q.scores)*4, true); err != nil {
 		return nil, err
@@ -104,21 +121,24 @@ func (q *residentPrefillRouter) enqueue(r *RoutedQ4, layer, tokens, experts int,
 
 func (q *residentPrefillRouter) enqueueWeights(r *RoutedQ4, weight uint64, tokens, experts int, input uint64) error {
 	rows, hidden, count := int32(experts), int32(r.hidden), int32(tokens)
-	// Each BF16 router kernel must match its CUDA reduction order.
-	// The split-K kernel uses four warps per score through 16 tokens.
-	// For 17 to 31 tokens, each block computes four independent scores
-	// for one expert. Longer prefills use the tiled CUDA GEMM.
-	if c := r.cache; c != nil && c.router2048 != 0 && r.hidden == 2048 && tokens > 0 && tokens < 32 && (weight|input)&15 == 0 {
-		project, tiles := c.router2048, tokens
-		if tokens > residentBatchMaxTokens {
+	// Keep the CUDA reduction order at both boundaries. Split K across
+	// four warps, then use one warp per score, then 16x8 BF16 MMA tiles.
+	if c := r.cache; c != nil && c.router2048 != 0 && r.hidden == 2048 && tokens > 0 && (weight|input)&15 == 0 {
+		project, blocks, tiles, threads := c.router2048, experts, tokens, 128
+		switch {
+		case tokens >= 32:
+			project, blocks, tiles, threads = c.routerTensor, (experts+15)/16, (tokens+7)/8, 32
+		case tokens > residentBatchMaxTokens:
 			project, tiles = c.routerWarp2048, (tokens+3)/4
 		}
-		if err := r.gpuLaunch(project, experts, tiles, 128, unsafe.Pointer(&weight), unsafe.Pointer(&input),
-			unsafe.Pointer(&q.output), unsafe.Pointer(&rows), unsafe.Pointer(&count)); err != nil {
-			return err
+		if project != 0 {
+			if err := r.gpuLaunch(project, blocks, tiles, threads, unsafe.Pointer(&weight), unsafe.Pointer(&input),
+				unsafe.Pointer(&q.output), unsafe.Pointer(&rows), unsafe.Pointer(&count)); err != nil {
+				return err
+			}
+			r.stats.KudaRouterBF16Tokens += uint64(tokens)
+			return nil
 		}
-		r.stats.KudaRouterBF16Tokens += uint64(tokens)
-		return nil
 	}
 	if tokens >= 32 && r.hidden%32 == 0 {
 		return r.gpuLaunch(q.projectGEMM, (experts+63)/64, (tokens+63)/64, 256,

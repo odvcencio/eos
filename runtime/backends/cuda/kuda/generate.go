@@ -20,7 +20,7 @@ import (
 
 const (
 	// The standalone generators continue to ship after the Go CLI was retired.
-	kudaVersion     = "v0.15.2-0.20261228233552-763509fd08ff"
+	kudaVersion     = "v0.16.1-0.20261229014704-ab252bb0b837"
 	compilerVersion = "v0.15.2-0.20261228111156-69635112a556"
 	compiler        = "github.com/odvcencio/kuda/cmd/kuda@" + compilerVersion
 	manifest        = "ptx_manifest.json"
@@ -157,11 +157,11 @@ type generators struct {
 }
 
 func (g generators) buildAttention() ([]byte, error) {
-	decode, err := g.emitPTX("decode", "08eda108ccbe9a675947b39ca7496dc31c387930636cc3cbe05b920e265b4b65", "both")
+	decode, err := g.emitPTX("decode", "a4e486c25c504da0ffa54f23cd017a499223f0ceeac91973f6f67a378163d451", "both")
 	if err != nil {
 		return nil, err
 	}
-	prefill, err := g.emitPTX("prefill", "eb7ab3ba2595037977486df9b707b3bedb6d2de588a08c12e59cce1d4bb974bd")
+	prefill, err := g.emitPTX("prefill", "76ad1488aef94cd94fe5fb75bdb9178ae589443dd7434c1b568865fa0015aff6")
 	if err != nil {
 		return nil, err
 	}
@@ -292,21 +292,23 @@ func generate(check bool) error {
 	outputs = append(outputs, out)
 	// Tensor Core instructions need SM 8.0. Keep them separate so older
 	// devices can still load the SM 7.5 attention and Q8 modules.
-	const quant = "ce1230d4a685afeca9d1dcc2b68e7151faa1cc37a0d9492b811b517315502c18"
-	const tq3 = "40c64e8317d646e28fce5ca43c627e21ecbca9336abbcba9148fec5b208da403"
-	const turboQuant = "0fa4d9fe4d3c0ebb9b33a88363f6a9db9d15eaf3a7466b4dafc4411a0cc9d31f"
+	const readout = "53042c06c2f4627e7d05fbadd46734a3a66caaa6a2f3aaca60495c03d083cef3"
+	const quant = "981ea5ce3b1c012e2336dc911c9a29f78b776a41b0d477a035b3dd2de877ebee"
+	const tq3 = "ccc6890260376fbb47513f2b7114067a75d9c77a59a63b2ba18d39b004a04996"
+	const turboQuant = "ec4a177fb38a0fa98ce050fd364fcffe9b946eb19a91dd25eb77ef8ba70ce69f"
 	for _, gen := range []struct {
 		name, script, digest string
 		args                 []string
 	}{
-		{"projection", "projection", "95a97d5639da2db98e9de1cc13bb688fd26e5ff7cbbd4c98cc353740c3285adc", nil},
+		{"projection", "projection", "be94bd3d50ef2b231c4b6ddb57663a28e8806f3837c83f47f696a49b286c2baf", nil},
 		{"q8", "q8", quant, nil},
 		{"q4", "q8", quant, []string{"q4"}},
-		{"nedo", "nedo", "5be94ca41384a0defb06f71038d524e635b596e4ecd4f7dffc518b84afd811bb", nil},
-		{"readout", "readout", "0644b849568c2433aac3e8dd56fefb9b08486441abd2e69b3acde60fad64dba0", nil},
+		{"nedo", "nedo", "b9851c2f39db1b8dddd579981bf74620d88caab59783be3c2cd8b5a67803757b", nil},
+		{"readout", "readout", readout, nil},
+		{"router", "readout", readout, []string{"router"}},
 		{"tq3", "tq3", tq3, nil},
 		{"tq3_tensor", "tq3", tq3, []string{"tensor"}},
-		{"rows", "rows", "d7275a19d5153a53279d53d376414e0d10d44b0955556b4c6e56ac363568bf54", nil},
+		{"rows", "rows", "08eb9510285832fc582f570f4a3d940c485eae02c89ebe64a6666d779c9beb86", nil},
 		{"turboquant", "turboquant", turboQuant, nil},
 		{"turboquant_mse", "turboquant", turboQuant, []string{"mse"}},
 		{"turboquant_mixed4", "turboquant", turboQuant, []string{"recent4"}},

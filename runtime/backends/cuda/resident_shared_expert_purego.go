@@ -454,7 +454,17 @@ func (s *residentSharedExpert) forwardWeightsStore(r *RoutedQ4, data sharedExper
 	return s.forwardWeightsMode(r, data, tokens, input, s.out, 1)
 }
 
+// Paged decode must produce the same logits as the batch shrinks. TC8 sums
+// Q4 groups in a different order than the single-sequence shared kernels.
+func (s *residentSharedExpert) forwardPagedBatch(r *RoutedQ4, layer, tokens int, input, output uint64) error {
+	return s.forwardWithQ4TC8(r, s.layers[layer], tokens, input, output, 0, false)
+}
+
 func (s *residentSharedExpert) forwardWeightsMode(r *RoutedQ4, data sharedExpertLayer, tokens int, input, output uint64, overwrite int32) error {
+	return s.forwardWithQ4TC8(r, data, tokens, input, output, overwrite, tokens >= 2 && r.smMajor >= 8)
+}
+
+func (s *residentSharedExpert) forwardWithQ4TC8(r *RoutedQ4, data sharedExpertLayer, tokens int, input, output uint64, overwrite int32, q4TC8 bool) error {
 	if err := s.reserve(r, tokens); err != nil {
 		return err
 	}
@@ -474,7 +484,7 @@ func (s *residentSharedExpert) forwardWeightsMode(r *RoutedQ4, data sharedExpert
 			unsafe.Pointer(&hidden)); err != nil {
 			return err
 		}
-		if tokens >= 2 && r.smMajor >= 8 {
+		if q4TC8 {
 			if err := r.gpuLaunch(s.gateUpQ4TC8, (s.width+15)/16, (tokens+7)/8, 128,
 				unsafe.Pointer(&data.gate), unsafe.Pointer(&data.up),
 				unsafe.Pointer(&s.qCodes), unsafe.Pointer(&s.qScales),
@@ -503,7 +513,7 @@ func (s *residentSharedExpert) forwardWeightsMode(r *RoutedQ4, data sharedExpert
 			unsafe.Pointer(&width)); err != nil {
 			return err
 		}
-		if tokens >= 2 && r.smMajor >= 8 {
+		if q4TC8 {
 			return r.gpuLaunch(s.downQ4TC8, (r.hidden+15)/16, (tokens+7)/8, 128,
 				unsafe.Pointer(&data.down), unsafe.Pointer(&s.qCodes), unsafe.Pointer(&s.qScales),
 				unsafe.Pointer(&s.weight), unsafe.Pointer(&output),

@@ -18,6 +18,10 @@ import (
 )
 
 func TestRecurrentMoECUDABatchParity(t *testing.T) {
+	testRecurrentMoECUDABatchParity(t, false)
+}
+
+func testRecurrentMoECUDABatchParity(t *testing.T, paged bool) {
 	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
 		t.Skip("set EOS_TEST_RECURRENT_MOE_CUDA=1 on a CUDA device")
 	}
@@ -43,7 +47,6 @@ func TestRecurrentMoECUDABatchParity(t *testing.T) {
 		pleKernel   = 4
 		pleNGram    = 3
 	)
-	spec := turboquant.NewHadamardRoundsWithSeed(backend.RoutedTQ3GroupSize, 3, 3, 42).Spec()
 	rng := rand.New(rand.NewSource(901))
 	vec := func(n int, scale float32) []float32 {
 		out := make([]float32, n)
@@ -76,40 +79,49 @@ func TestRecurrentMoECUDABatchParity(t *testing.T) {
 		}
 		return out
 	}
-	packing := backend.ExpertTQ3
-	expertBank := func(rows, cols int) []byte {
-		page := packing.MatrixBytes(rows, cols)
-		codes := rows * cols * 3 / 8
-		bank := make([]byte, numExperts*page)
-		for e := range numExperts {
-			base := e * page
-			_, _ = rng.Read(bank[base : base+codes])
-			for i := codes; i < page; i += 4 {
-				binary.LittleEndian.PutUint32(bank[base+i:], math.Float32bits(0.02+0.02*rng.Float32()))
+	var m *ResidentExperts
+	maxBatch := 16
+	if paged {
+		maxBatch = 4
+		m = newPagedBatchTestExperts(t, hidden, expertWidth, topK, numLayers, numExperts, maxBatch)
+	} else {
+		spec := turboquant.NewHadamardRoundsWithSeed(backend.RoutedTQ3GroupSize, 3, 3, 42).Spec()
+		packing := backend.ExpertTQ3
+		expertBank := func(rows, cols int) []byte {
+			page := packing.MatrixBytes(rows, cols)
+			codes := rows * cols * 3 / 8
+			bank := make([]byte, numExperts*page)
+			for e := range numExperts {
+				base := e * page
+				_, _ = rng.Read(bank[base : base+codes])
+				for i := codes; i < page; i += 4 {
+					binary.LittleEndian.PutUint32(bank[base+i:], math.Float32bits(0.02+0.02*rng.Float32()))
+				}
 			}
+			return bank
 		}
-		return bank
-	}
-	gateBanks := make([][]byte, numLayers)
-	downBanks := make([][]byte, numLayers)
-	for l := range numLayers {
-		gateBanks[l] = expertBank(2*expertWidth, hidden)
-		downBanks[l] = expertBank(hidden, expertWidth)
-	}
+		gateBanks := make([][]byte, numLayers)
+		downBanks := make([][]byte, numLayers)
+		for l := range numLayers {
+			gateBanks[l] = expertBank(2*expertWidth, hidden)
+			downBanks[l] = expertBank(hidden, expertWidth)
+		}
 
-	m, err := NewResidentExperts(context.Background(), 0, hidden, expertWidth, topK, numLayers, numExperts, packing, spec,
-		func(layer int, down bool) ([]byte, error) {
-			if down {
-				return downBanks[layer], nil
-			}
-			return gateBanks[layer], nil
-		}, 1)
-	if err != nil {
-		t.Fatalf("NewResidentExperts: %v", err)
-	}
-	t.Cleanup(func() { _ = m.Close() })
-	if err := m.EnableTQ3PrefillWithTile(prefillToks, 16); err != nil {
-		t.Fatalf("EnableTQ3PrefillWithTile: %v", err)
+		var err error
+		m, err = NewResidentExperts(context.Background(), 0, hidden, expertWidth, topK, numLayers, numExperts, packing, spec,
+			func(layer int, down bool) ([]byte, error) {
+				if down {
+					return downBanks[layer], nil
+				}
+				return gateBanks[layer], nil
+			}, 1)
+		if err != nil {
+			t.Fatalf("NewResidentExperts: %v", err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		if err := m.EnableTQ3PrefillWithTile(prefillToks, 16); err != nil {
+			t.Fatalf("EnableTQ3PrefillWithTile: %v", err)
+		}
 	}
 	width := streams * hidden
 	for l := range numLayers {
@@ -121,7 +133,14 @@ func TestRecurrentMoECUDABatchParity(t *testing.T) {
 				t.Fatalf("LoadResidualMix(%d,%v): %v", l, mlp, err)
 			}
 		}
-		if err := m.LoadSharedExpertBF16(l, backend.SharedExpertBF16Weights{
+		if paged {
+			if err := m.LoadSharedExpertQ4(l, backend.SharedExpertQ4Weights{
+				Gate: q4(sharedWidth, hidden), Up: q4(sharedWidth, hidden),
+				Down: q4(hidden, sharedWidth), Score: bf16(hidden, 0.02), Width: sharedWidth,
+			}); err != nil {
+				t.Fatalf("LoadSharedExpertQ4(%d): %v", l, err)
+			}
+		} else if err := m.LoadSharedExpertBF16(l, backend.SharedExpertBF16Weights{
 			Gate: bf16(sharedWidth*hidden, 0.02), Up: bf16(sharedWidth*hidden, 0.02),
 			Down: bf16(hidden*sharedWidth, 0.02), Score: bf16(hidden, 0.02), Width: sharedWidth,
 		}); err != nil {
@@ -168,8 +187,8 @@ func TestRecurrentMoECUDABatchParity(t *testing.T) {
 	if err := m.EnableRoutedDecodeGraph(); err != nil {
 		t.Fatalf("EnableRoutedDecodeGraph: %v", err)
 	}
-	if got := m.MaxResidentBatch(); got != 16 {
-		t.Fatalf("MaxResidentBatch() = %d, want 16", got)
+	if got := m.MaxResidentBatch(); got != maxBatch {
+		t.Fatalf("MaxResidentBatch() = %d, want %d", got, maxBatch)
 	}
 
 	// Build a helper that spawns an initialized resident session at an arbitrary starting KV length.
@@ -206,8 +225,8 @@ func TestRecurrentMoECUDABatchParity(t *testing.T) {
 
 	const steps = 3
 	staggeredPos := []int{3, 17, 45, 7, 29, 11, 63, 2, 19, 5, 37, 81, 13, 52, 9, 41}
-	inits := make([]seqInit, 16)
-	for i, pos := range staggeredPos {
+	inits := make([]seqInit, maxBatch)
+	for i, pos := range staggeredPos[:maxBatch] {
 		var delta []backend.DeltaNetBoundary
 		for l := range 3 {
 			delta = append(delta, backend.DeltaNetBoundary{
@@ -235,9 +254,9 @@ func TestRecurrentMoECUDABatchParity(t *testing.T) {
 	}
 
 	// Ground truth: run every sequence independently with single-stream ForwardRoutedDecodeGreedy AND B=1 StepResidentBatch.
-	wantTokens := make([][]int32, 16)
-	refLogits := make([][][]float32, 16)
-	for i := range 16 {
+	wantTokens := make([][]int32, maxBatch)
+	refLogits := make([][][]float32, maxBatch)
+	for i := range maxBatch {
 		s := newSession(inits[i])
 		wantTokens[i] = make([]int32, steps)
 		for st := range steps {
@@ -274,6 +293,14 @@ func TestRecurrentMoECUDABatchParity(t *testing.T) {
 
 	// Now verify StepResidentBatch across batch sizes 1, 2, 3, 4, 6, 8, 12, 16!
 	for _, batch := range []int{1, 2, 3, 4, 6, 8, 12, 16} {
+		if batch > maxBatch {
+			break
+		}
+		before := m.Stats()
+		if paged {
+			// Force an imperative reset, then capture and replay the same shape.
+			m.paged.device.populated = 0
+		}
 		sessions := make([]*deltaNetDecodeSession, batch)
 		for i := range batch {
 			sessions[i] = newSession(inits[i])
@@ -321,6 +348,9 @@ func TestRecurrentMoECUDABatchParity(t *testing.T) {
 				}
 			}
 		}
+		if paged {
+			checkPagedBatchStats(t, before, m.Stats(), batch, steps, numLayers)
+		}
 		if batch > 1 {
 			t.Logf("B=%d all-seq max |logits - B1_logits| = %.8g", batch, maxDiff)
 			if maxDiff != 0 {
@@ -332,6 +362,10 @@ func TestRecurrentMoECUDABatchParity(t *testing.T) {
 				t.Fatalf("close batch seq %d: %v", i, err)
 			}
 		}
+	}
+
+	if paged {
+		return
 	}
 
 	// Verify chunked vocab readout (batch > logitCap, as on 35B 248k vocab with B=12,16).

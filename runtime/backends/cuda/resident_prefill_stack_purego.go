@@ -261,7 +261,7 @@ func (s *deltaNetDecodeSession) forwardResidentBlock(lastStreams, input, rotary 
 	}
 	status := []float32{math.Float32frombits(decodeRouterOK)}
 	started := time.Now()
-	if err := r.withContext(func() error {
+	if err := r.withContext(func() (err error) {
 		if err := s.syncPingPongToPrimary(); err != nil {
 			return err
 		}
@@ -293,6 +293,10 @@ func (s *deltaNetDecodeSession) forwardResidentBlock(lastStreams, input, rotary 
 		}
 		if err := s.primeMTPBridge(); err != nil {
 			return err
+		}
+		if pager := m.mappedGroupPager(tokens); pager != nil {
+			pager.startGroup(m, tokens)
+			defer func() { err = pager.finish(m, err) }()
 		}
 		if err := s.enqueueResidentPrefill(tokens, f.status, 0); err != nil {
 			return err

@@ -388,23 +388,37 @@ EOS_KUDA=all eos serve --lm-backend cuda --max-length 256 \
 
 The budget covers packed gate/up and down weights. Leave room for the
 other weights, working buffers and KV cache. Reduce the budget if loading
-runs out of VRAM. The default of zero keeps paging disabled. Paging uses
-serial decode.
+runs out of VRAM. A zero cache budget keeps paging disabled.
+
+Paged Q4 serves one sequence at a time by default. To decode two requests
+together, set `--recurrent-moe-max-batch 2` in the command above and send
+two requests at once. Each sequence needs its own KV and recurrent state.
+Choose a batch size that fits the GPU. Eos rejects paged batches above the
+mapped backend's limit. The same limit applies to parallel reasoning
+branches. Each independently scheduled model needs its own paged
+decoder. Tree search with intermediate self-verification needs an
+additional slot for a probe. Draft verification remains disabled.
 
 With `EOS_KUDA=all` on SM75 or newer, Kuda keeps the expert directory
 and least recently used order on the GPU for caches up to 8,192 slots,
 256 experts per layer and 65,535 layers. Kuda groups prompt routes to
-project and sum multiple tokens at once. During prompt processing the
-CPU checks a miss count per group at each layer. Larger directories use
-the CPU cache manager.
+project and sum multiple tokens at once. Larger directories use the CPU
+cache manager.
 
 For eight routes per token and packed pages up to 2 MiB each, the
 resident server reserves eight pages of mapped, pinned host memory.
-During decode, a cached layer proceeds entirely on the GPU. Only misses
-notify a CPU worker, which reads up to four experts concurrently into
-the mapped buffers. Kuda copies these pages to their assigned slots.
-The worker polls during each token. A failed read or a GPU wait over
-500 ms invalidates the token and cache directory.
+During prefill and decode, a cached layer proceeds entirely on the GPU.
+Only misses notify a CPU worker, which reads up to four experts at a
+time. Kuda copies each window of up to eight pages into the GPU cache
+before reusing the buffers. The worker polls while the group runs. A
+failed read or a GPU wait over 500 ms invalidates the group and cache
+directory.
+
+A mapped group can contain up to 64 tokens and needs eight cache slots
+per token. Larger prompts run in blocks. If a block exceeds the slot
+budget or uses gate or up softcaps, Eos checks the fill count on the CPU
+and loads the required pages in chunks. Paged batch decode uses the
+single-sequence summation order for shared Q4 experts.
 
 Eos automatically uses graph replay when mapped decode and the CUDA
 graph driver are available. It rebuilds an empty directory before
@@ -418,14 +432,19 @@ Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
 `kuda_q4_plan_routes` counts individual expert selections.
 `kuda_q4_decode_plans` counts layers using mapped decode.
 `kuda_q4_decode_fills` counts how many of those layers requested pages.
+`kuda_q4_group_plans` counts mapped prefill and batch decode layers.
+`kuda_q4_group_fills` counts windows that requested pages.
+`kuda_q4_batch_decode_steps` counts steps with at least two sequences,
+and `kuda_q4_batch_decode_tokens` counts their decoded tokens.
 `kuda_top8_tokens` counts normalized eight-of-256 selections across layers.
-`routed_decode_graph_replays` counts tokens executed by graph replay.
+`routed_decode_graph_replays` counts decode graph launches.
 `kuda_q4_batch_tokens` and `kuda_router_bf16_tokens` count tokens
 across layers. The Kuda BF16 router handles aligned 2,048-wide inputs
-of up to 31 tokens. It uses four warps per score through 16 tokens
-and one warp per score for 17 to 31. Larger blocks use CUDA matrix
-multiplication to preserve its summation order. Set `EOS_KUDA=0`
-with the same arguments to compare against CUDA with CPU cache management.
+using four warps per score through 16 tokens and one warp per score
+for 17 to 31. On SM80 and newer, blocks of 32 or more tokens use
+Kuda Tensor Core tiles with three BF16 terms per input and FP32
+accumulation. To compare against CUDA with CPU cache management,
+set `EOS_KUDA=0` and `--recurrent-moe-max-batch 1`.
 
 With infill routing enabled, Mini uses the loaded adapter for completions with a suffix or an encoded fill-in-the-middle prompt ending in the middle token. Chat and plain completions use the base decoder. Check `X-Eos-Needle-Active` on the response. Without the routing flag, the adapter stays active.
 

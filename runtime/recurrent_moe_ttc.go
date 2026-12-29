@@ -427,19 +427,33 @@ func (m *RecurrentMoETextModel) generateTTCGPUPhase(ctx context.Context, prompt 
 		limit = 256
 	}
 	exec := m.batchExecutor()
-	maxBatch := 1
-	if exec != nil {
-		maxBatch = exec.MaxResidentBatch()
-	}
+	maxBatch := m.parallelBatchLimit(exec)
 	if maxBatch < 2 {
 		return RecurrentMoETTCResult{}, fmt.Errorf("RecurrentMoE parallel TTC requires a resident batch executor with MaxResidentBatch >= 2 (got %d)", maxBatch)
 	}
+	stepTokens := opts.StepTokens
+	if opts.Mode == RecurrentMoETTCTreeSearch {
+		if stepTokens <= 0 {
+			stepTokens = 64
+		}
+		stepTokens = max(stepTokens, 8)
+	}
+	// A pruning pass using self verification needs one extra live KV
+	// state to score candidates without mutating the parent branches.
+	needStepSelf := opts.Mode == RecurrentMoETTCTreeSearch && (opts.StepVerifier == RecurrentMoETTCVerifySelf || opts.StepVerifier == RecurrentMoETTCVerifyMajoritySelf)
+	sampleLimit := maxBatch
+	if m.pagedBatchLimit.Load() > 0 && needStepSelf && stepTokens <= limit-8 {
+		sampleLimit--
+		if sampleLimit < 2 {
+			return RecurrentMoETTCResult{}, fmt.Errorf("paged tree self-verification requires a batch limit of at least 3")
+		}
+	}
 	samples := opts.Samples
 	if samples <= 0 {
-		samples = min(8, maxBatch)
+		samples = min(8, sampleLimit)
 	}
-	if samples < 2 || samples > maxBatch {
-		return RecurrentMoETTCResult{}, fmt.Errorf("RecurrentMoE TTC samples %d must be in [2, %d]", samples, maxBatch)
+	if samples < 2 || samples > sampleLimit {
+		return RecurrentMoETTCResult{}, fmt.Errorf("RecurrentMoE TTC samples %d must be in [2, %d]", samples, sampleLimit)
 	}
 	if opts.Temperature <= 0 {
 		opts.Temperature = 0.7
@@ -451,7 +465,6 @@ func (m *RecurrentMoETextModel) generateTTCGPUPhase(ctx context.Context, prompt 
 		opts.TopK = 40
 	}
 	survivors := opts.Survivors
-	stepTokens := opts.StepTokens
 	if opts.Mode == RecurrentMoETTCTreeSearch {
 		if survivors <= 0 {
 			survivors = max(1, samples/2)
@@ -459,17 +472,10 @@ func (m *RecurrentMoETextModel) generateTTCGPUPhase(ctx context.Context, prompt 
 		if survivors >= samples {
 			survivors = max(1, samples-1)
 		}
-		if stepTokens <= 0 {
-			stepTokens = 64
-		}
-		if stepTokens < 8 {
-			stepTokens = 8
-		}
 	}
 
 	// Build verification suffixes and Yes/No token IDs if self-verification is enabled.
 	needFinalSelf := opts.Verifier == RecurrentMoETTCVerifySelf || opts.Verifier == RecurrentMoETTCVerifyMajoritySelf
-	needStepSelf := opts.Mode == RecurrentMoETTCTreeSearch && (opts.StepVerifier == RecurrentMoETTCVerifySelf || opts.StepVerifier == RecurrentMoETTCVerifyMajoritySelf)
 	promptText := opts.Tokenizer.DecodeWithOptions(prompt, true)
 	isChat := strings.Contains(promptText, "<|im_start|>")
 	var finalVerifyToks, stepVerifyToks []int32
