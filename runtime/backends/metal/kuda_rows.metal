@@ -12,6 +12,17 @@
         return sum;
     }
 
+    // p.d selects a plain store, a residual add, or the up branch
+    // of SwiGLU. A single lane owns each destination word.
+    inline void kd_store_row(device float *s, uint index, float value, uint mode) {
+        if (mode == 1) value += s[index];
+        if (mode == 2) {
+            float gate = s[index];
+            value *= gate / (1.0f + exp(-gate));
+        }
+        s[index] = value;
+    }
+
     kernel void kd_metal_rows(device const uint *w [[buffer(0)]],
                               device float *s [[buffer(1)]],
                               constant Params &p [[buffer(3)]],
@@ -52,5 +63,78 @@
         sum += simd_shuffle_down(sum, 4);
         sum += simd_shuffle_down(sum, 2);
         sum += simd_shuffle_down(sum, 1);
-        if (lane == 0) s[p.dst + row] = sum + (p.bias == 0 ? 0.0f : as_type<float>(w[p.bias + row]));
+        if (lane == 0)
+            kd_store_row(s, p.dst + row, sum + (p.bias == 0 ? 0.0f : as_type<float>(w[p.bias + row])), p.d);
+    }
+
+    // Gather one column from four token-major rows. Clamp tail reads
+    // to the last live token. Only live tokens are written below.
+    inline float4 kd_inputs(device const float *s, uint4 i) {
+        return float4(s[i.x], s[i.y], s[i.z], s[i.w]);
+    }
+
+    inline float4 kd_q4_tile(uint bits, device const float *s, uint4 x) {
+        // Load consecutive columns within each token. packed_float4
+        // only requires word alignment, including at submatrix offsets.
+        float4 sum = 0.0f;
+        for (uint i = 0; i < 8; i += 4) {
+            float4 a = *reinterpret_cast<device const packed_float4 *>(s + x.x + i);
+            float4 b = *reinterpret_cast<device const packed_float4 *>(s + x.y + i);
+            float4 c = *reinterpret_cast<device const packed_float4 *>(s + x.z + i);
+            float4 d = *reinterpret_cast<device const packed_float4 *>(s + x.w + i);
+            for (uint j = 0; j < 4; ++j) {
+                sum += float(int(bits & 15u) - 8) * float4(a[j], b[j], c[j], d[j]);
+                bits >>= 4;
+            }
+        }
+        return sum;
+    }
+
+    // Same 128-thread launch as kd_metal_rows. Grid Z selects groups
+    // of four prompt tokens. p.c is the number of live tokens.
+    kernel void kd_metal_prefill(device const uint *w [[buffer(0)]],
+                                 device float *s [[buffer(1)]],
+                                 constant Params &p [[buffer(3)]],
+                                 uint3 block [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint simd [[simdgroup_index_in_threadgroup]]) {
+        uint first = block.z * 4;
+        uint localRow = block.x * 4 + simd;
+        uint row = block.y * p.b + localRow;
+        if (first >= p.c || localRow >= p.b || row >= p.a || p.width == 0 || p.width % 64 != 0) return;
+        uint4 token = min(first + uint4(0, 1, 2, 3), uint4(p.c - 1));
+        uint4 src = p.src + token * p.width;
+        uint groups = p.width / 64;
+        uint scale = p.scales + row * groups;
+        float4 lo = 0.0f, hi = 0.0f;
+        if (p.format == 1) {
+            uint base = p.weights + row * (p.width / 4) + lane / 4;
+            for (uint g = 0; g < groups; ++g) {
+                float factor = as_type<float>(w[scale + g]);
+                char4 a = as_type<char4>(w[base + g * 16]);
+                char4 b = as_type<char4>(w[base + g * 16 + 8]);
+                uint4 col = src + g * 64 + lane;
+                lo += (float(a[lane & 3]) * factor) * kd_inputs(s, col);
+                hi += (float(b[lane & 3]) * factor) * kd_inputs(s, col + 32u);
+            }
+        } else {
+            uint words = p.width / 8;
+            uint base = p.weights + row * words;
+            for (uint i = lane; i < words; i += 64) {
+                lo += kd_q4_tile(w[base + i], s, src + i * 8) * as_type<float>(w[scale + i / 8]);
+                if (i + 32 < words)
+                    hi += kd_q4_tile(w[base + i + 32], s, src + (i + 32) * 8) * as_type<float>(w[scale + i / 8 + 4]);
+            }
+        }
+        float4 sum = lo + hi;
+        sum += simd_shuffle_down(sum, 16);
+        sum += simd_shuffle_down(sum, 8);
+        sum += simd_shuffle_down(sum, 4);
+        sum += simd_shuffle_down(sum, 2);
+        sum += simd_shuffle_down(sum, 1);
+        if (lane == 0) {
+            float bias = p.bias == 0 ? 0.0f : as_type<float>(w[p.bias + row]);
+            for (uint t = 0; t < min(4u, p.c - first); ++t)
+                kd_store_row(s, p.dst + (first + t) * p.a + row, sum[t] + bias, p.d);
+        }
     }
