@@ -161,6 +161,12 @@ func (m *ResidentExperts) enqueueDeviceQ4Block(layer, tokens int, input, ids uin
 			slots = r.cache.ids
 		}
 		if pager := d.decode; pager != nil && pager.active {
+			if pager.pipeline != 0 && n > 1 {
+				if err := pager.enqueuePipeline(m, layer, n, ids+first, x, w, y); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := pager.enqueueGroup(m, layer, n, ids+first, slots); err != nil {
 				return err
 			}
@@ -174,7 +180,7 @@ func (m *ResidentExperts) enqueueDeviceQ4Block(layer, tokens int, input, ids uin
 			if err := r.sumExpertRows(r.partial, w, y, 0, r.topK); err != nil {
 				return err
 			}
-		} else if err := m.batchDeviceQ4(x, w, y, n); err != nil {
+		} else if err := m.batchDeviceQ4(x, w, y, slots, n); err != nil {
 			return err
 		}
 	}
@@ -184,13 +190,13 @@ func (m *ResidentExperts) enqueueDeviceQ4Block(layer, tokens int, input, ids uin
 	return nil
 }
 
-func (m *ResidentExperts) batchDeviceQ4(input, weights, out uint64, tokens int) error {
+func (m *ResidentExperts) batchDeviceQ4(input, weights, out, slots uint64, tokens int) error {
 	r, b, d := m.r, m.prefill, m.paged.device
 	capacity := uint32(d.capacity)
 	project := func(bank, x, y uint64, rows, cols, pitch, step int, mode uint32) error {
 		nr, nc, stride, advance := uint32(rows), uint32(cols), uint32(pitch), uint32(step)
 		return r.gpuLaunch(d.project, rows/8, tokens*r.topK, 128,
-			unsafe.Pointer(&bank), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&d.slots),
+			unsafe.Pointer(&bank), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&slots),
 			unsafe.Pointer(&nr), unsafe.Pointer(&nc), unsafe.Pointer(&stride), unsafe.Pointer(&advance),
 			unsafe.Pointer(&capacity), unsafe.Pointer(&mode))
 	}

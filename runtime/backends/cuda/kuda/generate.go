@@ -179,21 +179,31 @@ func joinSM75(first, second []byte) ([]byte, error) {
 	return append(first, body...), nil
 }
 
-// The segmented planners are published independently of the readout
-// and BF16 router kernels. Both revisions use scripts/ptx_readout.kd.
-func (g generators) addSegmentedPlans(readout []byte) ([]byte, error) {
-	const version = "v0.16.1-0.20261229023713-15008bb23a2a"
-	const source = "60a9f3958c788a36dd313d28eb0b41b2ef5bd1c5ea14e6efdbd93515f2db99d4"
-	dir, err := kudaSourceDir(version)
-	if err != nil {
-		return nil, err
+// These emitters ship independently. Pin both the module and the script
+// digest so either compiler can reproduce the combined readout module.
+func (g generators) extendReadout(readout []byte) ([]byte, error) {
+	for _, part := range []struct {
+		version, script, digest string
+		args                    []string
+	}{
+		{"v0.16.1-0.20261229023713-15008bb23a2a", "readout", "60a9f3958c788a36dd313d28eb0b41b2ef5bd1c5ea14e6efdbd93515f2db99d4", []string{"segmented"}},
+		{"v0.16.1-0.20261229031900-f704e49d6877", "paging", "83a06e91ab281aee3579301a13bce299353fd62a669a86be7d52dd1bc58d865f", nil},
+	} {
+		dir, err := kudaSourceDir(part.version)
+		if err != nil {
+			return nil, err
+		}
+		g.dir = dir
+		body, err := g.emitPTX(part.script, part.digest, part.args...)
+		if err != nil {
+			return nil, err
+		}
+		readout, err = joinSM75(readout, body)
+		if err != nil {
+			return nil, err
+		}
 	}
-	g.dir = dir
-	plans, err := g.emitPTX("readout", source, "segmented")
-	if err != nil {
-		return nil, err
-	}
-	return joinSM75(readout, plans)
+	return readout, nil
 }
 
 func (g generators) emitPTX(name, expected string, args ...string) ([]byte, error) {
@@ -339,9 +349,9 @@ func generate(check bool) error {
 			return fmt.Errorf("generate Kuda %s: %w", gen.name, err)
 		}
 		if gen.name == "readout" {
-			ptx, err = g.addSegmentedPlans(ptx)
+			ptx, err = g.extendReadout(ptx)
 			if err != nil {
-				return fmt.Errorf("generate Kuda segmented Q4 planners: %w", err)
+				return fmt.Errorf("generate Kuda Q4 paging extensions: %w", err)
 			}
 		}
 		out, err := packModule(gen.name, in, ptx, entries)

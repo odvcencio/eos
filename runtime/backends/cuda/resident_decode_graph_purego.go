@@ -12,6 +12,7 @@ import (
 type routedDecodeGraphs struct {
 	stream          uintptr
 	auxStream       uintptr
+	pagedAux        bool
 	forkEvent       uintptr
 	joinEvent       uintptr
 	commitStream    uintptr
@@ -85,10 +86,13 @@ func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
 		if err := routedCUDAError("create routed decode stream", g.createStream(&g.stream, 0)); err != nil {
 			return err
 		}
-		// Paging uses one ordered stream for the planner, stage and slabs.
-		// Speculative decoding and its auxiliary streams are disabled here.
+		// For paging, reserve the auxiliary stream exclusively for a ready
+		// prefix. Never fork the shared expert or DFlash on this stream.
 		if m.paged != nil {
-			return nil
+			g.pagedAux = m.paged.device.decode.pipeline != 0
+			if !g.pagedAux {
+				return nil
+			}
 		}
 		// Multi-stream MoE fork-join adds ~60 MiB of CUDA graph driver memory;
 		// auto-enabled on Linux when >= 512 MiB free VRAM headroom exists (kill switch: EOS_RECURRENT_MOE_GRAPH_FORK=0).
@@ -111,7 +115,7 @@ func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
 				return err
 			}
 		}
-		if os.Getenv("EOS_RECURRENT_MOE_DFLASH_NO_OVERLAP") != "1" {
+		if !g.pagedAux && os.Getenv("EOS_RECURRENT_MOE_DFLASH_NO_OVERLAP") != "1" {
 			if err := routedCUDAError("create DFlash2 commit stream", g.createStream(&g.commitStream, streamNonBlocking)); err != nil {
 				return err
 			}
@@ -131,13 +135,13 @@ func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
 }
 
 func (g *routedDecodeGraphs) canFork(r *RoutedQ4) bool {
-	return g != nil && g.auxStream != 0 && r.launchStream == g.stream
+	return g != nil && !g.pagedAux && g.auxStream != 0 && r.launchStream == g.stream
 }
 
 // canForkPrefill reports whether normal prefill on the legacy default stream
 // may fork onto auxStream.
 func (g *routedDecodeGraphs) canForkPrefill(r *RoutedQ4) bool {
-	return g != nil && g.auxStream != 0 && r.launchStream == 0
+	return g != nil && !g.pagedAux && g.auxStream != 0 && r.launchStream == 0
 }
 
 // fork records a CUDA graph branch onto auxStream that executes concurrently with

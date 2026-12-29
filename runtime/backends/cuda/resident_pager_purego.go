@@ -5,16 +5,20 @@ package cuda
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 )
 
-// One mapped mailbox and eight packed pages, reused in stream order. The GPU
-// publishes only misses. Its next publication follows the previous page copy.
+// A mapped mailbox serves one ordered stream of demand misses. The
+// pipeline can post one bank while the GPU copies the other.
 type q4DecodePager struct {
 	plan, scatter, request uintptr
+	pipeline               uintptr
+	predictor              *q4Predictor
+	forks                  int
 	window                 uint64
 	groupTokens            int
 	addr                   uint64
@@ -58,12 +62,23 @@ func (m *ResidentExperts) EnablePagedQ4Decode(read func(layer, expert int, gate,
 		if err := r.allocate(&p.window, 9*4, false); err != nil {
 			return err
 		}
+		pages := 8
+		if d.maxTokens > 1 && os.Getenv("EOS_KUDA_Q4_PIPELINE") == "1" {
+			if err := routedCUDAError("kd_q4_pipeline", r.d.function(&p.pipeline, r.kudaSumModule, "kd_q4_pipeline")); err != nil {
+				return err
+			}
+			pages = 16
+			if os.Getenv("EOS_KUDA_Q4_PREDICT") == "1" {
+				p.predictor = &q4Predictor{}
+				pages = 24
+			}
+		}
 		var host unsafe.Pointer
-		if err := r.allocatePinnedUVA(&host, &p.addr, 128+8*page); err != nil {
+		if err := r.allocatePinnedUVA(&host, &p.addr, 128+pages*page); err != nil {
 			return err
 		}
 		p.control = (*[32]uint32)(host)
-		p.stage = unsafe.Slice((*byte)(unsafe.Add(host, 128)), 8*page)
+		p.stage = unsafe.Slice((*byte)(unsafe.Add(host, 128)), pages*page)
 		return nil
 	}); err != nil {
 		return false, err
@@ -90,10 +105,21 @@ func (p *q4DecodePager) start(m *ResidentExperts) {
 
 // A zero group size selects the single-token decode protocol.
 func (p *q4DecodePager) startGroup(m *ResidentExperts, tokens int) {
+	p.startWorker(m, tokens, false)
+}
+
+func (p *q4DecodePager) startWorker(m *ResidentExperts, tokens int, prefill bool) {
+	if q := p.predictor; q != nil {
+		width := 0
+		if prefill {
+			width = tokens
+		}
+		q.begin(m, width)
+	}
 	p.groupTokens = tokens
 	clear(p.control[:])
 	p.active = true
-	p.misses, p.exchanges = 0, 0
+	p.misses, p.exchanges, p.forks = 0, 0, 0
 	p.stop.Store(false)
 	go func() { p.done <- p.service(m) }()
 }
@@ -118,21 +144,30 @@ func (p *q4DecodePager) service(m *ResidentExperts) error {
 			atomic.StoreUint32(&p.control[16], ^uint32(0))
 			return fmt.Errorf("invalid Q4 decode publication %#x", word)
 		}
-		if err := p.fill(m, layer, n); err != nil {
+		if err := p.fill(m, layer, window, n); err != nil {
 			atomic.StoreUint32(&p.control[16], ^uint32(0))
 			return err
+		}
+		// The host must snapshot all metadata before releasing the
+		// mailbox. The GPU can overwrite it immediately after the ack.
+		q := p.predictor
+		predict := false
+		if q != nil {
+			q.observe(layer, window, p.control[2:2+n])
+			predict = q.current.tokens > 1 && p.control[10] == uint32(n)
 		}
 		p.misses += n
 		p.exchanges++
 		last = word
 		atomic.StoreUint32(&p.control[16], word)
+		if predict && !p.stop.Load() {
+			p.prefetch(m, layer+1)
+		}
 	}
 	return nil
 }
 
-func (p *q4DecodePager) fill(m *ResidentExperts, layer, n int) error {
-	r := m.r
-	size := r.gateBytes + r.downBytes
+func (p *q4DecodePager) fill(m *ResidentExperts, layer, window, n int) error {
 	var ids [8]int
 	for i := range n {
 		req := p.control[2+i]
@@ -142,17 +177,22 @@ func (p *q4DecodePager) fill(m *ResidentExperts, layer, n int) error {
 		}
 	}
 	var errs [8]error
-	load := func(i int) {
-		page := p.stage[i*size : (i+1)*size : (i+1)*size]
-		errs[i] = p.read(layer, ids[i], page[:r.gateBytes:r.gateBytes], page[r.gateBytes:])
-	}
-	// All eight mapped pages already have disjoint storage. Start the
-	// entire window together and join every reader before acknowledging.
 	var wg sync.WaitGroup
-	for i := 1; i < n; i++ {
-		wg.Go(func() { load(i) })
+	// A guess can never change the plan. Reuse only a completed read
+	// for exactly this layer, ID and position in the first window.
+	// Use the worker itself for the last read, including single misses.
+	for i := n - 1; i >= 0; i-- {
+		id := ids[i]
+		if q := p.predictor; q != nil && window == 0 && i < len(q.staged) && q.staged[i] == q4Key(layer, id) {
+			q.used++
+			continue
+		}
+		if i == 0 {
+			errs[i] = p.readPage(m, layer, window, i, id)
+		} else {
+			wg.Go(func() { errs[i] = p.readPage(m, layer, window, i, id) })
+		}
 	}
-	load(0)
 	wg.Wait()
 	for i, err := range errs[:n] {
 		if err != nil {
@@ -160,6 +200,14 @@ func (p *q4DecodePager) fill(m *ResidentExperts, layer, n int) error {
 		}
 	}
 	return nil
+}
+
+func (p *q4DecodePager) readPage(m *ResidentExperts, layer, window, i, id int) error {
+	r := m.r
+	size := r.gateBytes + r.downBytes
+	offset := (p.bank(layer, window)*8 + i) * size
+	page := p.stage[offset : offset+size : offset+size]
+	return p.read(layer, id, page[:r.gateBytes:r.gateBytes], page[r.gateBytes:])
 }
 
 func (p *q4DecodePager) enqueue(m *ResidentExperts, layer int, input uint64) error {
@@ -173,7 +221,7 @@ func (p *q4DecodePager) enqueue(m *ResidentExperts, layer int, input uint64) err
 		unsafe.Pointer(&capacity), unsafe.Pointer(&index), unsafe.Pointer(&experts), unsafe.Pointer(&k), unsafe.Pointer(&k), unsafe.Pointer(&reset), unsafe.Pointer(&p.addr)); err != nil {
 		return err
 	}
-	if err := p.copyPages(m, d.requests); err != nil {
+	if err := p.copyPages(m, d.requests, 0); err != nil {
 		return err
 	}
 	return m.enqueuePagedProjections(layer, input, 8)
@@ -193,17 +241,17 @@ func (p *q4DecodePager) enqueueGroup(m *ResidentExperts, layer, tokens int, ids,
 			unsafe.Pointer(&p.addr), unsafe.Pointer(&index), unsafe.Pointer(&count), unsafe.Pointer(&window)); err != nil {
 			return err
 		}
-		if err := p.copyPages(m, p.window); err != nil {
+		if err := p.copyPages(m, p.window, 0); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p *q4DecodePager) copyPages(m *ResidentExperts, requests uint64) error {
+func (p *q4DecodePager) copyPages(m *ResidentExperts, requests uint64, bank int) error {
 	r := m.r
 	capacity := uint32(m.paged.device.capacity)
-	stage := p.addr + 128
+	stage := p.addr + 128 + uint64(bank*8*(r.gateBytes+r.downBytes))
 	gate, down := uint32(r.gateBytes), uint32(r.downBytes)
 	return r.gpuLaunch(p.scatter, 32, 8, 256, unsafe.Pointer(&requests), unsafe.Pointer(&stage), unsafe.Pointer(&r.gateUp), unsafe.Pointer(&r.down),
 		unsafe.Pointer(&capacity), unsafe.Pointer(&gate), unsafe.Pointer(&down))
@@ -215,6 +263,10 @@ func (p *q4DecodePager) finish(m *ResidentExperts, err error) error {
 	// stopped early, service any outstanding request before reusing the stage.
 	if err != nil {
 		err = errors.Join(err, routedCUDAError("drain Q4 decode", r.d.streamSync(0)))
+		// Submission may have failed before the join event was recorded.
+		if g := r.decodeGraphs; g != nil && g.pagedAux && g.auxStream != 0 && p.forks > 0 {
+			err = errors.Join(err, routedCUDAError("drain Q4 prefix", r.d.streamSync(g.auxStream)))
+		}
 	}
 	p.stop.Store(true)
 	err = errors.Join(err, <-p.done)
@@ -235,6 +287,11 @@ func (p *q4DecodePager) finish(m *ResidentExperts, err error) error {
 		d.populated = 0
 		return err
 	}
+	if q := p.predictor; q != nil {
+		q.commit()
+		r.stats.KudaQ4PrefetchReads += uint64(q.reads)
+		r.stats.KudaQ4PrefetchUsed += uint64(q.used)
+	}
 	plans := len(m.banks)
 	used := d.populated + p.misses
 	d.populated = min(used, d.capacity)
@@ -250,6 +307,10 @@ func (p *q4DecodePager) finish(m *ResidentExperts, err error) error {
 		r.stats.KudaQ4DecodeFills += uint64(p.exchanges)
 	} else {
 		r.stats.KudaQ4GroupPlans += uint64(plans)
+		if p.pipeline != 0 && p.groupTokens > 1 {
+			r.stats.KudaQ4PipelinePlans += uint64(plans)
+			r.stats.KudaQ4PrefixForks += uint64(p.forks)
+		}
 		r.stats.KudaQ4GroupFills += uint64(p.exchanges)
 	}
 	return nil

@@ -303,7 +303,7 @@ func TestKudaQ4PagerConcurrentWindow(t *testing.T) {
 		}
 		return nil
 	}
-	if err := p.fill(m, 0, 8); !errors.Is(err, first) || finished.Load() != 8 {
+	if err := p.fill(m, 0, 0, 8); !errors.Is(err, first) || finished.Load() != 8 {
 		t.Fatalf("expected all readers joined and first route error, got %v after %d reads", err, finished.Load())
 	}
 }
