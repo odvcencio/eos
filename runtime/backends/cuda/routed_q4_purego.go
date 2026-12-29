@@ -113,6 +113,8 @@ type expertSlot struct {
 type routedQ4Cache struct {
 	router2048     uintptr
 	routerWarp2048 uintptr
+	routerModule   uintptr
+	routerTensor   uintptr
 	readAhead      bool
 	entries        map[expertKey]*list.Element
 	lru            list.List
@@ -746,6 +748,9 @@ func (r *RoutedQ4) Close() error {
 		if r.tq3Kernels.module != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda TQ3 kernels", r.d.unload(r.tq3Kernels.module)))
 			r.tq3Kernels = kudaTQ3Kernels{}
+		}
+		if r.cache != nil && r.cache.routerModule != 0 {
+			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda BF16 router", r.d.unload(r.cache.routerModule)))
 		}
 		if r.kudaSumModule != 0 {
 			freeErr = errors.Join(freeErr, routedCUDAError("unload Kuda expert sum", r.d.unload(r.kudaSumModule)))

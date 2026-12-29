@@ -319,12 +319,51 @@ func TestKudaQ4PagedRetryCUDA(t *testing.T) {
 	}
 }
 
+func TestKudaQ4PagedRouterDispatch(t *testing.T) {
+	const split, warp, tensor, gemm = 1, 2, 3, 4
+	for _, tc := range []struct {
+		tokens, hidden  int
+		input           uint64
+		tensor, want    uintptr
+		gx, gy, threads uint32
+	}{
+		{16, 2048, 16, tensor, split, 256, 16, 128},
+		{31, 2048, 16, tensor, warp, 256, 8, 128},
+		{32, 2048, 16, tensor, tensor, 16, 4, 32},
+		{65, 2048, 16, tensor, tensor, 16, 9, 32},
+		{65, 2048, 16, 0, gemm, 4, 2, 256},
+		{65, 2048, 20, tensor, gemm, 4, 2, 256},
+		{65, 1024, 16, tensor, gemm, 4, 2, 256},
+	} {
+		r := &RoutedQ4{hidden: tc.hidden, cache: &routedQ4Cache{router2048: split, routerWarp2048: warp, routerTensor: tc.tensor}}
+		q := residentPrefillRouter{projectGEMM: gemm}
+		calls := 0
+		r.d.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args, extra unsafe.Pointer) int32 {
+			calls++
+			if fn != tc.want || gx != tc.gx || gy != tc.gy || bx != tc.threads {
+				t.Fatalf("router %+v launched kernel %d, grid (%d,%d), threads %d", tc, fn, gx, gy, bx)
+			}
+			return 0
+		}
+		if err := q.enqueueWeights(r, 32, tc.tokens, 256, tc.input); err != nil {
+			t.Fatal(err)
+		}
+		want := uint64(tc.tokens)
+		if tc.want == gemm {
+			want = 0
+		}
+		if calls != 1 || r.stats.KudaRouterBF16Tokens != want {
+			t.Fatalf("router %+v launched %d times and counted %d Kuda tokens", tc, calls, r.stats.KudaRouterBF16Tokens)
+		}
+	}
+}
+
 func TestKudaQ4PagedRouterCUDA(t *testing.T) {
 	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
 		t.Skip("requires CUDA")
 	}
 	const h, w, experts, top = 2048, 128, 37, 4
-	const block = 33
+	const block = 129
 	gate := backend.ExpertQ4.MatrixBytes(2*w, h)
 	down := backend.ExpertQ4.MatrixBytes(h, w)
 	read := func(int, int) (backend.Q4ExpertPage, error) {
@@ -354,6 +393,9 @@ func TestKudaQ4PagedRouterCUDA(t *testing.T) {
 			return err
 		}
 		split, warp := r.cache.router2048, r.cache.routerWarp2048
+		if (r.cache.routerTensor != 0) != r.densePrefillSM80 {
+			return fmt.Errorf("unexpected tensor router for SM80 prefill %t", r.densePrefillSM80)
+		}
 		for n := 1; n <= block; n++ {
 			r.cache.router2048, r.cache.routerWarp2048 = 0, 0
 			scores, err := q.forward(r, 0, n, experts, m.prefill.input)
@@ -385,7 +427,11 @@ func TestKudaQ4PagedRouterCUDA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantTokens = 31 * 32 / 2
+	limit := 31
+	if r.densePrefillSM80 {
+		limit = block
+	}
+	wantTokens := uint64(limit * (limit + 1) / 2)
 	if n := m.Stats().KudaRouterBF16Tokens; n != wantTokens {
 		t.Fatalf("Kuda router tokens %d, want %d", n, wantTokens)
 	}
