@@ -82,6 +82,9 @@ func TestKudaMetalRows(t *testing.T) {
 					if err := d.Execute([]portable.Group{group}, []portable.Dispatch{{X: 5, Y: 2, Params: params}}, uint32(width), out); err != nil {
 						t.Fatal(err)
 					}
+					if got, want := d.native.last_dispatch_rows != 0, width%64 == 0; got != want {
+						t.Fatalf("dispatched Kuda rows = %t, want %t", got, want)
+					}
 					for i, v := range out {
 						if v != expected[i] {
 							t.Fatalf("row %d got %g want %g", i, v, expected[i])

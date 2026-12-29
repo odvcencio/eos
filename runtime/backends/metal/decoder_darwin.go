@@ -11,6 +11,7 @@ package metal
 
 typedef struct {
     void *device, *queue, *pipeline, *rows, *readback;
+    int last_dispatch_rows;
 } eos_metal_decoder;
 
 typedef struct {
@@ -124,6 +125,8 @@ static int eos_metal_decoder_execute(eos_metal_decoder *decoder, const eos_metal
             if (i+1 < count) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
         [compute endEncoding];
+        // Record the final pipeline once per command buffer for dispatch checks.
+        decoder->last_dispatch_rows = active && active == decoder->rows;
         id<MTLBuffer> readback = (__bridge id<MTLBuffer>)decoder->readback;
         if (size > 0) {
             if (readback.length < size) {
