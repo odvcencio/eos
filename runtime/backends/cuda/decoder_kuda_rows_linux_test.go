@@ -133,11 +133,11 @@ func TestDecoderProjectionBiasLength(t *testing.T) {
 func TestKudaExpandQ8Eligibility(t *testing.T) {
 	d := &FastDecoderCUDA{}
 	w := fastDecoderWeightGPU{format: "q8", groupSize: 64, rows: 257, cols: 1088, dataPtr: 16, scalesPtr: 4}
-	if d.canExpandQ8(w, 7) {
+	if d.canExpandPrefill(w, 7) {
 		t.Fatal("expanded without Q8 DP4A decode")
 	}
 	d.q8DP4AWeights = true
-	if !d.canExpandQ8(w, 7) || d.canExpandQ8(w, 1) || d.canExpandQ8(w, math.MaxInt32) {
+	if !d.canExpandPrefill(w, 7) || d.canExpandPrefill(w, 1) || d.canExpandPrefill(w, math.MaxInt32) {
 		t.Fatal("invalid token or output size decision")
 	}
 	d.prefillTQEnabled = true
@@ -169,10 +169,49 @@ func TestKudaExpandQ8Eligibility(t *testing.T) {
 	} {
 		bad := w
 		change(&bad)
-		if d.canExpandQ8(bad, 7) {
+		if d.canExpandPrefill(bad, 7) {
 			t.Fatalf("accepted %+v", bad)
 		}
 	}
+}
+
+func TestKudaMixedPrefillEligibility(t *testing.T) {
+	d := &FastDecoderCUDA{mixedPrefill: true}
+	for _, format := range []string{"q4", "q8"} {
+		w := fastDecoderWeightGPU{format: format, groupSize: 64, rows: 257, cols: 1088, dataPtr: 16, scalesPtr: 4}
+		if d.canExpandPrefill(w, 63) || !d.canExpandPrefill(w, 64) || d.canExpandPrefill(w, math.MaxInt32) {
+			t.Fatalf("unexpected mixed prefill decision for %s", format)
+		}
+		w.cols--
+		if d.canExpandPrefill(w, 256) {
+			t.Fatal("accepted ragged group")
+		}
+	}
+}
+
+func TestDecoderKudaExpandMixed(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	t.Setenv("EOS_DEC_NO_TC_PREFILL", "1")
+	cfg := FastDecoderConfig{
+		VocabSize: 1024, HiddenSize: 1024, IntermediateSize: 1088, NumHiddenLayers: 1,
+		NumAttentionHeads: 8, NumKeyValueHeads: 8, HeadDim: 128,
+		MaxPositionEmbeddings: 512, RMSNormEps: 1e-6, RopeTheta: 1e6,
+	}
+	layers, norm, head := syntheticDecoderWeights(cfg, "q4", 64, 41)
+	layers[0].QProj = makeSyntheticFastDecoderLinear(rand.New(rand.NewSource(12)), cfg.HiddenSize, cfg.HiddenSize, "q8", 64)
+	d, err := NewFastDecoderCUDA(cfg, FastDecoderLinearWeight{}, layers, norm, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	if !d.mixedPrefill || d.q8DP4AWeights {
+		t.Fatal("expected mixed prefill only")
+	}
+	checkExpandedRows(t, d, d.layers[0].wDown, 65, kdRowsExpandQ4)
+	checkExpandedRows(t, d, d.layers[0].wq, 65, kdRowsExpandQ8)
 }
 
 func TestDecoderKudaExpandQ8(t *testing.T) {
@@ -188,9 +227,13 @@ func TestDecoderKudaExpandQ8(t *testing.T) {
 	}
 	d := makeSyntheticDecoder(t, cfg, "q8", 64, 42)
 	t.Cleanup(func() { d.Close() })
-	// Truncate the down projection to leave a partial block in both kernels.
-	const rows, tokens = 257, 7
-	w := d.layers[0].wDown
+	checkExpandedRows(t, d, d.layers[0].wDown, 7, kdRowsExpandQ8)
+}
+
+func checkExpandedRows(t *testing.T, d *FastDecoderCUDA, w fastDecoderWeightGPU, tokens, entry int) {
+	t.Helper()
+	// Truncate the projection to exercise partial blocks and the bias guard.
+	const rows = 257
 	w.rows = rows
 	k := d.kernels
 	check := func(err error) {
@@ -234,7 +277,7 @@ func TestDecoderKudaExpandQ8(t *testing.T) {
 			return values
 		}
 		want, got := run(true), run(false)
-		mask := uint64(1) << (kdRowsBase + kdRowsExpandQ8)
+		mask := uint64(1) << (kdRowsBase + entry)
 		if b != 0 {
 			mask |= 1 << (kdRowsBase + kdRowsBias)
 		}

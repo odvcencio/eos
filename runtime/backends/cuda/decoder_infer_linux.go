@@ -4673,6 +4673,7 @@ type FastDecoderCUDA struct {
 
 	q8DP4AWeights    bool
 	prefillTQEnabled bool
+	mixedPrefill     bool
 
 	// Pinned host staging buffers for genuinely async HtoD/DtoH DMA.
 	hEmbeds      unsafe.Pointer
@@ -4967,7 +4968,10 @@ func NewFastDecoderCUDA(
 		return cleanupOnErr(err)
 	}
 
+	var layerQ4, layerQ8 bool
 	trackLayerWeight := func(gw fastDecoderWeightGPU) {
+		layerQ4 = layerQ4 || gw.format == "q4"
+		layerQ8 = layerQ8 || gw.format == "q8"
 		d.weightVRAMBytes += gw.vramBytes
 		if gw.format != "f32" {
 			elems := gw.rows * gw.cols
@@ -5068,6 +5072,7 @@ func NewFastDecoderCUDA(
 	}
 	d.dQXCap = qxCap
 	d.q8DP4AWeights = d.supportsQ8DP4A()
+	d.mixedPrefill = layerQ4 && layerQ8
 	if err := d.loadKudaDecoder(); err != nil {
 		return cleanupOnErr(err)
 	}
@@ -5515,8 +5520,8 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 	}
 
 	if d.kudaRows != nil {
-		if d.canExpandQ8(w, t) {
-			return d.projectExpandedQ8(stream, x, w, bias, out, t)
+		if d.canExpandPrefill(w, t) {
+			return d.projectExpandedPrefill(stream, x, w, bias, out, t)
 		}
 		return d.kudaProject(stream, x, w, bias, out, t)
 	}

@@ -202,6 +202,16 @@ EOS_KUDA=all eos generate-lm --backend cuda --model model-q4.mll --prompt "The c
 EOS_KUDA=all eos serve --lm-backend cuda --lm local=model-q8.mll --listen 127.0.0.1:8080
 ```
 
+On Apple Silicon, `EOS_KUDA=all` enables Kuda-generated Metal row
+projections for group-64 Q4 and Q8 weights with complete scale groups.
+Four 32-lane SIMD groups process four rows per block. Partial scale groups,
+FP32 weights and unsupported device widths use the portable decoder kernel.
+
+```sh
+EOS_KUDA=all eos generate-lm --backend metal --model model-mixed.mll --prompt "The capital of France is"
+EOS_TEST_KUDA_METAL=1 CGO_ENABLED=1 go test ./runtime/backends/metal -run TestKudaMetalRows
+```
+
 On Linux with the CUDA-enabled CGo decoder, `EOS_KUDA=all` loads Kuda
 kernels before graph capture. Single-token decoding reads packed Q4
 matrices and their scales directly from GPU memory. This includes
@@ -255,6 +265,11 @@ multiply as the CUDA backend, and Kuda adds any bias. This also applies
 to prompts of 2–15 tokens. The reusable scratch buffer needs four bytes
 per weight in the largest quantized layer matrix. Single-token decode
 and independent slots keep their packed weights.
+
+On a decoder with both Q4 and Q8 layer projections, Kuda also uses this
+FP32 path for complete 64-weight groups when a prompt has at least 64
+tokens, Tensor Core prefill is unavailable or disabled, and LoRA is off.
+If the scratch allocation fails, mixed prefill keeps using packed rows.
 
 To use a compressed KV cache, add `--kv-mode turboquant --kv-bits 4`
 or `--kv-mode turboquant --kv-bits 8` to `generate-lm`. For head widths
@@ -964,8 +979,11 @@ accumulating its squared values in FP32. Training can save the inverse RMS
 for the backward pass. At widths 768, 1024, 1536, 2048 and 3072,
 BF16 RMSNorm backward keeps each thread's inputs in registers across the
 row reduction. Other widths below 4096 use the general Kuda loop.
-For wider rows, Kuda caches the first 4096, 5120, 6144 or 8192 columns,
-choosing the largest count that fits. It streams the remaining columns.
+For widths from 4096 through 16384, Kuda caches the first 4096, 5120,
+6144 or 8192 columns, choosing the largest count that fits. Above 16384,
+it keeps 7168 columns in registers and 5120 in shared memory. It streams
+the remaining columns. The shared cache packs two BF16 inputs per word
+and keeps the normalized activation in FP32.
 
 LayerNorm accepts optional scale and bias and
 can save the row mean and inverse standard deviation. Both backward

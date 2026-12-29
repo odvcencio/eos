@@ -1,6 +1,6 @@
 //go:build ignore
 
-// Regenerate the embedded Kuda kernels and update their PTX manifest entries.
+// Regenerate embedded Kuda PTX and Metal kernels and update the PTX manifest.
 // Run from runtime/backends/cuda with go generate -run 'kuda/generate.go'.
 package main
 
@@ -23,7 +23,7 @@ const (
 	kudaVersion = "v0.16.1-0.20261229014704-ab252bb0b837"
 	// Pin decode and rows separately. Updating the readout generator would also
 	// change the expert projection images, which have their own tests.
-	decodeVersion   = "v0.18.1-0.20261229095449-8efce150dd53"
+	decodeVersion   = "v0.18.1-0.20261229110647-733101cc3f90"
 	compilerVersion = "v0.15.2-0.20261228111156-69635112a556"
 	compiler        = "github.com/odvcencio/kuda/cmd/kuda@" + compilerVersion
 	manifest        = "ptx_manifest.json"
@@ -160,11 +160,11 @@ type generators struct {
 }
 
 func (g generators) buildAttention(decodeGen generators) ([]byte, error) {
-	decode, err := decodeGen.emitPTX("decode", "84bfd9fd931f2798c94f7708287985646137b5f181baefe09cb317de8efc075f", "both")
+	decode, err := decodeGen.emitShader("decode", "84bfd9fd931f2798c94f7708287985646137b5f181baefe09cb317de8efc075f", "both")
 	if err != nil {
 		return nil, err
 	}
-	prefill, err := g.emitPTX("prefill", "76ad1488aef94cd94fe5fb75bdb9178ae589443dd7434c1b568865fa0015aff6")
+	prefill, err := g.emitShader("prefill", "76ad1488aef94cd94fe5fb75bdb9178ae589443dd7434c1b568865fa0015aff6")
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +197,7 @@ func (g generators) extendReadout(readout []byte) ([]byte, error) {
 			return nil, err
 		}
 		g.dir = dir
-		body, err := g.emitPTX(part.script, part.digest, part.args...)
+		body, err := g.emitShader(part.script, part.digest, part.args...)
 		if err != nil {
 			return nil, err
 		}
@@ -209,7 +209,7 @@ func (g generators) extendReadout(readout []byte) ([]byte, error) {
 	return readout, nil
 }
 
-func (g generators) emitPTX(name, expected string, args ...string) ([]byte, error) {
+func (g generators) emitShader(name, expected string, args ...string) ([]byte, error) {
 	script := "ptx_" + name + ".kd"
 	data, err := os.ReadFile(filepath.Join(g.dir, "scripts", script))
 	if err != nil {
@@ -331,6 +331,12 @@ func generate(check bool) error {
 	outputs = append(outputs, out)
 	// Tensor Core instructions need SM 8.0. Keep them separate so older
 	// devices can still load the SM 7.5 attention and Q8 modules.
+	const rows = "316589659e7c358b8fd4f2ad5a13b52a04f15ee0d8e97e15c380092b7ede9df9"
+	metal, err := decodeGen.emitShader("rows", rows, "metal")
+	if err != nil {
+		return fmt.Errorf("generate Kuda Metal projections: %w", err)
+	}
+	outputs = append(outputs, generatedFile{"../metal/kuda_rows.metal", metal})
 	const readout = "53042c06c2f4627e7d05fbadd46734a3a66caaa6a2f3aaca60495c03d083cef3"
 	const quant = "981ea5ce3b1c012e2336dc911c9a29f78b776a41b0d477a035b3dd2de877ebee"
 	const tq3 = "ccc6890260376fbb47513f2b7114067a75d9c77a59a63b2ba18d39b004a04996"
@@ -347,7 +353,7 @@ func generate(check bool) error {
 		{"router", "readout", readout, []string{"router"}},
 		{"tq3", "tq3", tq3, nil},
 		{"tq3_tensor", "tq3", tq3, []string{"tensor"}},
-		{"rows", "rows", "4a104759ea55a0447d97823132e76f517063b120b05330dc99ec8cd173ee2ea8", nil},
+		{"rows", "rows", rows, nil},
 		{"turboquant", "turboquant", turboQuant, nil},
 		{"turboquant_mse", "turboquant", turboQuant, []string{"mse"}},
 		{"turboquant_mixed4", "turboquant", turboQuant, []string{"recent4"}},
@@ -356,7 +362,7 @@ func generate(check bool) error {
 		if gen.script == "rows" {
 			source = decodeGen
 		}
-		ptx, err := source.emitPTX(gen.script, gen.digest, gen.args...)
+		ptx, err := source.emitShader(gen.script, gen.digest, gen.args...)
 		if err != nil {
 			return fmt.Errorf("generate Kuda %s: %w", gen.name, err)
 		}
