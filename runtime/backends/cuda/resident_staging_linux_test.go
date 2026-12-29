@@ -84,8 +84,32 @@ func TestKudaQ4GroupPagerStageOverlap(t *testing.T) {
 	}
 }
 
+func TestKudaQ4GroupPagerStageInvalidSlot(t *testing.T) {
+	m, p := stagedTestPager(t)
+	// The preview and demand agree. Only the slot bounds check can
+	// prevent the reader from starting on this otherwise valid ID.
+	p.preview[8] = uint32(m.paged.device.capacity)<<16 | 8
+	var invalidRead atomic.Bool
+	p.read = func(_, id int, _, _ []byte) error {
+		if id == 8 {
+			invalidRead.Store(true)
+		}
+		return nil
+	}
+	p.startWorker(m, 8, true)
+	stagedPublish(t, p, 0, 9, false)
+	p.control[10], p.control[2] = 1, p.preview[8]
+	if err := publishQ4(p, q4GroupWord(0, 1, 1), ^uint32(0)); err != nil {
+		t.Error(err)
+	}
+	if err := finishQ4Pager(t, p, m, nil); err == nil || invalidRead.Load() || p.pending != nil ||
+		m.paged.device.populated != 0 || m.r.stats.CacheMisses != 0 {
+		t.Fatalf("invalid slot cleanup: err=%v read=%v", err, invalidRead.Load())
+	}
+}
+
 func TestKudaQ4GroupPagerStageRejects(t *testing.T) {
-	for _, kind := range []string{"mismatch", "bad-slot", "read-error", "bad-length"} {
+	for _, kind := range []string{"mismatch", "read-error", "bad-length"} {
 		t.Run(kind, func(t *testing.T) {
 			m, p := stagedTestPager(t)
 			fail := errors.New("read ahead failed")
@@ -99,11 +123,8 @@ func TestKudaQ4GroupPagerStageRejects(t *testing.T) {
 				}
 				return nil
 			}
-			switch kind {
-			case "mismatch":
+			if kind == "mismatch" {
 				p.preview[8]++
-			case "bad-slot":
-				p.preview[8] = uint32(64 << 16)
 			}
 			p.startWorker(m, 8, true)
 			if kind == "bad-length" {
