@@ -483,7 +483,46 @@ func rms_tail(write: bool) uses /io/stdout:wo {
     println("END_{}:", name)
 }
 
-// Keep xhat, dy and weight in registers across the block reduction.
+// Save 20 more stripes beyond the register prefix. Each thread owns
+// its 8-byte slot in every stripe. The block reduction separates passes.
+func rms_shared(write: bool, cols: u32) uses /io/stdout:wo {
+    var label = "SAVE_SHARED"
+    if write {
+        label = "RESTORE_SHARED"
+    }
+    line("    mov.u32 %cache, saved;")
+    line("    mad.lo.u32 %cache, %thread, 8, %cache;")
+    println("{}:", label)
+    for i in 0..4 {
+        if write {
+            line("    ld.shared.v2.b32 {%t,%bits}, [%cache];")
+            line("    mov.b32 %xhat, %t;")
+            line("    and.b32 %hi, %bits, 0xffff0000;")
+            line("    mov.b32 %g, %hi;")
+            line("    shl.b32 %bits, %bits, 16;")
+            line("    mov.b32 %w, %bits;")
+            grad_write(true, false, 2)
+        } else {
+            grad_inputs(true, false, 2)
+            line("    mul.rn.f32 %dxhat, %g, %w;")
+            line("    fma.rn.f32 %sum, %dxhat, %xhat, %sum;")
+            // The widened BF16 values have zero low bits. Save dy and
+            // weight in one word while keeping the scaled xhat in FP32.
+            line("    mov.b32 %bits, %g;")
+            line("    mov.b32 %hi, %w;")
+            line("    shr.u32 %hi, %hi, 16;")
+            line("    or.b32 %bits, %bits, %hi;")
+            line("    mov.b32 %t, %xhat;")
+            line("    st.shared.v2.b32 [%cache], {%t,%bits};")
+        }
+        line("    add.u32 %col, %col, %step;")
+        line("    add.u32 %cache, %cache, 2048;")
+    }
+    println("    setp.lt.u32 %p, %col, {};", cols)
+    println("    @%p bra {};", label)
+}
+
+// Cache xhat, dy and weight across the block reduction.
 // From 4096 columns up, a tile caches a prefix and streams any remainder.
 func rms_tile(lanes: u32) uses /io/stdout:wo {
     let cols = lanes * 256
@@ -491,7 +530,13 @@ func rms_tile(lanes: u32) uses /io/stdout:wo {
     line("    .param .u64 DY, .param .u64 X, .param .u64 WEIGHT,")
     line("    .param .u64 INV, .param .u64 OUT, .param .u64 DW,")
     training_row(true, true, false)
-    println("    .reg .f32 %cx<{}>, %cg<{}>, %cw<{}>;", lanes, lanes, lanes)
+    var registers = lanes
+    if lanes == 48 {
+        registers = 28
+        println("    .shared .align 8 .b8 saved[{}];", (lanes - registers) * 2048)
+        line("    .reg .u32 %cache;")
+    }
+    println("    .reg .f32 %cx<{}>, %cg<{}>, %cw<{}>;", registers, registers, registers)
     line("    setp.ne.u32 %p, %step, 256;")
     if lanes >= 16 {
         println("    setp.lt.or.u32 %p, %cols, {}, %p;", cols)
@@ -501,7 +546,7 @@ func rms_tile(lanes: u32) uses /io/stdout:wo {
     line("    @%p ret;")
     line("    mov.f32 %sum, 0f00000000;")
     line("    mov.u32 %col, %thread;")
-    for i in 0..lanes {
+    for i in 0..registers {
         grad_inputs(true, false, 2)
         line("    mul.rn.f32 %dxhat, %g, %w;")
         line("    fma.rn.f32 %sum, %dxhat, %xhat, %sum;")
@@ -510,18 +555,24 @@ func rms_tile(lanes: u32) uses /io/stdout:wo {
         println("    mov.f32 %cw{}, %w;", i)
         line("    add.u32 %col, %col, %step;")
     }
+    if lanes == 48 {
+        rms_shared(false, cols)
+    }
     if lanes >= 16 {
         rms_tail(false)
     }
     blockSum("partials", false)
     line("    div.rn.f32 %sum, %sum, %width;")
     line("    mov.u32 %col, %thread;")
-    for i in 0..lanes {
+    for i in 0..registers {
         println("    mov.f32 %xhat, %cx{};", i)
         println("    mov.f32 %g, %cg{};", i)
         println("    mov.f32 %w, %cw{};", i)
         grad_write(true, false, 2)
         line("    add.u32 %col, %col, %step;")
+    }
+    if lanes == 48 {
+        rms_shared(true, cols)
     }
     if lanes >= 16 {
         rms_tail(true)
@@ -785,7 +836,7 @@ func main() uses /io/stdout:wo {
     backward("eos_layer_grad_bf16", true, true)
     backward("eos_rms_grad_f32", false, false)
     backward("eos_rms_grad_bf16", true, false)
-    let tiles: [9]u32 = [3, 4, 6, 8, 12, 16, 20, 24, 32]
+    let tiles: [10]u32 = [3, 4, 6, 8, 12, 16, 20, 24, 32, 48]
     for lanes in tiles {
         rms_tile(lanes)
     }

@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"fmt"
 	"math"
+	"strings"
 )
 
 //go:embed kuda_q4.ptx.gz
@@ -24,6 +25,7 @@ const (
 	kdRowsF32      = 6
 	kdRowsExpandQ8 = 9
 	kdRowsBias     = 10
+	kdRowsExpandQ4 = 11
 )
 
 // Match CUDA's choice of 8 or 32 columns per lane before quantizing KV.
@@ -156,23 +158,38 @@ func (d *FastDecoderCUDA) kudaProject(stream uintptr, x uint64, w fastDecoderWei
 
 // A small difference in the prefill reduction can cross a quantization
 // threshold on the first DP4A decode step. Match CUDA's pedantic FP32 GEMM
-// for these prompts only. Single-token, batched and Tensor Core projections
-// keep their packed kernels. The expander indexes bytes with 32 bits.
-func (d *FastDecoderCUDA) canExpandQ8(w fastDecoderWeightGPU, tokens int) bool {
-	return d.q8DP4AWeights && !d.prefillTQEnabled && len(d.activeLoRAs) == 0 && tokens > 1 &&
-		w.format == "q8" && w.groupSize == 64 && w.cols > 0 && w.cols%64 == 0 &&
+// for these prompts. For mixed weights, amortize unpacking over at least
+// 64 tokens. Tensor Core, independent batch and single-token paths stay packed.
+func (d *FastDecoderCUDA) canExpandPrefill(w fastDecoderWeightGPU, tokens int) bool {
+	precision := d.q8DP4AWeights && w.format == "q8"
+	mixed := d.mixedPrefill && tokens >= 64 && (w.format == "q4" || w.format == "q8")
+	return (precision || mixed) && !d.prefillTQEnabled && len(d.activeLoRAs) == 0 && tokens > 1 &&
+		w.groupSize == 64 && w.cols > 0 && w.cols%64 == 0 &&
 		w.rows > 0 && w.rows <= math.MaxInt32/w.cols && w.rows <= math.MaxInt32/tokens &&
 		w.dataPtr != 0 && w.scalesPtr != 0 && (w.dataPtr|w.scalesPtr)&3 == 0
 }
 
-func (d *FastDecoderCUDA) projectExpandedQ8(stream uintptr, x uint64, w fastDecoderWeightGPU, bias, out uint64, tokens int) error {
+func isCUDAOutOfMemory(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "cuMemAlloc: CUDA_ERROR_OUT_OF_MEMORY")
+}
+
+func (d *FastDecoderCUDA) projectExpandedPrefill(stream uintptr, x uint64, w fastDecoderWeightGPU, bias, out uint64, tokens int) error {
 	elems := w.rows * w.cols
 	if err := d.ensureDWScratch(max(elems, d.maxQuantLayerElems)); err != nil {
+		if d.mixedPrefill && isCUDAOutOfMemory(err) {
+			// If there is no room for an extra FP32 matrix, keep using
+			// packed rows for this decoder without retrying every layer.
+			d.mixedPrefill = false
+			return d.kudaProject(stream, x, w, bias, out, tokens)
+		}
 		return err
 	}
 	// Expansion counts packed words. The optional bias counts FP32 elements.
-	words := elems / 4
-	if err := d.launchKuda(stream, d.kudaRows, kdRowsExpandQ8, uint32((words+255)/256), 256, []fastTypedArg{
+	entry, words := kdRowsExpandQ8, elems/4
+	if w.format == "q4" {
+		entry, words = kdRowsExpandQ4, elems/8
+	}
+	if err := d.launchKuda(stream, d.kudaRows, entry, uint32((words+255)/256), 256, []fastTypedArg{
 		fastPtrArg(w.dataPtr), fastPtrArg(w.scalesPtr), fastPtrArg(d.dWScratch), fastIntArg(words),
 	}); err != nil {
 		return err

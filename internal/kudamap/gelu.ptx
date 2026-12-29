@@ -41,10 +41,11 @@
     add.rn.f32 %v1, %v1, %v2;
     mul.rn.f32 %v0, %v0, %v1;
     {
-    .reg .f32 %z, %r;
-    .reg .pred %tiny;
-    abs.f32 %z, %v0;
-    setp.le.f32 %tiny, %z, 0f39800000;
+    .reg .f32 %x, %z, %r, %p;
+    .reg .pred %small;
+    mov.f32 %x, %v0;
+    abs.f32 %z, %x;
+    setp.le.f32 %small, %z, 0f3e000000;
     mul.rn.f32 %z, %z, 0fc038aa3b;
     ex2.approx.f32 %z, %z;
     add.rn.f32 %r, %z, 0f3f800000;
@@ -52,7 +53,12 @@
     add.rn.f32 %z, %z, %z;
     neg.f32 %z, %z;
     fma.rn.f32 %r, %z, %r, 0f3f800000;
-    @!%tiny copysign.f32 %v0, %v0, %r;
+    copysign.f32 %r, %x, %r;
+    mul.rn.f32 %z, %x, %x;
+    fma.rn.f32 %p, %z, 0f3e088889, 0fbeaaaaab;
+    fma.rn.f32 %p, %z, %p, 0f3f800000;
+    mul.rn.f32 %p, %x, %p;
+    selp.f32 %v0, %p, %r, %small;
     }
     .reg .f32 %local1;
     mov.f32 %local1, %v0;
@@ -112,10 +118,11 @@
     add.rn.f32 %v1, %v1, %v2;
     mul.rn.f32 %v0, %v0, %v1;
     {
-    .reg .f32 %z, %r;
-    .reg .pred %tiny;
-    abs.f32 %z, %v0;
-    setp.le.f32 %tiny, %z, 0f39800000;
+    .reg .f32 %x, %z, %r, %p;
+    .reg .pred %small;
+    mov.f32 %x, %v0;
+    abs.f32 %z, %x;
+    setp.le.f32 %small, %z, 0f3e000000;
     mul.rn.f32 %z, %z, 0fc038aa3b;
     ex2.approx.f32 %z, %z;
     add.rn.f32 %r, %z, 0f3f800000;
@@ -123,7 +130,12 @@
     add.rn.f32 %z, %z, %z;
     neg.f32 %z, %z;
     fma.rn.f32 %r, %z, %r, 0f3f800000;
-    @!%tiny copysign.f32 %v0, %v0, %r;
+    copysign.f32 %r, %x, %r;
+    mul.rn.f32 %z, %x, %x;
+    fma.rn.f32 %p, %z, 0f3e088889, 0fbeaaaaab;
+    fma.rn.f32 %p, %z, %p, 0f3f800000;
+    mul.rn.f32 %p, %x, %p;
+    selp.f32 %v0, %p, %r, %small;
     }
     .reg .f32 %local1;
     mov.f32 %local1, %v0;
@@ -190,10 +202,11 @@
     add.rn.f32 %v1, %v1, %v2;
     mul.rn.f32 %v0, %v0, %v1;
     {
-    .reg .f32 %z, %r;
-    .reg .pred %tiny;
-    abs.f32 %z, %v0;
-    setp.le.f32 %tiny, %z, 0f39800000;
+    .reg .f32 %x, %z, %r, %p;
+    .reg .pred %small;
+    mov.f32 %x, %v0;
+    abs.f32 %z, %x;
+    setp.le.f32 %small, %z, 0f3e000000;
     mul.rn.f32 %z, %z, 0fc038aa3b;
     ex2.approx.f32 %z, %z;
     add.rn.f32 %r, %z, 0f3f800000;
@@ -201,7 +214,12 @@
     add.rn.f32 %z, %z, %z;
     neg.f32 %z, %z;
     fma.rn.f32 %r, %z, %r, 0f3f800000;
-    @!%tiny copysign.f32 %v0, %v0, %r;
+    copysign.f32 %r, %x, %r;
+    mul.rn.f32 %z, %x, %x;
+    fma.rn.f32 %p, %z, 0f3e088889, 0fbeaaaaab;
+    fma.rn.f32 %p, %z, %p, 0f3f800000;
+    mul.rn.f32 %p, %x, %p;
+    selp.f32 %v0, %p, %r, %small;
     }
     .reg .f32 %local1;
     mov.f32 %local1, %v0;
@@ -292,10 +310,11 @@
     add.rn.f32 %v1, %v1, %v2;
     mul.rn.f32 %v0, %v0, %v1;
     {
-    .reg .f32 %z, %r;
-    .reg .pred %tiny;
-    abs.f32 %z, %v0;
-    setp.le.f32 %tiny, %z, 0f39800000;
+    .reg .f32 %x, %z, %r, %p;
+    .reg .pred %small;
+    mov.f32 %x, %v0;
+    abs.f32 %z, %x;
+    setp.le.f32 %small, %z, 0f3e000000;
     mul.rn.f32 %z, %z, 0fc038aa3b;
     ex2.approx.f32 %z, %z;
     add.rn.f32 %r, %z, 0f3f800000;
@@ -303,7 +322,12 @@
     add.rn.f32 %z, %z, %z;
     neg.f32 %z, %z;
     fma.rn.f32 %r, %z, %r, 0f3f800000;
-    @!%tiny copysign.f32 %v0, %v0, %r;
+    copysign.f32 %r, %x, %r;
+    mul.rn.f32 %z, %x, %x;
+    fma.rn.f32 %p, %z, 0f3e088889, 0fbeaaaaab;
+    fma.rn.f32 %p, %z, %p, 0f3f800000;
+    mul.rn.f32 %p, %x, %p;
+    selp.f32 %v0, %p, %r, %small;
     }
     .reg .f32 %local1;
     mov.f32 %local1, %v0;
