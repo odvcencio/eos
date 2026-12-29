@@ -1,6 +1,9 @@
 package metal
 
-import _ "embed"
+import (
+	_ "embed"
+	"strings"
+)
 
 //go:embed muse_glimmer.metal
 var museGlimmerMetalSource string
@@ -8,8 +11,11 @@ var museGlimmerMetalSource string
 //go:embed kuda_glimmer.metal
 var kudaGlimmerSource string
 
-// KudaGlimmerMetalSource adds the row fusion kernel to the stock library.
-func KudaGlimmerMetalSource() string { return museGlimmerMetalSource + "\n" + kudaGlimmerSource }
+// KudaGlimmerMetalSource inserts the generated functions after the shared
+// reduction primitive and before the first Metal kernel that calls them.
+func KudaGlimmerMetalSource() string {
+	return strings.Replace(museGlimmerMetalSource, "// EOS_KUDA_GLIMMER", kudaGlimmerSource, 1)
+}
 
 func MuseGlimmerMetalSource() string { return museGlimmerMetalSource }
 

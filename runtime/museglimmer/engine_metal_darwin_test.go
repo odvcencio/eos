@@ -1774,7 +1774,7 @@ func TestMetalPagedVsContiguousBenchCtx4096(t *testing.T) {
 		}
 		slots := []int{0, 1, 2, 3}
 		positions := []int{4095, 4095, 4095, 4095}
-		cMs, pMs, maxErr, err := e.benchPagedVsContigSplitAttn(slots, positions, 32, 5, 25, 42)
+		cMs, pMs, maxErr, err := e.benchPagedVsContigSplitAttn(slots, positions, 32, 5, 25, 42, false)
 		_ = e.Close()
 		if err != nil {
 			t.Fatalf("benchPagedVsContigSplitAttn(bits=%d): %v", kvBits, err)

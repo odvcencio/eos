@@ -87,3 +87,18 @@ func TestMuseGlimmerMetalBatchBindings(t *testing.T) {
 		})
 	}
 }
+
+func TestKudaGlimmerMetalModule(t *testing.T) {
+	stock, kd := MuseGlimmerMetalSource(), KudaGlimmerMetalSource()
+	for _, def := range []string{"#define KD_GLIMMER_NVFP4", "#define KD_GLIMMER_ATTENTION", "kernel void kd_glimmer_norm_pair("} {
+		if strings.Contains(stock, def) || strings.Count(kd, def) != 1 {
+			t.Errorf("unexpected module selection for %s", def)
+		}
+	}
+	for _, name := range []string{"kd_glimmer_project", "kd_glimmer_swiglu", "kd_glimmer_attend"} {
+		def, use := strings.Index(kd, "void "+name+"("), strings.Index(kd, name+"<")
+		if def < 0 || use < def {
+			t.Errorf("missing or misplaced implementation for %s", name)
+		}
+	}
+}

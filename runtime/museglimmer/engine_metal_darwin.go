@@ -62,6 +62,7 @@ typedef struct {
     void *pRMSNormBatch;
     void *pPostAddBatch;
     void *pKudaNormPair;
+    int kudaDecode;
     void *pGEMMB8;
     void *pQKVGateB8;
     void *pGateUpSwiGLUB8;
@@ -422,6 +423,9 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
         }
 
         if (hidden == 6656 && [lib.functionNames containsObject:@"kd_glimmer_norm_pair"]) {
+            // The same generated module selects the packed projections and
+            // attention helpers at library compile time, independently of norm dispatch.
+            e->kudaDecode = 1;
             void *pipeline = gm_make_pso(dev, lib, "kd_glimmer_norm_pair", err);
             if (!pipeline) { gm_destroy(e); return NULL; }
             id<MTLComputePipelineState> pair = (__bridge id<MTLComputePipelineState>)pipeline;
@@ -1791,8 +1795,17 @@ static int gm_step_slots_mixed_impl(EosGlimmerMetalEngine *e, const int *slots, 
                 int act = sLen < cap ? sLen : cap;
                 if (act > maxActiveLen) maxActiveLen = act;
             }
-            const int useSplitK = (B <= gmMaxVerify && maxActiveLen >= e->slotSplitMinLen && e->slotSplits > 1);
-            const int splits = e->slotSplits > 32 ? 32 : e->slotSplits;
+            // Kuda walks contiguous spans. On a 32-head M4 Pro, eight
+            // partitions pay off earlier for a few slots. More slots already
+            // supply parallelism, so avoid the merge on short contexts.
+            int minLen = e->slotSplitMinLen;
+            int parts = e->slotSplits;
+            if (e->kudaDecode && nQ == 32 && nKV == 2 && B <= 8 && parts == 32) {
+                minLen = B <= 4 ? 64 : (l->isQ4KV ? 256 : 128);
+                parts = maxActiveLen < 320 || (B > 4 && maxActiveLen < 1024) ? 8 : 16;
+            }
+            const int useSplitK = B <= gmMaxVerify && maxActiveLen >= minLen && parts > 1;
+            const int splits = parts > 32 ? 32 : parts;
             const int usePaged = (e->usePagedKV && !l->isSliding && e->dBlockTable != NULL && e->maxBlocksPerSlot > 0);
             const int maxBPS = e->maxBlocksPerSlot;
             if (l->isQ4KV) {
@@ -4495,6 +4508,8 @@ func OpenMetalEngineWithOptions(modelDir string, opts SM120Options) (*MetalEngin
 	}
 	e.stats = GenerateStats{
 		KudaNormPair:  e.eng.pKudaNormPair != nil,
+		KudaNVFP4:     e.eng.kudaDecode != 0 && e.eng.useTuned != 0,
+		KudaAttention: e.eng.kudaDecode != 0,
 		FullKVBits:    fullKVBits,
 		MaxFullSlots:  maxFull,
 		MaxBatchSlots: maxBatch,
@@ -4555,6 +4570,11 @@ func (e *MetalEngine) GenerateSlidingCap() int {
 }
 
 func (e *MetalEngine) clearSlotsLocked() {
+	// Single-sequence kernels write the same storage linearly. A previous
+	// radix prefix must never be reused after those pages are overwritten.
+	if e.radixKV != nil && e.radixKV.invalidatePages() {
+		e.uploadBlockTableLocked()
+	}
 	for i := range e.slotSeqLens {
 		e.slotSeqLens[i] = 0
 		if e.dflashGPU != nil && e.msDFlashReady && i < e.dflashGPU.MaxSlots() {
@@ -6369,6 +6389,10 @@ func newSyntheticMetalEngine(numLayers, hidden, inter, nQ, nKV, headDim, vocab i
 }
 
 // The synthetic parity tests inspect this view before the next submission.
+func (e *MetalEngine) batchAttention(rows int) []float32 {
+	return unsafe.Slice((*float32)(C.gm_contents(e.eng.dBAttn)), rows*int(e.eng.qDim))
+}
+
 func (e *MetalEngine) batchResidual(rows int) []float32 {
 	return unsafe.Slice((*float32)(C.gm_contents(e.eng.dBX)), rows*int(e.eng.hidden))
 }
@@ -6683,7 +6707,7 @@ func (e *MetalEngine) checkFA2Parity(basePos, B, isSliding, slotIdx int, seed in
 	return float32(maxErr), nil
 }
 
-func (e *MetalEngine) benchPagedVsContigSplitAttn(slots, positions []int, splits, warmup, iters int, seed int64) (contigMs, pagedMs float64, maxErr float32, err error) {
+func (e *MetalEngine) benchPagedVsContigSplitAttn(slots, positions []int, splits, warmup, iters int, seed int64, remap bool) (contigMs, pagedMs float64, maxErr float32, err error) {
 	B := len(slots)
 	nQ := int(e.eng.nQ)
 	nKV := int(e.eng.nKV)
@@ -6693,7 +6717,6 @@ func (e *MetalEngine) benchPagedVsContigSplitAttn(slots, positions []int, splits
 	gBuf := unsafe.Slice((*float32)(C.gm_contents(e.eng.dBOutGate)), metalMaxPrefill*nQ*hd)
 	kBuf := unsafe.Slice((*float32)(C.gm_contents(e.eng.dBOutK)), metalMaxPrefill*nKV*hd)
 	vBuf := unsafe.Slice((*float32)(C.gm_contents(e.eng.dBOutV)), metalMaxPrefill*nKV*hd)
-	slotCapFull := int(e.eng.slotCapFull)
 	maxBPS := int(e.eng.maxBlocksPerSlot)
 	// Map each slot identically to contiguous layout so we can compare kernel latency apples-to-apples.
 	bt := unsafe.Slice((*int32)(C.gm_contents(e.eng.dBlockTable)), int(e.eng.maxBatchSlots)*maxBPS)
@@ -6702,7 +6725,6 @@ func (e *MetalEngine) benchPagedVsContigSplitAttn(slots, positions []int, splits
 			bt[s*maxBPS+b] = int32(s*maxBPS + b)
 		}
 	}
-	_ = slotCapFull
 	for b := range B {
 		total := positions[b] + 1
 		for off := 0; off < total; off += metalMaxPrefill {
@@ -6736,6 +6758,23 @@ func (e *MetalEngine) benchPagedVsContigSplitAttn(slots, positions []int, splits
 	var cerr *C.char
 	if C.gm_bench_slot_attn_mode(e.eng, &cSlots[0], &cPos[0], C.int(B), C.int(splits), 1, 0, C.int(warmup), C.int(iters), &cContig, (*C.float)(&ref[0]), &cerr) != 0 {
 		return 0, 0, 0, takeCErr(cerr)
+	}
+	// Permute the first and final (possibly partial) page through a spare
+	// physical block. A kernel that assumes an identity table now sees
+	// different keys and values. Keep the timed reference contiguous.
+	if remap {
+		first := slots[0] * maxBPS
+		last := first + positions[0]/PagedKVBlockSize
+		spare := first + maxBPS - 1
+		if last <= first || last >= spare || spare >= len(bt) {
+			return 0, 0, 0, fmt.Errorf("paged fixture needs two active pages and a spare")
+		}
+		for _, pair := range [][2]int{{first, spare}, {last, first}, {spare, last}} {
+			if C.gm_copy_kv_block(e.eng, C.int(pair[1]), C.int(pair[0]), &cerr) != 0 {
+				return 0, 0, 0, takeCErr(cerr)
+			}
+		}
+		bt[first], bt[last] = bt[last], bt[first]
 	}
 	if C.gm_bench_slot_attn_mode(e.eng, &cSlots[0], &cPos[0], C.int(B), C.int(splits), 1, 1, C.int(warmup), C.int(iters), &cPaged, (*C.float)(&got[0]), &cerr) != 0 {
 		return 0, 0, 0, takeCErr(cerr)
