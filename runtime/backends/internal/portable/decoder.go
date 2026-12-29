@@ -18,6 +18,8 @@ const (
 	opAdd
 	opSwiGLU
 	opSoftcap
+	opNormKV
+	opFusedAttention
 )
 
 const (
@@ -34,18 +36,19 @@ type layer struct {
 }
 
 type decoder struct {
-	mu           sync.Mutex
-	device       Device
-	cfg          backend.FastDecoderConfig
-	embed, head  matrix
-	embedWeights Buffer
-	headWeights  Buffer
-	finalNorm    uint32
-	normWeights  Buffer
-	layers       []layer
-	layerOrder   []int
-	caches       map[*cache]struct{}
-	stats        backend.PortableDecoderStats
+	mu             sync.Mutex
+	device         Device
+	fusedAttention bool
+	cfg            backend.FastDecoderConfig
+	embed, head    matrix
+	embedWeights   Buffer
+	headWeights    Buffer
+	finalNorm      uint32
+	normWeights    Buffer
+	layers         []layer
+	layerOrder     []int
+	caches         map[*cache]struct{}
+	stats          backend.PortableDecoderStats
 }
 
 type scratch struct {
@@ -67,6 +70,9 @@ type cache struct {
 // New takes ownership of device, including when model loading fails.
 func New(device Device, cfg backend.FastDecoderConfig, embed backend.FastDecoderLinearWeight, layers []backend.FastDecoderLayerWeights, norm []float32, head backend.FastDecoderLinearWeight) (backend.PortableDecoder, error) {
 	d := &decoder{device: device, cfg: cfg, caches: make(map[*cache]struct{})}
+	if fused, ok := device.(FusedAttentionDevice); ok {
+		d.fusedAttention = fused.SupportsFusedAttention(cfg.HeadDim)
+	}
 	if err := d.load(embed, layers, norm, head); err != nil {
 		d.Close()
 		return nil, err
@@ -195,7 +201,11 @@ func (d *decoder) NewCache(capacity int) (backend.PortableDecoderCache, error) {
 	q, kv := cfg.NumAttentionHeads*cfg.HeadDim, cfg.NumKeyValueHeads*cfg.HeadDim
 	uintCapacity := uint64(capacity)
 	kvSize := uint64(kv) * uintCapacity * 2 * 4
-	scratchSize := 4 * (3*uint64(cfg.HiddenSize) + 2*uint64(q) + 2*uint64(kv) + 2*uint64(cfg.IntermediateSize) + uint64(cfg.NumAttentionHeads)*uintCapacity + uint64(cfg.VocabSize))
+	var scoreWords uint64
+	if !d.fusedAttention {
+		scoreWords = uint64(cfg.NumAttentionHeads) * uintCapacity
+	}
+	scratchSize := 4 * (3*uint64(cfg.HiddenSize) + 2*uint64(q) + 2*uint64(kv) + 2*uint64(cfg.IntermediateSize) + scoreWords + uint64(cfg.VocabSize))
 	if kvSize > math.MaxInt32 || scratchSize > math.MaxInt32 {
 		return nil, fmt.Errorf("portable decoder scratch or KV buffer exceeds 2 GiB")
 	}
@@ -208,7 +218,7 @@ func (d *decoder) NewCache(capacity int) (backend.PortableDecoderCache, error) {
 	c.scratch = scratch{
 		x: alloc(cfg.HiddenSize), norm: alloc(cfg.HiddenSize), q: alloc(q), k: alloc(kv), v: alloc(kv), attn: alloc(q),
 		residual: alloc(cfg.HiddenSize), gate: alloc(cfg.IntermediateSize), up: alloc(cfg.IntermediateSize),
-		scores: alloc(cfg.NumAttentionHeads * capacity), logits: alloc(cfg.VocabSize),
+		scores: alloc(int(scoreWords)), logits: alloc(cfg.VocabSize),
 	}
 	var err error
 	c.scratchBuf, err = d.device.Allocate(int(scratchSize))

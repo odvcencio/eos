@@ -43,9 +43,19 @@ func (d *decoder) tokenCommands(cmds []Dispatch, c *cache, token int32, position
 		cmds = l.q.linear(cmds, set, s.norm, s.q)
 		cmds = l.k.linear(cmds, set, s.norm, s.k)
 		cmds = l.v.linear(cmds, set, s.norm, s.v)
-		cmds = d.norm(cmds, set, s.q, s.q, headDim, qHeads, l.qNorm, l.invFreq, uint32(position))
-		cmds = d.norm(cmds, set, s.k, s.k, headDim, kvHeads, l.kNorm, l.invFreq, uint32(position))
-		cmds = elementwise(cmds, set, Params{Op: opStoreKV, Src: s.k, Dst: s.v, Width: kvDim, A: uint32(position), B: stride})
+		if d.fusedAttention {
+			// Each Q head rotates in place. K heads write rotated keys and
+			// the matching V row directly into separate cache planes.
+			cmds = emit(cmds, set, qHeads+kvHeads, 1, Params{
+				Op: opNormKV, Src: s.q, Dst: s.k, Width: headDim,
+				Weights: l.qNorm, Scales: l.kNorm, A: uint32(position), B: l.invFreq,
+				C: math.Float32bits(d.cfg.RMSNormEps), D: qHeads, E: kvHeads, F: stride, G: s.v,
+			})
+		} else {
+			cmds = d.norm(cmds, set, s.q, s.q, headDim, qHeads, l.qNorm, l.invFreq, uint32(position))
+			cmds = d.norm(cmds, set, s.k, s.k, headDim, kvHeads, l.kNorm, l.invFreq, uint32(position))
+			cmds = elementwise(cmds, set, Params{Op: opStoreKV, Src: s.k, Dst: s.v, Width: kvDim, A: uint32(position), B: stride})
+		}
 
 		count := position + 1
 		window, globalStride := d.cfg.SlidingWindowSize, d.cfg.GlobalLayerStride
@@ -54,9 +64,14 @@ func (d *decoder) tokenCommands(cmds []Dispatch, c *cache, token int32, position
 		}
 		attention := Params{Op: opScores, Src: s.q, Dst: s.scores, Width: headDim, A: qHeads / kvHeads, B: kvDim,
 			C: uint32(count), D: stride, E: uint32(position + 1 - count), F: stride}
-		cmds = emit(cmds, set, uint32(count), qHeads, attention)
-		attention.Op, attention.Src, attention.Dst = opAttention, s.scores, s.attn
-		cmds = emit(cmds, set, qHeads, 1, attention)
+		if d.fusedAttention {
+			attention.Op, attention.Dst = opFusedAttention, s.attn
+			cmds = emit(cmds, set, qHeads, 1, attention)
+		} else {
+			cmds = emit(cmds, set, uint32(count), qHeads, attention)
+			attention.Op, attention.Src, attention.Dst = opAttention, s.scores, s.attn
+			cmds = emit(cmds, set, qHeads, 1, attention)
+		}
 		cmds = l.o.linear(cmds, set, s.attn, s.residual)
 		cmds = elementwise(cmds, set, Params{Op: opAdd, Src: s.residual, Dst: s.x, Width: hidden})
 
