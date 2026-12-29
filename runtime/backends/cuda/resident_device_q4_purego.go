@@ -23,11 +23,22 @@ func (m *ResidentExperts) initDeviceQ4Cache() error {
 	r, p := m.r, m.paged
 	capacity := r.stats.CacheSlots
 	if r.kudaSumModule == 0 || capacity > 8192 || len(m.banks) > 65535 || m.numExperts > 256 {
+		if p.segmented {
+			return fmt.Errorf("segmented Q4 eviction requires a Kuda device directory (up to 8192 slots, 65535 layers and 256 experts)")
+		}
 		return nil
+	}
+	plan, words := "kd_q4_page_plan", 2*capacity+1
+	if p.segmented {
+		if capacity <= 512 {
+			return fmt.Errorf("segmented Q4 eviction requires more than 512 slots for a protected list")
+		}
+		plan = "kd_q4_segmented_page_plan"
+		words++ // Protected head and count follow the ordinary link and tag arrays.
 	}
 	d := &deviceQ4Cache{capacity: capacity, maxTokens: min(p.block, min(512, capacity)/r.topK)}
 	for _, k := range []prefillKernel{
-		{"kd_q4_page_plan", &d.plan},
+		{plan, &d.plan},
 		{"kd_expert_q4_batch", &d.project},
 		{"kd_expert_sum4_batch", &d.sum},
 		{"kd_router_bf16_2048", &r.cache.router2048},
@@ -40,7 +51,7 @@ func (m *ResidentExperts) initDeviceQ4Cache() error {
 	maxRoutes := d.maxTokens * r.topK
 	d.fills = make([]uint32, maxRoutes)
 	if err := r.allocatePrefillBuffers(
-		prefillBuffer{&d.state, 2*capacity + 1},
+		prefillBuffer{&d.state, words},
 		prefillBuffer{&d.slots, maxRoutes},
 		prefillBuffer{&d.requests, maxRoutes + 1},
 		prefillBuffer{&d.hostIDs, p.block * r.topK},
@@ -48,6 +59,7 @@ func (m *ResidentExperts) initDeviceQ4Cache() error {
 	); err != nil {
 		return err
 	}
+	r.stats.KudaQ4Segmented = p.segmented
 	p.device = d
 	return nil
 }

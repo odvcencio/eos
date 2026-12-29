@@ -39,6 +39,7 @@ type RoutedQ4Stats struct {
 	KudaQ4GroupPlans     uint64 `json:"kuda_q4_group_plans,omitempty"`
 	KudaQ4GroupFills     uint64 `json:"kuda_q4_group_fills,omitempty"`
 	KudaQ4DecodeFills    uint64 `json:"kuda_q4_decode_fills,omitempty"`
+	KudaQ4Segmented      bool   `json:"kuda_q4_segmented,omitempty"`
 	KudaQ4Plans          uint64 `json:"kuda_q4_plans,omitempty"`
 	KudaQ4PlanRoutes     uint64 `json:"kuda_q4_plan_routes,omitempty"`
 	KudaQ4BatchTokens    uint64 `json:"kuda_q4_batch_tokens,omitempty"`

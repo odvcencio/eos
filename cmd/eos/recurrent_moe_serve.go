@@ -42,6 +42,7 @@ type recurrentMoEPrefillConfig struct {
 	expertUVALayers                                                int
 	expertUVABanks                                                 int
 	q4CacheBytes                                                   int64
+	q4CachePolicy                                                  string
 }
 
 func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.OpenOptions, alias, format, storage, denseName, head string, device, limit, normBytes int,
@@ -261,7 +262,7 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		if err != nil {
 			return eos.RecurrentMoEServerModel{}, err
 		}
-		resident, err := cuda.NewPagedQ4Experts(ctx, device, cfg.HiddenSize, cfg.ExpertWidth, cfg.ExpertsPerToken, cfg.NumLayers, cfg.NumExperts, read, prefill.q4CacheBytes, prefill.block)
+		resident, err := cuda.NewPagedQ4ExpertsWithPolicy(ctx, device, cfg.HiddenSize, cfg.ExpertWidth, cfg.ExpertsPerToken, cfg.NumLayers, cfg.NumExperts, read, prefill.q4CacheBytes, prefill.block, prefill.q4CachePolicy)
 		if err != nil {
 			return eos.RecurrentMoEServerModel{}, err
 		}

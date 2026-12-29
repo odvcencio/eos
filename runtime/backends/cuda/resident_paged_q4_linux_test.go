@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -533,5 +534,89 @@ func TestKudaQ4PagerMappedCUDA(t *testing.T) {
 	s := m.Stats()
 	if s.KudaQ4DecodePlans != 6 || s.KudaQ4DecodeFills != 4 || s.CacheMisses != 28 || s.CacheHits != 20 || s.CacheEvictions != 12 || s.ExpertBytesUploaded != 28*uint64(gate+down) {
 		t.Fatalf("plans=%d fills=%d hits=%d misses=%d evictions=%d", s.KudaQ4DecodePlans, s.KudaQ4DecodeFills, s.CacheHits, s.CacheMisses, s.CacheEvictions)
+	}
+}
+
+func TestKudaQ4PagedPolicy(t *testing.T) {
+	if _, err := NewPagedQ4ExpertsWithPolicy(context.Background(), 0, 128, 128, 8, 1, 256, nil, 1024, 8, "bogus"); err == nil || !strings.Contains(err.Error(), "unknown Q4 cache policy") {
+		t.Fatalf("invalid policy: %v", err)
+	}
+	for _, tc := range []struct {
+		module uintptr
+		slots  int
+	}{
+		{0, 1024}, {1, 512}, {1, 8193},
+	} {
+		r := &RoutedQ4{kudaSumModule: tc.module}
+		r.stats.CacheSlots = tc.slots
+		m := &ResidentExperts{r: r, paged: &pagedQ4{segmented: true}}
+		if err := m.initDeviceQ4Cache(); err == nil || m.paged.device != nil || r.stats.KudaQ4Segmented {
+			t.Fatalf("unsupported directory accepted: %+v, %v", tc, err)
+		}
+	}
+}
+
+// A 520-slot cache protects exactly eight reused pages. Scan enough other
+// experts to evict all eight under LRU, then promote a second set and
+// verify the old protected set can be reclaimed.
+func TestKudaQ4PagedSegmentedCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("requires CUDA")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	const h, w, top, experts = 128, 128, 8, 256
+	pack := backend.ExpertQ4
+	g, d := pack.MatrixBytes(w*2, h), pack.MatrixBytes(h, w)
+	bank := hotTestReader(pack, h, w, experts)
+	a, _ := bank(0, false)
+	b, _ := bank(0, true)
+	read := func(layer, id int) (backend.Q4ExpertPage, error) {
+		return backend.Q4ExpertPage{GateUp: a[id*g : (id+1)*g], Down: b[id*d : (id+1)*d]}, nil
+	}
+	m, err := NewPagedQ4ExpertsWithPolicy(context.Background(), 0, h, w, top, 4, experts, read, int64(520*(g+d)), 32, "segmented")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if !m.Stats().KudaQ4Segmented {
+		t.Fatal("segmented directory is inactive")
+	}
+	run := func(layer, start, count, want int) []float32 {
+		t.Helper()
+		routes := make([]backend.ExpertRoute, count*top)
+		for i := range routes {
+			routes[i] = backend.ExpertRoute{Expert: start + i, Weight: .125}
+		}
+		dst := make([]float32, count*h)
+		x := kudaValues(len(dst), 19)
+		before := m.Stats().CacheMisses
+		var err error
+		if count == 1 {
+			err = m.ForwardResident(layer, dst, x, routes)
+		} else {
+			err = m.ForwardResidentBlock(layer, dst, x, routes)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := m.Stats().CacheMisses - before; got != uint64(want) {
+			t.Fatalf("layer %d first %d got %d misses, want %d", layer, start, got, want)
+		}
+		return dst
+	}
+	first := run(0, 0, 1, 8)
+	run(0, 0, 1, 0)
+	run(1, 0, 32, 256)
+	run(2, 0, 32, 256)
+	run(3, 0, 1, 8)
+	if !slices.Equal(first, run(0, 0, 1, 0)) {
+		t.Fatal("protected output changed")
+	}
+	run(3, 0, 1, 0)
+	run(1, 0, 32, 256)
+	run(2, 0, 32, 256)
+	run(3, 0, 1, 0)
+	if !slices.Equal(first, run(0, 0, 1, 8)) {
+		t.Fatal("reloaded output changed")
 	}
 }

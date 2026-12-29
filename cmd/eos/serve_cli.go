@@ -163,6 +163,7 @@ func runServe(args []string) error {
 	recurrentMoEEmbeddingCache := fs.Int("recurrent-moe-embedding-cache-mib", 0, "host MiB for immutable RecurrentMoE token and PLE embedding rows")
 	recurrentMoEDevice := fs.Int("recurrent-moe-device", 0, "CUDA device ordinal for RecurrentMoE experts")
 	recurrentMoENorm := fs.Int("recurrent-moe-tq3-norm-bytes", 0, "TQ3 norm storage: 0 chooses by free VRAM, 1 uses 8-bit log norms, 4 uses FP32")
+	recurrentMoEQ4Policy := fs.String("recurrent-moe-q4-cache-policy", "lru", "Q4 expert eviction: lru or segmented (Kuda, more than 512 slots)")
 	recurrentMoEQ4Cache := fs.Int64("recurrent-moe-q4-cache-mib", 0, "CUDA MiB for paging Q4 experts from disk with the resident profile (0 disables paging)")
 	recurrentMoEExpertUVALayers := fs.Int("recurrent-moe-expert-uva-layers", -1, "CUDA routed expert layers to place in pinned-host UVA zero-copy memory (-1 = auto when free VRAM headroom < 3.875 GiB, 0 = all VRAM, N = last N layers)")
 	recurrentMoEExpertUVABanks := fs.Int("recurrent-moe-expert-uva-banks", 0, "CUDA routed expert banks to spill down-first into pinned-host UVA memory. Compact TQ3 uses 98 MiB per down bank and 196 MiB per gate/up bank. Set 0 to use --recurrent-moe-expert-uva-layers.")
@@ -555,6 +556,13 @@ func runServe(args []string) error {
 	if *recurrentMoEQ4Cache < 0 || *recurrentMoEQ4Cache > math.MaxInt64>>20 || (*recurrentMoEQ4Cache != 0 && *recurrentMoECache == "") {
 		return fmt.Errorf("--recurrent-moe-q4-cache-mib requires a checkpoint and a valid nonnegative MiB budget")
 	}
+	q4Policy := strings.ToLower(strings.TrimSpace(*recurrentMoEQ4Policy))
+	if q4Policy != "lru" && q4Policy != "segmented" {
+		return fmt.Errorf("--recurrent-moe-q4-cache-policy must be lru or segmented")
+	}
+	if q4Policy == "segmented" && !pagedQ4 {
+		return fmt.Errorf("segmented eviction requires a positive --recurrent-moe-q4-cache-mib")
+	}
 	if pagedQ4 && *recurrentMoEMaxBatch == 0 {
 		// Concurrent sessions each need private KV and recurrent state.
 		*recurrentMoEMaxBatch = 1
@@ -816,7 +824,8 @@ func runServe(args []string) error {
 				dflashBlock: *recurrentMoEDFlashBlock, dflashAdaptive: strings.ToLower(strings.TrimSpace(*recurrentMoEDFlashAdaptive)),
 				dflashVocabLimit: *recurrentMoEDFlashVocabLimit, dflashTree: dfTreeMode, dflashPromptLookup: *recurrentMoEDFlashPromptLookup, batchDFlash: *recurrentMoEBatchDFlash,
 				hostOnly: recurrentMoEHostOnly, gpuBackend: recurrentMoEBackend, profile: recurrentMoEProfileMode, pleWorkers: *recurrentMoEPLEWorkers,
-				q4CacheBytes: *recurrentMoEQ4Cache << 20, embeddingCacheBytes: *recurrentMoEEmbeddingCache << 20, expertUVALayers: *recurrentMoEExpertUVALayers, expertUVABanks: *recurrentMoEExpertUVABanks})
+				q4CacheBytes: *recurrentMoEQ4Cache << 20, q4CachePolicy: q4Policy,
+				embeddingCacheBytes: *recurrentMoEEmbeddingCache << 20, expertUVALayers: *recurrentMoEExpertUVALayers, expertUVABanks: *recurrentMoEExpertUVABanks})
 		if err != nil {
 			closeOpened()
 			return err
