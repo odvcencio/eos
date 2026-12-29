@@ -226,3 +226,318 @@
             pos = Paged ? pos + span : 0u;
         }
     }
+#define KD_GLIMMER_MMA 1
+struct KdGlimmerMatrix {
+    device const uchar *codes;
+    device const uchar *scales;
+    float scale;
+};
+
+template <uint K, uint Rows, uint Split>
+inline void kd_glimmer_weights(KdGlimmerMatrix w, threadgroup half *tile,
+        threadgroup const half2 *lut, uint first, uint rows, uint cols,
+        uint base, uint tid) {
+    // Load two adjacent blocks per lane when staging 64 rows on 128 threads.
+    constexpr uint blocks = K == 64 && Rows == 16 && Split == 1 ? 2 : 1;
+    static_assert(4 * Rows * K <= 128 * Split * 16 * blocks, "weight loader coverage");
+    constexpr uint span = 16 * blocks;
+    if (tid < 4 * Rows * (K / span)) {
+        uint localRow = tid / (K / span);
+        uint r = min(first + localRow, rows - 1);
+        uint k = base + tid % (K / span) * span;
+        ulong g = (ulong(r) * cols + k) >> 4;
+        threadgroup half *dst = tile + tid * span;
+        if (blocks == 2) {
+            uint4 p = *reinterpret_cast<device const uint4 *>(w.codes + g * 8);
+            ushort s = *reinterpret_cast<device const ushort *>(w.scales + g);
+            kd_glimmer_stage(dst, p.xy, kd_glimmer_scale(uchar(s)), lut);
+            kd_glimmer_stage(dst + 16, p.zw, kd_glimmer_scale(uchar(s >> 8)), lut);
+        } else {
+            uint2 p = *reinterpret_cast<device const uint2 *>(w.codes + g * 8);
+            kd_glimmer_stage(dst, p, kd_glimmer_scale(w.scales[g]), lut);
+        }
+    }
+}
+
+// Four row bands, one or two token panels, Tiles 8-token fragments
+// per panel. All threads participate even on partial prompt tiles.
+template <uint K, uint Rows, uint Tiles, uint Split, bool Paired, bool Argmax>
+inline void kd_glimmer_mma(KdGlimmerMatrix w, KdGlimmerMatrix up,
+        device const half *x, device float *out, device half *outH, int writeH,
+        uint first, uint rows, uint cols, uint batch, threadgroup const half2 *lut,
+        threadgroup half *a, threadgroup half *u, threadgroup half *b,
+        uint sg, uint lane, uint tid) {
+    constexpr uint M = Rows / 8;
+    constexpr uint count = Tiles * 8;
+    static_assert(K == 32 || K == 64, "packed tile depth");
+    static_assert(!Argmax || (Tiles == 1 && !Paired && Split == 1), "argmax layout");
+    uint band = (sg / Split) * Rows, panel = (sg % Split) * count;
+    simdgroup_float8x8 acc[M][Tiles], second[M][Tiles];
+    for (uint i = 0; i < M; ++i) {
+        for (uint j = 0; j < Tiles; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            if (Paired) second[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    for (uint base = 0; base < cols; base += K) {
+        #pragma unroll
+        for (uint z = tid; z < count * Split * K / 4; z += 128 * Split) {
+            uint t = z / (K / 4), k = z % (K / 4) * 4;
+            half4 v = t < batch
+                ? *reinterpret_cast<device const half4 *>(x + ulong(t) * cols + base + k)
+                : half4(0.0h);
+            *reinterpret_cast<threadgroup half4 *>(b + z * 4) = v;
+        }
+        kd_glimmer_weights<K, Rows, Split>(w, a, lut, first, rows, cols, base, tid);
+        if (Paired) kd_glimmer_weights<K, Rows, Split>(up, u, lut, first, rows, cols, base, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < K; k += 8) {
+            simdgroup_half8x8 ma[M], mu[M];
+            for (uint i = 0; i < M; ++i) {
+                uint off = (band + 8 * i) * K + k;
+                simdgroup_load(ma[i], a + off, K);
+                if (Paired) simdgroup_load(mu[i], u + off, K);
+            }
+            for (uint j = 0; j < Tiles; ++j) {
+                simdgroup_half8x8 mb;
+                simdgroup_load(mb, b + (panel + 8 * j) * K + k, K, 0, true);
+                for (uint i = 0; i < M; ++i) {
+                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb, acc[i][j]);
+                    if (Paired) simdgroup_multiply_accumulate(second[i][j], mu[i], mb, second[i][j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Reuse the weight tile only after the final group barrier. Argmax
+    // reads the unscaled 16 by 8 result in place instead of writing logits.
+    uint scratch = sg * (Rows * K / (2 * Split));
+    threadgroup float *v = reinterpret_cast<threadgroup float *>(a) + scratch;
+    threadgroup float *uv = reinterpret_cast<threadgroup float *>(u) + scratch;
+    for (uint j = 0; j < Tiles; ++j) {
+        for (uint i = 0; i < M; ++i) {
+            simdgroup_store(acc[i][j], v + i * 64, 8);
+            if (Paired) simdgroup_store(second[i][j], uv + i * 64, 8);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (Argmax) return;
+        for (uint i = lane; i < Rows * 8; i += 32) {
+            uint row = first + band + i / 8, token = panel + j * 8 + i % 8;
+            if (row < rows && token < batch) {
+                ulong idx = ulong(token) * rows + row;
+                if (Paired) {
+                    // Scale both branches before SiLU. Reassociation can change half outputs.
+                    float gv = v[i] * w.scale, uvScaled = uv[i] * up.scale;
+                    float y = (gv / (1.0f + exp(-gv))) * uvScaled;
+                    out[idx] = y;
+                    if (writeH != 0) outH[idx] = half(y);
+                } else {
+                    out[idx] = v[i] * w.scale;
+                }
+            }
+        }
+        if (j + 1 < Tiles) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+template <uint K, uint Rows, bool Paired>
+inline void kd_glimmer_panel(KdGlimmerMatrix w, KdGlimmerMatrix up,
+        device const half *x, device float *out, device half *outH, int writeH,
+        uint first, uint rows, uint cols, uint batch, threadgroup const half2 *lut,
+        threadgroup half *a, threadgroup half *u, threadgroup half *b,
+        uint sg, uint lane, uint tid) {
+    if (batch <= 8u) {
+        kd_glimmer_mma<K, Rows, 1, 1, Paired, false>(w, up, x, out, outH, writeH,
+            first, rows, cols, batch, lut, a, u, b, sg, lane, tid);
+        return;
+    }
+    if (batch <= 16u) {
+        kd_glimmer_mma<K, Rows, 2, 1, Paired, false>(w, up, x, out, outH, writeH,
+            first, rows, cols, batch, lut, a, u, b, sg, lane, tid);
+        return;
+    }
+    if (batch <= 24u) {
+        kd_glimmer_mma<K, Rows, 3, 1, Paired, false>(w, up, x, out, outH, writeH,
+            first, rows, cols, batch, lut, a, u, b, sg, lane, tid);
+        return;
+    }
+    if (batch <= 32u) {
+        kd_glimmer_mma<K, Rows, 4, 1, Paired, false>(w, up, x, out, outH, writeH,
+            first, rows, cols, batch, lut, a, u, b, sg, lane, tid);
+        return;
+    }
+    if (Rows != 8) return; // Only the 32-row SwiGLU tile spans 64 tokens.
+    if (batch <= 40u) {
+        kd_glimmer_mma<K, Rows, 5, 1, Paired, false>(w, up, x, out, outH, writeH,
+            first, rows, cols, batch, lut, a, u, b, sg, lane, tid);
+        return;
+    }
+    if (batch <= 48u) {
+        kd_glimmer_mma<K, Rows, 6, 1, Paired, false>(w, up, x, out, outH, writeH,
+            first, rows, cols, batch, lut, a, u, b, sg, lane, tid);
+        return;
+    }
+    if (batch <= 56u) {
+        kd_glimmer_mma<K, Rows, 7, 1, Paired, false>(w, up, x, out, outH, writeH,
+            first, rows, cols, batch, lut, a, u, b, sg, lane, tid);
+        return;
+    }
+    if (batch <= 64u) {
+        kd_glimmer_mma<K, Rows, 8, 1, Paired, false>(w, up, x, out, outH, writeH,
+            first, rows, cols, batch, lut, a, u, b, sg, lane, tid);
+        return;
+    }
+}
+#define KD_GLIMMER_FLASH 1
+struct KdFlashScratch {
+    half q[16 * 128], kv[32 * 128], p[16 * 32];
+    float scores[16 * 32], peak[16], denom[16], alpha[16];
+};
+
+inline half4 kd_flash_load(KdGlimmerHalf cache, ulong row, uint lane, bool value) {
+    device const half *src = value ? cache.values : cache.keys;
+    return *reinterpret_cast<device const half4 *>(src + row * 128 + lane * 4);
+}
+
+inline half4 kd_flash_load(KdGlimmerQ4 cache, ulong row, uint lane, bool value) {
+    device const uchar *src = value ? cache.values : cache.keys;
+    device const ushort *scale = value ? cache.valueScale : cache.keyScale;
+    return half4(kd_glimmer_q4(src + row * 64 + lane * 2, as_type<half>(scale[row * 8 + lane / 4])));
+}
+
+template <typename Cache>
+inline void kd_flash_stage(Cache cache, threadgroup half *tile, int head, int heads,
+        int slots, int start, int last, uint sg, uint lane, bool value) {
+    // The full span is contiguous unless this tile crosses the ring boundary.
+    int slot = start % slots;
+    for (int i = int(sg); i < 32; i += 4) {
+        half4 x = half4(0.0h);
+        if (start + i <= last) {
+            int pos = slot + i;
+            if (pos >= slots) pos = slots >= 32 ? pos - slots : pos % slots;
+            x = kd_flash_load(cache, ulong(pos) * heads + head, lane, value);
+        }
+        *reinterpret_cast<threadgroup half4 *>(tile + i * 128 + lane * 4) = x;
+    }
+}
+
+inline void kd_flash_softmax(threadgroup KdFlashScratch &s, int first, int last,
+        uint row, bool valid, uint col) {
+    float4 score;
+    for (uint j = 0; j < 4; ++j) {
+        int k = int(col + 8 * j);
+        score[j] = valid && k >= first && k <= last ? s.scores[row * 32 + k] : -1e30f;
+    }
+    float m = max(max(score.x, score.y), max(score.z, score.w));
+    for (uint d = 1; d <= 4; d *= 2) m = max(m, simd_shuffle_xor(m, d));
+    float old = s.peak[row], alpha = 1.0f;
+    float4 p = float4(0);
+    if (m > -1e29f) {
+        m = max(old, m);
+        alpha = old > -1e29f ? exp(old - m) : 0.0f;
+        for (uint j = 0; j < 4; ++j)
+            if (score[j] > -1e29f) p[j] = exp(score[j] - m);
+    } else {
+        m = old;
+    }
+    float sum = p.x + p.y + p.z + p.w;
+    for (uint d = 1; d <= 4; d *= 2) sum += simd_shuffle_xor(sum, d);
+    if (col == 0) {
+        s.peak[row] = m;
+        s.denom[row] = s.denom[row] * alpha + sum;
+        s.alpha[row] = alpha;
+    }
+    for (uint j = 0; j < 4; ++j) s.p[row * 32 + col + j * 8] = half(p[j]);
+}
+
+template <typename Cache>
+inline void kd_glimmer_flash(Cache cache, device const float *q, device const float *gate,
+        device float *out, device half *outH, int writeH, threadgroup KdFlashScratch &s,
+        int queries, int heads, int slots, int cap, int base, int batch, float scale,
+        uint2 tg, uint sg, uint lane) {
+    int group = queries / heads, head = int(tg.x), tile = int(tg.y) * 16;
+    int rows = min(16, batch * group - tile);
+    if (rows <= 0) return;
+    int start = max(0, base + tile / group + 1 - cap);
+    int last = base + (tile + rows - 1) / group;
+    for (uint r = sg; r < 16; r += 4) {
+        half4 x = half4(0);
+        if (int(r) < rows) {
+            int i = tile + int(r);
+            ulong offset = (ulong(i / group) * queries + head * group + i % group) * 128;
+            x = half4(*reinterpret_cast<device const float4 *>(q + offset + lane * 4) * scale);
+        }
+        *reinterpret_cast<threadgroup half4 *>(s.q + r * 128 + lane * 4) = x;
+    }
+    if (sg == 0 && lane < 16) {
+        s.peak[lane] = -1e30f;
+        s.denom[lane] = 0;
+    }
+    uint qr = sg / 2 * 8, kc = sg % 2 * 16, dc = sg % 2 * 64;
+    simdgroup_float8x8 acc[8];
+    for (uint j = 0; j < 8; ++j) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup float *tmp = s.scores + sg * 64;
+    for (int pos = start; pos <= last; pos += 32) {
+        kd_flash_stage(cache, s.kv, head, heads, slots, pos, last, sg, lane, false);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 score[2];
+        for (uint i = 0; i < 2; ++i) score[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0; d < 128; d += 8) {
+            simdgroup_half8x8 query;
+            simdgroup_load(query, s.q + qr * 128 + d, 128);
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_half8x8 key;
+                simdgroup_load(key, s.kv + (kc + i * 8) * 128 + d, 128, 0, true);
+                simdgroup_multiply_accumulate(score[i], query, key, score[i]);
+            }
+        }
+        for (uint i = 0; i < 2; ++i) simdgroup_store(score[i], s.scores + qr * 32 + kc + i * 8, 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint row = sg * 4 + lane / 8;
+        int end = base + (tile + int(row)) / group - pos;
+        kd_flash_softmax(s, end + 1 - cap, end, row, int(row) < rows, lane % 8);
+        kd_flash_stage(cache, s.kv, head, heads, slots, pos, last, sg, lane, true);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // The first panel starts from zero. Later panels reuse scores
+        // for rescaling only after every group consumed them.
+        bool changed = false;
+        for (uint r = 0; r < 8; ++r) changed |= s.alpha[qr + r] != 1.0f;
+        if (pos != start && changed) {
+            for (uint j = 0; j < 8; ++j) {
+                simdgroup_store(acc[j], tmp, 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = lane; i < 64; i += 32) tmp[i] *= s.alpha[qr + i / 8];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_load(acc[j], tmp, 8);
+            }
+        }
+        for (uint k = 0; k < 32; k += 8) {
+            simdgroup_half8x8 prob;
+            simdgroup_load(prob, s.p + qr * 32 + k, 32);
+            for (uint j = 0; j < 8; ++j) {
+                simdgroup_half8x8 val;
+                simdgroup_load(val, s.kv + k * 128 + dc + j * 8, 128);
+                simdgroup_multiply_accumulate(acc[j], prob, val, acc[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < 8; ++j) {
+        simdgroup_store(acc[j], tmp, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < 64; i += 32) {
+            uint r = qr + i / 8;
+            if (int(r) < rows) {
+                int ix = tile + int(r);
+                ulong offset = (ulong(ix / group) * queries + head * group + ix % group) * 128;
+                ulong idx = offset + dc + j * 8 + i % 8;
+                float inv = s.denom[r] > 0 ? 1.0f / s.denom[r] : 0.0f;
+                float y = tmp[i] * inv / (1.0f + exp(-gate[idx]));
+                out[idx] = y;
+                if (writeH != 0) outH[idx] = half(y);
+            }
+        }
+        if (j < 7) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

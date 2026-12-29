@@ -4510,20 +4510,22 @@ func OpenMetalEngineWithOptions(modelDir string, opts SM120Options) (*MetalEngin
 		prefill = metalMaxBatch
 	}
 	e.stats = GenerateStats{
-		KudaNormPair:  e.eng.pKudaNormPair != nil,
-		KudaNVFP4:     e.eng.kudaDecode != 0 && e.eng.useTuned != 0,
-		KudaAttention: e.eng.kudaDecode != 0,
-		FullKVBits:    fullKVBits,
-		MaxFullSlots:  maxFull,
-		MaxBatchSlots: maxBatch,
-		PrefillBatch:  prefill,
-		DeviceName:    info.DeviceName,
-		GPULayers:     nL,
-		CPULayers:     0,
-		LoadMS:        float64(time.Since(loadStart)) / float64(time.Millisecond),
-		GPUUsedMiB:    float64(e.eng.usedBytes) / (1024 * 1024),
-		LMHeadOnGPU:   true,
-		GraphCaptured: false,
+		KudaNormPair:     e.eng.pKudaNormPair != nil,
+		KudaNVFP4:        e.eng.kudaDecode != 0 && e.eng.useTuned != 0,
+		KudaMMA:          e.eng.kudaDecode != 0 && e.eng.useTuned != 0,
+		KudaFlashPrefill: e.eng.kudaDecode != 0 && e.eng.useFA2 != 0,
+		KudaAttention:    e.eng.kudaDecode != 0,
+		FullKVBits:       fullKVBits,
+		MaxFullSlots:     maxFull,
+		MaxBatchSlots:    maxBatch,
+		PrefillBatch:     prefill,
+		DeviceName:       info.DeviceName,
+		GPULayers:        nL,
+		CPULayers:        0,
+		LoadMS:           float64(time.Since(loadStart)) / float64(time.Millisecond),
+		GPUUsedMiB:       float64(e.eng.usedBytes) / (1024 * 1024),
+		LMHeadOnGPU:      true,
+		GraphCaptured:    false,
 	}
 	return e, nil
 }

@@ -89,11 +89,18 @@ EOS_KUDA=all eos-glimmer serve --model /path/to/muse-glimmer-1.5-30b-nvfp4 \
   --addr 127.0.0.1:8080 --kv-bits 16 --max-ctx 16384 --max-batch 8 --slot-prefill
 ```
 
-Check `engine.kuda_nvfp4`, `engine.kuda_attention` and `engine.kuda_norm_pair`
-on `/v1/stats`. These flags report the available projection, attention and
-normalization paths. Large matrix multiplies and FlashAttention prefill
-still use the native Metal kernels. For Q4 KV, Kuda keeps the original
-attention partition order across full and sliding layers.
+Check `/v1/stats` for `engine.kuda_nvfp4`, `engine.kuda_mma`,
+`engine.kuda_flash_prefill`, `engine.kuda_attention` and
+`engine.kuda_norm_pair`. The flags show which kernels the server can use.
+Small batches use packed register projections. Larger batches use tiled
+matrix multiplication, including fused gate and up projections.
+
+Contiguous prefill and verification use FlashAttention for batches of
+at least eight tokens. Mixed batches and scattered KV pages use the
+slot attention kernels. To compare contiguous prefill on the same model,
+set `EOS_CHUNKED_PREFILL=0 EOS_PAGED_KV=0` before starting the server.
+Set `EOS_KUDA=0` to run the native Metal control. For Q4 KV, Kuda keeps
+the original attention partition order across full and sliding layers.
 
 Metal divides the context budget among slots. The example gives each
 request 2,048 positions. Paged slots use complete 16-token pages. When
@@ -916,7 +923,7 @@ EOS_KUDA=all eos-glimmer serve --model "$glimmer" --addr 127.0.0.1:8080 \
   --max-batch 8 --max-ctx 8192 --slot-prefill --kv-bits 16
 ```
 
-`--slot-prefill` processes prompt tokens in groups inside each request's KV cache. The server reserves an explicit `--max-ctx` before placing weights. The example keeps 2,048 tokens of full attention per request, including the reply. Larger contexts can move more layers to host memory. With automatic sizing, check `max_full_slots` and `max_batch_slots` at `/v1/stats` to see how much context each request gets. The server falls back to one token at a time when the full-attention cache wraps. Tiled prefill can change rounding and token choices compared with serial prefill.
+`--slot-prefill` processes prompt tokens in groups inside each request's KV cache. The server reserves an explicit `--max-ctx` before placing weights. The Apple Silicon example reserves 1,024 positions per slot, including the reply. Larger contexts can move more layers to host memory. With automatic sizing, check `max_full_slots` and `max_batch_slots` at `/v1/stats` to see how much context each request gets. The server falls back to one token at a time when the full-attention cache wraps. Tiled prefill can change rounding and token choices compared with serial prefill.
 
 Both `generate` and `serve` accept `--pin-spill-mib`. It limits how much host RAM CUDA can lock for staged weights. Each pinned layer takes one transfer per pass. Layers above the limit or refused by the driver use ordinary host memory. The default is zero. Compare `pinned_spill_mib` with `spill_mib` to check coverage. For greedy generation with text repeated in the prompt, also try `--speculate`.
 
