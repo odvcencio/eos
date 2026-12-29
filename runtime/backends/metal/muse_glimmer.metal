@@ -625,7 +625,7 @@ kernel void glimmer_metal_gqa_decode_split_dev(
 }
 
 // 11) Split-KV merge + sigmoid output gate (+ optional half outH).
-// Grid: nQ, Threads/TG: headDim (128).
+// Grid: nQ, Threads/TG: 32 with Kuda, headDim (128) with native Metal.
 kernel void glimmer_metal_gqa_decode_merge_gate_dev(
     device const float* partialM     [[buffer(0)]],
     device const float* partialL     [[buffer(1)]],
@@ -4562,7 +4562,7 @@ kernel void glimmer_metal_gqa_decode_split_q4_slots(
 }
 
 // Multi-slot Split-KV merge + sigmoid output gate (+ optional half outH).
-// Grid: (nQ, B), Threads/TG: headDim (128).
+// Grid: (nQ, B), Threads/TG: 32 with Kuda, headDim (128) with native Metal.
 kernel void glimmer_metal_gqa_decode_merge_gate_slots(
     device const float* partialM     [[buffer(0)]],
     device const float* partialL     [[buffer(1)]],

@@ -131,7 +131,7 @@ typedef struct {
     void *dArgmaxVals, *dArgmaxIdx;
     void *dBestID, *dBestVal, *dLMOut;
 
-    // Up to 64 prefill rows, with at most 8 LM-head or speculative rows.
+    // Up to gmMaxPrefill input rows and gmMaxVerify vocabulary rows.
     void *dTaps; // [target layer, verification row, hidden]
     int captureTaps;
     int skipEmbed;
@@ -4259,7 +4259,7 @@ func OpenMetalEngine(modelDir string, vramCapGiB float64, fullKVBits int) (*Meta
 }
 
 // OpenMetalEngineWithOptions accepts the shared context, precision and prefill
-// options. Apple Silicon uses unified memory and a maximum prefill tile of 64.
+// options. Apple Silicon uses unified memory and up to 128 rows per prefill tile.
 func OpenMetalEngineWithOptions(modelDir string, opts SM120Options) (*MetalEngine, error) {
 	loadStart := time.Now()
 	info, err := QueryMetalHardware()
