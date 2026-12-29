@@ -21,9 +21,9 @@ import (
 const (
 	// The standalone generators continue to ship after the Go CLI was retired.
 	kudaVersion = "v0.16.1-0.20261229014704-ab252bb0b837"
-	// Pin decode separately. Updating the readout generator would also
+	// Pin decode and rows separately. Updating the readout generator would also
 	// change the expert projection images, which have their own tests.
-	decodeVersion   = "v0.17.1-0.20261229074340-ebb98ecb93ea"
+	decodeVersion   = "v0.18.1-0.20261229095449-8efce150dd53"
 	compilerVersion = "v0.15.2-0.20261228111156-69635112a556"
 	compiler        = "github.com/odvcencio/kuda/cmd/kuda@" + compilerVersion
 	manifest        = "ptx_manifest.json"
@@ -159,13 +159,7 @@ type generators struct {
 	bins     map[string]string
 }
 
-func (g generators) buildAttention() ([]byte, error) {
-	decodeGen := g
-	var err error
-	decodeGen.dir, err = kudaSourceDir(decodeVersion)
-	if err != nil {
-		return nil, err
-	}
+func (g generators) buildAttention(decodeGen generators) ([]byte, error) {
 	decode, err := decodeGen.emitPTX("decode", "84bfd9fd931f2798c94f7708287985646137b5f181baefe09cb317de8efc075f", "both")
 	if err != nil {
 		return nil, err
@@ -321,7 +315,12 @@ func generate(check bool) error {
 		return err
 	}
 	g := generators{tmp: tmp, dir: dir, bins: make(map[string]string)}
-	ptx, err := g.buildAttention()
+	decodeGen := g
+	decodeGen.dir, err = kudaSourceDir(decodeVersion)
+	if err != nil {
+		return err
+	}
+	ptx, err := g.buildAttention(decodeGen)
 	if err != nil {
 		return fmt.Errorf("generate Kuda attention: %w", err)
 	}
@@ -348,12 +347,16 @@ func generate(check bool) error {
 		{"router", "readout", readout, []string{"router"}},
 		{"tq3", "tq3", tq3, nil},
 		{"tq3_tensor", "tq3", tq3, []string{"tensor"}},
-		{"rows", "rows", "08eb9510285832fc582f570f4a3d940c485eae02c89ebe64a6666d779c9beb86", nil},
+		{"rows", "rows", "4a104759ea55a0447d97823132e76f517063b120b05330dc99ec8cd173ee2ea8", nil},
 		{"turboquant", "turboquant", turboQuant, nil},
 		{"turboquant_mse", "turboquant", turboQuant, []string{"mse"}},
 		{"turboquant_mixed4", "turboquant", turboQuant, []string{"recent4"}},
 	} {
-		ptx, err := g.emitPTX(gen.script, gen.digest, gen.args...)
+		source := g
+		if gen.script == "rows" {
+			source = decodeGen
+		}
+		ptx, err := source.emitPTX(gen.script, gen.digest, gen.args...)
 		if err != nil {
 			return fmt.Errorf("generate Kuda %s: %w", gen.name, err)
 		}

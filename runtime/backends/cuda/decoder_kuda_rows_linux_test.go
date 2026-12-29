@@ -105,3 +105,146 @@ func TestDecoderKudaBatch(t *testing.T) {
 		})
 	}
 }
+
+func TestDecoderProjectionBiasLength(t *testing.T) {
+	cfg := FastDecoderConfig{HiddenSize: 384, IntermediateSize: 768, NumHiddenLayers: 1,
+		NumAttentionHeads: 8, NumKeyValueHeads: 2, HeadDim: 64}
+	for _, tc := range []struct {
+		name string
+		rows int
+	}{
+		{"Q", 512}, {"K", 128}, {"V", 128}, {"O", 384},
+	} {
+		l := FastDecoderLayerWeights{QBias: make([]float32, 512), KBias: make([]float32, 128),
+			VBias: make([]float32, 128), OBias: make([]float32, 384)}
+		fields := map[string]*[]float32{"Q": &l.QBias, "K": &l.KBias, "V": &l.VBias, "O": &l.OBias}
+		*fields[tc.name] = make([]float32, tc.rows-1)
+		d, err := NewFastDecoderCUDA(cfg, FastDecoderLinearWeight{}, []FastDecoderLayerWeights{l}, nil, FastDecoderLinearWeight{})
+		if d != nil {
+			d.Close()
+		}
+		want := fmt.Sprintf("layer 0: %s bias has %d values, want at least %d", tc.name, tc.rows-1, tc.rows)
+		if err == nil || err.Error() != want {
+			t.Fatalf("got %v, want %s", err, want)
+		}
+	}
+}
+
+func TestKudaExpandQ8Eligibility(t *testing.T) {
+	d := &FastDecoderCUDA{}
+	w := fastDecoderWeightGPU{format: "q8", groupSize: 64, rows: 257, cols: 1088, dataPtr: 16, scalesPtr: 4}
+	if d.canExpandQ8(w, 7) {
+		t.Fatal("expanded without Q8 DP4A decode")
+	}
+	d.q8DP4AWeights = true
+	if !d.canExpandQ8(w, 7) || d.canExpandQ8(w, 1) || d.canExpandQ8(w, math.MaxInt32) {
+		t.Fatal("invalid token or output size decision")
+	}
+	d.prefillTQEnabled = true
+	if d.canExpandQ8(w, 7) {
+		t.Fatal("expanded Q8 scratch when TurboQuant disables dense DP4A decode")
+	}
+	d.prefillTQEnabled = false
+	badCfg := FastDecoderConfig{
+		VocabSize: 16, HiddenSize: 4, IntermediateSize: 16, NumHiddenLayers: 1,
+		NumAttentionHeads: 8, NumKeyValueHeads: 8,
+	}
+	if _, err := NewFastDecoderCUDA(badCfg, FastDecoderLinearWeight{}, make([]FastDecoderLayerWeights, 1), nil, FastDecoderLinearWeight{}); err == nil {
+		t.Fatal("accepted inferred HeadDim=0")
+	}
+	ovfCfg := FastDecoderConfig{
+		VocabSize: 16, HiddenSize: 16, IntermediateSize: 16, NumHiddenLayers: 1,
+		NumAttentionHeads: (math.MaxInt32 / 2) + 1, NumKeyValueHeads: (math.MaxInt32 / 2) + 1, HeadDim: 2,
+	}
+	if _, err := NewFastDecoderCUDA(ovfCfg, FastDecoderLinearWeight{}, make([]FastDecoderLayerWeights, 1), nil, FastDecoderLinearWeight{}); err == nil {
+		t.Fatal("accepted overflowing qDim")
+	}
+	for _, change := range []func(*fastDecoderWeightGPU){
+		func(w *fastDecoderWeightGPU) { w.format = "q4" },
+		func(w *fastDecoderWeightGPU) { w.cols-- },
+		func(w *fastDecoderWeightGPU) { w.rows = math.MaxInt32 },
+		func(w *fastDecoderWeightGPU) { w.groupSize = 32 },
+		func(w *fastDecoderWeightGPU) { w.dataPtr++ },
+		func(w *fastDecoderWeightGPU) { w.scalesPtr = 0 },
+	} {
+		bad := w
+		change(&bad)
+		if d.canExpandQ8(bad, 7) {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+}
+
+func TestDecoderKudaExpandQ8(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	t.Setenv("EOS_DEC_NO_TC_PREFILL", "1")
+	cfg := FastDecoderConfig{
+		VocabSize: 1024, HiddenSize: 1024, IntermediateSize: 1088, NumHiddenLayers: 1,
+		NumAttentionHeads: 8, NumKeyValueHeads: 8, HeadDim: 128,
+		MaxPositionEmbeddings: 512, RMSNormEps: 1e-6, RopeTheta: 1e6,
+	}
+	d := makeSyntheticDecoder(t, cfg, "q8", 64, 42)
+	t.Cleanup(func() { d.Close() })
+	// Truncate the down projection to leave a partial block in both kernels.
+	const rows, tokens = 257, 7
+	w := d.layers[0].wDown
+	w.rows = rows
+	k := d.kernels
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rng := rand.New(rand.NewSource(94))
+	upload := func(n int) uint64 {
+		data := make([]float32, n)
+		for i := range data {
+			data[i] = rng.Float32() - 0.5
+		}
+		ptr, err := k.UploadF32(data)
+		check(err)
+		t.Cleanup(func() { k.Free(ptr) })
+		return ptr
+	}
+	x, bias := upload(tokens*w.cols), upload(rows)
+	for _, b := range []uint64{0, bias} {
+		run := func(native bool) []float32 {
+			t.Helper()
+			mod := d.kudaRows
+			defer func() { d.kudaRows = mod }()
+			if native {
+				d.kudaRows = nil
+			}
+			d.kudaSubmitted = 0
+			values := make([]float32, rows*tokens+1)
+			values[len(values)-1] = 17
+			out, err := k.UploadF32(values)
+			check(err)
+			defer k.Free(out)
+			check(d.linearProject(k.Stream(), x, w, b, out, tokens, rows, w.cols))
+			check(k.Sync())
+			check(k.DownloadF32(values, out))
+			if values[len(values)-1] != 17 {
+				t.Fatal("overwrote output guard")
+			}
+			return values
+		}
+		want, got := run(true), run(false)
+		mask := uint64(1) << (kdRowsBase + kdRowsExpandQ8)
+		if b != 0 {
+			mask |= 1 << (kdRowsBase + kdRowsBias)
+		}
+		if d.kudaSubmitted != mask {
+			t.Fatalf("submissions %x, want %x", d.kudaSubmitted, mask)
+		}
+		for i, v := range got {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || math.Float32bits(v) != math.Float32bits(want[i]) {
+				t.Fatalf("bias=%t output %d: got %g want %g", b != 0, i, v, want[i])
+			}
+		}
+	}
+}

@@ -80,7 +80,8 @@ func (d *FastDecoderCUDA) loadKudaDecoder() error {
 	if err := load(&d.kudaRows, kudaRowsPTX, "row projection",
 		"kd_rows_q4_1", "kd_rows_q4_2", "kd_rows_q4_4",
 		"kd_rows_q8_1", "kd_rows_q8_2", "kd_rows_q8_4",
-		"kd_rows_f32_1", "kd_rows_f32_2", "kd_rows_f32_4"); err != nil {
+		"kd_rows_f32_1", "kd_rows_f32_2", "kd_rows_f32_4",
+		"kd_rows_expand_q8_64", "kd_rows_add_bias"); err != nil {
 		return err
 	}
 	if d.hasWeightFormat("q4") {

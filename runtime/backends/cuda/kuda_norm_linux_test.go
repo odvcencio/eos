@@ -495,9 +495,17 @@ func TestKudaNormalizeExtremeValuesCUDA(t *testing.T) {
 
 // A single row has no gradient accumulation ordering differences. With
 // several rows only the atomic parameter sums can vary across launches.
+func TestKudaRMSTile(t *testing.T) {
+	for cols, want := range map[int]int{767: 0, 768: 3, 1025: 0, 4095: 0, 4096: 16, 4097: 16, 5119: 16, 5120: 20, 6143: 20, 6144: 24, 8191: 24, 8192: 32, 32768: 32} {
+		if got := kudaRMSTile(cols); got != want {
+			t.Errorf("width %d chose tile %d, want %d", cols, got, want)
+		}
+	}
+}
+
 func TestKudaNormGradCUDAParity(t *testing.T) {
 	cuda, kuda := kudaNormKernels(t, "0"), kudaNormKernels(t, "all")
-	for _, cols := range []int{1, 31, 64, 65, 127, 128, 129, 256, 513, 767, 768, 769, 1023, 1024, 1025, 1536, 2048, 3072, 4096, 4097, 5120} {
+	for _, cols := range []int{1, 31, 64, 65, 127, 128, 129, 256, 513, 767, 768, 769, 1023, 1024, 1025, 1536, 2048, 3072, 4096, 4097, 5119, 5120, 5121, 6143, 6144, 7168, 8191, 8192, 8193, 11008, 12289, 16384, 32768} {
 		for _, bf := range []bool{false, true} {
 			for _, rows := range []int{1, 5} {
 				t.Run(fmt.Sprintf("rows%d/cols%d/bf16=%t", rows, cols, bf), func(t *testing.T) {
@@ -735,7 +743,7 @@ func BenchmarkKudaBF16RMSNormGraph(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			for _, cols := range []int{768, 1024, 1536, 2048, 3072, 4096, 4097} {
+			for _, cols := range []int{768, 1024, 1536, 2048, 3072, 4096, 4097, 5120, 6144, 7168, 8192, 11008, 12288, 16384, 24576, 32768} {
 				b.Run(fmt.Sprintf("cols%d", cols), func(b *testing.B) {
 					x, dy, w, dx, tmp, inv := normFixture(b, k, rows, cols, true)
 					dw := normUpload(b, k, make([]float32, cols), false)

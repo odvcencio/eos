@@ -149,6 +149,7 @@ func TestDecoderKudaProjections(t *testing.T) {
 		{"Q4DP4A", "q4", large, 385, kdTCQ4 + kdTCLarge, 0},
 		{"Q8DP4A", "q8", large, 385, kdTCQ8 + kdTCLarge, dp4a},
 		{"Q8NoTensorCores", "q8", large, 17, -1, dp4a},
+		{"Q8Short", "q8", large, 7, -1, dp4a},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.entry < 0 {
@@ -201,6 +202,10 @@ func TestDecoderKudaProjections(t *testing.T) {
 					want := tc.q8<<kdQ8Base | 1<<(kdOpsCount+kdAppend)
 					if tc.q8 == dp4a {
 						want |= 1 << (kdOpsCount + kdAttentionQ8)
+						expanded := d.kudaSubmitted&(1<<(kdRowsBase+kdRowsExpandQ8)) != 0
+						if expanded == useTC || (d.dWScratch != 0) != expanded {
+							t.Fatalf("TC=%t expanded=%t scratch=%d", useTC, expanded, d.dWScratchElems)
+						}
 						if d.kudaSubmitted&(1<<(kdOpsCount+kdAttention)) != 0 {
 							t.Fatal("used separate attention for a packed Q8 graph")
 						}
@@ -223,7 +228,7 @@ func TestDecoderKudaProjections(t *testing.T) {
 			var peak float64
 			for i, v := range got {
 				diff := math.Abs(float64(v - want[i]))
-				if !(diff <= 5e-4) {
+				if !(diff <= 5e-4) || tc.entry < 0 && math.Float32bits(v) != math.Float32bits(want[i]) {
 					t.Fatalf("logit %d differs: %g vs %g", i, v, want[i])
 				}
 				peak = max(peak, diff)

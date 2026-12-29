@@ -451,9 +451,40 @@ func grad_write(packed: bool, centered: bool, bytes: usize) uses /io/stdout:wo {
     }
 }
 
-// Keep xhat, dy and weight in registers across the block reduction. Each
-// width gets its own entry so a short or uneven row never has to reserve
-// the registers for a 4096-column tile. Keep the strided reduction order.
+// Stream columns beyond the cached prefix in the original strided order.
+// Four loads per lane per iteration hide memory latency on very wide rows.
+// Finish with a scalar loop so a partial stripe never reads past the row.
+func rms_tail(write: bool) uses /io/stdout:wo {
+    var name = "DOT"
+    if write {
+        name = "WRITE"
+    }
+    println("{}4:", name)
+    line("    add.u32 %t, %col, 768;")
+    line("    setp.ge.u32 %p, %t, %cols;")
+    println("    @%p bra {}1;", name)
+    for i in 0..5 {
+        if i == 4 {
+            println("    bra {}4;", name)
+            println("{}1:", name)
+            line("    setp.ge.u32 %p, %col, %cols;")
+            println("    @%p bra END_{};", name)
+        }
+        grad_inputs(true, false, 2)
+        if write {
+            grad_write(true, false, 2)
+        } else {
+            line("    mul.rn.f32 %dxhat, %g, %w;")
+            line("    fma.rn.f32 %sum, %dxhat, %xhat, %sum;")
+        }
+        line("    add.u32 %col, %col, %step;")
+    }
+    println("    bra {}1;", name)
+    println("END_{}:", name)
+}
+
+// Keep xhat, dy and weight in registers across the block reduction.
+// From 4096 columns up, a tile caches a prefix and streams any remainder.
 func rms_tile(lanes: u32) uses /io/stdout:wo {
     let cols = lanes * 256
     println(".visible .entry eos_rms_grad_bf16_{}(", cols)
@@ -462,7 +493,11 @@ func rms_tile(lanes: u32) uses /io/stdout:wo {
     training_row(true, true, false)
     println("    .reg .f32 %cx<{}>, %cg<{}>, %cw<{}>;", lanes, lanes, lanes)
     line("    setp.ne.u32 %p, %step, 256;")
-    println("    setp.ne.or.u32 %p, %cols, {}, %p;", cols)
+    if lanes >= 16 {
+        println("    setp.lt.or.u32 %p, %cols, {}, %p;", cols)
+    } else {
+        println("    setp.ne.or.u32 %p, %cols, {}, %p;", cols)
+    }
     line("    @%p ret;")
     line("    mov.f32 %sum, 0f00000000;")
     line("    mov.u32 %col, %thread;")
@@ -475,6 +510,9 @@ func rms_tile(lanes: u32) uses /io/stdout:wo {
         println("    mov.f32 %cw{}, %w;", i)
         line("    add.u32 %col, %col, %step;")
     }
+    if lanes >= 16 {
+        rms_tail(false)
+    }
     blockSum("partials", false)
     line("    div.rn.f32 %sum, %sum, %width;")
     line("    mov.u32 %col, %thread;")
@@ -484,6 +522,9 @@ func rms_tile(lanes: u32) uses /io/stdout:wo {
         println("    mov.f32 %w, %cw{};", i)
         grad_write(true, false, 2)
         line("    add.u32 %col, %col, %step;")
+    }
+    if lanes >= 16 {
+        rms_tail(true)
     }
     line("    ret;")
     line("}")
@@ -744,7 +785,7 @@ func main() uses /io/stdout:wo {
     backward("eos_layer_grad_bf16", true, true)
     backward("eos_rms_grad_f32", false, false)
     backward("eos_rms_grad_bf16", true, false)
-    let tiles: [6]u32 = [3, 4, 6, 8, 12, 16]
+    let tiles: [9]u32 = [3, 4, 6, 8, 12, 16, 20, 24, 32]
     for lanes in tiles {
         rms_tile(lanes)
     }
