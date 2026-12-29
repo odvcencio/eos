@@ -110,7 +110,22 @@ func TestKudaPTXNormalization(t *testing.T) {
 		if !found {
 			t.Fatalf("no image for %s", op)
 		}
-		invalid := strings.ReplaceAll(strings.Replace(src, "pipeline norm", "pipeline bad", 1), "f32", "i32")
+		bad := strings.Replace(src, "pipeline norm", "pipeline bad", 1)
+		if _, err := Build([]byte(strings.ReplaceAll(src, "[T,D]", "[B,T,D]")), Options{KudaPTX: true}); err != nil {
+			t.Fatal(err)
+		}
+		for _, shape := range []string{"[D]", "[B,H,T,D]"} {
+			other := strings.ReplaceAll(bad, "[T,D]", shape)
+			for _, s := range []string{other, src + other, other + src} {
+				if _, err := Build([]byte(s), Options{}); err != nil {
+					t.Fatalf("default build: %v", err)
+				}
+				if _, err := Build([]byte(s), Options{KudaPTX: true}); err == nil || !strings.Contains(err.Error(), "rank-2 or rank-3") {
+					t.Fatalf("expected rank rejection for %s, got %v", s, err)
+				}
+			}
+		}
+		invalid := strings.ReplaceAll(bad, "f32", "i32")
 		for _, s := range []string{invalid, src + invalid, invalid + src} {
 			if _, err := Build([]byte(s), Options{KudaPTX: true}); err == nil || !strings.Contains(err.Error(), "Kuda PTX") {
 				t.Fatalf("expected integer rejection for %s, got %v", op, err)

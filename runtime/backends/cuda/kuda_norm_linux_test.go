@@ -38,6 +38,42 @@ func kudaNormKernels(t testing.TB, mode string) *FastKernels {
 	return k
 }
 
+// A zero-value receiver has no runtime. Invalid shapes must return before
+// either path looks up a kernel or turns a negative width into an unsigned one.
+func TestKudaForwardLaunchBounds(t *testing.T) {
+	k := new(FastKernels)
+	for _, tc := range []struct {
+		rows, d int
+		reject  bool
+	}{
+		{0, 8, false}, {-1, 8, false}, {1, 0, false}, {1, -1, false},
+		{1, math.MaxInt32, true}, {65536, 65536, true},
+	} {
+		for _, err := range []error{
+			k.RMSNormFwd(0, 0, 0, 0, 0, tc.rows, tc.d, 0, false),
+			k.ResidualRMSNormFwd(0, 0, 0, 0, 0, 0, 0, tc.rows, tc.d, 0, true),
+		} {
+			if (err != nil) != tc.reject {
+				t.Fatalf("shape [%d,%d] error %v", tc.rows, tc.d, err)
+			}
+		}
+	}
+	if math.MaxInt > math.MaxInt32 {
+		n := math.MaxInt32
+		n++
+		for _, err := range []error{
+			k.RMSNormFwd(0, 0, 0, 0, 0, n, 1, 0, true),
+			k.ResidualRMSNormFwd(0, 0, 0, 0, 0, 0, 0, 1, n, 0, false),
+			k.F32ToBF16(0, 0, 0, n), k.BF16ToF32(0, 0, 0, n),
+			k.Add(0, 0, 0, 0, n, true), k.AddInplace(0, 0, 0, n, false),
+		} {
+			if err == nil {
+				t.Fatal("accepted a count larger than int32")
+			}
+		}
+	}
+}
+
 func TestKudaBF16Conversions(t *testing.T) {
 	k := kudaNormKernels(t, "all")
 	// Exercise every BF16 encoding at a midpoint and on either side,

@@ -861,7 +861,8 @@ On NVIDIA devices with compute capability 7.5 or later, Eos loads the
 embedded PTX for direct elementwise `+`, `-`, `*`, `/`, `normalize` and
 `rmsnorm` kernels. The example stores two kernels. In portable pipelines,
 `normalize` and `rmsnorm` both divide each row by its L2 norm, leaving
-zero rows unchanged. They use one warp per row. An `f16` or `f32` tensor
+zero rows unchanged. Kuda accepts rank-2 and rank-3 tensors for these
+operations and uses one warp per row. An `f16` or `f32` tensor
 uses the existing FP32 computation buffers.
 
 Each image and its source digest use the existing `.mll` CUDA variant.
