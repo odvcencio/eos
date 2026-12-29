@@ -4671,7 +4671,8 @@ type FastDecoderCUDA struct {
 	dQXSum uint64
 	dQXCap int
 
-	q8DP4AWeights bool
+	q8DP4AWeights    bool
+	prefillTQEnabled bool
 
 	// Pinned host staging buffers for genuinely async HtoD/DtoH DMA.
 	hEmbeds      unsafe.Pointer
@@ -4832,8 +4833,11 @@ func NewFastDecoderCUDA(
 	if cfg.HeadDim <= 0 {
 		cfg.HeadDim = cfg.HiddenSize / cfg.NumAttentionHeads
 	}
-	if cfg.HeadDim > 512 || cfg.HeadDim%2 != 0 {
-		return nil, fmt.Errorf("FastDecoderCUDA requires even HeadDim <= 512, got %d", cfg.HeadDim)
+	if cfg.HeadDim <= 0 || cfg.HeadDim > 512 || cfg.HeadDim%2 != 0 {
+		return nil, fmt.Errorf("FastDecoderCUDA requires even HeadDim in [2, 512], got %d", cfg.HeadDim)
+	}
+	if cfg.NumAttentionHeads > math.MaxInt32/cfg.HeadDim {
+		return nil, fmt.Errorf("FastDecoderCUDA qDim overflows int32 (%d * %d)", cfg.NumAttentionHeads, cfg.HeadDim)
 	}
 	if cfg.MaxPositionEmbeddings <= 0 {
 		cfg.MaxPositionEmbeddings = 2048
@@ -5741,6 +5745,9 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 	if err := d.ensureScratch(T); err != nil {
 		return nil, nil, err
 	}
+	prevTQ := d.prefillTQEnabled
+	d.prefillTQEnabled = cache.tqEnabled
+	defer func() { d.prefillTQEnabled = prevTQ }()
 	ropeNeed := startPos + T
 	useDecodeGraph := T == 1 && !cache.tqEnabled && d.rt != nil && d.rt.ptr != nil && d.kernels.Stream() != 0
 	if useDecodeGraph && cache.maxSeqLen > ropeNeed {

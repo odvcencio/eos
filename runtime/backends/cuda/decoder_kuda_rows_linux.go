@@ -159,7 +159,7 @@ func (d *FastDecoderCUDA) kudaProject(stream uintptr, x uint64, w fastDecoderWei
 // for these prompts only. Single-token, batched and Tensor Core projections
 // keep their packed kernels. The expander indexes bytes with 32 bits.
 func (d *FastDecoderCUDA) canExpandQ8(w fastDecoderWeightGPU, tokens int) bool {
-	return d.q8DP4AWeights && len(d.activeLoRAs) == 0 && tokens > 1 &&
+	return d.q8DP4AWeights && !d.prefillTQEnabled && len(d.activeLoRAs) == 0 && tokens > 1 &&
 		w.format == "q8" && w.groupSize == 64 && w.cols > 0 && w.cols%64 == 0 &&
 		w.rows > 0 && w.rows <= math.MaxInt32/w.cols && w.rows <= math.MaxInt32/tokens &&
 		w.dataPtr != 0 && w.scalesPtr != 0 && (w.dataPtr|w.scalesPtr)&3 == 0

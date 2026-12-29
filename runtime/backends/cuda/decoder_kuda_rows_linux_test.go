@@ -140,6 +140,25 @@ func TestKudaExpandQ8Eligibility(t *testing.T) {
 	if !d.canExpandQ8(w, 7) || d.canExpandQ8(w, 1) || d.canExpandQ8(w, math.MaxInt32) {
 		t.Fatal("invalid token or output size decision")
 	}
+	d.prefillTQEnabled = true
+	if d.canExpandQ8(w, 7) {
+		t.Fatal("expanded Q8 scratch when TurboQuant disables dense DP4A decode")
+	}
+	d.prefillTQEnabled = false
+	badCfg := FastDecoderConfig{
+		VocabSize: 16, HiddenSize: 4, IntermediateSize: 16, NumHiddenLayers: 1,
+		NumAttentionHeads: 8, NumKeyValueHeads: 8,
+	}
+	if _, err := NewFastDecoderCUDA(badCfg, FastDecoderLinearWeight{}, make([]FastDecoderLayerWeights, 1), nil, FastDecoderLinearWeight{}); err == nil {
+		t.Fatal("accepted inferred HeadDim=0")
+	}
+	ovfCfg := FastDecoderConfig{
+		VocabSize: 16, HiddenSize: 16, IntermediateSize: 16, NumHiddenLayers: 1,
+		NumAttentionHeads: (math.MaxInt32 / 2) + 1, NumKeyValueHeads: (math.MaxInt32 / 2) + 1, HeadDim: 2,
+	}
+	if _, err := NewFastDecoderCUDA(ovfCfg, FastDecoderLinearWeight{}, make([]FastDecoderLayerWeights, 1), nil, FastDecoderLinearWeight{}); err == nil {
+		t.Fatal("accepted overflowing qDim")
+	}
 	for _, change := range []func(*fastDecoderWeightGPU){
 		func(w *fastDecoderWeightGPU) { w.format = "q4" },
 		func(w *fastDecoderWeightGPU) { w.cols-- },
