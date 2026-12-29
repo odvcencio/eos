@@ -10,6 +10,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -215,6 +217,52 @@ func TestMetalSlotKVTransferPagedRoundTrip(t *testing.T) {
 				tok0, tok1 = next[0], next[1]
 			}
 			t.Logf("Metal Paged EOSKV1 KV%d (seqLen=%d, 3 blocks) PASS wire=%dB", bits, len(prompt), wire.Len())
+		})
+	}
+}
+
+func TestMetalRejectOversizeKVBeforeReleasingPages(t *testing.T) {
+	if _, err := QueryMetalHardware(); err != nil {
+		t.Skip(err)
+	}
+	for _, bits := range []int{4, 16} {
+		t.Run(fmt.Sprintf("KV%d", bits), func(t *testing.T) {
+			// A valid linear snapshot can still exceed the paged limit by one.
+			src := openMetalPagedTestEngine(t, bits, 3, 1364, false)
+			defer src.Close()
+			src.SetSlotSeqLen(1, 1361)
+			oversize, err := src.ExportSlotKV(1, 13)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := oversize.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			dst := openMetalPagedTestEngine(t, bits, 3, 1364, true)
+			defer dst.Close()
+			prompt := make([]int, 35)
+			for i := range prompt {
+				prompt[i] = i + 1
+			}
+			first, err := dst.PrefillSlot(1, prompt, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := dst.ExportSlotKV(1, first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			table := slices.Clone(dst.radixKV.BlockTableFlat())
+			if err := dst.ImportSlotKV(1, oversize); err == nil {
+				t.Fatal("accepted 1361 tokens in 85 pages")
+			}
+			if dst.slotSeqLens[1] != len(prompt) || !slices.Equal(table, dst.radixKV.BlockTableFlat()) {
+				t.Fatal("rejected import changed sequence length or page mapping")
+			}
+			after, err := dst.ExportSlotKV(1, first)
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("rejected import changed cached data: %v", err)
+			}
 		})
 	}
 }
