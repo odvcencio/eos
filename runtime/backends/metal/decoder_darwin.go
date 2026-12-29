@@ -22,7 +22,7 @@ static char *decoder_error(NSError *err, const char *fallback) {
     return strdup(err ? err.localizedDescription.UTF8String : fallback);
 }
 
-static eos_metal_decoder *eos_metal_decoder_create(const char *source, int useKuda, char **err) {
+static eos_metal_decoder *eos_metal_decoder_create(const char *source, const char *rowsSource, char **err) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -43,13 +43,14 @@ static eos_metal_decoder *eos_metal_decoder_create(const char *source, int useKu
             return NULL;
         }
         id<MTLComputePipelineState> rows = nil;
-        if (useKuda && pipeline.threadExecutionWidth == 32) {
-            id<MTLFunction> rowFn = [lib newFunctionWithName:@"kd_metal_rows"];
-            if (!rowFn || !(rows = [device newComputePipelineStateWithFunction:rowFn error:&error])) {
-                *err = decoder_error(error, "compile Kuda row kernel");
-                return NULL;
+        if (rowsSource && pipeline.threadExecutionWidth == 32) {
+            NSError *rowError = nil;
+            id<MTLLibrary> rowLib = [device newLibraryWithSource:[NSString stringWithUTF8String:rowsSource] options:nil error:&rowError];
+            id<MTLFunction> rowFn = [rowLib newFunctionWithName:@"kd_metal_rows"];
+            if (rowFn) {
+                rows = [device newComputePipelineStateWithFunction:rowFn error:&rowError];
+                if (!rows || rows.threadExecutionWidth != 32 || rows.maxTotalThreadsPerThreadgroup < 128) rows = nil;
             }
-            if (rows.threadExecutionWidth != 32 || rows.maxTotalThreadsPerThreadgroup < 128) rows = nil;
         }
         eos_metal_decoder *decoder = calloc(1, sizeof(*decoder));
         if (!decoder) {
@@ -194,16 +195,15 @@ func newDecoder(cfg backend.FastDecoderConfig, embed backend.FastDecoderLinearWe
 }
 
 func newDecoderDevice(useKuda bool) (*decoderDevice, error) {
-	code := decoderSource
-	var kuda C.int
-	if useKuda {
-		kuda = 1
-		code += "\n" + kudaRowsSource
-	}
-	source := C.CString(code)
+	source := C.CString(decoderSource)
 	defer C.free(unsafe.Pointer(source))
+	var rowsSource *C.char
+	if useKuda {
+		rowsSource = C.CString(decoderSource + "\n" + kudaRowsSource)
+		defer C.free(unsafe.Pointer(rowsSource))
+	}
 	var failure *C.char
-	native := C.eos_metal_decoder_create(source, kuda, &failure)
+	native := C.eos_metal_decoder_create(source, rowsSource, &failure)
 	if native == nil {
 		return nil, metalDecoderError(failure)
 	}

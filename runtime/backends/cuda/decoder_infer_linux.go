@@ -4661,6 +4661,7 @@ type FastDecoderCUDA struct {
 	dLogits        uint64
 	dWScratch      uint64
 	dWScratchElems int
+	dwScratchAlloc func(int) (uint64, error)
 	tokI32Buf      []int32
 
 	// Scratch buffers for Q4 DP4A quantized activations (gs == 64).
@@ -5419,7 +5420,11 @@ func (d *FastDecoderCUDA) ensureDWScratch(elems int) error {
 		d.dWScratch = 0
 		d.dWScratchElems = 0
 	}
-	ptr, err := d.kernels.AllocF32(elems)
+	alloc := d.kernels.AllocF32
+	if d.dwScratchAlloc != nil {
+		alloc = d.dwScratchAlloc
+	}
+	ptr, err := alloc(elems)
 	if err != nil {
 		return err
 	}

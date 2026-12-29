@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"fmt"
 	"math"
+	"strings"
 )
 
 //go:embed kuda_q4.ptx.gz
@@ -168,10 +169,14 @@ func (d *FastDecoderCUDA) canExpandPrefill(w fastDecoderWeightGPU, tokens int) b
 		w.dataPtr != 0 && w.scalesPtr != 0 && (w.dataPtr|w.scalesPtr)&3 == 0
 }
 
+func isCUDAOutOfMemory(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "cuMemAlloc: CUDA_ERROR_OUT_OF_MEMORY")
+}
+
 func (d *FastDecoderCUDA) projectExpandedPrefill(stream uintptr, x uint64, w fastDecoderWeightGPU, bias, out uint64, tokens int) error {
 	elems := w.rows * w.cols
 	if err := d.ensureDWScratch(max(elems, d.maxQuantLayerElems)); err != nil {
-		if d.mixedPrefill {
+		if d.mixedPrefill && isCUDAOutOfMemory(err) {
 			// If there is no room for an extra FP32 matrix, keep using
 			// packed rows for this decoder without retrying every layer.
 			d.mixedPrefill = false
