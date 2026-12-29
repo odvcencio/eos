@@ -637,7 +637,7 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 			// Keep the resolved result type without mutating a shared tensor.
 			if kind == eosartifact.BackendCUDA && tensor != nil && value.Type.Tensor != nil && tensor.DType != value.Type.Tensor.DType {
 				switch kernel.DirectKernelOp() {
-				case "binary_add", "binary_sub", "binary_mul", "binary_div", "normalize", "rmsnorm":
+				case "binary_add", "binary_sub", "binary_mul", "binary_div", "normalize", "rmsnorm", "layernorm":
 					if want := value.Type.Tensor.DType; (want == "f16" || want == "f32") && (tensor.DType == "f16" || tensor.DType == "f32") {
 						typed := *tensor
 						typed.DType = want

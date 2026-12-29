@@ -225,7 +225,10 @@ only its own causal history. This path needs no extra score buffer.
 Kuda reads signed Q8 weights in groups of 64 and runs Q4 and Q8
 integer dot products (DP4A) for eligible single-token graphs. It
 quantizes activations on the GPU and can combine this step with residual
-addition and RMS normalization. Q4 uses separate even and odd lanes and
+addition and RMS normalization. With a dense cache and 128-wide heads,
+Q8 attention also packs its output for the next projection in the same
+launch. It writes FP32 values, signed bytes and one scale per 64 values.
+Q4 uses separate even and odd lanes and
 corrects for the zero point using the original activation sums.
 
 For short prompts and independent decode slots, Kuda shares a weight
@@ -858,12 +861,13 @@ pipeline residual(x: f32[T, D], delta: f32[T, D]) -> f32[T, D] {
 ```
 
 On NVIDIA devices with compute capability 7.5 or later, Eos loads the
-embedded PTX for direct elementwise `+`, `-`, `*`, `/`, `normalize` and
-`rmsnorm` kernels. The example stores two kernels. In portable pipelines,
-`normalize` and `rmsnorm` both divide each row by its L2 norm, leaving
-zero rows unchanged. Kuda accepts rank-2 and rank-3 tensors for these
-operations and uses one warp per row. An `f16` or `f32` tensor
-uses the existing FP32 computation buffers.
+embedded PTX for direct elementwise `+`, `-`, `*`, `/` and three normalization
+kernels. The example stores two kernels. In portable pipelines, `normalize`
+and `rmsnorm` divide each row by its L2 norm, leaving zero rows unchanged.
+`layernorm` subtracts the row mean and divides by `sqrt(variance + 1e-5)`.
+It has no learned scale or bias. Kuda accepts rank-2 and rank-3 tensors
+for these operations and uses one warp per row. Both `f16` and `f32`
+tensors use the existing FP32 computation buffers.
 
 Each image and its source digest use the existing `.mll` CUDA variant.
 Other operations and backends keep their usual paths. The flag rejects
@@ -874,8 +878,9 @@ or when combined with `--offline-*`. Embedded images run independently of
 #### Use Kuda for decoder prefill and training
 
 Set `EOS_KUDA=all` on Linux to use Kuda for FP32 and BF16 residual
-additions, BF16 conversion, and weighted RMSNorm forward passes on the
-same NVIDIA devices. Existing decoder packages work without recompilation.
+additions, BF16 conversion, and the forward and backward passes of
+RMSNorm and LayerNorm on the same NVIDIA devices. Existing decoder
+packages work without recompilation.
 During dense prefill Eos combines the attention residual with the MLP
 normalization, and the MLP residual with the next layer's normalization.
 The last layer still normalizes only the last token for the output head.
@@ -883,8 +888,10 @@ The last layer still normalizes only the last token for the output head.
 Weighted RMSNorm uses `x / sqrt(mean(x²) + epsilon)` and an optional
 scale. Fused BF16 addition rounds the saved residual to BF16 before
 accumulating its squared values in FP32. Training can save the inverse RMS
-for the backward pass. LayerNorm and the normalization backward kernels
-still use CUDA.
+for the backward pass. LayerNorm accepts optional scale and bias and
+can save the row mean and inverse standard deviation. Both backward
+kernels accumulate parameter gradients in FP32. The order of atomic
+updates across rows can change the last few bits of those gradients.
 
 To change these kernels, edit `internal/kudamap/maps.kd` or
 `internal/kudamap/norm.kd`. Run `go generate ./internal/kudamap` with a

@@ -201,6 +201,7 @@ func TestCUDAArithmeticUsesDeclaredOutputType(t *testing.T) {
 	for _, src := range []string{half, half + full, full + half,
 		"pipeline norm(x: f16[T,D]) -> f16[T,D] {return normalize(x)}",
 		"pipeline norm(x: f16[T,D]) -> f16[T,D] {return rmsnorm(x)}",
+		"pipeline norm(x: f16[T,D]) -> f16[T,D] {return layernorm(x)}",
 	} {
 		for _, ptx := range []bool{false, true} {
 			b, err := compiler.Build([]byte(src), compiler.Options{KudaPTX: ptx})

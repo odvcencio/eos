@@ -2690,7 +2690,7 @@ var fastKernelEntryNames = [fkCount]string{
 
 // Resolve the complete table once. No environment or function lookups
 // occur inside CUDA graph capture.
-var kudaForward = [...]struct {
+var kudaNormEntries = [...]struct {
 	kind fastKernelKind
 	name string
 }{
@@ -2699,6 +2699,9 @@ var kudaForward = [...]struct {
 	{fkAddBF16, "eos_add_bf16"}, {fkAddInplaceBF16, "eos_add_inplace_bf16"},
 	{fkRMSNormFwdF32, "eos_rms_f32"}, {fkRMSNormFwdBF16, "eos_rms_bf16"},
 	{fkResidualRMSNormFwdF32, "eos_add_rms_f32"}, {fkResidualRMSNormFwdBF16, "eos_add_rms_bf16"},
+	{fkLayerNormFwdF32, "eos_layer_f32"}, {fkLayerNormFwdBF16, "eos_layer_bf16"},
+	{fkLayerNormBwdF32, "eos_layer_grad_f32"}, {fkLayerNormBwdBF16, "eos_layer_grad_bf16"},
+	{fkRMSNormBwdF32, "eos_rms_grad_f32"}, {fkRMSNormBwdBF16, "eos_rms_grad_bf16"},
 }
 
 // FastKernels owns the CUDA modules used for training and inference.
@@ -2782,8 +2785,8 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 	// Keep the original launch ABI, including optional weights and saved
 	// inverse RMS. Resolve once before any stream enters graph capture.
 	if os.Getenv("EOS_KUDA") == "all" && (rt.ptr.major > 7 || rt.ptr.major == 7 && rt.ptr.minor >= 5) {
-		names := make([]string, len(kudaForward))
-		for i, entry := range kudaForward {
+		names := make([]string, len(kudaNormEntries))
+		for i, entry := range kudaNormEntries {
 			names[i] = entry.name
 		}
 		maps, err := newFastCustomModule(rt, kudamap.Module(), names, true)
@@ -2792,7 +2795,7 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 			return nil, fmt.Errorf("load Kuda residuals and normalization: %w", err)
 		}
 		k.maps = maps
-		for i, entry := range kudaForward {
+		for i, entry := range kudaNormEntries {
 			k.funcs[entry.kind] = maps.funcs[i]
 		}
 	}
@@ -3153,9 +3156,9 @@ func (k *FastKernels) EmbedScatterBwd(stream uintptr, tokens, gradOut, gradTable
 // Both paths use the same signed 32-bit launch arguments. The CUDA
 // reference also indexes rows with row*d and advances columns by up to
 // 256 lanes. Validate positive dimensions before either path narrows them.
-func checkRMSNormShape(rows, d int) error {
+func checkNormShape(rows, d int) error {
 	if d > math.MaxInt32-255 || rows > math.MaxInt32/d {
-		return fmt.Errorf("RMSNorm shape [%d,%d] exceeds int32 indexing", rows, d)
+		return fmt.Errorf("normalization shape [%d,%d] exceeds int32 indexing", rows, d)
 	}
 	return nil
 }
@@ -3164,7 +3167,7 @@ func (k *FastKernels) RMSNormFwd(stream uintptr, x, weight, out, invRmsOut uint6
 	if rows <= 0 || d <= 0 {
 		return nil
 	}
-	if err := checkRMSNormShape(rows, d); err != nil {
+	if err := checkNormShape(rows, d); err != nil {
 		return err
 	}
 	fk := fkRMSNormFwdF32
@@ -3182,7 +3185,7 @@ func (k *FastKernels) ResidualRMSNormFwd(stream uintptr, x, residual, weight, re
 	if rows <= 0 || d <= 0 {
 		return nil
 	}
-	if err := checkRMSNormShape(rows, d); err != nil {
+	if err := checkNormShape(rows, d); err != nil {
 		return err
 	}
 	fk := fkResidualRMSNormFwdF32
@@ -3201,8 +3204,14 @@ func (k *FastKernels) ResidualRMSNormFwd(stream uintptr, x, residual, weight, re
 }
 
 func (k *FastKernels) RMSNormBwd(stream uintptr, gradOut, x, weight, invRms, gradIn, gradWeight uint64, rows, d int, bf16 bool) error {
-	if rows <= 0 {
+	if rows <= 0 || d <= 0 {
 		return nil
+	}
+	if err := checkNormShape(rows, d); err != nil {
+		return err
+	}
+	if invRms == 0 {
+		return fmt.Errorf("RMSNorm backward requires saved inverse RMS")
 	}
 	fk := fkRMSNormBwdF32
 	if bf16 {
@@ -3216,8 +3225,11 @@ func (k *FastKernels) RMSNormBwd(stream uintptr, gradOut, x, weight, invRms, gra
 }
 
 func (k *FastKernels) LayerNormFwd(stream uintptr, x, weight, bias, out, meanOut, invStdOut uint64, rows, d int, eps float32, bf16 bool) error {
-	if rows <= 0 {
+	if rows <= 0 || d <= 0 {
 		return nil
+	}
+	if err := checkNormShape(rows, d); err != nil {
+		return err
 	}
 	fk := fkLayerNormFwdF32
 	if bf16 {
@@ -3231,8 +3243,14 @@ func (k *FastKernels) LayerNormFwd(stream uintptr, x, weight, bias, out, meanOut
 }
 
 func (k *FastKernels) LayerNormBwd(stream uintptr, gradOut, x, weight, mean, invStd, gradIn, gradWeight, gradBias uint64, rows, d int, bf16 bool) error {
-	if rows <= 0 {
+	if rows <= 0 || d <= 0 {
 		return nil
+	}
+	if err := checkNormShape(rows, d); err != nil {
+		return err
+	}
+	if mean == 0 || invStd == 0 {
+		return fmt.Errorf("LayerNorm backward requires saved mean and inverse standard deviation")
 	}
 	fk := fkLayerNormBwdF32
 	if bf16 {

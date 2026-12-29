@@ -6,34 +6,53 @@ func line(s: str) uses /io/stdout:wo {
     println("{}", s)
 }
 
-func warpSum() uses /io/stdout:wo {
-    var mask: u32 = 16
+// A LayerNorm backward row needs two independent reductions. Interleave
+// them so both sets of partials cross the block barrier together. Each
+// forward pass has its own shared slots, so no reader races a later store.
+func reduce_warps(pair: bool, start: u32) uses /io/stdout:wo {
+    var mask: u32 = start
     while mask != 0 {
         println("    shfl.sync.bfly.b32 %tmp, %sum, {}, 31, 0xffffffff;", mask)
+        if pair {
+            println("    shfl.sync.bfly.b32 %aux, %dot, {}, 31, 0xffffffff;", mask)
+        }
         line("    add.rn.f32 %sum, %sum, %tmp;")
+        if pair {
+            line("    add.rn.f32 %dot, %dot, %aux;")
+        }
         mask >>= 1
     }
 }
 
-// Every warp reads the same partials, avoiding a second block barrier.
-// No shared location is overwritten until the block exits.
-func blockSum() uses /io/stdout:wo {
-    warpSum()
+func blockSum(partials: str, pair: bool) uses /io/stdout:wo {
+    reduce_warps(pair, 16)
+    line("    mov.u32 %lane, %laneid;")
+    line("    shr.u32 %warp, %thread, 5;")
+    println("    mov.u32 %addr, {};", partials)
     line("""
-            mov.u32 %lane, %laneid;
-            shr.u32 %warp, %thread, 5;
-            mov.u32 %addr, sums;
             mad.lo.u32 %slot, %warp, 4, %addr;
             setp.eq.u32 %p, %lane, 0;
             @%p st.shared.f32 [%slot], %sum;
+    """)
+    if pair {
+        line("    @%p st.shared.f32 [%slot+32], %dot;")
+    }
+    line("""
             bar.sync 0;
             shr.u32 %warp, %step, 5;
+            and.b32 %lane, %lane, 7;
             setp.lt.u32 %p, %lane, %warp;
             mad.lo.u32 %slot, %lane, 4, %addr;
             mov.f32 %sum, 0f00000000;
             @%p ld.shared.f32 %sum, [%slot];
     """)
-    warpSum()
+    if pair {
+        line("    mov.f32 %dot, 0f00000000;")
+        line("    @%p ld.shared.f32 %dot, [%slot+32];")
+    }
+    // Every eight lanes load a copy of the same four or eight partials.
+    // Only three butterfly steps are needed to broadcast their sum.
+    reduce_warps(pair, 4)
 }
 
 // Widen before addition. BF16 storage rounds *before* the sum of squares.
@@ -187,7 +206,7 @@ func rms(name: str, packed: bool, fused: bool) uses /io/stdout:wo {
     line("    mov.f32 %sum, 0f00000000;")
     pass(true, packed, fused, bytes)
     line("REDUCE:")
-    blockSum()
+    blockSum("sums", false)
     line("""
             cvt.rn.f32.u32 %tmp, %cols;
             div.rn.f32 %sum, %sum, %tmp;
@@ -203,17 +222,255 @@ func rms(name: str, packed: bool, fused: bool) uses /io/stdout:wo {
     line("}")
 }
 
-// The portable normalize and rmsnorm operators both implement unweighted
-// L2 normalization. A zero row must stay zero. No epsilon or RMS divisor.
-func portable() uses /io/stdout:wo {
+// All statistics and parameter gradients are FP32. Per-element buffers
+// follow the activation type. A null scale or bias means one or zero.
+func training_row(packed: bool, backward: bool, centered: bool) uses /io/stdout:wo {
+    var bytes: usize = 4
+    if packed {
+        bytes = 2
+    }
     line("""
-        .visible .entry eos_normalize(
+            .param .u32 ROWS, .param .u32 COLS
+    """)
+    if !backward {
+        line("    , .param .f32 EPS")
+    }
+    line("""
+        )
+        .maxntid 256, 1, 1
+        {
+            .shared .align 4 .f32 partials[16];
+            .reg .pred %p, %nan, %weighted, %biased, %dw, %db;
+            .reg .u32 %thread, %row, %col, %cols, %step, %lane, %warp, %addr, %slot, %bits, %hi, %t;
+            .reg .u64 %x, %weight, %bias, %out, %saved, %base, %ptr, %dy, %gw, %gb;
+            .reg .f32 %v, %w, %b, %sum, %dot, %tmp, %aux, %inv, %mean, %eps, %width, %g, %dxhat, %xhat;
+            mov.u32 %row, %ctaid.x;
+            ld.param.u32 %t, [ROWS];
+            setp.ge.u32 %p, %row, %t;
+            @%p ret;
+            ld.param.u32 %cols, [COLS];
+            setp.eq.u32 %p, %cols, 0;
+            @%p ret;
+            mov.u32 %thread, %tid.x;
+            mov.u32 %step, %ntid.x;
+            ld.param.u64 %x, [X];
+            ld.param.u64 %weight, [WEIGHT];
+            ld.param.u64 %out, [OUT];
+            setp.ne.u64 %weighted, %weight, 0;
+            cvt.rn.f32.u32 %width, %cols;
+            mul.wide.u32 %base, %row, %cols;
+    """)
+    println("    mul.lo.u64 %base, %base, {};", bytes)
+    line("    add.u64 %x, %x, %base;")
+    line("    add.u64 %out, %out, %base;")
+    if backward {
+        line("""
+                ld.param.u64 %dy, [DY];
+                add.u64 %dy, %dy, %base;
+                ld.param.u64 %gw, [DW];
+                setp.ne.u64 %dw, %gw, 0;
+                ld.param.u64 %saved, [INV];
+                mad.wide.u32 %saved, %row, 4, %saved;
+                ld.global.f32 %inv, [%saved];
+        """)
+        if centered {
+            line("""
+                    ld.param.u64 %gb, [DB];
+                    setp.ne.u64 %db, %gb, 0;
+                    ld.param.u64 %saved, [MEAN];
+                    mad.wide.u32 %saved, %row, 4, %saved;
+                    ld.global.f32 %mean, [%saved];
+            """)
+        }
+    } else {
+        line("""
+                ld.param.u64 %bias, [BIAS];
+                setp.ne.u64 %biased, %bias, 0;
+                ld.param.f32 %eps, [EPS];
+        """)
+    }
+}
+
+func save_stat(param: str, value: str) uses /io/stdout:wo {
+    println("    ld.param.u64 %saved, [{}];", param)
+    line("""
+            setp.ne.u64 %p, %saved, 0;
+            setp.eq.and.u32 %p, %thread, 0, %p;
+            mad.wide.u32 %saved, %row, 4, %saved;
+    """)
+    println("    @%p st.global.f32 [%saved], {};", value)
+}
+
+// Two-pass centered variance avoids subtracting large nearly equal moments.
+// Stream one column per thread at a time to bound the register count.
+func layer_pass(stage: u32, packed: bool, bytes: usize) uses /io/stdout:wo {
+    line("    mov.u32 %col, %thread;")
+    line("    mov.f32 %sum, 0f00000000;")
+    println("PASS{}:", stage)
+    line("    setp.ge.u32 %p, %col, %cols;")
+    println("    @%p bra END{};", stage)
+    address("%x", bytes)
+    load("%ptr", "%v", packed, false)
+    if stage == 0 {
+        line("    add.rn.f32 %sum, %sum, %v;")
+    } else {
+        line("    sub.rn.f32 %v, %v, %mean;")
+        if stage == 1 {
+            line("    fma.rn.f32 %sum, %v, %v, %sum;")
+        } else {
+            address("%weight", bytes)
+            load("%ptr", "%w", packed, true)
+            address("%bias", bytes)
+            line("    mov.f32 %b, 0f00000000;")
+            if packed {
+                line("    @%biased ld.global.u16 %bits, [%ptr];")
+                line("    @%biased shl.b32 %bits, %bits, 16;")
+                line("    @%biased mov.b32 %b, %bits;")
+            } else {
+                line("    @%biased ld.global.f32 %b, [%ptr];")
+            }
+            // Without a weight, CUDA contracts the inverse and bias.
+            line("    @%weighted mul.rn.f32 %v, %v, %inv;")
+            line("    @%weighted fma.rn.f32 %v, %v, %w, %b;")
+            line("    @!%weighted fma.rn.f32 %v, %v, %inv, %b;")
+            address("%out", bytes)
+            store("%ptr", packed, false)
+        }
+    }
+    line("    add.u32 %col, %col, %step;")
+    println("    bra PASS{};", stage)
+    println("END{}:", stage)
+}
+
+func layer(name: str, packed: bool) uses /io/stdout:wo {
+    var bytes: usize = 4
+    if packed {
+        bytes = 2
+    }
+    println(".visible .entry {}(", name)
+    line("""
+            .param .u64 X, .param .u64 WEIGHT, .param .u64 BIAS,
+            .param .u64 OUT, .param .u64 MEAN, .param .u64 INV,
+    """)
+    training_row(packed, false, true)
+    line("    .shared .align 4 .f32 variance[8];")
+    layer_pass(0, packed, bytes)
+    blockSum("partials", false)
+    line("    div.rn.f32 %mean, %sum, %width;")
+    layer_pass(1, packed, bytes)
+    blockSum("variance", false)
+    line("""
+            div.rn.f32 %sum, %sum, %width;
+            add.rn.f32 %sum, %sum, %eps;
+            rsqrt.approx.f32 %inv, %sum;
+    """)
+    save_stat("MEAN", "%mean")
+    save_stat("INV", "%inv")
+    layer_pass(2, packed, bytes)
+    line("    ret;")
+    line("}")
+}
+
+func grad_inputs(packed: bool, centered: bool, bytes: usize) uses /io/stdout:wo {
+    address("%x", bytes)
+    load("%ptr", "%xhat", packed, false)
+    address("%dy", bytes)
+    load("%ptr", "%g", packed, false)
+    address("%weight", bytes)
+    load("%ptr", "%w", packed, true)
+    if centered {
+        line("    sub.rn.f32 %xhat, %xhat, %mean;")
+    }
+    line("    mul.rn.f32 %xhat, %xhat, %inv;")
+}
+
+// Each thread owns one strided set of columns. The final pass writes
+// input gradients and accumulates optional parameter gradients across rows.
+func backward(name: str, packed: bool, centered: bool) uses /io/stdout:wo {
+    var bytes: usize = 4
+    if packed {
+        bytes = 2
+    }
+    println(".visible .entry {}(", name)
+    line("    .param .u64 DY, .param .u64 X, .param .u64 WEIGHT,")
+    if centered {
+        line("    .param .u64 MEAN,")
+    }
+    line("    .param .u64 INV, .param .u64 OUT, .param .u64 DW,")
+    if centered {
+        line("    .param .u64 DB,")
+    }
+    training_row(packed, true, centered)
+    line("""
+            mov.f32 %sum, 0f00000000;
+            mov.f32 %dot, 0f00000000;
+            mov.u32 %col, %thread;
+        ACCUM:
+            setp.ge.u32 %p, %col, %cols;
+            @%p bra REDUCE;
+    """)
+    grad_inputs(packed, centered, bytes)
+    line("    mul.rn.f32 %dxhat, %g, %w;")
+    if centered {
+        line("    add.rn.f32 %dot, %dot, %dxhat;")
+    }
+    line("""
+            fma.rn.f32 %sum, %dxhat, %xhat, %sum;
+            add.u32 %col, %col, %step;
+            bra ACCUM;
+        REDUCE:
+    """)
+    blockSum("partials", centered)
+    line("    div.rn.f32 %sum, %sum, %width;")
+    if centered {
+        line("    div.rn.f32 %dot, %dot, %width;")
+    }
+    line("""
+            mov.u32 %col, %thread;
+        GRAD:
+            setp.ge.u32 %p, %col, %cols;
+            @%p ret;
+    """)
+    grad_inputs(packed, centered, bytes)
+    if centered {
+        // Preserve CUDA's single rounding of dy * weight - mean(dxhat).
+        line("    neg.f32 %tmp, %dot;")
+        line("    fma.rn.f32 %dxhat, %g, %w, %tmp;")
+        line("    neg.f32 %tmp, %xhat;")
+        line("    fma.rn.f32 %v, %tmp, %sum, %dxhat;")
+    } else {
+        line("    neg.f32 %tmp, %xhat;")
+        line("    @%weighted mul.rn.f32 %tmp, %tmp, %sum;")
+        line("    @%weighted fma.rn.f32 %v, %g, %w, %tmp;")
+        line("    @!%weighted fma.rn.f32 %v, %tmp, %sum, %g;")
+    }
+    line("    mul.rn.f32 %v, %inv, %v;")
+    address("%out", bytes)
+    store("%ptr", packed, false)
+    address("%gw", 4)
+    line("    mul.rn.f32 %tmp, %g, %xhat;")
+    line("    @%dw red.global.add.f32 [%ptr], %tmp;")
+    if centered {
+        address("%gb", 4)
+        line("    @%db red.global.add.f32 [%ptr], %g;")
+    }
+    line("    add.u32 %col, %col, %step;")
+    line("    bra GRAD;")
+    line("}")
+}
+
+// Portable normalize and rmsnorm implement L2 without epsilon. LayerNorm
+// centers each row and uses the same variance epsilon as the CPU backend.
+func portable(name: str, centered: bool) uses /io/stdout:wo {
+    println(".visible .entry {}(", name)
+    line("""
             .param .u64 X, .param .u64 OUT, .param .u32 ROWS, .param .u32 COLS)
         {
             .reg .pred %p;
             .reg .u32 %row, %col, %cols, %step, %lane, %block;
             .reg .u64 %x, %out, %base, %ptr;
             .reg .f32 %v, %sum, %tmp, %inv;
+            .reg .f32 %mean, %width;
             mov.u32 %row, %tid.x;
             mov.u32 %step, %ntid.x;
             mov.u32 %block, %ctaid.x;
@@ -238,23 +495,61 @@ func portable() uses /io/stdout:wo {
             @%p bra REDUCE;
             mad.wide.u32 %ptr, %col, 4, %x;
             ld.global.f32 %v, [%ptr];
-            fma.rn.f32 %sum, %v, %v, %sum;
+    """)
+    if centered {
+        line("    add.rn.f32 %sum, %sum, %v;")
+    } else {
+        line("    fma.rn.f32 %sum, %v, %v, %sum;")
+    }
+    line("""
             add.u32 %col, %col, 32;
             bra LOOP;
         REDUCE:
     """)
-    warpSum()
+    reduce_warps(false, 16)
+    if centered {
+        line("""
+                cvt.rn.f32.u32 %width, %cols;
+                div.rn.f32 %mean, %sum, %width;
+                mov.f32 %sum, 0f00000000;
+                mov.u32 %col, %lane;
+            VAR:
+                setp.ge.u32 %p, %col, %cols;
+                @%p bra VAR_REDUCE;
+                mad.wide.u32 %ptr, %col, 4, %x;
+                ld.global.f32 %v, [%ptr];
+                sub.rn.f32 %v, %v, %mean;
+                fma.rn.f32 %sum, %v, %v, %sum;
+                add.u32 %col, %col, 32;
+                bra VAR;
+            VAR_REDUCE:
+        """)
+        reduce_warps(false, 16)
+        line("""
+                div.rn.f32 %sum, %sum, %width;
+                add.rn.f32 %sum, %sum, 0f3727c5ac;
+                rsqrt.approx.f32 %inv, %sum;
+        """)
+    } else {
+        line("""
+                sqrt.rn.f32 %sum, %sum;
+                setp.eq.f32 %p, %sum, 0f00000000;
+                selp.f32 %sum, 0f3f800000, %sum, %p;
+                div.rn.f32 %inv, 0f3f800000, %sum;
+        """)
+    }
     line("""
-            sqrt.rn.f32 %sum, %sum;
-            setp.eq.f32 %p, %sum, 0f00000000;
-            selp.f32 %sum, 0f3f800000, %sum, %p;
-            div.rn.f32 %inv, 0f3f800000, %sum;
             mov.u32 %col, %lane;
         WRITE:
             setp.ge.u32 %p, %col, %cols;
             @%p ret;
             mad.wide.u32 %ptr, %col, 4, %x;
             ld.global.f32 %v, [%ptr];
+    """)
+    if centered {
+        line("    sub.rn.f32 %v, %v, %mean;")
+    }
+    line("""
             mul.rn.f32 %v, %v, %inv;
             mad.wide.u32 %ptr, %col, 4, %out;
             st.global.f32 [%ptr], %v;
@@ -270,5 +565,12 @@ func main() uses /io/stdout:wo {
     rms("eos_rms_bf16", true, false)
     rms("eos_add_rms_f32", false, true)
     rms("eos_add_rms_bf16", true, true)
-    portable()
+    layer("eos_layer_f32", false)
+    layer("eos_layer_bf16", true)
+    backward("eos_layer_grad_f32", false, true)
+    backward("eos_layer_grad_bf16", true, true)
+    backward("eos_rms_grad_f32", false, false)
+    backward("eos_rms_grad_bf16", true, false)
+    portable("eos_normalize", false)
+    portable("eos_layernorm", true)
 }

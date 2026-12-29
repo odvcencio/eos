@@ -236,7 +236,7 @@ func normalizeCUDAArch(raw string) (string, error) {
 // Both storage types use the CUDA launcher's float32 buffers.
 func kudaMapDType(dtype string) bool { return dtype == "f16" || dtype == "f32" }
 
-// Seal direct maps and the portable one-warp L2 operations. The latter
+// Seal direct maps and the portable one-warp row operations. The latter
 // use (input, output, rows, cols), unlike weighted decoder RMSNorm.
 func sealKudaMaps(mod *eosartifact.Module) error {
 	count := 0
@@ -247,6 +247,8 @@ func sealKudaMaps(mod *eosartifact.Module) error {
 		case "binary_add", "binary_sub", "binary_mul", "binary_div":
 		case "normalize", "rmsnorm":
 			name = "normalize"
+		case "layernorm":
+			name = "layernorm"
 		default:
 			continue
 		}
@@ -254,7 +256,7 @@ func sealKudaMaps(mod *eosartifact.Module) error {
 			if v.Type.Tensor == nil || !kudaMapDType(v.Type.Tensor.DType) {
 				return fmt.Errorf("kernel %q: Kuda PTX requires f16 or f32 tensor inputs and output", kernel.Name)
 			}
-			if rank := len(v.Type.Tensor.Shape); name == "normalize" && rank != 2 && rank != 3 {
+			if rank := len(v.Type.Tensor.Shape); (name == "normalize" || name == "layernorm") && rank != 2 && rank != 3 {
 				return fmt.Errorf("kernel %q: Kuda PTX normalization requires a rank-2 or rank-3 tensor, got rank %d", kernel.Name, rank)
 			}
 		}
@@ -272,7 +274,7 @@ func sealKudaMaps(mod *eosartifact.Module) error {
 		}
 	}
 	if count == 0 {
-		return fmt.Errorf("Kuda PTX requires a direct elementwise +, -, *, /, normalize or rmsnorm kernel")
+		return fmt.Errorf("Kuda PTX requires a direct elementwise +, -, *, /, normalize, rmsnorm or layernorm kernel")
 	}
 	return nil
 }

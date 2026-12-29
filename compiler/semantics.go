@@ -861,7 +861,7 @@ func inferSemanticCallType(call *syntax.CallExpr, callable *syntax.CallableDecl,
 			diags = append(diags, diagnosticError(call.Span, "%s requires a tensor input", call.Callee))
 			return hir.Type{}, diags
 		}
-		if env.kudaPTX && (call.Callee == "normalize" || call.Callee == "rmsnorm") && args[0].Tensor != nil {
+		if env.kudaPTX && (call.Callee == "normalize" || call.Callee == "rmsnorm" || call.Callee == "layernorm") && args[0].Tensor != nil {
 			// Entries of different ranks can share one generated kernel.
 			// Validate each call before deduplication.
 			if !kudaMapDType(args[0].Tensor.DType) {
