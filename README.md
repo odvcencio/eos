@@ -860,7 +860,9 @@ On a CUDA device with compute capability 7.5 or later, Eos loads the
 embedded PTX for direct elementwise `+`, `-`, `*` and `/` kernels. The
 compiler records each image and its source digest in the existing `.mll`
 CUDA variant. Other operations and other backends keep their usual paths.
-The flag fails when no kernel qualifies or when combined with `--offline-*`.
+Use `f16` or `f32` for tensor arithmetic. The flag rejects other arithmetic
+types, including integer operations in a second pipeline. It also fails
+when no kernel qualifies or when combined with `--offline-*`.
 The compiled images run independently of `EOS_KUDA`. Omit `--kuda-ptx` to
 build the usual source variants.
 

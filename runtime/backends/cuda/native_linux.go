@@ -3749,6 +3749,12 @@ func (rt *deviceRuntime) runElementWiseKernel(deviceKernel *deviceKernel, kernel
 		return nil, fmt.Errorf("kernel %q expected matching input shapes", kernel.Name)
 	}
 	elements := lhs.Elements()
+	if elements < 0 || elements > math.MaxInt32 || len(lhs.F32) != elements || len(rhs.F32) != elements {
+		return nil, fmt.Errorf("kernel %q expected matching float buffers and a 32-bit element count", kernel.Name)
+	}
+	if elements == 0 {
+		return []*backend.Tensor{newOutputTensor(kernel, append([]int(nil), lhs.Shape...), nil)}, nil
+	}
 	lhsBuf, err := rt.uploadFloat32(lhs.F32)
 	if err != nil {
 		return nil, err

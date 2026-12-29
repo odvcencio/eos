@@ -373,6 +373,12 @@ func inferSemanticExprType(expr syntax.Expr, callable *syntax.CallableDecl, loca
 		if !sameTensorShape(left.Tensor, right.Tensor) {
 			diags = append(diags, diagnosticError(e.Span, "binary operator %q requires equal tensor shapes; got %s and %s", e.Op, typeString(left), typeString(right)))
 		}
+		// Check every use before lowering coalesces arithmetic kernels by
+		// operator. An integer use can otherwise inherit a float image from
+		// another pipeline that uses the same operator.
+		if env.kudaPTX && left.Tensor != nil && !kudaMapDType(left.Tensor.DType) {
+			diags = append(diags, diagnosticError(e.Span, "Kuda PTX requires f16 or f32 tensor arithmetic, got %s", left.Tensor.DType))
+		}
 		if left.Tensor != nil && right.Tensor != nil && left.Tensor.DType != right.Tensor.DType {
 			diags = append(diags, diagnosticError(e.Span, "binary operator %q requires matching dtypes; got %s and %s", e.Op, left.Tensor.DType, right.Tensor.DType))
 		}

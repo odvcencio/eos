@@ -67,6 +67,7 @@ func Build(src []byte, opts Options) (*Bundle, error) {
 		return nil, &DiagnosticsError{Diagnostics: diags}
 	}
 	env := newModuleTypeEnv(file)
+	env.kudaPTX = opts.KudaPTX
 	if sema := semanticDiagnosticsWithEnv(file, env); len(sema) > 0 {
 		return nil, &DiagnosticsError{Diagnostics: sema}
 	}
@@ -2143,6 +2144,7 @@ func strconvSafeName(in string) string {
 }
 
 type moduleTypeEnv struct {
+	kudaPTX   bool
 	params    map[string]hir.Type
 	callables map[string]*syntax.CallableDecl
 	consts    map[string]string

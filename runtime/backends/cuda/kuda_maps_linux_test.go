@@ -142,3 +142,19 @@ func TestKudaResidualMaps(t *testing.T) {
 		})
 	}
 }
+
+func TestKudaMapRejectsInvalidStorageBeforeLaunch(t *testing.T) {
+	a := backend.NewTensorI32([]int{1}, []int32{8})
+	b := backend.NewTensorF32([]int{1}, []float32{9})
+	rt := new(deviceRuntime)
+	for _, inputs := range [][]*backend.Tensor{{a, b}, {b, a}, {a, a}} {
+		if _, err := rt.runElementWiseKernel(nil, eosartifact.Kernel{}, nil, inputs); err == nil {
+			t.Fatal("accepted missing float storage")
+		}
+	}
+	empty := backend.NewTensorF32([]int{0, 2}, nil)
+	got, err := rt.runElementWiseKernel(nil, eosartifact.Kernel{}, nil, []*backend.Tensor{empty, empty})
+	if err != nil || len(got) != 1 || !empty.EqualShape(got[0]) {
+		t.Fatalf("empty output: %v %v", got, err)
+	}
+}

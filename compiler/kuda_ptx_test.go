@@ -64,3 +64,19 @@ func TestKudaPTXRejectsNoMatches(t *testing.T) {
 		t.Fatalf("expected explicit failure, got %v", err)
 	}
 }
+
+func TestKudaPTXRequiresFloatMaps(t *testing.T) {
+	const floats = "pipeline floats(x: f32[T, D], y: f32[T, D]) -> f32[T, D] { return x + y }\n"
+	const ints = "pipeline ints(a: i32[T, D], b: i32[T, D]) -> i32[T, D] { return a + b }\n"
+	for _, src := range []string{ints, floats + ints, ints + floats, strings.ReplaceAll(ints, "i32", "i64")} {
+		if _, err := Build([]byte(src), Options{}); err != nil {
+			t.Fatalf("default build: %v", err)
+		}
+		if _, err := Build([]byte(src), Options{KudaPTX: true}); err == nil || !strings.Contains(err.Error(), "Kuda PTX") {
+			t.Fatalf("expected float-only diagnostic for %q, got %v", src, err)
+		}
+	}
+	if _, err := Build([]byte(strings.ReplaceAll(floats, "f32", "f16")), Options{KudaPTX: true}); err != nil {
+		t.Fatal(err)
+	}
+}

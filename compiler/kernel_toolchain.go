@@ -232,6 +232,9 @@ func normalizeCUDAArch(raw string) (string, error) {
 	return arch, nil
 }
 
+// Both storage types use the CUDA launcher's float32 buffers.
+func kudaMapDType(dtype string) bool { return dtype == "f16" || dtype == "f32" }
+
 // Seal only the direct, ordered two-input operations whose CUDA ABI is
 // (lhs, rhs, output, elements). Leave other variants source-backed.
 func sealKudaMaps(mod *eosartifact.Module) error {
@@ -242,6 +245,11 @@ func sealKudaMaps(mod *eosartifact.Module) error {
 		case "binary_add", "binary_sub", "binary_mul", "binary_div":
 		default:
 			continue
+		}
+		for _, v := range [...]eosartifact.ValueBinding{kernel.Inputs[0], kernel.Inputs[1], kernel.Outputs[0]} {
+			if v.Type.Tensor == nil || !kudaMapDType(v.Type.Tensor.DType) {
+				return fmt.Errorf("kernel %q: Kuda PTX requires f16 or f32 tensor inputs and output", kernel.Name)
+			}
 		}
 		for i := range kernel.Variants {
 			v := &kernel.Variants[i]
