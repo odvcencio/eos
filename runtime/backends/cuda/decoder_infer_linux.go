@@ -4671,6 +4671,8 @@ type FastDecoderCUDA struct {
 	dQXSum uint64
 	dQXCap int
 
+	q8DP4AWeights bool
+
 	// Pinned host staging buffers for genuinely async HtoD/DtoH DMA.
 	hEmbeds      unsafe.Pointer
 	hEmbedsBytes int
@@ -5040,6 +5042,7 @@ func NewFastDecoderCUDA(
 		return cleanupOnErr(err)
 	}
 	d.dQXCap = qxCap
+	d.q8DP4AWeights = d.supportsQ8DP4A()
 	if err := d.loadKudaDecoder(); err != nil {
 		return cleanupOnErr(err)
 	}
@@ -5358,6 +5361,25 @@ func (d *FastDecoderCUDA) newKVCache(maxSeqLen int, dense bool) (*FastDecoderKVC
 	return c, nil
 }
 
+// The weight layout is fixed for the decoder lifetime. Use the same test
+// for prefill precision and graph decode, even with repeated logical layers.
+func (d *FastDecoderCUDA) supportsQ8DP4A() bool {
+	hidden, inter := d.cfg.HiddenSize, d.cfg.IntermediateSize
+	if d.dQXCap == 0 || hidden < 1024 || d.qDim < 1024 || d.kvDim < 1024 || inter < 1024 ||
+		(hidden|d.qDim|inter)&63 != 0 || len(d.layers) == 0 {
+		return false
+	}
+	for i := range d.layers {
+		gl := &d.layers[i]
+		for _, w := range [...]*fastDecoderWeightGPU{&gl.wq, &gl.wk, &gl.wv, &gl.wo, &gl.wGate, &gl.wUp, &gl.wDown} {
+			if w.format != "q8" || w.groupSize != 64 || w.dataPtr&15 != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (d *FastDecoderCUDA) ensureDWScratch(elems int) error {
 	if elems <= d.dWScratchElems && d.dWScratch != 0 {
 		return nil
@@ -5468,6 +5490,9 @@ func (d *FastDecoderCUDA) linearProject(stream uintptr, x uint64, w fastDecoderW
 	}
 
 	if d.kudaRows != nil {
+		if d.canExpandQ8(w, t) {
+			return d.projectExpandedQ8(stream, x, w, bias, out, t)
+		}
 		return d.kudaProject(stream, x, w, bias, out, t)
 	}
 	wF32Ptr := w.dataPtr
@@ -6426,23 +6451,7 @@ func (d *FastDecoderCUDA) enqueueDenseDecodeGraphStep(stream uintptr, cache *Fas
 			}
 		}
 	}
-	useQ8DP4A := noLoRA && !useQ4DP4A && d.dQXCap > 0 && hidden >= 1024 && (hidden&63) == 0 && (d.qDim&63) == 0 && (inter&63) == 0 &&
-		d.qDim >= 1024 && d.kvDim >= 1024 && inter >= 1024 &&
-		d.layers[0].wq.format == "q8" && d.layers[0].wq.groupSize == 64 &&
-		((d.layers[0].wq.dataPtr | d.layers[0].wk.dataPtr | d.layers[0].wv.dataPtr) & 15) == 0
-	if useQ8DP4A {
-		for l := 0; l < logical; l++ {
-			gl := &d.layers[d.cfg.LogicalPhysicalLayer(l)]
-			if gl.wq.format != "q8" || gl.wk.format != "q8" || gl.wv.format != "q8" ||
-				gl.wo.format != "q8" || gl.wGate.format != "q8" || gl.wUp.format != "q8" || gl.wDown.format != "q8" ||
-				gl.wq.groupSize != 64 || gl.wk.groupSize != 64 || gl.wv.groupSize != 64 ||
-				gl.wo.groupSize != 64 || gl.wGate.groupSize != 64 || gl.wUp.groupSize != 64 || gl.wDown.groupSize != 64 ||
-				((gl.wq.dataPtr|gl.wk.dataPtr|gl.wv.dataPtr|gl.wo.dataPtr|gl.wGate.dataPtr|gl.wUp.dataPtr|gl.wDown.dataPtr)&15) != 0 {
-				useQ8DP4A = false
-				break
-			}
-		}
-	}
+	useQ8DP4A := noLoRA && !useQ4DP4A && d.q8DP4AWeights
 	quantQ4X := func(src uint64, cols int) error {
 		gx := uint32(((cols >> 6) + 3) / 4)
 		return d.launchQ4(stream, dikQuantXQ464, gx, 128, []fastTypedArg{

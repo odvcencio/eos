@@ -15,13 +15,15 @@ var kudaQ4PTX []byte
 var kudaRowsPTX []byte
 
 const (
-	kdQ4Base   = kdTQBase + kdTQCount
-	kdQ4Multi  = kdMV + 1
-	kdQ4Narrow = kdQ4Multi + 1
-	kdRowsBase = kdQ4Base + kdQ4Narrow + 1
-	kdRowsQ4   = 0
-	kdRowsQ8   = 3
-	kdRowsF32  = 6
+	kdQ4Base       = kdTQBase + kdTQCount
+	kdQ4Multi      = kdMV + 1
+	kdQ4Narrow     = kdQ4Multi + 1
+	kdRowsBase     = kdQ4Base + kdQ4Narrow + 1
+	kdRowsQ4       = 0
+	kdRowsQ8       = 3
+	kdRowsF32      = 6
+	kdRowsExpandQ8 = 9
+	kdRowsBias     = 10
 )
 
 // Match CUDA's choice of 8 or 32 columns per lane before quantizing KV.
@@ -149,6 +151,41 @@ func (d *FastDecoderCUDA) kudaProject(stream uintptr, x uint64, w fastDecoderWei
 	return d.launchKuda(stream, d.kudaRows, entry, grid, 128, []fastTypedArg{
 		fastPtrArg(x), fastPtrArg(w.dataPtr), fastPtrArg(w.scalesPtr), fastPtrArg(bias), fastPtrArg(out),
 		fastIntArg(tokens), fastIntArg(w.rows), fastIntArg(w.cols), fastIntArg(group),
+	})
+}
+
+// A small difference in the prefill reduction can cross a quantization
+// threshold on the first DP4A decode step. Match CUDA's pedantic FP32 GEMM
+// for these prompts only. Single-token, batched and Tensor Core projections
+// keep their packed kernels. The expander indexes bytes with 32 bits.
+func (d *FastDecoderCUDA) canExpandQ8(w fastDecoderWeightGPU, tokens int) bool {
+	return d.q8DP4AWeights && len(d.activeLoRAs) == 0 && tokens > 1 &&
+		w.format == "q8" && w.groupSize == 64 && w.cols > 0 && w.cols%64 == 0 &&
+		w.rows > 0 && w.rows <= math.MaxInt32/w.cols && w.rows <= math.MaxInt32/tokens &&
+		w.dataPtr != 0 && w.scalesPtr != 0 && (w.dataPtr|w.scalesPtr)&3 == 0
+}
+
+func (d *FastDecoderCUDA) projectExpandedQ8(stream uintptr, x uint64, w fastDecoderWeightGPU, bias, out uint64, tokens int) error {
+	elems := w.rows * w.cols
+	if err := d.ensureDWScratch(max(elems, d.maxQuantLayerElems)); err != nil {
+		return err
+	}
+	// Expansion counts packed words. The optional bias counts FP32 elements.
+	words := elems / 4
+	if err := d.launchKuda(stream, d.kudaRows, kdRowsExpandQ8, uint32((words+255)/256), 256, []fastTypedArg{
+		fastPtrArg(w.dataPtr), fastPtrArg(w.scalesPtr), fastPtrArg(d.dWScratch), fastIntArg(words),
+	}); err != nil {
+		return err
+	}
+	if err := d.lt.MatMulF32Pedantic(stream, x, d.dWScratch, out, tokens, w.rows, w.cols, false, true, 1, 0); err != nil {
+		return err
+	}
+	if bias == 0 {
+		return nil
+	}
+	n := tokens * w.rows
+	return d.launchKuda(stream, d.kudaRows, kdRowsBias, uint32((n+255)/256), 256, []fastTypedArg{
+		fastPtrArg(out), fastPtrArg(bias), fastIntArg(n), fastIntArg(w.rows),
 	})
 }
 
