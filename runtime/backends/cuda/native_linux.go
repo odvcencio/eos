@@ -3752,8 +3752,14 @@ func (rt *deviceRuntime) runElementWiseKernel(deviceKernel *deviceKernel, kernel
 	if elements < 0 || elements > math.MaxInt32 || len(lhs.F32) != elements || len(rhs.F32) != elements {
 		return nil, fmt.Errorf("kernel %q expected matching float buffers and a 32-bit element count", kernel.Name)
 	}
+	// Multiple pipelines can share this kernel by operator. Both f16 and
+	// f32 use float buffers, but the result type follows this invocation.
+	out := newOutputTensor(kernel, append([]int(nil), lhs.Shape...), nil)
+	if lhs.DType == rhs.DType && (lhs.DType == "f16" || lhs.DType == "f32") {
+		out.DType = lhs.DType
+	}
 	if elements == 0 {
-		return []*backend.Tensor{newOutputTensor(kernel, append([]int(nil), lhs.Shape...), nil)}, nil
+		return []*backend.Tensor{out}, nil
 	}
 	lhsBuf, err := rt.uploadFloat32(lhs.F32)
 	if err != nil {
@@ -3765,7 +3771,7 @@ func (rt *deviceRuntime) runElementWiseKernel(deviceKernel *deviceKernel, kernel
 		return nil, err
 	}
 	defer rt.freeBuffer(rhsBuf)
-	outHost := make([]float32, elements)
+	out.F32 = make([]float32, elements)
 	outBuf, err := rt.allocFloat32(elements)
 	if err != nil {
 		return nil, err
@@ -3780,10 +3786,10 @@ func (rt *deviceRuntime) runElementWiseKernel(deviceKernel *deviceKernel, kernel
 	}); err != nil {
 		return nil, err
 	}
-	if err := rt.downloadFloat32(outHost, outBuf); err != nil {
+	if err := rt.downloadFloat32(out.F32, outBuf); err != nil {
 		return nil, err
 	}
-	return []*backend.Tensor{newOutputTensor(kernel, append([]int(nil), lhs.Shape...), outHost)}, nil
+	return []*backend.Tensor{out}, nil
 }
 
 func (rt *deviceRuntime) runUnaryKernel(deviceKernel *deviceKernel, kernel eosartifact.Kernel, prog *backend.NativeKernelProgram, inputs []*backend.Tensor) ([]*backend.Tensor, error) {

@@ -21,6 +21,7 @@ func TestKudaMLLArithmetic(t *testing.T) {
 	t.Setenv("EOS_KUDA", "0")
 	const src = `
 pipeline sum(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a + b }
+pipeline half(x: f16[T, D], y: f16[T, D]) -> f16[T, D] { return x + y }
 pipeline diff(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a - b }
 pipeline product(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a * b }
 pipeline quotient(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a / b }
@@ -68,6 +69,9 @@ pipeline quotient(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a / b }
 			if v.Metadata["device_execution"] != true || v.Metadata["launch_compiler"] != "offline_ptx" {
 				t.Fatalf("%s did not launch offline PTX: %v", name, v.Metadata)
 			}
+			if typ := v.Data.(*backend.Tensor).DType; typ != "f32" {
+				t.Fatalf("%s returned %s", name, typ)
+			}
 			got := v.Data.(*backend.Tensor).F32
 			if len(got) != n {
 				t.Fatalf("%s length %d", name, len(got))
@@ -77,6 +81,23 @@ pipeline quotient(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a / b }
 					t.Fatalf("%s[%d] got %g want %g", name, i, x, want)
 				}
 			}
+		}
+	}
+	// The half pipeline shares binary_add with sum and keeps its own tag.
+	res, err := exec.Run(ctx, backend.Request{Entry: "half", Inputs: map[string]any{
+		"x": backend.NewTensorF16([]int{1, 2}, []float32{1, 2}),
+		"y": backend.NewTensorF16([]int{1, 2}, []float32{3, 4}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Outputs) != 1 {
+		t.Fatal("missing half output")
+	}
+	for _, v := range res.Outputs {
+		out := v.Data.(*backend.Tensor)
+		if v.Metadata["launch_compiler"] != "offline_ptx" || out.DType != "f16" || len(out.F32) != 2 || out.F32[0] != 4 || out.F32[1] != 6 {
+			t.Fatalf("half output: %+v", v)
 		}
 	}
 }
