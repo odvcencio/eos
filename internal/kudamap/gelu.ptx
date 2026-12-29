@@ -1,0 +1,359 @@
+.version 6.5
+.target sm_75
+.address_size 64
+
+.visible .entry eos_gelu(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %offset;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %offset;
+    ld.global.f32 %v0, [%addr0];
+    .reg .f32 %local0;
+    mov.f32 %local0, %v0;
+    mov.f32 %v0, 0f3f4c422a;
+    mov.f32 %v1, %local0;
+    mov.f32 %v2, 0f3d372713;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    {
+    .reg .f32 %z, %r;
+    .reg .pred %tiny;
+    abs.f32 %z, %v0;
+    setp.le.f32 %tiny, %z, 0f39800000;
+    mul.rn.f32 %z, %z, 0fc038aa3b;
+    ex2.approx.f32 %z, %z;
+    add.rn.f32 %r, %z, 0f3f800000;
+    rcp.approx.f32 %r, %r;
+    add.rn.f32 %z, %z, %z;
+    neg.f32 %z, %z;
+    fma.rn.f32 %r, %z, %r, 0f3f800000;
+    @!%tiny copysign.f32 %v0, %v0, %r;
+    }
+    .reg .f32 %local1;
+    mov.f32 %local1, %v0;
+    mov.f32 %v0, 0f3f000000;
+    mov.f32 %v1, %local0;
+    mul.rn.f32 %v0, %v0, %v1;
+    mov.f32 %v1, 0f3f800000;
+    mov.f32 %v2, %local1;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    st.global.f32 [%addr1], %v0;
+    ret;
+}
+
+.visible .entry eos_gelu_bf16(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    .reg .u64 %narrow;
+    .reg .u32 %bits, %high, %temp;
+    .reg .pred %nan;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    shl.b64 %narrow, %i, 1;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %narrow;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %narrow;
+    ld.global.u16 %bits, [%addr0];
+    shl.b32 %bits, %bits, 16;
+    mov.b32 %v0, %bits;
+    .reg .f32 %local0;
+    mov.f32 %local0, %v0;
+    mov.f32 %v0, 0f3f4c422a;
+    mov.f32 %v1, %local0;
+    mov.f32 %v2, 0f3d372713;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    {
+    .reg .f32 %z, %r;
+    .reg .pred %tiny;
+    abs.f32 %z, %v0;
+    setp.le.f32 %tiny, %z, 0f39800000;
+    mul.rn.f32 %z, %z, 0fc038aa3b;
+    ex2.approx.f32 %z, %z;
+    add.rn.f32 %r, %z, 0f3f800000;
+    rcp.approx.f32 %r, %r;
+    add.rn.f32 %z, %z, %z;
+    neg.f32 %z, %z;
+    fma.rn.f32 %r, %z, %r, 0f3f800000;
+    @!%tiny copysign.f32 %v0, %v0, %r;
+    }
+    .reg .f32 %local1;
+    mov.f32 %local1, %v0;
+    mov.f32 %v0, 0f3f000000;
+    mov.f32 %v1, %local0;
+    mul.rn.f32 %v0, %v0, %v1;
+    mov.f32 %v1, 0f3f800000;
+    mov.f32 %v2, %local1;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    mov.b32 %bits, %v0;
+    shr.u32 %high, %bits, 16;
+    and.b32 %temp, %bits, 0x7fffffff;
+    setp.gt.u32 %nan, %temp, 0x7f800000;
+    and.b32 %temp, %high, 1;
+    add.u32 %temp, %temp, 32767;
+    add.u32 %bits, %bits, %temp;
+    shr.u32 %bits, %bits, 16;
+    or.b32 %high, %high, 64;
+    selp.u32 %bits, %high, %bits, %nan;
+    st.global.u16 [%addr1], %bits;
+    ret;
+}
+
+.visible .entry eos_gelu_grad(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u64 ptr2,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %offset;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %offset;
+    ld.param.u64 %addr2, [ptr2];
+    add.u64 %addr2, %addr2, %offset;
+    ld.global.f32 %v0, [%addr1];
+    .reg .f32 %local0;
+    mov.f32 %local0, %v0;
+    mov.f32 %v0, 0f3f4c422a;
+    mov.f32 %v1, %local0;
+    mov.f32 %v2, 0f3d372713;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    {
+    .reg .f32 %z, %r;
+    .reg .pred %tiny;
+    abs.f32 %z, %v0;
+    setp.le.f32 %tiny, %z, 0f39800000;
+    mul.rn.f32 %z, %z, 0fc038aa3b;
+    ex2.approx.f32 %z, %z;
+    add.rn.f32 %r, %z, 0f3f800000;
+    rcp.approx.f32 %r, %r;
+    add.rn.f32 %z, %z, %z;
+    neg.f32 %z, %z;
+    fma.rn.f32 %r, %z, %r, 0f3f800000;
+    @!%tiny copysign.f32 %v0, %v0, %r;
+    }
+    .reg .f32 %local1;
+    mov.f32 %local1, %v0;
+    mov.f32 %v0, 0f3f4c422a;
+    mov.f32 %v1, 0f3f800000;
+    mov.f32 %v2, 0f40400000;
+    mov.f32 %v3, 0f3d372713;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    .reg .f32 %local2;
+    mov.f32 %local2, %v0;
+    mov.f32 %v0, 0f3f000000;
+    mov.f32 %v1, 0f3f800000;
+    mov.f32 %v2, %local1;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    mov.f32 %v1, 0f3f000000;
+    mov.f32 %v2, %local0;
+    mul.rn.f32 %v1, %v1, %v2;
+    mov.f32 %v2, 0f3f800000;
+    mov.f32 %v3, %local1;
+    mov.f32 %v4, %local1;
+    mul.rn.f32 %v3, %v3, %v4;
+    sub.rn.f32 %v2, %v2, %v3;
+    mul.rn.f32 %v1, %v1, %v2;
+    mov.f32 %v2, %local2;
+    mul.rn.f32 %v1, %v1, %v2;
+    add.rn.f32 %v0, %v0, %v1;
+    .reg .f32 %local3;
+    mov.f32 %local3, %v0;
+    ld.global.f32 %v0, [%addr0];
+    mov.f32 %v1, %local3;
+    mul.rn.f32 %v0, %v0, %v1;
+    st.global.f32 [%addr2], %v0;
+    ret;
+}
+
+.visible .entry eos_gelu_grad_bf16(
+    .param .u64 ptr0,
+    .param .u64 ptr1,
+    .param .u64 ptr2,
+    .param .u32 elements
+)
+{
+    .reg .pred %done;
+    .reg .u32 %n, %block, %width, %thread;
+    .reg .u64 %i, %size, %offset, %addr<16>;
+    .reg .f32 %v<32>;
+    .reg .u64 %narrow;
+    .reg .u32 %bits, %high, %temp;
+    .reg .pred %nan;
+    ld.param.u32 %n, [elements];
+    cvt.u64.u32 %size, %n;
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    cvt.u64.u32 %i, %thread;
+    mad.wide.u32 %i, %block, %width, %i;
+    setp.ge.u64 %done, %i, %size;
+    @%done ret;
+    shl.b64 %offset, %i, 2;
+    shl.b64 %narrow, %i, 1;
+    ld.param.u64 %addr0, [ptr0];
+    add.u64 %addr0, %addr0, %narrow;
+    ld.param.u64 %addr1, [ptr1];
+    add.u64 %addr1, %addr1, %narrow;
+    ld.param.u64 %addr2, [ptr2];
+    add.u64 %addr2, %addr2, %narrow;
+    ld.global.u16 %bits, [%addr1];
+    shl.b32 %bits, %bits, 16;
+    mov.b32 %v0, %bits;
+    .reg .f32 %local0;
+    mov.f32 %local0, %v0;
+    mov.f32 %v0, 0f3f4c422a;
+    mov.f32 %v1, %local0;
+    mov.f32 %v2, 0f3d372713;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    {
+    .reg .f32 %z, %r;
+    .reg .pred %tiny;
+    abs.f32 %z, %v0;
+    setp.le.f32 %tiny, %z, 0f39800000;
+    mul.rn.f32 %z, %z, 0fc038aa3b;
+    ex2.approx.f32 %z, %z;
+    add.rn.f32 %r, %z, 0f3f800000;
+    rcp.approx.f32 %r, %r;
+    add.rn.f32 %z, %z, %z;
+    neg.f32 %z, %z;
+    fma.rn.f32 %r, %z, %r, 0f3f800000;
+    @!%tiny copysign.f32 %v0, %v0, %r;
+    }
+    .reg .f32 %local1;
+    mov.f32 %local1, %v0;
+    mov.f32 %v0, 0f3f4c422a;
+    mov.f32 %v1, 0f3f800000;
+    mov.f32 %v2, 0f40400000;
+    mov.f32 %v3, 0f3d372713;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    mov.f32 %v3, %local0;
+    mul.rn.f32 %v2, %v2, %v3;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    .reg .f32 %local2;
+    mov.f32 %local2, %v0;
+    mov.f32 %v0, 0f3f000000;
+    mov.f32 %v1, 0f3f800000;
+    mov.f32 %v2, %local1;
+    add.rn.f32 %v1, %v1, %v2;
+    mul.rn.f32 %v0, %v0, %v1;
+    mov.f32 %v1, 0f3f000000;
+    mov.f32 %v2, %local0;
+    mul.rn.f32 %v1, %v1, %v2;
+    mov.f32 %v2, 0f3f800000;
+    mov.f32 %v3, %local1;
+    mov.f32 %v4, %local1;
+    mul.rn.f32 %v3, %v3, %v4;
+    sub.rn.f32 %v2, %v2, %v3;
+    mul.rn.f32 %v1, %v1, %v2;
+    mov.f32 %v2, %local2;
+    mul.rn.f32 %v1, %v1, %v2;
+    add.rn.f32 %v0, %v0, %v1;
+    .reg .f32 %local3;
+    mov.f32 %local3, %v0;
+    ld.global.u16 %bits, [%addr0];
+    shl.b32 %bits, %bits, 16;
+    mov.b32 %v0, %bits;
+    mov.f32 %v1, %local3;
+    mul.rn.f32 %v0, %v0, %v1;
+    mov.b32 %bits, %v0;
+    shr.u32 %high, %bits, 16;
+    and.b32 %temp, %bits, 0x7fffffff;
+    setp.gt.u32 %nan, %temp, 0x7f800000;
+    and.b32 %temp, %high, 1;
+    add.u32 %temp, %temp, 32767;
+    add.u32 %bits, %bits, %temp;
+    shr.u32 %bits, %bits, 16;
+    or.b32 %high, %high, 64;
+    selp.u32 %bits, %high, %bits, %nan;
+    st.global.u16 [%addr2], %bits;
+    ret;
+}

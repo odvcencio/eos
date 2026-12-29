@@ -3800,7 +3800,25 @@ func (rt *deviceRuntime) runUnaryKernel(deviceKernel *deviceKernel, kernel eosar
 	if in == nil {
 		return nil, fmt.Errorf("kernel %q expected non-nil input", kernel.Name)
 	}
+	if err := checkedInt32Product("unary kernel", in.Shape...); err != nil {
+		return nil, err
+	}
+	if kernel.DirectKernelOp() == "gelu" {
+		if err := validateCUDAF32CompatibleDType(in, "gelu"); err != nil {
+			return nil, err
+		}
+	}
 	elements := in.Elements()
+	if elements != len(in.F32) {
+		return nil, fmt.Errorf("kernel %q unary input length %d does not match shape %v", kernel.Name, len(in.F32), in.Shape)
+	}
+	if elements == 0 {
+		return []*backend.Tensor{newOutputTensor(kernel, append([]int(nil), in.Shape...), []float32{})}, nil
+	}
+	grid, block, err := checkedLaunch1D("unary kernel", elements, uint(firstIntValue(prog.LaunchConfig["launch_block_size"], 128)))
+	if err != nil {
+		return nil, err
+	}
 	inBuf, err := rt.uploadFloat32(in.F32)
 	if err != nil {
 		return nil, err
@@ -3813,8 +3831,6 @@ func (rt *deviceRuntime) runUnaryKernel(deviceKernel *deviceKernel, kernel eosar
 	}
 	defer rt.freeBuffer(outBuf)
 	elementsArg := C.int(elements)
-	block := C.uint(firstIntValue(prog.LaunchConfig["launch_block_size"], 128))
-	grid := C.uint((elements + int(block) - 1) / int(block))
 	if err := rt.launchTyped1D(deviceKernel.ptr, grid, block, []cudaTypedLaunchArg{
 		cudaPointerLaunchArg(inBuf), cudaPointerLaunchArg(outBuf), cudaIntLaunchArg(elementsArg),
 	}); err != nil {

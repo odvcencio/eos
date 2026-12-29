@@ -357,7 +357,7 @@ func runCompile(args []string) error {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
 	bundleDir := fs.String("bundle", "", "write inspection bundle sidecar directory")
 	validateKernels := fs.Bool("validate-kernels", false, "record Prism kernel source validation status in the bundle manifest")
-	kudaPTX := fs.Bool("kuda-ptx", false, "embed Kuda PTX for direct arithmetic and normalization kernels (CUDA sm_75+)")
+	kudaPTX := fs.Bool("kuda-ptx", false, "embed Kuda PTX for direct arithmetic, GELU and normalization kernels (CUDA sm_75+)")
 	offlineBackend := fs.String("offline-backend", "", "offline-compile kernel variants for cuda or metal")
 	offlineTool := fs.String("offline-tool", "", "offline kernel compiler (default: nvcc or xcrun)")
 	offlineArch := fs.String("offline-arch", "", "CUDA SM architecture such as sm_90")
