@@ -78,59 +78,71 @@ func (m *ResidentExperts) EnableRoutedDecodeGraph() error {
 	if err != nil {
 		return err
 	}
-	if err := r.withContext(func() error {
-		const streamNonBlocking = 1
-		const eventDisableTiming = 2
-		// The blocking stream orders graph work with the synchronous copies
-		// on the legacy stream that supply and receive each token.
-		if err := routedCUDAError("create routed decode stream", g.createStream(&g.stream, 0)); err != nil {
+	return r.withContext(func() error {
+		if err := g.open(m); err != nil {
 			return err
 		}
-		// For paging, reserve the auxiliary stream exclusively for a ready
-		// prefix. Never fork the shared expert or DFlash on this stream.
-		if m.paged != nil {
-			g.pagedAux = m.paged.device.decode.pipeline != 0
-			if !g.pagedAux {
-				return nil
-			}
-		}
-		// Multi-stream MoE fork-join adds ~60 MiB of CUDA graph driver memory;
-		// auto-enabled on Linux when >= 512 MiB free VRAM headroom exists (kill switch: EOS_RECURRENT_MOE_GRAPH_FORK=0).
-		forkEnv := os.Getenv("EOS_RECURRENT_MOE_GRAPH_FORK")
-		wantFork := forkEnv == "1"
-		if !wantFork && forkEnv != "0" && runtime.GOOS == "linux" && r.d.memInfo != nil {
-			var freeB, totalB uintptr
-			if r.d.memInfo(&freeB, &totalB) == 0 && freeB >= (512<<20) {
-				wantFork = true
-			}
-		}
-		if wantFork {
-			if err := routedCUDAError("create routed decode aux stream", g.createStream(&g.auxStream, streamNonBlocking)); err != nil {
-				return err
-			}
-			if err := routedCUDAError("create routed decode fork event", g.createEvent(&g.forkEvent, eventDisableTiming)); err != nil {
-				return err
-			}
-			if err := routedCUDAError("create routed decode join event", g.createEvent(&g.joinEvent, eventDisableTiming)); err != nil {
-				return err
-			}
-		}
-		if !g.pagedAux && os.Getenv("EOS_RECURRENT_MOE_DFLASH_NO_OVERLAP") != "1" {
-			if err := routedCUDAError("create DFlash2 commit stream", g.createStream(&g.commitStream, streamNonBlocking)); err != nil {
-				return err
-			}
-			if err := routedCUDAError("create DFlash2 commit fork event", g.createEvent(&g.commitForkEvent, eventDisableTiming)); err != nil {
-				return err
-			}
-			if err := routedCUDAError("create DFlash2 commit join event", g.createEvent(&g.commitJoinEvent, eventDisableTiming)); err != nil {
-				return err
-			}
-		}
+		r.decodeGraphs = g
 		return nil
-	}); err != nil {
+	})
+}
+
+func (g *routedDecodeGraphs) open(m *ResidentExperts) (err error) {
+	r := m.r
+	const streamNonBlocking = 1
+	const eventDisableTiming = 2
+	// The blocking stream orders graph work with the synchronous copies
+	// on the legacy stream that supply and receive each token.
+	if err := routedCUDAError("create routed decode stream", g.createStream(&g.stream, 0)); err != nil {
 		return err
 	}
-	r.decodeGraphs = g
+	// Release partial setup while the CUDA context is still current.
+	// Once setup succeeds, the resident model owns all the handles.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, g.close())
+		}
+	}()
+	// For paging, reserve the auxiliary stream exclusively for a ready
+	// prefix. Never fork the shared expert or DFlash on this stream.
+	if m.paged != nil {
+		g.pagedAux = m.paged.device.decode.pipeline != 0
+		if !g.pagedAux {
+			return nil
+		}
+	}
+	// Multi-stream MoE fork-join adds ~60 MiB of CUDA graph driver memory;
+	// auto-enabled on Linux when >= 512 MiB free VRAM headroom exists (kill switch: EOS_RECURRENT_MOE_GRAPH_FORK=0).
+	forkEnv := os.Getenv("EOS_RECURRENT_MOE_GRAPH_FORK")
+	wantFork := forkEnv == "1"
+	if !wantFork && forkEnv != "0" && runtime.GOOS == "linux" && r.d.memInfo != nil {
+		var freeB, totalB uintptr
+		if r.d.memInfo(&freeB, &totalB) == 0 && freeB >= (512<<20) {
+			wantFork = true
+		}
+	}
+	if wantFork {
+		if err := routedCUDAError("create routed decode aux stream", g.createStream(&g.auxStream, streamNonBlocking)); err != nil {
+			return err
+		}
+		if err := routedCUDAError("create routed decode fork event", g.createEvent(&g.forkEvent, eventDisableTiming)); err != nil {
+			return err
+		}
+		if err := routedCUDAError("create routed decode join event", g.createEvent(&g.joinEvent, eventDisableTiming)); err != nil {
+			return err
+		}
+	}
+	if !g.pagedAux && os.Getenv("EOS_RECURRENT_MOE_DFLASH_NO_OVERLAP") != "1" {
+		if err := routedCUDAError("create DFlash2 commit stream", g.createStream(&g.commitStream, streamNonBlocking)); err != nil {
+			return err
+		}
+		if err := routedCUDAError("create DFlash2 commit fork event", g.createEvent(&g.commitForkEvent, eventDisableTiming)); err != nil {
+			return err
+		}
+		if err := routedCUDAError("create DFlash2 commit join event", g.createEvent(&g.commitJoinEvent, eventDisableTiming)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

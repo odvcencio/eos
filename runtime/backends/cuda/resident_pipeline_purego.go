@@ -34,7 +34,7 @@ func (p *q4DecodePager) enqueuePipeline(m *ResidentExperts, layer, tokens int, i
 	const prefix = 4
 	// Keep captured batch decode on its original stream. Only ordinary
 	// prefill can borrow the auxiliary stream and its two events.
-	fork := tokens >= 2*prefix && r.launchStream == 0 && g != nil && g.pagedAux && g.auxStream != 0
+	fork := p.prefill && tokens >= 2*prefix && r.launchStream == 0 && g != nil && g.pagedAux && g.auxStream != 0
 	for step := uint32(0); step <= uint32(tokens); step++ {
 		if err := r.gpuLaunch(p.pipeline, 1, 1, 1, unsafe.Pointer(&d.requests), unsafe.Pointer(&p.window),
 			unsafe.Pointer(&p.addr), unsafe.Pointer(&index), unsafe.Pointer(&count), unsafe.Pointer(&step)); err != nil {

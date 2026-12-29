@@ -21,6 +21,7 @@ type q4DecodePager struct {
 	forks                  int
 	window                 uint64
 	groupTokens            int
+	prefill                bool
 	addr                   uint64
 	control                *[32]uint32
 	stage                  []byte
@@ -116,7 +117,7 @@ func (p *q4DecodePager) startWorker(m *ResidentExperts, tokens int, prefill bool
 		}
 		q.begin(m, width)
 	}
-	p.groupTokens = tokens
+	p.groupTokens, p.prefill = tokens, prefill
 	clear(p.control[:])
 	p.active = true
 	p.misses, p.exchanges, p.forks = 0, 0, 0

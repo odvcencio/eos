@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -206,9 +207,69 @@ func TestKudaQ4GroupPagerPipelineSubmissionError(t *testing.T) {
 	}
 	var drained []uintptr
 	r.d.streamSync = func(stream uintptr) int32 { drained = append(drained, stream); return 0 }
-	p.startGroup(m, 8)
+	p.startWorker(m, 8, true)
 	err := m.enqueueDeviceQ4Block(0, 8, 16, 32, false)
 	if err = finishQ4Pager(t, p, m, err); err == nil || r.launchStream != 0 || d.populated != 0 || !slices.Equal(drained, []uintptr{0, g.auxStream}) {
 		t.Fatalf("err=%v stream=%d populated=%d drained=%v", err, r.launchStream, d.populated, drained)
+	}
+}
+
+func TestKudaQ4GroupPagerPipelineSetupRollback(t *testing.T) {
+	m, p := testQ4GroupPager(t, 8)
+	p.pipeline = 7
+	t.Setenv("EOS_RECURRENT_MOE_GRAPH_FORK", "1")
+	var next uintptr
+	var closed []uintptr
+	g := &routedDecodeGraphs{
+		createStream: func(handle *uintptr, flags uint32) int32 {
+			next++
+			*handle = next
+			return 0
+		},
+		createEvent: func(handle *uintptr, flags uint32) int32 {
+			next++
+			if next == 4 {
+				return 2
+			}
+			*handle = next
+			return 0
+		},
+		destroyEvent: func(handle uintptr) int32 {
+			closed = append(closed, handle)
+			return 3
+		},
+		destroyStream: func(handle uintptr) int32 {
+			closed = append(closed, handle)
+			return 0
+		},
+	}
+	err := g.open(m)
+	if err == nil || !strings.Contains(err.Error(), "create routed decode join event") || !strings.Contains(err.Error(), "destroy routed decode fork event") || !slices.Equal(closed, []uintptr{3, 2, 1}) {
+		t.Fatalf("partial setup error=%v closed=%v", err, closed)
+	}
+}
+
+func TestKudaQ4GroupPagerPipelineColdBatch(t *testing.T) {
+	m, p := testQ4GroupPager(t, 8)
+	p.pipeline = 7
+	r, d := m.r, m.paged.device
+	d.populated = 0
+	r.decodeGraphs = &routedDecodeGraphs{pagedAux: true, stream: 1, auxStream: 2,
+		recordEvent: func(uintptr, uintptr) int32 { t.Fatal("cold decode used the prefill stream"); return 1 },
+	}
+	var projects int
+	r.d.launch = func(fn uintptr, _, _, _, _, _, _, _ uint32, stream uintptr, _, _ unsafe.Pointer) int32 {
+		if stream != 0 {
+			t.Fatal("cold batch changed streams")
+		}
+		if fn == d.project {
+			projects++
+		}
+		return 0
+	}
+	p.startGroup(m, 8)
+	err := m.enqueueDeviceQ4Block(0, 8, 16, 32, false)
+	if err = finishQ4Pager(t, p, m, err); err != nil || projects != 2 || r.stats.KudaQ4PrefixForks != 0 {
+		t.Fatalf("err=%v projections=%d forks=%d", err, projects, r.stats.KudaQ4PrefixForks)
 	}
 }
