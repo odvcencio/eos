@@ -39,6 +39,8 @@ type RoutedQ4Stats struct {
 	KudaQ4GroupPlans     uint64 `json:"kuda_q4_group_plans,omitempty"`
 	KudaQ4PrefetchReads  uint64 `json:"kuda_q4_prefetch_reads,omitempty"`
 	KudaQ4PrefetchUsed   uint64 `json:"kuda_q4_prefetch_used,omitempty"`
+	KudaQ4StagePlans     uint64 `json:"kuda_q4_stage_plans,omitempty"`
+	KudaQ4EarlyReads     uint64 `json:"kuda_q4_early_reads,omitempty"`
 	KudaQ4PipelinePlans  uint64 `json:"kuda_q4_pipeline_plans,omitempty"`
 	KudaQ4PrefixForks    uint64 `json:"kuda_q4_prefix_forks,omitempty"`
 	KudaQ4GroupFills     uint64 `json:"kuda_q4_group_fills,omitempty"`
