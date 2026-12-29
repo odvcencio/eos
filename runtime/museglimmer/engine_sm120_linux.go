@@ -50,6 +50,8 @@ type GenerateOptions struct {
 type GenerateStats struct {
 	KudaNormPair        bool    `json:"kuda_norm_pair,omitempty"`
 	KudaNVFP4           bool    `json:"kuda_nvfp4,omitempty"`
+	KudaMMA             bool    `json:"kuda_mma,omitempty"`
+	KudaFlashPrefill    bool    `json:"kuda_flash_prefill,omitempty"`
 	KudaAttention       bool    `json:"kuda_attention,omitempty"`
 	DeviceName          string  `json:"device_name"`
 	GPULayers           int     `json:"gpu_layers"`

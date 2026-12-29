@@ -2294,6 +2294,11 @@ kernel void glimmer_metal_nvfp4_gemm_b8_mma(
     sLut[tid + 128u] = lut256[tid + 128u];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint rBase = tg * 64u + sg * 16u;
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix w = {wCodes, wScales, wGlobalScale};
+    kd_glimmer_mma<64, 16, 1, 1, false, false>(w, w, x, out, nullptr, 0,
+        rBase - sg * 16u, uint(rows), uint(cols), min(uint(B), 8u), sLut, sW[0], sW[0], sX, sg, lane, tid);
+#else
     uint p64 = uint(cols) >> 6, cs = uint(cols) >> 1, ss = uint(cols) >> 4;
     uint validB = min(uint(B), 8u);
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2335,6 +2340,7 @@ kernel void glimmer_metal_nvfp4_gemm_b8_mma(
         uint rr = rBase + (i >> 3), bb = i & 7u;
         if (rr < uint(rows) && bb < validB) out[(ulong)bb * uint(rows) + rr] = sO[i] * wGlobalScale;
     }
+#endif
 }
 
 // 30) Fused Q+K+V+Gate hardware simdgroup_half8x8 B<=8 GEMM (K=64 sLut[256] + HW transpose, 10.0 KiB TG mem).
@@ -2382,6 +2388,11 @@ kernel void glimmer_metal_nvfp4_qkv_gate_b8_mma(
     else if (tgRow < qd + kvd) { wC = kC; wS = kS; ws = kScale; dst = outK; rows = kvd; rBase = (tgRow - qd) + sg * 16u; }
     else if (tgRow < qd + 2u * kvd) { wC = vC; wS = vS; ws = vScale; dst = outV; rows = kvd; rBase = (tgRow - qd - kvd) + sg * 16u; }
     else { wC = gC; wS = gS; ws = gScale; dst = outGate; rows = qd; rBase = (tgRow - qd - 2u * kvd) + sg * 16u; }
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix w = {wC, wS, ws};
+    kd_glimmer_mma<64, 16, 1, 1, false, false>(w, w, x, dst, nullptr, 0,
+        rBase - sg * 16u, uint(rows), uint(cols), min(uint(B), 8u), sLut, sW[0], sW[0], sX, sg, lane, tid);
+#else
     uint p64 = uint(cols) >> 6, cs = uint(cols) >> 1, ss = uint(cols) >> 4;
     uint validB = min(uint(B), 8u);
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2423,6 +2434,7 @@ kernel void glimmer_metal_nvfp4_qkv_gate_b8_mma(
         uint rr = rBase + (i >> 3), bb = i & 7u;
         if (rr < rows && bb < validB) dst[(ulong)bb * rows + rr] = sO[i] * ws;
     }
+#endif
 }
 
 // 31) Fused MLP Gate+Up+SwiGLU hardware simdgroup_half8x8 B<=8 GEMM (32 rows/TG single-pass, K=64 sLut[256] + HW transpose, 10.0 KiB TG mem).
@@ -2453,6 +2465,11 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_mma(
     sLut[tid] = lut256[tid];
     sLut[tid + 128u] = lut256[tid + 128u];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix g = {gC, gS, gScale}, u = {uC, uS, uScale};
+    kd_glimmer_mma<64, 8, 1, 1, true, false>(g, u, x, out, outH, writeH,
+        tg * 32u, uint(inter), uint(cols), min(uint(B), 8u), sLut, sWG[0], sWU[0], sX, sg, lane, tid);
+#else
     uint iu = uint(inter), p64 = uint(cols) >> 6, cs = uint(cols) >> 1, ss = uint(cols) >> 4;
     uint validB = min(uint(B), 8u), rBase = tg * 32u + sg * 8u;
     simdgroup_float8x8 accG = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2500,6 +2517,7 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b8_mma(
             if (writeH != 0) outH[idx] = half(o);
         }
     }
+#endif
 }
 
 // 32–34) Verified M4 Pro winner: 64x32 K=32 sLut[256] + coalesced row-major sX + HW transpose (7.0 KiB TG mem -> 4 TGs/core!).
@@ -2531,6 +2549,11 @@ kernel void glimmer_metal_nvfp4_gemm_b64_mma(
     uint rBase = tg.x * 64u + sg * 16u;
     device const half* xb = x + (ulong)bBase * uint(cols);
     device float* ob = out + (ulong)bBase * uint(rows);
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix w = {wCodes, wScales, wGlobalScale};
+    kd_glimmer_panel<32, 16, false>(w, w, xb, ob, nullptr, 0,
+        rBase - sg * 16u, uint(rows), uint(cols), validB, sLut, sW[0], sW[0], sX, sg, lane, tid);
+#else
     if (validB <= 8u) {
         glimmer_mma_b32_k32_2x4_nt_core<1u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     } else if (validB <= 16u) {
@@ -2540,6 +2563,7 @@ kernel void glimmer_metal_nvfp4_gemm_b64_mma(
     } else {
         glimmer_mma_b32_k32_2x4_nt_core<4u>(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     }
+#endif
 }
 
 // Q and KV dimensions must be multiples of 64. 64 rows x 32 tokens/TG (7.0 KiB TG mem -> 4 TGs/core!).
@@ -2591,6 +2615,11 @@ kernel void glimmer_metal_nvfp4_qkv_gate_b64_mma(
     else if (tgRow < qd + 2u * kvd) { wC = vC; wS = vS; ws = vScale; dst = outV + (ulong)bBase * kvd; rows = kvd; rBase = (tgRow - qd - kvd) + sg * 16u; }
     else { wC = gC; wS = gS; ws = gScale; dst = outGate + (ulong)bBase * qd; rows = qd; rBase = (tgRow - qd - 2u * kvd) + sg * 16u; }
     device const half* xb = x + (ulong)bBase * uint(cols);
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix w = {wC, wS, ws};
+    kd_glimmer_panel<32, 16, false>(w, w, xb, dst, nullptr, 0,
+        rBase - sg * 16u, uint(rows), uint(cols), validB, sLut, sW[0], sW[0], sX, sg, lane, tid);
+#else
     if (validB <= 8u) {
         glimmer_mma_b32_k32_2x4_nt_core<1u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     } else if (validB <= 16u) {
@@ -2600,6 +2629,7 @@ kernel void glimmer_metal_nvfp4_qkv_gate_b64_mma(
     } else {
         glimmer_mma_b32_k32_2x4_nt_core<4u>(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sLut, sW, sX, sg, lane, tid);
     }
+#endif
 }
 
 // Fused online-argmax NVFP4 lm_head for B <= 8 (K=64 sLut[256] + HW transpose, zero B x V logits allocation!).
@@ -2644,6 +2674,12 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_b8_mma(
 
     for (uint rowTile = tg * 64u; rowTile < vu; rowTile += stride) {
         uint rBase = rowTile + sg * 16u;
+#ifdef KD_GLIMMER_MMA
+        KdGlimmerMatrix w = {wCodes, wScales, wGlobalScale};
+        kd_glimmer_mma<64, 16, 1, 1, false, true>(w, w, x, nullptr, nullptr, 0,
+            rowTile, vu, uint(cols), bu, sLut, sW[0], sW[0], sX, sg, lane, tid);
+        threadgroup float* sO = reinterpret_cast<threadgroup float*>(&sW[sg][0]);
+#else
         uint gRow0 = min(rBase + rLocal, vu - 1u);
         uint gRow1 = min(rBase + 8u + rLocal, vu - 1u);
         device const uchar* rC0 = wCodes + (ulong)gRow0 * cs;
@@ -2679,6 +2715,7 @@ kernel void glimmer_metal_nvfp4_lmhead_argmax_b8_mma(
         simdgroup_store(acc0, sO, 8);
         simdgroup_store(acc1, sO + 64u, 8);
         simdgroup_barrier(mem_flags::mem_threadgroup);
+#endif
         if (lane < bu) {
             for (uint r = 0u; r < 16u; ++r) {
                 uint rr = rBase + r;
@@ -2748,6 +2785,15 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b64_mma(
     device float* ob = out + (ulong)bBase * iu;
     device half* ohb = outH + (ulong)bBase * iu;
     uint rBase = tg.x * 64u + sg * 16u;
+#ifdef KD_GLIMMER_MMA
+    threadgroup half2 sLut[256];
+    sLut[tid] = lut256[tid];
+    sLut[tid + 128u] = lut256[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    KdGlimmerMatrix g = {gC, gS, gScale}, u = {uC, uS, uScale};
+    kd_glimmer_panel<32, 16, true>(g, u, xb, ob, ohb, writeH,
+        tg.x * 64u, uint(inter), uint(cols), validB, sLut, sWG[0], sWU[0], sX, sg, lane, tid);
+#else
     if (validB <= 8u) {
         glimmer_mma_swiglu_b32_k32_core<1u>(gC, gS, gScale, uC, uS, uScale, xb, ob, ohb, writeH, iu, uint(cols), validB, rBase, sWG, sWU, sX, sg, lane, tid);
     } else if (validB <= 16u) {
@@ -2757,6 +2803,7 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b64_mma(
     } else {
         glimmer_mma_swiglu_b32_k32_core<4u>(gC, gS, gScale, uC, uS, uScale, xb, ob, ohb, writeH, iu, uint(cols), validB, rBase, sWG, sWU, sX, sg, lane, tid);
     }
+#endif
 }
 
 template <uint ACTIVE_BT, bool USE_SLUT>
@@ -3041,7 +3088,13 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b128_32x64_slut(
     device float* ob = out + (ulong)bBase * iu;
     device half* ohb = outH + (ulong)bBase * iu;
     uint rBase = tg.x * 32u + sg * 8u;
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix g = {gC, gS, gScale}, u = {uC, uS, uScale};
+    kd_glimmer_panel<32, 8, true>(g, u, xb, ob, ohb, writeH,
+        tg.x * 32u, uint(inter), uint(cols), validB, sLut, sWG[0], sWU[0], sX, sg, lane, tid);
+#else
     glimmer_mma_swiglu_32x64_dispatch<true>(gC, gS, gScale, uC, uS, uScale, xb, ob, ohb, writeH, iu, uint(cols), validB, rBase, sLut, sWG, sWU, sX, sg, lane, tid);
+#endif
 }
 
 // 35–36) Wave 5 Metal 4 NVFP4 prefill kernels:
@@ -3251,7 +3304,13 @@ kernel void glimmer_metal_nvfp4_gemm_b64_k64_mma(
     uint rBase = tg.x * 64u + sg * 16u;
     device const half* xb = x + (ulong)bBase * uint(cols);
     device float* ob = out + (ulong)bBase * uint(rows);
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix w = {wCodes, wScales, wGlobalScale};
+    kd_glimmer_panel<64, 16, false>(w, w, xb, ob, nullptr, 0,
+        rBase - sg * 16u, uint(rows), uint(cols), validB, sLut, sW[0], sW[0], sX, sg, lane, tid);
+#else
     glimmer_mma_b32_k64_2x4_u4_core(wCodes, wScales, wGlobalScale, xb, ob, rBase, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
+#endif
 }
 
 kernel void glimmer_metal_nvfp4_qkv_gate_b64_k64_mma(
@@ -3302,7 +3361,13 @@ kernel void glimmer_metal_nvfp4_qkv_gate_b64_k64_mma(
     else if (tgRow < qd + 2u * kvd) { wC = vC; wS = vS; ws = vScale; dst = outV + (ulong)bBase * kvd; rows = kvd; rBase = (tgRow - qd - kvd) + sg * 16u; }
     else { wC = gC; wS = gS; ws = gScale; dst = outGate + (ulong)bBase * qd; rows = qd; rBase = (tgRow - qd - 2u * kvd) + sg * 16u; }
     device const half* xb = x + (ulong)bBase * uint(cols);
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix w = {wC, wS, ws};
+    kd_glimmer_panel<64, 16, false>(w, w, xb, dst, nullptr, 0,
+        rBase - sg * 16u, uint(rows), uint(cols), validB, sLut, sW[0], sW[0], sX, sg, lane, tid);
+#else
     glimmer_mma_b32_k64_2x4_u4_core(wC, wS, ws, xb, dst, rBase, rows, uint(cols), validB, sLut, sW, sX, sg, lane, tid);
+#endif
 }
 
 kernel void glimmer_metal_nvfp4_gemm_b64_64x64_k64_mma(
@@ -3330,7 +3395,13 @@ kernel void glimmer_metal_nvfp4_gemm_b64_64x64_k64_mma(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device const half* xb = x + (ulong)bBase * uint(cols);
     device float* ob = out + (ulong)bBase * uint(rows);
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix w = {wCodes, wScales, wGlobalScale};
+    kd_glimmer_mma<64, 16, 4, 2, false, false>(w, w, xb, ob, nullptr, 0,
+        tg.x * 64u, uint(rows), uint(cols), validB, sLut, sW, sW, sX, sg, lane, tid);
+#else
     glimmer_mma_b64_k64_4x2_nt_core(wCodes, wScales, wGlobalScale, xb, ob, tg.x * 64u, uint(rows), uint(cols), validB, sLut, sW, sX, sg, lane, tid);
+#endif
 }
 
 kernel void glimmer_metal_nvfp4_qkv_gate_b64_64x64_k64_mma(
@@ -3380,7 +3451,13 @@ kernel void glimmer_metal_nvfp4_qkv_gate_b64_64x64_k64_mma(
     else if (tgRow < qd + 2u * kvd) { wC = vC; wS = vS; ws = vScale; dst = outV + (ulong)bBase * kvd; rows = kvd; rTg = tgRow - qd - kvd; }
     else { wC = gC; wS = gS; ws = gScale; dst = outGate + (ulong)bBase * qd; rows = qd; rTg = tgRow - qd - 2u * kvd; }
     device const half* xb = x + (ulong)bBase * uint(cols);
+#ifdef KD_GLIMMER_MMA
+    KdGlimmerMatrix w = {wC, wS, ws};
+    kd_glimmer_mma<64, 16, 4, 2, false, false>(w, w, xb, dst, nullptr, 0,
+        rTg, uint(rows), uint(cols), validB, sLut, sW, sW, sX, sg, lane, tid);
+#else
     glimmer_mma_b64_k64_4x2_nt_core(wC, wS, ws, xb, dst, rTg, rows, uint(cols), validB, sLut, sW, sX, sg, lane, tid);
+#endif
 }
 
 kernel void glimmer_metal_nvfp4_gate_up_swiglu_b128_32x64_k64_mma(
@@ -3413,6 +3490,15 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b128_32x64_k64_mma(
     threadgroup half sX[64 * 64];
     sLut[tid] = lut256[tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef KD_GLIMMER_MMA
+    uint iu = uint(inter);
+    device const half *xb = x + ulong(bBase) * uint(cols);
+    device float *ob = out + ulong(bBase) * iu;
+    device half *ohb = outH + ulong(bBase) * iu;
+    KdGlimmerMatrix g = {gC, gS, gScale}, u = {uC, uS, uScale};
+    kd_glimmer_mma<64, 8, 4, 2, true, false>(g, u, xb, ob, ohb, writeH,
+        rTg, uint(inter), uint(cols), validB, sLut, sWG, sWU, sX, sg, lane, tid);
+#else
     uint iu = uint(inter), p64 = uint(cols) >> 6, cs = uint(cols) >> 1, ss = uint(cols) >> 4;
     uint sgM = sg >> 1, sgN = sg & 1u;
     uint rBase = rTg + sgM * 8u;
@@ -3489,6 +3575,7 @@ kernel void glimmer_metal_nvfp4_gate_up_swiglu_b128_32x64_k64_mma(
         }
         if (bi + 1u < 4u) simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+#endif
 }
 
 // 37) Vectorized in-encoder float4 copy (replaces blit encoder split in gm_capture_tap!).
@@ -3848,6 +3935,13 @@ kernel void glimmer_metal_gqa_prefill_fa2_batch_dev(
     uint lane                        [[thread_index_in_simdgroup]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
+#ifdef KD_GLIMMER_FLASH
+    threadgroup KdFlashScratch scratch;
+    KdGlimmerHalf cache = {kCache, vCache, uint(nKV * headDim), tg.x * uint(headDim)};
+    kd_glimmer_flash<KdGlimmerHalf>(cache, q, gate, out, outH, writeH, scratch,
+        nQ, nKV, maxSlots, isSliding != 0 ? slidingWindow : maxSlots, dVerifyState[0], dVerifyState[1],
+        attnScale, tg, sg, lane);
+#else
     int validB = dVerifyState[1];
     int basePos = dVerifyState[0];
     int kvh = int(tg.x);
@@ -3896,6 +3990,7 @@ kernel void glimmer_metal_gqa_prefill_fa2_batch_dev(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     glimmer_fa2_epilogue(accO, sTmp, sL, gate, out, outH, writeH, kvh, G, nQ, headDim, qTileBase, tileRows, sg_m, sg_n, lane);
+#endif
 }
 
 kernel void glimmer_metal_gqa_prefill_fa2_q4_batch_dev(
@@ -3919,6 +4014,13 @@ kernel void glimmer_metal_gqa_prefill_fa2_q4_batch_dev(
     uint lane                        [[thread_index_in_simdgroup]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
+#ifdef KD_GLIMMER_FLASH
+    threadgroup KdFlashScratch scratch;
+    KdGlimmerQ4 cache = {kCodes, kScales, vCodes, vScales, uint(nKV), tg.x, lane};
+    kd_glimmer_flash<KdGlimmerQ4>(cache, q, gate, out, outH, writeH, scratch,
+        nQ, nKV, maxSlots, maxSlots, dVerifyState[0], dVerifyState[1],
+        attnScale, tg, sg, lane);
+#else
     int validB = dVerifyState[1];
     int basePos = dVerifyState[0];
     int kvh = int(tg.x);
@@ -3967,6 +4069,7 @@ kernel void glimmer_metal_gqa_prefill_fa2_q4_batch_dev(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     glimmer_fa2_epilogue(accO, sTmp, sL, gate, out, outH, writeH, kvh, G, nQ, headDim, qTileBase, tileRows, sg_m, sg_n, lane);
+#endif
 }
 // Each row b reads/writes its disjoint slot partition at slotIdx * slotCap.
 // ============================================================================

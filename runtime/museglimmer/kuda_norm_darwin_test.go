@@ -38,7 +38,7 @@ func TestKudaGlimmerBatchNorm(t *testing.T) {
 			run := func(e *MetalEngine) []int {
 				slots, pos, tok := make([]int, n), make([]int, n), make([]int, n)
 				for i := range n {
-					pos[i], tok[i] = i, 7*i+13
+					pos[i], tok[i] = i, (7*i+13)%e.vocab
 				}
 				_, _, got, err := e.benchStepSlotsMixedTimed(slots, pos, tok, []int{n - 1})
 				if err != nil {
