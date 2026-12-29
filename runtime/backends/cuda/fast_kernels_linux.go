@@ -302,9 +302,9 @@ static int eosFastLaunchRMSNormFwd(EosCudaRuntime* rt, uint64_t stream, CUfuncti
 	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)rows, 1, 1, block, 1, 1, 0, args, err);
 }
 
-static int eosFastLaunchResidualRMSNormFwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t x, uint64_t residual, uint64_t weight, uint64_t resOut, uint64_t normOut, uint64_t invRmsOut, int rows, int d, float eps, char** err) {
+static int eosFastLaunchResidualRMSNormFwd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t x, uint64_t residual, uint64_t weight, uint64_t resOut, uint64_t normOut, uint64_t invRmsOut, int rows, int d, float eps, int cached, char** err) {
 	unsigned int block = d <= 64 ? 64 : (d <= 128 ? 128 : 256);
-	unsigned int sharedBytes = (d > 0 && d <= 4096) ? (unsigned int)(d * (int)sizeof(float)) : 0u;
+	unsigned int sharedBytes = (!cached && d > 0 && d <= 4096) ? (unsigned int)(d * (int)sizeof(float)) : 0u;
 	void* args[] = {&x, &residual, &weight, &resOut, &normOut, &invRmsOut, &rows, &d, &eps};
 	return eosFastLaunchKernel(rt, stream, fn, (unsigned int)rows, 1, 1, block, 1, 1, sharedBytes, args, err);
 }
@@ -2687,6 +2687,19 @@ var fastKernelEntryNames = [fkCount]string{
 	fkAdamWSlabStep:         "eos_fast_adamw_slab_step",
 }
 
+// Resolve the complete table once. No environment or function lookups
+// occur inside CUDA graph capture.
+var kudaForward = [...]struct {
+	kind fastKernelKind
+	name string
+}{
+	{fkAddF32, "eos_add"}, {fkAddInplaceF32, "eos_add_inplace"},
+	{fkF32ToBF16, "eos_f32_to_bf16"}, {fkBF16ToF32, "eos_bf16_to_f32"},
+	{fkAddBF16, "eos_add_bf16"}, {fkAddInplaceBF16, "eos_add_inplace_bf16"},
+	{fkRMSNormFwdF32, "eos_rms_f32"}, {fkRMSNormFwdBF16, "eos_rms_bf16"},
+	{fkResidualRMSNormFwdF32, "eos_add_rms_f32"}, {fkResidualRMSNormFwdBF16, "eos_add_rms_bf16"},
+}
+
 // FastKernels owns the CUDA modules used for training and inference.
 type FastKernels struct {
 	rt     *deviceRuntime
@@ -2765,16 +2778,22 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 	}
 
 	k := &FastKernels{rt: rt, ownsRT: ownsRT, module: mod, funcs: funcs}
-	// Resolve before graph capture. The Kuda entries have the same pointer
-	// order and shared count as the existing FP32 launches, including in-place.
+	// Keep the original launch ABI, including optional weights and saved
+	// inverse RMS. Resolve once before any stream enters graph capture.
 	if os.Getenv("EOS_KUDA") == "all" && (rt.ptr.major > 7 || rt.ptr.major == 7 && rt.ptr.minor >= 5) {
-		maps, err := newFastCustomModule(rt, kudamap.Module(), []string{"eos_add", "eos_add_inplace"}, true)
+		names := make([]string, len(kudaForward))
+		for i, entry := range kudaForward {
+			names[i] = entry.name
+		}
+		maps, err := newFastCustomModule(rt, kudamap.Module(), names, true)
 		if err != nil {
 			k.Close()
-			return nil, fmt.Errorf("load Kuda FP32 residuals: %w", err)
+			return nil, fmt.Errorf("load Kuda residuals and normalization: %w", err)
 		}
 		k.maps = maps
-		k.funcs[fkAddF32], k.funcs[fkAddInplaceF32] = maps.funcs[0], maps.funcs[1]
+		for i, entry := range kudaForward {
+			k.funcs[entry.kind] = maps.funcs[i]
+		}
 	}
 	return k, nil
 }
@@ -3142,7 +3161,11 @@ func (k *FastKernels) ResidualRMSNormFwd(stream uintptr, x, residual, weight, re
 		fk = fkResidualRMSNormFwdBF16
 	}
 	var errStr *C.char
-	if C.eosFastLaunchResidualRMSNormFwd(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(x), C.uint64_t(residual), C.uint64_t(weight), C.uint64_t(resOut), C.uint64_t(normOut), C.uint64_t(invRmsOut), C.int(rows), C.int(d), C.float(eps), &errStr) != 0 {
+	var cached C.int
+	if k.maps != nil {
+		cached = 1
+	}
+	if C.eosFastLaunchResidualRMSNormFwd(k.rt.ptr, C.uint64_t(stream), k.funcs[fk], C.uint64_t(x), C.uint64_t(residual), C.uint64_t(weight), C.uint64_t(resOut), C.uint64_t(normOut), C.uint64_t(invRmsOut), C.int(rows), C.int(d), C.float(eps), cached, &errStr) != 0 {
 		return cStringError(errStr)
 	}
 	return nil

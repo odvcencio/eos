@@ -60,7 +60,7 @@ pipeline maps(a: f32[T, D], b: f32[T, D]) -> f32[T, D] {
 }
 
 func TestKudaPTXRejectsNoMatches(t *testing.T) {
-	if _, err := Build(nil, Options{Preset: PresetTinyEmbed, KudaPTX: true}); err == nil || !strings.Contains(err.Error(), "requires a direct") {
+	if _, err := Build([]byte("pipeline soft(x: f32[T,D]) -> f32[T,D] { return softmax(x) }"), Options{KudaPTX: true}); err == nil || !strings.Contains(err.Error(), "requires a direct") {
 		t.Fatalf("expected explicit failure, got %v", err)
 	}
 }
@@ -78,5 +78,43 @@ func TestKudaPTXRequiresFloatMaps(t *testing.T) {
 	}
 	if _, err := Build([]byte(strings.ReplaceAll(floats, "f32", "f16")), Options{KudaPTX: true}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestKudaPTXNormalization(t *testing.T) {
+	for _, op := range []string{"normalize", "rmsnorm"} {
+		src := "pipeline norm(x: f32[T,D]) -> f32[T,D] {return " + op + "(x)}\n"
+		b, err := Build([]byte(src), Options{KudaPTX: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, k := range b.Artifact.Kernels {
+			for _, v := range k.Variants {
+				if v.Backend != eosartifact.BackendCUDA {
+					if v.Binary != nil {
+						t.Fatal("non-CUDA variant changed")
+					}
+					continue
+				}
+				if v.Binary == nil || v.Binary.Toolchain != "kuda" || v.Binary.SourceSHA256 != v.ABI.SourceSHA256 || !strings.Contains(v.Source, "/* eos:warp_per_row */") {
+					t.Fatalf("missing warp image for %s", op)
+				}
+				code := string(v.Binary.Data)
+				if strings.Count(code, ".visible .entry ") != 1 || !strings.Contains(code, ".visible .entry "+v.Entry+"(") || !strings.Contains(code, "shfl.sync.bfly") || strings.Contains(code, "WEIGHT") {
+					t.Fatalf("wrong row ABI for %s", op)
+				}
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("no image for %s", op)
+		}
+		invalid := strings.ReplaceAll(strings.Replace(src, "pipeline norm", "pipeline bad", 1), "f32", "i32")
+		for _, s := range []string{invalid, src + invalid, invalid + src} {
+			if _, err := Build([]byte(s), Options{KudaPTX: true}); err == nil || !strings.Contains(err.Error(), "Kuda PTX") {
+				t.Fatalf("expected integer rejection for %s, got %v", op, err)
+			}
+		}
 	}
 }

@@ -845,37 +845,51 @@ eos run embed.mll embed
 
 Or run built-in demos: `eos demo tiny_embed`, `eos demo tiny_decode`, `eos demo tiny_score`, `eos demo tiny_rerank`, `eos demo tiny_select`.
 
-#### Embed Kuda arithmetic in a portable model
+#### Embed Kuda arithmetic and normalization in a portable model
 
 Save this pipeline as `residual.eos` and run
 `eos compile --kuda-ptx residual.eos residual.mll`.
 
 ```eos
 pipeline residual(x: f32[T, D], delta: f32[T, D]) -> f32[T, D] {
-    return x + delta
+    let sum = x + delta
+    return normalize(sum)
 }
 ```
 
-On a CUDA device with compute capability 7.5 or later, Eos loads the
-embedded PTX for direct elementwise `+`, `-`, `*` and `/` kernels. The
-compiler records each image and its source digest in the existing `.mll`
-CUDA variant. Other operations and other backends keep their usual paths.
-Use `f16` or `f32` when both operands are tensors. The flag rejects
-integer tensor pairs even in a second pipeline. Scalar operations keep
-their existing path. The flag also fails when no kernel qualifies or
-when combined with `--offline-*`.
-The compiled images run independently of `EOS_KUDA`. Omit `--kuda-ptx` to
-build the usual source variants.
+On NVIDIA devices with compute capability 7.5 or later, Eos loads the
+embedded PTX for direct elementwise `+`, `-`, `*`, `/`, `normalize` and
+`rmsnorm` kernels. The example stores two kernels. In portable pipelines,
+`normalize` and `rmsnorm` both divide each row by its L2 norm, leaving
+zero rows unchanged. They use one warp per row. An `f16` or `f32` tensor
+uses the existing FP32 computation buffers.
 
-For dense inference and training, `EOS_KUDA=all` also selects Kuda FP32
-residual additions in the shared Linux CUDA runtime, including in-place
-updates. Existing model files work without recompilation. BF16 additions
-and fused normalization kernels keep their existing implementations.
+Each image and its source digest use the existing `.mll` CUDA variant.
+Other operations and backends keep their usual paths. The flag rejects
+integer tensors in these operations and fails when no kernel qualifies
+or when combined with `--offline-*`. Embedded images run independently of
+`EOS_KUDA`. Omit `--kuda-ptx` to build the usual source variants.
 
-To edit the arithmetic, change `internal/kudamap/maps.kd` and run
-`go generate ./internal/kudamap` with a self-hosted Kuda compiler that
-lists `ptx` in `kuda targets`. Eos builds and serves with the checked-in
-image. To verify it, run
+#### Use Kuda for decoder prefill and training
+
+Set `EOS_KUDA=all` on Linux to use Kuda for FP32 and BF16 residual
+additions, BF16 conversion, and weighted RMSNorm forward passes on the
+same NVIDIA devices. Existing decoder packages work without recompilation.
+During dense prefill Eos combines the attention residual with the MLP
+normalization, and the MLP residual with the next layer's normalization.
+The last layer still normalizes only the last token for the output head.
+
+Weighted RMSNorm uses `x / sqrt(mean(x²) + epsilon)` and an optional
+scale. Fused BF16 addition rounds the saved residual to BF16 before
+accumulating its squared values in FP32. Training can save the inverse RMS
+for the backward pass. LayerNorm and the normalization backward kernels
+still use CUDA.
+
+To change these kernels, edit `internal/kudamap/maps.kd` or
+`internal/kudamap/norm.kd`. Run `go generate ./internal/kudamap` with a
+self-hosted Kuda compiler that supports `--target=ptx`, `math.bf16_bits`
+and `math.bf16_from_bits`. Eos builds and serves with the checked-in images.
+Verify them with
 `EOS_TEST_KUDA_BIN="$(command -v kuda)" go test -count=1 ./internal/kudamap`.
 
 ---

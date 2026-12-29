@@ -3641,13 +3641,19 @@ func (rt *deviceRuntime) runRowWiseKernel(deviceKernel *deviceKernel, kernel eos
 		return nil, fmt.Errorf("kernel %q expected rank-2 or rank-3 input", kernel.Name)
 	}
 	outShape := append([]int(nil), in.Shape...)
-	rows := in.Shape[0]
+	rows := 1
+	for _, dim := range in.Shape[:len(in.Shape)-1] {
+		if dim < 0 || dim > math.MaxInt32 || (dim > 0 && rows > math.MaxInt32/dim) {
+			return nil, fmt.Errorf("kernel %q invalid row count", kernel.Name)
+		}
+		rows *= dim
+	}
 	cols := in.Shape[len(in.Shape)-1]
-	if len(in.Shape) == 3 {
-		rows = in.Shape[0] * in.Shape[1]
+	if cols < 0 || cols > math.MaxInt32 || (cols > 0 && rows > math.MaxInt32/cols) || len(in.F32) != rows*cols {
+		return nil, fmt.Errorf("kernel %q expected matching float storage and a 32-bit element count", kernel.Name)
 	}
 	if rows == 0 || cols == 0 {
-		return []*backend.Tensor{newOutputTensor(kernel, outShape, make([]float32, rows*cols))}, nil
+		return []*backend.Tensor{newOutputTensor(kernel, outShape, nil)}, nil
 	}
 	inBuf, err := rt.uploadFloat32(in.F32)
 	if err != nil {
