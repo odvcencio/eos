@@ -417,7 +417,7 @@ down), whichever is larger, for probationary pages. Compare
 use different experts each time can favor `lru`.
 
 For eight routes per token and packed pages up to 2 MiB each, the
-resident server reserves eight pages of mapped, pinned host memory.
+resident server normally reserves eight pages of mapped, pinned host memory.
 During prefill and decode, a cached layer proceeds entirely on the GPU.
 Only misses notify a CPU worker, which reads up to eight experts at a
 time. For immutable checkpoints with up to 64 layers, the mapped reader
@@ -426,6 +426,24 @@ models or if the OS descriptor limit prevents keeping all banks open.
 Kuda copies each window into the GPU cache before reusing the buffers.
 The worker polls while the group runs. A failed read or a GPU wait
 over 500 ms invalidates the group and cache directory.
+
+To try transfer overlap, set `EOS_KUDA_Q4_PIPELINE=1` alongside
+`EOS_KUDA=all`. For multi-token groups the worker can read the next
+eight pages while Kuda copies the previous eight. This reserves 16
+pinned pages instead of eight. During prefill with at least eight
+tokens, an available auxiliary stream projects the first four tokens
+while later pages transfer. Set `EOS_RECURRENT_MOE_GRAPH_FORK=0` to
+disable the second stream. Captured batch decode uses a single stream.
+
+On workloads that repeat prompts, also try `EOS_KUDA_Q4_PREDICT=1`.
+This option requires the pipeline and reserves 24 pinned pages in
+total. Eos keeps the ordered missing expert IDs from up to eight recent
+prefill blocks. When a block resembles a previous one of the same
+length, the worker can read up to four pages for the next layer.
+Only a matching layer, expert and page position can reuse a successful
+read. The GPU still decides every cache admission. Unused reads cost
+host bandwidth and can slow serving, especially on new prompts.
+Both options default to off.
 
 A mapped group can contain up to 64 tokens and needs eight cache slots
 per token. Larger prompts run in blocks. If a block exceeds the slot
@@ -448,6 +466,11 @@ Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
 `kuda_q4_decode_fills` counts how many of those layers requested pages.
 `kuda_q4_group_plans` counts mapped prefill and batch decode layers.
 `kuda_q4_group_fills` counts windows that requested pages.
+`kuda_q4_pipeline_plans` counts multi-token pipeline plans.
+`kuda_q4_prefix_forks` counts prefill layers that used a second stream.
+Compare `kuda_q4_prefetch_used` with `kuda_q4_prefetch_reads` to see
+how many speculative reads replaced a demand read. Only demanded
+pages contribute to `expert_bytes_uploaded`.
 `kuda_q4_batch_decode_steps` counts steps with at least two sequences,
 and `kuda_q4_batch_decode_tokens` counts their decoded tokens.
 `kuda_top8_tokens` counts normalized eight-of-256 selections across layers.
