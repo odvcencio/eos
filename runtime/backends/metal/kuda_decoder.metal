@@ -89,11 +89,16 @@
         for (uint j = simd; j < p.c; j += groups) {
             float4 key = kd_head(kv + k + j * p.b, p.width);
             float score = simd_sum(dot(query, key)) * scale;
+            if (score == -INFINITY) continue;
             float next = max(high, score);
-            float prior = exp(high - next);
+            float prior = total > 0.0f ? exp(high - next) : 0.0f;
             float weight = exp(score - next);
-            total = total * prior + weight;
-            acc = acc * prior + kd_head(kv + v + j * p.b, p.width) * weight;
+            if (weight == 0.0f) continue;
+            float prevTotal = total * prior;
+            float nextTotal = prevTotal + weight;
+            float4 val = kd_head(kv + v + j * p.b, p.width);
+            acc = (total == 0.0f) ? val : (acc * (prevTotal / nextTotal) + val * (weight / nextTotal));
+            total = nextTotal;
             high = next;
         }
         values[simd * 32 + lane] = acc;
@@ -101,16 +106,21 @@
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd != 0) return;
         uint active = min(groups, p.c);
-        high = stats[0].x;
-        for (uint i = 1; i < active; ++i) high = max(high, stats[i].x);
+        high = -INFINITY;
+        for (uint i = 0; i < active; ++i) {
+            if (stats[i].y > 0.0f) high = max(high, stats[i].x);
+        }
         total = 0.0f;
         acc = 0.0f;
         for (uint i = 0; i < active; ++i) {
-            float factor = exp(stats[i].x - high);
-            total += stats[i].y * factor;
-            acc += values[i * 32 + lane] * factor;
+            if (stats[i].y == 0.0f) continue;
+            float w = stats[i].y * exp(stats[i].x - high);
+            if (w == 0.0f) continue;
+            float nextTotal = total + w;
+            float4 part = values[i * 32 + lane];
+            acc = (total == 0.0f) ? part : (acc * (total / nextTotal) + part * (w / nextTotal));
+            total = nextTotal;
         }
-        acc *= 1.0f / total;
         device float *out = s + p.dst + q;
         out[0] = acc.x;
         out[32] = acc.y;

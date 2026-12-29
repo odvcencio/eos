@@ -221,4 +221,75 @@ func TestKudaMetalDecoder(t *testing.T) {
 			})
 		}
 	}
+	t.Run("attentionEdgeScores", func(t *testing.T) {
+		const width = uint32(64)
+		const count = uint32(10) // spans all 8 SIMD groups with multiple elements in groups 0 and 1
+		negInf := float32(math.Inf(-1))
+		makeCase := func(keys, vals []float32) []float32 {
+			scratch := make([]float32, 2*width)
+			for i := range width {
+				scratch[i] = 1
+			}
+			kv := make([]float32, 2*count*width)
+			copy(kv, keys)
+			copy(kv[count*width:], vals)
+			g := portable.Group{Weights: metalFixture(t, fast, []float32{0}), Scratch: metalFixture(t, fast, scratch), KV: metalFixture(t, fast, kv)}
+			cmd := portable.Dispatch{X: 1, Y: 1, Params: portable.Params{Op: 10, Width: width, Src: 0, Dst: width, A: 1, B: width, C: count, E: 0, F: count}}
+			out := make([]float32, width)
+			if err := fast.Execute([]portable.Group{g}, []portable.Dispatch{cmd}, width, out); err != nil {
+				t.Fatal(err)
+			}
+			if fast.native.last_pipeline != fast.native.attention {
+				t.Fatal("Kuda attention fell back to portable dispatch")
+			}
+			return out
+		}
+		// All -Inf scores must return 0 without NaN.
+		allNegK := make([]float32, count*width)
+		allNegV := make([]float32, count*width)
+		for i := range allNegK {
+			allNegK[i] = negInf
+			allNegV[i] = 3
+		}
+		checkMetalFloats(t, "all -Inf", makeCase(allNegK, allNegV), make([]float32, width))
+
+		// Mixed -Inf scores (leaving some SIMD groups completely empty) must match finite entries only.
+		mixK := make([]float32, count*width)
+		mixV := make([]float32, count*width)
+		for j := uint32(0); j < count; j++ {
+			for i := uint32(0); i < width; i++ {
+				if j == 1 || j == 9 {
+					mixK[j*width+i] = 1
+					mixV[j*width+i] = 7
+				} else {
+					mixK[j*width+i] = negInf
+					mixV[j*width+i] = 99
+				}
+			}
+		}
+		wantMix := make([]float32, width)
+		for i := range wantMix {
+			wantMix[i] = 7
+		}
+		checkMetalFloats(t, "mixed -Inf", makeCase(mixK, mixV), wantMix)
+
+		// Equal scores with extreme finite values (2e38) must not overflow the running numerator.
+		extK := make([]float32, count*width)
+		extV := make([]float32, count*width)
+		for i := range extK {
+			extK[i] = 0
+			extV[i] = 2e38
+		}
+		gotExt := makeCase(extK, extV)
+		for i, v := range gotExt {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("extreme[%d] overflowed to %g", i, v)
+			}
+		}
+		wantExt := make([]float32, width)
+		for i := range wantExt {
+			wantExt[i] = 2e38
+		}
+		checkMetalFloats(t, "extreme 2e38", gotExt, wantExt)
+	})
 }
