@@ -411,7 +411,8 @@ inline half4 kd_flash_load(KdGlimmerQ4 cache, ulong row, uint lane, bool value) 
 
 template <typename Cache>
 inline void kd_flash_stage(Cache cache, threadgroup half *tile, int head, int heads,
-        int slots, int start, int last, uint sg, uint lane, bool value) {
+        int slots, int start, int last, uint sg, uint lane, bool value,
+        device const int *pages, ulong first) {
     // The full span is contiguous unless this tile crosses the ring boundary.
     int slot = start % slots;
     for (int i = int(sg); i < 32; i += 4) {
@@ -419,7 +420,9 @@ inline void kd_flash_stage(Cache cache, threadgroup half *tile, int head, int he
         if (start + i <= last) {
             int pos = slot + i;
             if (pos >= slots) pos = slots >= 32 ? pos - slots : pos % slots;
-            x = kd_flash_load(cache, ulong(pos) * heads + head, lane, value);
+            // Padded keys must never touch an unmapped page.
+            ulong row = pages ? (ulong(pages[pos >> 4]) << 4) + (pos & 15) : first + pos;
+            x = kd_flash_load(cache, row * heads + head, lane, value);
         }
         *reinterpret_cast<threadgroup half4 *>(tile + i * 128 + lane * 4) = x;
     }
@@ -458,7 +461,7 @@ template <typename Cache>
 inline void kd_glimmer_flash(Cache cache, device const float *q, device const float *gate,
         device float *out, device half *outH, int writeH, threadgroup KdFlashScratch &s,
         int queries, int heads, int slots, int cap, int base, int batch, float scale,
-        uint2 tg, uint sg, uint lane) {
+        uint2 tg, uint sg, uint lane, device const int *pages = nullptr, ulong first = 0) {
     int group = queries / heads, head = int(tg.x), tile = int(tg.y) * 16;
     int rows = min(16, batch * group - tile);
     if (rows <= 0) return;
@@ -482,7 +485,7 @@ inline void kd_glimmer_flash(Cache cache, device const float *q, device const fl
     for (uint j = 0; j < 8; ++j) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     threadgroup float *tmp = s.scores + sg * 64;
     for (int pos = start; pos <= last; pos += 32) {
-        kd_flash_stage(cache, s.kv, head, heads, slots, pos, last, sg, lane, false);
+        kd_flash_stage(cache, s.kv, head, heads, slots, pos, last, sg, lane, false, pages, first);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 score[2];
         for (uint i = 0; i < 2; ++i) score[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -500,7 +503,7 @@ inline void kd_glimmer_flash(Cache cache, device const float *q, device const fl
         uint row = sg * 4 + lane / 8;
         int end = base + (tile + int(row)) / group - pos;
         kd_flash_softmax(s, end + 1 - cap, end, row, int(row) < rows, lane % 8);
-        kd_flash_stage(cache, s.kv, head, heads, slots, pos, last, sg, lane, true);
+        kd_flash_stage(cache, s.kv, head, heads, slots, pos, last, sg, lane, true, pages, first);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // The first panel starts from zero. Later panels reuse scores
@@ -544,6 +547,51 @@ inline void kd_glimmer_flash(Cache cache, device const float *q, device const fl
         }
         if (j < 7) simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+// One Glimmer token owns exactly 16 query heads per KV head. Each tile
+// gets its own causal end and page map, regardless of the order of rows.
+// layout = {KV heads, slot stride, attention window, pages per slot}.
+template <typename Cache>
+inline void kd_flash_slot(Cache cache, device const float *q, device const float *gate,
+        device float *out, device half *outH, int2 meta, device const int *table,
+        int4 layout, float scale, threadgroup KdFlashScratch &scratch,
+        uint2 tg, uint sg, uint lane) {
+    int queries = layout.x * 16;
+    ulong offset = ulong(tg.y) * queries * 128;
+    device const int *pages = layout.w ? table + ulong(meta.x) * layout.w : nullptr;
+    ulong first = layout.w ? 0 : ulong(meta.x) * layout.y;
+    kd_glimmer_flash(cache, q + offset, gate + offset, out + offset, outH + offset,
+        1, scratch, queries, layout.x, layout.y, layout.z, meta.y, 1, scale,
+        uint2(tg.x, 0), sg, lane, pages, first);
+}
+
+kernel void kd_glimmer_flash_slots(
+    device const float *q [[buffer(0)]], device const float *gate [[buffer(1)]],
+    device const half *keys [[buffer(2)]], device const half *values [[buffer(3)]],
+    device float *out [[buffer(4)]], device half *outH [[buffer(5)]],
+    device const int2 *meta [[buffer(6)]], device const int *table [[buffer(7)]],
+    constant int4 &layout [[buffer(8)]], constant float &scale [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup KdFlashScratch scratch;
+    KdGlimmerHalf cache = {keys, values, 0, 0};
+    kd_flash_slot(cache, q, gate, out, outH, meta[tg.y], table, layout, scale,
+        scratch, tg, sg, lane);
+}
+
+kernel void kd_glimmer_flash_q4_slots(
+    device const float *q [[buffer(0)]], device const float *gate [[buffer(1)]],
+    device const uchar *keys [[buffer(2)]], device const uchar *values [[buffer(3)]],
+    device float *out [[buffer(4)]], device half *outH [[buffer(5)]],
+    device const int2 *meta [[buffer(6)]], device const int *table [[buffer(7)]],
+    constant int4 &layout [[buffer(8)]], constant float &scale [[buffer(9)]],
+    device const ushort *ks [[buffer(10)]], device const ushort *vs [[buffer(11)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup KdFlashScratch scratch;
+    KdGlimmerQ4 cache = {keys, ks, values, vs, 0, 0, 0};
+    kd_flash_slot(cache, q, gate, out, outH, meta[tg.y], table, layout, scale,
+        scratch, tg, sg, lane);
 }
 #define KD_GLIMMER_CACHE 1
 struct KdHalfWriter {

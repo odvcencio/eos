@@ -927,6 +927,22 @@ EOS_KUDA=all eos-glimmer serve --model "$glimmer" --addr 127.0.0.1:8080 \
   --max-batch 8 --max-ctx 8192 --slot-prefill --kv-bits 16
 ```
 
+For concurrent prompts with Q4 full-attention KV, keep paging and chunked
+prefill enabled.
+
+```sh
+EOS_KUDA=all eos-glimmer serve --model "$glimmer" --addr 127.0.0.1:8080 \
+  --max-batch 8 --max-ctx 16384 --slot-prefill --kv-bits 4 --prefill-batch 128
+```
+
+Kuda FlashAttention reads each row's slot and position for batches above
+16 rows. Smaller batches keep the decode kernels. On `/v1/stats`,
+`engine.kuda_mixed_flash_rows` counts rows processed by this path, including
+prompt-only batches. `interleaved_steps` counts successful steps that contain
+both prompt and decode rows. Set `EOS_GLIMMER_METAL_MIXED_FA2=0` to disable
+slot FlashAttention. Different reduction orders can change rounding and token
+choices.
+
 For one long prompt at a time with Q4 full-attention KV, try
 
 ```sh

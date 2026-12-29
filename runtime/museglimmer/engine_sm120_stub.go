@@ -25,6 +25,8 @@ type GenerateStats struct {
 	KudaNVFP4           bool    `json:"kuda_nvfp4,omitempty"`
 	KudaMMA             bool    `json:"kuda_mma,omitempty"`
 	KudaFlashPrefill    bool    `json:"kuda_flash_prefill,omitempty"`
+	KudaMixedFlash      bool    `json:"kuda_mixed_flash,omitempty"`
+	KudaMixedFlashRows  uint64  `json:"kuda_mixed_flash_rows,omitempty"`
 	KudaAttention       bool    `json:"kuda_attention,omitempty"`
 	KudaVocab           bool    `json:"kuda_vocab,omitempty"`
 	KudaSplitMerge      bool    `json:"kuda_split_merge,omitempty"`

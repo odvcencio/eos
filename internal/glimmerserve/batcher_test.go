@@ -899,6 +899,9 @@ func TestMixedBatchInterleavingAndParity(t *testing.T) {
 		if rA.err != nil || rB.err != nil {
 			t.Fatalf("chunked=%s errors: %v / %v", chunked, rA.err, rB.err)
 		}
+		if n := sb.stats()["interleaved_steps"].(int64); (n > 0) != (chunked == "1") {
+			t.Fatalf("chunked=%s interleaved steps=%d", chunked, n)
+		}
 		return rA, rB, eng
 	}
 

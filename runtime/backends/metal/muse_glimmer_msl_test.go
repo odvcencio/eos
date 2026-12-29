@@ -90,7 +90,7 @@ func TestMuseGlimmerMetalBatchBindings(t *testing.T) {
 
 func TestKudaGlimmerMetalModule(t *testing.T) {
 	stock, kd := MuseGlimmerMetalSource(), KudaGlimmerMetalSource()
-	for _, def := range []string{"#define KD_GLIMMER_CACHE", "#define KD_GLIMMER_VOCAB", "#define KD_GLIMMER_MMA", "#define KD_GLIMMER_FLASH", "#define KD_GLIMMER_NVFP4", "#define KD_GLIMMER_ATTENTION", "kernel void kd_glimmer_norm_pair("} {
+	for _, def := range []string{"kernel void kd_glimmer_flash_slots(", "kernel void kd_glimmer_flash_q4_slots(", "#define KD_GLIMMER_CACHE", "#define KD_GLIMMER_VOCAB", "#define KD_GLIMMER_MMA", "#define KD_GLIMMER_FLASH", "#define KD_GLIMMER_NVFP4", "#define KD_GLIMMER_ATTENTION", "kernel void kd_glimmer_norm_pair("} {
 		if strings.Contains(stock, def) || strings.Count(kd, def) != 1 {
 			t.Errorf("unexpected module selection for %s", def)
 		}

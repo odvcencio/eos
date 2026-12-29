@@ -62,6 +62,7 @@ typedef struct {
     void *pRMSNormBatch;
     void *pPostAddBatch;
     void *pKudaNormPair;
+    void *pKudaFlashSlots, *pKudaFlashQ4Slots;
     int kudaDecode;
     void *pGEMMB8;
     void *pQKVGateB8;
@@ -254,6 +255,7 @@ static void gm_destroy(EosGlimmerMetalEngine *e) {
         gm_release(e->pLMHeadS1); gm_release(e->pLMHeadS2);
         gm_release(e->pQKNormRoPEDev); gm_release(e->pGQASplitDev); gm_release(e->pGQAMergeGateDev);
         gm_release(e->pEmbedDequantBatch); gm_release(e->pRMSNormBatch); gm_release(e->pPostAddBatch); gm_release(e->pKudaNormPair);
+        gm_release(e->pKudaFlashSlots); gm_release(e->pKudaFlashQ4Slots);
         gm_release(e->pGEMMB8); gm_release(e->pQKVGateB8); gm_release(e->pGateUpSwiGLUB8);
         gm_release(e->pQKNormRoPEBatchDev); gm_release(e->pGQAPrefillBatchDev);
         gm_release(e->pArgmaxBatchS1); gm_release(e->pArgmaxBatchS2);
@@ -514,6 +516,14 @@ static EosGlimmerMetalEngine* gm_create(const char *mslSrc, int numLayers,
             e->useTuned = ((hidden % 64 == 0) && (inter % 64 == 0) && (e->qDim % 64 == 0) && (e->kvDim % 64 == 0)) ? 1 : 0;
             const char *fa2Env = getenv("EOS_GLIMMER_METAL_FA2");
             e->useFA2 = (fa2Env && strcmp(fa2Env, "0") == 0) ? 0 : 1;
+            const char *mixed = getenv("EOS_GLIMMER_METAL_MIXED_FA2");
+            if ((!mixed || strcmp(mixed, "0") != 0) && e->kudaDecode && e->useFA2 && e->useTuned &&
+                headDim == 128 && nKV > 0 && nQ == 16 * nKV) {
+                e->pKudaFlashSlots = gm_make_pso(dev, lib, "kd_glimmer_flash_slots", err);
+                if (!e->pKudaFlashSlots) { gm_destroy(e); return NULL; }
+                e->pKudaFlashQ4Slots = gm_make_pso(dev, lib, "kd_glimmer_flash_q4_slots", err);
+                if (!e->pKudaFlashQ4Slots) { gm_destroy(e); return NULL; }
+            }
         }
         if (*err) {
             gm_destroy(e);
@@ -721,7 +731,11 @@ static inline void gm_pick_batch_kernels(EosGlimmerMetalEngine *e, int B,
         return;
     }
     const NSUInteger tiles32 = (NSUInteger)((B + 31) / 32);
-    if ((e->prefillMode == 3 || e->prefillMode == 0) && cols64 && e->pGEMMB64K64MMA && e->pQKVGateB64K64MMA) {
+    // Glimmer 30B Q4 on M4 Pro prefers K32 projections. Use the smaller
+    // gate tile only on full 64-row blocks, where neither kernel pads rows.
+    const int compactQ4 = e->prefillMode == 0 && e->kudaDecode && e->fullKVBits == 4 &&
+                          e->headDim == 128 && e->nQ == 16 * e->nKV;
+    if ((e->prefillMode == 3 || (e->prefillMode == 0 && !compactQ4)) && cols64 && e->pGEMMB64K64MMA && e->pQKVGateB64K64MMA) {
         *outGemm = e->pGEMMB64K64MMA;
         *outQKV = e->pQKVGateB64K64MMA;
     } else {
@@ -732,7 +746,7 @@ static inline void gm_pick_batch_kernels(EosGlimmerMetalEngine *e, int B,
     *outQKVRowDiv = 64;
     *outGemmTiles = tiles32;
     if (outThreads) *outThreads = 128;
-    if (B > 32 && e->prefillMode != 1) {
+    if (B > 32 && e->prefillMode != 1 && !(compactQ4 && B % 64 == 0)) {
         *outGU = e->pGateUpSwiGLUB128SLUT;
         *outGURowDiv = 32;
         *outGUTiles = (NSUInteger)((B + 63) / 64);
@@ -1430,6 +1444,9 @@ static int gm_verify_batch_slot(EosGlimmerMetalEngine *e, int slotIdx, int baseP
             gm_barrier(enc, e);
 
             gm_append_kv_slot(enc, e, l, B, slotIdx);
+            // A cache-only slot chunk ends at the final KV write. DFlash
+            // may still need the final layer's residual for its context.
+            if (slotIdx >= 0 && e->kudaDecode && !runLMHead && !e->captureTaps && li + 1 == e->numLayers) break;
 
             const int useFA2 = (e->useFA2 && B >= 8);
             void *attnPSO = useFA2
@@ -1669,7 +1686,37 @@ static int gm_verify_batch(EosGlimmerMetalEngine *e, int basePos, const int *tok
     return gm_verify_batch_slot(e, -1, basePos, tokens, B, runLMHead, outBestIDs, err);
 }
 
-// Multi-slot continuous batching decode/speculative step: advances B <= 16 disjoint (slot, pos) pairs
+// Large mixed batches include both single-token decode and prompt rows.
+// Each tile gets its slot and absolute position from the existing append metadata.
+static int gm_mixed_flash(EosGlimmerMetalEngine *e, int batch) {
+    return e->pKudaFlashSlots && e->useTuned && batch > gmMaxVerify;
+}
+
+static void gm_flash_slots(id<MTLComputeCommandEncoder> enc, EosGlimmerMetalEngine *e,
+                           EosGlimmerMetalLayer *l, int B, int slotCap, int paged) {
+    int config[4] = {e->nKV, slotCap, l->isSliding ? e->slidingWindow : slotCap,
+                     paged ? e->maxBlocksPerSlot : 0};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)(l->isQ4KV ? e->pKudaFlashQ4Slots : e->pKudaFlashSlots)];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutGate offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(l->isQ4KV ? l->kCodes : l->kCache) offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(l->isQ4KV ? l->vCodes : l->vCache) offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dBAttn offset:0 atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dXH offset:0 atIndex:5];
+    [enc setBuffer:(__bridge id<MTLBuffer>)e->dSlotMeta offset:0 atIndex:6];
+    // The nonpaged specialization ignores the table binding.
+    [enc setBuffer:(__bridge id<MTLBuffer>)(paged ? e->dBlockTable : e->dSlotMeta) offset:0 atIndex:7];
+    [enc setBytes:config length:sizeof(config) atIndex:8];
+    [enc setBytes:&e->attnScale length:4 atIndex:9];
+    if (l->isQ4KV) {
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->kScales offset:0 atIndex:10];
+        [enc setBuffer:(__bridge id<MTLBuffer>)l->vScales offset:0 atIndex:11];
+    }
+    // Both slot kernels require one 128-thread group per (KV head, token).
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)e->nKV, (NSUInteger)B, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 // Advances 1..gmMaxPrefill arbitrary (slot, pos, tokenID) rows in one Metal 4 command buffer,
 // optionally evaluating greedy LM-head argmax only for the row indices in logitRows.
 static int gm_step_slots_mixed_impl(EosGlimmerMetalEngine *e, const int *slots, const int *positions,
@@ -1866,7 +1913,9 @@ static int gm_step_slots_mixed_impl(EosGlimmerMetalEngine *e, const int *slots, 
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nQ + nKV), (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 gm_barrier(enc, e);
 
-                if (useSplitK) {
+                if (gm_mixed_flash(e, B)) {
+                    gm_flash_slots(enc, e, l, B, slotCap, usePaged);
+                } else if (useSplitK) {
                     if (usePaged) {
                         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeSplitQ4Paged];
                         [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
@@ -1997,7 +2046,9 @@ static int gm_step_slots_mixed_impl(EosGlimmerMetalEngine *e, const int *slots, 
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nQ + nKV), (NSUInteger)B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 gm_barrier(enc, e);
 
-                if (useSplitK) {
+                if (gm_mixed_flash(e, B)) {
+                    gm_flash_slots(enc, e, l, B, slotCap, usePaged);
+                } else if (useSplitK) {
                     if (usePaged) {
                         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)e->pGQADecodeSplitPaged];
                         [enc setBuffer:(__bridge id<MTLBuffer>)e->dBOutQ offset:0 atIndex:0];
@@ -4081,6 +4132,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -4220,6 +4272,11 @@ func takeCErr(ce *C.char) error {
 // MetalEngine runs Muse Glimmer 1.5 NVFP4 weights natively on Apple Silicon Metal
 // using shared buffers and one command buffer per step.
 type MetalEngine struct {
+	// Writers hold mu and briefly take statsMu to publish changes. Readers
+	// can then sample stats even from an OnToken callback that holds mu.
+	statsMu        sync.Mutex
+	mixedFlashRows atomic.Uint64
+
 	mu     sync.Mutex
 	cfg    Config
 	info   MetalHardwareInfo
@@ -4525,6 +4582,7 @@ func OpenMetalEngineWithOptions(modelDir string, opts SM120Options) (*MetalEngin
 		KudaNVFP4:        e.eng.kudaDecode != 0 && e.eng.useTuned != 0,
 		KudaMMA:          e.eng.kudaDecode != 0 && e.eng.useTuned != 0,
 		KudaFlashPrefill: e.eng.kudaDecode != 0 && e.eng.useFA2 != 0,
+		KudaMixedFlash:   e.eng.pKudaFlashSlots != nil,
 		KudaAttention:    e.eng.kudaDecode != 0,
 		KudaVocab:        e.eng.kudaDecode != 0,
 		KudaSplitMerge:   e.eng.kudaDecode != 0,
@@ -4544,8 +4602,15 @@ func OpenMetalEngineWithOptions(modelDir string, opts SM120Options) (*MetalEngin
 	return e, nil
 }
 
-func (e *MetalEngine) Config() Config       { return e.cfg }
-func (e *MetalEngine) Stats() GenerateStats { return e.stats }
+func (e *MetalEngine) Config() Config { return e.cfg }
+
+func (e *MetalEngine) Stats() GenerateStats {
+	e.statsMu.Lock()
+	st := e.stats
+	e.statsMu.Unlock()
+	st.KudaMixedFlashRows = e.mixedFlashRows.Load()
+	return st
+}
 
 // MaxBatchSlots returns the number of disjoint KV slots available for continuous batching.
 func (e *MetalEngine) MaxBatchSlots() int {
@@ -4590,7 +4655,7 @@ func (e *MetalEngine) GenerateSlidingCap() int {
 	if e == nil {
 		return 0
 	}
-	return e.stats.MaxFullSlots
+	return e.Stats().MaxFullSlots
 }
 
 func (e *MetalEngine) clearSlotsLocked() {
@@ -5115,6 +5180,9 @@ func (e *MetalEngine) PrefillSlotReuse(slot int, promptIDs []int, reuse int, ove
 					}
 					return 0, takeCErr(cerr)
 				}
+				if C.gm_mixed_flash(e.eng, C.int(batchLen)) != 0 {
+					e.mixedFlashRows.Add(uint64(batchLen))
+				}
 				goto afterPrefillChunk
 			}
 		} else {
@@ -5441,6 +5509,9 @@ func (e *MetalEngine) StepMixedBatchSlots(slots, positions, tokenIDs, logitRows 
 		if C.gm_step_slots_mixed(e.eng, &cSlots[0], &cPos[0], &cToks[0], C.int(n), cLogitPtr, C.int(numL), cPredPtr, &cerr) != 0 {
 			return nil, takeCErr(cerr)
 		}
+		if C.gm_mixed_flash(e.eng, C.int(n)) != 0 {
+			e.mixedFlashRows.Add(uint64(n))
+		}
 	}
 	if wantMSTaps {
 		runStart, runSlot, runPos, runLen := 0, slots[0], positions[0], 1
@@ -5592,8 +5663,10 @@ func (e *MetalEngine) AttachDFlash2GPU(d *RealDFlash2Drafter, mode string) error
 			}
 		}
 	}
+	e.statsMu.Lock()
 	e.stats.DFlashMode = "metal-gpu"
 	e.stats.GPUUsedMiB += float64(eng.MetalBytes()) / (1024 * 1024)
+	e.statsMu.Unlock()
 	return nil
 }
 
@@ -5803,7 +5876,7 @@ func (e *MetalEngine) ForwardTokenGreedy(tokenID int) (int, error) {
 
 func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, GenerateStats, error) {
 	if len(promptIDs) == 0 {
-		return nil, e.stats, fmt.Errorf("promptIDs is empty")
+		return nil, e.Stats(), fmt.Errorf("promptIDs is empty")
 	}
 	maxTok := opts.MaxTokens
 	if maxTok <= 0 {
@@ -5858,7 +5931,9 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 		}
 	}
 	e.seqLen = lcp
+	e.statsMu.Lock()
 	e.stats.PrefixCachedTokens = lcp
+	e.statsMu.Unlock()
 	if lcp == 0 {
 		e.lastKVTokens = nil
 	}
@@ -6247,7 +6322,9 @@ func (e *MetalEngine) Generate(promptIDs []int, opts GenerateOptions) ([]int, Ge
 	} else {
 		st.MeanCommitsPerRound = 0
 	}
+	e.statsMu.Lock()
 	e.stats = st
+	e.statsMu.Unlock()
 	return gen, st, nil
 }
 
@@ -6294,12 +6371,15 @@ func newSyntheticMetalEngine(numLayers, hidden, inter, nQ, nKV, headDim, vocab i
 }
 
 func newSyntheticMetalEngineKV(numLayers, hidden, inter, nQ, nKV, headDim, vocab int, seed int64, bits int) (*MetalEngine, error) {
+	return newSyntheticMetalSlotEngine(numLayers, hidden, inter, nQ, nKV, headDim, vocab, seed, bits, 1, 2048, bits != 4)
+}
+
+func newSyntheticMetalSlotEngine(numLayers, hidden, inter, nQ, nKV, headDim, vocab int, seed int64, bits, slots, sw int, sliding bool) (*MetalEngine, error) {
 	info, err := QueryMetalHardware()
 	if err != nil {
 		return nil, err
 	}
-	sw := 2048
-	maxFull := 512
+	maxFull := slots * 512
 	maxRoPE := 2048
 	preEps := float32(1e-5)
 	postEps := float32(1e-6)
@@ -6323,7 +6403,14 @@ func newSyntheticMetalEngineKV(numLayers, hidden, inter, nQ, nKV, headDim, vocab
 		eng:         ce,
 		vocab:       vocab,
 		logitsBuf:   make([]float32, vocab),
-		slotSeqLens: make([]int, 1),
+		slotSeqLens: make([]int, slots),
+	}
+	if slots > 1 {
+		C.gm_configure_slots(ce, C.int(slots), C.int(sw+metalMaxPrefill-1), C.int(maxFull/slots))
+		if err := e.maybeInitPagedKVLocked(slots, maxFull/slots); err != nil {
+			_ = e.Close()
+			return nil, err
+		}
 	}
 	rng := rand.New(rand.NewSource(seed))
 	fillMat := func(dst *C.EosGlimmerMetalMat, rows, cols int, scale2 float32) error {
@@ -6390,9 +6477,9 @@ func newSyntheticMetalEngineKV(numLayers, hidden, inter, nQ, nKV, headDim, vocab
 	// Keep the synthetic projection weight stream independent.
 	norms := make([]float32, 4*hidden)
 	normRNG := rand.New(rand.NewSource(seed + 1))
-	sliding := C.int(1)
-	if bits == 4 {
-		sliding = 0
+	isSliding := C.int(0)
+	if sliding {
+		isSliding = 1
 	}
 	for li := 0; li < numLayers; li++ {
 		for i := range norms {
@@ -6400,7 +6487,7 @@ func newSyntheticMetalEngineKV(numLayers, hidden, inter, nQ, nKV, headDim, vocab
 		}
 		if C.gm_set_layer_meta(e.eng, C.int(li),
 			(*C.float)(&norms[0]), (*C.float)(&norms[hidden]), (*C.float)(&norms[2*hidden]), (*C.float)(&norms[3*hidden]),
-			sliding, C.float(500000.0), &cerr) != 0 {
+			isSliding, C.float(500000.0), &cerr) != 0 {
 			_ = e.Close()
 			return nil, takeCErr(cerr)
 		}
