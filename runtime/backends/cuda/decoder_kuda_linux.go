@@ -33,6 +33,7 @@ const (
 	kdAttention
 	kdPrefill
 	kdAppend
+	kdAttentionQ8
 	kdAttnCount
 )
 
@@ -97,8 +98,11 @@ func (d *FastDecoderCUDA) loadKudaDecoder() error {
 	}
 	if d.cfg.kudaHeads() {
 		width := strconv.Itoa(d.cfg.HeadDim)
-		return load(&d.kudaAttn, kudaAttentionPTX, "attention",
-			"kd_rope_cache_"+width, "kd_attention_"+width, "kd_prefill_"+width, "kd_append_"+width)
+		names := []string{"kd_rope_cache_" + width, "kd_attention_" + width, "kd_prefill_" + width, "kd_append_" + width}
+		if d.cfg.HeadDim == 128 {
+			names = append(names, "kd_attention_q8_128")
+		}
+		return load(&d.kudaAttn, kudaAttentionPTX, "attention", names...)
 	}
 	return nil
 }
@@ -167,6 +171,17 @@ func (d *FastDecoderCUDA) kudaAppendAt(stream uintptr, layer *fastDecoderLayerGP
 
 func (d *FastDecoderCUDA) kudaAttend(stream uintptr, k, v uint64, capacity, window int, scale float32) error {
 	return d.kudaAttendAt(stream, d.dQ, d.dAttnOut, d.dPos, k, v, capacity, window, scale)
+}
+
+// The fused Q8 entry writes both the float result and groups of 64
+// signed bytes with FP32 scales. Its position comes from the replayed graph.
+func (d *FastDecoderCUDA) kudaAttendQ8(stream uintptr, k, v uint64, capacity, window int, scale float32) error {
+	nq, nk := d.cfg.NumAttentionHeads, d.cfg.NumKeyValueHeads
+	return d.launchKuda(stream, d.kudaAttn, kdAttentionQ8, uint32(nq), 256, []fastTypedArg{
+		fastPtrArg(d.dQX8), fastPtrArg(d.dQXS),
+		fastPtrArg(d.dQ), fastPtrArg(k), fastPtrArg(v), fastPtrArg(d.dAttnOut), fastPtrArg(d.dPos),
+		fastIntArg(nq / nk), fastIntArg(nk), fastIntArg(capacity), fastFloatArg(scale), fastIntArg(min(window, capacity)),
+	})
 }
 
 func (d *FastDecoderCUDA) kudaAttendAt(stream uintptr, q, out, pos, k, v uint64, capacity, window int, scale float32) error {

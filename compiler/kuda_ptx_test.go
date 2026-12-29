@@ -82,7 +82,7 @@ func TestKudaPTXRequiresFloatMaps(t *testing.T) {
 }
 
 func TestKudaPTXNormalization(t *testing.T) {
-	for _, op := range []string{"normalize", "rmsnorm"} {
+	for _, op := range []string{"normalize", "rmsnorm", "layernorm"} {
 		src := "pipeline norm(x: f32[T,D]) -> f32[T,D] {return " + op + "(x)}\n"
 		b, err := Build([]byte(src), Options{KudaPTX: true})
 		if err != nil {
@@ -103,6 +103,9 @@ func TestKudaPTXNormalization(t *testing.T) {
 				code := string(v.Binary.Data)
 				if strings.Count(code, ".visible .entry ") != 1 || !strings.Contains(code, ".visible .entry "+v.Entry+"(") || !strings.Contains(code, "shfl.sync.bfly") || strings.Contains(code, "WEIGHT") {
 					t.Fatalf("wrong row ABI for %s", op)
+				}
+				if strings.Contains(code, "0f3727c5ac") != (op == "layernorm") {
+					t.Fatalf("wrong centering and epsilon for %s", op)
 				}
 				found = true
 			}

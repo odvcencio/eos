@@ -199,6 +199,12 @@ func TestDecoderKudaProjections(t *testing.T) {
 					}
 				} else {
 					want := tc.q8<<kdQ8Base | 1<<(kdOpsCount+kdAppend)
+					if tc.q8 == dp4a {
+						want |= 1 << (kdOpsCount + kdAttentionQ8)
+						if d.kudaSubmitted&(1<<(kdOpsCount+kdAttention)) != 0 {
+							t.Fatal("used separate attention for a packed Q8 graph")
+						}
+					}
 					if tc.format == "q4" {
 						want |= dp4a << kdQ4Base
 					}
@@ -336,7 +342,7 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 		if mode == "all" {
 			n := kdOpsCount
 			if attention {
-				n += kdAttnCount
+				n += kdAttentionQ8 // Only the non-Q8 entries are expected here.
 			}
 			// The full 1024-row LM head uses the wide FP32 reduction.
 			// Smaller outputs, including sliced logits, use the eight-column kernel.
@@ -396,5 +402,163 @@ func checkKudaGraph(t *testing.T, cfg FastDecoderConfig, attention, optionalNorm
 			t.Setenv("EOS_DEC_NO_TC_PREFILL", "0")
 			compare(t, "all", true, mixed)
 		})
+	}
+}
+
+// Compare all three buffers before projection. A one-ULP attention change
+// can cross the rounding boundary of a packed byte and compound in decode.
+func TestDecoderKudaQ8Attention(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	cfg := FastDecoderConfig{
+		VocabSize: 1024, HiddenSize: 512, IntermediateSize: 1024, NumHiddenLayers: 1,
+		NumAttentionHeads: 4, NumKeyValueHeads: 2, HeadDim: 128,
+		MaxPositionEmbeddings: 512, RMSNormEps: 1e-6, RopeTheta: 1e6,
+	}
+	d := makeSyntheticDecoder(t, cfg, "q8", 64, 42)
+	defer d.Close()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(d.ensureScratch(1))
+	k := d.kernels
+	stream := k.Stream()
+	const capacity = 129
+	rng := rand.New(rand.NewSource(831))
+	fill := func(n int) []float32 {
+		data := make([]float32, n)
+		for i := range data {
+			data[i] = 2*rng.Float32() - 1
+		}
+		return data
+	}
+	check(k.CopyF32(d.dQ, fill(d.qDim)))
+	keys, err := k.UploadF32(fill(capacity * d.kvDim))
+	check(err)
+	defer k.Free(keys)
+	values, err := k.UploadF32(fill(capacity * d.kvDim))
+	check(err)
+	defer k.Free(values)
+	d.dPos, err = k.AllocI32(1)
+	check(err)
+	scale := float32(1 / math.Sqrt(float64(cfg.HeadDim)))
+	buf := []struct {
+		name string
+		ptr  uint64
+		n    int
+	}{
+		{"attention", d.dAttnOut, d.qDim}, {"bytes", d.dQX8, d.qDim / 4}, {"scales", d.dQXS, d.qDim / 64},
+	}
+	run := func(native bool, pos, window int) [][]float32 {
+		t.Helper()
+		check(k.CopyF32(d.dPos, []float32{math.Float32frombits(uint32(pos))}))
+		for _, b := range buf {
+			check(k.CopyF32(b.ptr, fill(b.n)))
+		}
+		if native {
+			check(d.mod.LaunchTyped1D(stream, int(dikAttnDecodePosQ8F32), uint32(cfg.NumAttentionHeads), 256, []fastTypedArg{
+				fastPtrArg(d.dQ), fastPtrArg(keys), fastPtrArg(values), fastPtrArg(d.dAttnOut),
+				fastPtrArg(d.dQX8), fastPtrArg(d.dQXS), fastPtrArg(d.dPos),
+				fastIntArg(cfg.NumAttentionHeads), fastIntArg(cfg.NumKeyValueHeads), fastFloatArg(scale), fastIntArg(window),
+			}))
+		} else {
+			check(d.kudaAttendQ8(stream, keys, values, capacity, window, scale))
+		}
+		check(k.Sync())
+		out := make([][]float32, len(buf))
+		for i, b := range buf {
+			out[i] = make([]float32, b.n)
+			check(k.DownloadF32(out[i], b.ptr))
+		}
+		return out
+	}
+	for _, w := range [][2]int{{1, 0}, {8, 0}, {24, 0}, {25, 0}, {32, 0}, {33, 0}, {65, 0}, {129, 0}, {129, 31}, {129, 1}} {
+		want, got := run(true, w[0]-1, w[1]), run(false, w[0]-1, w[1])
+		for i, b := range buf {
+			for j, v := range want[i] {
+				if a, c := math.Float32bits(v), math.Float32bits(got[i][j]); a != c {
+					t.Fatalf("tokens=%d window=%d %s[%d] CUDA %08x Kuda %08x", w[0], w[1], b.name, j, a, c)
+				}
+			}
+		}
+	}
+
+	// A subnormal scale has an infinite reciprocal. Both CUDA and Kuda divide
+	// directly in this case, matching bit-for-bit across both half-warps.
+	check(k.CopyF32(d.dQ, make([]float32, d.qDim)))
+	check(k.CopyF32(keys, make([]float32, d.kvDim)))
+	v := make([]float32, d.kvDim)
+	v[0], v[1], v[33] = 0x1p-122, 0x1p-124, -0x1p-124
+	check(k.CopyF32(values, v))
+	tinyWant, tiny := run(true, 0, 0), run(false, 0, 0)
+	for i, b := range buf {
+		for j, wv := range tinyWant[i] {
+			if a, c := math.Float32bits(wv), math.Float32bits(tiny[i][j]); a != c {
+				t.Fatalf("tiny %s[%d] CUDA %08x Kuda %08x", b.name, j, a, c)
+			}
+		}
+	}
+	if lo, hi := math.Float32bits(tiny[1][0]), math.Float32bits(tiny[1][8]); lo != 0x0000207f || hi != 0x0000e000 {
+		t.Fatalf("packed tiny values %08x %08x, want 0000207f 0000e000", lo, hi)
+	}
+	if tiny[2][0] != v[0]*float32(1./127) || tiny[2][1] != 0 || math.Float32bits(tiny[1][16]) != 0 {
+		t.Fatalf("unexpected tiny or zero scale %v, zero bytes %08x", tiny[2][:2], math.Float32bits(tiny[1][16]))
+	}
+}
+
+// Keep all switches together here. A projection-only comparison would
+// miss a different RMS reduction or rotary rounding feeding the quantizer.
+func TestDecoderKudaQ8Replay(t *testing.T) {
+	if os.Getenv("EOS_TEST_KUDA_CUDA") != "1" {
+		t.Skip("set EOS_TEST_KUDA_CUDA=1 on a CUDA device")
+	}
+	// Q8 DP4A needs at least 1,024 columns in both Q and KV.
+	const steps = 65
+	cfg := FastDecoderConfig{
+		VocabSize: 1024, HiddenSize: 1024, IntermediateSize: 1536, NumHiddenLayers: 2,
+		NumAttentionHeads: 8, NumKeyValueHeads: 8, HeadDim: 128,
+		MaxPositionEmbeddings: 128, RMSNormEps: 1e-6, RopeTheta: 1e6,
+	}
+	run := func(mode string) []float32 {
+		t.Helper()
+		t.Setenv("EOS_KUDA", mode)
+		d := makeSyntheticDecoder(t, cfg, "q8", 64, 42)
+		defer d.Close()
+		cache, err := d.NewKVCache(steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cache.Close()
+		rng := rand.New(rand.NewSource(23))
+		x := make([]float32, cfg.HiddenSize)
+		var scores []float32
+		for range steps {
+			for i := range x {
+				x[i] = rng.Float32() - 0.5
+			}
+			y, _, err := d.ForwardEmbeddings(x, cache, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(y) != cfg.VocabSize || cache.decodeGraphExec == nil {
+				t.Fatalf("mode %s got %d scores, graph %v", mode, len(y), cache.decodeGraphExec)
+			}
+			scores = append(scores, y...)
+		}
+		if (d.kudaSubmitted&(1<<(kdOpsCount+kdAttentionQ8)) != 0) != (mode == "all") {
+			t.Fatalf("mode %s unexpected attention dispatch %b", mode, d.kudaSubmitted)
+		}
+		return scores
+	}
+	want, got := run("0"), run("all")
+	for i, v := range want {
+		if math.Float32bits(v) != math.Float32bits(got[i]) || math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("step %d logit %d CUDA %g Kuda %g", i/cfg.VocabSize, i%cfg.VocabSize, v, got[i])
+		}
 	}
 }
