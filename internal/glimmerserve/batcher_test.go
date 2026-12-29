@@ -1340,3 +1340,31 @@ func TestMultiSlotSpecWorksPastSlidingRingCap(t *testing.T) {
 		t.Fatalf("expected multi-slot DFlash speculation to stay active past slideCap when ring slack >= 4")
 	}
 }
+
+type fullCacheEngine struct{ *mockBatchEngine }
+
+func (*fullCacheEngine) SlotContextCap() int     { return 8 }
+func (*fullCacheEngine) GenerateSlidingCap() int { return 32 }
+
+func TestBatcherUsesFullCacheForOversizeMetalRequests(t *testing.T) {
+	eng := &fullCacheEngine{&mockBatchEngine{maxSlots: 4}}
+	b := newServeBatcher(eng, 4)
+	defer b.close()
+	for _, tc := range []struct{ prompt, tokens, calls int }{
+		{6, 3, 0}, // final prediction requires no additional KV position
+		{6, 4, 1},
+		{9, 1, 2},
+		{2, 4, 2}, // resume batched serving
+	} {
+		res := b.submit(&batchRequest{promptIDs: make([]int, tc.prompt), maxTokens: tc.tokens, temperature: 0.4, topP: 0.85})
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if eng.genCall != tc.calls {
+			t.Fatalf("prompt=%d tokens=%d got %d full-cache calls, want %d", tc.prompt, tc.tokens, eng.genCall, tc.calls)
+		}
+		if tc.calls > 0 && (eng.lastOpts.Temperature != 0.4 || eng.lastOpts.TopP != 0.85) {
+			t.Fatal("full-cache generation lost sampling options")
+		}
+	}
+}
