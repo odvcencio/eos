@@ -480,6 +480,18 @@ func resolveStepOutputType(mod *eosartifact.Module, entry eosartifact.EntryPoint
 		if binding, ok := entryOutputByName(entry, name); ok {
 			return binding.Type
 		}
+		if step.Kind == eosartifact.StepLaunchKernel {
+			if dtype := step.Attributes["dtype"]; dtype != "" {
+				if buf, ok := bufferByName(mod, name); ok {
+					vt := valueTypeForBuffer(buf)
+					if vt.Tensor != nil {
+						vt.Tensor.DType = dtype
+					}
+					return vt
+				}
+				return eosartifact.ValueType{Kind: eosartifact.ValueTensor, Tensor: &eosartifact.TensorType{DType: dtype}}
+			}
+		}
 		if buf, ok := bufferByName(mod, name); ok {
 			return valueTypeForBuffer(buf)
 		}

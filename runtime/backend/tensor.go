@@ -162,9 +162,27 @@ func (t *Tensor) Elements() int {
 	if len(t.Shape) == 0 {
 		return 1
 	}
+	const maxInt = int(^uint(0) >> 1)
 	n := 1
+	hasZero := false
 	for _, dim := range t.Shape {
+		if dim < 0 {
+			return -1
+		}
+		if dim == 0 {
+			hasZero = true
+			continue
+		}
+		if n > maxInt/dim {
+			if !hasZero {
+				return -1
+			}
+			continue
+		}
 		n *= dim
+	}
+	if hasZero {
+		return 0
 	}
 	return n
 }

@@ -581,6 +581,38 @@ func TestLoadFileUsesSiblingPackageManifestCacheKey(t *testing.T) {
 	}
 }
 
+func TestLoadFileRejectsStaleSiblingPackageManifest(t *testing.T) {
+	bundle, err := compiler.Build(nil, compiler.Options{ModuleName: "tiny_embed", Preset: compiler.PresetTinyEmbed})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tiny_embed.mll")
+	if err := eosartifact.WriteFile(path, bundle.Artifact); err != nil {
+		t.Fatalf("write artifact: %v", err)
+	}
+	manifest, err := BuildPackageManifest(PackageEmbedding, bundle.Artifact, map[string]string{"artifact": path})
+	if err != nil {
+		t.Fatalf("build manifest: %v", err)
+	}
+	if err := manifest.WriteFile(DefaultPackageManifestPath(path)); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	// Replace artifact contents while keeping the old sibling manifest.
+	alt, err := compiler.Build(nil, compiler.Options{ModuleName: "tiny_embed_alt", Preset: compiler.PresetTinyEmbed})
+	if err != nil {
+		t.Fatalf("build alt: %v", err)
+	}
+	if err := eosartifact.WriteFile(path, alt.Artifact); err != nil {
+		t.Fatalf("overwrite artifact: %v", err)
+	}
+	backend := &cacheKeyStubBackend{stubBackend: stubBackend{kind: eosartifact.BackendCUDA}}
+	rt := New(backend)
+	if _, err := rt.LoadFile(context.Background(), path, tinyEmbedWeights()...); err == nil {
+		t.Fatal("expected stale manifest mismatch error")
+	}
+}
+
 func TestRunHonorsLazyStagedMemoryPlan(t *testing.T) {
 	mod := newLazyStagedParamModule()
 	weights := map[string]*backend.Tensor{

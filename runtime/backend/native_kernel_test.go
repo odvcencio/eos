@@ -236,3 +236,55 @@ func TestCUDAArithmeticUsesDeclaredOutputType(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedElementwiseIntermediateDTypeBothOrders(t *testing.T) {
+	half := "pipeline half(x: f16[T, D], y: f16[T, D]) -> f16[T, D] { let tmp = x * y\n return tmp }\n"
+	sum := "pipeline sum(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { let tmp = a + b\n return tmp }\n"
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"half_first", half + sum},
+		{"sum_first", sum + half},
+	} {
+		for _, legacy := range []bool{false, true} {
+			b, err := compiler.Build([]byte(tc.src), compiler.Options{ModuleName: tc.name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod := b.Artifact
+			if legacy {
+				for i := range mod.Steps {
+					delete(mod.Steps[i].Attributes, "dtype")
+				}
+			}
+			kernels, err := CompileVariants(mod, eosartifact.BackendCUDA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared := NewTensorF32([]int{1, 2}, []float32{4, 6})
+			dispatch := func(context.Context, eosartifact.Kernel, []*Tensor) (KernelDispatchResult, error) {
+				return KernelDispatchResult{Outputs: []*Tensor{shared}}, nil
+			}
+			for _, entry := range mod.EntryPoints {
+				inputs := map[string]any{}
+				for _, p := range entry.Inputs {
+					inputs[p.Name] = NewTensorF32([]int{1, 2}, []float32{2, 3})
+				}
+				res, err := ExecuteSymbolic(context.Background(), mod, nil, kernels, dispatch, nil, eosartifact.BackendCUDA, Request{Entry: entry.Name, Inputs: inputs})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := entry.Outputs[0].Type.Tensor.DType
+				if len(res.Outputs) != 1 {
+					t.Fatalf("%s legacy=%v %s: missing output", tc.name, legacy, entry.Name)
+				}
+				for _, v := range res.Outputs {
+					if v.Data.(*Tensor).DType != want || v.Type.Tensor.DType != want || shared.DType != "f32" {
+						t.Fatalf("%s legacy=%v %s: data=%s type=%s want=%s shared=%s", tc.name, legacy, entry.Name, v.Data.(*Tensor).DType, v.Type.Tensor.DType, want, shared.DType)
+					}
+				}
+			}
+		}
+	}
+}

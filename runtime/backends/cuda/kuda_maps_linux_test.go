@@ -115,8 +115,9 @@ func TestKudaResidualMaps(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer k.Close()
-			if (k.maps != nil) != (mode == "all") {
-				t.Fatal("unexpected Kuda module selection")
+			wantKuda := mode == "all" && supportsKudaPTX(int(k.rt.ptr.major), int(k.rt.ptr.minor))
+			if (k.maps != nil) != wantKuda {
+				t.Fatalf("unexpected Kuda module selection: got maps=%v want=%v (sm_%d%d)", k.maps != nil, wantKuda, k.rt.ptr.major, k.rt.ptr.minor)
 			}
 			if k.maps != nil && (k.funcs[fkAddF32] != k.maps.funcs[0] || k.funcs[fkAddInplaceF32] != k.maps.funcs[1]) {
 				t.Fatal("FP32 residuals still use NVRTC")
@@ -178,5 +179,31 @@ func TestKudaMapRejectsInvalidStorageBeforeLaunch(t *testing.T) {
 	got, err := rt.runElementWiseKernel(nil, eosartifact.Kernel{}, nil, []*backend.Tensor{empty, empty})
 	if err != nil || len(got) != 1 || !empty.EqualShape(got[0]) {
 		t.Fatalf("empty output: %v %v", got, err)
+	}
+	// Overflowing shape whose wrapped 64-bit product would equal 0 must fail.
+	overflow := &backend.Tensor{DType: "f32", Shape: []int{1 << 32, 1 << 32}}
+	if _, err := rt.runElementWiseKernel(nil, eosartifact.Kernel{}, nil, []*backend.Tensor{overflow, overflow}); err == nil {
+		t.Fatal("accepted overflowing element-wise shape")
+	}
+	if overflow.Elements() != -1 {
+		t.Fatalf("overflow.Elements() = %d, want -1", overflow.Elements())
+	}
+}
+
+func TestSupportsKudaPTX(t *testing.T) {
+	for _, tc := range []struct {
+		major, minor int
+		want         bool
+	}{
+		{6, 1, false},
+		{7, 0, false},
+		{7, 4, false},
+		{7, 5, true},
+		{8, 0, true},
+		{9, 0, true},
+	} {
+		if got := supportsKudaPTX(tc.major, tc.minor); got != tc.want {
+			t.Fatalf("supportsKudaPTX(%d, %d) = %v, want %v", tc.major, tc.minor, got, tc.want)
+		}
 	}
 }
