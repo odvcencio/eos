@@ -52,6 +52,19 @@ func (m *ResidentExperts) initDeviceQ4Cache() error {
 	return nil
 }
 
+func (m *ResidentExperts) launchQ4Plan(layer int, ids, slots uint64, count, topK int, clear bool) error {
+	r, d := m.r, m.paged.device
+	capacity, block, experts := uint32(d.capacity), uint32(layer), uint32(m.numExperts)
+	n, k, reset := uint32(count), uint32(topK), uint32(0)
+	if clear {
+		reset = 1
+	}
+	return r.gpuLaunch(d.plan, 1, 1, 256,
+		unsafe.Pointer(&d.state), unsafe.Pointer(&ids), unsafe.Pointer(&slots), unsafe.Pointer(&d.requests),
+		unsafe.Pointer(&capacity), unsafe.Pointer(&block), unsafe.Pointer(&experts),
+		unsafe.Pointer(&n), unsafe.Pointer(&k), unsafe.Pointer(&reset))
+}
+
 // Resolve a complete token group on device. A block spans at most one
 // cacheful of routes, so later fills cannot evict an earlier output slot.
 func (m *ResidentExperts) planDeviceQ4(layer int, ids, slots uint64, count, topK int) error {
@@ -60,26 +73,18 @@ func (m *ResidentExperts) planDeviceQ4(layer int, ids, slots uint64, count, topK
 	if r.launchStream != 0 || count < 1 || count > len(d.fills) || topK < 1 || count%topK != 0 || layer < 0 || layer >= len(m.banks) {
 		return fmt.Errorf("invalid device Q4 plan")
 	}
-	capacity, block, experts := uint32(d.capacity), uint32(layer), uint32(m.numExperts)
-	n, k, reset := uint32(count), uint32(topK), uint32(0)
 	old := d.populated
-	if old == 0 {
-		reset = 1
-	}
 	// Planning precedes I/O. Any failure leaves the directory invalid,
 	// including a down upload that failed after the gate upload succeeded.
 	d.populated = 0
-	if err := r.gpuLaunch(d.plan, 1, 1, 256,
-		unsafe.Pointer(&d.state), unsafe.Pointer(&ids), unsafe.Pointer(&slots), unsafe.Pointer(&d.requests),
-		unsafe.Pointer(&capacity), unsafe.Pointer(&block), unsafe.Pointer(&experts),
-		unsafe.Pointer(&n), unsafe.Pointer(&k), unsafe.Pointer(&reset)); err != nil {
+	if err := m.launchQ4Plan(layer, ids, slots, count, topK, old == 0); err != nil {
 		return err
 	}
 	var missing uint32
 	if err := routedCUDAError("read Q4 fill count", r.d.download(unsafe.Pointer(&missing), d.requests, 4)); err != nil {
 		return err
 	}
-	if missing > n {
+	if missing > uint32(count) {
 		return fmt.Errorf("invalid Q4 routing at layer %d", layer)
 	}
 	if missing != 0 {
@@ -92,10 +97,10 @@ func (m *ResidentExperts) planDeviceQ4(layer int, ids, slots uint64, count, topK
 	}
 	d.populated = min(old+int(missing), d.capacity)
 	r.stats.CacheEvictions += uint64(old + int(missing) - d.populated)
-	r.stats.CacheHits += uint64(n - missing)
+	r.stats.CacheHits += uint64(uint32(count) - missing)
 	r.stats.CacheMisses += uint64(missing)
 	r.stats.KudaQ4Plans++
-	r.stats.KudaQ4PlanRoutes += uint64(n)
+	r.stats.KudaQ4PlanRoutes += uint64(count)
 	return nil
 }
 
@@ -143,7 +148,11 @@ func (m *ResidentExperts) enqueueDeviceQ4Block(layer, tokens int, input, ids uin
 		if n == 1 {
 			slots = r.cache.ids
 		}
-		if err := m.planDeviceQ4(layer, ids+first, slots, n*r.topK, r.topK); err != nil {
+		if pager := d.decode; pager != nil && pager.active {
+			if err := pager.enqueueGroup(m, layer, n, ids+first, slots); err != nil {
+				return err
+			}
+		} else if err := m.planDeviceQ4(layer, ids+first, slots, n*r.topK, r.topK); err != nil {
 			return err
 		}
 		if n == 1 {

@@ -36,6 +36,8 @@ type RoutedQ4Stats struct {
 	KudaQ4Paged          bool   `json:"kuda_q4_paged,omitempty"`
 	KudaTop8Tokens       uint64 `json:"kuda_top8_tokens,omitempty"`
 	KudaQ4DecodePlans    uint64 `json:"kuda_q4_decode_plans,omitempty"`
+	KudaQ4GroupPlans     uint64 `json:"kuda_q4_group_plans,omitempty"`
+	KudaQ4GroupFills     uint64 `json:"kuda_q4_group_fills,omitempty"`
 	KudaQ4DecodeFills    uint64 `json:"kuda_q4_decode_fills,omitempty"`
 	KudaQ4Plans          uint64 `json:"kuda_q4_plans,omitempty"`
 	KudaQ4PlanRoutes     uint64 `json:"kuda_q4_plan_routes,omitempty"`
@@ -43,6 +45,10 @@ type RoutedQ4Stats struct {
 	KudaRouterBF16Tokens uint64 `json:"kuda_router_bf16_tokens,omitempty"`
 	KudaQ4Mapped         bool   `json:"kuda_q4_mapped,omitempty"`
 	KudaTQ3Cached        bool   `json:"kuda_tq3_cached,omitempty"`
+
+	// Only successful mapped Q4 decode steps with multiple sequences count here.
+	KudaQ4BatchDecodeSteps  uint64 `json:"kuda_q4_batch_decode_steps,omitempty"`
+	KudaQ4BatchDecodeTokens uint64 `json:"kuda_q4_batch_decode_tokens,omitempty"`
 
 	// TQ3 tracks the rotated gate/up and down matvecs independently.
 	KudaTQ3Staged       bool `json:"kuda_tq3_staged,omitempty"`
