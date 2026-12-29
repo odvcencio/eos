@@ -105,7 +105,7 @@ static int eos_metal_decoder_execute(eos_metal_decoder *decoder, const eos_metal
             // portable implementation for partial groups and other ops.
             const eos_decoder_params *p = &step->params;
             int rows = decoder->rows && p->op == 1 && (p->format == 1 || p->format == 2)
-                && p->group_size == 64 && p->width % 64 == 0;
+                && p->group_size == 64 && p->width > 0 && p->width % 64 == 0;
             void *next = rows ? decoder->rows : decoder->pipeline;
             if (active != next) {
                 [compute setComputePipelineState:(__bridge id<MTLComputePipelineState>)next];

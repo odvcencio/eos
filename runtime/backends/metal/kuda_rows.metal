@@ -18,6 +18,8 @@
                               uint3 block [[threadgroup_position_in_grid]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint simd [[simdgroup_index_in_threadgroup]]) {
+        // The packed row layout stores one scale per complete 64-element group.
+        if (p.width == 0 || p.width % 64 != 0) return;
         uint localRow = block.x * 4 + simd;
         uint row = block.y * p.b + localRow;
         if (localRow >= p.b || row >= p.a) return;
