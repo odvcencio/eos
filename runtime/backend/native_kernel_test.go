@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"testing"
@@ -191,5 +192,47 @@ func TestCompileNativeKernelProgramMetalContractOmitsBuiltins(t *testing.T) {
 	}
 	if got := prog.LaunchConfig["launch_abi_status"]; got != "validated" {
 		t.Fatalf("launch_abi_status = %v, want validated", got)
+	}
+}
+
+func TestCUDAArithmeticUsesDeclaredOutputType(t *testing.T) {
+	const half = "pipeline half(x: f16[T,D], y: f16[T,D]) -> f16[T,D] { return x + y }\n"
+	const full = "pipeline full(a: f32[T,D], b: f32[T,D]) -> f32[T,D] { return a + b }\n"
+	for _, src := range []string{half, half + full, full + half} {
+		for _, ptx := range []bool{false, true} {
+			b, err := compiler.Build([]byte(src), compiler.Options{KudaPTX: ptx})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod := b.Artifact
+			kernels, err := CompileVariants(mod, eosartifact.BackendCUDA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Model a dispatcher whose shared kernel uses one tag for every call.
+			shared := NewTensorF32([]int{1, 2}, []float32{4, 6})
+			dispatch := func(context.Context, eosartifact.Kernel, []*Tensor) (KernelDispatchResult, error) {
+				return KernelDispatchResult{Outputs: []*Tensor{shared}}, nil
+			}
+			for _, entry := range mod.EntryPoints {
+				inputs := map[string]any{}
+				for _, p := range entry.Inputs {
+					inputs[p.Name] = NewTensorF32([]int{1, 2}, []float32{2, 3})
+				}
+				res, err := ExecuteSymbolic(context.Background(), mod, nil, kernels, dispatch, nil, eosartifact.BackendCUDA, Request{Entry: entry.Name, Inputs: inputs})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := entry.Outputs[0].Type.Tensor.DType
+				if len(res.Outputs) != 1 {
+					t.Fatalf("%s: no result", entry.Name)
+				}
+				for _, v := range res.Outputs {
+					if v.Data.(*Tensor).DType != want || v.Type.Tensor.DType != want || shared.DType != "f32" {
+						t.Fatalf("ptx=%v %s: data %s type %s want %s shared %s", ptx, entry.Name, v.Data.(*Tensor).DType, v.Type.Tensor.DType, want, shared.DType)
+					}
+				}
+			}
+		}
 	}
 }

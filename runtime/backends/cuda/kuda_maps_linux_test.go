@@ -83,21 +83,22 @@ pipeline quotient(a: f32[T, D], b: f32[T, D]) -> f32[T, D] { return a / b }
 			}
 		}
 	}
-	// The half pipeline shares binary_add with sum and keeps its own tag.
-	res, err := exec.Run(ctx, backend.Request{Entry: "half", Inputs: map[string]any{
-		"x": backend.NewTensorF16([]int{1, 2}, []float32{1, 2}),
-		"y": backend.NewTensorF16([]int{1, 2}, []float32{3, 4}),
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Outputs) != 1 {
-		t.Fatal("missing half output")
-	}
-	for _, v := range res.Outputs {
-		out := v.Data.(*backend.Tensor)
-		if v.Metadata["launch_compiler"] != "offline_ptx" || out.DType != "f16" || len(out.F32) != 2 || out.F32[0] != 4 || out.F32[1] != 6 {
-			t.Fatalf("half output: %+v", v)
+	// Half shares binary_add with sum. F16 parameters accept F32 buffers.
+	for _, x := range []*backend.Tensor{backend.NewTensorF16([]int{1, 2}, []float32{1, 2}), backend.NewTensorF32([]int{1, 2}, []float32{1, 2})} {
+		for _, y := range []*backend.Tensor{backend.NewTensorF16([]int{1, 2}, []float32{3, 4}), backend.NewTensorF32([]int{1, 2}, []float32{3, 4})} {
+			res, err := exec.Run(ctx, backend.Request{Entry: "half", Inputs: map[string]any{"x": x, "y": y}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Outputs) != 1 {
+				t.Fatal("missing half output")
+			}
+			for _, v := range res.Outputs {
+				out := v.Data.(*backend.Tensor)
+				if v.Metadata["launch_compiler"] != "offline_ptx" || v.Type.Tensor.DType != "f16" || out.DType != "f16" || len(out.F32) != 2 || out.F32[0] != 4 || out.F32[1] != 6 {
+					t.Fatalf("half(%s,%s) output: %+v", x.DType, y.DType, v)
+				}
+			}
 		}
 	}
 }
