@@ -529,14 +529,30 @@ func (s *RecurrentSource) ExpertBanks(packing backend.ExpertPacking) (backend.Ex
 	}, total, nil
 }
 
+// Cap concurrent opens on the per-page fallback so an 8-reader mapped window
+// does not double simultaneous descriptor usage compared with the 4-reader path.
+const maxConcurrentFallbackOpens = 4
+
+var expertPageOpenSem = make(chan struct{}, maxConcurrentFallbackOpens)
+
 func recurrentReadExpertPage(path string, id int, page []byte) error {
-	file, err := os.Open(path)
+	return readExpertPageWithOpen(path, id, page, os.Open)
+}
+
+func readExpertPageWithOpen(path string, id int, page []byte, open func(string) (*os.File, error)) error {
+	expertPageOpenSem <- struct{}{}
+	defer func() { <-expertPageOpenSem }()
+	file, err := open(path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	return readExpertFileAt(file, id, page)
+}
+
+func readExpertFileAt(file *os.File, id int, page []byte) error {
 	if _, err := file.ReadAt(page, int64(id)*int64(len(page))); err != nil {
-		return fmt.Errorf("read packed expert from %s: %w", filepath.Base(path), err)
+		return fmt.Errorf("read packed expert from %s: %w", filepath.Base(file.Name()), err)
 	}
 	return nil
 }

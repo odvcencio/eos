@@ -241,13 +241,15 @@ static int eosFastLaunchZeroF32(EosCudaRuntime* rt, uint64_t stream, CUfunction 
 }
 
 static int eosFastLaunchAdd(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t a, uint64_t b, uint64_t out, int n, char** err) {
-	unsigned int grid = ((unsigned int)n + 255u) / 256u;
+	if (n <= 0) return 0;
+	unsigned int grid = (unsigned int)(((uint64_t)(unsigned int)n + 255u) / 256u);
 	void* args[] = {&a, &b, &out, &n};
 	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
 }
 
 static int eosFastLaunchAddInplace(EosCudaRuntime* rt, uint64_t stream, CUfunction fn, uint64_t dst, uint64_t src, int n, char** err) {
-	unsigned int grid = ((unsigned int)n + 255u) / 256u;
+	if (n <= 0) return 0;
+	unsigned int grid = (unsigned int)(((uint64_t)(unsigned int)n + 255u) / 256u);
 	void* args[] = {&dst, &src, &n};
 	return eosFastLaunchKernel(rt, stream, fn, grid, 1, 1, 256, 1, 1, 0, args, err);
 }
@@ -2807,7 +2809,7 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 	k := &FastKernels{rt: rt, ownsRT: ownsRT, module: mod, funcs: funcs}
 	// Keep the original launch ABI, including optional weights and saved
 	// inverse RMS. Resolve once before any stream enters graph capture.
-	if os.Getenv("EOS_KUDA") == "all" && (rt.ptr.major > 7 || rt.ptr.major == 7 && rt.ptr.minor >= 5) {
+	if os.Getenv("EOS_KUDA") == "all" && supportsKudaPTX(int(rt.ptr.major), int(rt.ptr.minor)) {
 		names := make([]string, len(kudaNormEntries), len(kudaNormEntries)+len(kudaRMSTiles))
 		for i, entry := range kudaNormEntries {
 			names[i] = entry.name
@@ -2829,6 +2831,10 @@ func NewFastKernels(rt *deviceRuntime) (*FastKernels, error) {
 		}
 	}
 	return k, nil
+}
+
+func supportsKudaPTX(major, minor int) bool {
+	return major > 7 || (major == 7 && minor >= 5)
 }
 
 type fastCustomModule struct {
@@ -3047,7 +3053,7 @@ func (k *FastKernels) Add(stream uintptr, a, b, out uint64, n int, bf16 bool) er
 		return nil
 	}
 	if n > math.MaxInt32 {
-		return fmt.Errorf("element count %d exceeds int32", n)
+		return fmt.Errorf("Add element count %d exceeds int32 limit", n)
 	}
 	fk := fkAddF32
 	if bf16 {
@@ -3065,7 +3071,7 @@ func (k *FastKernels) AddInplace(stream uintptr, dst, src uint64, n int, bf16 bo
 		return nil
 	}
 	if n > math.MaxInt32 {
-		return fmt.Errorf("element count %d exceeds int32", n)
+		return fmt.Errorf("AddInplace element count %d exceeds int32 limit", n)
 	}
 	fk := fkAddInplaceF32
 	if bf16 {

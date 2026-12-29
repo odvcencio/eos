@@ -276,3 +276,34 @@ func TestKudaQ4PagerSerialGraphs(t *testing.T) {
 		t.Fatalf("resident limits = %d, %d, want 8, 8", batch, draft)
 	}
 }
+
+func TestKudaQ4PagerConcurrentWindow(t *testing.T) {
+	m, p := testQ4Pager(t)
+	for i := range 8 {
+		p.control[2+i] = uint32(i<<16 | i)
+	}
+	ready := make(chan struct{})
+	var started, finished atomic.Int32
+	first := errors.New("first page failed")
+	p.read = func(layer, id int, gate, down []byte) error {
+		if started.Add(1) == 8 {
+			close(ready)
+		}
+		select {
+		case <-ready:
+		case <-time.After(3 * time.Second):
+			return errors.New("window did not overlap")
+		}
+		defer finished.Add(1)
+		if id == 0 {
+			return first
+		}
+		if id == 7 {
+			return errors.New("last page failed")
+		}
+		return nil
+	}
+	if err := p.fill(m, 0, 0, 8); !errors.Is(err, first) || finished.Load() != 8 {
+		t.Fatalf("expected all readers joined and first route error, got %v after %d reads", err, finished.Load())
+	}
+}

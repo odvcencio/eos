@@ -2308,7 +2308,11 @@ func inferBinaryExprPlan(e *syntax.BinaryExpr, output string, callable *syntax.C
 		return leftType, steps, buffers, newKernels, nil
 	}
 	name := binaryKernelName(e.Op)
-	steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: name, Kernel: name, Inputs: []string{leftName, rightName}, Outputs: []string{output}})
+	var attrs map[string]string
+	if leftType.Tensor != nil && leftType.Tensor.DType != "" {
+		attrs = map[string]string{"dtype": leftType.Tensor.DType}
+	}
+	steps = append(steps, eosartifact.Step{Kind: eosartifact.StepLaunchKernel, Name: name, Kernel: name, Inputs: []string{leftName, rightName}, Outputs: []string{output}, Attributes: attrs})
 	buffers = appendIfMissingBuffer(buffers, bufferForValue(output, leftType, false))
 	newKernels = appendKernelsIfMissing(newKernels, synthesizeBinaryKernel(e, leftType, env, consts))
 	return leftType, steps, buffers, newKernels, nil

@@ -412,19 +412,69 @@ decoder. Tree search with intermediate self-verification needs an
 additional slot for a probe. Draft verification remains disabled.
 
 With `EOS_KUDA=all` on SM75 or newer, Kuda keeps the expert directory
-and least recently used order on the GPU for caches up to 8,192 slots,
+and eviction order on the GPU for caches up to 8,192 slots,
 256 experts per layer and 65,535 layers. Kuda groups prompt routes to
 project and sum multiple tokens at once. Larger directories use the CPU
 cache manager.
 
+The default policy evicts the least recently used expert (LRU). To
+protect frequently reused experts during long prompts, try
+`--recurrent-moe-q4-cache-policy segmented`. This requires a Kuda device
+directory with more than 512 slots. A miss loads a page into a
+probationary list. Reuse promotes it to a protected list. Once that
+list fills, its oldest page moves back to the probationary list.
+Eos reserves at least 512 slots or one eighth of the cache (rounded
+down), whichever is larger, for probationary pages. Compare
+`cache_misses` and `expert_bytes_uploaded` on your workload. Prompts that
+use different experts each time can favor `lru`.
+
 For eight routes per token and packed pages up to 2 MiB each, the
-resident server reserves eight pages of mapped, pinned host memory.
+resident server normally reserves eight pages of mapped, pinned host memory.
 During prefill and decode, a cached layer proceeds entirely on the GPU.
-Only misses notify a CPU worker, which reads up to four experts at a
-time. Kuda copies each window of up to eight pages into the GPU cache
-before reusing the buffers. The worker polls while the group runs. A
-failed read or a GPU wait over 500 ms invalidates the group and cache
-directory.
+Only misses notify a CPU worker, which reads up to eight experts at a
+time. For immutable checkpoints with up to 64 layers, the mapped reader
+keeps two bank files open per layer. It opens files on demand for larger
+models or if the OS descriptor limit prevents keeping all banks open.
+Kuda copies each window into the GPU cache before reusing the buffers.
+The worker polls while the group runs. A failed read or a GPU wait
+over 500 ms invalidates the group and cache directory.
+
+To try transfer overlap, set `EOS_KUDA_Q4_PIPELINE=1` alongside
+`EOS_KUDA=all`. For multi-token groups the worker can read the next
+eight pages while Kuda copies the previous eight. This reserves 16
+pinned pages instead of eight. During prefill with at least eight
+tokens, an available auxiliary stream projects the first four tokens
+while later pages transfer. Set `EOS_RECURRENT_MOE_GRAPH_FORK=0` to
+disable the second stream. Captured batch decode uses a single stream.
+
+On workloads that repeat prompts, also try `EOS_KUDA_Q4_PREDICT=1`.
+This option requires the pipeline and reserves 24 pinned pages in
+total. Eos keeps the ordered missing expert IDs from up to eight recent
+prefill blocks. When a block resembles a previous one of the same
+length, the worker can read up to four pages for the next layer.
+Only a matching layer, expert and page position can reuse a successful
+read. The GPU still decides every cache admission. Unused reads cost
+host bandwidth and can slow serving, especially on new prompts.
+
+To overlap confirmed reads as well, set `EOS_KUDA_Q4_STAGE=1` with
+`EOS_KUDA_Q4_PIPELINE=1`. For prefill groups of at least eight tokens,
+Kuda previews the layer's planned misses. Eos queues the current eight
+pages first. As each reader finishes, it can start a confirmed page
+from the next window. At most eight pages are read at a time. Eos
+checks the layer, window, slots and expert IDs before acknowledging
+each window. With prediction enabled, demand can use free page
+positions while earlier guesses finish in the other positions.
+
+On the auxiliary stream, every route using a resident page or one of
+the first 32 fills can run early. The remaining routes run after the
+copies finish. Eos sums the results once in the original order.
+
+Staging uses one more eight-page bank, for 24 pinned pages in total
+or 32 with prediction. It also reserves one preview word per route
+per layer and two slot words per route on the GPU. For Max at 64
+tokens these arrays use 80 KiB of pinned memory and 4 KiB of VRAM.
+Read-ahead can contend for storage bandwidth. All three options
+default to off.
 
 A mapped group can contain up to 64 tokens and needs eight cache slots
 per token. Larger prompts run in blocks. If a block exceeds the slot
@@ -440,12 +490,22 @@ synchronous paging. Changing prompts can still trigger many disk reads.
 Check `lms[].expert_stats` in `GET /v1/info` for `cache_slots`,
 `cache_hits`, `cache_misses` and `cache_evictions`. After a request,
 `kuda_q4_paged` confirms that Kuda ran both expert projections.
+`kuda_q4_segmented` confirms that segmented eviction is active.
 `kuda_q4_plans` counts GPU cache lookups by group and
 `kuda_q4_plan_routes` counts individual expert selections.
 `kuda_q4_decode_plans` counts layers using mapped decode.
 `kuda_q4_decode_fills` counts how many of those layers requested pages.
 `kuda_q4_group_plans` counts mapped prefill and batch decode layers.
 `kuda_q4_group_fills` counts windows that requested pages.
+`kuda_q4_pipeline_plans` counts multi-token pipeline plans.
+`kuda_q4_prefix_forks` counts prefill layers that used a second stream.
+`kuda_q4_stage_plans` counts plans with a fill preview.
+`kuda_q4_early_reads` counts confirmed pages whose reads were queued
+before their demand windows. Some reads may still be running when
+the GPU needs them.
+Compare `kuda_q4_prefetch_used` with `kuda_q4_prefetch_reads` to see
+how many speculative reads replaced a demand read. Only demanded
+pages contribute to `expert_bytes_uploaded`.
 `kuda_q4_batch_decode_steps` counts steps with at least two sequences,
 and `kuda_q4_batch_decode_tokens` counts their decoded tokens.
 `kuda_top8_tokens` counts normalized eight-of-256 selections across layers.

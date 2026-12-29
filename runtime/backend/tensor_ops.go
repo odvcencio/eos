@@ -634,14 +634,37 @@ func executeStep(ctx context.Context, mod *eosartifact.Module, entry eosartifact
 			value := makeTensorValue(mod, entry, step, i, tensor, bindings, kind, result.VariantEntry, result.SourceHash, result.Metadata)
 			// CUDA shares a kernel across f16 and f32 pipelines. Both
 			// use float buffers, even when an f16 parameter receives f32 data.
-			// Keep the resolved result type without mutating a shared tensor.
-			if kind == eosartifact.BackendCUDA && tensor != nil && value.Type.Tensor != nil && tensor.DType != value.Type.Tensor.DType {
+			// Resolve the expected dtype from entry-scoped metadata (entry
+			// output, step attribute, or entry input) rather than module-wide
+			// buffer dedup, without mutating shared structs or tensors.
+			if kind == eosartifact.BackendCUDA && tensor != nil {
 				switch kernel.DirectKernelOp() {
 				case "binary_add", "binary_sub", "binary_mul", "binary_div", "normalize", "rmsnorm", "layernorm", "gelu":
-					if want := value.Type.Tensor.DType; (want == "f16" || want == "f32") && (tensor.DType == "f16" || tensor.DType == "f32") {
-						typed := *tensor
-						typed.DType = want
-						value.Data = &typed
+					want := ""
+					if i < len(step.Outputs) {
+						if binding, ok := entryOutputByName(entry, step.Outputs[i]); ok && binding.Type.Tensor != nil {
+							want = binding.Type.Tensor.DType
+						}
+					}
+					if want == "" {
+						want = step.Attributes["dtype"]
+					}
+					if want == "" && len(step.Inputs) > 0 {
+						if in, ok := env[step.Inputs[0]]; ok && in.Type.Tensor != nil {
+							want = in.Type.Tensor.DType
+						}
+					}
+					if (want == "f16" || want == "f32") && (tensor.DType == "f16" || tensor.DType == "f32") {
+						if value.Type.Tensor != nil && value.Type.Tensor.DType != want {
+							tt := *value.Type.Tensor
+							tt.DType = want
+							value.Type.Tensor = &tt
+						}
+						if tensor.DType != want {
+							typed := *tensor
+							typed.DType = want
+							value.Data = &typed
+						}
 					}
 				}
 			}

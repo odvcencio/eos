@@ -23,7 +23,7 @@ const (
 	kudaVersion = "v0.16.1-0.20261229014704-ab252bb0b837"
 	// Pin decode and rows separately. Updating the readout generator would also
 	// change the expert projection images, which have their own tests.
-	decodeVersion   = "v0.18.1-0.20261229093213-3621e1d0e2fa"
+	decodeVersion   = "v0.18.1-0.20261229095449-8efce150dd53"
 	compilerVersion = "v0.15.2-0.20261228111156-69635112a556"
 	compiler        = "github.com/odvcencio/kuda/cmd/kuda@" + compilerVersion
 	manifest        = "ptx_manifest.json"
@@ -170,12 +170,43 @@ func (g generators) buildAttention(decodeGen generators) ([]byte, error) {
 	}
 	// Both programs can also emit standalone modules. Keep a single
 	// header and load all entries together before graph capture.
+	return joinSM75(decode, prefill)
+}
+
+func joinSM75(first, second []byte) ([]byte, error) {
 	header := []byte(".version 6.4\n.target sm_75\n.address_size 64\n")
-	body, ok := bytes.CutPrefix(prefill, header)
-	if !ok || !bytes.HasPrefix(decode, header) {
-		return nil, fmt.Errorf("unexpected Kuda attention PTX header")
+	body, ok := bytes.CutPrefix(second, header)
+	if !ok || !bytes.HasPrefix(first, header) {
+		return nil, fmt.Errorf("unexpected Kuda SM75 PTX header")
 	}
-	return append(decode, body...), nil
+	return append(first, body...), nil
+}
+
+// These emitters ship independently. Pin both the module and the script
+// digest so either compiler can reproduce the combined readout module.
+func (g generators) extendReadout(readout []byte) ([]byte, error) {
+	for _, part := range []struct {
+		version, script, digest string
+		args                    []string
+	}{
+		{"v0.16.1-0.20261229023713-15008bb23a2a", "readout", "60a9f3958c788a36dd313d28eb0b41b2ef5bd1c5ea14e6efdbd93515f2db99d4", []string{"segmented"}},
+		{"v0.16.1-0.20261229044126-be601390257a", "paging", "0fce5a53be7aeeda06a2d4e2a14b2312a0b11dd4918dff693f2b466197ca30ae", nil},
+	} {
+		dir, err := kudaSourceDir(part.version)
+		if err != nil {
+			return nil, err
+		}
+		g.dir = dir
+		body, err := g.emitPTX(part.script, part.digest, part.args...)
+		if err != nil {
+			return nil, err
+		}
+		readout, err = joinSM75(readout, body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return readout, nil
 }
 
 func (g generators) emitPTX(name, expected string, args ...string) ([]byte, error) {
@@ -189,11 +220,11 @@ func (g generators) emitPTX(name, expected string, args ...string) ([]byte, erro
 	}
 	bin, ok := g.bins[expected]
 	if !ok {
-		input := filepath.Join(g.tmp, script)
+		input := filepath.Join(g.tmp, expected+"-"+script)
 		if err := os.WriteFile(input, data, 0600); err != nil {
 			return nil, err
 		}
-		bin = filepath.Join(g.tmp, "emit-"+name)
+		bin = filepath.Join(g.tmp, "emit-"+name+"-"+expected)
 		if *nativeKuda != "" {
 			cmd := exec.Command(*nativeKuda, "build", "--target=native", "-o", bin, input)
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -316,7 +347,7 @@ func generate(check bool) error {
 		{"router", "readout", readout, []string{"router"}},
 		{"tq3", "tq3", tq3, nil},
 		{"tq3_tensor", "tq3", tq3, []string{"tensor"}},
-		{"rows", "rows", "cbbf6c56982c66555404e6788480d199c494e0314f87c36ff55fd0ef13db89ae", nil},
+		{"rows", "rows", "4a104759ea55a0447d97823132e76f517063b120b05330dc99ec8cd173ee2ea8", nil},
 		{"turboquant", "turboquant", turboQuant, nil},
 		{"turboquant_mse", "turboquant", turboQuant, []string{"mse"}},
 		{"turboquant_mixed4", "turboquant", turboQuant, []string{"recent4"}},
@@ -328,6 +359,12 @@ func generate(check bool) error {
 		ptx, err := source.emitPTX(gen.script, gen.digest, gen.args...)
 		if err != nil {
 			return fmt.Errorf("generate Kuda %s: %w", gen.name, err)
+		}
+		if gen.name == "readout" {
+			ptx, err = g.extendReadout(ptx)
+			if err != nil {
+				return fmt.Errorf("generate Kuda Q4 paging extensions: %w", err)
+			}
 		}
 		out, err := packModule(gen.name, in, ptx, entries)
 		if err != nil {

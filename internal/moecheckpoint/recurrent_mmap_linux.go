@@ -8,6 +8,24 @@ import (
 	"syscall"
 )
 
+func hasQ4FDHeadroom(needed, reserve int) bool {
+	if needed < 0 || reserve < 0 {
+		return false
+	}
+	var lim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+		return false
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return false
+	}
+	// ReadDir closes its own directory FD after returning.
+	used := uint64(len(entries))
+	need := uint64(needed) + uint64(reserve)
+	return used < lim.Cur && lim.Cur-used >= need
+}
+
 func fadviseDontNeed(f *os.File) {
 	if f == nil {
 		return

@@ -295,7 +295,7 @@ func (s *deltaNetDecodeSession) forwardResidentBlock(lastStreams, input, rotary 
 			return err
 		}
 		if pager := m.mappedGroupPager(tokens); pager != nil {
-			pager.startGroup(m, tokens)
+			pager.startWorker(m, tokens, true)
 			defer func() { err = pager.finish(m, err) }()
 		}
 		if err := s.enqueueResidentPrefill(tokens, f.status, 0); err != nil {

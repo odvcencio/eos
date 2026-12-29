@@ -23,11 +23,22 @@ func (m *ResidentExperts) initDeviceQ4Cache() error {
 	r, p := m.r, m.paged
 	capacity := r.stats.CacheSlots
 	if r.kudaSumModule == 0 || capacity > 8192 || len(m.banks) > 65535 || m.numExperts > 256 {
+		if p.segmented {
+			return fmt.Errorf("segmented Q4 eviction requires a Kuda device directory (up to 8192 slots, 65535 layers and 256 experts)")
+		}
 		return nil
+	}
+	plan, words := "kd_q4_page_plan", 2*capacity+1
+	if p.segmented {
+		if capacity <= 512 {
+			return fmt.Errorf("segmented Q4 eviction requires more than 512 slots for a protected list")
+		}
+		plan = "kd_q4_segmented_page_plan"
+		words++ // Protected head and count follow the ordinary link and tag arrays.
 	}
 	d := &deviceQ4Cache{capacity: capacity, maxTokens: min(p.block, min(512, capacity)/r.topK)}
 	for _, k := range []prefillKernel{
-		{"kd_q4_page_plan", &d.plan},
+		{plan, &d.plan},
 		{"kd_expert_q4_batch", &d.project},
 		{"kd_expert_sum4_batch", &d.sum},
 		{"kd_router_bf16_2048", &r.cache.router2048},
@@ -40,7 +51,7 @@ func (m *ResidentExperts) initDeviceQ4Cache() error {
 	maxRoutes := d.maxTokens * r.topK
 	d.fills = make([]uint32, maxRoutes)
 	if err := r.allocatePrefillBuffers(
-		prefillBuffer{&d.state, 2*capacity + 1},
+		prefillBuffer{&d.state, words},
 		prefillBuffer{&d.slots, maxRoutes},
 		prefillBuffer{&d.requests, maxRoutes + 1},
 		prefillBuffer{&d.hostIDs, p.block * r.topK},
@@ -48,6 +59,7 @@ func (m *ResidentExperts) initDeviceQ4Cache() error {
 	); err != nil {
 		return err
 	}
+	r.stats.KudaQ4Segmented = p.segmented
 	p.device = d
 	return nil
 }
@@ -149,6 +161,12 @@ func (m *ResidentExperts) enqueueDeviceQ4Block(layer, tokens int, input, ids uin
 			slots = r.cache.ids
 		}
 		if pager := d.decode; pager != nil && pager.active {
+			if pager.pipeline != 0 && n > 1 {
+				if err := pager.enqueuePipeline(m, layer, n, ids+first, x, w, y); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := pager.enqueueGroup(m, layer, n, ids+first, slots); err != nil {
 				return err
 			}
@@ -162,7 +180,7 @@ func (m *ResidentExperts) enqueueDeviceQ4Block(layer, tokens int, input, ids uin
 			if err := r.sumExpertRows(r.partial, w, y, 0, r.topK); err != nil {
 				return err
 			}
-		} else if err := m.batchDeviceQ4(x, w, y, n); err != nil {
+		} else if err := m.batchDeviceQ4(x, w, y, slots, n); err != nil {
 			return err
 		}
 	}
@@ -172,13 +190,29 @@ func (m *ResidentExperts) enqueueDeviceQ4Block(layer, tokens int, input, ids uin
 	return nil
 }
 
-func (m *ResidentExperts) batchDeviceQ4(input, weights, out uint64, tokens int) error {
+func (m *ResidentExperts) batchDeviceQ4(input, weights, out, slots uint64, tokens int) error {
+	if err := m.projectDeviceQ4(input, slots, tokens); err != nil {
+		return err
+	}
+	r, b, d := m.r, m.prefill, m.paged.device
+	var bias uint64
+	hidden, k := uint32(r.hidden), uint32(r.topK)
+	if err := r.gpuLaunch(d.sum, (r.hidden+127)/128, tokens, 32, unsafe.Pointer(&b.partial), unsafe.Pointer(&weights),
+		unsafe.Pointer(&out), unsafe.Pointer(&bias), unsafe.Pointer(&hidden), unsafe.Pointer(&k)); err != nil {
+		return err
+	}
+	r.stats.KudaQ4Paged, r.stats.KudaExpertGate, r.stats.KudaExpertDown, r.stats.KudaExpertSum = true, true, true, true
+	r.stats.KudaQ4BatchTokens += uint64(tokens)
+	return nil
+}
+
+func (m *ResidentExperts) projectDeviceQ4(input, slots uint64, tokens int) error {
 	r, b, d := m.r, m.prefill, m.paged.device
 	capacity := uint32(d.capacity)
 	project := func(bank, x, y uint64, rows, cols, pitch, step int, mode uint32) error {
 		nr, nc, stride, advance := uint32(rows), uint32(cols), uint32(pitch), uint32(step)
 		return r.gpuLaunch(d.project, rows/8, tokens*r.topK, 128,
-			unsafe.Pointer(&bank), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&d.slots),
+			unsafe.Pointer(&bank), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&slots),
 			unsafe.Pointer(&nr), unsafe.Pointer(&nc), unsafe.Pointer(&stride), unsafe.Pointer(&advance),
 			unsafe.Pointer(&capacity), unsafe.Pointer(&mode))
 	}
@@ -189,13 +223,5 @@ func (m *ResidentExperts) batchDeviceQ4(input, weights, out uint64, tokens int) 
 	if err := project(r.down, d.activated, b.partial, r.hidden, r.width, r.downBytes, r.width, 0); err != nil {
 		return err
 	}
-	var bias uint64
-	hidden, k := uint32(r.hidden), uint32(r.topK)
-	if err := r.gpuLaunch(d.sum, (r.hidden+127)/128, tokens, 32, unsafe.Pointer(&b.partial), unsafe.Pointer(&weights),
-		unsafe.Pointer(&out), unsafe.Pointer(&bias), unsafe.Pointer(&hidden), unsafe.Pointer(&k)); err != nil {
-		return err
-	}
-	r.stats.KudaQ4Paged, r.stats.KudaExpertGate, r.stats.KudaExpertDown, r.stats.KudaExpertSum = true, true, true, true
-	r.stats.KudaQ4BatchTokens += uint64(tokens)
 	return nil
 }

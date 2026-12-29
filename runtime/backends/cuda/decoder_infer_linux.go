@@ -2130,8 +2130,8 @@ extern "C" __global__ void eos_dec_attn_decode_pos_q8_f32(
         float s = av * (1.0f / 127.0f);
         float invS = (s > 0.0f) ? (1.0f / s) : 0.0f;
         if (lane == 0) xs[g] = s;
-        int a0 = __float2int_rn(v0 * invS);
-        int a1 = __float2int_rn(v1 * invS);
+        int a0 = isfinite(invS) ? __float2int_rn(v0 * invS) : (s > 0.0f ? __float2int_rn(v0 / s) : 0);
+        int a1 = isfinite(invS) ? __float2int_rn(v1 * invS) : (s > 0.0f ? __float2int_rn(v1 / s) : 0);
         if (a0 > 127) a0 = 127; else if (a0 < -127) a0 = -127;
         if (a1 > 127) a1 = 127; else if (a1 < -127) a1 = -127;
         qx[(g << 6) + lane] = (signed char)a0;
@@ -4826,6 +4826,9 @@ func NewFastDecoderCUDA(
 	if cfg.NumKeyValueHeads <= 0 {
 		cfg.NumKeyValueHeads = cfg.NumAttentionHeads
 	}
+	if cfg.NumAttentionHeads%cfg.NumKeyValueHeads != 0 {
+		return nil, fmt.Errorf("FastDecoderCUDA requires NumAttentionHeads (%d) divisible by NumKeyValueHeads (%d)", cfg.NumAttentionHeads, cfg.NumKeyValueHeads)
+	}
 	if cfg.HeadDim <= 0 {
 		cfg.HeadDim = cfg.HiddenSize / cfg.NumAttentionHeads
 	}
@@ -5689,10 +5692,13 @@ func (d *FastDecoderCUDA) forwardCore(tokens []int32, embeds []float32, cache *F
 
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	// TurboQuant's matrix layout and modules belong to the decoder
-	// that enabled it. Only its mutex protects launches and module unload.
-	if cache.tqEnabled && cache.parent != d {
-		return nil, nil, fmt.Errorf("TurboQuant KV cache belongs to another decoder")
+	// Graphs and TurboQuant modules capture pointers owned by the decoder
+	// that created this cache. Reject caches from another decoder.
+	if cache.parent != d {
+		if cache.tqEnabled {
+			return nil, nil, fmt.Errorf("TurboQuant KV cache belongs to another decoder")
+		}
+		return nil, nil, fmt.Errorf("KV cache belongs to another decoder")
 	}
 	if (!cache.tqEnabled && (cache.kCache == 0 || cache.vCache == 0)) || (cache.tqEnabled && cache.tqKMSE == 0) {
 		return nil, nil, fmt.Errorf("FastDecoderKVCache is closed")

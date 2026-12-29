@@ -189,11 +189,16 @@ func TestServeRecurrentMoEPagedQ4(t *testing.T) {
 	if _, err := captureRunOutputAndError(t, args); err == nil || !strings.Contains(err.Error(), "paged Q4 does not support") {
 		t.Fatalf("expected paged Q4 UVA validation, got %v", err)
 	}
-	args = append(base, "--recurrent-moe-max-batch", "2", "--recurrent-moe-kv-format", "q4", "--recurrent-moe-expert-uva-banks", "1")
+	args = append(base, "--recurrent-moe-q4-cache-policy", "segmented", "--recurrent-moe-max-batch", "2", "--recurrent-moe-kv-format", "q4", "--recurrent-moe-expert-uva-banks", "1")
 	if _, err := captureRunOutputAndError(t, args); err == nil || !strings.Contains(err.Error(), "paged Q4 does not support") {
 		t.Fatalf("explicit paged Q4 batch should reach UVA validation, got %v", err)
 	}
+	args = append(base, "--recurrent-moe-q4-cache-policy", "segmented", "--recurrent-moe-q4-cache-mib", "0")
+	if _, err := captureRunOutputAndError(t, args); err == nil || !strings.Contains(err.Error(), "requires a positive") {
+		t.Fatalf("expected segmented cache budget error, got %v", err)
+	}
 	for _, tc := range []struct{ flag, value, want string }{
+		{"--recurrent-moe-q4-cache-policy", "unknown", "lru or segmented"},
 		{"--recurrent-moe-q4-cache-mib", "-1", "nonnegative MiB"},
 		{"--recurrent-moe-q4-cache-mib", "8796093022208", "nonnegative MiB"},
 		{"--recurrent-moe-profile", "auto", "paged Q4 requires"},

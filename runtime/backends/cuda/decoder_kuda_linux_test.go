@@ -493,14 +493,21 @@ func TestDecoderKudaQ8Attention(t *testing.T) {
 		}
 	}
 
-	// A subnormal scale has an infinite reciprocal. Kuda divides directly
-	// in this case, matching its standalone quantizer. Test both half-warps.
+	// A subnormal scale has an infinite reciprocal. Both CUDA and Kuda divide
+	// directly in this case, matching bit-for-bit across both half-warps.
 	check(k.CopyF32(d.dQ, make([]float32, d.qDim)))
 	check(k.CopyF32(keys, make([]float32, d.kvDim)))
 	v := make([]float32, d.kvDim)
 	v[0], v[1], v[33] = 0x1p-122, 0x1p-124, -0x1p-124
 	check(k.CopyF32(values, v))
-	tiny := run(false, 0, 0)
+	tinyWant, tiny := run(true, 0, 0), run(false, 0, 0)
+	for i, b := range buf {
+		for j, wv := range tinyWant[i] {
+			if a, c := math.Float32bits(wv), math.Float32bits(tiny[i][j]); a != c {
+				t.Fatalf("tiny %s[%d] CUDA %08x Kuda %08x", b.name, j, a, c)
+			}
+		}
+	}
 	if lo, hi := math.Float32bits(tiny[1][0]), math.Float32bits(tiny[1][8]); lo != 0x0000207f || hi != 0x0000e000 {
 		t.Fatalf("packed tiny values %08x %08x, want 0000207f 0000e000", lo, hi)
 	}

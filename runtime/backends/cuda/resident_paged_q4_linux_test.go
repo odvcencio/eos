@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -533,5 +534,162 @@ func TestKudaQ4PagerMappedCUDA(t *testing.T) {
 	s := m.Stats()
 	if s.KudaQ4DecodePlans != 6 || s.KudaQ4DecodeFills != 4 || s.CacheMisses != 28 || s.CacheHits != 20 || s.CacheEvictions != 12 || s.ExpertBytesUploaded != 28*uint64(gate+down) {
 		t.Fatalf("plans=%d fills=%d hits=%d misses=%d evictions=%d", s.KudaQ4DecodePlans, s.KudaQ4DecodeFills, s.CacheHits, s.CacheMisses, s.CacheEvictions)
+	}
+}
+
+func TestKudaQ4PagedPolicy(t *testing.T) {
+	if _, err := NewPagedQ4ExpertsWithPolicy(context.Background(), 0, 128, 128, 8, 1, 256, nil, 1024, 8, "bogus"); err == nil || !strings.Contains(err.Error(), "unknown Q4 cache policy") {
+		t.Fatalf("invalid policy: %v", err)
+	}
+	noopRead := func(_, _ int) (backend.Q4ExpertPage, error) { return backend.Q4ExpertPage{}, nil }
+	for _, tc := range []struct {
+		name            string
+		layers, experts int
+	}{
+		{"huge-layers", math.MaxInt, 256},
+		{"too-many-layers", 65536, 256},
+		{"too-many-experts", 1, 257},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NewPagedQ4ExpertsWithPolicy(context.Background(), 0, 128, 128, 8, tc.layers, tc.experts, noopRead, 1<<20, 8, "segmented"); err == nil {
+				t.Fatalf("accepted invalid segmented geometry %+v", tc)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		module uintptr
+		slots  int
+	}{
+		{0, 1024}, {1, 512}, {1, 8193},
+	} {
+		r := &RoutedQ4{kudaSumModule: tc.module}
+		r.stats.CacheSlots = tc.slots
+		m := &ResidentExperts{r: r, paged: &pagedQ4{segmented: true}}
+		if err := m.initDeviceQ4Cache(); err == nil || m.paged.device != nil || r.stats.KudaQ4Segmented {
+			t.Fatalf("unsupported directory accepted: %+v, %v", tc, err)
+		}
+	}
+}
+
+// A 520-slot cache protects exactly eight reused pages. Scan enough other
+// experts to evict all eight under LRU, then promote a second set and
+// verify the old protected set can be reclaimed. Uses distinct weights per
+// layer and verifies both synchronous and mapped segmented planning (including
+// failure and retry).
+func TestKudaQ4PagedSegmentedCUDA(t *testing.T) {
+	if os.Getenv("EOS_TEST_RECURRENT_MOE_CUDA") != "1" {
+		t.Skip("requires CUDA")
+	}
+	t.Setenv("EOS_KUDA", "all")
+	const h, w, top, experts, layers = 128, 128, 8, 256, 4
+	pack := backend.ExpertQ4
+	g, d := pack.MatrixBytes(w*2, h), pack.MatrixBytes(h, w)
+	var gates, downs [layers][]byte
+	for l := range layers {
+		bank := hotTestReader(pack, h, w, experts)
+		a, _ := bank(l, false)
+		b, _ := bank(l, true)
+		gates[l], downs[l] = a, b
+	}
+	read := func(layer, id int) (backend.Q4ExpertPage, error) {
+		return backend.Q4ExpertPage{GateUp: gates[layer][id*g : (id+1)*g], Down: downs[layer][id*d : (id+1)*d]}, nil
+	}
+	m, err := NewPagedQ4ExpertsWithPolicy(context.Background(), 0, h, w, top, layers, experts, read, int64(520*(g+d)), 32, "segmented")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if !m.Stats().KudaQ4Segmented {
+		t.Fatal("segmented directory is inactive")
+	}
+	run := func(layer, start, count, want int) []float32 {
+		t.Helper()
+		routes := make([]backend.ExpertRoute, count*top)
+		for i := range routes {
+			routes[i] = backend.ExpertRoute{Expert: start + i, Weight: .125}
+		}
+		dst := make([]float32, count*h)
+		x := kudaValues(len(dst), 19)
+		before := m.Stats().CacheMisses
+		var err error
+		if count == 1 {
+			err = m.ForwardResident(layer, dst, x, routes)
+		} else {
+			err = m.ForwardResidentBlock(layer, dst, x, routes)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := m.Stats().CacheMisses - before; got != uint64(want) {
+			t.Fatalf("layer %d first %d got %d misses, want %d", layer, start, got, want)
+		}
+		return dst
+	}
+	first := run(0, 0, 1, 8)
+	run(0, 0, 1, 0)
+	run(1, 0, 32, 256)
+	run(2, 0, 32, 256)
+	run(3, 0, 1, 8)
+	if !slices.Equal(first, run(0, 0, 1, 0)) {
+		t.Fatal("protected output changed")
+	}
+	run(3, 0, 1, 0)
+	run(1, 0, 32, 256)
+	run(2, 0, 32, 256)
+	run(3, 0, 1, 0)
+	if !slices.Equal(first, run(0, 0, 1, 8)) {
+		t.Fatal("reloaded output changed")
+	}
+	var failNext atomic.Bool
+	injected := errors.New("injected mapped read failure")
+	mapped, err := m.EnablePagedQ4Decode(func(layer, id int, gate, down []byte) error {
+		if failNext.Swap(false) {
+			return injected
+		}
+		copy(gate, gates[layer][id*g:(id+1)*g])
+		copy(down, downs[layer][id*d:(id+1)*d])
+		return nil
+	})
+	if err != nil || !mapped {
+		t.Fatalf("EnablePagedQ4Decode = %v, %v", mapped, err)
+	}
+	p := m.paged.device.decode
+	runMapped := func(layer, start int, want int) ([]float32, error) {
+		t.Helper()
+		routes := make([]backend.ExpertRoute, top)
+		for i := range routes {
+			routes[i] = backend.ExpertRoute{Expert: start + i, Weight: .125}
+		}
+		dst := make([]float32, h)
+		x := kudaValues(h, 19)
+		before := m.Stats().CacheMisses
+		p.start(m)
+		err := m.ForwardResident(layer, dst, x, routes)
+		err = p.finish(m, err)
+		if err == nil {
+			if got := m.Stats().CacheMisses - before; got != uint64(want) {
+				t.Fatalf("mapped layer %d first %d got %d misses, want %d", layer, start, got, want)
+			}
+		}
+		return dst, err
+	}
+	layer3 := run(3, 0, 1, 0)
+	// First verify mapped hit parity with distinct layer weights.
+	gotLayer3, err := runMapped(3, 0, 0)
+	if err != nil || !slices.Equal(layer3, gotLayer3) {
+		t.Fatalf("mapped layer 3 hit mismatch: err=%v", err)
+	}
+	// Trigger a miss failure on layer 1 and verify retry recovers cleanly.
+	failNext.Store(true)
+	if _, err := runMapped(1, 0, 8); !errors.Is(err, injected) || m.paged.device.populated != 0 {
+		t.Fatalf("injected mapped read error = %v, populated = %d", err, m.paged.device.populated)
+	}
+	got0, err := runMapped(0, 0, 8)
+	if err != nil || !slices.Equal(first, got0) {
+		t.Fatalf("mapped retry layer 0 mismatch: err=%v", err)
+	}
+	got3, err := runMapped(3, 0, 8)
+	if err != nil || !slices.Equal(layer3, got3) {
+		t.Fatalf("mapped retry layer 3 mismatch: err=%v", err)
 	}
 }

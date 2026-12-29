@@ -110,3 +110,28 @@ func TestRuntimeLoadUsesPackageManifestCacheKey(t *testing.T) {
 		t.Fatalf("cache hits = %d, want 1", b.cacheHits)
 	}
 }
+
+func TestLoadWithCacheKeySeparatesDifferentModules(t *testing.T) {
+	firstBundle, err := compiler.Build(nil, compiler.Options{ModuleName: "tiny_embed", Preset: compiler.PresetTinyEmbed})
+	if err != nil {
+		t.Fatalf("build first: %v", err)
+	}
+	secondBundle, err := compiler.Build(nil, compiler.Options{ModuleName: "tiny_embed_v2", Preset: compiler.PresetTinyEmbed})
+	if err != nil {
+		t.Fatalf("build second: %v", err)
+	}
+	weights := map[string]backend.WeightBinding{
+		"token_embedding": {Name: "token_embedding", Data: backend.NewTensorF16([]int{3, 2}, []float32{1, 0, 0, 1, 1, 1})},
+		"projection":      {Name: "projection", Data: backend.NewTensorF16([]int{2, 2}, []float32{1, 0, 0, 1})},
+	}
+	b := New()
+	if _, err := b.LoadWithCacheKey(context.Background(), firstBundle.Artifact, weights, "shared-manifest-key"); err != nil {
+		t.Fatalf("first load: %v", err)
+	}
+	if _, err := b.LoadWithCacheKey(context.Background(), secondBundle.Artifact, weights, "shared-manifest-key"); err != nil {
+		t.Fatalf("second load: %v", err)
+	}
+	if len(b.loadCache) != 2 || b.cacheMisses != 2 || b.cacheHits != 0 {
+		t.Fatalf("cache state len=%d misses=%d hits=%d, want 2/2/0", len(b.loadCache), b.cacheMisses, b.cacheHits)
+	}
+}
