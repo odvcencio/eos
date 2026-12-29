@@ -325,4 +325,62 @@ func TestOpenQ4ExpertFilesFallback(t *testing.T) {
 	if files, err := s.OpenQ4ExpertFiles(); files != nil || err != nil {
 		t.Fatalf("oversize bank set: %v, %v", files, err)
 	}
+	s.Config.NumLayers = 2
+	opened := 0
+	files, err := s.openQ4ExpertFilesWithBudget(func(path string) (*os.File, error) {
+		opened++
+		return os.Open(path)
+	}, func(needed, reserve int) bool {
+		if needed != 4 || reserve != minQ4FDHeadroom {
+			t.Fatalf("unexpected FD budget query: needed=%d reserve=%d", needed, reserve)
+		}
+		return false
+	})
+	if files != nil || err != nil || opened != 0 {
+		t.Fatalf("low FD headroom retained files=%v err=%v opened=%d", files, err, opened)
+	}
+}
+
+func TestFallbackExpertPageOpenConcurrencyBound(t *testing.T) {
+	s := newQ4ExpertTestSource(t)
+	var active, peak int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	path := s.bank(0, false).path
+	pageLen, _, err := s.expertPageSizes(backend.ExpertQ4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, pageLen)
+			errs <- readExpertPageWithOpen(path, 0, buf, func(p string) (*os.File, error) {
+				mu.Lock()
+				active++
+				if active > peak {
+					peak = active
+				}
+				mu.Unlock()
+				time.Sleep(10 * time.Millisecond)
+				f, err := os.Open(p)
+				mu.Lock()
+				active--
+				mu.Unlock()
+				return f, err
+			})
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if peak > maxConcurrentFallbackOpens {
+		t.Fatalf("fallback opened %d concurrent files, limit %d", peak, maxConcurrentFallbackOpens)
+	}
 }

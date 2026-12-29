@@ -39,6 +39,12 @@ func NewPagedQ4ExpertsWithPolicy(ctx context.Context, device, hidden, width, top
 	if read == nil || cacheBytes <= 0 || block < 2 || block > backend.MaxResidentExpertPrefillBlock {
 		return nil, fmt.Errorf("paged Q4 requires a page reader, a positive cache budget and a block size from 2 to %d", backend.MaxResidentExpertPrefillBlock)
 	}
+	if layers < 1 || experts < topK || experts > 65536 {
+		return nil, fmt.Errorf("invalid paged Q4 expert geometry: layers=%d experts=%d topK=%d", layers, experts, topK)
+	}
+	if policy == "segmented" && (layers > 65535 || experts > 256) {
+		return nil, fmt.Errorf("segmented Q4 eviction requires up to 65535 layers and 256 experts (got layers=%d experts=%d)", layers, experts)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

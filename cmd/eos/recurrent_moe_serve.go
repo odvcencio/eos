@@ -297,8 +297,7 @@ func openRecurrentMoEServeModel(ctx context.Context, openOpts moecheckpoint.Open
 		if mapped {
 			files, err := source.OpenQ4ExpertFiles()
 			if err != nil {
-				_ = resident.Close()
-				return eos.RecurrentMoEServerModel{}, fmt.Errorf("open mapped Q4 expert files: %w", err)
+				return eos.RecurrentMoEServerModel{}, errors.Join(fmt.Errorf("open mapped Q4 expert files: %w", err), resident.Close())
 			}
 			if files != nil {
 				readPage = files.ReadInto

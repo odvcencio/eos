@@ -11,8 +11,12 @@ import (
 )
 
 // Max uses 40 pairs. Keep a fixed upper bound on retained descriptors even
-// when a checkpoint declares many more layers.
-const maxOpenQ4Layers = 64
+// when a checkpoint declares many more layers, and reserve descriptor headroom
+// so subsequent dense shard opens cannot hit EMFILE.
+const (
+	maxOpenQ4Layers = 64
+	minQ4FDHeadroom = 256
+)
 
 // Q4ExpertFiles holds a pair of immutable prepared banks per layer. Concurrent
 // ReadAt calls share the files but write into disjoint staging buffers.
@@ -26,15 +30,22 @@ type Q4ExpertFiles struct {
 // OpenQ4ExpertFiles returns nil, nil to keep the per-page reader when the
 // entire bank set would exceed the descriptor budget or an OS limit.
 func (s *RecurrentSource) OpenQ4ExpertFiles() (*Q4ExpertFiles, error) {
-	return s.openQ4ExpertFiles(os.Open)
+	return s.openQ4ExpertFilesWithBudget(os.Open, hasQ4FDHeadroom)
 }
 
 func (s *RecurrentSource) openQ4ExpertFiles(open func(string) (*os.File, error)) (*Q4ExpertFiles, error) {
+	return s.openQ4ExpertFilesWithBudget(open, hasQ4FDHeadroom)
+}
+
+func (s *RecurrentSource) openQ4ExpertFilesWithBudget(open func(string) (*os.File, error), hasBudget func(needed, reserve int) bool) (*Q4ExpertFiles, error) {
 	gate, down, err := s.expertPageSizes(backend.ExpertQ4)
 	if err != nil {
 		return nil, err
 	}
-	if s.Config.NumLayers > maxOpenQ4Layers {
+	if s.Config.NumLayers < 1 || s.Config.NumLayers > maxOpenQ4Layers {
+		return nil, nil
+	}
+	if hasBudget == nil || !hasBudget(2*s.Config.NumLayers, minQ4FDHeadroom) {
 		return nil, nil
 	}
 	b := &Q4ExpertFiles{experts: s.Config.NumExperts, gateBytes: gate, downBytes: down}
